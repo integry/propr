@@ -33,8 +33,7 @@ import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { resolveAgentTerminationReason } from '../agents/termination.js';
 import type { SyntheticRoutingSession } from '../services/syntheticRoutingService.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
-export { UsageLimitError };
-export type { IssueRef, IssueDetails };
+export { UsageLimitError, type IssueRef, type IssueDetails };
 
 const CLAUDE_DOCKER_IMAGE: string = process.env.AGENT_DOCKER_IMAGE || DEFAULT_AGENT_DOCKER_IMAGES.claude;
 const CLAUDE_CONFIG_PATH: string = process.env.CLAUDE_CONFIG_PATH || path.join(os.homedir(), '.claude');
