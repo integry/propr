@@ -11,6 +11,7 @@ import { buildOpenCodeRunSpec } from '../packages/core/src/agents/impl/openCodeU
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.ts';
 import { VibeAgent } from '../packages/core/src/agents/impl/VibeAgent.ts';
 import { assembleVibeRunSpec } from '../packages/core/src/agents/impl/utils/vibeRunSpec.ts';
+import { buildPiDockerArgs } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.ts';
 import { buildClaudeServiceRunSpec } from '../packages/core/src/claude/claudeServiceRunSpec.ts';
 import { applyAgentRunLaunchWrapper } from '../packages/core/src/claude/docker/repoSetupWrapper.ts';
 import { CloneWorkspaceTransport, defaultCloneWorkspaceTransportDependencies } from '../packages/core/src/git/workspaceCloneTransport.ts';
@@ -52,8 +53,11 @@ const config = (type: AgentType): AgentConfig => ({
 
 const base = { worktreePath: '/tmp/starts-as-root-worktree', githubToken: 'gh-token', issueNumber: 7, taskId: 'repo-7-task-abcdef12' };
 
+/** Agent types that launch `docker run` directly and never build an AgentRunSpec, so no clone-transport runtime can run them. */
+type DockerOnlyAgentType = 'pi';
+
 /** The task (execute) spec each agent type builds; keyed by AgentType so a new agent fails to typecheck and to run here. */
-const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
+const taskSpecs: Record<Exclude<AgentType, DockerOnlyAgentType>, () => AgentRunSpec[]> = {
     claude: () => [buildClaudeRunSpec(config('claude'), 30, base), buildClaudeServiceRunSpec({
         ...base, prompt: 'p', CLAUDE_DOCKER_IMAGE: 'propr/agent', CLAUDE_CONFIG_PATH: join(root, 'claude-config'), CLAUDE_MAX_TURNS: 5, agentAlias: 'claude',
     } as Parameters<typeof buildClaudeServiceRunSpec>[0])],
@@ -65,11 +69,25 @@ const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
     })],
 };
 
+/** The task `docker run` arguments of each Docker-only agent type. */
+const dockerOnlyTaskArgs: Record<DockerOnlyAgentType, () => string[]> = {
+    pi: () => buildPiDockerArgs({ config: config('pi'), worktreePath: base.worktreePath, modelName: 'pi-anthropic/claude-sonnet-5-5', issueNumber: base.issueNumber, taskId: base.taskId, gitMountArgs: [] }, base.githubToken).args,
+};
+
 test('every agent type has a task spec case', () => {
-    assert.deepEqual(Object.keys(taskSpecs).sort(), [...AGENT_TYPES].sort());
+    assert.deepEqual([...Object.keys(taskSpecs), ...Object.keys(dockerOnlyTaskArgs)].sort(), [...AGENT_TYPES].sort());
 });
 
-for (const type of AGENT_TYPES) {
+for (const type of Object.keys(dockerOnlyTaskArgs) as DockerOnlyAgentType[]) {
+    test(`${type}: the Docker-only task run starts as root`, () => {
+        const args = dockerOnlyTaskArgs[type]();
+        const userIndex = args.indexOf('--user');
+        assert.ok(userIndex >= 0, `${type} starts as the image user`);
+        assert.ok(cloneRunStartsAsRoot(args[userIndex + 1]), `${type} starts as ${args[userIndex + 1]}`);
+    });
+}
+
+for (const type of Object.keys(taskSpecs) as Array<keyof typeof taskSpecs>) {
     test(`${type}: the task spec starts as root and passes the clone workspace transport's root gate`, async () => {
         for (const spec of taskSpecs[type]()) {
             assert.ok(cloneRunStartsAsRoot(spec.user), `${spec.name} starts as ${spec.user ?? 'the image user'}`);
