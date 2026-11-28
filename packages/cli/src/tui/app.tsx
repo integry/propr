@@ -89,7 +89,7 @@ export async function renderAgentValidation(
   orch: OrchestratorModule,
   cfg: OrchestratorConfig,
   agentsFilter: string[] | undefined,
-  piOptions: Pick<ValidateAgentsOptions, "piProvider" | "loadPiAgents"> = {}
+  piOptions: Pick<ValidateAgentsOptions, "piProvider" | "loadPiAgents" | "checkPiAgentHealth"> = {}
 ): Promise<AgentValidationRow[]> {
   const hub = new AgentTableHub();
   const instance = render(<AgentTableApp agents={agentTypesFor(agentsFilter, cfg)} hub={hub} />, { exitOnCtrlC: false });

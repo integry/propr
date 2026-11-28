@@ -8,7 +8,9 @@ login or logout during the run wins. Only the refresh fields of an existing
 OAuth entry are written back (REFRESH_FIELDS), merged into the current host
 entry: any other change the task made to auth.json stays in the disposable
 copy. API-key entries are never rewritten, and nothing is written when no
-refresh field changed.
+refresh field changed. When the disposable copy cannot be read back after the
+run (oversized, not a JSON object, not a regular file) while the seed held
+OAuth logins, the host file is kept and the possibly lost refresh is reported.
 
 Files are data only: every read is size-limited, opens with O_NOFOLLOW and
 accepts nothing but a JSON object. The write-back target must be a regular
@@ -74,17 +76,33 @@ def parse_auth(raw, limit=MAX_AUTH_BYTES):
     return value if isinstance(value, dict) else None
 
 
-def read_json_with_metadata(path):
-    """Read a regular file as JSON data, never following a final symlink."""
+# Why a present auth.json yields no data. A missing file is not a refusal.
+REFUSED_OVERSIZED, REFUSED_INVALID, REFUSED_NOT_REGULAR, REFUSED_UNREADABLE = "oversized", "invalid", "not_regular", "unreadable"
+REFUSAL_REASONS = {
+    REFUSED_OVERSIZED: f"it is larger than {MAX_AUTH_BYTES} bytes",
+    REFUSED_INVALID: "it is not a JSON object",
+    REFUSED_NOT_REGULAR: "it is not a regular file (or is a symlink)",
+    REFUSED_UNREADABLE: "it could not be read",
+}
+# The stderr line a refused auth.json import ends with, so a credential check
+# can tell a damaged store from a missing one (packages/shared agentLogin.ts).
+AUTH_STORE_REFUSED_MARKER = "PROPR_PI_AUTH_STORE_REFUSED="
+
+
+def read_auth_file(path):
+    """(auth, metadata, refusal): a JSON object read without following a final
+    symlink, or None with a REFUSED_* code (None when the file is missing)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        # Missing, a symlink (ELOOP), or otherwise unreadable: no data.
-        return None, None
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as error:
+        # A symlink (ELOOP) or otherwise unopenable.
+        return None, None, REFUSED_NOT_REGULAR if error.errno == errno.ELOOP else REFUSED_UNREADABLE
     try:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
-            return None, None
+            return None, None, REFUSED_NOT_REGULAR
         chunks, remaining = [], MAX_AUTH_BYTES + 1
         while remaining > 0:
             chunk = os.read(fd, remaining)
@@ -93,11 +111,20 @@ def read_json_with_metadata(path):
             chunks.append(chunk)
             remaining -= len(chunk)
     except OSError:
-        return None, None
+        return None, None, REFUSED_UNREADABLE
     finally:
         os.close(fd)
-    auth = parse_auth(b"".join(chunks))
-    return (auth, metadata) if auth is not None else (None, None)
+    raw = b"".join(chunks)
+    if len(raw) > MAX_AUTH_BYTES:
+        return None, None, REFUSED_OVERSIZED
+    auth = parse_auth(raw)
+    return (auth, metadata, None) if auth is not None else (None, None, REFUSED_INVALID)
+
+
+def read_json_with_metadata(path):
+    """Read a regular file as JSON data, never following a final symlink."""
+    auth, metadata, _ = read_auth_file(path)
+    return auth, metadata
 
 
 def read_json(path):
@@ -256,14 +283,48 @@ def serialize_importable(auth):
 
 
 def seed(runtime_auth, snapshot):
-    """Record the auth.json copied into the runtime before Pi touches it."""
-    content = json.dumps(read_json(runtime_auth), ensure_ascii=True, separators=(",", ":"))
+    """Record the auth.json copied into the runtime before Pi touches it.
+
+    A present file that cannot be read (oversized, not a JSON object, not a
+    regular file) is recorded as its REFUSED_* code, a JSON string, so the
+    post-run sync can tell it from a missing file or an unchanged store.
+    """
+    auth, _, refusal = read_auth_file(runtime_auth)
+    content = json.dumps(auth if refusal is None else refusal, ensure_ascii=True, separators=(",", ":"))
     if snapshot == "-":
         print(content)
         return
     snapshot = Path(snapshot)
     snapshot.unlink(missing_ok=True)
     write_private(snapshot, content)
+
+
+def parse_runtime_record(raw, limit=MAX_RECORD_BYTES):
+    """(runtime auth, refusal) from one `seed -` record."""
+    try:
+        value = json.loads(raw.decode("utf-8")) if len(raw) <= limit else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        value = None
+    if isinstance(value, str):
+        return None, value if value in REFUSAL_REASONS else REFUSED_INVALID
+    return (value, None) if isinstance(value, dict) else (None, None)
+
+
+def warn_unreadable_runtime(seeded, refusal):
+    """Warn when the run's auth.json could not be read back while it held OAuth
+    logins: a refresh Pi made may be lost, and the host keeps its previous login."""
+    providers = sorted(provider for provider, entry in seeded.items() if is_oauth(entry)) if isinstance(seeded, dict) else []
+    if not providers:
+        return False
+    print(
+        f"Warning: could not write refreshed Pi OAuth credentials back for {', '.join(providers)}: "
+        f"after the run the disposable auth.json could not be read ({REFUSAL_REASONS[refusal]}). "
+        f"The host auth.json keeps its previous login, whose refresh token Pi may already have spent. "
+        f"If a provider then fails to authenticate, sign in to it again, and remove unused provider entries so "
+        f"auth.json stays well under {MAX_AUTH_BYTES} bytes.",
+        file=sys.stderr,
+    )
+    return True
 
 
 def refreshed_entries(seeded, runtime):
@@ -286,9 +347,17 @@ def refreshed_entries(seeded, runtime):
     return changes
 
 
+class WriteBackRefused(Exception):
+    pass
+
+
 def sync(host_auth, runtime_auth, snapshot):
     """Write OAuth refreshes back to the host; returns the providers written."""
-    return write_refreshes(Path(host_auth), read_json(snapshot), read_json(runtime_auth))
+    seeded = read_json(snapshot)
+    runtime, _, refusal = read_auth_file(runtime_auth)
+    if refusal is not None and warn_unreadable_runtime(seeded, refusal):
+        raise WriteBackRefused(refusal)
+    return write_refreshes(Path(host_auth), seeded, runtime)
 
 
 def is_regular_file(path):
@@ -334,6 +403,13 @@ def write_refreshes(host_auth, seeded, runtime, source=None):
     return written
 
 
+def refuse_auth_import(name, refusal):
+    """Mark a refused auth.json import on stderr; returns IMPORT_REFUSED."""
+    if name == "auth.json":
+        print(f"{AUTH_STORE_REFUSED_MARKER}{refusal}", file=sys.stderr)
+    return IMPORT_REFUSED
+
+
 def import_file(name, destination):
     """Copy an allowlisted regular file from the pinned source dir; returns an IMPORT_* code."""
     if name not in IMPORTABLE_FILES:
@@ -346,12 +422,12 @@ def import_file(name, destination):
     except OSError as error:
         reason = "it is a symlink; replace it with the file itself" if error.errno == errno.ELOOP else error.strerror
         print(f"Warning: not importing Pi {name}: {reason}", file=sys.stderr)
-        return IMPORT_REFUSED
+        return refuse_auth_import(name, REFUSED_NOT_REGULAR if error.errno == errno.ELOOP else REFUSED_UNREADABLE)
     try:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
             print(f"Warning: not importing Pi {name}: not a regular file", file=sys.stderr)
-            return IMPORT_REFUSED
+            return refuse_auth_import(name, REFUSED_NOT_REGULAR)
         limit = MAX_AUTH_BYTES if name == "auth.json" else MAX_IMPORT_BYTES
         chunks, remaining = [], limit + 1
         while remaining > 0:
@@ -366,14 +442,14 @@ def import_file(name, destination):
     if name == "auth.json" and (len(content) > limit or parse_auth(content) is None):
         # Without a baseline the run's OAuth refreshes could never be written
         # back, and a rotated refresh token would leave the host login spent.
-        reason = f"it is larger than {limit} bytes" if len(content) > limit else "it is not a JSON object"
+        refusal = REFUSED_OVERSIZED if len(content) > limit else REFUSED_INVALID
         print(
-            f"Warning: not importing Pi auth.json: {reason}, so refreshed logins could not be saved back to it. "
+            f"Warning: not importing Pi auth.json: {REFUSAL_REASONS[refusal]}, so refreshed logins could not be saved back to it. "
             f"Pi runs without its stored logins (provider API key environment variables still apply). "
             f"Remove unused provider entries from the host auth.json or sign in again so it is valid JSON under {MAX_AUTH_BYTES} bytes.",
             file=sys.stderr,
         )
-        return IMPORT_REFUSED
+        return refuse_auth_import(name, refusal)
     if len(content) > limit:
         print(f"Warning: not importing Pi {name}: larger than {limit} bytes", file=sys.stderr)
         return IMPORT_REFUSED
@@ -402,12 +478,18 @@ def main(argv):
                 # the disposable auth read by the unprivileged runtime user.
                 # Both are size-limited and must be JSON objects; anything
                 # else is treated as "nothing to write back".
+                # A refused post-run read is not "nothing changed": the host
+                # file is kept and the lost refresh is reported.
                 seeded = parse_auth(sys.stdin.buffer.readline(MAX_RECORD_BYTES + 2).rstrip(b"\n"), MAX_RECORD_BYTES)
-                runtime = parse_auth(sys.stdin.buffer.readline(MAX_RECORD_BYTES + 2).rstrip(b"\n"), MAX_RECORD_BYTES)
+                runtime, refusal = parse_runtime_record(sys.stdin.buffer.readline(MAX_RECORD_BYTES + 2).rstrip(b"\n"))
+                if refusal is not None and warn_unreadable_runtime(seeded, refusal):
+                    raise WriteBackRefused(refusal)
                 host_auth = Path("/proc/self/fd/9") / Path(argv[2]).name
                 written = write_refreshes(host_auth, seeded, runtime, source=argv[1])
         except LockTimeout as error:
             print(f"Warning: skipping the Pi credential write-back, the host auth.json keeps its previous login: {error}", file=sys.stderr)
+            return 3
+        except WriteBackRefused:
             return 3
         if written:
             print(f"Wrote refreshed Pi OAuth credentials back for: {', '.join(sorted(written))}", file=sys.stderr)

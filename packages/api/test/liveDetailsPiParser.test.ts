@@ -50,8 +50,8 @@ function shape(events: Array<Record<string, unknown>>): unknown[][] {
     // The live view prefixes a call's ID with its stream; the call ID is the rest.
     if (event.type === 'tool_use') return [['tool_use', String(event.id).replace(/^live:.*?:tool_use:external:/, ''), event.toolName]];
     if (event.type === 'tool_result') return [['tool_result', event.toolUseId, event.isError === true]];
-    // The stored view shows no thinking for any Pi message, so parity covers visible text.
-    if ((event.type === 'thought' || event.type === 'assistant') && event.internalReasoning !== true) return [['text', event.content]];
+    // Both views mark Pi thinking as internal reasoning; parity covers it and the visible text.
+    if (event.type === 'thought' || event.type === 'assistant') return [[event.internalReasoning === true ? 'reasoning' : 'text', event.content]];
     return [];
   });
 }
@@ -78,6 +78,16 @@ test('a stored Pi trace cut after text_end keeps the completed blocks, as the li
   const lines = fixture('pi-1.6.1-json-streamed-blocks.jsonl').split('\n');
   const cut = `${lines.slice(0, lines.findIndex(line => line.includes('"text_end"')) + 1).join('\n')}\n`;
   const { live, stored } = await liveAndStored(cut);
-  assert.deepEqual(live, [['text', 'Reading math.js before editing.']]);
+  assert.deepEqual(live, [['reasoning', 'Read the file first, then fix.'], ['text', 'Reading math.js before editing.']]);
   assert.deepEqual(stored, live);
+});
+
+test('the stored Pi trace keeps every completed thinking block as internal reasoning, as the live view does', async () => {
+  const { live, stored } = await liveAndStored(fixture('pi-1.6.1-json-streamed-blocks.jsonl'));
+  // The live view also announces the final provider error as text; that notice is not a block.
+  assert.deepEqual(stored, live.filter(([kind, text]) => !(kind === 'text' && String(text).startsWith('Pi stopped ('))));
+  assert.deepEqual(stored.filter(([kind]) => kind === 'reasoning'), [
+    ['reasoning', 'Read the file first, then fix.'],
+    ['reasoning', 'subtract adds instead of subtracting.'],
+  ]);
 });

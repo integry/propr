@@ -26,6 +26,7 @@ if [ "$1" = "run" ]; then
   fi
   case "$*" in
     *" auth check "*)
+      if [ -n "$PROPR_FAKE_DOCKER_AUTH_STDERR" ]; then printf '%s\n' "$PROPR_FAKE_DOCKER_AUTH_STDERR" >&2; fi
       if [ -n "$PROPR_FAKE_DOCKER_AUTH_CHECK" ]; then printf '%s\n' "$PROPR_FAKE_DOCKER_AUTH_CHECK"; else echo '{"status":"ready","provider":"anthropic"}'; fi
       exit "\${PROPR_FAKE_DOCKER_AUTH_EXIT:-0}" ;;
   esac
@@ -530,5 +531,100 @@ test("Pi image validation fails on a not_ready or result-less auth check", async
     delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
     delete process.env.PROPR_FAKE_DOCKER_AUTH_EXIT;
     restore();
+  }
+});
+
+test("Pi image validation reports a store the entrypoint refused as invalid, and a missing one as not_ready", async () => {
+  const hostDir = join(mkdtempSync(join(tmpdir(), "propr-cli-agent-creds-")), "pi");
+  mkdirSync(hostDir);
+  const restore = installFakeDocker();
+  try {
+    process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "not_ready", provider: "anthropic", reason: "credentials_not_configured" });
+    process.env.PROPR_FAKE_DOCKER_AUTH_EXIT = "1";
+    // The helper's warning and marker for a malformed auth.json (scripts/pi-credentials.py).
+    process.env.PROPR_FAKE_DOCKER_AUTH_STDERR = "Warning: not importing Pi auth.json: it is not a JSON object, ...\nPROPR_PI_AUTH_STORE_REFUSED=invalid";
+    const [refused] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostDir }), { skipHost: true });
+    assert.equal(refused.image.status, "fail");
+    assert.match(refused.image.detail, /^anthropic credentials invalid \(auth_store_invalid\): Pi's credential store was not used: its auth\.json is not a valid JSON object/);
+    assert.doesNotMatch(refused.image.detail, /not_ready|credentials_not_configured/);
+
+    process.env.PROPR_FAKE_DOCKER_AUTH_STDERR = "PROPR_PI_AUTH_STORE_REFUSED=oversized";
+    const [oversized] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostDir }), { skipHost: true });
+    assert.match(oversized.image.detail, /invalid \(auth_store_oversized\): .*larger than 1 MiB/);
+
+    // A refused store does not hide a provider that is ready through its API key.
+    process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "ready", provider: "anthropic", authType: "api_key" });
+    process.env.PROPR_FAKE_DOCKER_AUTH_EXIT = "0";
+    const [keyed] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostDir }), { skipHost: true });
+    assert.equal(keyed.image.status, "ok");
+
+    // No store at all: no marker, Pi's not_ready.
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_STDERR;
+    process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "not_ready", provider: "anthropic", reason: "credentials_not_configured" });
+    process.env.PROPR_FAKE_DOCKER_AUTH_EXIT = "1";
+    const [missing] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostDir }), { skipHost: true });
+    assert.equal(missing.image.detail, "anthropic credentials not_ready (credentials_not_configured)");
+  } finally {
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_EXIT;
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_STDERR;
+    restore();
+  }
+});
+
+test("a configured Pi agent's image check runs through the stack's health check, with the credentials its tasks use", async () => {
+  const root = mkdtempSync(join(tmpdir(), "propr-cli-agent-pi-configured-"));
+  const logFile = join(root, "docker.log");
+  // Supported setup: an OpenRouter agent whose key lives in its Settings env
+  // vars, with an initially empty managed credential dir.
+  const managedRoot = join(root, "agent-credentials");
+  const managedPath = getManagedAgentConfigPath("agent-or", "pi");
+  mkdirSync(resolvePiAgentStore(managedPath, { managedCredentialsDir: managedRoot }), { recursive: true });
+  const agent = { id: "agent-or", defaultModel: "pi-openrouter/qwen/qwen3-coder", supportedModels: ["pi-openrouter/qwen/qwen3-coder"], configPath: managedPath };
+  const restore = installFakeDocker(logFile);
+  // The image check alone cannot see the key: the store is empty.
+  process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "not_ready", provider: "openrouter", reason: "credentials_not_configured" });
+  process.env.PROPR_FAKE_DOCKER_AUTH_EXIT = "1";
+  try {
+    const cfg = fakeConfig({ managedCredentialsDir: managedRoot });
+    const checked: string[] = [];
+    const ready = async (agentId: string) => {
+      checked.push(agentId);
+      return { agentId, status: "ready" as const, model: agent.defaultModel, credentials: { status: "ready" as const, provider: "openrouter" } };
+    };
+    const [configured] = await validateAgents(fakeOrchestrator(), cfg, { agents: ["pi"], skipHost: true, loadPiAgents: async () => [agent], checkPiAgentHealth: ready });
+    assert.deepEqual(checked, ["agent-or"], "the stack checks the configured agent");
+    assert.equal(configured.image.status, "ok");
+    assert.equal(configured.image.detail, "openrouter credentials ready");
+    assert.doesNotMatch(readFileSync(logFile, "utf8"), / auth check /, "no local image check with a credential set the tasks do not use");
+
+    // A failed stack check is reported with its credential status and the fix.
+    const failing = async (agentId: string) => ({
+      agentId, status: "error" as const, errorCode: "auth_required",
+      error: "Pi has no credentials for openrouter.", credentials: { status: "not_ready" as const, provider: "openrouter", reason: "credentials_not_configured" },
+    });
+    const [notReady] = await validateAgents(fakeOrchestrator(), cfg, { agents: ["pi"], skipHost: true, loadPiAgents: async () => [agent], checkPiAgentHealth: failing });
+    assert.equal(notReady.image.status, "fail");
+    assert.equal(notReady.image.detail, "openrouter credentials not_ready (credentials_not_configured): Pi has no credentials for openrouter.");
+    assert.match(notReady.image.fix ?? "", /propr agent login pi --provider openrouter.*API key in the agent's environment variables/);
+
+    // --provider is a standalone host-directory check: it still mounts the dir locally.
+    writeFileSync(logFile, "");
+    const hostDir = join(root, "host-pi");
+    mkdirSync(hostDir);
+    process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "ready", provider: "openrouter" });
+    process.env.PROPR_FAKE_DOCKER_AUTH_EXIT = "0";
+    checked.length = 0;
+    const [standalone] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostDir }), {
+      agents: ["pi"], skipHost: true, piProvider: "openrouter", loadPiAgents: async () => [agent], checkPiAgentHealth: ready,
+    });
+    assert.deepEqual(checked, []);
+    assert.equal(standalone.image.status, "ok");
+    assert.match(readFileSync(logFile, "utf8"), new RegExp(`${hostDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:/home/node/\\.pi/agent:ro .* pi auth check --provider openrouter`));
+  } finally {
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_EXIT;
+    restore();
+    rmSync(root, { recursive: true, force: true });
   }
 });

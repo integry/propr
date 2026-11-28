@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
+import { describePiAuthStoreRefusal, parsePiAuthStoreRefusal, piAuthStoreRefusalReason } from '@propr/shared';
 import type { AgentConfig, AgentCredentialCheckResult } from '../../types.js';
 import { forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SOURCE_DIR, type PiDockerInvocation } from './piDockerArgsBuilder.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
@@ -109,5 +110,17 @@ export async function runPiAuthCheck(invocation: PiDockerInvocation, provider: s
         const detail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 500) || 'no output';
         throw new Error(`pi auth check could not run (exit code ${exitCode ?? 'none'}): ${detail}`);
     }
-    return parsePiAuthCheckOutput(stdout, exitCode, provider);
+    return withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, exitCode, provider), stderr);
+}
+
+/**
+ * A store the entrypoint refused to import (malformed, oversized, a symlink)
+ * is not a missing login: when no other credential made the provider ready,
+ * the check reports the damaged store and why. A missing store keeps Pi's result.
+ */
+export function withPiAuthStoreRefusal(result: AgentCredentialCheckResult, stderr: string): AgentCredentialCheckResult {
+    const refusal = parsePiAuthStoreRefusal(stderr);
+    if (!refusal || result.status === 'ready' || result.reason === 'provider_not_found') return result;
+    const provider = result.provider ?? '';
+    return { status: 'invalid', ...(result.provider && { provider }), reason: piAuthStoreRefusalReason(refusal), message: describePiAuthStoreRefusal(refusal, provider || 'the provider') };
 }

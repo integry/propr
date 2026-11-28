@@ -1,5 +1,6 @@
 import { after, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,5 +123,72 @@ describe('PiAgent.checkCredentials', () => {
             runPiAuthCheck({ args: [], secretEnv: {}, configEnv: {} }, 'anthropic', { run: async () => ({ stdout: '', stderr: '', exitCode: 2 }) }),
             /could not run \(exit code 2\): no output/,
         );
+    });
+});
+
+describe('pi auth check through the entrypoint import', () => {
+    // The real entrypoint and credential helper with a stand-in pi that, like
+    // Pi, is ready for the provider when its disposable store holds a login or
+    // the provider's API key is set, and not_ready otherwise.
+    const fakePi = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi
+if [ -n "\${OPENROUTER_API_KEY:-}" ]; then echo '{"status":"ready","provider":"openrouter","authType":"api_key"}'; exit 0; fi
+if [ -f "$PI_CODING_AGENT_DIR/auth.json" ]; then echo '{"status":"ready","provider":"openrouter","authType":"oauth"}'; exit 0; fi
+echo '{"status":"not_ready","provider":"openrouter","reason":"credentials_not_configured"}'
+exit 1
+`;
+
+    async function check(store: string | Buffer | null, env: Record<string, string> = {}) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-auth-check-import-'));
+        try {
+            const source = path.join(dir, 'source');
+            const bin = path.join(dir, 'bin');
+            fs.mkdirSync(source);
+            fs.mkdirSync(bin);
+            fs.mkdirSync(path.join(dir, 'home'));
+            if (store !== null) fs.writeFileSync(path.join(source, 'auth.json'), store, { mode: 0o600 });
+            fs.writeFileSync(path.join(bin, 'pi'), fakePi, { mode: 0o755 });
+            const run = async (args: string[]) => {
+                const result = spawnSync('bash', [path.join(process.cwd(), 'scripts/pi-entrypoint.sh'), ...args.slice(args.indexOf('pi'))], {
+                    encoding: 'utf8',
+                    env: {
+                        PATH: `${bin}:${process.env.PATH}`, HOME: path.join(dir, 'home'), PYTHONDONTWRITEBYTECODE: '1',
+                        PROPR_PI_SOURCE_DIR: source, PROPR_PI_RUNTIME_HOME: path.join(dir, 'runtime'),
+                        PROPR_PI_CREDENTIALS_HELPER: path.join(process.cwd(), 'scripts/pi-credentials.py'), ...env,
+                    },
+                });
+                return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status };
+            };
+            const invocation = buildPiAuthCheckDockerArgs({ config: piConfig(), provider: 'openrouter' });
+            return await runPiAuthCheck(invocation, 'openrouter', { run });
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+
+    test('a malformed or oversized store is reported as invalid with the reason, not as not configured', async () => {
+        const malformed = await check('{"openrouter": {"type": "oauth",');
+        assert.equal(malformed.status, 'invalid');
+        assert.equal(malformed.reason, 'auth_store_invalid');
+        assert.match(malformed.message ?? '', /auth\.json is not a valid JSON object, so ProPR did not import it/);
+        assert.match(malformed.message ?? '', /pi auth login openrouter/);
+
+        const oversized = await check(JSON.stringify({ openrouter: { type: 'oauth', access: 'a', refresh: 'r', expires: 1, pad: 'x'.repeat(1024 * 1024) } }));
+        assert.equal(oversized.status, 'invalid');
+        assert.equal(oversized.reason, 'auth_store_oversized');
+        assert.match(oversized.message ?? '', /larger than 1 MiB/);
+    });
+
+    test('a missing store stays not_ready, and an API key still makes a refused store\'s provider ready', async () => {
+        const missing = await check(null);
+        assert.equal(missing.status, 'not_ready');
+        assert.equal(missing.reason, 'credentials_not_configured');
+
+        const keyed = await check('not json', { OPENROUTER_API_KEY: 'sk-or-test' });
+        assert.equal(keyed.status, 'ready');
+        assert.equal(keyed.reason, undefined);
+
+        const valid = await check(JSON.stringify({ openrouter: { type: 'oauth', access: 'a', refresh: 'r', expires: 1 } }));
+        assert.equal(valid.status, 'ready');
     });
 });

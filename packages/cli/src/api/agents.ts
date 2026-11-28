@@ -377,3 +377,32 @@ function resolveDefaultConfigPath(type: AgentType, client: ApiClient): string {
   }
   return getDefaultConfigPath(type);
 }
+
+/**
+ * The stack's health check of one configured agent (`POST /api/agents/:id/health`).
+ * For Pi it is `pi auth check --no-refresh` run with the agent's own effective
+ * credentials: its store, and its provider API keys forwarded by name.
+ */
+export interface AgentHealthResponse {
+  agentId: string;
+  status: "ready" | "error" | "disabled" | "preparing";
+  model?: string;
+  error?: string;
+  errorCode?: string;
+  credentials?: { status: "ready" | "not_ready" | "invalid"; provider?: string; reason?: string };
+}
+
+export async function checkAgentHealth(
+  agentId: string,
+  client?: ApiClient,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<AgentHealthResponse> {
+  const apiClient = client ?? (await createApiClient());
+  // fresh: a login since the last check changes credentials, not config.
+  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeURIComponent(agentId)}/health`, {
+    params: { fresh: true },
+    ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  return response.data;
+}

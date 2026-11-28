@@ -32,7 +32,8 @@ import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import { upsertEnvVars } from "../utils/envFile.js";
 import { printOutput } from "../utils/index.js";
-import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
+import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, checkStackAgentHealth, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
+import type { PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 export type CheckGroup = "CLI" | "Docker" | "Stack" | "Images" | "Agents" | "GitHub" | "Configuration";
@@ -1532,10 +1533,12 @@ const defaultAgentValidationFlowDependencies: AgentValidationFlowDependencies = 
 function piValidationOptions(
   cfg: OrchestratorConfig,
   runOptions: Pick<RunChecksOptions, "piProvider">
-): { piProvider?: string; loadPiAgents: () => ReturnType<typeof loadConfiguredPiAgents> } {
+): { piProvider?: string; loadPiAgents: () => ReturnType<typeof loadConfiguredPiAgents>; checkPiAgentHealth: PiAgentHealthCheck } {
   return {
     ...(runOptions.piProvider ? { piProvider: runOptions.piProvider } : {}),
     loadPiAgents: () => loadConfiguredPiAgents(cfg),
+    // The configured agent's image check runs with its tasks' credentials.
+    checkPiAgentHealth: (agentId, signal) => checkStackAgentHealth(cfg, agentId, signal),
   };
 }
 

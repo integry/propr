@@ -354,6 +354,13 @@ export {
 } from './piProviders.js';
 
 export {
+  describePiAuthStoreRefusal,
+  parsePiAuthStoreRefusal,
+  piAuthStoreRefusalReason,
+  type PiAuthStoreRefusal,
+} from './piAuthStore.js';
+
+export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,

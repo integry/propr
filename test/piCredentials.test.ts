@@ -43,6 +43,8 @@ interface Run {
     writeHost(auth: Auth): void;
     seed(): void;
     sync(): string;
+    /** sync without throwing on a non-zero exit. */
+    trySync(): { status: number | null; stderr: string };
 }
 
 /** One container run: the entrypoint copies auth.json, seed records it, Pi runs, then sync. */
@@ -68,6 +70,10 @@ function withRun(initial: Auth | null, body: (run: Run) => void, mode = 0o600): 
             writeHost: auth => fs.writeFileSync(host, JSON.stringify(auth, null, 2)),
             seed: () => { runCredentials('seed', runtime, snapshot); },
             sync: () => runCredentials('sync', host, runtime, snapshot),
+            trySync: () => {
+                const result = spawnSync('python3', ['-I', '-B', credentialsScript, 'sync', host, runtime, snapshot], { encoding: 'utf8' });
+                return { status: result.status, stderr: result.stderr };
+            },
         });
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -214,16 +220,17 @@ describe('pi-credentials.py', () => {
             fs.writeFileSync(outside, JSON.stringify({ ...hostAuth(), anthropic: oauth('2') }));
             fs.rmSync(run.runtime);
             fs.symlinkSync(outside, run.runtime);
-            run.sync();
+            assert.equal(run.trySync().status, 3);
             assert.deepEqual(run.readHost(), hostAuth(), 'a symlinked runtime auth.json is not followed');
+            assert.equal(runCredentials('seed', run.runtime, '-').trim(), '"not_regular"');
 
             for (const content of ['[1,2]', '"text"', '{"anthropic":', JSON.stringify({ ...hostAuth(), anthropic: oauth('2', { pad: 'x'.repeat(1024 * 1024) }) })]) {
                 fs.rmSync(run.runtime);
                 fs.writeFileSync(run.runtime, content);
-                run.sync();
+                assert.equal(run.trySync().status, 3, `${content.slice(0, 20)} is reported as a refused write-back`);
                 assert.deepEqual(run.readHost(), hostAuth(), `${content.slice(0, 20)} is not written back`);
             }
-            assert.equal(runCredentials('seed', run.runtime, '-').trim(), 'null', 'an oversized runtime file reads as no data');
+            assert.equal(runCredentials('seed', run.runtime, '-').trim(), '"oversized"', 'an oversized runtime file is recorded as refused, not as data');
         });
     });
 
@@ -313,6 +320,48 @@ describe('pi-credentials.py', () => {
             assert.match(result.stderr, /not writing refreshed Pi OAuth credentials back for anthropic: .*exceed 1048576 bytes/);
             assert.deepEqual(fs.readFileSync(run.host), before, 'the host auth.json is unchanged');
             assert.equal(importHost(run).status, 0, 'and still imports');
+        });
+    });
+
+    test('a run copy the task grew past the bound keeps the host file and warns that the refresh was not saved', () => {
+        // A 1.04 MB compact host store imports; Pi rewrites it in its own layout at about 1.10 MB.
+        const auth: Auth = { anthropic: oauth('1'), openrouter: { type: 'api_key', key: 'router-key' } };
+        const key = 'k'.repeat(320);
+        for (let index = 0, size = JSON.stringify(auth).length; size < 1_040_000; index += 1) {
+            auth[`p${index}`] = { type: 'api_key', key };
+            size += `,"p${index}":{"type":"api_key","key":"${key}"}`.length;
+        }
+        assert.ok(JSON.stringify(auth).length < 1024 * 1024);
+        withRun(null, run => {
+            fs.writeFileSync(run.host, JSON.stringify(auth), { mode: 0o600 });
+            fs.copyFileSync(run.host, run.runtime);
+            const seeded = runCredentials('seed', run.runtime, '-').trim();
+            assert.equal(seeded[0], '{', 'the imported store is a baseline');
+            const rewritten = JSON.stringify({ ...auth, anthropic: oauth('2') }, null, 2);
+            assert.ok(rewritten.length > 1024 * 1024 && rewritten.length < 1_150_000, `${rewritten.length} bytes`);
+            fs.writeFileSync(run.runtime, rewritten);
+            const post = runCredentials('seed', run.runtime, '-').trim();
+            assert.equal(post, '"oversized"');
+            const before = fs.readFileSync(run.host);
+            const dirFd = fs.openSync(path.dirname(run.host), 'r');
+            try {
+                const result = spawnSync('python3', ['-I', '-B', credentialsScript, 'sync-from-stdin', run.host, 'auth.json'], {
+                    input: `${seeded}\n${post}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', dirFd],
+                });
+                assert.equal(result.status, 3, 'the write-back is reported as failed, not as nothing changed');
+                assert.match(result.stderr, /could not write refreshed Pi OAuth credentials back for anthropic: after the run the disposable auth\.json could not be read \(it is larger than 1048576 bytes\)\. The host auth\.json keeps its previous login.*sign in to it again/);
+
+                // An unreadable copy whose seed held no OAuth login has nothing to lose.
+                const keysOnly = JSON.stringify({ openrouter: { type: 'api_key', key: 'router-key' } });
+                const silent = spawnSync('python3', ['-I', '-B', credentialsScript, 'sync-from-stdin', run.host, 'auth.json'], {
+                    input: `${keysOnly}\n"invalid"\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', dirFd],
+                });
+                assert.equal(silent.status, 0, silent.stderr);
+                assert.equal(silent.stderr, '');
+            } finally {
+                fs.closeSync(dirFd);
+            }
+            assert.deepEqual(fs.readFileSync(run.host), before, 'the host auth.json is unchanged');
         });
     });
 
@@ -436,8 +485,16 @@ sys.exit(code)
 
             run.seed();
             fs.writeFileSync(run.runtime, '{not json');
-            run.sync();
+            const refused = run.trySync();
+            assert.equal(refused.status, 3);
+            assert.match(refused.stderr, /could not write refreshed Pi OAuth credentials back for anthropic, openai-codex: .*not a JSON object/);
             assert.deepEqual(fs.readFileSync(run.host), before, 'unreadable runtime auth.json');
+
+            fs.rmSync(run.runtime);
+            const missing = run.trySync();
+            assert.equal(missing.status, 0, 'a removed runtime auth.json is not a refused read');
+            assert.equal(missing.stderr, '');
+            assert.deepEqual(fs.readFileSync(run.host), before, 'missing runtime auth.json');
 
             run.writeRuntime({ ...hostAuth(), anthropic: oauth('2') });
             fs.rmSync(run.host);

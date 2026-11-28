@@ -344,7 +344,8 @@ if [ -n "$pi_host_auth" ] && [ -f "$pi_agent_dir/auth.json" ]; then
     # Keep the baseline in this shell, out of the disposable agent's reach.
     pi_seeded_auth="$(run_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed "$pi_agent_dir/auth.json" - 9<&-)" \
         || pi_seeded_auth=""
-    if [ -z "$pi_seeded_auth" ] || [ "$pi_seeded_auth" = null ]; then
+    # Only a JSON object is a baseline; `seed` records an unreadable file as a string code.
+    if [ "${pi_seeded_auth:0:1}" != "{" ]; then
         # A copy without a baseline could be refreshed but never written
         # back, so Pi does not get it (the import already refuses such files).
         /bin/rm -f -- "$pi_agent_dir/auth.json"

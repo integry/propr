@@ -85,7 +85,12 @@ export function createDefaultAgentSetupActions(configManager?: ConfigManager, op
         // Pi checks the provider of the configured agent's default model.
         loadPiAgents: async () => (await listAgents(rootDir))
           .filter((agent) => agent.type === "pi" && agent.enabled)
-          .map((agent) => ({ defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath })),
+          .map((agent) => ({ id: agent.id, defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath })),
+        // ...with the credentials its tasks use (incl. API keys from Settings).
+        checkPiAgentHealth: async (agentId, signal) => {
+          const { checkAgentHealth } = await import("../../api/agents.js");
+          return checkAgentHealth(agentId, await localApiClient(rootDir), { timeoutMs: 120_000, signal });
+        },
       });
       return rows.map((row) => ({
         type: row.type,

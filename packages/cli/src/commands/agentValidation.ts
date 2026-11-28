@@ -37,11 +37,15 @@ import {
   buildAgentLoginCommand,
   getManagedAgentConfigRelativePath,
   getPiLoginProviders,
+  describePiAuthStoreRefusal,
   isValidAgentLoginProvider,
+  parsePiAuthStoreRefusal,
+  piAuthStoreRefusalReason,
   type AgentLoginOptions,
 } from "@propr/shared";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import type { CheckResult, CheckStatus } from "./checkCommands.js";
+import { runConfiguredPiAgentCheck, type PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
 
 const VALIDATION_PROMPT = "Respond in 3 words: which model are you?";
 const VALIDATION_TIMEOUT_MS = 120_000;
@@ -240,6 +244,8 @@ export function piAuthCheckArgs(provider: string): string[] {
 
 /** The models of a configured Pi agent (from the stack's agent configuration). */
 export interface PiAgentModels {
+  /** The stack's agent id, so its image check can run through the stack's health check. */
+  id?: string;
   defaultModel?: string;
   supportedModels?: readonly string[];
   /** Host credential dir the agent mounts, to pick the agent validated with HOST_PI_DIR. */
@@ -304,10 +310,25 @@ export async function loadConfiguredPiAgents(cfg: Pick<OrchestratorConfig, "apiP
     const client = await createApiClient({ baseUrl: localhostServiceUrl(cfg.apiPort), defaultTimeout: 5_000 });
     return (await listAgents(client)).agents
       .filter((agent) => agent.type === "pi" && agent.enabled)
-      .map((agent) => ({ defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath }));
+      .map((agent) => ({ id: agent.id, defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath }));
   } catch {
     return [];
   }
+}
+
+/** The stack's health check of one configured agent, through its local API. */
+export async function checkStackAgentHealth(
+  cfg: Pick<OrchestratorConfig, "apiPort">,
+  agentId: string,
+  signal?: AbortSignal
+): ReturnType<PiAgentHealthCheck> {
+  const [{ createApiClient }, { checkAgentHealth }, { localhostServiceUrl }] = await Promise.all([
+    import("../api/client.js"),
+    import("../api/agents.js"),
+    import("../utils/dockerPort.js"),
+  ]);
+  const client = await createApiClient({ baseUrl: localhostServiceUrl(cfg.apiPort) });
+  return checkAgentHealth(agentId, client, { timeoutMs: VALIDATION_TIMEOUT_MS, signal });
 }
 
 /**
@@ -335,6 +356,11 @@ function evaluatePiAuthCheck(run: ExecResult, { piProvider }: { piProvider: stri
   const id = (value: unknown) => (typeof value === "string" && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : undefined);
   const provider = id(result.provider) ?? piProvider;
   const reason = id(result.reason);
+  // A store the entrypoint refused is damaged, not missing (see withPiAuthStoreRefusal in core).
+  const refusal = parsePiAuthStoreRefusal(run.stderr.replace(ANSI_RE, ""));
+  if (refusal && result.status !== "ready" && reason !== "provider_not_found") {
+    return { ok: false, detail: `${provider} credentials invalid (${piAuthStoreRefusalReason(refusal)}): ${describePiAuthStoreRefusal(refusal, provider)}` };
+  }
   return {
     ok: result.status === "ready",
     detail: `${provider} credentials ${result.status}${reason ? ` (${reason})` : ""}`,
@@ -618,6 +644,12 @@ export interface ValidateAgentsOptions {
   piProvider?: string;
   /** Configured Pi agents, whose default model picks the provider to check. */
   loadPiAgents?: () => Promise<readonly PiAgentModels[]>;
+  /**
+   * The stack's health check of a configured agent. With it, the image check of
+   * a configured Pi agent (no --provider) runs there, with the credentials its
+   * tasks use, including provider API keys from its Settings env vars.
+   */
+  checkPiAgentHealth?: PiAgentHealthCheck;
 }
 
 /** The agent types that would be validated for the given filter (for seeding a live view). */
@@ -764,6 +796,7 @@ export async function validateAgents(
   // provider with HOST_PI_DIR.
   let piProvider = DEFAULT_PI_LOGIN_PROVIDER;
   let piStore = cfg.hostPiDir;
+  let piAgentId: string | undefined;
   if (selected.some((d) => d.type === "pi")) {
     if (options.piProvider?.trim()) {
       piProvider = resolvePiValidationProvider(options.piProvider);
@@ -771,7 +804,9 @@ export async function validateAgents(
       const agents = (await options.loadPiAgents?.().catch(() => []) ?? [])
         .map((agent) => ({ ...agent, configPath: agent.configPath ? resolvePiAgentStore(agent.configPath, cfg) : undefined }));
       piProvider = resolvePiValidationProvider(undefined, agents, cfg.hostPiDir);
-      piStore = selectPiValidationAgent(agents, cfg.hostPiDir)?.configPath ?? piStore;
+      const piAgent = selectPiValidationAgent(agents, cfg.hostPiDir);
+      piStore = piAgent?.configPath ?? piStore;
+      piAgentId = piAgent?.id;
     }
   }
   options.signal?.throwIfAborted();
@@ -878,7 +913,12 @@ export async function validateAgents(
           options.onUpdate?.(d.type, { field: "host", cell: h ?? { status: "warn", detail: "no host CLI invocation" } });
           return h;
         });
-        const imageP = runImage(d, image, hostDir).then((i) => {
+        // A configured Pi agent is checked by the stack with its tasks' credentials;
+        // a standalone host-directory check (or --provider) mounts the dir here.
+        const imageCheck = d.type === "pi" && piAgentId && options.checkPiAgentHealth
+          ? runConfiguredPiAgentCheck(options.checkPiAgentHealth, piAgentId, piProvider, options.signal)
+          : runImage(d, image, hostDir);
+        const imageP = imageCheck.then((i) => {
           options.onUpdate?.(d.type, { field: "image", cell: i });
           return i;
         });

@@ -405,14 +405,16 @@ export function parsePiConversationLog(output: string): PiConversationLogEntry[]
 
 /**
  * A Pi run succeeded when the process exited 0, Pi settled without aborting,
- * and the last assistant response did not stop on an error or abort.
+ * the last assistant response did not stop on an error or abort, and no terminal
+ * error (such as exhausted provider retries) was recorded after it.
  */
 export function isSuccessfulPiResult(exitCode: number | null | undefined, parsed: ParsedPiOutput): boolean {
     return exitCode === 0
         && parsed.settled
         && parsed.aborted === false
         && parsed.assistantMessages > 0
-        && !FAILED_STOP_REASONS.has(parsed.stopReason ?? '');
+        && !FAILED_STOP_REASONS.has(parsed.stopReason ?? '')
+        && !parsed.error;
 }
 
 export function buildPiFailureMessage(result: { exitCode?: number | null; stderr?: string; timedOut?: boolean }, parsed: ParsedPiOutput): string {

@@ -168,6 +168,41 @@ describe('Pi run outcome', () => {
         assert.equal(response.sessionId, 'err-session');
     });
 
+    const retryRun = (retryEnd: Record<string, unknown>, afterRetry: Record<string, unknown>[] = []): string => [
+        JSON.stringify({ type: 'session', version: 3, id: 'retry-session', timestamp: '2026-11-27T16:37:51.458Z', cwd: '/home/node/workspace' }),
+        JSON.stringify({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: 'Say hi' }], timestamp: 1795797471505 } }),
+        JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it.' }], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'stop', timestamp: 1795797471582 } }),
+        JSON.stringify({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: '429 rate limited' }),
+        ...afterRetry.map(event => JSON.stringify(event)),
+        JSON.stringify({ type: 'auto_retry_end', ...retryEnd }),
+        JSON.stringify({ type: 'agent_end', messages: [], willRetry: false }),
+        JSON.stringify({ type: 'agent_settled', aborted: false }),
+    ].join('\n');
+
+    test('exhausted retries after an earlier successful assistant reply fail the run', () => {
+        const output = retryRun({ success: false, attempt: 3, finalError: '429 rate limited after 3 attempts' });
+        const parsed = parsePiOutput(output);
+        assert.equal(parsed.stopReason, 'stop', 'the last assistant reply itself did not fail');
+        assert.equal(isSuccessfulPiResult(0, parsed), false);
+        const { response } = buildPiExecutionResult({ result: { stdout: output, stderr: '', exitCode: 0 }, modelUsed: MODEL, executionTimeMs: 1 });
+        assert.equal(response.success, false);
+        assert.equal(response.error, '429 rate limited after 3 attempts');
+    });
+
+    test('a retry that succeeds clears the error and the run succeeds', () => {
+        const output = retryRun({ success: true, attempt: 2 }, [
+            { type: 'message_end', message: { role: 'assistant', content: [], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'error', errorMessage: '429 rate limited', timestamp: 1795797471600 } },
+            { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Hi.' }], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'stop', timestamp: 1795797471700 } },
+        ]);
+        const parsed = parsePiOutput(output);
+        assert.equal(parsed.error, undefined);
+        assert.equal(isSuccessfulPiResult(0, parsed), true);
+        const { response } = buildPiExecutionResult({ result: { stdout: output, stderr: '', exitCode: 0 }, modelUsed: MODEL, executionTimeMs: 1 });
+        assert.equal(response.success, true);
+        assert.equal(response.error, undefined);
+        assert.equal(response.summary, 'Hi.');
+    });
+
     test('an aborted or unsettled run fails', () => {
         const aborted = FIXTURE.replace('"aborted":false', '"aborted":true');
         assert.equal(isSuccessfulPiResult(0, parsePiOutput(aborted)), false);
