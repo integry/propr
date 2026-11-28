@@ -11,6 +11,7 @@ import { buildOpenCodeRunSpec } from '../packages/core/src/agents/impl/openCodeU
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.ts';
 import { VibeAgent } from '../packages/core/src/agents/impl/VibeAgent.ts';
 import { assembleVibeRunSpec } from '../packages/core/src/agents/impl/utils/vibeRunSpec.ts';
+import { buildPiDockerArgs } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.ts';
 import { buildClaudeServiceRunSpec } from '../packages/core/src/claude/claudeServiceRunSpec.ts';
 import { applyAgentRunLaunchWrapper } from '../packages/core/src/claude/docker/repoSetupWrapper.ts';
 import { CloneWorkspaceTransport, defaultCloneWorkspaceTransportDependencies } from '../packages/core/src/git/workspaceCloneTransport.ts';
@@ -52,8 +53,16 @@ const config = (type: AgentType): AgentConfig => ({
 
 const base = { worktreePath: '/tmp/starts-as-root-worktree', githubToken: 'gh-token', issueNumber: 7, taskId: 'repo-7-task-abcdef12' };
 
+/**
+ * Agent types whose task runs are still assembled as raw `docker run` argv instead of an
+ * AgentRunSpec. They run on local Docker only (no runtime seam, so no clone transport) and
+ * are checked below for starting as root and for remote runtimes refusing them.
+ */
+const ARGV_ONLY_AGENT_TYPES = ['pi'] as const satisfies readonly AgentType[];
+type SpecAgentType = Exclude<AgentType, typeof ARGV_ONLY_AGENT_TYPES[number]>;
+
 /** The task (execute) spec each agent type builds; keyed by AgentType so a new agent fails to typecheck and to run here. */
-const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
+const taskSpecs: Record<SpecAgentType, () => AgentRunSpec[]> = {
     claude: () => [buildClaudeRunSpec(config('claude'), 30, base), buildClaudeServiceRunSpec({
         ...base, prompt: 'p', CLAUDE_DOCKER_IMAGE: 'propr/agent', CLAUDE_CONFIG_PATH: join(root, 'claude-config'), CLAUDE_MAX_TURNS: 5, agentAlias: 'claude',
     } as Parameters<typeof buildClaudeServiceRunSpec>[0])],
@@ -66,10 +75,10 @@ const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
 };
 
 test('every agent type has a task spec case', () => {
-    assert.deepEqual(Object.keys(taskSpecs).sort(), [...AGENT_TYPES].sort());
+    assert.deepEqual([...Object.keys(taskSpecs), ...ARGV_ONLY_AGENT_TYPES].sort(), [...AGENT_TYPES].sort());
 });
 
-for (const type of AGENT_TYPES) {
+for (const type of Object.keys(taskSpecs) as SpecAgentType[]) {
     test(`${type}: the task spec starts as root and passes the clone workspace transport's root gate`, async () => {
         for (const spec of taskSpecs[type]()) {
             assert.ok(cloneRunStartsAsRoot(spec.user), `${spec.name} starts as ${spec.user ?? 'the image user'}`);
@@ -96,6 +105,23 @@ test('Vibe: the task spec runs on Fly Machines and Sprites, which only offer the
     }
     assert.equal(spec.user, '0:0');
     assert.ok(spec.repoSetup, 'the task spec carries the setup wrapper that drops the hook to node');
+});
+
+test('pi: the task argv starts as root with CHOWN kept, and the clone-only remote runtimes refuse Pi', () => {
+    const { args } = buildPiDockerArgs({ config: config('pi'), worktreePath: base.worktreePath, modelName: 'anthropic/claude-sonnet-5-5', issueNumber: base.issueNumber, taskId: base.taskId }, base.githubToken);
+    const image = args.indexOf('propr/agent');
+    const user = args.indexOf('--user');
+    assert.ok(user !== -1 && user < image && cloneRunStartsAsRoot(args[user + 1]), `Pi starts as ${user === -1 ? 'the image user' : args[user + 1]}`);
+    assert.ok(!args.slice(0, image).some((arg, index) => arg === '--cap-drop' && /^(ALL|CHOWN)$/.test(args[index + 1])), 'Pi cannot hand stores to the agent user');
+    assert.equal(args[args.indexOf('--entrypoint') + 1], '/bin/bash', 'the task argv carries the setup wrapper that drops the hook to node');
+
+    const spec = new AgentRunSpecBuilder({
+        agentType: 'pi', image: 'propr/agent', name: 'pi-remote', stdin: false, network: agentRunNetwork('bridge'), user: '0:0',
+        workspace: { hostPath: root, containerPath: '/home/node/workspace', readOnly: false },
+    }).command('pi').build();
+    const fly = new FlyMachinesRuntime({} as MachinesApi, { PROPR_FLY_APP: 'agents', PROPR_FLY_API_TOKEN: 'FlyV1 synthetic', PROPR_FLY_IMAGE: 'registry.fly.io/agents@sha256:test' }, async () => []);
+    const sprites = new SpritesRuntime(new FakeSprites(), { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
+    for (const runtime of [fly, sprites]) assert.ok(runtime.unsupportedAgentConfig({ type: 'pi' }, spec), `${runtime.kind} must refuse Pi until it builds an AgentRunSpec`);
 });
 
 test('Vibe analysis keeps the image user in its capability-free, read-only sandbox', () => {
