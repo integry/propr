@@ -23,14 +23,15 @@ describe('wrapDockerRunArgsWithRepoSetup', () => {
 
         const wrapperScript = wrapped[imageIndex + 2];
         assert.match(wrapperScript, /\.propr\/setup\.sh/);
-        assert.match(wrapperScript, /\[ "\$\(id -u\)" = "0" \][\s\S]*su-exec node env HOME=\/home\/node USER=node LOGNAME=node \/bin\/bash/);
+        assert.match(wrapperScript, /\[ "\$\(id -u\)" = "0" \][\s\S]*su-exec node env HOME=\/home\/node USER=node LOGNAME=node PATH="[^"]+" \/bin\/bash/);
         assert.match(wrapperScript, /<\/dev\/null >&2/);
         assert.match(wrapperScript, /ProPR repo setup hook failed with exit code/);
         assert.match(wrapperScript, /PROPR_REPO_SETUP_STRICT/);
         assert.match(wrapperScript, /Continuing so the agent can inspect and repair/);
         assert.match(wrapperScript, /exec "\$entrypoint" "\$@"/);
         assert.ok(wrapped.includes('no-new-privileges'));
-        assert.deepStrictEqual(wrapped.slice(1, 9), [
+        assert.deepStrictEqual(wrapped.slice(1, 10), [
+            '--init',
             '--memory', '6g', '--memory-swap', '6g',
             '--cpus', resolveDefaultAgentCpuLimit(), '--pids-limit', '512'
         ]);

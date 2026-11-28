@@ -16,8 +16,9 @@ export const AGENT_CLI_PACKAGES: Record<AgentType, string> = {
     claude: '@anthropic-ai/claude-code',
     codex: '@openai/codex',
     antigravity: 'https://antigravity.google/cli/install.sh',
-    opencode: 'opencode-ai',
-    vibe: 'mistral-vibe'
+    opencode: '@opencode/cli',
+    vibe: 'mistral-vibe',
+    pi: '@earendil-works/pi-coding-agent'
 } as const;
 
 /**
@@ -29,7 +30,8 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
     codex: ['latest', 'alpha'],
     antigravity: ['latest'],
     opencode: ['latest', 'beta', 'dev'],
-    vibe: ['latest']
+    vibe: ['latest'],
+    pi: ['latest']
 };
 
 /**
@@ -37,11 +39,12 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
  * These are used when cliVersionType is 'default'.
  */
 export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
-    claude: '2.1.329',
+    claude: '2.1.330',
     codex: '0.171.0',
-    antigravity: '1.5.13',
-    opencode: '1.19.6',
-    vibe: '2.25.8'
+    antigravity: '1.5.15',
+    opencode: '2.4.2',
+    vibe: '3.1.5',
+    pi: '1.6.1'
 };
 
 /** The single repository used for every managed agent execution. */
@@ -60,9 +63,14 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'scripts/codex-entrypoint.sh',
     'scripts/antigravity-entrypoint.sh',
     'scripts/opencode-entrypoint.sh',
+    'scripts/opencode-credentials.py',
+    'scripts/privileged-post-task.sh',
+    'scripts/task-file-transfer.py',
     'scripts/opencode-run.sh',
     'scripts/vibe-entrypoint.sh',
     'scripts/vibe-prompt-file-runner.py',
+    'scripts/pi-entrypoint.sh',
+    'scripts/pi-credentials.py',
     'scripts/gh-wrapper.sh',
     'scripts/extension-stdio-bridge.mjs',
     'NOTICE',

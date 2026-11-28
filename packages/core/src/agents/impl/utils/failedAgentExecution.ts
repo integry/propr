@@ -99,6 +99,7 @@ export function failedExecutionResult(
             sessionId: completed.sessionId, conversationId: completed.conversationId,
             conversationLog: completed.conversationLog, tokenUsage: completed.tokenUsage, cost: completed.cost, providerCostUsd: completed.providerCostUsd,
             providerModel: completed.providerModel, prompt: completed.prompt,
+            ...(completed.providerCostUsd !== undefined && { providerCostUsd: completed.providerCostUsd }),
         }),
         executionId: completed?.executionId ?? assignExecutionId({}),
         success: false, error: error.message, executionTimeMs: context.executionTimeMs,
@@ -147,6 +148,7 @@ export function agentResultToMetricsResult(result: AgentExecutionResult): Claude
         tokenUsage: result.tokenUsage,
         ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
         finalResult: result.cost ? { total_cost_usd: result.cost } : null,
+        ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
     };
 }
 

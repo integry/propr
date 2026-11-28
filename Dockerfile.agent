@@ -121,7 +121,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.329
+ARG CLAUDE_CLI_VERSION=2.1.330
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -139,9 +139,12 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=1.19.6
+ARG OPENCODE_CLI_VERSION=2.4.2
 USER root
-RUN npm install -g "opencode-ai@${OPENCODE_CLI_VERSION}" \
+# Series 1 pins remain available for installations that selected an exact version.
+RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
+    && npm install -g --prefix /opt/opencode "$package@${OPENCODE_CLI_VERSION}" \
+    && ln -sf /opt/opencode/bin/opencode /usr/local/bin/opencode \
     && npm cache clean --force \
     && rm -rf /root/.npm \
     && opencode --version \
@@ -154,8 +157,25 @@ RUN npm install -g "opencode-ai@${OPENCODE_CLI_VERSION}" \
     && rm -f /tmp/opencode-help
 
 
+FROM agent-base AS pi-cli
+# Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
+ARG PI_CLI_VERSION=1.6.1
+USER root
+RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
+    && npm cache clean --force \
+    && rm -rf /root/.npm \
+    && export PI_CODING_AGENT_DIR=/tmp/pi-build-agent PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 PI_OFFLINE=1 \
+    && test "$(pi --version)" = "${PI_CLI_VERSION}" \
+    && pi --help > /tmp/pi-help 2>&1 \
+    && for flag in --mode --print --model --thinking --tools --no-builtin-tools --session-dir --no-approve; do \
+        grep -qE "(^|[[:space:],])${flag}([=[:space:],]|\$)" /tmp/pi-help \
+            || { echo "pi --help does not list ${flag}" >&2; exit 1; }; \
+    done \
+    && rm -rf /tmp/pi-help /tmp/pi-build-agent
+
+
 FROM agent-base AS vibe-cli
-ARG VIBE_CLI_VERSION=2.25.8
+ARG VIBE_CLI_VERSION=3.1.5
 # mistral-vibe only publishes cp312 wheels; Debian bookworm's system python3 is 3.11,
 # so have uv fetch a managed interpreter into UV_PYTHON_INSTALL_DIR (/opt/uv/python).
 ARG VIBE_PYTHON_VERSION=3.12
@@ -196,9 +216,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.5.13
-ARG ANTIGRAVITY_CLI_RELEASE_ID=5999302598852608
-ARG ANTIGRAVITY_CLI_SHA512=014b37387703acab1f47cd532c8bb60167a6a3537b0f9891de03f1b1ffa9614307bc83c4b2f7551273b0877d722716b0cd9e26782f6b2a50705db4f05e18c68f
+ARG ANTIGRAVITY_CLI_VERSION=1.5.15
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5514532022517760
+ARG ANTIGRAVITY_CLI_SHA512=af3f0be58b8475940d79f9abea19e762ecc3d265ea9f56cff8dd805e27ba299b44a305a79504a7ffe6ebdfa29a294c56edc4caed1875990bfaf2fef1508ec8b0
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -235,11 +255,11 @@ FROM agent-base AS agent-image-build
 USER root
 COPY --from=claude-cli /usr/local/lib/node_modules/@anthropic-ai /usr/local/lib/node_modules/@anthropic-ai
 COPY --from=codex-cli /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
-COPY --from=opencode-cli /usr/local/lib/node_modules/opencode-ai /usr/local/lib/node_modules/opencode-ai
+COPY --from=opencode-cli /opt/opencode /opt/opencode
+COPY --from=pi-cli /usr/local/lib/node_modules/@earendil-works /usr/local/lib/node_modules/@earendil-works
 COPY --from=agent-tank-cli /usr/local/lib/node_modules/agent-tank /usr/local/lib/node_modules/agent-tank
 COPY --from=vibe-cli /usr/local/bin/uv /usr/local/bin/uv
 COPY --from=vibe-cli /usr/local/bin/uvx /usr/local/bin/uvx
-COPY --from=vibe-cli /usr/local/bin/vibe /usr/local/bin/vibe
 COPY --from=vibe-cli /usr/local/bin/vibe-acp /usr/local/bin/vibe-acp
 COPY --from=vibe-cli /opt/uv /opt/uv
 COPY --from=antigravity-cli --chown=node:node /home/node/.local /home/node/.local
@@ -250,7 +270,12 @@ ENV UV_TOOL_DIR=/opt/uv/tools \
     PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 
-COPY --chown=node:node \
+# Root-owned: entrypoints start as root and keep running as root after the
+# task (as node) returns. bash reads a script while it runs it, so a
+# node-writable entrypoint would let the task rewrite those later root steps.
+# The post-task helper they source (scripts/privileged-post-task.sh) lives in
+# root-owned /opt/propr for the same reason.
+COPY \
     scripts/agent-entrypoint.sh \
     scripts/agent-tank-runtime.mjs \
     scripts/claude-entrypoint.sh \
@@ -259,7 +284,12 @@ COPY --chown=node:node \
     scripts/opencode-entrypoint.sh \
     scripts/vibe-entrypoint.sh \
     /home/node/
+COPY --chmod=0755 scripts/pi-entrypoint.sh /opt/propr/pi-entrypoint.sh
 COPY scripts/extension-stdio-bridge.mjs /opt/propr/extension-stdio-bridge.mjs
+COPY scripts/opencode-credentials.py /opt/propr/opencode-credentials.py
+COPY scripts/pi-credentials.py /opt/propr/pi-credentials.py
+COPY scripts/privileged-post-task.sh /opt/propr/privileged-post-task.sh
+COPY scripts/task-file-transfer.py /opt/propr/task-file-transfer.py
 COPY --chown=node:node scripts/opencode-run.sh /usr/local/bin/opencode-run
 COPY --chown=node:node scripts/vibe-prompt-file-runner.py /usr/local/bin/propr-vibe-prompt-file
 RUN set -eu; \
@@ -271,7 +301,11 @@ RUN set -eu; \
     }; \
     link_npm_bin @anthropic-ai/claude-code claude \
     && link_npm_bin @openai/codex codex \
-    && link_npm_bin opencode-ai opencode \
+    && ln -sf /opt/opencode/bin/opencode /usr/local/bin/opencode \
+    && link_npm_bin @earendil-works/pi-coding-agent pi \
+    && ln -s /opt/propr/pi-entrypoint.sh /home/node/pi-entrypoint.sh \
+    && chmod 0700 /root \
+    && ln -s /opt/uv/tools/mistral-vibe/bin/vibe /usr/local/bin/vibe \
     && link_npm_bin agent-tank agent-tank \
     && ln -sf /home/node/.local/bin/agy /usr/local/bin/agy \
     && chmod +x \
@@ -287,6 +321,8 @@ RUN set -eu; \
     && codex --version \
     && opencode --version \
     && vibe --version \
+    && PI_CODING_AGENT_DIR=/tmp/pi-build-agent PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 PI_OFFLINE=1 pi --version \
+    && rm -rf /tmp/pi-build-agent \
     && agy --version \
     && agent-tank --version
 
@@ -309,11 +345,12 @@ WORKDIR /home/node/workspace
 FROM --platform=${AGENT_PLATFORM} scratch AS final
 ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.329
+ARG CLAUDE_CLI_VERSION=2.1.330
 ARG CODEX_CLI_VERSION=0.171.0
-ARG ANTIGRAVITY_CLI_VERSION=1.5.13
-ARG OPENCODE_CLI_VERSION=1.19.6
-ARG VIBE_CLI_VERSION=2.25.8
+ARG ANTIGRAVITY_CLI_VERSION=1.5.15
+ARG OPENCODE_CLI_VERSION=2.4.2
+ARG VIBE_CLI_VERSION=3.1.5
+ARG PI_CLI_VERSION=1.6.1
 ARG AGENT_TANK_CLI_VERSION=0.10.0
 
 LABEL dev.propr.agent-bundle="true" \
@@ -322,6 +359,7 @@ LABEL dev.propr.agent-bundle="true" \
       dev.propr.agent.antigravity.version="${ANTIGRAVITY_CLI_VERSION}" \
       dev.propr.agent.opencode.version="${OPENCODE_CLI_VERSION}" \
       dev.propr.agent.vibe.version="${VIBE_CLI_VERSION}" \
+      dev.propr.agent.pi.version="${PI_CLI_VERSION}" \
       dev.propr.agent-tank.version="${AGENT_TANK_CLI_VERSION}"
 
 COPY --from=agent-image-build / /

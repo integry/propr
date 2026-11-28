@@ -71,7 +71,7 @@ test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () 
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.maxTokens, 1000000);
     // Opus 5.5 shipped in Claude Code 2.1.280, so the pinned CLI must support it
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.minAgentVersion, '2.1.280');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.329');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.330');
     assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, AGENT_DEFAULT_VERSIONS.claude);
 });
 
@@ -275,7 +275,7 @@ test('Gemini 4 Argon is one namespaced Antigravity model with 1M limits', () => 
     assert.strictEqual(model?.shortAlias, 'argon');
     assert.strictEqual(model?.openRouterId, 'google/gemini-4-argon');
     assert.strictEqual(model?.minAgentVersion, '1.4.0');
-    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, '1.5.13');
+    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, '1.5.15');
     assert.strictEqual(model?.contextWindow, '1M');
     assert.strictEqual(model?.maxTokens, 1_000_000);
     assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
@@ -417,8 +417,8 @@ test('Vibe GLM models share defaults, names, labels, limits, and runtime version
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '2.25.8');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '2.25.8');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.1.5');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.1.5');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {

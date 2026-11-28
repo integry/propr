@@ -31,7 +31,7 @@ https://pkgs.alpinelinux.org/packages
 
 ---
 
-## @anthropic-ai/claude-code@2.1.329
+## @anthropic-ai/claude-code@2.1.330
 
 ```
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
@@ -61,16 +61,22 @@ Licensed under Google Terms of Service for Google Products and Antigravity
 supplemental terms.
 Source: https://codeassist.google/
 
-## opencode-ai (installed in propr/agent image)
+## @opencode/cli (installed in propr/agent image)
 
 Licensed under the MIT License (verified from the published npm package metadata).
-Source: https://github.com/sst/opencode
+Source: https://github.com/anomalyco/opencode
 
 
 ## mistral-vibe (installed in propr/agent image)
 
 Licensed under the Apache License, Version 2.0.
 Source: https://github.com/mistralai/mistral-vibe
+
+## @earendil-works/pi-coding-agent (installed in propr/agent image)
+
+Licensed under the MIT License (verified from the published npm package
+metadata of the package and its @earendil-works dependencies).
+Source: https://github.com/earendil-works/pi
 
 ---
 
@@ -306,9 +312,9 @@ below is bundled in the propr/app image under the stated license.
 
 ```
 "module name","license","repository"
-"@anthropic-ai/claude-code-linux-x64-musl@2.1.329","Custom: https://www.npmjs.com/package/",""
-"@anthropic-ai/claude-code-linux-x64@2.1.329","Custom: https://www.npmjs.com/package/",""
-"@anthropic-ai/claude-code@2.1.329","Custom: https://img.shields.io/badge/Node.js-22",""
+"@anthropic-ai/claude-code-linux-x64-musl@2.1.330","Custom: https://www.npmjs.com/package/",""
+"@anthropic-ai/claude-code-linux-x64@2.1.330","Custom: https://www.npmjs.com/package/",""
+"@anthropic-ai/claude-code@2.1.330","Custom: https://img.shields.io/badge/Node.js-22",""
 "@anthropic-ai/sdk@0.71.2","MIT","https://github.com/anthropics/anthropic-sdk-typescript"
 "@babel/runtime@7.28.4","MIT","https://github.com/babel/babel"
 "@dnd-kit/accessibility@3.1.1","MIT","https://github.com/clauderic/dnd-kit"
