@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Pi model discovery from the agent's own credentials** (#3869): the Pi
+  agent dialog has a **Discover models** action that runs `pi --list-models`
+  in the agent image with the agent's credentials (no network, credential dir
+  mounted read-only, no OAuth write-back, Pi running as `node`) and lists the
+  models it can use, grouped by provider with a search filter. Adding one
+  stores it as `pi-<provider>/<model>` with the dynamic `llm-<alias>~<model>`
+  label and Pi's context window; catalog models whose provider has no
+  credentials are marked "needs login". `GET /api/agents/:agentId/discovered-models`
+  (cached per agent and credential state for 5 minutes),
+  `POST /api/agents/:agentId/discovered-models/refresh` and the
+  `discover_agent_models` MCP tool return the same result.
+
 - **Pi coding agent setup and operations**: Pi (`pi`) can now be configured
   everywhere the other agents are. The agent dialog offers an existing host
   dir (`~/.pi/agent`), a ProPR-managed login, or provider API keys in env vars.

@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { PI_PROVIDERS } from '@propr/shared';
 import { buildPiModelId, describePiModel, piApiKeyEnvNames } from './piAgentFieldsUtils';
+import PiModelDiscovery from './PiModelDiscovery';
+import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 
 interface PiAgentFieldsProps {
   supportedModels: string[];
@@ -12,6 +14,10 @@ interface PiAgentFieldsProps {
   apiKeyError?: string;
   onEnvVarChange: (name: string, value: string) => void;
   onAddModel: (modelId: string) => void;
+  /** The saved agent's id; model discovery needs its stored credentials. */
+  agentId?: string;
+  discovery?: PiModelDiscoveryResult | null;
+  onDiscovery?: (result: PiModelDiscoveryResult) => void;
 }
 
 const inputClass = 'w-full rounded-md border border-gray-300 bg-gray-50 px-3 py-1.5 font-mono text-sm text-gray-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500';
@@ -49,6 +55,7 @@ function ApiKeyInput({ name, value, onChange }: { name: string; value: string; o
 
 const PiAgentFields: React.FC<PiAgentFieldsProps> = ({
   supportedModels, defaultModel, envVars, showApiKeys, apiKeyError, onEnvVarChange, onAddModel,
+  agentId, discovery = null, onDiscovery,
 }) => {
   const [provider, setProvider] = useState(PI_PROVIDERS[0].id);
   const [model, setModel] = useState('');
@@ -81,6 +88,16 @@ const PiAgentFields: React.FC<PiAgentFieldsProps> = ({
             Keys are passed to Pi as environment variables, one per provider.
           </p>
         </div>
+      )}
+
+      {onDiscovery && (
+        <PiModelDiscovery
+          agentId={agentId}
+          supportedModels={supportedModels}
+          result={discovery}
+          onResult={onDiscovery}
+          onAddModel={id => { if (!supportedModels.includes(id)) onAddModel(id); }}
+        />
       )}
 
       <div>

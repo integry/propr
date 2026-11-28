@@ -19,6 +19,7 @@ import {
 import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
+import { registerPiModelDiscoveryRoutes } from './piModelDiscoveryRoutes.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -123,7 +124,7 @@ async function discoverOpenCodeModels(agentId?: string): Promise<string[]> {
     .map(toProprOpenCodeExternalModelId);
 }
 
-async function hasLocalDockerImage(image: string): Promise<boolean> {
+export async function hasLocalDockerImage(image: string): Promise<boolean> {
   try {
     const { stdout } = await execFileAsync('docker', ['image', 'inspect', image], { timeout: 10000, maxBuffer: 1024 * 1024 });
     return stdout.trim().length > 0;
@@ -262,6 +263,8 @@ export function createAgentRoutes() {
       res.status(500).json({ error: 'Could not check agent health' });
     }
   });
+
+  registerPiModelDiscoveryRoutes(router);
 
   router.get('/opencode/models', requireManageAgents, refuseDemoViewer, async (req: Request, res: Response): Promise<void> => {
     try {
