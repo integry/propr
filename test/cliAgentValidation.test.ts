@@ -606,7 +606,25 @@ test("a configured Pi agent's image check runs through the stack's health check,
     const [notReady] = await validateAgents(fakeOrchestrator(), cfg, { agents: ["pi"], skipHost: true, loadPiAgents: async () => [agent], checkPiAgentHealth: failing });
     assert.equal(notReady.image.status, "fail");
     assert.equal(notReady.image.detail, "openrouter credentials not_ready (credentials_not_configured): Pi has no credentials for openrouter.");
-    assert.match(notReady.image.fix ?? "", /propr agent login pi --provider openrouter.*API key in the agent's environment variables/);
+    // The agent's store is its managed dir, which `propr agent login pi`
+    // (writing HOST_PI_DIR) would not repair: the fix is its Settings login.
+    assert.match(notReady.image.fix ?? "", /Sign in to openrouter again with the agent's own login in Settings → Agents \(agent agent-or\).*API key in the agent's environment variables/);
+    assert.doesNotMatch(notReady.image.fix ?? "", /propr agent login/);
+
+    // An agent that uses the host Pi dir itself is repaired by the CLI login.
+    const hostAgentDir = join(root, "host-agent-pi");
+    mkdirSync(hostAgentDir);
+    const hostAgent = { ...agent, id: "agent-host", configPath: hostAgentDir };
+    const [hostNotReady] = await validateAgents(fakeOrchestrator(), fakeConfig({ hostPiDir: hostAgentDir, managedCredentialsDir: managedRoot }), {
+      agents: ["pi"], skipHost: true, loadPiAgents: async () => [hostAgent], checkPiAgentHealth: failing,
+    });
+    assert.match(hostNotReady.image.fix ?? "", /propr agent login pi --provider openrouter.*API key in the agent's environment variables/);
+
+    // Without the stack's health check, the local image check of the managed store gives the same Settings fix.
+    const [localManaged] = await validateAgents(fakeOrchestrator(), cfg, { agents: ["pi"], skipHost: true, loadPiAgents: async () => [agent] });
+    assert.equal(localManaged.image.status, "fail");
+    assert.match(localManaged.image.fix ?? "", /Settings → Agents \(agent agent-or\)/);
+    assert.doesNotMatch(localManaged.image.fix ?? "", /propr agent login/);
 
     // --provider is a standalone host-directory check: it still mounts the dir locally.
     writeFileSync(logFile, "");

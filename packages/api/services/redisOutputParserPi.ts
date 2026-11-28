@@ -1,4 +1,5 @@
 import type { ConversationEvent } from '@propr/shared';
+import { readablePiToolName } from '@propr/core';
 
 /**
  * Live projection of `pi --mode json` output (see Pi's docs/json.md). Records
@@ -238,7 +239,9 @@ function piToolKey(type: 'tool_use' | 'tool_result', toolCallId: string): string
 function rememberToolCall(state: PiParseState, id: string, name: unknown, input: unknown): void {
   const known = state.pi.toolCalls.get(id) ?? {};
   state.pi.toolCalls.set(id, {
-    name: known.name ?? (typeof name === 'string' && name ? name : undefined),
+    // The stored parser's naming (`<server>/<tool>` for an MCP tool), so a
+    // call reads the same live and once the task's output is stored.
+    name: known.name ?? readablePiToolName(typeof name === 'string' && name ? name : undefined),
     input: known.input ?? toolInput(input),
   });
 }

@@ -355,8 +355,12 @@ export {
 
 export {
   describePiAuthStoreRefusal,
+  interpretPiAuthCheckResult,
+  parsePiAuthCheckResult,
   parsePiAuthStoreRefusal,
   piAuthStoreRefusalReason,
+  type PiAuthCheckResult,
+  type PiAuthCheckStatus,
   type PiAuthStoreRefusal,
 } from './piAuthStore.js';
 

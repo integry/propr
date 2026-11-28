@@ -11,10 +11,11 @@ import { randomUUID } from 'crypto';
 export const PI_CONTAINER_GOAL_SESSION_DIR = '/home/node/.propr-pi-goal-session';
 /**
  * The mounted directory stays owned by the worker (whatever its UID); nothing
- * chowns it. When the worker is not the container's node user, pi-entrypoint.sh
- * opens it to node for the run (mode 0770 when its group is one of node's
- * groups, else 0707) and returns it to 0700 afterwards. A run killed before
- * that leaves it 0770 or 0707, which {@link preparePiGoalSession}
+ * changes its owner. When the worker is not the container's node user,
+ * pi-entrypoint.sh opens it to node for the run through the group bits only
+ * (mode 0770, first setting node's group when the directory's group is not one
+ * of node's groups) and returns it to 0700 and its group afterwards. A run
+ * killed before that leaves it 0770, which {@link preparePiGoalSession}
  * restores to 0700 as its owner before listing it. The session files in it are
  * owned by node and owner-only, so the worker lists and deletes them but never
  * reads them.

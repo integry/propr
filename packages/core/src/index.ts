@@ -516,6 +516,7 @@ export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } 
 export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
 export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';
 export { buildPiExecutionResult } from './agents/impl/utils/piExecutionResult.js';
+export { readablePiToolName } from './agents/impl/utils/piOutputParser.js';
 export { toPiCliModel, toProprPiModelId, isPiModelId } from './agents/impl/piModelIds.js';
 export type {
     Agent,

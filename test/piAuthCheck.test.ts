@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
-import { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput, runPiAuthCheck } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
+import { interpretPiAuthCheckResult, parsePiAuthCheckResult } from '@propr/shared';
+import { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput, runPiAuthCheck, withPiAuthStoreRefusal } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 
@@ -55,6 +56,22 @@ describe('parsePiAuthCheckOutput', () => {
     test('ignores provider-supplied strings that are not plain codes', () => {
         const result = parsePiAuthCheckOutput('{"status":"invalid","provider":"anthropic","reason":"<script>"}', 2, 'anthropic');
         assert.equal(result.reason, undefined);
+    });
+
+    test('the health check reads colour-decorated output through the contract the CLI uses', () => {
+        // A TTY-style run: colour codes around the result line and the refusal marker.
+        const stdout = 'Pi CLI version: 1.6.1\n\x1b[32m{"status":"not_ready","provider":"anthropic","reason":"credentials_not_configured"}\x1b[0m\n';
+        const stderr = '\x1b[33mWarning: not importing Pi auth.json\x1b[0m\n\x1b[2mPROPR_PI_AUTH_STORE_REFUSED=invalid\x1b[0m\n';
+        assert.deepEqual(parsePiAuthCheckResult(stdout), { status: 'not_ready', provider: 'anthropic', reason: 'credentials_not_configured' });
+        const result = withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, 1, 'anthropic'), stderr);
+        assert.equal(result.status, 'invalid');
+        assert.equal(result.reason, 'auth_store_invalid');
+        assert.match(result.message ?? '', /is not a valid JSON object/);
+        // The shared interpretation both entry points use: refusal only when nothing else made the provider ready.
+        assert.deepEqual(interpretPiAuthCheckResult({ status: 'not_ready', provider: 'anthropic' }, stderr), { status: 'invalid', provider: 'anthropic', reason: 'auth_store_invalid', refusal: 'invalid' });
+        assert.deepEqual(interpretPiAuthCheckResult({ status: 'ready', provider: 'anthropic' }, stderr), { status: 'ready', provider: 'anthropic' });
+        assert.deepEqual(interpretPiAuthCheckResult({ status: 'not_ready', reason: 'provider_not_found' }, stderr), { status: 'not_ready', reason: 'provider_not_found' });
+        assert.deepEqual(interpretPiAuthCheckResult({ status: 'not_ready', provider: 'anthropic' }, 'no marker\n'), { status: 'not_ready', provider: 'anthropic' });
     });
 });
 

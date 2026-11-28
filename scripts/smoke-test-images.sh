@@ -379,8 +379,10 @@ echo "✓ pi --version runs through the agent entrypoint"
 # Exercise the real source bind mount with a private UID 1001 store and with a
 # UID 1000 store that would be writable by the task without the root-only parent.
 # The worker that owns the goal store is the same user: node itself, a worker
-# with its own group, and a worker 1001:1000 that shares node's group (the
-# kernel then applies the group bits to node, never the other bits).
+# with its own group (the store gets node's group for the run), and a worker
+# 1001:1000 that shares node's group. Either way node uses it through the group
+# bits, never the other bits. The task keeps its normal umask, so the files and
+# directories it creates in the worktree stay readable by that worker.
 for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
   pi_source_uid="${pi_source_owner%%:*}"
   pi_source_gid="${pi_source_owner##*:}"
@@ -404,7 +406,10 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
     # other than node gets it opened to node for the run only, never chowned.
     mkdir -m 0755 /tmp/goal-sessions
     chown "$1:$2" /tmp/goal-sessions
-    if [ "$1" = 1000 ]; then goal_mode=700; elif [ "$2" = 1000 ]; then goal_mode=770; else goal_mode=707; fi
+    if [ "$1" = 1000 ]; then goal_access="$1:$2:700"; else goal_access="$1:1000:770"; fi
+    # The worktree of the worker, writable by the task.
+    mkdir -m 0777 /tmp/worktree
+    chown "$1:$2" /tmp/worktree
     # A session file an older run left with ordinary output-file modes.
     printf %s {} > /tmp/goal-sessions/old-session.jsonl
     chown 1000:1000 /tmp/goal-sessions/old-session.jsonl
@@ -420,14 +425,18 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
       ! touch /root/propr-pi-source/planted 2>/dev/null
       ! ls -d /root/propr-pi-source/* >/dev/null 2>&1
       test ! -e /proc/self/fd/9
-      test \"\$(stat -c %a /tmp/goal-sessions)\" = $goal_mode
+      # Owner and group only: nobody else can traverse the store during the run.
+      test \"\$(stat -c %u:%g:%a /tmp/goal-sessions)\" = $goal_access
       # node can create and reopen a session in the store of the worker.
       test -w /tmp/goal-sessions -a -x /tmp/goal-sessions
       test \"\$(stat -c %a /tmp/goal-sessions/old-session.jsonl)\" = 600
-      test \"\$(umask)\" = 0077
       printf %s {} > /tmp/goal-sessions/session.jsonl
       cat /tmp/goal-sessions/session.jsonl >/dev/null
-      test \"\$(stat -c %a /tmp/goal-sessions/session.jsonl)\" = 600
+      # Repository outputs keep the normal modes of the task umask.
+      test \"\$(umask)\" = 0022
+      mkdir /tmp/worktree/new-dir
+      printf %s output > /tmp/worktree/new-dir/nested.txt
+      printf %s output > /tmp/worktree/new-file.txt
       cat /tmp/propr-pi-refreshed.json > \"\$PI_CODING_AGENT_DIR/auth.json\"
       # /home/node is node-owned: replace its bin dir wholesale with fakes
       # (last, so the task itself still runs the real tools).
@@ -444,6 +453,11 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
     test "$(stat -c "%u:%g:%a" /tmp/goal-sessions/session.jsonl)" = "1000:1000:600"
     test "$(stat -c "%u:%g:%a" /tmp/goal-sessions/old-session.jsonl)" = "1000:1000:600"
     test "$(stat -c "%u:%g:%a" /tmp/goal-sessions)" = "$1:$2:700"
+    # The worker reads and traverses what the task created in its worktree.
+    test "$(stat -c "%a" /tmp/worktree/new-file.txt /tmp/worktree/new-dir /tmp/worktree/new-dir/nested.txt | tr "\n" " ")" = "644 755 644 "
+    test "$(/usr/local/bin/su-exec "$1:$2" cat /tmp/worktree/new-file.txt)" = output
+    test "$(/usr/local/bin/su-exec "$1:$2" cat /tmp/worktree/new-dir/nested.txt)" = output
+    /usr/local/bin/su-exec "$1:$2" ls /tmp/worktree/new-dir >/dev/null
     grep -q "\"refresh\": \"new-r\"" /root/propr-pi-source/auth.json
     test "$(stat -c "%u:%g:%a" /root/propr-pi-source/auth.json)" = "$1:1002:600"
     test "$(stat -c "%u:%g:%a" /root/propr-pi-source)" = "$1:$2:700"
@@ -459,7 +473,49 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
     exit 1
   fi
 done
-echo "✓ Pi isolates 1000:1000, 1001:1001 and 1001:1000 credential sources from the task, ignores a task-replaced /home/node/bin after the run, writes back refreshes keeping owner and mode, opens each worker's goal store to node and keeps goal session files owner-only from creation"
+echo "✓ Pi isolates 1000:1000, 1001:1001 and 1001:1000 credential sources from the task, ignores a task-replaced /home/node/bin after the run, writes back refreshes keeping owner and mode, opens each worker's goal store to node through owner or group bits only, keeps goal session files owner-only and leaves worktree outputs readable by the worker"
+
+# Repository setup runs as node before the entrypoint and may leave a process
+# behind. One that swaps the disposable agent dir for a symlink to the
+# protected source, whenever it can, must never make a root step reach the
+# source: the host auth.json survives unchanged.
+pi_source="$DATA_DIR/pi-source-swap"
+mkdir -p "$pi_source"
+docker run --rm --network none --user 0:0 -v "$pi_source:/source:rw" --entrypoint sh "$AGENT_TAG" -ec '
+  printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":1}}" > /source/auth.json
+  chown -R 1001:1001 /source
+  chmod 700 /source
+  chmod 600 /source/auth.json
+'
+if ! docker run --rm --network none --user 0:0 --security-opt no-new-privileges \
+  -v "$pi_source:/root/propr-pi-source:rw" \
+  --entrypoint sh "$AGENT_TAG" -ec '
+  before="$(sha256sum /root/propr-pi-source/auth.json)"
+  /usr/local/bin/su-exec node sh -c "
+    end=\$((\$(date +%s) + 30))
+    while [ ! -e /tmp/propr-pi-swap-stop ] && [ \$(date +%s) -lt \$end ]; do
+      if [ -d /tmp/propr-pi-home/agent ] && [ ! -L /tmp/propr-pi-home/agent ] \
+        && mv /tmp/propr-pi-home/agent /tmp/propr-pi-home/agent.moved 2>/dev/null; then
+        ln -s /root/propr-pi-source /tmp/propr-pi-home/agent && echo swapped >> /tmp/propr-pi-swapped
+      fi
+    done
+  " &
+  swapper=$!
+  status=0
+  /opt/propr/pi-entrypoint.sh sh -ec "test \"\$(id -u)\" = 1000; sleep 2" || status=$?
+  touch /tmp/propr-pi-swap-stop
+  wait "$swapper" || true
+  echo "entrypoint status $status" >&2
+  test -s /tmp/propr-pi-swapped
+  test "$(sha256sum /root/propr-pi-source/auth.json)" = "$before"
+  test "$(stat -c "%u:%g:%a" /root/propr-pi-source/auth.json)" = "1001:1001:600"
+  test "$(ls -A /root/propr-pi-source)" = auth.json
+' 2>"$DATA_DIR/pi-entrypoint-swap.log"; then
+  echo "✗ A node process swapping the disposable Pi agent dir reached the protected credential source"
+  cat "$DATA_DIR/pi-entrypoint-swap.log"
+  exit 1
+fi
+echo "✓ a node process left by repository setup cannot redirect the entrypoint's root steps into the Pi credential source"
 
 # ProPR starts OpenCode task containers as root (--user 0:0) with disposable
 # state and a mounted host data directory. Everything the entrypoint runs

@@ -25,7 +25,7 @@ import { localSetupSearchPath } from "../utils/localSetupPlatform.js";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   AGENT_DEFAULTS,
   AGENT_LOGIN_DESCRIPTORS,
@@ -39,13 +39,13 @@ import {
   getPiLoginProviders,
   describePiAuthStoreRefusal,
   isValidAgentLoginProvider,
-  parsePiAuthStoreRefusal,
-  piAuthStoreRefusalReason,
+  interpretPiAuthCheckResult,
+  parsePiAuthCheckResult,
   type AgentLoginOptions,
 } from "@propr/shared";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import type { CheckResult, CheckStatus } from "./checkCommands.js";
-import { runConfiguredPiAgentCheck, type PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
+import { piCredentialRecoveryHint, runConfiguredPiAgentCheck, type PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
 
 const VALIDATION_PROMPT = "Respond in 3 words: which model are you?";
 const VALIDATION_TIMEOUT_MS = 120_000;
@@ -332,38 +332,26 @@ export async function checkStackAgentHealth(
 }
 
 /**
- * Reads `pi auth check --json`: its last result line (`{"status":"ready"|…}`).
- * Pi's exit codes overlap the entrypoint's own `set -e` failures, so a run
- * without that line is a failure whatever its exit code.
+ * Reads `pi auth check --json` through the shared result contract (the same
+ * one the stack's health check uses, `parsePiAuthCheckResult` and
+ * `interpretPiAuthCheckResult` in @propr/shared). Pi's exit codes overlap the
+ * entrypoint's own `set -e` failures, so a run without its result line is a
+ * failure whatever its exit code.
  */
 function evaluatePiAuthCheck(run: ExecResult, { piProvider }: { piProvider: string }): { ok: boolean; detail: string } {
-  let result: { status?: unknown; provider?: unknown; reason?: unknown } | undefined;
-  for (const line of run.stdout.replace(ANSI_RE, "").split(/\r?\n/).reverse()) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    try {
-      const value = JSON.parse(trimmed) as typeof result;
-      if (value && typeof value === "object" && ["ready", "not_ready", "invalid"].includes(value.status as string)) {
-        result = value;
-        break;
-      }
-    } catch { /* not the result line */ }
-  }
-  if (!result) {
+  const parsed = parsePiAuthCheckResult(run.stdout);
+  if (!parsed) {
     const ev = evaluateRun(run);
     return { ok: false, detail: ev.ok ? "pi auth check printed no result" : ev.detail };
   }
-  const id = (value: unknown) => (typeof value === "string" && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : undefined);
-  const provider = id(result.provider) ?? piProvider;
-  const reason = id(result.reason);
-  // A store the entrypoint refused is damaged, not missing (see withPiAuthStoreRefusal in core).
-  const refusal = parsePiAuthStoreRefusal(run.stderr.replace(ANSI_RE, ""));
-  if (refusal && result.status !== "ready" && reason !== "provider_not_found") {
-    return { ok: false, detail: `${provider} credentials invalid (${piAuthStoreRefusalReason(refusal)}): ${describePiAuthStoreRefusal(refusal, provider)}` };
+  const provider = parsed.provider ?? piProvider;
+  const result = interpretPiAuthCheckResult({ ...parsed, provider }, run.stderr);
+  if (result.refusal) {
+    return { ok: false, detail: `${provider} credentials invalid (${result.reason}): ${describePiAuthStoreRefusal(result.refusal, provider)}` };
   }
   return {
     ok: result.status === "ready",
-    detail: `${provider} credentials ${result.status}${reason ? ` (${reason})` : ""}`,
+    detail: `${provider} credentials ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
   };
 }
 
@@ -809,6 +797,10 @@ export async function validateAgents(
       piAgentId = piAgent?.id;
     }
   }
+  // `propr agent login pi` writes the host Pi dir; it repairs the checked
+  // store only when that is the store (a managed agent dir is not).
+  const piLoginDir = cfg.hostPiDir ?? join(home, ".pi", "agent");
+  const piHostLoginTargetsStore = piStore !== undefined && resolve(piStore) === resolve(piLoginDir);
   options.signal?.throwIfAborted();
 
   const tmp = mkdtempSync(join(tmpdir(), "propr-validate-"));
@@ -878,7 +870,9 @@ export async function validateAgents(
       signal: options.signal,
     });
     const ev = (d.evaluate ?? evaluateRun)(run, { piProvider });
-    const loginHint = d.loginArgs ? ` Re-authenticate with: propr agent login ${d.type}${d.providerLogin ? ` --provider ${piProvider}` : ""}.` : "";
+    const loginHint = d.type === "pi"
+      ? ` ${piCredentialRecoveryHint(piProvider, piAgentId, piHostLoginTargetsStore)}`
+      : d.loginArgs ? ` Re-authenticate with: propr agent login ${d.type}.` : "";
     const loginFailure = d.type === "antigravity" && !ev.ok
       ? antigravityLoginFailureReason(`${run.stdout}\n${run.stderr}`, { keyringMarkerDetected: antigravityKeyringLogin })
       : undefined;
@@ -916,7 +910,7 @@ export async function validateAgents(
         // A configured Pi agent is checked by the stack with its tasks' credentials;
         // a standalone host-directory check (or --provider) mounts the dir here.
         const imageCheck = d.type === "pi" && piAgentId && options.checkPiAgentHealth
-          ? runConfiguredPiAgentCheck(options.checkPiAgentHealth, piAgentId, piProvider, options.signal)
+          ? runConfiguredPiAgentCheck(options.checkPiAgentHealth, piAgentId, piProvider, options.signal, piHostLoginTargetsStore)
           : runImage(d, image, hostDir);
         const imageP = imageCheck.then((i) => {
           options.onUpdate?.(d.type, { field: "image", cell: i });

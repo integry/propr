@@ -761,6 +761,16 @@ exit "\${PROPR_TEST_EXIT:-0}"
         }
     }
 
+    /** Runs `body` with this process's umask (which children inherit) set to `mask`. */
+    function withUmask<T>(mask: number, body: () => T): T {
+        const previous = process.umask(mask);
+        try {
+            return body();
+        } finally {
+            process.umask(previous);
+        }
+    }
+
     const reportOf = (file: string) => Object.fromEntries(fs.readFileSync(file, 'utf8').trim().split('\n').map(line => {
         const index = line.indexOf('=');
         return [line.slice(0, index), line.slice(index + 1)];
@@ -838,6 +848,52 @@ exit "\${PROPR_TEST_EXIT:-0}"
             assert.doesNotMatch(result.stderr, /Pi credentials imported/);
             assert.doesNotMatch(reportOf(dirs.report).files, /auth\.json/, 'Pi never sees an unsyncable copy');
             assert.deepEqual(fs.readFileSync(hostFile), before);
+        });
+    });
+
+    test('records the baseline and discards a copy without one before the disposable home is handed to node', () => {
+        // Repository setup runs as node before the entrypoint and can leave a
+        // process that swaps the agent dir for a link to the protected source.
+        // Every root step naming a path in the home must therefore finish while
+        // root still owns it, and none may follow once node does.
+        const script = fs.readFileSync(entrypoint, 'utf8');
+        const prepare = script.slice(script.indexOf('prepare_runtime_home() {'), script.indexOf('\n}\n', script.indexOf('prepare_runtime_home() {')));
+        const seedAt = prepare.indexOf('record_seeded_auth');
+        const handoffAt = prepare.indexOf('/bin/chown -hR -- node:node "$pi_agent_dir"');
+        assert.ok(seedAt >= 0 && handoffAt > seedAt, 'the baseline is recorded before the handoff');
+        assert.ok(prepare.indexOf('/bin/chown -h -- node:node "$pi_runtime_home"') > handoffAt, 'the home itself is handed over last');
+        const record = script.slice(script.indexOf('record_seeded_auth() {'), script.indexOf('\n}\n', script.indexOf('record_seeded_auth() {')));
+        assert.match(record, /\/usr\/bin\/env -i PATH="\$POST_TASK_PATH" \/usr\/bin\/python3 -I -B "\$pi_credentials_helper" seed "\$pi_agent_dir\/auth\.json" -/);
+        assert.match(record, /\/bin\/rm -f -- "\$pi_agent_dir\/auth\.json"/);
+        assert.equal((script.match(/\/bin\/rm -f -- "\$pi_agent_dir\/auth\.json"/g) ?? []).length, 1, 'no other root removal in the agent dir');
+        // Between the handoff and the task, no root step names a path in the home.
+        const main = script.slice(script.indexOf('\nprepare_runtime_home\nprepare_goal_sessions\n'), script.indexOf('# ---- Post-task privileged steps'));
+        assert.deepEqual(main.split('\n').filter(line => !line.trim().startsWith('#') && /\$(pi_agent_dir|pi_runtime_home)\b/.test(line)), []);
+        // As root only the standard home, which root creates fresh in sticky /tmp.
+        assert.match(script, /if \[ "\$EUID" = "0" \] && \[ "\$\{PROPR_PI_LOGIN:-\}" != "1" \] && \[ "\$pi_runtime_home" != \/tmp\/propr-pi-home \]; then\n[^\n]*\n\s+exit 64/);
+        assert.match(prepare, /if is_root; then\n\s+if ! \/bin\/mkdir -m 0700 -- "\$pi_runtime_home"; then/);
+    });
+
+    test('an imported auth.json whose baseline cannot be recorded is discarded from the run copy, never from the host', () => {
+        withEntrypoint((env, dirs) => {
+            // The pre-run baseline read fails (as it would for a copy that has
+            // become unreadable); the post-run read is the real helper.
+            const wrapper = path.join(dirs.runtime, '..', 'failing-seed.py');
+            fs.writeFileSync(wrapper, `import runpy, sys
+if sys.argv[1:2] == ["seed"] and not __import__("os").path.exists(${JSON.stringify(path.join(dirs.runtime, '..', 'seeded-once'))}):
+    open(${JSON.stringify(path.join(dirs.runtime, '..', 'seeded-once'))}, "w").close()
+    print('"unreadable"')
+    sys.exit(0)
+sys.argv = [${JSON.stringify(credentialsScript)}] + sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`);
+            const before = fs.readFileSync(path.join(dirs.source, 'auth.json'));
+            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_CREDENTIALS_HELPER: wrapper }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            assert.match(result.stderr, /could not record the imported Pi auth\.json, so it is not used for this run/);
+            assert.match(result.stderr, /no Pi auth\.json imported/);
+            assert.doesNotMatch(reportOf(dirs.report).files, /auth\.json/, 'Pi never gets a copy without a baseline');
+            assert.deepEqual(fs.readFileSync(path.join(dirs.source, 'auth.json')), before, 'the host auth.json is untouched');
         });
     });
 
@@ -993,29 +1049,29 @@ exit "\${PROPR_TEST_EXIT:-0}"
             const earlier = path.join(goalSessions, '2026-11-26T00-00-00-000Z_goal-session-old.jsonl');
             fs.writeFileSync(earlier, '{}\n', { mode: 0o644 });
             fs.chmodSync(earlier, 0o644);
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' });
+            const result = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
             assert.equal(result.status, 0, result.stderr);
             const report = reportOf(dirs.report);
             assert.equal(report.goal_dir_mode, '700', 'restricted before Pi starts');
-            assert.equal(report.task_umask, '0077', 'Pi runs under umask 077 in goal mode');
-            assert.equal(report.session_mode_during_run, '600', 'session files are owner-only from creation');
+            assert.equal(report.task_umask, '0022', 'Pi keeps the task umask in goal mode');
+            assert.equal(report.session_mode_during_run, '644', 'Pi writes with ordinary modes; the epilogue restricts them');
             assert.equal(fs.statSync(goalSessions).mode & 0o777, 0o700);
             assert.deepEqual(fs.readdirSync(goalSessions).sort(), ['2026-11-26T00-00-00-000Z_goal-session-old.jsonl', '2026-11-27T00-00-00-000Z_goal-session.jsonl']);
             for (const file of fs.readdirSync(goalSessions)) assert.equal(fs.statSync(path.join(goalSessions, file)).mode & 0o777, 0o600, file);
         });
     });
 
-    test('a goal run killed before its epilogue still leaves owner-only session files', async () => {
+    test('session files a goal run killed before its epilogue left are restricted by the next run before Pi starts', async () => {
         await withEntrypointAsync(async (env, dirs) => {
             const goalSessions = path.join(dirs.runtime, '..', 'goal-sessions');
             fs.mkdirSync(goalSessions, { mode: 0o700 });
             const ready = path.join(dirs.runtime, '..', 'pi.pid');
             // A new process group, so SIGKILL reaches the entrypoint and the task
             // at once, as when a container is killed: no epilogue runs.
-            const child = spawn('bash', [entrypoint, 'pi', '-p'], {
+            const child = withUmask(0o022, () => spawn('bash', [entrypoint, 'pi', '-p'], {
                 env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions, PROPR_TEST_HANG: ready },
                 stdio: ['pipe', 'ignore', 'pipe'], detached: true,
-            });
+            }));
             child.stdin.end();
             let stderr = '';
             child.stderr.on('data', chunk => { stderr += String(chunk); });
@@ -1028,38 +1084,53 @@ exit "\${PROPR_TEST_EXIT:-0}"
             process.kill(-child.pid!, 'SIGKILL');
             await exited;
             const session = path.join(goalSessions, '2026-11-27T00-00-00-000Z_goal-session.jsonl');
-            assert.equal(fs.statSync(session).mode & 0o777, 0o600, stderr);
+            assert.equal(fs.statSync(session).mode & 0o777, 0o644, 'no epilogue ran');
+            assert.equal(fs.statSync(goalSessions).mode & 0o007, 0, 'the store was never open to others');
+            // The next run restricts it before Pi starts (Pi rewrites the same file).
+            const next = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
+            assert.equal(next.status, 0, next.stderr);
+            assert.equal(reportOf(dirs.report).session_mode_during_run, '600', stderr);
+            assert.equal(fs.statSync(session).mode & 0o777, 0o600);
         });
     });
 
-    test('a task run without a goal keeps the inherited umask', () => {
-        withEntrypoint((env, dirs) => {
-            const bin = env.PATH!.split(':')[0];
-            fs.writeFileSync(path.join(bin, 'pi'), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi\necho "task_umask=$(umask)" > "$PROPR_TEST_REPORT"\n`, { mode: 0o755 });
-            // The child inherits this process's umask; no shell ever sees the path.
-            const previousUmask = process.umask(0o022);
-            const result = (() => {
-                try {
-                    return spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8' });
-                } finally {
-                    process.umask(previousUmask);
+    for (const goal of [false, true]) {
+        test(`a task run ${goal ? 'for a goal' : 'without a goal'} keeps the inherited umask, so worktree outputs keep normal modes`, () => {
+            withEntrypoint((env, dirs) => {
+                const bin = env.PATH!.split(':')[0];
+                const worktree = path.join(dirs.runtime, '..', 'worktree');
+                fs.mkdirSync(worktree);
+                fs.writeFileSync(path.join(bin, 'pi'), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi\necho "task_umask=$(umask)" > "$PROPR_TEST_REPORT"\nmkdir "$PROPR_TEST_WORKTREE/new-dir"\necho x > "$PROPR_TEST_WORKTREE/new-dir/nested.txt"\necho x > "$PROPR_TEST_WORKTREE/new-file.txt"\n`, { mode: 0o755 });
+                const goalEnv: NodeJS.ProcessEnv = {};
+                if (goal) {
+                    const goalSessions = path.join(dirs.runtime, '..', 'goal-sessions');
+                    fs.mkdirSync(goalSessions, { mode: 0o700 });
+                    goalEnv.PROPR_PI_GOAL_SESSION_DIR = goalSessions;
                 }
-            })();
-            assert.equal(result.status, 0, result.stderr);
-            assert.equal(reportOf(dirs.report).task_umask, '0022');
+                // The child inherits this process's umask; no shell ever sees the path.
+                const result = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, ...goalEnv, PROPR_TEST_WORKTREE: worktree }, encoding: 'utf8' }));
+                assert.equal(result.status, 0, result.stderr);
+                assert.equal(reportOf(dirs.report).task_umask, '0022');
+                const mode = (name: string) => fs.statSync(path.join(worktree, name)).mode & 0o777;
+                assert.deepEqual([mode('new-file.txt'), mode('new-dir'), mode('new-dir/nested.txt')], [0o644, 0o755, 0o644], 'readable by a worker with another UID');
+            });
         });
-    });
+    }
 
-    test('opens a worker-owned goal store to node through the bits the kernel applies to node', () => {
+    test('opens a worker-owned goal store to node through owner or group bits only, never the other bits', () => {
         const script = fs.readFileSync(entrypoint, 'utf8');
-        const start = script.indexOf('goal_session_grant_mode() {');
+        const start = script.indexOf('goal_session_grant() {');
         const fn = script.slice(start, script.indexOf('\n}\n', start) + 3);
-        const grant = (...args: string[]) => execFileSync('bash', ['-c', `${fn}\ngoal_session_grant_mode "$@"`, 'grant', ...args], { encoding: 'utf8' }).trim();
-        // owner uid, dir gid, node uid, node's groups
-        assert.equal(grant('1000', '1000', '1000', '1000'), '0700', 'node owns it: owner bits only');
-        assert.equal(grant('1001', '1001', '1000', '1000'), '0707', 'no shared group: the other bits');
-        assert.equal(grant('1001', '1000', '1000', '1000'), '0770', 'worker 1001:1000: node gets the group bits, never the other bits');
-        assert.equal(grant('1001', '2000', '1000', '1000', '2000'), '0770', 'a supplementary group of node counts too');
+        const grant = (...args: string[]) => execFileSync('bash', ['-c', `${fn}\ngoal_session_grant "$@"`, 'grant', ...args], { encoding: 'utf8' }).trim();
+        // owner uid, dir gid, node uid, node's primary gid, node's groups
+        assert.equal(grant('1000', '1000', '1000', '1000', '1000'), '0700 -', 'node owns it: owner bits only');
+        assert.equal(grant('1001', '1001', '1000', '1000', '1000'), '0770 1000', 'no shared group: node\'s group is set, then the group bits');
+        assert.equal(grant('1001', '1000', '1000', '1000', '1000'), '0770 -', 'worker 1001:1000: node gets the group bits as they are');
+        assert.equal(grant('1001', '2000', '1000', '1000', '1000', '2000'), '0770 -', 'a supplementary group of node counts too');
+        // The group is changed only through the pinned descriptor, after the store is owner-only, and restored after the run.
+        assert.match(script, /\/bin\/chmod -- 0700 \/proc\/self\/fd\/8 \|\| return\n\s+\/bin\/chgrp -- "\$grant_group" \/proc\/self\/fd\/8 \|\| return/);
+        assert.match(script, /\/usr\/bin\/env -i \/bin\/chgrp -- "\$pi_goal_session_group" \/proc\/self\/fd\/8/);
+        assert.doesNotMatch(script, /0707|umask 077; exec_as_node/);
     });
 
     test('refuses a goal session dir inside the disposable home or missing from the container', () => {
@@ -1123,7 +1194,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
         assert.match(script, /\n        \/usr\/local\/bin\/su-exec node \/usr\/bin\/env HOME=\/home\/node USER=node LOGNAME=node PATH="\$pi_node_path" "\$@"/);
         assert.match(script, /\n        exec \/usr\/local\/bin\/su-exec node \/usr\/bin\/env HOME=\/home\/node USER=node LOGNAME=node PATH="\$pi_node_path" "\$@"/);
         assert.match(script, /\n        \/usr\/local\/bin\/su-exec node \/usr\/bin\/env -i HOME=\/nonexistent PATH="\$POST_TASK_PATH" "\$@"/);
-        for (const call of ['run_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed', 'run_post_task_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed', 'run_as_node pi --version', 'exec_as_node env --default-signal=INT,QUIT "$@"']) {
+        for (const call of ['run_post_task_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed', 'run_as_node pi --version', 'exec_as_node env --default-signal=INT,QUIT "$@"']) {
             assert.ok(script.includes(call), `${call} must run as node`);
         }
         // Outside run_as_node itself, nothing invokes pi or the helper directly.
@@ -1149,8 +1220,9 @@ exit "\${PROPR_TEST_EXIT:-0}"
         // before its epilogue leaves it with the worker, which restores the mode.
         assert.doesNotMatch(script.slice(script.indexOf('pi_goal_session_opened=""'), script.indexOf('prepare_runtime_home() {')), /chown/);
         assert.match(script, /exec 8<"\$pi_goal_session_dir\/" \|\| return\n\s+owner="\$\(\/usr\/bin\/stat -L -c %u -- \/proc\/self\/fd\/8\)"/);
-        assert.match(script, /mode="\$\(goal_session_grant_mode "\$owner" "\$group" "\$node_uid" \$node_gids\)"\n\s+\/bin\/chmod -- "\$mode" \/proc\/self\/fd\/8 \|\| return/);
-        assert.match(script, /close_goal_session_store\(\) \{\n[^}]*\/usr\/bin\/env -i \/bin\/chmod -- 0700 \/proc\/self\/fd\/8\n\}/);
+        assert.match(script, /grant="\$\(goal_session_grant "\$owner" "\$group" "\$node_uid" "\$node_gid" \$node_gids\)"/);
+        assert.match(script, /\n\s+\/bin\/chmod -- "\$mode" \/proc\/self\/fd\/8 \|\| return/);
+        assert.match(script, /close_goal_session_store\(\) \{\n[^}]*\/usr\/bin\/env -i \/bin\/chmod -- 0700 \/proc\/self\/fd\/8 \|\| return\n/);
         assert.ok(lines.indexOf('exec 8<&-') > lines.findIndex(line => line.startsWith('close_goal_session_store')), 'the pinned store is closed after its mode is restored');
         // No node process ever inherits the pinned store descriptor.
         for (const fn of ['run_as_node', 'exec_as_node', 'run_post_task_as_node']) {

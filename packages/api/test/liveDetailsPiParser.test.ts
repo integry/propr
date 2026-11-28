@@ -36,7 +36,7 @@ test('the live view shows a codemode script and the MCP calls it made as readabl
   assert.ok(parsed!.events.some(event => event.type === 'thought' && String(event.content).includes('FINAL ANSWER')));
 });
 
-test('the live view names a directly declared MCP tool <server>/<tool>', async () => {
+test('the stored view names a directly declared MCP tool <server>/<tool>', async () => {
   const { parseStoredOutputContent } = await import('../routes/liveDetailsRoutes.js');
   const { parsed } = parseStoredOutputContent(fixture('pi-1.6.1-json-scout-mcp.jsonl'));
   const use = parsed!.events.find(event => event.type === 'tool_use');
@@ -48,7 +48,8 @@ test('the live view names a directly declared MCP tool <server>/<tool>', async (
 function shape(events: Array<Record<string, unknown>>): unknown[][] {
   return events.flatMap(event => {
     // The live view prefixes a call's ID with its stream; the call ID is the rest.
-    if (event.type === 'tool_use') return [['tool_use', String(event.id).replace(/^live:.*?:tool_use:external:/, ''), event.toolName]];
+    // That rest is URI-encoded in the live event ID (`call_1/1` reads `call_1%2F1`).
+    if (event.type === 'tool_use') return [['tool_use', decodeURIComponent(String(event.id).replace(/^live:.*?:tool_use:external:/, '')), event.toolName]];
     if (event.type === 'tool_result') return [['tool_result', event.toolUseId, event.isError === true]];
     // Both views mark Pi thinking as internal reasoning; parity covers it and the visible text.
     if (event.type === 'thought' || event.type === 'assistant') return [[event.internalReasoning === true ? 'reasoning' : 'text', event.content]];
@@ -91,3 +92,14 @@ test('the stored Pi trace keeps every completed thinking block as internal reaso
     ['reasoning', 'subtract adds instead of subtracting.'],
   ]);
 });
+
+for (const [name, tools] of [
+  ['pi-1.6.1-json-scout-mcp.jsonl', ['propr_repository/read_repository_file']],
+  ['pi-1.6.1-json-codemode-mcp.jsonl', ['codemode', 'propr_repository/read_repository_file']],
+] as const) {
+  test(`the live view names the MCP tools of ${name} as the stored view does`, async () => {
+    const { live, stored } = await liveAndStored(fixture(name));
+    assert.deepEqual(live, stored);
+    assert.deepEqual(live.filter(([kind]) => kind === 'tool_use').map(([, , toolName]) => toolName), tools);
+  });
+}
