@@ -367,20 +367,34 @@ describe('opencode-entrypoint.sh stop handling', () => {
         });
     }
 
+    // A 1.x host store: only auth.json. `opencode auth list` (2.4.2) imports
+    // its disposable copy into the disposable database as row `cred-run`.
+    const legacyHostAuth = {
+        openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1, accountId: 'acct' },
+        openrouter: { type: 'api', key: 'router-key' },
+    };
+    const writeRuntimeRow = (runtimeDb: string, statement: string, id: string, value: string) =>
+        `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute(sys.argv[2], (sys.argv[3], sys.argv[4]))' ${JSON.stringify(runtimeDb)} ${JSON.stringify(statement)} ${JSON.stringify(id)} ${JSON.stringify(value)}`;
+    function legacyHost(hostDb: string, source: string, runtimeData: string) {
+        fs.rmSync(hostDb);
+        const authJson = path.join(source, 'auth.json');
+        fs.writeFileSync(authJson, JSON.stringify(legacyHostAuth), { mode: 0o600 });
+        const runtimeDb = path.join(runtimeData, 'opencode.db');
+        const { accountId: _accountId, ...imported } = legacyHostAuth.openai;
+        return {
+            authJson,
+            runtimeDb,
+            importAtInit: writeRuntimeRow(runtimeDb, 'INSERT INTO credential VALUES (?, \'openai\', \'imported\', ?, NULL, NULL, NULL, 1, 1)', 'cred-run', JSON.stringify({ ...imported, methodID: 'oauth' })),
+        };
+    }
+
     test('writes the refresh to a 1.x host\'s private auth.json owned by another UID, keeping its owner, group and mode', async () => {
         await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, runtimeData, source, sandbox }) => {
-            // A 1.x host store: only auth.json. OpenCode 2 imports it into the
-            // disposable database (here: the task inserts the refreshed row).
-            fs.rmSync(hostDb);
-            const authJson = path.join(source, 'auth.json');
-            const hostAuth = {
-                openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1, accountId: 'acct' },
-                openrouter: { type: 'api', key: 'router-key' },
-            };
-            fs.writeFileSync(authJson, JSON.stringify(hostAuth), { mode: 0o600 });
-            const runtimeDb = path.join(runtimeData, 'opencode.db');
-            const insert = `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute("INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, NULL, 2, 2)", ("cred-run", "openai", "imported", sys.argv[2]))' ${JSON.stringify(runtimeDb)} ${JSON.stringify(oauth('refresh-2'))}`;
-            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_TASK_EXTRA: insert }, ready);
+            const { authJson, runtimeDb, importAtInit } = legacyHost(hostDb, source, runtimeData);
+            const hostAuth = legacyHostAuth;
+            // The task refreshes the imported row.
+            const refresh = writeRuntimeRow(runtimeDb, 'UPDATE credential SET value=?2, time_updated=2 WHERE id=?1', 'cred-run', oauth('refresh-2'));
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: importAtInit, PROPR_TEST_TASK_EXTRA: refresh }, ready);
             assert.equal(result.code, 0, result.stderr);
             assert.deepEqual(JSON.parse(fs.readFileSync(authJson, 'utf8')), {
                 ...hostAuth, openai: { ...hostAuth.openai, refresh: 'refresh-2', access: 'access-refresh-2' },
@@ -394,6 +408,22 @@ describe('opencode-entrypoint.sh stop handling', () => {
             assert.equal(fs.statSync(authJson).mode & 0o7777, 0o600);
             assert.equal(fs.statSync(source).mode & 0o7777, 0o700);
             assert.deepEqual(fs.readdirSync(source), ['auth.json'], 'no database is created, no temporary file is left behind');
+        }, { foreignOwner: FOREIGN_ID });
+    });
+
+    test('a login the task adds for a 1.x host\'s imported integration does not replace the host login', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready, runtimeData, source }) => {
+            const { authJson, runtimeDb, importAtInit } = legacyHost(hostDb, source, runtimeData);
+            const before = fs.readFileSync(authJson, 'utf8');
+            // The imported row is unchanged; the task signs in to another account
+            // of the same provider, which creates a new row.
+            const otherLogin = writeRuntimeRow(runtimeDb, 'INSERT INTO credential VALUES (?, \'openai\', \'Other account\', ?, NULL, NULL, NULL, 2, 2)', 'cred-task',
+                JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh: 'other-refresh', access: 'other-access', expires: 7, accountId: 'other' }));
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: importAtInit, PROPR_TEST_TASK_EXTRA: otherLogin }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(authJson, 'utf8'), before, 'the host login is kept byte for byte');
+            assert.doesNotMatch(result.stderr, /Wrote refreshed OpenCode OAuth credentials back/);
+            assert.doesNotMatch(result.stderr, /Warning: could not/);
         }, { foreignOwner: FOREIGN_ID });
     });
 

@@ -337,7 +337,7 @@ write_back_credentials() {
         # in /opt/propr validates them against the baseline and writes only
         # into the pinned host directory (fd 9).
         if ! {
-            printf '%s\n' "$opencode_baseline"
+            printf '%s\n%s\n' "$opencode_baseline" "$opencode_imported"
             /usr/bin/timeout --kill-after=1 "$opencode_write_back_timeout" \
                 "${propr_node_exec[@]}" /usr/bin/python3 -I -B "$opencode_credentials_helper" export "$runtime_db" 9<&-
         } | /usr/bin/timeout --kill-after=1 "$opencode_write_back_timeout" \
@@ -357,6 +357,7 @@ if [ $# -gt 0 ]; then
         sync_database=0
         opencode2_cli=0
         opencode_baseline=""
+        opencode_imported=""
         # Probe as node: OpenCode opens its log file even for --version, and a
         # root-owned log/ under the node-owned data dir breaks every later run.
         if [ -n "$opencode_source_data" ] && { [ -f "$source_db" ] || [ -f "$opencode_source_data/auth.json" ]; } && [[ "$(su-exec node env HOME=/home/node opencode --version 9<&-)" == "opencode v2."* ]]; then
@@ -370,12 +371,18 @@ if [ $# -gt 0 ]; then
             # The baseline was read with root's rights (the store may be
             # private to another UID) and stays in this shell; node imports
             # it into the disposable database without seeing the host store.
+            # seed reports the rows the run starts with (for a 1.x host, the
+            # ones OpenCode just imported from auth.json); taken before the
+            # task and kept here, so only those rows can refresh a host entry,
+            # never a login the task adds for the same integration.
             opencode_baseline="$opencode_host_baseline"
             if [ "${opencode_baseline:0:1}" = "{" ] \
-                && printf '%s\n' "$opencode_baseline" | su-exec node python3 -I -B "$opencode_credentials_helper" seed "$runtime_db" 9<&-; then
+                && opencode_imported="$(printf '%s\n' "$opencode_baseline" | su-exec node python3 -I -B "$opencode_credentials_helper" seed "$runtime_db" 9<&-)" \
+                && [ "${opencode_imported:0:1}" = "{" ]; then
                 sync_database=1
             else
                 opencode_baseline=""
+                opencode_imported=""
                 echo "Warning: could not record the OpenCode host credentials; refreshed credentials will not be written back" >&2
             fi
         fi

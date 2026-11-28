@@ -67,19 +67,21 @@ function withPinnedSource(sourceDb: string, args: string[], input?: string): str
 }
 
 const baselines = new Map<string, string>();
+// What seed reports the run starts with; kept by the entrypoint with the baseline.
+const importedRecords = new Map<string, string>();
 
 /** seed: record the host baseline (root), then import it into the runtime (node). */
 function seed(sourceDb: string, runtimeDb: string): string {
     const baseline = withPinnedSource(sourceDb, ['baseline']).trim();
     baselines.set(runtimeDb, baseline);
-    execFileSync('python3', ['-I', '-B', credentialsScript, 'seed', runtimeDb], { input: `${baseline}\n` });
+    importedRecords.set(runtimeDb, execFileSync('python3', ['-I', '-B', credentialsScript, 'seed', runtimeDb], { input: `${baseline}\n`, encoding: 'utf8' }).trim());
     return baseline;
 }
 
 /** sync: node exports the runtime rows, root writes them back against the baseline. */
 function sync(sourceDb: string, runtimeDb: string, script = credentialsScript): void {
     const exported = runPython([credentialsScript, 'export', runtimeDb]).trim();
-    runPinned(sourceDb, script, ['sync-from-stdin'], `${baselines.get(runtimeDb)}\n${exported}\n`);
+    runPinned(sourceDb, script, ['sync-from-stdin'], `${baselines.get(runtimeDb)}\n${importedRecords.get(runtimeDb)}\n${exported}\n`);
 }
 
 const runCredentialsSeed = seed;
@@ -236,6 +238,45 @@ finally:
 
                 containerRun(dirs, 2, (runtimeDb) => assert.deepStrictEqual(seededOpenAiRefresh(runtimeDb), [['host-login']]));
                 assert.deepStrictEqual(hostCredentialRows(dirs.sourceDb), []);
+            });
+        });
+
+        test(`does not write a login the task added for an imported integration over the host entry for a host with ${shape}`, () => {
+            withAuthJsonHost(shape, (dirs) => {
+                const authBefore = fs.readFileSync(dirs.authJson, 'utf8');
+                const runtimeDb = containerRun(dirs, 1, (db) => {
+                    // The imported row stays as imported; the task signs in to
+                    // another account of the same provider, which creates a new row.
+                    runSql(db, `INSERT INTO credential VALUES ('task-login', 'openai', 'Other account',
+                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":7,"accountId":"other"}', NULL, NULL, NULL, 9, 9)`);
+                });
+                assert.deepStrictEqual(JSON.parse(importedRecords.get(runtimeDb)!).imported.map((row: string[]) => row[1]).sort(), ['openai', 'openrouter']);
+                assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), authBefore);
+            });
+        });
+
+        test(`writes back only the imported row's refresh when the task also adds a login for a host with ${shape}`, () => {
+            withAuthJsonHost(shape, (dirs) => {
+                containerRun(dirs, 1, (db) => {
+                    refreshOpenAi(db, 'refresh-2');
+                    runSql(db, `INSERT INTO credential VALUES ('task-login', 'openai', 'Other account',
+                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":7}', NULL, NULL, NULL, 9, 9)`);
+                });
+                assert.deepStrictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')).openai,
+                    { type: 'oauth', refresh: 'refresh-2', access: 'access-refresh-2', expires: 99, accountId: 'acct' });
+            });
+        });
+
+        test(`ignores an imported row the task moved to another integration for a host with ${shape}`, () => {
+            withAuthJsonHost(shape, (dirs) => {
+                const authBefore = fs.readFileSync(dirs.authJson, 'utf8');
+                containerRun(dirs, 1, (db) => {
+                    // The imported openrouter row now claims to be a refreshed openai login.
+                    runSql(db, `UPDATE credential SET
+                        value='{"type":"oauth","methodID":"oauth","refresh":"moved","access":"moved","expires":7}'
+                        WHERE integration_id='openrouter'; UPDATE credential SET integration_id='openai' WHERE integration_id='openrouter'`);
+                });
+                assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), authBefore);
             });
         });
 

@@ -15,12 +15,16 @@ the steps are split by who runs them:
                    when a host login replaces auth.json meanwhile.
   seed RUNTIME_DB  node, before the task. Reads the baseline record on stdin
                    and imports an OpenCode 2 host's credential rows into the
-                   disposable database.
+                   disposable database. Prints the identities (row ID and
+                   integration) of the rows the run starts with as one JSON
+                   record, which the entrypoint keeps with the baseline: for
+                   a 1.x host they are the rows OpenCode imported from
+                   auth.json, and only they can carry a refresh of it.
   export RUNTIME_DB
                    node, after the task. Prints the disposable credential
                    rows as one JSON record.
-  sync-from-stdin  root, after the task. Reads the baseline and the exported
-                   record on stdin and writes OAuth refreshes back into the
+  sync-from-stdin  root, after the task. Reads the baseline, the imported
+                   identities and the exported record on stdin and writes OAuth refreshes back into the
                    pinned host store.
 
 The host store is classified by schema, not by row count. An OpenCode 2
@@ -224,6 +228,7 @@ def valid_rows(rows):
 
 
 def seed(runtime_path, base):
+    """Prepare the runtime credentials; returns the identities record of the rows the run starts with."""
     if base is None:
         raise WriteBackRefused("no baseline record")
     with connect_runtime(runtime_path) as runtime:
@@ -239,6 +244,11 @@ def seed(runtime_path, base):
         # Otherwise the host is still on OpenCode 1.x: 1.x ignores the database
         # credential table, so auth.json is the only host store. OpenCode
         # already imported it into the runtime database; keep those rows.
+        # No task has run yet, so these are exactly the imported rows: a row
+        # created later (another login in the task) is not a refresh of the
+        # host entry even for the same integration.
+        rows = runtime.execute("SELECT id, integration_id FROM credential").fetchall()
+    return {"imported": [list(row) for row in rows]}
 
 
 def connect_runtime(path):
@@ -382,14 +392,26 @@ def write_host_auth_json(content, original):
                 pass
 
 
-def sync_auth_json(base, runtime):
+def imported_identities(imported):
+    """Row ID -> integration of the rows OpenCode imported before the task."""
+    rows = imported.get("imported") if isinstance(imported, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {row[0]: row[1] for row in rows if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and isinstance(row[1], str)}
+
+
+def sync_auth_json(base, imported, runtime):
     """Write refreshes back to a 1.x host's auth.json; returns the integrations written."""
     seeded = base.get("auth")
     if not isinstance(seeded, dict):
         return []
+    identities = imported_identities(imported)
     updates = {}
     ambiguous = set()
-    for _row_id, integration_id, value, _time_updated in runtime_rows(runtime):
+    for row_id, integration_id, value, _time_updated in runtime_rows(runtime):
+        # Only a row imported from the host entry, still for its integration.
+        if identities.get(row_id) != integration_id:
+            continue
         seeded_entry, refreshed = seeded.get(integration_id), parse_oauth(value)
         if not isinstance(seeded_entry, dict) or seeded_entry.get("type") != "oauth" or refreshed is None:
             continue
@@ -425,13 +447,14 @@ def sync_auth_json(base, runtime):
 
 def sync_from_stdin(stream):
     base = read_record(stream)
+    imported = read_record(stream)
     runtime = read_record(stream)
-    if base is None or runtime is None:
+    if base is None or imported is None or runtime is None:
         return []
     if base.get("store") == STORE_DATABASE:
         return sync_database(base, runtime)
     if base.get("store") == STORE_AUTH_JSON:
-        return sync_auth_json(base, runtime)
+        return sync_auth_json(base, imported, runtime)
     return []
 
 
@@ -441,7 +464,7 @@ def main(argv):
             print(record(baseline(*argv[1:])))
             return 0
         if len(argv) == 2 and argv[0] == "seed":
-            seed(argv[1], read_record(sys.stdin.buffer))
+            print(record(seed(argv[1], read_record(sys.stdin.buffer))))
             return 0
         if len(argv) == 2 and argv[0] == "export":
             print(record(export(argv[1])))
