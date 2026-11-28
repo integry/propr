@@ -34,6 +34,20 @@ export const AGENT_EGRESS_BASE_HOSTS: Record<AgentType, readonly string[]> = {
     antigravity: ['generativelanguage.googleapis.com', 'cloudcode-pa.googleapis.com', 'oauth2.googleapis.com'],
     opencode: ['opencode.ai', 'models.dev', 'api.anthropic.com', 'api.openai.com', 'openrouter.ai', 'generativelanguage.googleapis.com'],
     vibe: ['api.mistral.ai'],
+    // The providers ProPR configures for Pi: Anthropic, OpenAI (API and
+    // ChatGPT/Codex sign-in), OpenRouter, Gemini, and GitHub Copilot (whose
+    // token exchange uses api.github.com from COMMON_HOSTS), with the hosts
+    // their OAuth refreshes call. Pi's own pi.dev endpoints (update check,
+    // install telemetry, model catalog, Radius) are deliberately absent; the
+    // entrypoint also turns them off (PI_SKIP_VERSION_CHECK, PI_TELEMETRY=0,
+    // PI_OFFLINE=1).
+    pi: [
+        'api.anthropic.com', 'platform.claude.com',
+        'api.openai.com', 'auth.openai.com', 'chatgpt.com',
+        'openrouter.ai',
+        'generativelanguage.googleapis.com',
+        'api.individual.githubcopilot.com',
+    ],
 };
 
 /**
@@ -47,6 +61,7 @@ export const AGENT_EGRESS_PROXY_SUPPORT: Record<AgentType, { supported: boolean;
     codex: { supported: true, note: 'Codex CLI honours HTTPS_PROXY and HTTP_PROXY for API traffic.' },
     opencode: { supported: true, note: 'OpenCode runs on Bun, whose HTTP client honours HTTPS_PROXY and HTTP_PROXY.' },
     vibe: { supported: true, note: 'Vibe uses httpx, which honours HTTPS_PROXY and HTTP_PROXY.' },
+    pi: { supported: true, note: "Pi sends provider traffic through undici's EnvHttpProxyAgent, which honours HTTPS_PROXY and HTTP_PROXY." },
     antigravity: {
         supported: false,
         note: 'Antigravity CLI has not been verified to send its Google sign-in and API traffic through HTTPS_PROXY.',

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Pi model discovery from the agent's own credentials** (#3869): the Pi
+  agent dialog has a **Discover models** action that runs `pi --list-models`
+  in the agent image with the agent's credentials (no network, credential dir
+  mounted read-only, no OAuth write-back, Pi running as `node`) and lists the
+  models it can use, grouped by provider with a search filter. Adding one
+  stores it as `pi-<provider>/<model>` with the dynamic `llm-<alias>~<model>`
+  label and Pi's context window; catalog models whose provider has no
+  credentials are marked "needs login". `GET /api/agents/:agentId/discovered-models`
+  (cached per agent and credential state for 5 minutes),
+  `POST /api/agents/:agentId/discovered-models/refresh` and the
+  `discover_agent_models` MCP tool return the same result.
+
+- **Pi coding agent setup and operations**: Pi (`pi`) can now be configured
+  everywhere the other agents are. The agent dialog offers an existing host
+  dir (`~/.pi/agent`), a ProPR-managed login, or provider API keys in env vars.
+  The managed login runs `pi auth login <provider> --no-browser` (device code
+  or a pasted redirect URL), or `--api-key`, and writes straight to
+  `~/.propr/agent-credentials/<agent-id>/.pi/agent`. The health check runs
+  `pi auth check --provider <p> --json --no-refresh` and reports ready,
+  not_ready or invalid (with the provider's reason) in the health response's
+  `credentials` field, without refreshing tokens. Managed diagnostics redact
+  Pi's `auth.json` and inventory the host Pi dir. The MCP settings catalog lists
+  `PI_CONFIG_PATH`, `PI_TIMEOUT_MS` and `HOST_PI_DIR`, and the agent runtime
+  docs describe the disposable agent dir and the OAuth refresh write-back rules.
+
 ### Changed
 
 - **Extensions and ProPR MCP for OpenCode 2.x** (#3844)

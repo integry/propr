@@ -58,6 +58,11 @@ const CASES: Array<{ name: string; agent: AgentType; env: string[]; setup?: stri
         setup: `printf '%s' '${PROMPT}' > /tmp/propr-egress-prompt.txt && export PROPR_VIBE_PROMPT_FILE=/tmp/propr-egress-prompt.txt`,
         command: 'propr-vibe-prompt-file --output json',
     },
+    {
+        // JSON mode reports the provider's 401 in the assistant message's errorMessage.
+        name: 'Pi', agent: 'pi', env: ['ANTHROPIC_API_KEY=sk-ant-propr-egress-invalid'],
+        command: `pi -p --mode json --no-session --model anthropic/claude-sonnet-4-5 '${PROMPT}' </dev/null`,
+    },
 ];
 
 /** What a client that bypassed the proxy reports inside a container without DNS or a route. */
