@@ -521,6 +521,18 @@ test('stored Pi output is detected and parsed for the live-details routes', asyn
     assert.strictEqual(parsed?.tokenUsage?.input_tokens, 3785);
 });
 
+test('stored output detection uses the live Pi record discriminator', async () => {
+    const { detectStoredOutputFormat } = await import('../packages/api/routes/liveDetailsStoredOutputFormat.ts');
+    // Records missing what Pi always writes (a tool record's toolCallId, a message record's message) are not Pi's.
+    for (const incomplete of ['{"type":"tool_execution_end"}', '{"type":"message_end"}', '{"type":"tool_execution_start","toolName":"read"}', '{"type":"message_start","message":{}}']) {
+        assert.notStrictEqual(detectStoredOutputFormat(`${incomplete}\n`), 'pi', incomplete);
+        // Not even through the per-line scan that a whole-document parse reaches.
+        assert.notStrictEqual(detectStoredOutputFormat(`[${incomplete}]`), 'pi', `[${incomplete}]`);
+    }
+    assert.strictEqual(detectStoredOutputFormat('{"type":"tool_execution_end","toolCallId":"call-1","result":{"content":[]}}\n'), 'pi');
+    assert.strictEqual(detectStoredOutputFormat('[{"type":"message_end","message":{"role":"assistant","content":[]}}]'), 'pi');
+});
+
 test('parseRedisOutput projects agy stream-json envelopes into thoughts, step tools and usage', () => {
     const step = (index: number, state: string, stepType: string, extra: Record<string, unknown> = {}) => JSON.stringify({
         event: 'step_update', step_update: { conversation_id: 'agy-task', step_index: index, state, step_type: stepType, ...extra },
