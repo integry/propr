@@ -3,11 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AGENT_DEFAULTS,
+  buildAgentLoginCommand,
+  getAgentLoginDescriptor,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
   isAgentLoginSupported,
+  getPiLoginProviders,
   isManagedAgentConfigPath,
+  resolveAgentLoginOptions,
   type AgentLoginDescriptor,
+  type AgentLoginOptions,
 } from '@propr/shared';
 import {
   AgentConfigPathUnavailableError,
@@ -23,6 +28,47 @@ export class AgentLoginInputError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AgentLoginInputError';
+  }
+}
+
+/**
+ * Provider-scoped logins (Pi) default to the provider of the agent's default
+ * model, and to the method that provider supports (an API key for key-only
+ * providers); other agents take no options.
+ */
+function resolveLoginOptions(
+  agent: AgentConfig,
+  descriptor: AgentLoginDescriptor,
+  options: AgentLoginOptions,
+): AgentLoginOptions {
+  if (!descriptor.providerLogin) return options;
+  const provider = options.provider?.trim()
+    || getPiLoginProviders(agent.supportedModels ?? [], agent.defaultModel)[0];
+  if (!provider) {
+    throw new AgentLoginInputError(`Choose a provider to log in to; ${agent.type} has no provider models configured`);
+  }
+  // The shared resolution picks the method the provider supports, so the
+  // session reports the same method the command uses.
+  return resolveAgentLoginOptions(descriptor, { provider, ...(options.apiKey && { apiKey: true }) });
+}
+
+/** The agent's login descriptor with the command built for the resolved login options. */
+export function resolveAgentLoginDescriptor(
+  agent: AgentConfig,
+  options: AgentLoginOptions,
+): { descriptor: AgentLoginDescriptor; loginOptions: AgentLoginOptions } {
+  const baseDescriptor = getAgentLoginDescriptor(agent.type);
+  if (!baseDescriptor) {
+    throw new AgentLoginInputError(`${agent.type} does not support interactive login`);
+  }
+  const loginOptions = resolveLoginOptions(agent, baseDescriptor, options);
+  try {
+    return {
+      descriptor: { ...baseDescriptor, command: buildAgentLoginCommand(baseDescriptor, loginOptions) },
+      loginOptions,
+    };
+  } catch (error) {
+    throw new AgentLoginInputError((error as Error).message);
   }
 }
 

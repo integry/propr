@@ -1,10 +1,10 @@
 import React from 'react';
-import { ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, isAgentLoginSupported, supportsPastedAgentCredentials } from '@propr/shared';
+import { ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, isAgentLoginSupported } from '@propr/shared';
 import {
   AGENT_DEFAULTS,
   type AgentType,
 } from '../../config/modelDefinitions';
-import type { CredentialSetup } from './agentCredentialSetupUtils';
+import { credentialSetupOptions, type CredentialSetup } from './agentCredentialSetupUtils';
 import InlineCodeText from './InlineCodeText';
 
 interface AgentCredentialSetupProps {
@@ -27,12 +27,7 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = ({
   onConfigPathChange,
 }) => {
   const supportsLogin = isAgentLoginSupported(type);
-  const supportsPaste = supportsLogin && supportsPastedAgentCredentials(type);
-  const options = [
-    { value: 'login' as const, label: 'Log in to a new account' },
-    ...(supportsPaste ? [{ value: 'paste' as const, label: 'Paste a key or token' }] : []),
-    { value: 'existing' as const, label: 'Use existing config' },
-  ];
+  const options = credentialSetupOptions(type);
 
   return (
     <>
@@ -70,6 +65,12 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = ({
               Docker, Sprites and Fly Machines, without an interactive login.
             </div>
           )}
+          {credentialSetup === 'apiKey' && (
+            <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900">
+              Pi will use the API keys below. You can still log in later; that login is kept at{' '}
+              <code className="break-all font-mono">{configPath}</code>.
+            </div>
+          )}
         </div>
       )}
 
@@ -91,7 +92,9 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = ({
           {configPathError && <p className="mt-1 text-xs text-red-600">{configPathError}</p>}
           {!isEditing && credentialSetup === 'existing' && (
             <p className="mt-1 text-xs text-gray-500">
-              ProPR reads and updates the login files in this directory.
+              {type === 'pi'
+                ? 'ProPR reads auth.json and settings from this directory and writes refreshed logins back to it.'
+                : 'ProPR reads and updates the login files in this directory.'}
             </p>
           )}
           {credentialSetup === 'existing' && type === 'antigravity' && (

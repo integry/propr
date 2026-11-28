@@ -12,7 +12,7 @@
 # using the propr/ui image. Mirrors propr-ui/Dockerfile's build stage, without
 # a VITE_API_BASE_URL: the served bundle always calls its own origin and the
 # API generates /config.js at runtime.
-FROM node:22-slim AS ui-builder
+FROM node:24-slim AS ui-builder
 
 WORKDIR /app
 
@@ -39,7 +39,7 @@ RUN npm run build --workspace=packages/shared \
 
 
 # --- Stage 1: builder ---------------------------------------------------------
-FROM node:22-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /build
 
@@ -107,7 +107,7 @@ RUN node scripts/stage-app-runtime-dependencies.mjs --root /build --out /runtime
 
 
 # --- Stage 2: runtime ---------------------------------------------------------
-FROM node:22-alpine AS runtime
+FROM node:24-alpine AS runtime
 
 WORKDIR /usr/src/app
 
@@ -174,9 +174,13 @@ COPY scripts/codex-entrypoint.sh ./scripts/codex-entrypoint.sh
 COPY scripts/antigravity-entrypoint.sh ./scripts/antigravity-entrypoint.sh
 COPY scripts/opencode-entrypoint.sh ./scripts/opencode-entrypoint.sh
 COPY scripts/opencode-credentials.py ./scripts/opencode-credentials.py
+COPY scripts/privileged-post-task.sh ./scripts/privileged-post-task.sh
+COPY scripts/task-file-transfer.py ./scripts/task-file-transfer.py
 COPY scripts/opencode-run.sh ./scripts/opencode-run.sh
 COPY scripts/vibe-entrypoint.sh ./scripts/vibe-entrypoint.sh
 COPY scripts/vibe-prompt-file-runner.py ./scripts/vibe-prompt-file-runner.py
+COPY scripts/pi-entrypoint.sh ./scripts/pi-entrypoint.sh
+COPY scripts/pi-credentials.py ./scripts/pi-credentials.py
 COPY scripts/gh-wrapper.sh ./scripts/gh-wrapper.sh
 COPY scripts/sprites-agent-setup.sh scripts/sprites-launcher.py scripts/sprites-mcp-forward.sh ./scripts/
 COPY scripts/extension-stdio-bridge.mjs ./scripts/extension-stdio-bridge.mjs

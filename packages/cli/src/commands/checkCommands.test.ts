@@ -184,6 +184,36 @@ test("check agents prints completed rows and exits only for validation failures"
   assert.deepEqual(exitCodes, [1], "malformed subscription usage must not add an exit failure");
 });
 
+test("check agents passes --provider to Pi validation and rejects an invalid one", async (t) => {
+  captureLogs(t);
+  const exitCodes: Array<number | string | null | undefined> = [];
+  t.mock.method(process, "exit", ((code?: number | string | null) => {
+    exitCodes.push(code);
+    throw new Error(`exit ${code}`);
+  }) as typeof process.exit);
+  t.mock.method(console, "error", () => undefined);
+  const seen: Array<{ agents?: string[]; piProvider?: string; loadsAgents: boolean }> = [];
+  const dependencies: AgentValidationFlowDependencies = {
+    loadHostConfig: async () => ({ orch: {} as OrchestratorModule, cfg: { apiPort: "4000" } as OrchestratorConfig }),
+    validateAgents: async (_orch, _cfg, options = {}) => {
+      seen.push({ agents: options.agents, piProvider: options.piProvider, loadsAgents: typeof options.loadPiAgents === "function" });
+      return [];
+    },
+    getAgentTankUsage: async (): Promise<AgentTankUsage> => ({ installed: false }),
+    isInteractiveTerminal: () => false,
+  };
+
+  await createCheckCommand(dependencies).parseAsync(["agents", "--agents", "pi", "--provider", "OpenRouter"], { from: "user" });
+  await createCheckCommand(dependencies).parseAsync(["agents", "--agents", "pi"], { from: "user" });
+  assert.deepEqual(seen, [
+    { agents: ["pi"], piProvider: "openrouter", loadsAgents: true },
+    { agents: ["pi"], piProvider: undefined, loadsAgents: true },
+  ], "an explicit provider wins; otherwise the configured agent decides");
+
+  await assert.rejects(createCheckCommand(dependencies).parseAsync(["agents", "--provider", "bad provider;"], { from: "user" }), /exit 1/);
+  assert.equal(seen.length, 2, "an invalid provider never runs validation");
+});
+
 test("propr check reports whether the Claude config file is present and mounted", () => {
   const home = mkdtempSync(join(tmpdir(), "propr-check-claude-"));
   const claudeDir = join(home, ".claude");

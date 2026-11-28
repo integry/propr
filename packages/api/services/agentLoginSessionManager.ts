@@ -2,9 +2,9 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import {
-  getAgentLoginDescriptor,
   isManagedAgentConfigPath,
   type AgentLoginDescriptor,
+  type AgentLoginOptions,
   type AgentType,
 } from '@propr/shared';
 import { redactSecrets, type AgentConfig, type RemoteLoginProcess } from '@propr/core';
@@ -15,6 +15,7 @@ import {
   ensureAgentLoginImage,
   removeOrphanedAgentLoginContainers,
   resolveAgentLoginConfigPath,
+  resolveAgentLoginDescriptor,
   resolveAgentLoginImage,
 } from './agentLoginDocker.js';
 import { defaultRunDocker, defaultSpawnDocker, type DockerCommandResult } from './agentLoginDockerProcess.js';
@@ -50,6 +51,10 @@ export interface AgentLoginSessionSnapshot {
   id: string;
   agentId: string;
   agentType: AgentType;
+  /** Provider a provider-scoped login (Pi) signs in to. */
+  provider?: string;
+  /** Whether the login saves an API key instead of an account sign-in. */
+  apiKey?: boolean;
   status: AgentLoginSessionStatus;
   output: string;
   createdAt: string;
@@ -165,11 +170,8 @@ export class AgentLoginSessionManager {
     return removeOrphanedAgentLoginContainers(this.runDocker, this.scope);
   }
 
-  async start(agent: AgentConfig, owner: string): Promise<AgentLoginSessionSnapshot> {
-    const descriptor = getAgentLoginDescriptor(agent.type);
-    if (!descriptor) {
-      throw new AgentLoginInputError(`${agent.type} does not support interactive login`);
-    }
+  async start(agent: AgentConfig, owner: string, options: AgentLoginOptions = {}): Promise<AgentLoginSessionSnapshot> {
+    const { descriptor, loginOptions } = resolveAgentLoginDescriptor(agent, options);
     const credentialPath = resolveAgentLoginConfigPath(agent);
     if (this.activeCredentialPaths.has(credentialPath)) throw new AgentLoginConflictError();
 
@@ -180,6 +182,8 @@ export class AgentLoginSessionManager {
       id,
       agentId: agent.id,
       agentType: agent.type,
+      ...(loginOptions.provider && { provider: loginOptions.provider }),
+      ...(descriptor.providerLogin && { apiKey: loginOptions.apiKey === true }),
       owner,
       credentialPath,
       containerName,
@@ -450,9 +454,12 @@ export class AgentLoginSessionManager {
   }
 
   private snapshot(session: AgentLoginSession): AgentLoginSessionSnapshot {
-    const { id, agentId, agentType, status, output, createdAt, updatedAt, expiresAt, exitCode, error } = session;
+    const { id, agentId, agentType, provider, apiKey, status, output, createdAt, updatedAt, expiresAt, exitCode, error } = session;
     return {
-      id, agentId, agentType, status, output,
+      id, agentId, agentType,
+      ...(provider === undefined ? {} : { provider }),
+      ...(apiKey === undefined ? {} : { apiKey }),
+      status, output,
       createdAt, updatedAt, expiresAt,
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(error === undefined ? {} : { error }),
