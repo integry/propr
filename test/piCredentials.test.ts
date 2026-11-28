@@ -255,6 +255,67 @@ describe('pi-credentials.py', () => {
         });
     });
 
+    test('a near-limit store is written back compact when Pi\'s layout would not fit, and imports again', () => {
+        const MAX_AUTH_BYTES = 1024 * 1024;
+        /** Many API-key entries filling the compact store to about `bytes`; indentation alone takes it past the limit. */
+        const nearLimit = (bytes: number): Auth => {
+            const auth: Auth = { anthropic: oauth('1') };
+            let size = JSON.stringify(auth).length;
+            for (let index = 0; size < bytes - 64; index += 1) {
+                auth[`p${index}`] = { type: 'api_key', key: 'k' };
+                size += `,"p${index}":{"type":"api_key","key":"k"}`.length;
+            }
+            assert.equal(JSON.stringify(auth).length, size);
+            return auth;
+        };
+        const importHost = (run: Run): { status: number | null; stderr: string; imported?: Auth } => {
+            const dirFd = fs.openSync(path.dirname(run.host), 'r');
+            const destination = path.join(run.dir, 'imported-auth.json');
+            try {
+                const result = spawnSync('python3', ['-I', '-B', credentialsScript, 'import', 'auth.json', destination], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', dirFd] });
+                return { status: result.status, stderr: result.stderr, imported: fs.existsSync(destination) ? JSON.parse(fs.readFileSync(destination, 'utf8')) as Auth : undefined };
+            } finally {
+                fs.closeSync(dirFd);
+                fs.rmSync(destination, { force: true });
+            }
+        };
+        withRun(null, run => {
+            const host = nearLimit(MAX_AUTH_BYTES - 1024);
+            assert.ok(JSON.stringify(host, null, 2).length > MAX_AUTH_BYTES, 'the pretty layout would not fit');
+            fs.writeFileSync(run.host, JSON.stringify(host), { mode: 0o600 });
+            fs.copyFileSync(run.host, run.runtime);
+            assert.equal(importHost(run).status, 0, 'the compact host store imports');
+            run.seed();
+            run.writeRuntime({ ...host, anthropic: oauth('2') });
+            run.sync();
+            const written = fs.readFileSync(run.host);
+            assert.ok(written.length <= MAX_AUTH_BYTES, `${written.length} bytes`);
+            assert.deepEqual(run.readHost(), { ...host, anthropic: oauth('2') });
+            // The next run imports what the write-back left.
+            const next = importHost(run);
+            assert.equal(next.status, 0, next.stderr);
+            assert.deepEqual(next.imported, { ...host, anthropic: oauth('2') });
+
+            // A refresh that cannot fit even compact keeps the host file and says why.
+            const before = fs.readFileSync(run.host);
+            const seeded = JSON.stringify({ ...host, anthropic: oauth('2') });
+            const grown = JSON.stringify({ ...host, anthropic: oauth('3', { access: 'a'.repeat(2048) }) });
+            const dirFd = fs.openSync(path.dirname(run.host), 'r');
+            let result;
+            try {
+                result = spawnSync('python3', ['-I', '-B', credentialsScript, 'sync-from-stdin', run.host, 'auth.json'], {
+                    input: `${seeded}\n${grown}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', dirFd],
+                });
+            } finally {
+                fs.closeSync(dirFd);
+            }
+            assert.equal(result.status, 0, result.stderr);
+            assert.match(result.stderr, /not writing refreshed Pi OAuth credentials back for anthropic: .*exceed 1048576 bytes/);
+            assert.deepEqual(fs.readFileSync(run.host), before, 'the host auth.json is unchanged');
+            assert.equal(importHost(run).status, 0, 'and still imports');
+        });
+    });
+
     test('write-back to a foreign-owned source (0700 dir, 0600 file) keeps owner, group and mode without recursive chown', () => {
         // Unprivileged stand-in for the root writer: the host file reports an
         // owner other than the test process (1001, or 1002 when the runner

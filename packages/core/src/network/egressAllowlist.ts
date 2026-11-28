@@ -1,5 +1,5 @@
 import { SocketAddress, isIP } from 'node:net';
-import type { AgentCliType } from '../agents/constants.js';
+import type { AgentType } from '../agents/types.js';
 
 /**
  * Hostname allowlists for restricted agent networking. Entries are exact
@@ -28,7 +28,7 @@ const COMMON_HOSTS = [
 ];
 
 /** Provider API and sign-in hosts each agent needs for its own traffic. */
-export const AGENT_EGRESS_BASE_HOSTS: Record<AgentCliType, readonly string[]> = {
+export const AGENT_EGRESS_BASE_HOSTS: Record<AgentType, readonly string[]> = {
     claude: ['api.anthropic.com', 'console.anthropic.com', 'platform.claude.com'],
     codex: ['api.openai.com', 'auth.openai.com', 'chatgpt.com'],
     antigravity: ['generativelanguage.googleapis.com', 'cloudcode-pa.googleapis.com', 'oauth2.googleapis.com'],
@@ -56,7 +56,7 @@ export const AGENT_EGRESS_BASE_HOSTS: Record<AgentCliType, readonly string[]> = 
  * timeline warning) instead of failing every request, unless the instance
  * enforces restricted mode, in which case its run is refused.
  */
-export const AGENT_EGRESS_PROXY_SUPPORT: Record<AgentCliType, { supported: boolean; note: string }> = {
+export const AGENT_EGRESS_PROXY_SUPPORT: Record<AgentType, { supported: boolean; note: string }> = {
     claude: { supported: true, note: 'Claude Code honours HTTPS_PROXY and HTTP_PROXY for API traffic.' },
     codex: { supported: true, note: 'Codex CLI honours HTTPS_PROXY and HTTP_PROXY for API traffic.' },
     opencode: { supported: true, note: 'OpenCode runs on Bun, whose HTTP client honours HTTPS_PROXY and HTTP_PROXY.' },
@@ -75,11 +75,11 @@ export const AGENT_EGRESS_PROXY_SUPPORT: Record<AgentCliType, { supported: boole
  * flags the run as needing attention for nothing. A value the caller set
  * explicitly is kept.
  */
-export const AGENT_EGRESS_RESTRICTED_ENV: Partial<Record<AgentCliType, ReadonlyArray<readonly [string, string]>>> = {
+export const AGENT_EGRESS_RESTRICTED_ENV: Partial<Record<AgentType, ReadonlyArray<readonly [string, string]>>> = {
     claude: [['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', '1']],
 };
 
-export function baseEgressAllowlist(agentType: AgentCliType): string[] {
+export function baseEgressAllowlist(agentType: AgentType): string[] {
     return [...new Set([...COMMON_HOSTS, ...AGENT_EGRESS_BASE_HOSTS[agentType]])];
 }
 

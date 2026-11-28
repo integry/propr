@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 
-import { ANTIGRAVITY_TOKEN_FILE } from "@propr/shared";
+import { ANTIGRAVITY_TOKEN_FILE, getManagedAgentConfigPath } from "@propr/shared";
 
-import { DEFAULT_PI_LOGIN_PROVIDER, planAgentLogin, resolvePiValidationProvider, validateAgentFilter, validateAgents } from "../packages/cli/src/commands/agentValidation.js";
+import { DEFAULT_PI_LOGIN_PROVIDER, planAgentLogin, resolvePiAgentStore, resolvePiValidationProvider, validateAgentFilter, validateAgents } from "../packages/cli/src/commands/agentValidation.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../packages/cli/src/orchestrator/index.js";
 
 function installFakeDocker(logFile?: string): () => void {
@@ -436,6 +436,64 @@ test("Pi validation checks the provider of the configured agent's default model,
     delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
     process.env.PATH = previousPath;
     restore();
+  }
+});
+
+test("Pi host and image checks open the same store: HOST_PI_DIR, or the configured agent's own", async () => {
+  const root = mkdtempSync(join(tmpdir(), "propr-cli-agent-pi-stores-"));
+  const logFile = join(root, "docker.log");
+  const hostLog = join(root, "pi.log");
+  // Two distinct stores: HOST_PI_DIR holds a login, the managed agent's store holds none.
+  const hostStore = join(root, "host-pi");
+  mkdirSync(hostStore);
+  writeFileSync(join(hostStore, "auth.json"), "{}");
+  const managedRoot = join(root, "agent-credentials");
+  const managedPath = getManagedAgentConfigPath("agent-1", "pi");
+  const managedStore = resolvePiAgentStore(managedPath, { managedCredentialsDir: managedRoot });
+  assert.equal(managedStore, join(managedRoot, "agent-1", ".pi", "agent"));
+  mkdirSync(managedStore, { recursive: true });
+  // A host pi that reports ready only for a store holding a login, and records which it opened.
+  const piBin = mkdtempSync(join(tmpdir(), "propr-cli-agent-pi-"));
+  writeFileSync(join(piBin, "pi"), `#!/bin/sh
+[ "$1" = "--version" ] && { echo 1.6.1; exit 0; }
+printf '%s\\n' "\${PI_CODING_AGENT_DIR:-unset}" >> "${hostLog}"
+if [ -f "\${PI_CODING_AGENT_DIR:-/nonexistent}/auth.json" ]; then echo '{"status":"ready"}'; else echo '{"status":"not_ready","reason":"credentials_not_configured"}'; fi
+`, { mode: 0o755 });
+  const restore = installFakeDocker(logFile);
+  const previousPath = process.env.PATH;
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PATH = `${piBin}${delimiter}${process.env.PATH}`;
+  // The invoking shell's own Pi dir must not decide what the host check opens.
+  process.env.PI_CODING_AGENT_DIR = managedStore;
+  process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "ready" });
+  try {
+    const cfg = fakeConfig({ hostPiDir: hostStore, managedCredentialsDir: managedRoot });
+    const opened = () => {
+      const image = readFileSync(logFile, "utf8").split("\n").filter(line => line.includes(" auth check "));
+      const host = readFileSync(hostLog, "utf8").trim().split("\n");
+      writeFileSync(logFile, "");
+      writeFileSync(hostLog, "");
+      return { image: image.map(line => line.match(/-v (\S+):\/home\/node\/\.pi\/agent:ro/)?.[1]), host };
+    };
+
+    // A standalone host-directory check: both open HOST_PI_DIR.
+    const [standalone] = await validateAgents(fakeOrchestrator(), cfg, { loadPiAgents: async () => [] });
+    assert.equal(standalone.host?.status, "ok");
+    assert.deepEqual(opened(), { image: [hostStore], host: [hostStore] });
+
+    // A configured managed-login agent: both open its own store, not HOST_PI_DIR's login.
+    const agent = { defaultModel: "pi-anthropic/claude-opus-5-5", supportedModels: [], configPath: managedPath };
+    const [configured] = await validateAgents(fakeOrchestrator(), cfg, { loadPiAgents: async () => [agent] });
+    assert.equal(configured.host?.status, "fail");
+    assert.match(configured.host?.fix ?? "", new RegExp(`PI_CODING_AGENT_DIR=${managedStore.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} pi auth check`));
+    assert.deepEqual(opened(), { image: [managedStore], host: [managedStore] });
+  } finally {
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    process.env.PATH = previousPath;
+    restore();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

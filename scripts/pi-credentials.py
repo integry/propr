@@ -242,6 +242,19 @@ def serialize(auth):
     return json.dumps(auth, indent=2, ensure_ascii=False)
 
 
+def serialize_importable(auth):
+    """The merged store as the next run can import it, else None.
+
+    Pi's own layout when it fits MAX_AUTH_BYTES, compact JSON when only that
+    fits (the indentation alone can push a near-limit store over), and None
+    when neither does.
+    """
+    for content in (serialize(auth), json.dumps(auth, ensure_ascii=False, separators=(",", ":"))):
+        if len(content.encode("utf-8")) <= MAX_AUTH_BYTES:
+            return content
+    return None
+
+
 def seed(runtime_auth, snapshot):
     """Record the auth.json copied into the runtime before Pi touches it."""
     content = json.dumps(read_json(runtime_auth), ensure_ascii=True, separators=(",", ":"))
@@ -306,7 +319,18 @@ def write_refreshes(host_auth, seeded, runtime, source=None):
         for provider in written:
             # Merge only the refresh fields into what the host has now.
             current[provider] = {**current[provider], **changes[provider]}
-        write_private(host_auth, serialize(current), metadata)
+        content = serialize_importable(current)
+        if content is None:
+            # A store the next import refuses would lose every stored login, so
+            # the host file keeps its previous (still importable) contents.
+            print(
+                f"Warning: not writing refreshed Pi OAuth credentials back for {', '.join(sorted(written))}: "
+                f"the updated auth.json would exceed {MAX_AUTH_BYTES} bytes, which the next run could not import. "
+                f"The host auth.json keeps its previous login; remove unused provider entries from it, then sign in again.",
+                file=sys.stderr,
+            )
+            return []
+        write_private(host_auth, content, metadata)
     return written
 
 

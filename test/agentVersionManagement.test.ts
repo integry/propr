@@ -6,7 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { AGENT_DEFAULTS } from '@propr/shared';
 import {
-    AGENT_CLI_TYPES,
     AGENT_IMAGE_NAME,
     AGENT_TYPES,
     DEFAULT_AGENT_DOCKER_IMAGES,
@@ -102,9 +101,7 @@ describe('agent version management', () => {
     });
 
     test('bundles the Pi CLI in the agent image version matrix', () => {
-        assert.ok(AGENT_CLI_TYPES.includes('pi'));
-        assert.strictEqual(new Set(AGENT_CLI_TYPES).size, AGENT_CLI_TYPES.length);
-        assert.deepStrictEqual(AGENT_CLI_TYPES.slice(0, AGENT_TYPES.length), [...AGENT_TYPES]);
+        assert.ok((AGENT_TYPES as readonly string[]).includes('pi'));
         assert.strictEqual(AGENT_CLI_PACKAGES.pi, '@earendil-works/pi-coding-agent');
         assert.deepStrictEqual(AGENT_CLI_TAGS.pi, ['latest']);
         assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.6.1');

@@ -43,3 +43,41 @@ test('the live view names a directly declared MCP tool <server>/<tool>', async (
   assert.equal(use?.toolName, 'propr_repository/read_repository_file');
   assert.deepEqual(use?.input, { path: 'README.md' });
 });
+
+/** What a read shows of tool calls and blocks: [kind, call id or text, tool name]. */
+function shape(events: Array<Record<string, unknown>>): unknown[][] {
+  return events.flatMap(event => {
+    // The live view prefixes a call's ID with its stream; the call ID is the rest.
+    if (event.type === 'tool_use') return [['tool_use', String(event.id).replace(/^live:.*?:tool_use:external:/, ''), event.toolName]];
+    if (event.type === 'tool_result') return [['tool_result', event.toolUseId, event.isError === true]];
+    // The stored view shows no thinking for any Pi message, so parity covers visible text.
+    if ((event.type === 'thought' || event.type === 'assistant') && event.internalReasoning !== true) return [['text', event.content]];
+    return [];
+  });
+}
+
+async function liveAndStored(output: string) {
+  const { LiveOutputProjector } = await import('../services/liveOutputStream.js');
+  const { parseStoredOutputContent } = await import('../routes/liveDetailsRoutes.js');
+  const live = new LiveOutputProjector({ taskId: 'pi', epoch: '1', offset: 0 }).feed(output, 0) as Array<Record<string, unknown>>;
+  const { parsed } = parseStoredOutputContent(output);
+  return { live: shape(live), stored: shape(parsed!.events as Array<Record<string, unknown>>) };
+}
+
+test('the stored Pi trace pairs every tool result with its call, as the live view does', async () => {
+  const { live, stored } = await liveAndStored(fixture('pi-1.6.1-json-tool-task.jsonl'));
+  assert.deepEqual(stored, live);
+  // The edit call is known only from its tool_execution_end.
+  assert.ok(stored.some(([kind, id, name]) => kind === 'tool_use' && id === '6UNoPXH4u' && name === 'edit'));
+  stored.forEach(([kind, id], index) => {
+    if (kind === 'tool_result') assert.ok(stored.slice(0, index).some(([k, i]) => k === 'tool_use' && i === id), `call for ${String(id)}`);
+  });
+});
+
+test('a stored Pi trace cut after text_end keeps the completed blocks, as the live view does', async () => {
+  const lines = fixture('pi-1.6.1-json-streamed-blocks.jsonl').split('\n');
+  const cut = `${lines.slice(0, lines.findIndex(line => line.includes('"text_end"')) + 1).join('\n')}\n`;
+  const { live, stored } = await liveAndStored(cut);
+  assert.deepEqual(live, [['text', 'Reading math.js before editing.']]);
+  assert.deepEqual(stored, live);
+});

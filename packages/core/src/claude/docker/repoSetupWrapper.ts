@@ -1,11 +1,11 @@
 import { repositoryWorkflowExecution, buildWorkflowWrapper, markWorkflowWrapperBuilt } from '../../workflow/workflowExecution.js';
-import type { AgentCliType } from '../../agents/constants.js';
+import type { AgentType } from '../../agents/types.js';
 import { buildAgentContainerResourceArgs } from '../../agents/agentContainerResources.js';
 import { claudeConfigSeedScript } from './claudeConfigSeed.js';
 
 export { buildAgentContainerResourceArgs };
 
-const ENTRYPOINT_PATHS: Record<AgentCliType, string> = {
+const ENTRYPOINT_PATHS: Record<AgentType, string> = {
     claude: '/home/node/claude-entrypoint.sh',
     codex: '/home/node/codex-entrypoint.sh',
     antigravity: '/home/node/antigravity-entrypoint.sh',
@@ -14,7 +14,7 @@ const ENTRYPOINT_PATHS: Record<AgentCliType, string> = {
     pi: '/opt/propr/pi-entrypoint.sh'
 };
 
-const GIT_IDENTITIES: Record<AgentCliType, { name: string; email: string }> = {
+const GIT_IDENTITIES: Record<AgentType, { name: string; email: string }> = {
     claude: { name: 'ProPR Claude Bot', email: 'claude-bot@propr.dev' },
     codex: { name: 'ProPR Codex Bot', email: 'codex-bot@propr.dev' },
     antigravity: { name: 'ProPR Antigravity Bot', email: 'antigravity-bot@propr.dev' },
@@ -71,7 +71,7 @@ exec "$entrypoint" "$@"
 export function wrapDockerRunArgsWithRepoSetup(
     dockerArgs: string[],
     dockerImage: string,
-    agentType: AgentCliType
+    agentType: AgentType
 ): string[] {
     const imageIndex = dockerArgs.indexOf(dockerImage);
     if (imageIndex === -1) {

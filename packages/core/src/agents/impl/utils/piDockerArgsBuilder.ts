@@ -141,13 +141,13 @@ function buildPiContainerEnv(params: { config: AgentConfig; githubToken: string;
     return { secretEnv, configEnv: mcpConfig ? { [PI_MCP_CONFIG_ENV]: mcpConfig } : {}, cliArgs: policy?.cliArgs };
 }
 
-/** Host paths of the writable `-v`/`--volume` mounts in a docker argument list. */
-function writableVolumeHostPaths(mountArgs: string[]): string[] {
+/** Host paths of every `-v`/`--volume` mount in a docker argument list, read-only ones included. */
+function volumeHostPaths(mountArgs: string[]): string[] {
     const hostPaths: string[] = [];
     for (const [index, arg] of mountArgs.entries()) {
         if (arg !== '-v' && arg !== '--volume') continue;
-        const [hostPath, , mode] = (mountArgs[index + 1] ?? '').split(':');
-        if (hostPath && !mode?.split(',').includes('ro')) hostPaths.push(hostPath);
+        const [hostPath] = (mountArgs[index + 1] ?? '').split(':');
+        if (hostPath) hostPaths.push(hostPath);
     }
     return hostPaths;
 }
@@ -155,16 +155,18 @@ function writableVolumeHostPaths(mountArgs: string[]): string[] {
 /**
  * The host Pi dir's mount under the root-only source parent. Docker would
  * create a missing host directory, so only an existing source is mounted, and
- * never one that overlaps a writable container mount.
+ * never one that overlaps another mount the task can read: a read-only
+ * workspace (analysis, the scout's repository root) is a second path to the
+ * same credential files just as a writable one is.
  */
-function buildPiConfigMountArgs(params: { configPath?: string; writablePaths: string[]; gitMountArgs: string[] }): string[] {
+function buildPiConfigMountArgs(params: { configPath?: string; taskReadablePaths: string[]; gitMountArgs: string[] }): string[] {
     const { configPath } = params;
     if (!configPath || !fs.existsSync(configPath)) return [];
     const source = fs.realpathSync(configPath);
-    for (const hostPath of [...params.writablePaths, ...writableVolumeHostPaths(params.gitMountArgs)]) {
-        const writable = fs.existsSync(hostPath) ? fs.realpathSync(hostPath) : path.resolve(hostPath);
-        if (source === writable || source.startsWith(path.join(writable, path.sep)) || writable.startsWith(path.join(source, path.sep))) {
-            throw new Error('The Pi credential source overlaps a writable container mount');
+    for (const hostPath of [...params.taskReadablePaths, ...volumeHostPaths(params.gitMountArgs)]) {
+        const readable = fs.existsSync(hostPath) ? fs.realpathSync(hostPath) : path.resolve(hostPath);
+        if (source === readable || source.startsWith(path.join(readable, path.sep)) || readable.startsWith(path.join(source, path.sep))) {
+            throw new Error('The Pi credential source overlaps a task-readable container mount');
         }
     }
     return ['-v', `${configPath}:${PI_CONTAINER_SOURCE_DIR}:rw`];
@@ -185,7 +187,7 @@ export function buildPiDockerArgs(params: PiDockerArgsParams, githubToken: strin
     const { secretEnv, configEnv, cliArgs: toolPolicyArgs } = buildPiContainerEnv({ config, githubToken, repositoryInspection, toolPolicy, environment: analysis ? undefined : params.environment });
     const workspaceMode = analysis ? 'ro' : 'rw';
     const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
-    const configMountArgs = buildPiConfigMountArgs({ configPath, writablePaths: [...(analysis ? [] : [worktreePath]), ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
+    const configMountArgs = buildPiConfigMountArgs({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
     const containerName = buildPiContainerName(config.alias, executionType || (issueNumber === 0 ? 'analysis' : `issue-${issueNumber}`), taskId, modelName);
     const dockerArgs = [
         'run', '--rm', '-i', '--name', containerName, '--security-opt', 'no-new-privileges', '--network', agentContainerNetwork(toolPolicy), '--user', '0:0',

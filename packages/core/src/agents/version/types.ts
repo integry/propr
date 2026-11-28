@@ -2,7 +2,8 @@
  * Version management types and constants for agent CLI tools.
  */
 
-import { AGENT_IMAGE_NAME, type AgentCliType } from '../constants.js';
+import { AGENT_IMAGE_NAME } from '../constants.js';
+import type { AgentType } from '../types.js';
 
 // Re-export CliVersionType from configManager for convenience
 // (it's the canonical definition there since it's part of AgentConfig)
@@ -11,7 +12,7 @@ export type { CliVersionType } from '../../config/configManager.js';
 /**
  * Package names for each agent CLI.
  */
-export const AGENT_CLI_PACKAGES: Record<AgentCliType, string> = {
+export const AGENT_CLI_PACKAGES: Record<AgentType, string> = {
     claude: '@anthropic-ai/claude-code',
     codex: '@openai/codex',
     antigravity: 'https://antigravity.google/cli/install.sh',
@@ -24,7 +25,7 @@ export const AGENT_CLI_PACKAGES: Record<AgentCliType, string> = {
  * Available package tags for each agent type.
  * These are the common tags that can be selected in the UI.
  */
-export const AGENT_CLI_TAGS: Record<AgentCliType, string[]> = {
+export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
     claude: ['stable', 'latest', 'next'],
     codex: ['latest', 'alpha'],
     antigravity: ['latest'],
@@ -37,7 +38,7 @@ export const AGENT_CLI_TAGS: Record<AgentCliType, string[]> = {
  * Default CLI versions for each agent type.
  * These are used when cliVersionType is 'default'.
  */
-export const AGENT_DEFAULT_VERSIONS: Record<AgentCliType, string> = {
+export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     claude: '2.1.330',
     codex: '0.171.0',
     antigravity: '1.5.15',
@@ -100,7 +101,7 @@ export interface NpmVersionInfo {
  * Available versions response for the API.
  */
 export interface AvailableVersionsResponse {
-    agentType: AgentCliType;
+    agentType: AgentType;
     packageName: string;
     defaultVersion: string;
     availableTags: Array<{ tag: string; version: string }>;

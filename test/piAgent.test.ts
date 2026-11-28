@@ -77,7 +77,8 @@ describe('Pi JSON output parser (Pi 1.6.1 fixture)', () => {
         assert.match(log[0].message.content[0].text ?? '', /add subtract\(a, b\)/);
 
         const toolUses = log.flatMap(entry => entry.message.content.filter(item => item.type === 'tool_use'));
-        assert.deepEqual(toolUses.map(item => [item.id, item.name]), [['HEFIeQfFW', 'read'], ['7Rc4Yw8fp', 'read'], ['4vK53wBZb', 'bash']]);
+        // The edit call survives only in its tool_execution_end: it is announced from that record.
+        assert.deepEqual(toolUses.map(item => [item.id, item.name]), [['HEFIeQfFW', 'read'], ['7Rc4Yw8fp', 'read'], ['4vK53wBZb', 'bash'], ['6UNoPXH4u', 'edit']]);
         assert.deepEqual(toolUses[2].input, { command: 'cat missing.txt', timeout: 5 });
         const firstAssistant = log.find(entry => entry.type === 'assistant')!;
         assert.equal(firstAssistant.message.id, 'gen-1795790312-9VMDdqzYpui5kDqt0P0f');
@@ -87,12 +88,48 @@ describe('Pi JSON output parser (Pi 1.6.1 fixture)', () => {
         // turn_end repeats the bash result; each call appears once.
         assert.deepEqual(results.map(item => [item.tool_use_id, item.is_error]), [['4vK53wBZb', true], ['6UNoPXH4u', false], ['HEFIeQfFW', false]]);
         assert.match(results[0].content ?? '', /No such file or directory/);
+        // Every stored result follows the call it answers.
+        const items = log.flatMap(entry => entry.message.content);
+        for (const result of results) {
+            const callIndex = items.findIndex(item => item.type === 'tool_use' && item.id === result.tool_use_id);
+            assert.ok(callIndex >= 0 && callIndex < items.indexOf(result), `call for ${result.tool_use_id}`);
+        }
         const failedEntry = log.find(entry => entry.message.content.some(item => item.tool_use_id === '4vK53wBZb'))!;
         assert.equal(failedEntry.isError, true, 'the failed bash call is a failed persisted event');
 
         const last = log.at(-1)!;
         assert.equal(last.type, 'assistant');
         assert.deepEqual(last.message.content, [{ type: 'text', text: parsed.summary }]);
+    });
+
+    test('announces a call once, from its earliest execution record, whichever of it or its assistant block comes first', () => {
+        const output = [
+            JSON.stringify({ type: 'tool_execution_update', toolCallId: 'c1', toolName: 'bash', args: { command: 'ls' } }),
+            JSON.stringify({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'bash', result: { content: [{ type: 'text', text: 'a' }] } }),
+            JSON.stringify({ type: 'tool_execution_start', toolCallId: 'c2', toolName: 'read', args: { path: 'x' } }),
+            JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c2', name: 'read', arguments: { path: 'x' } }, { type: 'text', text: 'done' }] } }),
+            JSON.stringify({ type: 'message_end', message: { role: 'toolResult', toolCallId: 'c3', toolName: 'write', content: [{ type: 'text', text: 'ok' }] } }),
+        ].join('\n');
+        const items = parsePiOutput(output).conversationLog.flatMap(entry => entry.message.content);
+        assert.deepEqual(items.filter(item => item.type === 'tool_use').map(item => [item.id, item.name, item.input]), [
+            ['c1', 'bash', { command: 'ls' }], ['c2', 'read', { path: 'x' }], ['c3', 'write', {}],
+        ]);
+        assert.deepEqual(items.map(item => item.type), ['tool_use', 'tool_result', 'tool_use', 'text', 'tool_use', 'tool_result']);
+    });
+
+    test('keeps completed streamed blocks when the stream ends before message_end', () => {
+        const lines = fs.readFileSync(new URL('./fixtures/pi/pi-1.6.1-json-streamed-blocks.jsonl', import.meta.url), 'utf8').split('\n');
+        const cut = lines.slice(0, lines.findIndex(line => line.includes('"text_end"')) + 1).join('\n');
+        const parsed = parsePiOutput(cut);
+        assert.equal(parsed.assistantMessages, 0, 'an unended message is not a completed response');
+        assert.equal(parsed.settled, false);
+        assert.deepEqual(parsed.conversationLog.at(-1)?.message.content, [
+            { type: 'thinking', thinking: 'Read the file first, then fix.' },
+            { type: 'text', text: 'Reading math.js before editing.' },
+        ]);
+        // With its message_end, the final message replaces the streamed blocks.
+        const whole = parsePiOutput(lines.slice(0, 20).join('\n')).conversationLog.filter(entry => entry.type === 'assistant');
+        assert.equal(whole.length, 1);
     });
 
     test('keeps thinking blocks as thinking content', () => {
@@ -152,7 +189,7 @@ describe('Pi run outcome', () => {
         assert.equal(response.summary, parsePiOutput(FIXTURE).summary);
         assert.equal(response.providerCostUsd, response.cost);
         assert.deepEqual(response.tokenUsage, { input_tokens: 3785, output_tokens: 229, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
-        assert.equal(response.conversationLog?.length, 6);
+        assert.equal(response.conversationLog?.length, 7);
         assert.equal(agentResultToMetricsResult(response).providerCostUsd, response.providerCostUsd, 'metrics record the provider cost');
     });
 
@@ -238,7 +275,7 @@ describe('Pi Docker args', () => {
         }
     });
 
-    test('rejects a credential source also exposed through a writable workspace, git or goal mount', () => {
+    test('rejects a credential source also exposed through any task-readable workspace, git or goal mount', () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-source-overlap-'));
         try {
             const source = path.join(root, 'agent');
@@ -249,7 +286,12 @@ describe('Pi Docker args', () => {
             assert.throws(() => buildPiDockerArgs({ ...params, worktreePath: root }, ''), /credential source overlaps/);
             assert.throws(() => buildPiDockerArgs({ ...params, gitMountArgs: ['-v', `${source}:/somewhere:rw`] }, ''), /credential source overlaps/);
             assert.throws(() => buildPiDockerArgs({ ...params, goalSession: { hostDir: root, sessionId: 'goal' } }, ''), /credential source overlaps/);
-            assert.doesNotThrow(() => buildPiDockerArgs({ ...params, worktreePath: root, mode: 'analysis' }, ''));
+            assert.throws(() => buildPiDockerArgs({ ...params, gitMountArgs: ['-v', `${source}:/somewhere:ro`] }, ''), /credential source overlaps/);
+            // The read-only analysis workspace and the scout's repository root are readable paths to the same files.
+            assert.throws(() => buildPiDockerArgs({ ...params, worktreePath: root, mode: 'analysis' }, ''), /credential source overlaps/);
+            assert.throws(() => buildPiDockerArgs({ ...params, worktreePath: root, mode: 'analysis', repositoryInspection: true }, ''), /credential source overlaps/);
+            assert.throws(() => buildPiDockerArgs({ ...params, worktreePath: source, mode: 'analysis', repositoryInspection: true }, ''), /credential source overlaps/);
+            assert.doesNotThrow(() => buildPiDockerArgs({ ...params, mode: 'analysis', repositoryInspection: true }, ''));
         } finally {
             fs.rmSync(root, { recursive: true, force: true });
         }

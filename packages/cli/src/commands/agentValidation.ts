@@ -35,6 +35,7 @@ import {
   antigravityMissingLoginReason,
   LOGINABLE_AGENT_TYPES,
   buildAgentLoginCommand,
+  getManagedAgentConfigRelativePath,
   getPiLoginProviders,
   isValidAgentLoginProvider,
   type AgentLoginOptions,
@@ -142,10 +143,11 @@ function shellArg(arg: string): string {
   return /^[A-Za-z0-9_./:=@+-]+$/.test(arg) ? arg : `"${arg.replace(/["\\$`]/g, "\\$&")}"`;
 }
 
-function hostDebugCommand(d: AgentValidationDescriptor, piProvider: string): string {
+function hostDebugCommand(d: AgentValidationDescriptor, piProvider: string, piStore?: string): string {
   if (!d.hostBin || !d.hostInvocation) return d.type;
-  const { args } = d.hostInvocation({ prompt: "test", promptFileHost: "test", piProvider });
-  return [d.hostBin, ...args].map(shellArg).join(" ");
+  const { args, env } = d.hostInvocation({ prompt: "test", promptFileHost: "test", piProvider, piStore });
+  const assignments = Object.entries(env ?? {}).map(([key, value]) => `${key}=${shellArg(value)}`);
+  return [...assignments, ...[d.hostBin, ...args].map(shellArg)].join(" ");
 }
 
 /** Classify a finished run as ok/fail with a concise human detail. */
@@ -211,7 +213,8 @@ interface AgentValidationDescriptor {
   defaultHostDir: string;
   /** Host CLI binary name, or undefined when no host invocation is known. */
   hostBin?: string;
-  hostInvocation?: (ctx: { prompt: string; promptFileHost: string; piProvider: string }) => { args: string[]; stdin?: string };
+  /** `env` is added to the host environment, e.g. the Pi store both checks open. */
+  hostInvocation?: (ctx: { prompt: string; promptFileHost: string; piProvider: string; piStore?: string }) => { args: string[]; stdin?: string; env?: Record<string, string> };
   imageInvocation: (ctx: ImageContext) => { args: string[]; stdin?: string };
   /** Args (after the image) that print the CLI version inside the container. */
   versionArgs: string[];
@@ -261,8 +264,30 @@ export function resolvePiValidationProvider(
     }
     return chosen;
   }
-  const agent = agents.find((candidate) => hostDir !== undefined && candidate.configPath === hostDir) ?? agents[0];
+  const agent = selectPiValidationAgent(agents, hostDir);
   return (agent && getPiLoginProviders(agent.supportedModels ?? [], agent.defaultModel)[0]) ?? DEFAULT_PI_LOGIN_PROVIDER;
+}
+
+/** The configured Pi agent validation checks: the one using `hostDir`, else the first. */
+export function selectPiValidationAgent<T extends PiAgentModels>(agents: readonly T[], hostDir?: string): T | undefined {
+  return agents.find((candidate) => hostDir !== undefined && candidate.configPath === hostDir) ?? agents[0];
+}
+
+/**
+ * The host directory a configured Pi agent's `configPath` names, resolved as
+ * the runtime resolves it: a ProPR-managed login below the stack's managed
+ * credential root, Pi's portable default through HOST_PI_DIR, `~` against HOME.
+ */
+export function resolvePiAgentStore(
+  configPath: string,
+  cfg: Pick<OrchestratorConfig, "hostPiDir" | "managedCredentialsDir">,
+  home: string = homedir()
+): string {
+  const managed = getManagedAgentConfigRelativePath(configPath);
+  if (managed) return join(cfg.managedCredentialsDir ?? join(home, ".propr", "agent-credentials"), managed);
+  if (configPath === AGENT_DEFAULTS.pi.configPath) return cfg.hostPiDir ?? join(home, ".pi", "agent");
+  if (configPath.startsWith("~")) return join(home, configPath.slice(1));
+  return configPath;
 }
 
 /**
@@ -493,7 +518,8 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
     // the host login would keep a consumed refresh token. Both checks run the
     // health check's `pi auth check --no-refresh` instead: no token rotation
     // and no model tokens spent. (The version cell covers `pi --version`.)
-    hostInvocation: ({ piProvider }) => ({ args: piAuthCheckArgs(piProvider) }),
+    // The host check opens the store the image check mounts, not the shell's default.
+    hostInvocation: ({ piProvider, piStore }) => ({ args: piAuthCheckArgs(piProvider), ...(piStore ? { env: { PI_CODING_AGENT_DIR: piStore } } : {}) }),
     imageInvocation: ({ image, hostDir, workspaceDir, piProvider }) => ({
       args: [
         // Read-only, as for the health check: nothing is refreshed, so the
@@ -732,13 +758,22 @@ export async function validateAgents(
   const selected = agents.length
     ? DESCRIPTORS.filter((d) => agents.includes(d.type))
     : configuredDescriptors(cfg);
-  // Both Pi checks cover the same provider: the operator's choice, else the
-  // configured agent's default model's, else the default login provider.
-  const piProvider = !selected.some((d) => d.type === "pi")
-    ? DEFAULT_PI_LOGIN_PROVIDER
-    : options.piProvider?.trim()
-      ? resolvePiValidationProvider(options.piProvider)
-      : resolvePiValidationProvider(undefined, await options.loadPiAgents?.().catch(() => []) ?? [], cfg.hostPiDir);
+  // Both Pi checks cover the same provider and open the same store: the
+  // operator's provider with HOST_PI_DIR, else the configured agent's default
+  // model's provider with that agent's own store, else the default login
+  // provider with HOST_PI_DIR.
+  let piProvider = DEFAULT_PI_LOGIN_PROVIDER;
+  let piStore = cfg.hostPiDir;
+  if (selected.some((d) => d.type === "pi")) {
+    if (options.piProvider?.trim()) {
+      piProvider = resolvePiValidationProvider(options.piProvider);
+    } else {
+      const agents = (await options.loadPiAgents?.().catch(() => []) ?? [])
+        .map((agent) => ({ ...agent, configPath: agent.configPath ? resolvePiAgentStore(agent.configPath, cfg) : undefined }));
+      piProvider = resolvePiValidationProvider(undefined, agents, cfg.hostPiDir);
+      piStore = selectPiValidationAgent(agents, cfg.hostPiDir)?.configPath ?? piStore;
+    }
+  }
   options.signal?.throwIfAborted();
 
   const tmp = mkdtempSync(join(tmpdir(), "propr-validate-"));
@@ -753,15 +788,16 @@ export async function validateAgents(
     if (!commandExists(d.hostBin)) {
       return { status: "warn", detail: `${d.hostBin} not installed on host — skipped` };
     }
-    const { args, stdin } = d.hostInvocation({ prompt: VALIDATION_PROMPT, promptFileHost, piProvider });
+    const { args, stdin, env } = d.hostInvocation({ prompt: VALIDATION_PROMPT, promptFileHost, piProvider, piStore });
     const run = await execAsync(d.hostBin, args, {
       input: stdin,
       cwd: workspaceDir,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
       timeoutMs: VALIDATION_TIMEOUT_MS,
       signal: options.signal,
     });
     const ev = (d.evaluate ?? evaluateRun)(run, { piProvider });
-    return { status: ev.ok ? "ok" : "fail", detail: ev.detail, ...(ev.ok ? {} : { fix: `Run \`${hostDebugCommand(d, piProvider)}\` on the host to debug ${d.type} auth.` }) };
+    return { status: ev.ok ? "ok" : "fail", detail: ev.detail, ...(ev.ok ? {} : { fix: `Run \`${hostDebugCommand(d, piProvider, piStore)}\` on the host to debug ${d.type} auth.` }) };
   };
 
   const runImage = async (d: AgentValidationDescriptor, image: string | undefined, hostDir: string | undefined): Promise<AgentCell> => {
@@ -827,7 +863,7 @@ export async function validateAgents(
     options.onProgress?.(`running checks for ${selected.length} configured agent${selected.length === 1 ? "" : "s"} (one agent at a time)…`);
     return await mapWithConcurrency(selected, AGENT_VALIDATION_CONCURRENCY, async (d) => {
         const image = cfg.images[d.imageKey];
-        let hostDir = cfg[d.hostDirKey] as string | undefined;
+        let hostDir = d.type === "pi" ? piStore : cfg[d.hostDirKey] as string | undefined;
         if (d.type === "vibe" && !hostDir && cfg.mistralApiKey) {
           hostDir = join(tmp, "vibe-config");
           mkdirSync(hostDir, { recursive: true, mode: 0o700 });

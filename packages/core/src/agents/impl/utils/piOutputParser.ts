@@ -59,6 +59,8 @@ interface PiEvent {
     success?: boolean;
     finalError?: string;
     errorMessage?: string;
+    /** `message_update` only: one streaming step of the current assistant message. */
+    assistantMessageEvent?: { type?: string; contentIndex?: number; content?: unknown };
 }
 
 export interface PiConversationContentItem {
@@ -180,6 +182,10 @@ function timestampOf(message: PiMessage | undefined, fallback: string): string {
     return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : fallback;
 }
 
+function toolUseItem(id: string | undefined, name: unknown, input: unknown): PiConversationContentItem {
+    return { type: 'tool_use', id, name: readablePiToolName(typeof name === 'string' && name ? name : undefined), input: input ?? {} };
+}
+
 function assistantContent(content: PiMessage['content']): PiConversationContentItem[] {
     if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
     if (!Array.isArray(content)) return [];
@@ -189,7 +195,7 @@ function assistantContent(content: PiMessage['content']): PiConversationContentI
         if (block.type === 'text' && typeof block.text === 'string' && block.text) items.push({ type: 'text', text: block.text });
         else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) items.push({ type: 'thinking', thinking: block.thinking });
         else if (block.type === 'toolCall') {
-            items.push({ type: 'tool_use', id: typeof block.id === 'string' ? block.id : undefined, name: readablePiToolName(typeof block.name === 'string' ? block.name : undefined), input: block.arguments ?? {} });
+            items.push(toolUseItem(typeof block.id === 'string' ? block.id : undefined, block.name, block.arguments));
         }
     }
     return items;
@@ -218,7 +224,13 @@ class PiOutputAccumulator {
     private cost = 0;
     private costComplete = true;
     private readonly toolResults = new Set<string>();
-    private readonly nestedCalls = new Set<string>();
+    /** Calls already announced by a tool_use entry, from an assistant block or an execution record. */
+    private readonly emittedCalls = new Set<string>();
+    /** Name and arguments of each call, from the earliest execution record that carried them. */
+    private readonly executedCalls = new Map<string, { name?: string; input?: unknown }>();
+    /** Completed text/thinking blocks of the assistant message still streaming, by `contentIndex`. */
+    private readonly streamedBlocks = new Map<number, PiConversationContentItem>();
+    private streamedTimestamp?: string;
     private lastTimestamp = new Date(0).toISOString();
     private retryError?: string;
 
@@ -228,17 +240,23 @@ class PiOutputAccumulator {
                 if (!this.result.sessionId && typeof event.id === 'string') this.result.sessionId = event.id;
                 if (typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
                 return;
+            case 'message_start':
+                if (isRecord(event.message) && event.message.role === 'assistant') {
+                    // A message that never ended keeps the blocks it completed.
+                    this.flushStreamedBlocks();
+                    this.streamedTimestamp = timestampOf(event.message, this.lastTimestamp);
+                }
+                return;
+            case 'message_update':
+                if (isRecord(event.assistantMessageEvent)) this.addStreamedBlock(event.assistantMessageEvent);
+                return;
             case 'message_end':
                 if (isRecord(event.message)) this.addMessage(event.message);
                 return;
             case 'tool_execution_start':
-                if (typeof event.toolCallId === 'string' && typeof event.parentToolCallId === 'string') this.addNestedToolCall(event);
-                return;
+            case 'tool_execution_update':
             case 'tool_execution_end':
-                if (typeof event.toolCallId === 'string') {
-                    const isError = event.isError === true || event.result?.isError === true;
-                    this.addToolResult(event.toolCallId, blockText(event.result?.content), isError, this.lastTimestamp);
-                }
+                if (typeof event.toolCallId === 'string') this.addToolExecution(event, event.toolCallId);
                 return;
             case 'agent_settled':
                 this.result.settled = true;
@@ -258,6 +276,7 @@ class PiOutputAccumulator {
             const text = blockText(message.content);
             this.result.conversationLog.push({ type: 'user', timestamp, message: { role: 'user', content: text ? [{ type: 'text', text }] : [] } });
         } else if (message.role === 'toolResult' && typeof message.toolCallId === 'string') {
+            this.rememberCall(message.toolCallId, message.toolName, undefined);
             this.addToolResult(message.toolCallId, blockText(message.content), message.isError === true, timestamp);
         } else if (message.role === 'assistant') {
             this.addAssistant(message, timestamp);
@@ -265,6 +284,8 @@ class PiOutputAccumulator {
     }
 
     private addAssistant(message: PiMessage, timestamp: string): void {
+        // message_end carries the message's authoritative content.
+        this.streamedBlocks.clear();
         this.result.assistantMessages += 1;
         const usage = toTokenUsage(message.usage);
         if (usage) addUsage(this.usage, usage);
@@ -287,36 +308,81 @@ class PiOutputAccumulator {
                 ...(message.responseId && { id: message.responseId }),
                 role: 'assistant',
                 ...(model && { model }),
-                content: assistantContent(message.content),
+                content: this.announceCalls(assistantContent(message.content)),
                 ...(usage && { usage }),
             },
         });
     }
 
+    /** Drops the assistant toolCall blocks an execution record already announced; marks the rest announced. */
+    private announceCalls(items: PiConversationContentItem[]): PiConversationContentItem[] {
+        return items.filter(item => {
+            if (item.type !== 'tool_use' || !item.id) return true;
+            if (this.emittedCalls.has(item.id)) return false;
+            this.emittedCalls.add(item.id);
+            return true;
+        });
+    }
+
+    private rememberCall(id: string, name: unknown, input: unknown): void {
+        const known = this.executedCalls.get(id) ?? {};
+        this.executedCalls.set(id, {
+            name: known.name ?? (typeof name === 'string' && name ? name : undefined),
+            input: known.input ?? (isRecord(input) ? input : undefined),
+        });
+    }
+
     /**
-     * A tool call made from a `codemode` script (an MCP tool, typically) never
-     * appears as an assistant `toolCall` block: its execution events are the
-     * only record, so it gets its own tool_use entry before its result.
+     * Execution records name every call. A call missing from the assistant
+     * messages (one a `codemode` script made, or one whose assistant message the
+     * output lacks) is announced from them: at its start, else before its result.
      */
-    private addNestedToolCall(event: PiEvent): void {
-        const id = event.toolCallId as string;
-        if (this.nestedCalls.has(id)) return;
-        this.nestedCalls.add(id);
+    private addToolExecution(event: PiEvent, id: string): void {
+        this.rememberCall(id, event.toolName, event.args);
+        if (event.type === 'tool_execution_start') {
+            this.announceExecutedCall(id);
+        } else if (event.type === 'tool_execution_end') {
+            const isError = event.isError === true || event.result?.isError === true;
+            this.addToolResult(id, blockText(event.result?.content), isError, this.lastTimestamp);
+        }
+    }
+
+    private announceExecutedCall(id: string): void {
+        if (this.emittedCalls.has(id)) return;
+        this.emittedCalls.add(id);
+        const call = this.executedCalls.get(id);
         this.result.conversationLog.push({
             type: 'assistant',
             timestamp: this.lastTimestamp,
-            message: { role: 'assistant', content: [{ type: 'tool_use', id, name: readablePiToolName(event.toolName), input: event.args ?? {} }] },
+            message: { role: 'assistant', content: [toolUseItem(id, call?.name, call?.input)] },
         });
+    }
+
+    /** `text_end`/`thinking_end` complete a block before its message ends; message_end supersedes them. */
+    private addStreamedBlock(update: NonNullable<PiEvent['assistantMessageEvent']>): void {
+        const index = update.contentIndex;
+        if (typeof index !== 'number' || typeof update.content !== 'string' || !update.content) return;
+        if (update.type === 'text_end') this.streamedBlocks.set(index, { type: 'text', text: update.content });
+        else if (update.type === 'thinking_end') this.streamedBlocks.set(index, { type: 'thinking', thinking: update.content });
+    }
+
+    private flushStreamedBlocks(): void {
+        if (!this.streamedBlocks.size) return;
+        const content = [...this.streamedBlocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
+        this.streamedBlocks.clear();
+        this.result.conversationLog.push({ type: 'assistant', timestamp: this.streamedTimestamp ?? this.lastTimestamp, message: { role: 'assistant', content } });
     }
 
     /** Pi reports a call's result as a tool_execution_end and as a toolResult message; one entry per call. */
     private addToolResult(toolCallId: string, text: string, isError: boolean, timestamp: string): void {
         if (this.toolResults.has(toolCallId)) return;
         this.toolResults.add(toolCallId);
+        this.announceExecutedCall(toolCallId);
         this.result.conversationLog.push(toolResultEntry(toolCallId, text, isError, timestamp));
     }
 
     finish(): ParsedPiOutput {
+        this.flushStreamedBlocks();
         if (this.result.assistantMessages > 0) {
             this.result.tokenUsage = this.usage;
             if (this.costComplete) this.result.costUsd = this.cost;

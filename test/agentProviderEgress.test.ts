@@ -10,7 +10,7 @@ import { buildCodexStreamConfigArgs, resolveCodexStreamConfig } from '../package
 import { AGENT_EGRESS_PROXY_SUPPORT } from '../packages/core/src/network/egressAllowlist.js';
 import { executeWithNetworkPolicy } from '../packages/core/src/network/egressExecution.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
-import type { AgentCliType } from '../packages/core/src/agents/constants.js';
+import type { AgentType } from '../packages/core/src/agents/types.js';
 
 // Runs each agent CLI marked supported in AGENT_EGRESS_PROXY_SUPPORT inside a
 // restricted container, with only its built-in allowlist and a deliberately
@@ -32,7 +32,7 @@ const codexTransport = (transport: 'websocket' | 'sse') => buildCodexStreamConfi
     .map(arg => `'${arg.replaceAll("'", `'\\''`)}'`).join(' ');
 
 /** One invocation per supported transport, each with a credential the provider rejects. */
-const CASES: Array<{ name: string; agent: AgentCliType; env: string[]; setup?: string; command: string }> = [
+const CASES: Array<{ name: string; agent: AgentType; env: string[]; setup?: string; command: string }> = [
     {
         // stream-json carries the provider's error (text mode only prints "Execution error"); the
         // non-essential traffic (telemetry, error reporting, auto-update) is denied by the proxy anyway.
