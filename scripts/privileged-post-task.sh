@@ -72,11 +72,13 @@ propr_as_node() {
     "${propr_node_exec[@]}" "$@"
 }
 
-# propr_copy_task_file_back SOURCE_ROOT SOURCE_RELPATH DEST_ROOT DEST_RELPATH MAX_BYTES MODE [--parents] [--force-mode]
+# propr_copy_task_file_back SOURCE_ROOT SOURCE_RELPATH DEST_ROOT DEST_RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST]
 # SOURCE_RELPATH may instead be match:SUFFIX for the first file under
-# SOURCE_ROOT whose path ends in /SUFFIX. Returns 0 when copied, 3 when there
-# is no source file, and 2 (after a diagnostic on stderr) otherwise. Call it
-# through run_privileged_post_task.
+# SOURCE_ROOT whose path ends in /SUFFIX. Returns 0 when copied (or, with
+# --if-unchanged, when nothing changed), 3 when there is no source file, 4 when
+# --if-unchanged kept a destination that changed since its baseline, and 2
+# (after a diagnostic on stderr) otherwise. Call it through
+# run_privileged_post_task.
 propr_copy_task_file_back() {
     local source_root="$1" source_path="$2" dest_root="$3" dest_path="$4" max_bytes="$5" mode="$6"
     shift 6
@@ -92,8 +94,20 @@ propr_copy_task_file_back() {
     if [ "${statuses[0]}" = "3" ] && [ "${statuses[1]}" = "3" ]; then
         return 3
     fi
+    if [ "${statuses[0]}" = "0" ] && [ "${statuses[1]}" = "4" ]; then
+        return 4
+    fi
     if [ "${statuses[0]}" != "0" ] || [ "${statuses[1]}" != "0" ]; then
         return 2
     fi
     return 0
+}
+
+# propr_task_file_digest ROOT RELPATH MAX_BYTES: the write-back baseline of a
+# host credential file for --if-unchanged, printed as its SHA-256 or "absent".
+# Run it with the entrypoint's privileges before the task starts, so the
+# baseline stays in the entrypoint's shell, out of the task's reach. Fails
+# (status 2, with a diagnostic) for a symlinked, non-regular or oversized file.
+propr_task_file_digest() {
+    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I "$propr_task_file_transfer" digest "$1" "$2" "$3"
 }

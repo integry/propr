@@ -54,14 +54,45 @@ function makeSandbox(prefix: string): Sandbox {
     return { dir, bin, home, stub, reset };
 }
 
-function installEntrypoint(sandbox: Sandbox, name: string, replacements: Array<[string, string]>): string {
+function installEntrypoint(sandbox: Sandbox, name: string, replacements: Array<[string, string]>, postTaskHelper = POST_TASK_HELPER): string {
     let script = fs.readFileSync(path.join(process.cwd(), 'scripts', name), 'utf8');
     for (const [from, to] of replacements) script = script.replaceAll(from, to);
     // Last, so the checkout path survives the /home/node replacement.
-    script = script.replaceAll('/opt/propr/privileged-post-task.sh', POST_TASK_HELPER);
+    script = script.replaceAll('/opt/propr/privileged-post-task.sh', postTaskHelper);
     const entrypoint = path.join(sandbox.dir, name);
     fs.writeFileSync(entrypoint, script, { mode: 0o755 });
     return entrypoint;
+}
+
+// A host store owned by another UID than node's: 1001, or 1002 when the runner
+// itself is 1001 (as on GitHub Actions).
+const FOREIGN_ID = process.getuid?.() === 1001 || process.getgid?.() === 1001 ? 1002 : 1001;
+const ownerLog = (sandbox: Sandbox) => path.join(sandbox.dir, 'owner.log');
+const ownerCalls = (sandbox: Sandbox): unknown[][] => (fs.existsSync(ownerLog(sandbox))
+    ? fs.readFileSync(ownerLog(sandbox), 'utf8').trim().split('\n').map(line => JSON.parse(line) as unknown[])
+    : []);
+const foreignOwnerInstall = (foreign: number, hostDir: string, log: string) => [
+    `import sys; sys.dont_write_bytecode = True; sys.path.insert(0, ${JSON.stringify(path.join(process.cwd(), 'test', 'fixtures'))})`,
+    `import foreign_owner; foreign_owner.install(${foreign}, ${JSON.stringify(hostDir)}, ${JSON.stringify(log)})`,
+].join('; ');
+
+/**
+ * The shared post-task helper with a task-file-transfer.py whose root writer
+ * sees the host store as owned by `foreign` (see test/fixtures/foreign_owner.py).
+ * The values are baked in: post-task steps run with an emptied environment.
+ */
+function installForeignOwnerPostTask(sandbox: Sandbox, foreign: number, hostDir: string): string {
+    const lib = path.join(sandbox.dir, 'post-task-lib');
+    fs.mkdirSync(lib);
+    fs.copyFileSync(POST_TASK_HELPER, path.join(lib, 'privileged-post-task.sh'));
+    const transfer = path.join(process.cwd(), 'scripts', 'task-file-transfer.py');
+    fs.writeFileSync(path.join(lib, 'task-file-transfer.py'), [
+        'import runpy, sys',
+        `if sys.argv[1] == "write": ${foreignOwnerInstall(foreign, hostDir, ownerLog(sandbox))}`,
+        `sys.argv[0] = ${JSON.stringify(transfer)}`,
+        `runpy.run_path(${JSON.stringify(transfer)}, run_name="__main__")`,
+    ].join('\n'));
+    return path.join(lib, 'privileged-post-task.sh');
 }
 
 type RunResult = { code: number | null; stderr: string; stopSeconds?: number; taskPid?: number };
@@ -90,6 +121,16 @@ async function runEntrypoint(entrypoint: string, args: string[], env: NodeJS.Pro
     return { code, stderr, stopSeconds: (Date.now() - stoppedAt) / 1000, taskPid };
 }
 
+// The OpenCode helper calls of one run. The root steps (baseline, write-back)
+// hold the pinned host store; node's steps (seed, export) never do. export and
+// sync-from-stdin run as one pipeline, so their order is free.
+const helperCalls = (log: string) => fs.readFileSync(log, 'utf8').trim().split('\n');
+function assertOneWriteBack(log: string, beforeWriteBack: string[] = ['baseline pinned', 'seed']): void {
+    const calls = helperCalls(log);
+    assert.deepEqual(calls.slice(0, beforeWriteBack.length), beforeWriteBack);
+    assert.deepEqual(calls.slice(beforeWriteBack.length).sort(), ['export', 'sync-from-stdin pinned']);
+}
+
 function assertStopped(result: RunResult, signal: NodeJS.Signals): void {
     assert.equal(result.code, signal === 'SIGTERM' ? 143 : 130, result.stderr);
     assert.ok(result.stopSeconds! < 5, `stopped in ${result.stopSeconds}s, not within a few seconds`);
@@ -105,7 +146,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
     const sql = (db: string, script: string) => execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.executescript(sys.argv[2])', db, script]);
     const hostValue = (db: string) => execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM credential WHERE id=\'cred-openai\'").fetchone()[0])', db], { encoding: 'utf8' }).trim();
 
-    async function withOpenCode(body: (ctx: { entrypoint: string; env: NodeJS.ProcessEnv; hostDb: string; ready: string; helperLog: string; plantedLog: string; runtimeData: string; source: string; sandbox: Sandbox }) => Promise<void>): Promise<void> {
+    type OpenCodeContext = { entrypoint: string; env: NodeJS.ProcessEnv; hostDb: string; ready: string; helperLog: string; plantedLog: string; runtimeData: string; source: string; sandbox: Sandbox };
+    async function withOpenCode(body: (ctx: OpenCodeContext) => Promise<void>, options: { foreignOwner?: number } = {}): Promise<void> {
         const sandbox = makeSandbox('propr-opencode-stop-');
         const { planter, plantedLog } = writePlanter(sandbox);
         try {
@@ -117,8 +159,16 @@ describe('opencode-entrypoint.sh stop handling', () => {
             const helperLog = path.join(sandbox.dir, 'helper.log');
             const helper = path.join(sandbox.dir, 'opencode-credentials.py');
             fs.writeFileSync(helper, [
-                'import runpy, sys',
-                `with open(${JSON.stringify(helperLog)}, "a") as log: log.write(sys.argv[1] + "\\n")`,
+                'import os, runpy, sys',
+                // The action, and whether it holds the pinned host store (fd 9):
+                // only the root steps may, never the node steps.
+                `with open(${JSON.stringify(helperLog)}, "a") as log: log.write(sys.argv[1] + (" pinned" if os.path.isdir("/proc/self/fd/9") else "") + "\\n")`,
+                // The root writer, facing a store owned by another UID.
+                ...(options.foreignOwner ? [
+                    `if sys.argv[1] == "sync-from-stdin": ${foreignOwnerInstall(options.foreignOwner, source, ownerLog(sandbox))}`,
+                    // node's own steps cannot even look into the private store.
+                    `if sys.argv[1] in ("seed", "export"): sys.dont_write_bytecode = True; sys.path.insert(0, ${JSON.stringify(path.join(process.cwd(), 'test', 'fixtures'))}); import foreign_owner; foreign_owner.deny_access(${JSON.stringify(source)})`,
+                ] : []),
                 `sys.argv[0] = ${JSON.stringify(credentialsScript)}`,
                 `runpy.run_path(${JSON.stringify(credentialsScript)}, run_name="__main__")`,
             ].join('\n'));
@@ -138,7 +188,13 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 'if [ -n "${PROPR_TEST_HANG:-}" ]; then echo $$ > "$PROPR_TEST_HANG"; exec sleep 60; fi',
                 'exit "${PROPR_TEST_EXIT:-0}"',
             ].join('\n'));
-            const entrypoint = installEntrypoint(sandbox, 'opencode-entrypoint.sh', [['/home/node', sandbox.home]]);
+            if (options.foreignOwner) {
+                // A private store: 0700 directory, 0600 files.
+                fs.chmodSync(hostDb, 0o600);
+                fs.chmodSync(source, 0o700);
+            }
+            const postTask = options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER;
+            const entrypoint = installEntrypoint(sandbox, 'opencode-entrypoint.sh', [['/home/node', sandbox.home]], postTask);
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
                 HOME: sandbox.home,
@@ -161,7 +217,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
             const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_EXIT: '7' }, ready);
             assert.equal(result.code, 7, result.stderr);
             assert.equal(hostValue(hostDb), oauth('refresh-2'));
-            assert.deepEqual(fs.readFileSync(helperLog, 'utf8').trim().split('\n'), ['seed', 'sync']);
+            assertOneWriteBack(helperLog);
             assert.doesNotMatch(result.stderr, /Warning: could not/);
             assert.deepEqual(plantedRuns(plantedLog), [], 'post-task steps ran programs the task planted on PATH');
         });
@@ -198,7 +254,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_HANG: ready }, ready, signal);
                 assertStopped(result, signal);
                 assert.equal(hostValue(hostDb), oauth('refresh-2'));
-                assert.deepEqual(fs.readFileSync(helperLog, 'utf8').trim().split('\n'), ['seed', 'sync']);
+                assertOneWriteBack(helperLog);
             });
         });
     }
@@ -235,7 +291,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 const result = await runEntrypoint(entrypoint, ['opencode-run', '--format', 'json'], { ...env, PROPR_TEST_HANG: ready, TMPDIR: tmp }, ready, signal);
                 assertStopped(result, signal);
                 assert.equal(hostValue(hostDb), oauth('refresh-2'));
-                assert.deepEqual(fs.readFileSync(helperLog, 'utf8').trim().split('\n'), ['seed', 'agent-stopped', 'sync'], result.stderr);
+                assertOneWriteBack(helperLog, ['baseline pinned', 'seed', 'agent-stopped']);
                 assert.deepEqual(fs.readdirSync(tmp), [], 'opencode-run still removes the prompt file');
             });
         });
@@ -244,12 +300,116 @@ describe('opencode-entrypoint.sh stop handling', () => {
     test('a stalled write-back is bounded and reported instead of outliving the stop timeout', async () => {
         await withOpenCode(async ({ entrypoint, env, ready }) => {
             const stalled = path.join(path.dirname(ready), 'stalled-helper.py');
-            fs.writeFileSync(stalled, 'import sys, time\nif sys.argv[1] == "sync": time.sleep(30)\n');
+            fs.writeFileSync(stalled, [
+                'import runpy, sys, time',
+                'if sys.argv[1] == "sync-from-stdin": time.sleep(30)',
+                `sys.argv[0] = ${JSON.stringify(credentialsScript)}`,
+                `runpy.run_path(${JSON.stringify(credentialsScript)}, run_name="__main__")`,
+            ].join('\n'));
             const result = await runEntrypoint(entrypoint, ['fake-agent'], {
                 ...env, PROPR_TEST_HANG: ready, PROPR_OPENCODE_CREDENTIALS_HELPER: stalled, PROPR_CREDENTIAL_WRITE_BACK_TIMEOUT: '1',
             }, ready, 'SIGTERM');
             assertStopped(result, 'SIGTERM');
             assert.match(result.stderr, /Warning: could not write refreshed OpenCode credentials back/);
+        });
+    });
+
+    // The host store belongs to another UID than node's and is private (0700
+    // directory, 0600 files), as for an operator whose server user is not
+    // UID 1000. node cannot traverse it, so it never gets the pinned store: the
+    // baseline and the final write keep root's rights, everything else is node's.
+    for (const signal of [undefined, 'SIGTERM'] as const) {
+        test(`${signal ? `after ${signal}, ` : ''}writes the refresh into a private OpenCode 2 database owned by another UID in place, keeping its owner and mode`, async () => {
+            await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, source, sandbox }) => {
+                const before = fs.statSync(hostDb);
+                const result = await runEntrypoint(entrypoint, ['fake-agent'], signal ? { ...env, PROPR_TEST_HANG: ready } : env, ready, signal);
+                if (signal) assertStopped(result, signal); else assert.equal(result.code, 0, result.stderr);
+                assert.deepEqual(JSON.parse(hostValue(hostDb)), JSON.parse(oauth('refresh-2')));
+                assertOneWriteBack(helperLog);
+                // One SQLite transaction in place: same file, no ownership change.
+                assert.equal(fs.statSync(hostDb).ino, before.ino);
+                assert.deepEqual(ownerCalls(sandbox).filter(call => call[0] !== 'replace'), []);
+                assert.equal(fs.statSync(hostDb).mode & 0o7777, 0o600);
+                assert.equal(fs.statSync(source).mode & 0o7777, 0o700, 'the store directory mode is untouched');
+                assert.deepEqual(fs.readdirSync(source), ['opencode.db'], 'no journal or temporary file is left behind');
+                assert.doesNotMatch(result.stderr, /Warning: could not/);
+            }, { foreignOwner: FOREIGN_ID });
+        });
+    }
+
+    test('writes the refresh to a 1.x host\'s private auth.json owned by another UID, keeping its owner, group and mode', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, runtimeData, source, sandbox }) => {
+            // A 1.x host store: only auth.json. OpenCode 2 imports it into the
+            // disposable database (here: the task inserts the refreshed row).
+            fs.rmSync(hostDb);
+            const authJson = path.join(source, 'auth.json');
+            const hostAuth = {
+                openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1, accountId: 'acct' },
+                openrouter: { type: 'api', key: 'router-key' },
+            };
+            fs.writeFileSync(authJson, JSON.stringify(hostAuth), { mode: 0o600 });
+            const runtimeDb = path.join(runtimeData, 'opencode.db');
+            const insert = `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute("INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, NULL, 2, 2)", ("cred-run", "openai", "imported", sys.argv[2]))' ${JSON.stringify(runtimeDb)} ${JSON.stringify(oauth('refresh-2'))}`;
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_TASK_EXTRA: insert }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.deepEqual(JSON.parse(fs.readFileSync(authJson, 'utf8')), {
+                ...hostAuth, openai: { ...hostAuth.openai, refresh: 'refresh-2', access: 'access-refresh-2' },
+            });
+            assertOneWriteBack(helperLog);
+            const calls = ownerCalls(sandbox);
+            assert.deepEqual(calls.filter(call => call[0] !== 'replace').map(call => [call[0], call.slice(2)]), [['fchown', [FOREIGN_ID, FOREIGN_ID]]],
+                `ownership set once, on the temporary file's descriptor: ${JSON.stringify(calls)}`);
+            assert.match(String(calls[0][1]), /^auth\.json\.propr-tmp-/);
+            assert.deepEqual(calls.at(-1), ['replace', 'auth.json', true, 0o600], 'replaced from the same directory with the original mode');
+            assert.equal(fs.statSync(authJson).mode & 0o7777, 0o600);
+            assert.equal(fs.statSync(source).mode & 0o7777, 0o700);
+            assert.deepEqual(fs.readdirSync(source), ['auth.json'], 'no database is created, no temporary file is left behind');
+        }, { foreignOwner: FOREIGN_ID });
+    });
+
+    test('copies a refreshed account.json back to a private store owned by another UID, keeping its owner, group and mode', async () => {
+        await withOpenCode(async ({ entrypoint, env, ready, runtimeData, source, sandbox }) => {
+            const account = path.join(source, 'account.json');
+            fs.writeFileSync(account, '{"seeded":true}', { mode: 0o600 });
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], {
+                ...env, PROPR_TEST_TASK_EXTRA: `printf '{"refreshed":true}' > ${JSON.stringify(path.join(runtimeData, 'account.json'))}`,
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(account, 'utf8'), '{"refreshed":true}');
+            const calls = ownerCalls(sandbox).filter(call => String(call[1]).startsWith('account.json'));
+            assert.deepEqual(calls.filter(call => call[0] !== 'replace').map(call => [call[0], call.slice(2)]), [['fchown', [FOREIGN_ID, FOREIGN_ID]]]);
+            assert.deepEqual(calls.at(-1), ['replace', 'account.json', true, 0o600]);
+            assert.equal(fs.statSync(account).mode & 0o7777, 0o600);
+            assert.equal(fs.statSync(source).mode & 0o7777, 0o700);
+        }, { foreignOwner: FOREIGN_ID });
+    });
+
+    test('a host login to account.json during the run wins over the refreshed copy', async () => {
+        await withOpenCode(async ({ entrypoint, env, ready, runtimeData, source }) => {
+            const account = path.join(source, 'account.json');
+            fs.writeFileSync(account, '{"seeded":true}', { mode: 0o600 });
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], {
+                ...env,
+                PROPR_TEST_TASK_EXTRA: [
+                    `printf '{"refreshed":true}' > ${JSON.stringify(path.join(runtimeData, 'account.json'))}`,
+                    `printf '{"host-login":true}' > ${JSON.stringify(account)}`,
+                ].join('; '),
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(account, 'utf8'), '{"host-login":true}');
+            assert.match(result.stderr, /OpenCode host account\.json changed during the run/);
+        });
+    });
+
+    test('a host login during the run wins over the refreshed database row', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready }) => {
+            const login = oauth('host-login');
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], {
+                ...env,
+                PROPR_TEST_TASK_EXTRA: `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute("UPDATE credential SET value=? WHERE id=?", (sys.argv[2], "cred-openai"))' ${JSON.stringify(hostDb)} ${JSON.stringify(login)}`,
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(hostValue(hostDb), login);
         });
     });
 });
@@ -258,7 +418,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
     const tokenPath = path.join('antigravity-cli', 'antigravity-oauth-token');
 
     type AntigravityContext = { entrypoint: string; env: NodeJS.ProcessEnv; hostToken: string; ready: string; plantedLog: string; sandbox: Sandbox };
-    async function withAntigravity(body: (ctx: AntigravityContext) => Promise<void>): Promise<void> {
+    async function withAntigravity(body: (ctx: AntigravityContext) => Promise<void>, options: { foreignOwner?: number } = {}): Promise<void> {
         const sandbox = makeSandbox('propr-agy-stop-');
         const { planter, plantedLog } = writePlanter(sandbox);
         try {
@@ -277,11 +437,16 @@ describe('antigravity-entrypoint.sh stop handling', () => {
                 'if [ -n "${PROPR_TEST_HANG:-}" ]; then echo $$ > "$PROPR_TEST_HANG"; exec /bin/sleep 60; fi',
                 'exit "${PROPR_TEST_EXIT:-0}"',
             ].join('\n'));
+            if (options.foreignOwner) {
+                // A private store: 0700 directories, 0600 token.
+                fs.chmodSync(path.dirname(hostToken), 0o700);
+                fs.chmodSync(source, 0o700);
+            }
             const runtimeHome = path.join(sandbox.dir, 'container', 'tmp', 'propr-antigravity-home');
             const entrypoint = installEntrypoint(sandbox, 'antigravity-entrypoint.sh', [
                 ['/tmp/propr-antigravity-home', runtimeHome],
                 ['/home/node', sandbox.home],
-            ]);
+            ], options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER);
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
                 HOME: sandbox.home,
@@ -350,6 +515,54 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             assert.equal(fs.statSync(transcript).mode & 0o777, 0o644);
             assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched');
             assert.deepEqual(plantedRuns(plantedLog), []);
+        });
+    });
+    // The host store belongs to another UID than node's and is private (0700
+    // directories, 0600 token), as for an operator whose server user is not
+    // UID 1000. The write-back keeps root's rights for the final write only.
+    for (const signal of [undefined, 'SIGTERM'] as const) {
+        test(`${signal ? `after ${signal}, ` : ''}writes the refreshed token back to a private store owned by another UID, keeping its owner, group and mode`, async () => {
+            await withAntigravity(async ({ entrypoint, env, hostToken, ready, plantedLog, sandbox }) => {
+                const result = await runEntrypoint(entrypoint, command, signal ? { ...env, PROPR_TEST_HANG: ready } : env, ready, signal);
+                if (signal) assertStopped(result, signal); else assert.equal(result.code, 0, result.stderr);
+                assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+                const calls = ownerCalls(sandbox);
+                const tokenCalls = calls.filter(call => String(call[1]).startsWith('antigravity-oauth-token'));
+                assert.deepEqual(tokenCalls.filter(call => call[0] !== 'replace').map(call => [call[0], call.slice(2)]), [['fchown', [FOREIGN_ID, FOREIGN_ID]]],
+                    `ownership set once, on the temporary file's descriptor: ${JSON.stringify(calls)}`);
+                assert.match(String(tokenCalls[0][1]), /^antigravity-oauth-token\.propr-tmp-/);
+                assert.deepEqual(tokenCalls.at(-1), ['replace', 'antigravity-oauth-token', true, 0o600], 'replaced from the same directory with the original mode');
+                assert.equal(calls.filter(call => call[0] === 'chown' || call[0] === 'lchown').length, 0, 'nothing is chowned by path');
+                assert.equal(fs.statSync(hostToken).mode & 0o7777, 0o600);
+                assert.equal(fs.statSync(path.dirname(hostToken)).mode & 0o7777, 0o700, 'the store directory mode is untouched');
+                assert.deepEqual(fs.readdirSync(path.dirname(hostToken)).filter(name => name.includes('propr-tmp')), []);
+                assert.doesNotMatch(result.stderr, /Warning: could not/);
+                assert.deepEqual(plantedRuns(plantedLog), []);
+            }, { foreignOwner: FOREIGN_ID });
+        });
+    }
+
+    test('a host login during the run wins over the refreshed token', async () => {
+        await withAntigravity(async ({ entrypoint, env, hostToken, ready }) => {
+            const result = await runEntrypoint(entrypoint, command, {
+                ...env, PROPR_TEST_TASK_EXTRA: `printf host-login > ${JSON.stringify(hostToken)}`,
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'host-login');
+            assert.match(result.stderr, /Antigravity host token changed during the run/);
+            assert.deepEqual(fs.readdirSync(path.dirname(hostToken)).filter(name => name.includes('propr-tmp')), []);
+        });
+    });
+
+    test('a run that did not refresh leaves the host token file untouched', async () => {
+        await withAntigravity(async ({ entrypoint, env, hostToken, ready }) => {
+            const before = fs.statSync(hostToken);
+            const result = await runEntrypoint(entrypoint, command, {
+                ...env, PROPR_TEST_TASK_EXTRA: `printf token-1 > "$HOME/.gemini/${tokenPath}"`,
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-1');
+            assert.equal(fs.statSync(hostToken).ino, before.ino, 'not replaced');
         });
     });
 });

@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,6 +58,96 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
             assert.equal(copy(path.join(dir, 'runtime'), 'cli/token', path.join(dir, 'host'), 'cli/token', 1024, '0600', '--parents').writer, 0);
             assert.equal(fs.readFileSync(path.join(dir, 'host', 'cli', 'token'), 'utf8'), 'token');
             assert.equal(fs.statSync(path.join(dir, 'host', 'cli', 'token')).mode & 0o777, 0o600);
+        });
+    });
+
+    test('digest prints a host file\'s SHA-256, or "absent", and refuses a symlinked one', () => {
+        withSandbox(dir => {
+            fs.mkdirSync(path.join(dir, 'host', 'cli'), { recursive: true });
+            fs.writeFileSync(path.join(dir, 'host', 'cli', 'token'), 'token-1');
+            fs.writeFileSync(path.join(dir, 'secret'), 'secret');
+            fs.symlinkSync(path.join(dir, 'secret'), path.join(dir, 'host', 'link'));
+            const digest = (rel: string) => transfer(['digest', path.join(dir, 'host'), rel, '1024']);
+            assert.equal(String(digest('cli/token').stdout).trim(), createHash('sha256').update('token-1').digest('hex'));
+            assert.equal(String(digest('cli/missing').stdout).trim(), 'absent');
+            assert.equal(String(digest('missing-dir/token').stdout).trim(), 'absent');
+            assert.equal(digest('link').status, 2);
+            assert.equal(String(digest('link').stdout), '');
+        });
+    });
+
+    test('--if-unchanged writes only while the destination still matches the baseline, under a directory lock', () => {
+        withSandbox(dir => {
+            const runtime = path.join(dir, 'runtime');
+            const host = path.join(dir, 'host');
+            fs.mkdirSync(runtime);
+            fs.mkdirSync(host, { mode: 0o700 });
+            const hostToken = path.join(host, 'token');
+            fs.writeFileSync(hostToken, 'token-1', { mode: 0o640 });
+            const baseline = String(transfer(['digest', host, 'token', '1024']).stdout).trim();
+            const copyIfUnchanged = (expected = baseline) => copy(runtime, 'token', host, 'token', 1024, '0600', `--if-unchanged=${expected}`);
+
+            // Nothing refreshed: the host file is not even replaced.
+            fs.writeFileSync(path.join(runtime, 'token'), 'token-1');
+            const inode = fs.statSync(hostToken).ino;
+            assert.deepEqual(copyIfUnchanged(), { reader: 0, writer: 0, stderr: '' });
+            assert.equal(fs.statSync(hostToken).ino, inode);
+
+            // A host login since the baseline wins (status 4) and leaves no temp file.
+            fs.writeFileSync(path.join(runtime, 'token'), 'token-2');
+            fs.writeFileSync(hostToken, 'host-login');
+            assert.deepEqual(copyIfUnchanged(), { reader: 0, writer: 4, stderr: '' });
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'host-login');
+            assert.deepEqual(fs.readdirSync(host), ['token']);
+
+            // A refresh against an unchanged host is written, keeping the mode.
+            fs.writeFileSync(hostToken, 'token-1');
+            assert.deepEqual(copyIfUnchanged(), { reader: 0, writer: 0, stderr: '' });
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+            assert.equal(fs.statSync(hostToken).mode & 0o777, 0o640);
+
+            // A host logout since the baseline wins too; "absent" creates a first login.
+            fs.rmSync(hostToken);
+            assert.equal(copyIfUnchanged().writer, 4);
+            assert.equal(fs.existsSync(hostToken), false);
+            assert.equal(copyIfUnchanged('absent').writer, 0);
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+
+            // A destination replaced by a symlink is refused, not written through.
+            fs.writeFileSync(path.join(dir, 'secret'), 'secret');
+            fs.rmSync(hostToken);
+            fs.symlinkSync(path.join(dir, 'secret'), hostToken);
+            fs.writeFileSync(path.join(runtime, 'token'), 'token-3');
+            assert.equal(copyIfUnchanged(createHash('sha256').update('secret').digest('hex')).writer, 2);
+            assert.equal(fs.readFileSync(path.join(dir, 'secret'), 'utf8'), 'secret');
+
+            // Malformed baselines are usage errors.
+            assert.equal(copyIfUnchanged('not-a-digest').writer, 2);
+        });
+    });
+
+    test('--if-unchanged gives up, leaving the destination alone, while another writer holds the directory lock', () => {
+        withSandbox(dir => {
+            fs.mkdirSync(path.join(dir, 'runtime'));
+            fs.mkdirSync(path.join(dir, 'host'));
+            fs.writeFileSync(path.join(dir, 'runtime', 'token'), 'token-2');
+            fs.writeFileSync(path.join(dir, 'host', 'token'), 'token-1');
+            const baseline = String(transfer(['digest', path.join(dir, 'host'), 'token', '1024']).stdout).trim();
+            const reader = transfer(['read', path.join(dir, 'runtime'), 'token', '1024']);
+            const holder = `import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\nfcntl.flock(fd, fcntl.LOCK_EX)\nsys.stdout.write("locked\\n"); sys.stdout.flush()\nsys.stdin.read()`;
+            const script = [
+                'coproc HOLDER { /usr/bin/python3 -I -c "$1" "$2"; }',
+                'read -r ready <&"${HOLDER[0]}"',
+                '/usr/bin/python3 -I "$3" write "$2" token 1024 0600 "--if-unchanged=$4" <"$5"; status=$?',
+                'eval "exec ${HOLDER[1]}>&-"; wait; exit "$status"',
+            ].join('\n');
+            const frame = path.join(dir, 'frame');
+            fs.writeFileSync(frame, reader.stdout);
+            const result = spawnSync('/bin/bash', ['-c', script, 'lock', holder, path.join(dir, 'host'), TRANSFER, baseline, frame], { encoding: 'utf8' });
+            assert.equal(result.status, 2, result.stderr);
+            assert.match(result.stderr, /stayed locked/);
+            assert.equal(fs.readFileSync(path.join(dir, 'host', 'token'), 'utf8'), 'token-1');
+            assert.deepEqual(fs.readdirSync(path.join(dir, 'host')), ['token']);
         });
     });
 

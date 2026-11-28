@@ -20,10 +20,13 @@ antigravity_runtime_home="/home/node"
 antigravity_config_dir="/home/node/.gemini"
 antigravity_source_config="${PROPR_ANTIGRAVITY_SOURCE_CONFIG:-}"
 antigravity_ephemeral="${PROPR_EPHEMERAL_STATE:-0}"
+antigravity_token_file="antigravity-cli/antigravity-oauth-token"
 antigravity_state_files=(
-    "antigravity-cli/antigravity-oauth-token"
+    "$antigravity_token_file"
     "antigravity-cli/settings.json"
 )
+antigravity_state_max_bytes=1048576
+antigravity_token_baseline=""
 
 # Extension and ProPR MCP servers for this run. agy reads
 # <HOME>/.gemini/config/mcp_config.json and does not expand ${VAR} in headers,
@@ -133,6 +136,13 @@ if [ "$antigravity_ephemeral" = "1" ]; then
     mkdir -p "$antigravity_config_dir"
 
     if [ -n "$antigravity_source_config" ] && [ -d "$antigravity_source_config" ]; then
+        # The token's write-back baseline, taken with root's rights before the
+        # import and kept in this shell: the host store may be a private
+        # directory of another UID, and the task never sees the baseline.
+        if ! antigravity_token_baseline="$(propr_task_file_digest "$antigravity_source_config" "$antigravity_token_file" "$antigravity_state_max_bytes")"; then
+            antigravity_token_baseline=""
+            echo "Warning: could not read the Antigravity host token; a refresh made during this run will not be written back" >&2
+        fi
         for relative_path in "${antigravity_state_files[@]}"; do
             source_path="$antigravity_source_config/$relative_path"
             runtime_path="$antigravity_config_dir/$relative_path"
@@ -321,16 +331,31 @@ run_supervised_task() {
 # stop signal, so a refreshed token does not disappear with the container.
 # Everything the task left behind is data: run only through
 # run_privileged_post_task, and copy only with propr_copy_task_file_back.
-antigravity_state_max_bytes=1048576
+# The writer keeps the root rights of the entrypoint, so it reaches a private
+# host store owned by any UID (a 0700 directory of UID 1001, say) and replaces
+# the file through a temporary file in the same directory that carries the
+# original owner, group and mode; nothing on the host is chowned recursively.
+# The token is written only while the host file still matches the baseline
+# taken before the run, so a host login during the run wins.
 antigravity_transcript_max_bytes=268435456
 write_back_antigravity_state() {
     local relative_path status
+    local -a compare
     if [ "${PROPR_REPOSITORY_INSPECTION:-0}" != "1" ] && [ -n "$antigravity_source_config" ] && [ -d "$antigravity_source_config" ]; then
         for relative_path in "${antigravity_state_files[@]}"; do
+            compare=()
+            if [ "$relative_path" = "$antigravity_token_file" ]; then
+                if [ -z "$antigravity_token_baseline" ]; then
+                    continue
+                fi
+                compare=("--if-unchanged=$antigravity_token_baseline")
+            fi
             status=0
             propr_copy_task_file_back "$antigravity_config_dir" "$relative_path" \
-                "$antigravity_source_config" "$relative_path" "$antigravity_state_max_bytes" 0600 --parents || status=$?
-            if [ "$status" != "0" ] && [ "$status" != "3" ]; then
+                "$antigravity_source_config" "$relative_path" "$antigravity_state_max_bytes" 0600 --parents "${compare[@]}" || status=$?
+            if [ "$status" = "4" ]; then
+                echo "Antigravity host token changed during the run (a new login on the host); keeping the host token" >&2
+            elif [ "$status" != "0" ] && [ "$status" != "3" ]; then
                 echo "Warning: could not sync refreshed Antigravity state file $relative_path" >&2
             fi
         done

@@ -7,7 +7,10 @@ to mounts the host reads. Neither half trusts the paths it is given:
   read ROOT RELPATH MAX_BYTES         run as node; prints one framed file
   read-match ROOT SUFFIX MAX_BYTES    the same for the first file under ROOT
                                       whose path ends in /SUFFIX
-  write ROOT RELPATH MAX_BYTES MODE [--parents] [--force-mode]
+  digest ROOT RELPATH MAX_BYTES       run with the entrypoint's privileges
+                                      before the task; prints the SHA-256 of
+                                      a host file (the write-back baseline)
+  write ROOT RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST]
                                       run with the entrypoint's privileges;
                                       reads one frame from stdin and replaces
                                       ROOT/RELPATH with it atomically
@@ -22,17 +25,31 @@ owner and mode (without set-id bits) unless --force-mode is given; a new one,
 or one that replaces a symlink (never written through), gets MODE and the
 owner of its directory.
 
-Exit status: 0 copied, 3 nothing to copy (the source does not exist), 2
+--if-unchanged=DIGEST (a `digest` result, or "absent" for no file) makes the
+write a compare-and-swap for credential files: under an exclusive lock on the
+destination directory, the destination is replaced only while it still has
+that digest, so a login or refresh made on the host during the run wins
+(status 4). An incoming file equal to the baseline is not written at all.
+
+Exit status: 0 copied (or nothing changed), 3 nothing to copy (the source does
+not exist), 4 kept the destination because it changed since the baseline, 2
 refused or failed.
 """
 
 import errno
+import fcntl
+import hashlib
 import os
 import stat
 import sys
+import time
 
 ABSENT = 3
 REFUSED = 2
+HOST_CHANGED = 4
+ABSENT_DIGEST = "absent"
+# Bounded so a stopped container still exits before Docker's stop timeout.
+LOCK_WAIT_SECONDS = 3
 FRAME_MAGIC = b"propr-task-file-v1 "
 CHUNK = 1 << 16
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -43,6 +60,10 @@ class Refused(Exception):
 
 
 class Absent(Exception):
+    pass
+
+
+class HostChanged(Exception):
     pass
 
 
@@ -89,7 +110,7 @@ def open_directory(parts, create=False):
         raise
 
 
-def open_source(dir_fd, name, max_bytes):
+def open_source(dir_fd, name, max_bytes, require_single_link=True):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -102,7 +123,7 @@ def open_source(dir_fd, name, max_bytes):
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
         raise Refused(f"{name!r} is not a regular file")
-    if info.st_nlink != 1:
+    if require_single_link and info.st_nlink != 1:
         os.close(fd)
         raise Refused(f"{name!r} has {info.st_nlink} hard links")
     if info.st_size > max_bytes:
@@ -167,6 +188,68 @@ def read_match(root, suffix, max_bytes):
     raise Absent(suffix)
 
 
+def file_digest(fd):
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, CHUNK)
+        if not chunk:
+            return digest.hexdigest()
+        digest.update(chunk)
+
+
+def digest(root, relpath, max_bytes):
+    """Print the SHA-256 of ROOT/RELPATH, or "absent" when it does not exist."""
+    parts = components(relpath, absolute=False)
+    try:
+        dir_fd = open_directory(components(root, absolute=True) + parts[:-1])
+    except Absent:
+        print(ABSENT_DIGEST)
+        return
+    try:
+        try:
+            fd, _ = open_source(dir_fd, parts[-1], max_bytes, require_single_link=False)
+        except Absent:
+            print(ABSENT_DIGEST)
+            return
+    finally:
+        os.close(dir_fd)
+    try:
+        print(file_digest(fd))
+    finally:
+        os.close(fd)
+
+
+def lock_directory(dir_fd):
+    """Exclusive flock on the destination directory, bounded like the write-back."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Refused(f"the destination directory stayed locked for {LOCK_WAIT_SECONDS}s") from None
+            time.sleep(0.05)
+
+
+def current_digest(dir_fd, name):
+    """The destination's digest, never following a symlink; "absent" when missing."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return ABSENT_DIGEST
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Refused(f"destination {name!r} is a symbolic link") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f"destination {name!r} is not a regular file")
+        return file_digest(fd)
+    finally:
+        os.close(fd)
+
+
 def read_frame_header(stream, max_bytes):
     header = stream.readline(64)
     if not header:
@@ -183,15 +266,19 @@ def read_frame_header(stream, max_bytes):
 
 
 def copy_frame(stream, fd, size):
+    """Copy one frame body to fd; returns its SHA-256."""
+    digest = hashlib.sha256()
     remaining = size
     while remaining:
         chunk = stream.read(min(CHUNK, remaining))
         if not chunk:
             raise Refused("input ended early")
         write_all(fd, chunk)
+        digest.update(chunk)
         remaining -= len(chunk)
     if stream.read(1):
         raise Refused("input has trailing data")
+    return digest.hexdigest()
 
 
 def write_all(fd, data):
@@ -201,7 +288,7 @@ def write_all(fd, data):
         view = view[written:]
 
 
-def write(root, relpath, max_bytes, mode, parents, force_mode):
+def write(root, relpath, max_bytes, mode, parents, force_mode, baseline=None):
     stream = sys.stdin.buffer
     size = read_frame_header(stream, max_bytes)
     parts = components(relpath, absolute=False)
@@ -214,6 +301,9 @@ def write(root, relpath, max_bytes, mode, parents, force_mode):
     temporary = f"{name}.propr-tmp-{os.getpid()}"
     created = False
     try:
+        if baseline is not None:
+            # Held until the directory fd closes, past the replace below.
+            lock_directory(parent_fd)
         try:
             existing = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -228,7 +318,13 @@ def write(root, relpath, max_bytes, mode, parents, force_mode):
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent_fd)
         created = True
         try:
-            copy_frame(stream, fd, size)
+            incoming = copy_frame(stream, fd, size)
+            if baseline is not None:
+                if incoming == baseline:
+                    # Nothing was refreshed: leave the host file as it is.
+                    return
+                if current_digest(parent_fd, name) != baseline:
+                    raise HostChanged(name)
             if os.geteuid() == 0:
                 os.fchown(fd, owner.st_uid, owner.st_gid)
             os.fchmod(fd, target_mode)
@@ -255,8 +351,17 @@ def main(argv):
             read(root, path, max_bytes)
         elif action == "read-match" and len(argv) == 5:
             read_match(root, path, max_bytes)
-        elif action == "write" and len(argv) >= 6 and set(argv[6:]) <= {"--parents", "--force-mode"}:
-            write(root, path, max_bytes, int(argv[5], 8) & 0o777, "--parents" in argv[6:], "--force-mode" in argv[6:])
+        elif action == "digest" and len(argv) == 5:
+            digest(root, path, max_bytes)
+        elif action == "write" and len(argv) >= 6:
+            flags = [flag for flag in argv[6:] if not flag.startswith("--if-unchanged=")]
+            baselines = [flag.split("=", 1)[1] for flag in argv[6:] if flag.startswith("--if-unchanged=")]
+            if not set(flags) <= {"--parents", "--force-mode"} or len(baselines) > 1:
+                raise ValueError
+            baseline = baselines[0] if baselines else None
+            if baseline is not None and baseline != ABSENT_DIGEST and not (len(baseline) == 64 and all(c in "0123456789abcdef" for c in baseline)):
+                raise ValueError
+            write(root, path, max_bytes, int(argv[5], 8) & 0o777, "--parents" in flags, "--force-mode" in flags, baseline)
         else:
             raise ValueError
     except (ValueError, IndexError):
@@ -264,6 +369,8 @@ def main(argv):
         return REFUSED
     except Absent:
         return ABSENT
+    except HostChanged:
+        return HOST_CHANGED
     except Refused as error:
         sys.stderr.write(f"task-file-transfer: refused: {error}\n")
         return REFUSED
