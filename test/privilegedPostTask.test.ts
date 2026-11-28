@@ -169,16 +169,19 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
             fs.writeFileSync(path.join(dir, 'host', 'token'), 'token-1');
             const baseline = String(transfer(['digest', path.join(dir, 'host'), 'token', '1024']).stdout).trim();
             const reader = transfer(['read', path.join(dir, 'runtime'), 'token', '1024']);
-            const holder = `import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\nfcntl.flock(fd, fcntl.LOCK_EX)\nsys.stdout.write("locked\\n"); sys.stdout.flush()\nsys.stdin.read()`;
-            const script = [
-                'coproc HOLDER { /usr/bin/python3 -I -c "$1" "$2"; }',
-                'read -r ready <&"${HOLDER[0]}"',
-                '/usr/bin/python3 -I "$3" write "$2" token 1024 0600 "--if-unchanged=$4" <"$5"; status=$?',
-                'eval "exec ${HOLDER[1]}>&-"; wait; exit "$status"',
+            // Hold the host directory's lock from this python3, then run the writer as a
+            // child: it opens its own descriptor, so the flock conflicts. No shell involved.
+            const holder = [
+                'import fcntl, os, subprocess, sys',
+                'fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)',
+                'fcntl.flock(fd, fcntl.LOCK_EX)',
+                'with open(sys.argv[4], "rb") as frame:',
+                '    status = subprocess.run(["/usr/bin/python3", "-I", sys.argv[2], "write", sys.argv[1], "token", "1024", "0600", "--if-unchanged=" + sys.argv[3]], stdin=frame).returncode',
+                'sys.exit(status)',
             ].join('\n');
             const frame = path.join(dir, 'frame');
             fs.writeFileSync(frame, reader.stdout);
-            const result = spawnSync('/bin/bash', ['-c', script, 'lock', holder, path.join(dir, 'host'), TRANSFER, baseline, frame], { encoding: 'utf8' });
+            const result = spawnSync('/usr/bin/python3', ['-I', '-c', holder, path.join(dir, 'host'), TRANSFER, baseline, frame], { encoding: 'utf8' });
             assert.equal(result.status, 2, result.stderr);
             assert.match(result.stderr, /stayed locked/);
             assert.equal(fs.readFileSync(path.join(dir, 'host', 'token'), 'utf8'), 'token-1');

@@ -41,8 +41,29 @@ function querySql(dbPath: string, sql: string): unknown[] {
 // store's directory pinned as fd 9 (root, before and after the task); `seed`
 // and `export` run as node on the disposable database only. The baseline
 // record stays in the entrypoint's shell between them.
+function spawnPinned(sourceDb: string, script: string, args: string[], input?: string) {
+    // Open the directory here and hand it to python3 as fd 9, without a shell.
+    const dirFd = fs.openSync(path.dirname(sourceDb), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try {
+        return spawnSync('python3', ['-I', '-B', script, ...args], {
+            encoding: 'utf8',
+            input,
+            stdio: ['pipe', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', dirFd],
+        });
+    } finally {
+        fs.closeSync(dirFd);
+    }
+}
+
+function runPinned(sourceDb: string, script: string, args: string[], input?: string): string {
+    const result = spawnPinned(sourceDb, script, args, input);
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`${path.basename(script)} ${args.join(' ')} exited ${result.status}: ${result.stderr}`);
+    return result.stdout;
+}
+
 function withPinnedSource(sourceDb: string, args: string[], input?: string): string {
-    return execFileSync('/bin/bash', ['-c', 'exec 9<"$1/" || exit 1; shift; exec python3 -I -B "$@"', 'pinned', path.dirname(sourceDb), credentialsScript, ...args], { encoding: 'utf8', input });
+    return runPinned(sourceDb, credentialsScript, args, input);
 }
 
 const baselines = new Map<string, string>();
@@ -58,8 +79,7 @@ function seed(sourceDb: string, runtimeDb: string): string {
 /** sync: node exports the runtime rows, root writes them back against the baseline. */
 function sync(sourceDb: string, runtimeDb: string, script = credentialsScript): void {
     const exported = runPython([credentialsScript, 'export', runtimeDb]).trim();
-    execFileSync('/bin/bash', ['-c', 'exec 9<"$1/" || exit 1; shift; exec python3 -I -B "$@"', 'pinned', path.dirname(sourceDb), script, 'sync-from-stdin'],
-        { encoding: 'utf8', input: `${baselines.get(runtimeDb)}\n${exported}\n` });
+    runPinned(sourceDb, script, ['sync-from-stdin'], `${baselines.get(runtimeDb)}\n${exported}\n`);
 }
 
 const runCredentialsSeed = seed;
@@ -365,7 +385,7 @@ finally:
             const real = path.join(path.dirname(sourceDb), 'elsewhere.db');
             fs.renameSync(sourceDb, real);
             fs.symlinkSync(real, sourceDb);
-            const result = spawnSync('/bin/bash', ['-c', 'exec 9<"$1/"; shift; exec python3 -I -B "$@"', 'pinned', path.dirname(sourceDb), credentialsScript, 'baseline'], { encoding: 'utf8' });
+            const result = spawnPinned(sourceDb, credentialsScript, ['baseline']);
             assert.strictEqual(result.status, 3, result.stderr);
             assert.match(result.stderr, /not a regular file \(or is a symlink\)/);
             assert.strictEqual(result.stdout, '');
