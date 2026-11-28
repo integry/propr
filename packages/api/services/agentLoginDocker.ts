@@ -11,6 +11,7 @@ import {
   isAgentLoginSupported,
   getPiLoginProviders,
   isManagedAgentConfigPath,
+  resolveAgentLoginOptions,
   type AgentLoginDescriptor,
   type AgentLoginOptions,
 } from '@propr/shared';
@@ -32,7 +33,8 @@ export class AgentLoginInputError extends Error {
 
 /**
  * Provider-scoped logins (Pi) default to the provider of the agent's default
- * model; other agents take no options.
+ * model, and to the method that provider supports (an API key for key-only
+ * providers); other agents take no options.
  */
 function resolveLoginOptions(
   agent: AgentConfig,
@@ -45,7 +47,9 @@ function resolveLoginOptions(
   if (!provider) {
     throw new AgentLoginInputError(`Choose a provider to log in to; ${agent.type} has no provider models configured`);
   }
-  return { provider, ...(options.apiKey && { apiKey: true }) };
+  // The shared resolution picks the method the provider supports, so the
+  // session reports the same method the command uses.
+  return resolveAgentLoginOptions(descriptor, { provider, ...(options.apiKey && { apiKey: true }) });
 }
 
 /** The agent's login descriptor with the command built for the resolved login options. */

@@ -72,6 +72,9 @@ describe('Pi login descriptor', () => {
   test('builds a headless provider login, or an API-key login', () => {
     assert.deepEqual(buildAgentLoginCommand(piDescriptor, { provider: 'anthropic' }), ['pi', 'auth', 'login', 'anthropic', '--no-browser']);
     assert.deepEqual(buildAgentLoginCommand(piDescriptor, { provider: 'OpenRouter', apiKey: true }), ['pi', 'auth', 'login', 'openrouter', '--api-key']);
+    // Known key-only providers default to their only method; unknown ones keep the account flow.
+    assert.deepEqual(buildAgentLoginCommand(piDescriptor, { provider: 'Google' }), ['pi', 'auth', 'login', 'google', '--api-key']);
+    assert.deepEqual(buildAgentLoginCommand(piDescriptor, { provider: 'some-custom-provider' }), ['pi', 'auth', 'login', 'some-custom-provider', '--no-browser']);
     assert.throws(() => buildAgentLoginCommand(piDescriptor), /requires a provider/);
     assert.throws(() => buildAgentLoginCommand(piDescriptor, { provider: '--api-key' }), /lowercase letters/);
     assert.throws(() => buildAgentLoginCommand(piDescriptor, { provider: 'a b' }), /lowercase letters/);
@@ -113,8 +116,9 @@ describe('Pi login descriptor', () => {
     }
   });
 
-  test('defaults the provider to the agent\'s default model and refuses an agent without Pi models', async () => {
-    const manager = managerWith(fakeChild());
+  test('defaults the provider to the agent\'s default model, with the method it supports, and refuses an agent without Pi models', async () => {
+    const dockerCalls: string[][] = [];
+    const manager = managerWith(fakeChild(), dockerCalls);
     const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
     const managedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-agent-login-'));
     try {
@@ -125,7 +129,9 @@ describe('Pi login descriptor', () => {
       });
       const started = await manager.start(pi, 'owner');
       assert.equal(started.provider, 'google');
-      assert.equal(started.apiKey, false);
+      assert.equal(started.apiKey, true, 'Google only takes an API key');
+      const create = dockerCalls.find(call => call[0] === 'create');
+      assert.deepEqual(create?.slice(-5), ['pi', 'auth', 'login', 'google', '--api-key']);
       await manager.cancel(started.id, 'owner');
       await assert.rejects(manager.start({ ...pi, id: 'pi-3', configPath: getManagedAgentConfigPath('pi-3', 'pi'), supportedModels: [], defaultModel: undefined }, 'owner'), AgentLoginInputError);
     } finally {

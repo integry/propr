@@ -9,6 +9,7 @@ import {
   AGENT_DEFAULTS,
   type AgentType,
 } from '../../config/modelDefinitions';
+import { piApiKeyDefaultModel } from './piAgentFieldsUtils';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
 /** apiKey: provider API keys in the agent's environment variables (Pi). */
@@ -57,8 +58,27 @@ export function validateAgentFormData(
   if (formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   if (credentialSetup === 'apiKey' && !hasProviderApiKey(formData.envVars)) {
     errors.apiKeys = 'Enter an API key for at least one provider';
+  } else if (credentialSetup === 'apiKey' && formData.type === 'pi' && formData.supportedModels.length > 0
+    && !piApiKeyDefaultModel(formData)) {
+    // The saved default model must be one the entered keys can authenticate.
+    errors.apiKeys = 'Enter the API key of a selected model’s provider, or add a model for a provider whose key you entered';
   }
   return errors;
+}
+
+/**
+ * The form a new agent saves under its credential setup. With API keys, a Pi
+ * agent's default model is one whose provider has an entered key (see
+ * {@link piApiKeyDefaultModel}), so its first task and health check use them.
+ */
+export function formDataForNewAgentCredentialSetup(
+  formData: AgentFormData,
+  credentialSetup: CredentialSetup,
+  envVars: Record<string, string>,
+): AgentFormData {
+  const next = { ...formData, envVars };
+  if (credentialSetup !== 'apiKey' || formData.type !== 'pi') return next;
+  return { ...next, defaultModel: piApiKeyDefaultModel(next) ?? next.defaultModel };
 }
 
 export function buildAgentConfig(formData: AgentFormData): AgentConfig {

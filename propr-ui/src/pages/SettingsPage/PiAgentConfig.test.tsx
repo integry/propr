@@ -4,7 +4,7 @@ import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
 import AgentLoginModal from './AgentLoginModal';
 import { startAgentLogin } from '../../api/agentLoginApi';
-import { buildPiModelId, describePiModel, piApiKeyEnvNames, piLoginProviderChoices } from './piAgentFieldsUtils';
+import { buildPiModelId, describePiModel, piApiKeyDefaultModel, piApiKeyEnvNames, piLoginProviderChoices } from './piAgentFieldsUtils';
 import { AGENT_DEFAULTS } from '../../config/modelDefinitions';
 
 vi.mock('../../api/agentVersionApi', () => ({
@@ -80,7 +80,40 @@ describe('AgentConfigModal for Pi', () => {
     expect(saved.envVars).toEqual({ OPENROUTER_API_KEY: 'sk-or-test' });
     expect(saved.configPath).toBe(getManagedAgentConfigPath(saved.id, 'pi'));
     expect(saved.supportedModels).toContain('pi-openrouter/qwen/qwen3-coder');
+    // The catalog default is an Anthropic model; only an OpenRouter key was
+    // entered, so the saved default is the first selected OpenRouter model.
+    expect(saved.defaultModel).toBe('pi-openrouter/mistralai/devstral-2512');
+    expect(saved.supportedModels).toContain(saved.defaultModel);
     expect(options).toEqual({ loginAfterSave: false });
+  });
+
+  it('refuses an API-key setup whose keys fit none of the selected models', () => {
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: 'pi' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
+    fireEvent.change(screen.getByLabelText(/^OPENROUTER_API_KEY/), { target: { value: 'sk-or-test' } });
+    // Leave only models of providers without the entered key selected.
+    const devstralRow = screen.getByText('Pi Devstral 2 (OpenRouter)').closest('.py-2') as HTMLElement;
+    fireEvent.click(devstralRow.querySelector('input[type="checkbox"]') as HTMLInputElement);
+    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText(/Enter the API key of a selected model’s provider/)).toBeInTheDocument();
+  });
+
+  it('keeps a chosen default whose provider key was entered', () => {
+    expect(piApiKeyDefaultModel({
+      supportedModels: ['pi-anthropic/claude-opus-5-5', 'pi-google/gemini-4-argon', 'pi-openrouter/mistralai/devstral-2512'],
+      defaultModel: 'pi-google/gemini-4-argon',
+      envVars: { GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' },
+    })).toBe('pi-google/gemini-4-argon');
+    expect(piApiKeyDefaultModel({
+      supportedModels: ['pi-anthropic/claude-opus-5-5', 'pi-openai-codex/gpt-6.2-astra'],
+      defaultModel: 'pi-anthropic/claude-opus-5-5',
+      envVars: { OPENROUTER_API_KEY: 'o' },
+    })).toBeUndefined();
+    // A provider outside the catalog takes any entered key variable.
+    expect(piApiKeyDefaultModel({ supportedModels: ['pi-my-host/m1'], defaultModel: 'pi-my-host/m1', envVars: { MY_HOST_API_KEY: 'k' } })).toBe('pi-my-host/m1');
   });
 
   for (const [method, configPath] of [

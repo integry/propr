@@ -59,6 +59,8 @@ interface PiEvent {
     success?: boolean;
     finalError?: string;
     errorMessage?: string;
+    /** `turn_end` only: the toolResult messages of the turn, also reported by execution records and message_end. */
+    toolResults?: unknown[];
     /** `message_update` only: one streaming step of the current assistant message. */
     assistantMessageEvent?: { type?: string; contentIndex?: number; content?: unknown };
 }
@@ -237,8 +239,7 @@ class PiOutputAccumulator {
     add(event: PiEvent): void {
         switch (event.type) {
             case 'session':
-                if (!this.result.sessionId && typeof event.id === 'string') this.result.sessionId = event.id;
-                if (typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
+                this.addSession(event);
                 return;
             case 'message_start':
                 if (isRecord(event.message) && event.message.role === 'assistant') {
@@ -258,6 +259,9 @@ class PiOutputAccumulator {
             case 'tool_execution_end':
                 if (typeof event.toolCallId === 'string') this.addToolExecution(event, event.toolCallId);
                 return;
+            case 'turn_end':
+                this.addTurnToolResults(event.toolResults);
+                return;
             case 'agent_settled':
                 this.result.settled = true;
                 this.result.aborted = event.aborted === true;
@@ -267,6 +271,11 @@ class PiOutputAccumulator {
                 return;
             default:
         }
+    }
+
+    private addSession(event: PiEvent): void {
+        if (!this.result.sessionId && typeof event.id === 'string') this.result.sessionId = event.id;
+        if (typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
     }
 
     private addMessage(message: PiMessage): void {
@@ -344,6 +353,21 @@ class PiOutputAccumulator {
         } else if (event.type === 'tool_execution_end') {
             const isError = event.isError === true || event.result?.isError === true;
             this.addToolResult(id, blockText(event.result?.content), isError, this.lastTimestamp);
+        }
+    }
+
+    /**
+     * A retained stream may start at a turn_end whose earlier execution and
+     * message copies were trimmed; its toolResults still carry each call's
+     * result. They pass the same one-entry-per-call deduplication.
+     */
+    private addTurnToolResults(results: unknown[] | undefined): void {
+        if (!Array.isArray(results)) return;
+        for (const result of results) {
+            if (!isRecord(result) || typeof result.toolCallId !== 'string') continue;
+            const message = result as PiMessage;
+            this.rememberCall(result.toolCallId, message.toolName, undefined);
+            this.addToolResult(result.toolCallId, blockText(message.content), message.isError === true, timestampOf(message, this.lastTimestamp));
         }
     }
 

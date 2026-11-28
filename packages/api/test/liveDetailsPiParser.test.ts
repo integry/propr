@@ -83,6 +83,36 @@ test('a stored Pi trace cut after text_end keeps the completed blocks, as the li
   assert.deepEqual(stored, live);
 });
 
+test('a retained Pi stream starting at turn_end keeps the failed tool result in the stored trace, as the live view does', async () => {
+  const output = [
+    JSON.stringify({ type: 'turn_end', toolResults: [{
+      role: 'toolResult', toolCallId: 'call-failed', toolName: 'bash', timestamp: 1795790302000,
+      content: [{ type: 'text', text: 'npm test: 2 failing' }], isError: true,
+    }] }),
+    JSON.stringify({ type: 'agent_settled', aborted: false }),
+  ].join('\n') + '\n';
+  const { live, stored } = await liveAndStored(output);
+  assert.deepEqual(live, [['tool_use', 'call-failed', 'bash'], ['tool_result', 'call-failed', true]]);
+  assert.deepEqual(stored, live);
+  const { parseStoredOutputContent } = await import('../routes/liveDetailsRoutes.js');
+  const result = parseStoredOutputContent(output).parsed!.events.find(event => event.type === 'tool_result');
+  assert.equal(result?.result, 'npm test: 2 failing');
+  assert.equal(result?.timestamp, new Date(1795790302000).toISOString(), 'the result keeps its own time');
+});
+
+test('a turn_end after the execution and message copies adds no second stored result', async () => {
+  const result = { content: [{ type: 'text', text: 'tests pass' }], isError: false };
+  const output = [
+    JSON.stringify({ type: 'tool_execution_start', toolCallId: 'call-1', toolName: 'bash', args: { command: 'npm test' } }),
+    JSON.stringify({ type: 'tool_execution_end', toolCallId: 'call-1', toolName: 'bash', result, isError: false }),
+    JSON.stringify({ type: 'message_end', message: { role: 'toolResult', toolCallId: 'call-1', toolName: 'bash', timestamp: 1795790302000, ...result } }),
+    JSON.stringify({ type: 'turn_end', toolResults: [{ role: 'toolResult', toolCallId: 'call-1', toolName: 'bash', ...result }] }),
+  ].join('\n') + '\n';
+  const { live, stored } = await liveAndStored(output);
+  assert.deepEqual(stored, [['tool_use', 'call-1', 'bash'], ['tool_result', 'call-1', false]]);
+  assert.deepEqual(stored, live);
+});
+
 test('the stored Pi trace keeps every completed thinking block as internal reasoning, as the live view does', async () => {
   const { live, stored } = await liveAndStored(fixture('pi-1.6.1-json-streamed-blocks.jsonl'));
   // The live view also announces the final provider error as text; that notice is not a block.

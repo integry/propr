@@ -37,3 +37,12 @@ export function getPiProviderInfo(provider: string): PiProviderInfo | undefined 
 export function getPiProviderApiKeyEnv(provider: string): string | undefined {
   return PI_PROVIDER_MAP.get(provider)?.apiKeyEnv;
 }
+
+/**
+ * A provider ProPR knows to take only an API key: `pi auth login <id>` offers
+ * it no account sign-in, so an account login cannot authenticate it.
+ */
+export function isPiKeyOnlyProvider(provider: string): boolean {
+  const info = PI_PROVIDER_MAP.get(provider);
+  return info !== undefined && !info.accountLogin;
+}

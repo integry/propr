@@ -338,6 +338,9 @@ test("planAgentLogin runs a headless Pi login for one provider on the mounted ag
   const apiKey = planAgentLogin("pi", cfg, "/tmp/propr-login", undefined, { provider: "openrouter", apiKey: true });
   assert.deepEqual(apiKey.plan?.dockerArgs.slice(-5), ["pi", "auth", "login", "openrouter", "--api-key"]);
 
+  const keyOnly = planAgentLogin("pi", cfg, "/tmp/propr-login", undefined, { provider: "google" });
+  assert.deepEqual(keyOnly.plan?.dockerArgs.slice(-5), ["pi", "auth", "login", "google", "--api-key"], "a key-only provider defaults to --api-key");
+
   const defaulted = planAgentLogin("pi", cfg, "/tmp/propr-login");
   assert.deepEqual(defaulted.plan?.dockerArgs.slice(-2), ["anthropic", "--no-browser"], "defaults to the first default model's provider");
 

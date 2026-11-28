@@ -511,8 +511,9 @@ directory mounted — so the credentials match exactly what runs jobs (no host
 install or host/image version drift). Useful after a failed image check.
 
 Pi signs in to one provider per login (\`pi auth login <provider> --no-browser\`):
-a device code, or a URL to open and the redirect URL to paste back. Run it once
-per provider your Pi models use.
+a device code, or a URL to open and the redirect URL to paste back. Providers
+that only take an API key (e.g. google) always use --api-key. Run it once per
+provider your Pi models use.
 
 Antigravity: the container has no OS keyring, so agy saves a file token
 (~/.gemini/antigravity-cli/antigravity-oauth-token) that tasks can read, even

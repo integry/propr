@@ -350,6 +350,7 @@ export {
   PI_PROVIDERS,
   getPiProviderApiKeyEnv,
   getPiProviderInfo,
+  isPiKeyOnlyProvider,
   type PiProviderInfo,
 } from './piProviders.js';
 
@@ -373,6 +374,7 @@ export {
   getPiLoginProviders,
   isValidAgentLoginProvider,
   normalizePiModelId,
+  resolveAgentLoginOptions,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
   isAgentLoginSupported,

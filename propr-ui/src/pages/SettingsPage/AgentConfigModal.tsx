@@ -14,6 +14,7 @@ import AgentEnabledToggle from './AgentEnabledToggle';
 import {
   createNewAgentFormData,
   buildAgentConfig,
+  formDataForNewAgentCredentialSetup,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
   updateModelReasoningLevel,
@@ -235,7 +236,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     // edited agent shows (and keeps) its keys whatever the setup.
     const agentToSave = buildAgentConfig(isEditing
       ? formData
-      : { ...formData, envVars: envVarsForCredentialSetup(formData, credentialSetup) });
+      : formDataForNewAgentCredentialSetup(formData, credentialSetup, envVarsForCredentialSetup(formData, credentialSetup)));
 
     onSave(agentToSave, {
       loginAfterSave: shouldLoginAfterSave(

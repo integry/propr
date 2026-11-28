@@ -53,14 +53,21 @@ export interface PiGoalSession {
  * `<timestamp>_<id>.jsonl`; the newest one wins if a run ever wrote two.
  */
 export function findPiGoalSessionFile(hostDir: string, sessionId: string): string | undefined {
-    let names: string[];
-    try { names = fs.readdirSync(hostDir); }
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(hostDir, { withFileTypes: true }); }
     catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw sessionStoreAccessError(error, hostDir, 'list');
     }
     const suffix = `_${sessionId}.jsonl`;
-    return names.filter(name => name.endsWith(suffix) && fs.statSync(path.join(hostDir, name)).isFile()).sort().pop();
+    // The directory entry itself must be a regular file: a symlink (dangling or
+    // not) is never followed, since its target need not exist inside the
+    // container mount. Node resolves unknown entry types with lstat, not stat.
+    return entries
+        .filter(entry => entry.isFile() && entry.name.endsWith(suffix))
+        .map(entry => entry.name)
+        .sort()
+        .pop();
 }
 
 function isPermissionError(error: unknown): boolean {

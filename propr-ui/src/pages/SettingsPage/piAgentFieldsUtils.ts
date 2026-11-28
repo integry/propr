@@ -22,7 +22,7 @@ export function piApiKeyEnvNames(supportedModels: string[], defaultModel: string
     .map(provider => getPiProviderApiKeyEnv(provider))
     .filter((name): name is string => Boolean(name));
   for (const name of Object.keys(envVars)) {
-    if (/_(API_KEY|TOKEN)$/.test(name) && !names.includes(name)) names.push(name);
+    if (API_KEY_ENV_NAME.test(name) && !names.includes(name)) names.push(name);
   }
   return names;
 }
@@ -66,6 +66,35 @@ export function envVarsForCredentialSetup(
   if (agent.type !== 'pi' || credentialSetup === 'apiKey') return envVars;
   const dropped = new Set(providerKeyEnvNames('pi', agent));
   return Object.fromEntries(Object.entries(envVars).filter(([name]) => !dropped.has(name)));
+}
+
+const API_KEY_ENV_NAME = /_(API_KEY|TOKEN)$/;
+
+/**
+ * Whether a Pi model can authenticate with the entered keys: its provider's
+ * catalog variable is set. A provider outside the catalog accepts any entered
+ * key variable, since ProPR does not know which one Pi reads for it; a catalog
+ * provider without a key variable (an account-only one) never does.
+ */
+export function piModelHasEnteredApiKey(modelId: string, envVars: Record<string, string> | undefined): boolean {
+  const provider = getPiLoginProviders([modelId])[0];
+  if (!provider) return false;
+  const entered = (name: string) => Boolean(envVars?.[name]?.trim());
+  if (!getPiProviderInfo(provider)) return Object.keys(envVars ?? {}).some(name => API_KEY_ENV_NAME.test(name) && entered(name));
+  const keyEnv = getPiProviderApiKeyEnv(provider);
+  return keyEnv !== undefined && entered(keyEnv);
+}
+
+/**
+ * The default model a Pi agent set up with API keys saves: the chosen default
+ * when its provider has an entered key, else the first selected model whose
+ * provider has one. Undefined when no selected model can use the keys.
+ */
+export function piApiKeyDefaultModel(
+  agent: Pick<AgentConfig, 'supportedModels' | 'defaultModel' | 'envVars'>,
+): string | undefined {
+  const candidates = agent.defaultModel ? [agent.defaultModel, ...agent.supportedModels] : agent.supportedModels;
+  return candidates.find(model => agent.supportedModels.includes(model) && piModelHasEnteredApiKey(model, agent.envVars));
 }
 
 /** Providers the agent's models use first, then the rest of the catalog. */

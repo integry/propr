@@ -198,6 +198,31 @@ describe('Pi goal session store', () => {
         assert.throws(() => preparePiGoalSession('goal-lost', 'session-gone'), /Pi goal session session-gone is missing/);
     });
 
+    test('a session-file symlink is never resumed, even when its target is a regular file outside the store', () => {
+        const hostDir = piGoalSessionDir('goal-symlink-only');
+        fs.mkdirSync(hostDir, { recursive: true });
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-goal-outside-'));
+        try {
+            const target = path.join(outside, 'conversation.jsonl');
+            fs.writeFileSync(target, '{}\n');
+            fs.symlinkSync(target, path.join(hostDir, '2026-11-27T10-00-00-000Z_session-link.jsonl'));
+            assert.equal(findPiGoalSessionFile(hostDir, 'session-link'), undefined);
+            assert.throws(() => preparePiGoalSession('goal-symlink-only', 'session-link'), /Pi goal session session-link is missing/);
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('a dangling session-file link next to the saved file is skipped without failing the resume', () => {
+        const hostDir = piGoalSessionDir('goal-dangling-link');
+        fs.mkdirSync(hostDir, { recursive: true });
+        fs.writeFileSync(path.join(hostDir, '2026-11-27T10-00-00-000Z_session-d.jsonl'), '{}\n');
+        // Sorts after the valid file, so it would be picked (or stat would throw) if links were followed.
+        fs.symlinkSync(path.join(hostDir, 'missing-target.jsonl'), path.join(hostDir, '2026-11-27T11-00-00-000Z_session-d.jsonl'));
+        const session = preparePiGoalSession('goal-dangling-link', 'session-d');
+        assert.equal(session.resumeFile, '2026-11-27T10-00-00-000Z_session-d.jsonl');
+    });
+
     test('rejects identities that are not plain path segments', () => {
         assert.throws(() => preparePiGoalSession('../escape'), /Invalid goal ID/);
         assert.throws(() => preparePiGoalSession('goal-ok', '../../etc/passwd'), /Invalid session ID/);

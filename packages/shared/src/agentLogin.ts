@@ -1,4 +1,5 @@
 import type { AgentType } from './modelDefinitions.js';
+import { isPiKeyOnlyProvider } from './piProviders.js';
 
 /**
  * Portable prefix used for credential directories created by ProPR.
@@ -137,9 +138,26 @@ export function normalizePiModelId(modelId: string): string {
 }
 
 /**
+ * The login method a provider-scoped login (Pi) uses: the provider id
+ * lowercased, and an API key when asked for or when the provider is a known
+ * key-only one (e.g. `google`), whose account login cannot authenticate it.
+ * Other logins take their options unchanged.
+ */
+export function resolveAgentLoginOptions(
+  descriptor: AgentLoginDescriptor,
+  options: AgentLoginOptions = {},
+): AgentLoginOptions {
+  if (!descriptor.providerLogin) return options;
+  const provider = options.provider?.trim().toLowerCase();
+  if (!provider) return options.apiKey ? { apiKey: true } : {};
+  return { provider, ...((options.apiKey === true || isPiKeyOnlyProvider(provider)) && { apiKey: true }) };
+}
+
+/**
  * The full command for a login. Provider-scoped logins (Pi) require a valid
  * provider and always use the headless flow: `--no-browser` for an account
- * (device code, or a pasted redirect URL), `--api-key` to save a key.
+ * (device code, or a pasted redirect URL), `--api-key` to save a key, which
+ * known key-only providers always use.
  */
 export function buildAgentLoginCommand(
   descriptor: AgentLoginDescriptor,
@@ -151,12 +169,12 @@ export function buildAgentLoginCommand(
     }
     return [...descriptor.command];
   }
-  const provider = options.provider?.trim().toLowerCase();
+  const { provider, apiKey } = resolveAgentLoginOptions(descriptor, options);
   if (!provider) throw new Error(`${descriptor.type} login requires a provider`);
   if (!isValidAgentLoginProvider(provider)) {
     throw new Error('Provider must use lowercase letters, numbers, dots, dashes or underscores');
   }
-  return [...descriptor.command, provider, options.apiKey ? '--api-key' : '--no-browser'];
+  return [...descriptor.command, provider, apiKey ? '--api-key' : '--no-browser'];
 }
 
 /**
