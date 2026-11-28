@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { ANTIGRAVITY_TOKEN_FILE } from "@propr/shared";
 
-import { planAgentLogin, validateAgentFilter, validateAgents } from "../packages/cli/src/commands/agentValidation.js";
+import { DEFAULT_PI_LOGIN_PROVIDER, planAgentLogin, resolvePiValidationProvider, validateAgentFilter, validateAgents } from "../packages/cli/src/commands/agentValidation.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../packages/cli/src/orchestrator/index.js";
 
 function installFakeDocker(logFile?: string): () => void {
@@ -379,6 +379,75 @@ test("Pi image validation runs the non-refreshing auth check, sends no prompt an
     delete process.env.PROPR_FAKE_DOCKER_STDIN;
     restore();
   }
+});
+
+test("Pi validation checks the provider of the configured agent's default model, or an explicit one", async () => {
+  const logDir = mkdtempSync(join(tmpdir(), "propr-cli-agent-docker-log-"));
+  const logFile = join(logDir, "docker.log");
+  const hostLog = join(logDir, "pi.log");
+  const hostDir = join(mkdtempSync(join(tmpdir(), "propr-cli-agent-creds-")), "pi");
+  mkdirSync(hostDir);
+  // A host pi that records its arguments and reports ready without naming the provider.
+  const piBin = mkdtempSync(join(tmpdir(), "propr-cli-agent-pi-"));
+  writeFileSync(join(piBin, "pi"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${hostLog}"\necho '{"status":"ready"}'\n`, { mode: 0o755 });
+  const restore = installFakeDocker(logFile);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${piBin}${delimiter}${process.env.PATH}`;
+  process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "ready" });
+  try {
+    const cfg = fakeConfig({ hostPiDir: hostDir });
+    const checks = () => {
+      const image = readFileSync(logFile, "utf8").split("\n").filter(line => line.includes(" auth check "));
+      const host = readFileSync(hostLog, "utf8").trim().split("\n");
+      writeFileSync(logFile, "");
+      writeFileSync(hostLog, "");
+      return { image: image.map(line => line.slice(line.indexOf(" pi auth check "))), host };
+    };
+
+    // An OpenRouter-only agent: both checks cover OpenRouter, not the catalog's Anthropic.
+    const openRouterAgent = { defaultModel: "pi-openrouter/qwen/qwen3-coder", supportedModels: ["pi-openrouter/qwen/qwen3-coder"], configPath: hostDir };
+    const [configured] = await validateAgents(fakeOrchestrator(), cfg, { loadPiAgents: async () => [openRouterAgent] });
+    assert.equal(configured.image.detail, "openrouter credentials ready");
+    assert.equal(configured.host?.detail, "openrouter credentials ready");
+    assert.deepEqual(checks(), {
+      image: [" pi auth check --provider openrouter --json --no-refresh"],
+      host: ["--version", "auth check --provider openrouter --json --no-refresh"],
+    });
+
+    // --provider for a standalone host-directory check wins over the configured agent.
+    await validateAgents(fakeOrchestrator(), cfg, { piProvider: "openai-codex", loadPiAgents: async () => [openRouterAgent] });
+    assert.deepEqual(checks(), {
+      image: [" pi auth check --provider openai-codex --json --no-refresh"],
+      host: ["--version", "auth check --provider openai-codex --json --no-refresh"],
+    });
+
+    // No configured agent (or no stack to ask): the default login provider.
+    await validateAgents(fakeOrchestrator(), cfg, { loadPiAgents: async () => { throw new Error("stack not running"); } });
+    assert.deepEqual(checks().image, [` pi auth check --provider ${DEFAULT_PI_LOGIN_PROVIDER} --json --no-refresh`]);
+
+    // A not-ready result names the checked provider in the login hint.
+    process.env.PROPR_FAKE_DOCKER_AUTH_CHECK = JSON.stringify({ status: "not_ready", reason: "credentials_not_configured" });
+    const [notReady] = await validateAgents(fakeOrchestrator(), cfg, { skipHost: true, loadPiAgents: async () => [openRouterAgent] });
+    assert.equal(notReady.image.detail, "openrouter credentials not_ready (credentials_not_configured)");
+    assert.match(notReady.image.fix ?? "", /propr agent login pi --provider openrouter/);
+
+    await assert.rejects(validateAgents(fakeOrchestrator(), cfg, { piProvider: "bad provider;" }), /invalid Pi provider/);
+  } finally {
+    delete process.env.PROPR_FAKE_DOCKER_AUTH_CHECK;
+    process.env.PATH = previousPath;
+    restore();
+  }
+});
+
+test("Pi validation picks the configured agent that uses HOST_PI_DIR", () => {
+  const anthropic = { defaultModel: "pi-anthropic/claude-opus-5-5", supportedModels: [], configPath: "/creds/a" };
+  const openrouter = { defaultModel: "pi-openrouter/qwen/qwen3-coder", supportedModels: [], configPath: "/creds/b" };
+  assert.equal(resolvePiValidationProvider(undefined, [anthropic, openrouter], "/creds/b"), "openrouter");
+  assert.equal(resolvePiValidationProvider(undefined, [anthropic, openrouter], "/creds/other"), "anthropic");
+  // Without a default model, the agent's first Pi model names the provider.
+  assert.equal(resolvePiValidationProvider(undefined, [{ supportedModels: ["pi-xai/grok-5"] }]), "xai");
+  assert.equal(resolvePiValidationProvider(undefined, []), DEFAULT_PI_LOGIN_PROVIDER);
+  assert.equal(resolvePiValidationProvider(" OpenRouter ", [anthropic]), "openrouter");
 });
 
 test("Pi image validation fails on a not_ready or result-less auth check", async () => {

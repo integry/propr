@@ -32,7 +32,7 @@ import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import { upsertEnvVars } from "../utils/envFile.js";
 import { printOutput } from "../utils/index.js";
-import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
+import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 export type CheckGroup = "CLI" | "Docker" | "Stack" | "Images" | "Agents" | "GitHub" | "Configuration";
@@ -196,6 +196,8 @@ export interface RunChecksOptions {
   root?: string;
   verify?: boolean;
   agents?: string[];
+  /** Pi provider agent validation checks (`--provider`); default: the configured agent's default model's. */
+  piProvider?: string;
   skipRemoteImageCheck?: boolean;
   /** Fired when a slow check begins, so a live UI can show a pending row. */
   onPending?: (slot: { name: string; group?: CheckGroup }) => void;
@@ -1523,6 +1525,21 @@ const defaultAgentValidationFlowDependencies: AgentValidationFlowDependencies = 
 };
 
 /**
+ * Which provider Pi validation checks: `--provider` when given (also for a
+ * standalone host-directory check without a running stack), else the stack's
+ * configured Pi agent's default model's (read from its API, best effort).
+ */
+function piValidationOptions(
+  cfg: OrchestratorConfig,
+  runOptions: Pick<RunChecksOptions, "piProvider">
+): { piProvider?: string; loadPiAgents: () => ReturnType<typeof loadConfiguredPiAgents> } {
+  return {
+    ...(runOptions.piProvider ? { piProvider: runOptions.piProvider } : {}),
+    loadPiAgents: () => loadConfiguredPiAgents(cfg),
+  };
+}
+
+/**
  * Run agent validation and print results. Uses a live, streaming table on an
  * interactive terminal; a static table otherwise. Raw responses follow. Returns
  * true if any agent failed. Loads its own orchestrator/config so it can run
@@ -1548,6 +1565,7 @@ async function runAndPrintValidation(
   const runStaticValidation = async (): Promise<AgentValidationRow[]> => {
     rows = await dependencies.validateAgents(orch, cfg, {
       agents: runOptions.agents,
+      ...piValidationOptions(cfg, runOptions),
       onProgress: (message) => console.log(color(`  … ${message}`, colorEnabled, ANSI.dim)),
     });
     if (rows.length > 0) printAgentTable(rows, colorEnabled);
@@ -1556,7 +1574,7 @@ async function runAndPrintValidation(
   if (dependencies.isInteractiveTerminal() && process.env.NO_COLOR === undefined) {
     try {
       const { renderAgentValidation } = await import("../tui/app.js");
-      rows = await renderAgentValidation(orch, cfg, runOptions.agents);
+      rows = await renderAgentValidation(orch, cfg, runOptions.agents, piValidationOptions(cfg, runOptions));
     } catch (error) {
       if (!isLiveRendererFallbackError(error)) throw error;
       rows = await runStaticValidation();
@@ -1581,6 +1599,7 @@ export function createCheckCommand(
     .option("--root <dir>", "Stack root directory (where .env/data/logs/repos live)")
     .option("--verify", "Also verify GitHub App access and run an image/CLI smoke test for each agent (slower)")
     .option("--agents <list>", "Comma-separated agent types to validate (default: configured stack agents)")
+    .option("--provider <provider>", "Pi provider to validate credentials for (default: the configured Pi agent's default model's provider)")
     .option("--skip-remote-image-check", "Skip registry image freshness checks (also set by PROPR_SKIP_REMOTE_IMAGE_CHECK=1)")
     .option("-j, --json", "Output raw JSON")
     .option("--fix", "Offer interactive remediation prompts for actionable issues")
@@ -1597,6 +1616,7 @@ Examples:
   $ propr check all             # system checks + billable agent validation
   $ propr check --fix
   $ propr check agents --agents claude,codex
+  $ propr check agents --agents pi --provider openrouter
   $ propr check --json
 
 Notes:
@@ -1604,10 +1624,11 @@ Notes:
   configured agents' host CLIs and Docker images (mounts credentials, makes
   billable LLM calls). This is also true with --json. Override with --agents.
   Pi is the exception: it runs \`pi auth check --no-refresh\` (no prompt, no
-  token refresh) on the host and in the image.
+  token refresh) on the host and in the image, for --provider or else the
+  provider of the configured Pi agent's default model.
   Use --skip-remote-image-check or PROPR_SKIP_REMOTE_IMAGE_CHECK=1 for offline image checks.
 `)
-    .action(async (mode: string, options: { root?: string; verify?: boolean; agents?: string; skipRemoteImageCheck?: boolean; json?: boolean; fix?: boolean; validateAgents?: boolean }) => {
+    .action(async (mode: string, options: { root?: string; verify?: boolean; agents?: string; provider?: string; skipRemoteImageCheck?: boolean; json?: boolean; fix?: boolean; validateAgents?: boolean }) => {
       try {
         const MODES = ["system", "agents", "all"];
         if (!MODES.includes(mode)) {
@@ -1624,6 +1645,14 @@ Notes:
           agents: options.agents ? options.agents.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
           skipRemoteImageCheck: options.skipRemoteImageCheck,
         };
+        if (options.provider !== undefined) {
+          try {
+            runOptions.piProvider = resolvePiValidationProvider(options.provider);
+          } catch (error) {
+            console.error(`Error: ${(error as Error).message}.`);
+            process.exit(1);
+          }
+        }
         const { agents: agentFilter, unknown } = validateAgentFilter(runOptions.agents);
         if (unknown.length > 0) {
           console.error(`Error: unknown agent type${unknown.length === 1 ? "" : "s"} '${unknown.join(", ")}'. Valid agents: ${validAgentTypes().join(", ")}.`);
@@ -1639,7 +1668,7 @@ Notes:
           if (options.json) {
             warnBillableValidationJson();
             const { cfg, rootDir, orch } = await getHostConfig({ configManager: await createConfigManager(), root: runOptions.root });
-            const rows = await validateAgents(orch, cfg, { agents: runOptions.agents });
+            const rows = await validateAgents(orch, cfg, { agents: runOptions.agents, ...piValidationOptions(cfg, runOptions) });
             const results = agentRowsToChecks(rows);
             printOutput({ rootDir, results: results.map(jsonResult) }, true);
             if (results.some((r) => r.status === "fail")) process.exit(1);
@@ -1664,7 +1693,7 @@ Notes:
           if (runAgents) {
             warnBillableValidationJson();
             const { orch, cfg } = await getHostConfig({ configManager: await createConfigManager(), root: runOptions.root });
-            const rows = await validateAgents(orch, cfg, { agents: runOptions.agents });
+            const rows = await validateAgents(orch, cfg, { agents: runOptions.agents, ...piValidationOptions(cfg, runOptions) });
             results = [...results, ...agentRowsToChecks(rows)];
           }
           printOutput({ rootDir: outcome.rootDir, results: results.map(jsonResult) }, true);

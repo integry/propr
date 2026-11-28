@@ -378,19 +378,24 @@ echo "✓ pi --version runs through the agent entrypoint"
 
 # Exercise the real source bind mount with a private UID 1001 store and with a
 # UID 1000 store that would be writable by the task without the root-only parent.
-for pi_source_uid in 1000 1001; do
-  pi_source="$DATA_DIR/pi-source-$pi_source_uid"
+# The worker that owns the goal store is the same user: node itself, a worker
+# with its own group, and a worker 1001:1000 that shares node's group (the
+# kernel then applies the group bits to node, never the other bits).
+for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
+  pi_source_uid="${pi_source_owner%%:*}"
+  pi_source_gid="${pi_source_owner##*:}"
+  pi_source="$DATA_DIR/pi-source-$pi_source_uid-$pi_source_gid"
   mkdir -p "$pi_source"
   docker run --rm --network none --user 0:0 -v "$pi_source:/source:rw" --entrypoint sh "$AGENT_TAG" -ec '
     mkdir -p /source/sessions /source/extensions
     printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":1}}" > /source/auth.json
     printf "%s" "{}" > /source/settings.json
     printf "%s" "{}" > /source/mcp.json
-    chown -R "$1:$1" /source
+    chown -R "$1:$2" /source
     chmod 700 /source
     chown "$1:1002" /source/auth.json
     chmod 600 /source/auth.json
-  ' pi-fixture "$pi_source_uid"
+  ' pi-fixture "$pi_source_uid" "$pi_source_gid"
   if ! docker run --rm --network none --user 0:0 --security-opt no-new-privileges \
     -v "$pi_source:/root/propr-pi-source:rw" \
     -e PROPR_PI_GOAL_SESSION_DIR=/tmp/goal-sessions \
@@ -398,8 +403,12 @@ for pi_source_uid in 1000 1001; do
     # The goal store belongs to the worker (here the source UID). A worker
     # other than node gets it opened to node for the run only, never chowned.
     mkdir -m 0755 /tmp/goal-sessions
-    chown "$1:$1" /tmp/goal-sessions
-    if [ "$1" = 1000 ]; then goal_mode=700; else goal_mode=707; fi
+    chown "$1:$2" /tmp/goal-sessions
+    if [ "$1" = 1000 ]; then goal_mode=700; elif [ "$2" = 1000 ]; then goal_mode=770; else goal_mode=707; fi
+    # A session file an older run left with ordinary output-file modes.
+    printf %s {} > /tmp/goal-sessions/old-session.jsonl
+    chown 1000:1000 /tmp/goal-sessions/old-session.jsonl
+    chmod 644 /tmp/goal-sessions/old-session.jsonl
     printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"new-a\",\"refresh\":\"new-r\",\"expires\":2}}" > /tmp/propr-pi-refreshed.json
     chmod 644 /tmp/propr-pi-refreshed.json
     /opt/propr/pi-entrypoint.sh sh -ec "
@@ -412,7 +421,13 @@ for pi_source_uid in 1000 1001; do
       ! ls -d /root/propr-pi-source/* >/dev/null 2>&1
       test ! -e /proc/self/fd/9
       test \"\$(stat -c %a /tmp/goal-sessions)\" = $goal_mode
-      (umask 022 && printf %s {} > /tmp/goal-sessions/session.jsonl)
+      # node can create and reopen a session in the store of the worker.
+      test -w /tmp/goal-sessions -a -x /tmp/goal-sessions
+      test \"\$(stat -c %a /tmp/goal-sessions/old-session.jsonl)\" = 600
+      test \"\$(umask)\" = 0077
+      printf %s {} > /tmp/goal-sessions/session.jsonl
+      cat /tmp/goal-sessions/session.jsonl >/dev/null
+      test \"\$(stat -c %a /tmp/goal-sessions/session.jsonl)\" = 600
       cat /tmp/propr-pi-refreshed.json > \"\$PI_CODING_AGENT_DIR/auth.json\"
       # /home/node is node-owned: replace its bin dir wholesale with fakes
       # (last, so the task itself still runs the real tools).
@@ -427,23 +442,24 @@ for pi_source_uid in 1000 1001; do
     test ! -e /tmp/propr-fake-bin-ran
     test ! -e /root/propr-pi-source/planted
     test "$(stat -c "%u:%g:%a" /tmp/goal-sessions/session.jsonl)" = "1000:1000:600"
-    test "$(stat -c "%u:%g:%a" /tmp/goal-sessions)" = "$1:$1:700"
+    test "$(stat -c "%u:%g:%a" /tmp/goal-sessions/old-session.jsonl)" = "1000:1000:600"
+    test "$(stat -c "%u:%g:%a" /tmp/goal-sessions)" = "$1:$2:700"
     grep -q "\"refresh\": \"new-r\"" /root/propr-pi-source/auth.json
     test "$(stat -c "%u:%g:%a" /root/propr-pi-source/auth.json)" = "$1:1002:600"
-    test "$(stat -c "%u:%g:%a" /root/propr-pi-source)" = "$1:$1:700"
-    test "$(stat -c "%u:%g" /root/propr-pi-source/sessions)" = "$1:$1"
+    test "$(stat -c "%u:%g:%a" /root/propr-pi-source)" = "$1:$2:700"
+    test "$(stat -c "%u:%g" /root/propr-pi-source/sessions)" = "$1:$2"
     test ! -e /root/propr-pi-source/auth.json.lock
     test ! -e /tmp/propr-pi-home/agent/mcp.json
     test ! -e /tmp/propr-pi-home/agent/extensions
     test -f /tmp/propr-pi-home/agent/auth.json
     test -z "$(find /tmp/propr-pi-home ! -user node -print)"
-  ' pi-check "$pi_source_uid" 2>"$DATA_DIR/pi-entrypoint.log"; then
-    echo "✗ Pi entrypoint failed with a mounted UID $pi_source_uid source"
+  ' pi-check "$pi_source_uid" "$pi_source_gid" 2>"$DATA_DIR/pi-entrypoint.log"; then
+    echo "✗ Pi entrypoint failed with a mounted $pi_source_owner source and goal store"
     cat "$DATA_DIR/pi-entrypoint.log"
     exit 1
   fi
 done
-echo "✓ Pi isolates UID 1000 and UID 1001 credential sources from the task, ignores a task-replaced /home/node/bin after the run, writes back refreshes keeping owner and mode, and restricts goal session permissions"
+echo "✓ Pi isolates 1000:1000, 1001:1001 and 1001:1000 credential sources from the task, ignores a task-replaced /home/node/bin after the run, writes back refreshes keeping owner and mode, opens each worker's goal store to node and keeps goal session files owner-only from creation"
 
 # ProPR starts OpenCode task containers as root (--user 0:0) with disposable
 # state and a mounted host data directory. Everything the entrypoint runs

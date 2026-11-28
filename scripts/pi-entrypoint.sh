@@ -163,28 +163,58 @@ run_post_task_as_node() {
 # the store with the goal, and a container stopped with SIGKILL runs no
 # epilogue that could hand it back. So nothing ever chowns it. When the worker
 # is not node, root pins the directory (fd 8, never passed to a node process)
-# and opens it to node for the run through its "other" bits (0707), then
-# returns it to 0700 through the pinned descriptor. A run killed before that
-# leaves a worker-owned 0707 directory, which preparePiGoalSession chmods back
-# to 0700 at the next boundary, before it lists or deletes anything. The other
-# bits widen no host access: the per-goal dir sits in the worker's owner-only
-# sessions root, and inside the container only node runs besides root.
+# and opens it to node for the run through the permission bits the kernel
+# checks for node: the group bits (0770) when the directory's group is one of
+# node's groups (a worker 1001:1000 store, for example), whose "other" bits
+# node never gets, and the "other" bits (0707) otherwise. Afterwards it returns
+# the directory to 0700 through the pinned descriptor. A run killed before that
+# leaves a worker-owned 0770 or 0707 directory, which preparePiGoalSession
+# chmods back to 0700 at the next boundary, before it lists or deletes
+# anything. Those bits widen no host access: the per-goal dir sits in the
+# worker's owner-only sessions root, and inside the container only node runs
+# besides root.
+#
+# Pi itself runs under umask 077 in goal mode, so the session files it writes
+# are owner-only from creation, even when the container is killed before the
+# epilogue; restrict_goal_session_files still repairs files older runs left.
 pi_goal_session_opened=""
 restrict_goal_session_files() {
     run_post_task_as_node /usr/bin/find "$pi_goal_session_dir" -mindepth 1 ! -type l -exec /bin/chmod -- u+rwX,go-rwx {} +
 }
 
+# goal_session_grant_mode OWNER_UID DIR_GID NODE_UID NODE_GID...: the mode
+# that lets node (and the owner) use the store, set through the bits the
+# kernel applies to node: owner, else group when the directory's group is one
+# of node's groups, else other.
+goal_session_grant_mode() {
+    local owner="$1" group="$2" node_uid="$3" gid
+    shift 3
+    if [ "$owner" = "$node_uid" ]; then
+        echo 0700
+        return
+    fi
+    for gid in "$@"; do
+        if [ "$gid" = "$group" ]; then
+            echo 0770
+            return
+        fi
+    done
+    echo 0707
+}
+
 restrict_goal_sessions_before_task() {
     [ -n "$pi_goal_session_dir" ] || return 0
-    local owner node_uid
+    local owner group node_uid node_gids mode
     if is_root; then
         exec 8<"$pi_goal_session_dir/" || return
         owner="$(/usr/bin/stat -L -c %u -- /proc/self/fd/8)" || return
+        group="$(/usr/bin/stat -L -c %g -- /proc/self/fd/8)" || return
         node_uid="$(/usr/bin/id -u node)" || return
-        if [ "$owner" = "$node_uid" ]; then
-            /bin/chmod -- 0700 /proc/self/fd/8 || return
-        else
-            /bin/chmod -- 0707 /proc/self/fd/8 || return
+        node_gids="$(/usr/bin/id -G node)" || return
+        # shellcheck disable=SC2086 # one argument per group ID
+        mode="$(goal_session_grant_mode "$owner" "$group" "$node_uid" $node_gids)"
+        /bin/chmod -- "$mode" /proc/self/fd/8 || return
+        if [ "$mode" != 0700 ]; then
             pi_goal_session_opened=1
         fi
     else
@@ -310,11 +340,19 @@ prepare_runtime_home
 prepare_goal_sessions
 
 pi_seeded_auth=""
-if [ -f "$pi_agent_dir/auth.json" ]; then
+if [ -n "$pi_host_auth" ] && [ -f "$pi_agent_dir/auth.json" ]; then
     # Keep the baseline in this shell, out of the disposable agent's reach.
-    if [ -n "$pi_host_auth" ]; then
-        pi_seeded_auth="$(run_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed "$pi_agent_dir/auth.json" - 9<&-)"
+    pi_seeded_auth="$(run_as_node /usr/bin/python3 -I -B "$pi_credentials_helper" seed "$pi_agent_dir/auth.json" - 9<&-)" \
+        || pi_seeded_auth=""
+    if [ -z "$pi_seeded_auth" ] || [ "$pi_seeded_auth" = null ]; then
+        # A copy without a baseline could be refreshed but never written
+        # back, so Pi does not get it (the import already refuses such files).
+        /bin/rm -f -- "$pi_agent_dir/auth.json"
+        pi_seeded_auth=""
+        echo "Warning: could not record the imported Pi auth.json, so it is not used for this run" >&2
     fi
+fi
+if [ -f "$pi_agent_dir/auth.json" ]; then
     echo "Pi credentials imported" >&2
 else
     echo "Warning: no Pi auth.json imported; relying on provider API key environment variables" >&2
@@ -379,7 +417,14 @@ trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 trap 'forward_signal HUP' HUP
 set +e
-exec_as_node env --default-signal=INT,QUIT "$@" 0<&0 9<&- &
+# Goal runs: Pi creates its session files owner-only from the start (see
+# restrict_goal_session_files). The umask applies to the task's subshell only.
+if [ -n "$pi_goal_session_dir" ]; then
+    # The group's own stdin redirect, as bash gives a background group /dev/null.
+    { umask 077; exec_as_node env --default-signal=INT,QUIT "$@" 9<&-; } 0<&0 &
+else
+    exec_as_node env --default-signal=INT,QUIT "$@" 0<&0 9<&- &
+fi
 pi_task_pid=$!
 while :; do
     wait "$pi_task_pid"

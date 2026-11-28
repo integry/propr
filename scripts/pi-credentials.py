@@ -4,8 +4,11 @@ The Pi entrypoint copies the host auth.json into a disposable agent dir before
 the run. `seed` records what was copied. `sync`, after the run, writes OAuth
 refreshes Pi made in the disposable copy back to the host file, per provider
 entry and only while the host entry still equals what was seeded, so a host
-login or logout during the run wins. API-key entries are never rewritten, and
-nothing is written when no OAuth entry changed.
+login or logout during the run wins. Only the refresh fields of an existing
+OAuth entry are written back (REFRESH_FIELDS), merged into the current host
+entry: any other change the task made to auth.json stays in the disposable
+copy. API-key entries are never rewritten, and nothing is written when no
+refresh field changed.
 
 Files are data only: every read is size-limited, opens with O_NOFOLLOW and
 accepts nothing but a JSON object. The write-back target must be a regular
@@ -15,7 +18,10 @@ directory carrying the original owner, group and mode.
 `import` copies one allowlisted file from the pinned host Pi dir (fd 9) into
 the disposable agent dir: the source name is a plain file name opened with
 O_NOFOLLOW under the pinned directory, must be a regular file of bounded size,
-and the copy is created new (O_EXCL, O_NOFOLLOW) and owner-only.
+and the copy is created new (O_EXCL, O_NOFOLLOW) and owner-only. auth.json is
+imported only when it is a JSON object within MAX_AUTH_BYTES, the bound `seed`
+and `sync` read it with, so Pi never runs on a credential whose refresh could
+not be written back.
 
 Usage:
     pi-credentials.py import <file name> <runtime destination>
@@ -26,6 +32,7 @@ Usage:
 
 import errno
 import json
+import math
 import os
 import stat
 import sys
@@ -99,6 +106,53 @@ def read_json(path):
 
 def is_oauth(entry):
     return isinstance(entry, dict) and entry.get("type") == "oauth"
+
+
+def is_string(value):
+    return isinstance(value, str)
+
+
+def is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def is_string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+# What a Pi 1.6.1 OAuth refresh rewrites (pi-ai auth/oauth/*: each provider's
+# refresh returns a new credential that Pi stores in place of the old one).
+# Every OAuth format carries the token fields; Pi itself rejects an auth.json
+# entry without them, typed like this.
+TOKEN_FIELDS = {"access": is_string, "refresh": is_string, "expires": is_finite_number}
+# Fields some formats also re-derive on every refresh: accountId (OpenAI
+# Codex, read from the new access token), scopes (ChatGPT sign-in, the scopes
+# granted) and scope (Radius). One is a refresh field only for an entry whose
+# seeded host format already has it, so a task cannot add it to another one.
+FORMAT_REFRESH_FIELDS = {"accountId": is_string, "scopes": is_string_list, "scope": is_string}
+
+
+def refresh_fields(seeded_entry):
+    """The refresh fields of the seeded entry's OAuth format, with their type checks."""
+    fields = dict(TOKEN_FIELDS)
+    fields.update({name: check for name, check in FORMAT_REFRESH_FIELDS.items() if name in seeded_entry})
+    return fields
+
+
+def refresh_update(seeded_entry, runtime_entry):
+    """The refresh fields Pi changed in one entry, or None when it is no valid refresh."""
+    if not all(name in runtime_entry and check(runtime_entry[name]) for name, check in TOKEN_FIELDS.items()):
+        return None
+    update = {}
+    for name, check in refresh_fields(seeded_entry).items():
+        if name not in runtime_entry:
+            # A format field the refresh did not return: the host keeps its own.
+            continue
+        if not check(runtime_entry[name]):
+            return None
+        if runtime_entry[name] != seeded_entry.get(name):
+            update[name] = runtime_entry[name]
+    return update or None
 
 
 def write_private(path, content, original=None):
@@ -200,14 +254,23 @@ def seed(runtime_auth, snapshot):
 
 
 def refreshed_entries(seeded, runtime):
-    """OAuth entries Pi changed in the runtime copy, keyed by provider."""
+    """Per provider, the refresh fields Pi changed in a seeded OAuth entry.
+
+    Only these fields are ever written back. Every other change to the runtime
+    copy (other fields of the entry, new or removed entries, API keys) stays
+    disposable, and an entry whose refresh fields are missing or mistyped is
+    not written at all.
+    """
     if not isinstance(seeded, dict) or not isinstance(runtime, dict):
         return {}
-    return {
-        provider: entry
-        for provider, entry in runtime.items()
-        if is_oauth(entry) and is_oauth(seeded.get(provider)) and entry != seeded[provider]
-    }
+    changes = {}
+    for provider, entry in runtime.items():
+        if not (is_oauth(entry) and is_oauth(seeded.get(provider))):
+            continue
+        update = refresh_update(seeded[provider], entry)
+        if update:
+            changes[provider] = update
+    return changes
 
 
 def sync(host_auth, runtime_auth, snapshot):
@@ -241,7 +304,8 @@ def write_refreshes(host_auth, seeded, runtime, source=None):
         if not written:
             return []
         for provider in written:
-            current[provider] = changes[provider]
+            # Merge only the refresh fields into what the host has now.
+            current[provider] = {**current[provider], **changes[provider]}
         write_private(host_auth, serialize(current), metadata)
     return written
 
@@ -264,7 +328,8 @@ def import_file(name, destination):
         if not stat.S_ISREG(metadata.st_mode):
             print(f"Warning: not importing Pi {name}: not a regular file", file=sys.stderr)
             return IMPORT_REFUSED
-        chunks, remaining = [], MAX_IMPORT_BYTES + 1
+        limit = MAX_AUTH_BYTES if name == "auth.json" else MAX_IMPORT_BYTES
+        chunks, remaining = [], limit + 1
         while remaining > 0:
             chunk = os.read(fd, remaining)
             if not chunk:
@@ -274,8 +339,19 @@ def import_file(name, destination):
     finally:
         os.close(fd)
     content = b"".join(chunks)
-    if len(content) > MAX_IMPORT_BYTES:
-        print(f"Warning: not importing Pi {name}: larger than {MAX_IMPORT_BYTES} bytes", file=sys.stderr)
+    if name == "auth.json" and (len(content) > limit or parse_auth(content) is None):
+        # Without a baseline the run's OAuth refreshes could never be written
+        # back, and a rotated refresh token would leave the host login spent.
+        reason = f"it is larger than {limit} bytes" if len(content) > limit else "it is not a JSON object"
+        print(
+            f"Warning: not importing Pi auth.json: {reason}, so refreshed logins could not be saved back to it. "
+            f"Pi runs without its stored logins (provider API key environment variables still apply). "
+            f"Remove unused provider entries from the host auth.json or sign in again so it is valid JSON under {MAX_AUTH_BYTES} bytes.",
+            file=sys.stderr,
+        )
+        return IMPORT_REFUSED
+    if len(content) > limit:
+        print(f"Warning: not importing Pi {name}: larger than {limit} bytes", file=sys.stderr)
         return IMPORT_REFUSED
     out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:

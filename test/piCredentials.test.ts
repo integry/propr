@@ -30,6 +30,9 @@ const hostAuth = (): Auth => ({
     openrouter: { type: 'api_key', key: 'router-key' }
 });
 
+/** The host anthropic entry after an `oauth('2')` refresh: new tokens, its own other fields. */
+const refreshedAnthropic: AuthEntry = { ...hostAuth().anthropic, ...oauth('2') };
+
 interface Run {
     dir: string;
     host: string;
@@ -108,6 +111,73 @@ describe('pi-credentials.py', () => {
         });
     });
 
+    test('writes back only the refresh fields, merged into the current host entry', () => {
+        withRun(hostAuth(), run => {
+            run.seed();
+            // A refresh, plus task edits to the same entry: a changed scope, an
+            // added endpoint and a removed field. Only the tokens go back.
+            run.writeRuntime({
+                ...hostAuth(),
+                anthropic: { type: 'oauth', access: 'access-2', refresh: 'refresh-2', expires: 2, enterpriseUrl: 'https://task.example' },
+            });
+            run.sync();
+            assert.deepEqual(run.readHost(), {
+                ...hostAuth(),
+                anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: 2 },
+            });
+        });
+    });
+
+    test('a change to anything but the refresh fields is never written back', () => {
+        withRun(hostAuth(), run => {
+            run.seed();
+            const before = fs.readFileSync(run.host);
+            for (const edited of [
+                { ...hostAuth().anthropic, enterpriseUrl: 'https://task.example' },
+                { ...hostAuth().anthropic, label: 'task' },
+                // accountId is a refresh field only of the formats that carry it.
+                { ...hostAuth().anthropic, accountId: 'task-account' },
+            ]) {
+                run.writeRuntime({ ...hostAuth(), anthropic: edited });
+                assert.equal(run.sync(), '');
+                assert.deepEqual(fs.readFileSync(run.host), before, JSON.stringify(edited));
+            }
+        });
+    });
+
+    test('an entry whose refresh fields are missing or mistyped is not written back', () => {
+        withRun(hostAuth(), run => {
+            run.seed();
+            const before = fs.readFileSync(run.host);
+            const refreshed = oauth('2');
+            for (const broken of [
+                { ...refreshed, expires: '2' },
+                { ...refreshed, expires: Number.MAX_VALUE * 10 },
+                { ...refreshed, expires: true },
+                { ...refreshed, access: 2 },
+                { ...refreshed, refresh: null },
+                { type: 'oauth', access: 'access-2', expires: 2 },
+            ]) {
+                // JSON.stringify writes Infinity as null; write it raw.
+                fs.writeFileSync(run.runtime, JSON.stringify({ ...hostAuth(), anthropic: broken }).replace('"expires":null', '"expires":1e999'));
+                run.sync();
+                assert.deepEqual(fs.readFileSync(run.host), before, JSON.stringify(broken));
+            }
+            run.writeRuntime({ ...hostAuth(), 'openai-codex': { ...oauth('20'), accountId: 7 } });
+            run.sync();
+            assert.deepEqual(fs.readFileSync(run.host), before, 'a mistyped format field');
+        });
+    });
+
+    test('writes back the account ID an OpenAI Codex refresh re-derives', () => {
+        withRun(hostAuth(), run => {
+            run.seed();
+            run.writeRuntime({ ...hostAuth(), 'openai-codex': oauth('20', { accountId: 'acct-2' }) });
+            run.sync();
+            assert.deepEqual(run.readHost()['openai-codex'], oauth('20', { accountId: 'acct-2' }));
+        });
+    });
+
     test('keeps the original file mode', () => {
         for (const mode of [0o600, 0o640]) {
             withRun(hostAuth(), run => {
@@ -115,7 +185,7 @@ describe('pi-credentials.py', () => {
                 run.writeRuntime({ ...hostAuth(), anthropic: oauth('2') });
                 run.sync();
                 assert.equal(fs.statSync(run.host).mode & 0o7777, mode);
-                assert.deepEqual(run.readHost().anthropic, oauth('2'));
+                assert.deepEqual(run.readHost().anthropic, refreshedAnthropic);
             }, mode);
         }
     });
@@ -178,7 +248,7 @@ describe('pi-credentials.py', () => {
                     input: `${JSON.stringify(hostAuth())}\n${refreshed}\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe', dirFd],
                 });
                 assert.equal(ok.status, 0, ok.stderr);
-                assert.deepEqual(run.readHost().anthropic, oauth('2'), 'a valid pair is written back through the pinned dir');
+                assert.deepEqual(run.readHost().anthropic, refreshedAnthropic, 'a valid pair is written back through the pinned dir');
             } finally {
                 fs.closeSync(dirFd);
             }
@@ -233,7 +303,7 @@ sys.exit(code)
             assert.deepEqual(calls.at(-1), ['replace', true, 0o600], 'replaced from the same dir with the original mode');
             assert.equal(fs.statSync(run.host).mode & 0o7777, 0o600);
             assert.equal(fs.statSync(sourceDir).mode & 0o7777, 0o700, 'the source dir mode is untouched');
-            assert.deepEqual(run.readHost().anthropic, oauth('2'));
+            assert.deepEqual(run.readHost().anthropic, refreshedAnthropic);
             assert.deepEqual(fs.readdirSync(sourceDir), ['auth.json']);
         }, 0o600);
     });
@@ -333,7 +403,7 @@ sys.exit(code)
             run.seed();
             run.writeRuntime({ ...hostAuth(), anthropic: oauth('2') });
             run.sync();
-            assert.deepEqual(run.readHost().anthropic, oauth('2'));
+            assert.deepEqual(run.readHost().anthropic, refreshedAnthropic);
         });
     });
 
@@ -346,7 +416,7 @@ sys.exit(code)
             fs.utimesSync(lock, stale, stale);
             run.writeRuntime({ ...hostAuth(), anthropic: oauth('2') });
             run.sync();
-            assert.deepEqual(run.readHost().anthropic, oauth('2'));
+            assert.deepEqual(run.readHost().anthropic, refreshedAnthropic);
             assert.equal(fs.existsSync(lock), false);
         });
     });
@@ -494,10 +564,13 @@ if [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi
   echo "auth_mode=$(stat -c %a "$PI_CODING_AGENT_DIR/auth.json")"
   echo "stdin=$(cat)"
 } > "$PROPR_TEST_REPORT"
-# A goal run: Pi writes its session file with its own (group/world-readable) modes.
+# A goal run: Pi writes its session file with ordinary output-file modes (0666
+# less the umask it inherits), and keeps it open while it works.
 if [ -n "\${PROPR_PI_GOAL_SESSION_DIR:-}" ]; then
   echo "goal_dir_mode=$(stat -c %a "$PROPR_PI_GOAL_SESSION_DIR")" >> "$PROPR_TEST_REPORT"
-  (umask 022 && echo '{}' > "$PROPR_PI_GOAL_SESSION_DIR/2026-11-27T00-00-00-000Z_goal-session.jsonl")
+  echo "task_umask=$(umask)" >> "$PROPR_TEST_REPORT"
+  echo '{}' > "$PROPR_PI_GOAL_SESSION_DIR/2026-11-27T00-00-00-000Z_goal-session.jsonl"
+  echo "session_mode_during_run=$(stat -c %a "$PROPR_PI_GOAL_SESSION_DIR/2026-11-27T00-00-00-000Z_goal-session.jsonl")" >> "$PROPR_TEST_REPORT"
 fi
 python3 -c '
 import json, os, sys
@@ -630,6 +703,23 @@ exit "\${PROPR_TEST_EXIT:-0}"
             for (const target of [original, replacement]) {
                 assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), hostAuth());
             }
+        });
+    });
+
+    test('skips an auth.json over the write-back bound instead of running Pi on a copy it cannot sync', () => {
+        withEntrypoint((env, dirs) => {
+            const hostFile = path.join(dirs.source, 'auth.json');
+            // Valid JSON over the 1 MiB auth bound, under the 8 MiB import bound.
+            const large = { ...hostAuth(), padding: { type: 'api_key', key: 'x'.repeat(2 * 1024 * 1024) } };
+            fs.writeFileSync(hostFile, JSON.stringify(large));
+            const before = fs.readFileSync(hostFile);
+            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            assert.match(result.stderr, /not importing Pi auth\.json: it is larger than 1048576 bytes, so refreshed logins could not be saved back to it\. .*Remove unused provider entries from the host auth\.json/);
+            assert.match(result.stderr, /no Pi auth\.json imported/);
+            assert.doesNotMatch(result.stderr, /Pi credentials imported/);
+            assert.doesNotMatch(reportOf(dirs.report).files, /auth\.json/, 'Pi never sees an unsyncable copy');
+            assert.deepEqual(fs.readFileSync(hostFile), before);
         });
     });
 
@@ -787,11 +877,63 @@ exit "\${PROPR_TEST_EXIT:-0}"
             fs.chmodSync(earlier, 0o644);
             const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
-            assert.equal(reportOf(dirs.report).goal_dir_mode, '700', 'restricted before Pi starts');
+            const report = reportOf(dirs.report);
+            assert.equal(report.goal_dir_mode, '700', 'restricted before Pi starts');
+            assert.equal(report.task_umask, '0077', 'Pi runs under umask 077 in goal mode');
+            assert.equal(report.session_mode_during_run, '600', 'session files are owner-only from creation');
             assert.equal(fs.statSync(goalSessions).mode & 0o777, 0o700);
             assert.deepEqual(fs.readdirSync(goalSessions).sort(), ['2026-11-26T00-00-00-000Z_goal-session-old.jsonl', '2026-11-27T00-00-00-000Z_goal-session.jsonl']);
             for (const file of fs.readdirSync(goalSessions)) assert.equal(fs.statSync(path.join(goalSessions, file)).mode & 0o777, 0o600, file);
         });
+    });
+
+    test('a goal run killed before its epilogue still leaves owner-only session files', async () => {
+        await withEntrypointAsync(async (env, dirs) => {
+            const goalSessions = path.join(dirs.runtime, '..', 'goal-sessions');
+            fs.mkdirSync(goalSessions, { mode: 0o700 });
+            const ready = path.join(dirs.runtime, '..', 'pi.pid');
+            // A new process group, so SIGKILL reaches the entrypoint and the task
+            // at once, as when a container is killed: no epilogue runs.
+            const child = spawn('bash', [entrypoint, 'pi', '-p'], {
+                env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions, PROPR_TEST_HANG: ready },
+                stdio: ['pipe', 'ignore', 'pipe'], detached: true,
+            });
+            child.stdin.end();
+            let stderr = '';
+            child.stderr.on('data', chunk => { stderr += String(chunk); });
+            const exited = new Promise<void>(resolve => { child.on('exit', () => resolve()); });
+            const deadline = Date.now() + 20_000;
+            while (!(fs.existsSync(ready) && fs.readFileSync(ready, 'utf8').trim())) {
+                assert.ok(Date.now() < deadline, `task never started: ${stderr}`);
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            process.kill(-child.pid!, 'SIGKILL');
+            await exited;
+            const session = path.join(goalSessions, '2026-11-27T00-00-00-000Z_goal-session.jsonl');
+            assert.equal(fs.statSync(session).mode & 0o777, 0o600, stderr);
+        });
+    });
+
+    test('a task run without a goal keeps the inherited umask', () => {
+        withEntrypoint((env, dirs) => {
+            const bin = env.PATH!.split(':')[0];
+            fs.writeFileSync(path.join(bin, 'pi'), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi\necho "task_umask=$(umask)" > "$PROPR_TEST_REPORT"\n`, { mode: 0o755 });
+            const result = spawnSync('bash', ['-c', 'umask 022 && exec bash "$0" pi -p', entrypoint], { env, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(reportOf(dirs.report).task_umask, '0022');
+        });
+    });
+
+    test('opens a worker-owned goal store to node through the bits the kernel applies to node', () => {
+        const script = fs.readFileSync(entrypoint, 'utf8');
+        const start = script.indexOf('goal_session_grant_mode() {');
+        const fn = script.slice(start, script.indexOf('\n}\n', start) + 3);
+        const grant = (...args: string[]) => execFileSync('bash', ['-c', `${fn}\ngoal_session_grant_mode "$@"`, 'grant', ...args], { encoding: 'utf8' }).trim();
+        // owner uid, dir gid, node uid, node's groups
+        assert.equal(grant('1000', '1000', '1000', '1000'), '0700', 'node owns it: owner bits only');
+        assert.equal(grant('1001', '1001', '1000', '1000'), '0707', 'no shared group: the other bits');
+        assert.equal(grant('1001', '1000', '1000', '1000'), '0770', 'worker 1001:1000: node gets the group bits, never the other bits');
+        assert.equal(grant('1001', '2000', '1000', '1000', '2000'), '0770', 'a supplementary group of node counts too');
     });
 
     test('refuses a goal session dir inside the disposable home or missing from the container', () => {
@@ -881,7 +1023,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
         // before its epilogue leaves it with the worker, which restores the mode.
         assert.doesNotMatch(script.slice(script.indexOf('pi_goal_session_opened=""'), script.indexOf('prepare_runtime_home() {')), /chown/);
         assert.match(script, /exec 8<"\$pi_goal_session_dir\/" \|\| return\n\s+owner="\$\(\/usr\/bin\/stat -L -c %u -- \/proc\/self\/fd\/8\)"/);
-        assert.match(script, /\/bin\/chmod -- 0707 \/proc\/self\/fd\/8/);
+        assert.match(script, /mode="\$\(goal_session_grant_mode "\$owner" "\$group" "\$node_uid" \$node_gids\)"\n\s+\/bin\/chmod -- "\$mode" \/proc\/self\/fd\/8 \|\| return/);
         assert.match(script, /close_goal_session_store\(\) \{\n[^}]*\/usr\/bin\/env -i \/bin\/chmod -- 0700 \/proc\/self\/fd\/8\n\}/);
         assert.ok(lines.indexOf('exec 8<&-') > lines.findIndex(line => line.startsWith('close_goal_session_store')), 'the pinned store is closed after its mode is restored');
         // No node process ever inherits the pinned store descriptor.

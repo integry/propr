@@ -9,7 +9,9 @@
  *   • Image   — run the agent's Docker image with the credential directory
  *               mounted, mirroring the worker (billable).
  *   Pi's host and image checks run `pi auth check --no-refresh` instead of a
- *   prompt, so they neither rotate OAuth tokens nor spend model tokens.
+ *   prompt, so they neither rotate OAuth tokens nor spend model tokens. They
+ *   check the provider the operator chose (--provider), else that of the
+ *   configured Pi agent's default model, else DEFAULT_PI_LOGIN_PROVIDER.
  *
  * Comparing host vs image pinpoints failures: host OK + image FAIL ⇒ a
  * credential mount / container config problem rather than a bad credential.
@@ -34,6 +36,7 @@ import {
   LOGINABLE_AGENT_TYPES,
   buildAgentLoginCommand,
   getPiLoginProviders,
+  isValidAgentLoginProvider,
   type AgentLoginOptions,
 } from "@propr/shared";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
@@ -139,9 +142,9 @@ function shellArg(arg: string): string {
   return /^[A-Za-z0-9_./:=@+-]+$/.test(arg) ? arg : `"${arg.replace(/["\\$`]/g, "\\$&")}"`;
 }
 
-function hostDebugCommand(d: AgentValidationDescriptor): string {
+function hostDebugCommand(d: AgentValidationDescriptor, piProvider: string): string {
   if (!d.hostBin || !d.hostInvocation) return d.type;
-  const { args } = d.hostInvocation({ prompt: "test", promptFileHost: "test" });
+  const { args } = d.hostInvocation({ prompt: "test", promptFileHost: "test", piProvider });
   return [d.hostBin, ...args].map(shellArg).join(" ");
 }
 
@@ -196,6 +199,8 @@ interface ImageContext {
   workspaceDir: string;
   promptFileHost: string;
   cfg: OrchestratorConfig;
+  /** Provider Pi's auth check covers (see resolvePiValidationProvider). */
+  piProvider: string;
 }
 
 interface AgentValidationDescriptor {
@@ -206,7 +211,7 @@ interface AgentValidationDescriptor {
   defaultHostDir: string;
   /** Host CLI binary name, or undefined when no host invocation is known. */
   hostBin?: string;
-  hostInvocation?: (ctx: { prompt: string; promptFileHost: string }) => { args: string[]; stdin?: string };
+  hostInvocation?: (ctx: { prompt: string; promptFileHost: string; piProvider: string }) => { args: string[]; stdin?: string };
   imageInvocation: (ctx: ImageContext) => { args: string[]; stdin?: string };
   /** Args (after the image) that print the CLI version inside the container. */
   versionArgs: string[];
@@ -219,21 +224,73 @@ interface AgentValidationDescriptor {
   /** The login signs in to one provider (Pi): loginArgs get `<provider> --no-browser|--api-key`. */
   providerLogin?: boolean;
   /** Reads a host/image run's result; defaults to {@link evaluateRun} (a prompt reply). */
-  evaluate?: (run: ExecResult) => { ok: boolean; detail: string };
+  evaluate?: (run: ExecResult, ctx: { piProvider: string }) => { ok: boolean; detail: string };
 }
 
 /** Provider a Pi login uses when none is given: that of Pi's first default model. */
 export const DEFAULT_PI_LOGIN_PROVIDER = getPiLoginProviders(AGENT_DEFAULTS.pi.defaultModels)[0] ?? "anthropic";
 
-/** Pi's validation: the health check's non-refreshing credential check for the default provider. */
-const PI_AUTH_CHECK_ARGS = ["auth", "check", "--provider", DEFAULT_PI_LOGIN_PROVIDER, "--json", "--no-refresh"];
+/** Pi's validation: the health check's non-refreshing credential check for one provider. */
+export function piAuthCheckArgs(provider: string): string[] {
+  return ["auth", "check", "--provider", provider, "--json", "--no-refresh"];
+}
+
+/** The models of a configured Pi agent (from the stack's agent configuration). */
+export interface PiAgentModels {
+  defaultModel?: string;
+  supportedModels?: readonly string[];
+  /** Host credential dir the agent mounts, to pick the agent validated with HOST_PI_DIR. */
+  configPath?: string;
+}
+
+/**
+ * The provider Pi validation checks: an explicit one (`--provider`, e.g. for a
+ * standalone host-directory check), else that of the configured Pi agent's
+ * default model (the agent using `hostDir` when several are configured), else
+ * {@link DEFAULT_PI_LOGIN_PROVIDER}.
+ */
+export function resolvePiValidationProvider(
+  explicit: string | undefined,
+  agents: readonly PiAgentModels[] = [],
+  hostDir?: string
+): string {
+  const chosen = explicit?.trim().toLowerCase();
+  if (chosen) {
+    if (!isValidAgentLoginProvider(chosen)) {
+      throw new Error(`invalid Pi provider '${explicit}': use lowercase letters, digits, '.', '_' or '-'`);
+    }
+    return chosen;
+  }
+  const agent = agents.find((candidate) => hostDir !== undefined && candidate.configPath === hostDir) ?? agents[0];
+  return (agent && getPiLoginProviders(agent.supportedModels ?? [], agent.defaultModel)[0]) ?? DEFAULT_PI_LOGIN_PROVIDER;
+}
+
+/**
+ * The enabled Pi agents of the local stack, read from its API. Best effort:
+ * a stack that is not running (a standalone host-directory check) has none.
+ */
+export async function loadConfiguredPiAgents(cfg: Pick<OrchestratorConfig, "apiPort">): Promise<PiAgentModels[]> {
+  try {
+    const [{ createApiClient }, { listAgents }, { localhostServiceUrl }] = await Promise.all([
+      import("../api/client.js"),
+      import("../api/agents.js"),
+      import("../utils/dockerPort.js"),
+    ]);
+    const client = await createApiClient({ baseUrl: localhostServiceUrl(cfg.apiPort), defaultTimeout: 5_000 });
+    return (await listAgents(client)).agents
+      .filter((agent) => agent.type === "pi" && agent.enabled)
+      .map((agent) => ({ defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath }));
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Reads `pi auth check --json`: its last result line (`{"status":"ready"|…}`).
  * Pi's exit codes overlap the entrypoint's own `set -e` failures, so a run
  * without that line is a failure whatever its exit code.
  */
-function evaluatePiAuthCheck(run: ExecResult): { ok: boolean; detail: string } {
+function evaluatePiAuthCheck(run: ExecResult, { piProvider }: { piProvider: string }): { ok: boolean; detail: string } {
   let result: { status?: unknown; provider?: unknown; reason?: unknown } | undefined;
   for (const line of run.stdout.replace(ANSI_RE, "").split(/\r?\n/).reverse()) {
     const trimmed = line.trim();
@@ -251,7 +308,7 @@ function evaluatePiAuthCheck(run: ExecResult): { ok: boolean; detail: string } {
     return { ok: false, detail: ev.ok ? "pi auth check printed no result" : ev.detail };
   }
   const id = (value: unknown) => (typeof value === "string" && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : undefined);
-  const provider = id(result.provider) ?? DEFAULT_PI_LOGIN_PROVIDER;
+  const provider = id(result.provider) ?? piProvider;
   const reason = id(result.reason);
   return {
     ok: result.status === "ready",
@@ -436,8 +493,8 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
     // the host login would keep a consumed refresh token. Both checks run the
     // health check's `pi auth check --no-refresh` instead: no token rotation
     // and no model tokens spent. (The version cell covers `pi --version`.)
-    hostInvocation: () => ({ args: PI_AUTH_CHECK_ARGS }),
-    imageInvocation: ({ image, hostDir, workspaceDir }) => ({
+    hostInvocation: ({ piProvider }) => ({ args: piAuthCheckArgs(piProvider) }),
+    imageInvocation: ({ image, hostDir, workspaceDir, piProvider }) => ({
       args: [
         // Read-only, as for the health check: nothing is refreshed, so the
         // entrypoint's write-back has nothing to write.
@@ -446,7 +503,7 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
           configMode: "ro",
           env: ["-e", `PROPR_PI_SOURCE_DIR=${AGENT_LOGIN_DESCRIPTORS.pi.containerConfigPath}`],
         }),
-        "pi", ...PI_AUTH_CHECK_ARGS,
+        "pi", ...piAuthCheckArgs(piProvider),
       ],
     }),
     evaluate: evaluatePiAuthCheck,
@@ -531,6 +588,10 @@ export interface ValidateAgentsOptions {
   skipHost?: boolean;
   /** Cancel and reap live host and image checks. */
   signal?: AbortSignal;
+  /** Pi provider to check (`--provider`); overrides the configured default model's. */
+  piProvider?: string;
+  /** Configured Pi agents, whose default model picks the provider to check. */
+  loadPiAgents?: () => Promise<readonly PiAgentModels[]>;
 }
 
 /** The agent types that would be validated for the given filter (for seeding a live view). */
@@ -671,6 +732,14 @@ export async function validateAgents(
   const selected = agents.length
     ? DESCRIPTORS.filter((d) => agents.includes(d.type))
     : configuredDescriptors(cfg);
+  // Both Pi checks cover the same provider: the operator's choice, else the
+  // configured agent's default model's, else the default login provider.
+  const piProvider = !selected.some((d) => d.type === "pi")
+    ? DEFAULT_PI_LOGIN_PROVIDER
+    : options.piProvider?.trim()
+      ? resolvePiValidationProvider(options.piProvider)
+      : resolvePiValidationProvider(undefined, await options.loadPiAgents?.().catch(() => []) ?? [], cfg.hostPiDir);
+  options.signal?.throwIfAborted();
 
   const tmp = mkdtempSync(join(tmpdir(), "propr-validate-"));
   const workspaceDir = join(tmp, "workspace");
@@ -684,15 +753,15 @@ export async function validateAgents(
     if (!commandExists(d.hostBin)) {
       return { status: "warn", detail: `${d.hostBin} not installed on host — skipped` };
     }
-    const { args, stdin } = d.hostInvocation({ prompt: VALIDATION_PROMPT, promptFileHost });
+    const { args, stdin } = d.hostInvocation({ prompt: VALIDATION_PROMPT, promptFileHost, piProvider });
     const run = await execAsync(d.hostBin, args, {
       input: stdin,
       cwd: workspaceDir,
       timeoutMs: VALIDATION_TIMEOUT_MS,
       signal: options.signal,
     });
-    const ev = (d.evaluate ?? evaluateRun)(run);
-    return { status: ev.ok ? "ok" : "fail", detail: ev.detail, ...(ev.ok ? {} : { fix: `Run \`${hostDebugCommand(d)}\` on the host to debug ${d.type} auth.` }) };
+    const ev = (d.evaluate ?? evaluateRun)(run, { piProvider });
+    return { status: ev.ok ? "ok" : "fail", detail: ev.detail, ...(ev.ok ? {} : { fix: `Run \`${hostDebugCommand(d, piProvider)}\` on the host to debug ${d.type} auth.` }) };
   };
 
   const runImage = async (d: AgentValidationDescriptor, image: string | undefined, hostDir: string | undefined): Promise<AgentCell> => {
@@ -730,15 +799,15 @@ export async function validateAgents(
         fix: antigravityMissingLoginReason({ keyringMarkerDetected: antigravityKeyringLogin }),
       };
     }
-    const { args, stdin } = d.imageInvocation({ image, hostDir, workspaceDir, promptFileHost, cfg });
+    const { args, stdin } = d.imageInvocation({ image, hostDir, workspaceDir, promptFileHost, cfg, piProvider });
     const run = await execAsync("docker", args, {
       input: stdin,
       env: d.type === "vibe" && cfg.mistralApiKey ? { ...process.env, MISTRAL_API_KEY: cfg.mistralApiKey } : undefined,
       timeoutMs: VALIDATION_TIMEOUT_MS,
       signal: options.signal,
     });
-    const ev = (d.evaluate ?? evaluateRun)(run);
-    const loginHint = d.loginArgs ? ` Re-authenticate with: propr agent login ${d.type}.` : "";
+    const ev = (d.evaluate ?? evaluateRun)(run, { piProvider });
+    const loginHint = d.loginArgs ? ` Re-authenticate with: propr agent login ${d.type}${d.providerLogin ? ` --provider ${piProvider}` : ""}.` : "";
     const loginFailure = d.type === "antigravity" && !ev.ok
       ? antigravityLoginFailureReason(`${run.stdout}\n${run.stderr}`, { keyringMarkerDetected: antigravityKeyringLogin })
       : undefined;
