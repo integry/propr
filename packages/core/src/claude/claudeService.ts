@@ -60,6 +60,8 @@ export interface ExecuteClaudeCodeOptions {
 }
 
 export interface ClaudeCodeResponse {
+    /** Run cost the provider reported as authoritative (Pi `totalFromProvider`); recorded instead of ProPR pricing. */
+    providerCostUsd?: number;
     /** Container-observed workflow validation report, independent of agent prose. */
     repositoryValidation?: string;
     /** Auto-applied Extension Library items the agent runtime could not apply (Markdown note). */
