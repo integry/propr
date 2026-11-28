@@ -12,6 +12,7 @@
 
 import { extractRecordFields, formatRecordFields, hasRecordFieldHeader } from './reviewRecordFields.js';
 import { parseReviewFindingCategory, type ReviewFindingCategory } from './reviewFindingCategory.js';
+import { stripAiReviewMarkers } from './aiReviewMarkerStrip.js';
 
 export type ReviewOutputStatus = 'valid_with_blockers' | 'valid_clean' | 'invalid';
 
@@ -481,7 +482,7 @@ export function renderPublicReview(
  * comment body before validating its review sections.
  */
 export function stripReviewBoilerplate(body: string): string {
-    let cleaned = body.replace(/\n?<!-- propr:ai-review [^>]* -->/g, '');
+    let cleaned = stripAiReviewMarkers(body);
     cleaned = cleaned.replace(/\n?---\n> 💡 \*\*(?:Tip|Next step):\*\* Comment `\/fix`[^\n]*(?:\n>[^\n]*)*/g, '');
     cleaned = cleaned.replace(new RegExp(
         `^${escapeRegExp(FIX_COMMAND_COPY_LABEL)}\\r?\\n\\r?\\n` +

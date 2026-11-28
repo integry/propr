@@ -573,6 +573,7 @@ export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/i
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
 export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
 export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';
+export { buildPiModelDiscoveryDockerArgs, buildPiDiscoveredModelInfo, registerPiDiscoveredModels, runPiModelDiscovery, PI_NO_WRITE_BACK_ENV } from './agents/impl/utils/piModelDiscovery.js';
 export { buildPiExecutionResult } from './agents/impl/utils/piExecutionResult.js';
 export { readablePiToolName } from './agents/impl/utils/piOutputParser.js';
 export { toPiCliModel, toProprPiModelId, isPiModelId } from './agents/impl/piModelIds.js';

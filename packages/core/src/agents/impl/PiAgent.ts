@@ -17,6 +17,8 @@ import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } fr
 import { buildPiDockerArgs, type PiDockerArgsParams, type PiDockerInvocation } from './utils/piDockerArgsBuilder.js';
 import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
 import { buildPiAuthCheckDockerArgs, runPiAuthCheck, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
+import { buildPiModelDiscoveryDockerArgs, runPiModelDiscovery } from './utils/piModelDiscovery.js';
+import type { PiDiscoveredModel } from '@propr/shared';
 import { resolvePiThinkingLevel, toPiCliModel } from './piModelIds.js';
 import { buildPiExecutionResult, reportedPiReasoningLevel } from './utils/piExecutionResult.js';
 import { failedExecutionResult } from './utils/failedAgentExecution.js';
@@ -271,6 +273,17 @@ export class PiAgent implements Agent {
         const result = await runPiAuthCheck(invocation, provider, { run });
         logger.info({ agentAlias: this.config.alias, provider, status: result.status, reason: result.reason, authType: result.authType }, 'Pi credential check finished');
         return result;
+    }
+
+    /**
+     * `pi --list-models` with this agent's credentials: the models Pi can use,
+     * read-only (no network, read-only credential mount, no write-back).
+     */
+    async discoverModels(run?: PiAuthCheckRunner): Promise<PiDiscoveredModel[]> {
+        const invocation = buildPiModelDiscoveryDockerArgs({ config: this.config, configPath: this.resolveOptionalConfigPath() });
+        const models = await runPiModelDiscovery(invocation, { run });
+        logger.info({ agentAlias: this.config.alias, models: models.length, providers: [...new Set(models.map(model => model.provider))] }, 'Pi model discovery finished');
+        return models;
     }
 
     /** The run's one thinking level; see {@link resolvePiThinkingLevel} for the precedence. `auto` defers to the next source. */

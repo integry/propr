@@ -355,6 +355,17 @@ export {
 } from './piProviders.js';
 
 export {
+  clearDiscoveredModelInfo,
+  formatPiTokenCount,
+  getDiscoveredModelInfo,
+  parsePiListModelsOutput,
+  parsePiTokenCount,
+  piDiscoveredModelId,
+  registerDiscoveredModelInfo,
+  type PiDiscoveredModel,
+} from './piModelDiscovery.js';
+
+export {
   describePiAuthStoreRefusal,
   interpretPiAuthCheckResult,
   parsePiAuthCheckResult,
