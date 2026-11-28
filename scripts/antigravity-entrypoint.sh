@@ -136,16 +136,22 @@ if [ "$antigravity_ephemeral" = "1" ]; then
     mkdir -p "$antigravity_config_dir"
 
     if [ -n "$antigravity_source_config" ] && [ -d "$antigravity_source_config" ]; then
-        # The token's write-back baseline, taken with root's rights before the
-        # import and kept in this shell: the host store may be a private
-        # directory of another UID, and the task never sees the baseline.
-        if ! antigravity_token_baseline="$(propr_task_file_digest "$antigravity_source_config" "$antigravity_token_file" "$antigravity_state_max_bytes")"; then
-            antigravity_token_baseline=""
-            echo "Warning: could not read the Antigravity host token; a refresh made during this run will not be written back" >&2
-        fi
         for relative_path in "${antigravity_state_files[@]}"; do
             source_path="$antigravity_source_config/$relative_path"
             runtime_path="$antigravity_config_dir/$relative_path"
+            if [ "$relative_path" = "$antigravity_token_file" ]; then
+                # The token's write-back baseline is the digest of exactly the
+                # bytes imported (one read, with root's rights), kept in this
+                # shell: the host store may be a private directory of another
+                # UID, the task never sees the baseline, and a host login while
+                # the container starts cannot leave baseline and copy apart.
+                mkdir -p "$(dirname "$runtime_path")"
+                if antigravity_token_baseline="$(propr_import_task_file "$antigravity_source_config" "$relative_path" "$antigravity_state_max_bytes" "$antigravity_config_dir")"; then
+                    continue
+                fi
+                antigravity_token_baseline=""
+                echo "Warning: could not read the Antigravity host token; a refresh made during this run will not be written back" >&2
+            fi
             if [ -f "$source_path" ]; then
                 mkdir -p "$(dirname "$runtime_path")"
                 cp -p "$source_path" "$runtime_path"

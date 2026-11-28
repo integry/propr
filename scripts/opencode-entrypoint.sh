@@ -30,9 +30,13 @@ else
 fi
 opencode_write_back_timeout="${PROPR_CREDENTIAL_WRITE_BACK_TIMEOUT:-6}"
 opencode_credential_max_bytes=1048576
-# Write-back baselines of the copied credential files (SHA-256 or "absent"),
-# taken with root's rights before the task and kept in this shell.
+# Write-back baselines of the copied credential files: the SHA-256 of the
+# exact bytes imported for the run (or "absent"), taken with root's rights
+# before the task and kept in this shell.
 declare -A opencode_file_baselines=()
+# The OpenCode 2 credential baseline, read with root's rights right after the
+# import, before any node process runs (see below).
+opencode_host_baseline=""
 
 if [ "$opencode_ephemeral" = "1" ]; then
     mkdir -p "$opencode_data_dir"
@@ -43,16 +47,27 @@ if [ "$opencode_ephemeral" = "1" ]; then
         if ! { exec 9<"$opencode_source_data/"; }; then
             echo "Warning: could not open the OpenCode host data directory; refreshed credentials will not be written back" >&2
         fi
+        # Each file is read once: the copy the run gets and its write-back
+        # baseline come from the same bytes, so a host login while the
+        # container starts cannot leave them apart.
         for credential_file in "${opencode_credential_files[@]}"; do
-            if file_baseline="$(propr_task_file_digest "$opencode_source_data" "$credential_file" "$opencode_credential_max_bytes")"; then
+            if file_baseline="$(propr_import_task_file "$opencode_source_data" "$credential_file" "$opencode_credential_max_bytes" "$opencode_data_dir")"; then
                 opencode_file_baselines[$credential_file]="$file_baseline"
             else
                 echo "Warning: could not read the OpenCode host $credential_file; a refresh of it will not be written back" >&2
-            fi
-            if [ -f "$opencode_source_data/$credential_file" ]; then
-                cp -p "$opencode_source_data/$credential_file" "$opencode_data_dir/$credential_file"
+                if [ -f "$opencode_source_data/$credential_file" ]; then
+                    cp -p "$opencode_source_data/$credential_file" "$opencode_data_dir/$credential_file"
+                fi
             fi
         done
+        # The OpenCode 2 baseline. A 1.x host's entries come from the
+        # auth.json just imported (OpenCode imports that copy into the
+        # disposable database), not from the host file a second time, so a
+        # host login while OpenCode initializes is never mistaken for a
+        # refresh. Read before node runs anything in the disposable directory.
+        if ! opencode_host_baseline="$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I -B "$opencode_credentials_helper" baseline "$opencode_data_dir")"; then
+            opencode_host_baseline=""
+        fi
     fi
     echo "Using disposable OpenCode data directory at $opencode_data_dir" >&2
 fi
@@ -352,11 +367,11 @@ if [ $# -gt 0 ]; then
             # 1.x schema) gets refreshes written back to auth.json by sync.
             su-exec node env HOME=/home/node opencode auth list --standalone >/dev/null 9<&-
             opencode2_cli=1
-            # The baseline is read with root's rights (the store may be
+            # The baseline was read with root's rights (the store may be
             # private to another UID) and stays in this shell; node imports
             # it into the disposable database without seeing the host store.
-            if opencode_baseline="$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I -B "$opencode_credentials_helper" baseline)" \
-                && [ "${opencode_baseline:0:1}" = "{" ] \
+            opencode_baseline="$opencode_host_baseline"
+            if [ "${opencode_baseline:0:1}" = "{" ] \
                 && printf '%s\n' "$opencode_baseline" | su-exec node python3 -I -B "$opencode_credentials_helper" seed "$runtime_db" 9<&-; then
                 sync_database=1
             else

@@ -103,11 +103,16 @@ propr_copy_task_file_back() {
     return 0
 }
 
-# propr_task_file_digest ROOT RELPATH MAX_BYTES: the write-back baseline of a
-# host credential file for --if-unchanged, printed as its SHA-256 or "absent".
-# Run it with the entrypoint's privileges before the task starts, so the
-# baseline stays in the entrypoint's shell, out of the task's reach. Fails
-# (status 2, with a diagnostic) for a symlinked, non-regular or oversized file.
-propr_task_file_digest() {
-    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I "$propr_task_file_transfer" digest "$1" "$2" "$3"
+# propr_import_task_file ROOT RELPATH MAX_BYTES DEST_ROOT: copies the host
+# credential file ROOT/RELPATH to DEST_ROOT/RELPATH for the task (DEST_ROOT's
+# part of the path must exist) and prints the write-back baseline for
+# --if-unchanged: the SHA-256 of exactly the bytes copied, or "absent" when
+# there is no host file. One read serves both, so a host login while the
+# container starts cannot leave the baseline and the task's copy apart. Run it
+# with the entrypoint's privileges before the task starts, so the baseline
+# stays in the entrypoint's shell, out of the task's reach. Fails (status 2,
+# with a diagnostic, nothing copied) for a symlinked, non-regular or
+# oversized file.
+propr_import_task_file() {
+    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I "$propr_task_file_transfer" snapshot "$1" "$2" "$3" "$4"
 }

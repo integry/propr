@@ -9,7 +9,14 @@ to mounts the host reads. Neither half trusts the paths it is given:
                                       whose path ends in /SUFFIX
   digest ROOT RELPATH MAX_BYTES       run with the entrypoint's privileges
                                       before the task; prints the SHA-256 of
-                                      a host file (the write-back baseline)
+                                      a host file
+  snapshot ROOT RELPATH MAX_BYTES DEST_ROOT
+                                      run with the entrypoint's privileges
+                                      before the task; reads the host file
+                                      ROOT/RELPATH once, installs exactly
+                                      those bytes at DEST_ROOT/RELPATH (the
+                                      task's copy) and prints their SHA-256,
+                                      the write-back baseline
   write ROOT RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST]
                                       run with the entrypoint's privileges;
                                       reads one frame from stdin and replaces
@@ -25,7 +32,7 @@ owner and mode (without set-id bits) unless --force-mode is given; a new one,
 or one that replaces a symlink (never written through), gets MODE and the
 owner of its directory.
 
---if-unchanged=DIGEST (a `digest` result, or "absent" for no file) makes the
+--if-unchanged=DIGEST (a `snapshot` or `digest` result, or "absent" for no file) makes the
 write a compare-and-swap for credential files: under an exclusive lock on the
 destination directory, the destination is replaced only while it still has
 that digest, so a login or refresh made on the host during the run wins
@@ -219,6 +226,76 @@ def digest(root, relpath, max_bytes):
         os.close(fd)
 
 
+def read_all(fd, max_bytes):
+    chunks, remaining = [], max_bytes + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(CHUNK, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise Refused(f"the file grew past {max_bytes} bytes while it was read")
+    return data
+
+
+def snapshot(root, relpath, max_bytes, dest_root):
+    """Copy ROOT/RELPATH into DEST_ROOT/RELPATH and print the digest of the copied bytes.
+
+    The host file is read once, so the baseline is the digest of exactly what
+    the task is given: a host login between taking a baseline and copying can
+    no longer leave the two apart. Prints "absent" (and copies nothing) when
+    the host file does not exist. The destination directory must exist; the
+    copy keeps the source's mode and times, like cp -p.
+    """
+    parts = components(relpath, absolute=False)
+    try:
+        dir_fd = open_directory(components(root, absolute=True) + parts[:-1])
+    except Absent:
+        print(ABSENT_DIGEST)
+        return
+    try:
+        try:
+            fd, _ = open_source(dir_fd, parts[-1], max_bytes, require_single_link=False)
+        except Absent:
+            print(ABSENT_DIGEST)
+            return
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        data = read_all(fd, max_bytes)
+    finally:
+        os.close(fd)
+    try:
+        dest_fd = open_directory(components(dest_root, absolute=True) + parts[:-1])
+    except Absent as missing:
+        raise Refused(f"destination directory {missing} does not exist") from None
+    name = parts[-1]
+    temporary = f"{name}.propr-tmp-{os.getpid()}"
+    created = False
+    try:
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dest_fd)
+        created = True
+        try:
+            write_all(out, data)
+            os.fchmod(out, stat.S_IMODE(info.st_mode) & 0o777)
+            os.utime(out, ns=(info.st_atime_ns, info.st_mtime_ns))
+        finally:
+            os.close(out)
+        os.replace(temporary, name, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+        created = False
+    finally:
+        if created:
+            try:
+                os.unlink(temporary, dir_fd=dest_fd)
+            except FileNotFoundError:
+                pass
+        os.close(dest_fd)
+    print(hashlib.sha256(data).hexdigest())
+
+
 def lock_directory(dir_fd):
     """Exclusive flock on the destination directory, bounded like the write-back."""
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
@@ -353,6 +430,8 @@ def main(argv):
             read_match(root, path, max_bytes)
         elif action == "digest" and len(argv) == 5:
             digest(root, path, max_bytes)
+        elif action == "snapshot" and len(argv) == 6:
+            snapshot(root, path, max_bytes, argv[5])
         elif action == "write" and len(argv) >= 6:
             flags = [flag for flag in argv[6:] if not flag.startswith("--if-unchanged=")]
             baselines = [flag.split("=", 1)[1] for flag in argv[6:] if flag.startswith("--if-unchanged=")]

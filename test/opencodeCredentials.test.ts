@@ -405,4 +405,25 @@ finally:
             assert.deepStrictEqual(hostCredentialRows(dirs.sourceDb), []);
         });
     });
+
+    test('baseline IMPORTED_DIR takes a 1.x host\'s entries from the imported copy, not a newer host auth.json', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-opencode-imported-'));
+        try {
+            const host = path.join(dir, 'host');
+            const imported = path.join(dir, 'imported');
+            fs.mkdirSync(host);
+            fs.mkdirSync(imported);
+            const importedAuth = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-1', expires: 1 } };
+            fs.writeFileSync(path.join(imported, 'auth.json'), JSON.stringify(importedAuth));
+            // A host login replaced auth.json after the run's copy was taken.
+            fs.writeFileSync(path.join(host, 'auth.json'), JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'a', expires: 2 } }));
+            const sourceDb = path.join(host, 'opencode.db');
+            assert.deepStrictEqual(JSON.parse(withPinnedSource(sourceDb, ['baseline', imported])), { store: 'auth.json', auth: importedAuth });
+            // No imported copy: no entries to write back.
+            fs.rmSync(path.join(imported, 'auth.json'));
+            assert.deepStrictEqual(JSON.parse(withPinnedSource(sourceDb, ['baseline', imported])), { store: 'auth.json', auth: null });
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

@@ -4,11 +4,15 @@ The host store is a mounted directory that may belong to any UID, for example
 a private 0700 directory of UID 1001 that node (UID 1000) cannot traverse. So
 the steps are split by who runs them:
 
-  baseline         root, before the task. Reads the host store through the
+  baseline [IMPORTED_DIR]
+                   root, before the task. Reads the host store through the
                    directory the entrypoint pinned as fd 9 and prints it as
                    one JSON record. The entrypoint keeps that record in its
                    own shell, out of the task's reach: it is the
-                   compare-and-swap baseline.
+                   compare-and-swap baseline. For a 1.x host the entries come
+                   from IMPORTED_DIR/auth.json, the copy the run imports, so
+                   the baseline is what the run actually started from even
+                   when a host login replaces auth.json meanwhile.
   seed RUNTIME_DB  node, before the task. Reads the baseline record on stdin
                    and imports an OpenCode 2 host's credential rows into the
                    disposable database.
@@ -134,11 +138,11 @@ def connect_host_database(mode):
     return db
 
 
-def read_host_auth_json():
-    """(auth, metadata) of the pinned host auth.json: a JSON object read
-    without following a symlink, else (None, None)."""
+def read_host_auth_json(dir_fd=9):
+    """(auth, metadata) of auth.json in dir_fd (the pinned host store by
+    default): a JSON object read without following a symlink, else (None, None)."""
     try:
-        fd = os.open(HOST_AUTH_JSON, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=9)
+        fd = os.open(HOST_AUTH_JSON, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
         return None, None
     except OSError as error:
@@ -189,16 +193,27 @@ def read_record(stream):
 
 # ---- baseline (root, before the task) ------------------------------------
 
-def baseline():
+def baseline(imported_dir=None):
     source = connect_host_database("ro")
     try:
         if is_opencode2_store(source):
+            # seed imports exactly these rows, so they are the run's start.
             rows = source.execute(f"SELECT {', '.join(COLUMNS)} FROM credential").fetchall()
             return {"store": STORE_DATABASE, "rows": [list(row) for row in rows]}
     finally:
         if source is not None:
             source.close()
-    auth, _ = read_host_auth_json()
+    if imported_dir is None:
+        auth, _ = read_host_auth_json()
+    else:
+        # The run's copy of auth.json, which OpenCode imports: re-reading the
+        # host file could see a newer host login and later take the imported
+        # entries for a refresh of it.
+        dir_fd = os.open(imported_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            auth, _ = read_host_auth_json(dir_fd)
+        finally:
+            os.close(dir_fd)
     return {"store": STORE_AUTH_JSON, "auth": auth}
 
 
@@ -422,8 +437,8 @@ def sync_from_stdin(stream):
 
 def main(argv):
     try:
-        if argv == ["baseline"]:
-            print(record(baseline()))
+        if argv[:1] == ["baseline"] and len(argv) <= 2:
+            print(record(baseline(*argv[1:])))
             return 0
         if len(argv) == 2 and argv[0] == "seed":
             seed(argv[1], read_record(sys.stdin.buffer))
@@ -443,7 +458,7 @@ def main(argv):
         warn(f"OpenCode credential transfer failed: {error}")
         return 2
     print(__doc__[:__doc__.index("\n\n")], file=sys.stderr)
-    print("Usage: opencode-credentials.py baseline | seed RUNTIME_DB | export RUNTIME_DB | sync-from-stdin", file=sys.stderr)
+    print("Usage: opencode-credentials.py baseline [IMPORTED_DIR] | seed RUNTIME_DB | export RUNTIME_DB | sync-from-stdin", file=sys.stderr)
     return 64
 
 

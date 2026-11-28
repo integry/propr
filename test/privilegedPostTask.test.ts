@@ -76,6 +76,41 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
         });
     });
 
+    test('snapshot copies a host file for the run and prints the digest of exactly the copied bytes', () => {
+        withSandbox(dir => {
+            const host = path.join(dir, 'host');
+            const runtime = path.join(dir, 'runtime');
+            fs.mkdirSync(path.join(host, 'cli'), { recursive: true });
+            fs.mkdirSync(path.join(runtime, 'cli'), { recursive: true });
+            fs.writeFileSync(path.join(host, 'cli', 'token'), 'token-1', { mode: 0o640 });
+            fs.writeFileSync(path.join(dir, 'secret'), 'secret');
+            fs.symlinkSync(path.join(dir, 'secret'), path.join(host, 'link'));
+            const snapshot = (rel: string, max = 1024) => transfer(['snapshot', host, rel, String(max), runtime]);
+
+            const result = snapshot('cli/token');
+            assert.equal(result.status, 0, String(result.stderr));
+            assert.equal(String(result.stdout).trim(), createHash('sha256').update('token-1').digest('hex'));
+            assert.equal(fs.readFileSync(path.join(runtime, 'cli', 'token'), 'utf8'), 'token-1');
+            assert.equal(fs.statSync(path.join(runtime, 'cli', 'token')).mode & 0o777, 0o640, 'keeps the mode, like cp -p');
+            assert.deepEqual(fs.readdirSync(path.join(runtime, 'cli')), ['token'], 'no temp file left behind');
+            // The baseline matches the copy, so a run that did not refresh writes nothing back.
+            assert.deepEqual(copy(runtime, 'cli/token', host, 'cli/token', 1024, '0600', `--if-unchanged=${String(result.stdout).trim()}`), { reader: 0, writer: 0, stderr: '' });
+
+            // No host file: "absent", nothing copied.
+            assert.equal(String(snapshot('cli/missing').stdout).trim(), 'absent');
+            assert.equal(String(snapshot('missing-dir/token').stdout).trim(), 'absent');
+            assert.equal(fs.existsSync(path.join(runtime, 'cli', 'missing')), false);
+            // Symlinked or oversized: refused, nothing copied, no baseline.
+            for (const [rel, max] of [['link', 1024], ['cli/token', 3]] as const) {
+                fs.rmSync(path.join(runtime, rel), { force: true });
+                const refused = snapshot(rel, max);
+                assert.equal(refused.status, 2);
+                assert.equal(String(refused.stdout), '');
+                assert.equal(fs.existsSync(path.join(runtime, rel)), false);
+            }
+        });
+    });
+
     test('--if-unchanged writes only while the destination still matches the baseline, under a directory lock', () => {
         withSandbox(dir => {
             const runtime = path.join(dir, 'runtime');

@@ -95,7 +95,33 @@ function installForeignOwnerPostTask(sandbox: Sandbox, foreign: number, hostDir:
     return path.join(lib, 'privileged-post-task.sh');
 }
 
-type RunResult = { code: number | null; stderr: string; stopSeconds?: number; taskPid?: number };
+/**
+ * The shared post-task helper with a task-file-transfer.py that simulates a
+ * host login while the container starts: `login` is written to `hostFile`
+ * just before or just after the startup step that imports `relpath` (the one
+ * that takes its write-back baseline) runs.
+ */
+function installHostLoginPostTask(sandbox: Sandbox, relpath: string, hostFile: string, login: string, when: 'before' | 'after'): string {
+    const lib = path.join(sandbox.dir, 'login-post-task-lib');
+    fs.mkdirSync(lib);
+    fs.copyFileSync(POST_TASK_HELPER, path.join(lib, 'privileged-post-task.sh'));
+    const transfer = path.join(process.cwd(), 'scripts', 'task-file-transfer.py');
+    fs.writeFileSync(path.join(lib, 'task-file-transfer.py'), [
+        'import runpy, sys',
+        // The startup steps; the post-task ones are read and write.
+        `startup = sys.argv[1] in ("snapshot", "digest") and sys.argv[3] == ${JSON.stringify(relpath)}`,
+        `def login(): open(${JSON.stringify(hostFile)}, "w").write(${JSON.stringify(login)})`,
+        `if startup and ${JSON.stringify(when)} == "before": login()`,
+        `sys.argv[0] = ${JSON.stringify(transfer)}`,
+        'try:',
+        `    runpy.run_path(${JSON.stringify(transfer)}, run_name="__main__")`,
+        'finally:',
+        `    if startup and ${JSON.stringify(when)} == "after": login()`,
+    ].join('\n'));
+    return path.join(lib, 'privileged-post-task.sh');
+}
+
+type RunResult ={ code: number | null; stderr: string; stopSeconds?: number; taskPid?: number };
 
 /** Runs the entrypoint; with `signal`, sends it once the task reports it has refreshed and is still working. */
 async function runEntrypoint(entrypoint: string, args: string[], env: NodeJS.ProcessEnv, ready: string, signal?: NodeJS.Signals): Promise<RunResult> {
@@ -147,7 +173,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
     const hostValue = (db: string) => execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM credential WHERE id=\'cred-openai\'").fetchone()[0])', db], { encoding: 'utf8' }).trim();
 
     type OpenCodeContext = { entrypoint: string; env: NodeJS.ProcessEnv; hostDb: string; ready: string; helperLog: string; plantedLog: string; runtimeData: string; source: string; sandbox: Sandbox };
-    async function withOpenCode(body: (ctx: OpenCodeContext) => Promise<void>, options: { foreignOwner?: number } = {}): Promise<void> {
+    type PostTaskFactory = (sandbox: Sandbox, source: string) => string;
+    async function withOpenCode(body: (ctx: OpenCodeContext) => Promise<void>, options: { foreignOwner?: number; postTask?: PostTaskFactory } = {}): Promise<void> {
         const sandbox = makeSandbox('propr-opencode-stop-');
         const { planter, plantedLog } = writePlanter(sandbox);
         try {
@@ -172,10 +199,12 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 `sys.argv[0] = ${JSON.stringify(credentialsScript)}`,
                 `runpy.run_path(${JSON.stringify(credentialsScript)}, run_name="__main__")`,
             ].join('\n'));
-            // OpenCode 2.x: --version, and `auth list --standalone` creates the disposable schema.
+            // OpenCode 2.x: --version, and `auth list --standalone` creates the
+            // disposable schema (PROPR_TEST_INIT_EXTRA runs while it initializes).
             sandbox.stub('opencode', [
                 'if [ "$1" = "--version" ]; then echo "opencode v2.4.2"; exit 0; fi',
                 `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.executescript(sys.argv[2])' "$XDG_DATA_HOME/opencode/opencode.db" ${JSON.stringify(credentialTable)}`,
+                'if [ "$1" = "auth" ] && [ -n "${PROPR_TEST_INIT_EXTRA:-}" ]; then eval "$PROPR_TEST_INIT_EXTRA"; fi',
             ].join('\n'));
             const ready = path.join(sandbox.dir, 'task.pid');
             // The agent refreshes the ChatGPT token in the disposable DB, plants
@@ -193,7 +222,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 fs.chmodSync(hostDb, 0o600);
                 fs.chmodSync(source, 0o700);
             }
-            const postTask = options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER;
+            const postTask = options.postTask ? options.postTask(sandbox, source)
+                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER;
             const entrypoint = installEntrypoint(sandbox, 'opencode-entrypoint.sh', [['/home/node', sandbox.home]], postTask);
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
@@ -412,13 +442,78 @@ describe('opencode-entrypoint.sh stop handling', () => {
             assert.equal(hostValue(hostDb), login);
         });
     });
+
+    // Startup interleavings: a host login lands between the steps that import
+    // the credentials and take their write-back baseline. The baseline must be
+    // what the run imported, whichever side of the login the import fell on.
+    for (const refreshed of [false, true]) {
+        test(`a 1.x host login while OpenCode initializes is ${refreshed ? 'kept over a refresh of the imported login' : 'not overwritten by the imported login'}`, async () => {
+            await withOpenCode(async ({ entrypoint, env, hostDb, ready, runtimeData, source, sandbox }) => {
+                fs.rmSync(hostDb);
+                const authJson = path.join(source, 'auth.json');
+                const imported = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1 } };
+                const hostLogin = JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'access-host-login', expires: 5 } });
+                fs.writeFileSync(authJson, JSON.stringify(imported), { mode: 0o600 });
+                const runtimeDb = path.join(runtimeData, 'opencode.db');
+                // `opencode auth list` imports the disposable auth.json copy into
+                // the disposable database; meanwhile the host signs in again.
+                const init = path.join(sandbox.dir, 'init.py');
+                fs.writeFileSync(init, [
+                    'import json, sqlite3, sys',
+                    'runtime_auth, runtime_db, host_auth, login = sys.argv[1:5]',
+                    'entry = json.load(open(runtime_auth))["openai"]',
+                    'with sqlite3.connect(runtime_db) as db: db.execute("INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, NULL, 1, 1)", ("cred-run", "openai", "imported", json.dumps(entry)))',
+                    'open(host_auth, "w").write(login)',
+                ].join('\n'));
+                const refresh = `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute("UPDATE credential SET value=? WHERE id=?", (sys.argv[2], "cred-run"))' ${JSON.stringify(runtimeDb)} ${JSON.stringify(oauth('refresh-2'))}`;
+                const result = await runEntrypoint(entrypoint, ['fake-agent'], {
+                    ...env,
+                    PROPR_TEST_INIT_EXTRA: `python3 -I -B ${JSON.stringify(init)} ${JSON.stringify(path.join(runtimeData, 'auth.json'))} ${JSON.stringify(runtimeDb)} ${JSON.stringify(authJson)} ${JSON.stringify(hostLogin)}`,
+                    ...(refreshed ? { PROPR_TEST_TASK_EXTRA: refresh } : {}),
+                }, ready);
+                assert.equal(result.code, 0, result.stderr);
+                assert.equal(fs.readFileSync(authJson, 'utf8'), hostLogin, 'the host login is kept byte for byte');
+                assert.doesNotMatch(result.stderr, /Wrote refreshed OpenCode OAuth credentials back/);
+            });
+        });
+    }
+
+    for (const when of ['before', 'after'] as const) {
+        test(`a host login to account.json just ${when} the startup import: the baseline is the imported copy`, async () => {
+            const imported = path.join(os.tmpdir(), `propr-opencode-imported-${process.pid}-${when}`);
+            try {
+                await withOpenCode(async ({ entrypoint, env, ready, runtimeData, source }) => {
+                    const account = path.join(source, 'account.json');
+                    fs.writeFileSync(account, '{"seeded":true}', { mode: 0o600 });
+                    const runtimeAccount = JSON.stringify(path.join(runtimeData, 'account.json'));
+                    const result = await runEntrypoint(entrypoint, ['fake-agent'], {
+                        ...env,
+                        PROPR_TEST_TASK_EXTRA: `/bin/cp ${runtimeAccount} ${JSON.stringify(imported)}; printf '{"refreshed":true}' > ${runtimeAccount}`,
+                    }, ready);
+                    assert.equal(result.code, 0, result.stderr);
+                    if (when === 'before') {
+                        // The run imported the new login and refreshed it: the refresh is kept.
+                        assert.equal(fs.readFileSync(imported, 'utf8'), '{"host-login":true}');
+                        assert.equal(fs.readFileSync(account, 'utf8'), '{"refreshed":true}');
+                    } else {
+                        // The run refreshed the older login: the newer host login wins.
+                        assert.equal(fs.readFileSync(imported, 'utf8'), '{"seeded":true}');
+                        assert.equal(fs.readFileSync(account, 'utf8'), '{"host-login":true}');
+                        assert.match(result.stderr, /OpenCode host account\.json changed during the run/);
+                    }
+                }, { postTask: (sandbox, source) => installHostLoginPostTask(sandbox, 'account.json', path.join(source, 'account.json'), '{"host-login":true}', when) });
+            } finally {
+                fs.rmSync(imported, { force: true });
+            }
+        });
+    }
 });
 
 describe('antigravity-entrypoint.sh stop handling', () => {
     const tokenPath = path.join('antigravity-cli', 'antigravity-oauth-token');
 
     type AntigravityContext = { entrypoint: string; env: NodeJS.ProcessEnv; hostToken: string; ready: string; plantedLog: string; sandbox: Sandbox };
-    async function withAntigravity(body: (ctx: AntigravityContext) => Promise<void>, options: { foreignOwner?: number } = {}): Promise<void> {
+    async function withAntigravity(body: (ctx: AntigravityContext) => Promise<void>, options: { foreignOwner?: number; postTask?: (sandbox: Sandbox, hostToken: string) => string } = {}): Promise<void> {
         const sandbox = makeSandbox('propr-agy-stop-');
         const { planter, plantedLog } = writePlanter(sandbox);
         try {
@@ -431,6 +526,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             // programs named like the post-task commands, then keeps working.
             sandbox.stub('fake-agy', [
                 'cat >/dev/null',
+                `if [ -n "\${PROPR_TEST_IMPORTED:-}" ]; then /bin/cp "$HOME/.gemini/${tokenPath}" "$PROPR_TEST_IMPORTED"; fi`,
                 `printf token-2 > "$HOME/.gemini/${tokenPath}"`,
                 'if [ -n "${PROPR_TEST_TASK_EXTRA:-}" ]; then eval "$PROPR_TEST_TASK_EXTRA"; fi',
                 `/bin/bash ${JSON.stringify(planter)}`,
@@ -446,7 +542,8 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             const entrypoint = installEntrypoint(sandbox, 'antigravity-entrypoint.sh', [
                 ['/tmp/propr-antigravity-home', runtimeHome],
                 ['/home/node', sandbox.home],
-            ], options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER);
+            ], options.postTask ? options.postTask(sandbox, hostToken)
+                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER);
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
                 HOME: sandbox.home,
@@ -565,4 +662,26 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             assert.equal(fs.statSync(hostToken).ino, before.ino, 'not replaced');
         });
     });
+
+    // A host login lands while the container starts, just before or just after
+    // the token is imported: the baseline is always the imported token.
+    for (const when of ['before', 'after'] as const) {
+        test(`a host login just ${when} the startup import: the baseline is the imported token`, async () => {
+            await withAntigravity(async ({ entrypoint, env, hostToken, ready, sandbox }) => {
+                const imported = path.join(sandbox.dir, 'imported-token');
+                const result = await runEntrypoint(entrypoint, command, { ...env, PROPR_TEST_IMPORTED: imported }, ready);
+                assert.equal(result.code, 0, result.stderr);
+                if (when === 'before') {
+                    // agy refreshed the new login it was given: the refresh is kept.
+                    assert.equal(fs.readFileSync(imported, 'utf8'), 'host-login');
+                    assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+                } else {
+                    // agy refreshed the older login: the newer host login wins.
+                    assert.equal(fs.readFileSync(imported, 'utf8'), 'token-1');
+                    assert.equal(fs.readFileSync(hostToken, 'utf8'), 'host-login');
+                    assert.match(result.stderr, /Antigravity host token changed during the run/);
+                }
+            }, { postTask: (sandbox, hostToken) => installHostLoginPostTask(sandbox, tokenPath, hostToken, 'host-login', when) });
+        });
+    }
 });
