@@ -918,7 +918,15 @@ exit "\${PROPR_TEST_EXIT:-0}"
         withEntrypoint((env, dirs) => {
             const bin = env.PATH!.split(':')[0];
             fs.writeFileSync(path.join(bin, 'pi'), `#!/bin/bash\nif [ "$1" = "--version" ]; then echo 1.6.1; exit 0; fi\necho "task_umask=$(umask)" > "$PROPR_TEST_REPORT"\n`, { mode: 0o755 });
-            const result = spawnSync('bash', ['-c', 'umask 022 && exec bash "$0" pi -p', entrypoint], { env, encoding: 'utf8' });
+            // The child inherits this process's umask; no shell ever sees the path.
+            const previousUmask = process.umask(0o022);
+            const result = (() => {
+                try {
+                    return spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8' });
+                } finally {
+                    process.umask(previousUmask);
+                }
+            })();
             assert.equal(result.status, 0, result.stderr);
             assert.equal(reportOf(dirs.report).task_umask, '0022');
         });
