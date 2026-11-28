@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
 import { getPiProviderInfo } from '@propr/shared';
 import { discoverPiModels, type PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
-import { describePiModel, groupPiDiscoveredModels } from './piAgentFieldsUtils';
+import { describePiDiscoveredModelRef, describePiModel, groupPiDiscoveredModels } from './piAgentFieldsUtils';
 
 interface PiModelDiscoveryProps {
   /** The saved agent; discovery runs with its stored credentials. */
@@ -96,6 +96,7 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, supportedM
                       <ul>
                         {visible.map(model => {
                           const added = supportedModels.includes(model.id);
+                          const detail = describePiDiscoveredModelRef(model.model);
                           return (
                             <li key={model.id} className="flex items-center gap-2 px-3 py-1.5 hover:bg-gray-100">
                               <div className="min-w-0 flex-1">
@@ -105,7 +106,7 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, supportedM
                                   {model.thinking && <span className={`${badgeClass} border-gray-200 bg-white text-gray-600`}>thinking</span>}
                                   {model.images && <span className={`${badgeClass} border-gray-200 bg-white text-gray-600`}>images</span>}
                                 </div>
-                                <div className="truncate font-mono text-[11px] text-gray-500">{model.model}</div>
+                                {detail && <div className="truncate text-[11px] text-gray-500">{detail}</div>}
                               </div>
                               <button
                                 type="button"

@@ -118,19 +118,41 @@ function catalogStates(config: AgentConfig, providers: ReadonlySet<string>): PiC
   });
 }
 
+/** What a Pi run produced; labels and catalog notices are derived per request from the current config. */
+interface PiDiscoveryRun {
+  discovered: PiDiscoveredModel[];
+  discoveredAt: number;
+}
+
+function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): PiModelDiscoveryResult {
+  const models = run.discovered.map(model => toEntry(model, config.alias));
+  const providers = new Set(models.map(model => model.provider));
+  return {
+    agentId: config.id,
+    models,
+    providers: [...providers].sort(),
+    catalog: catalogStates(config, providers),
+    discoveredAt: new Date(run.discoveredAt).toISOString(),
+    expiresAt: new Date(run.discoveredAt + ttlMs).toISOString(),
+    cached,
+  };
+}
+
 /**
  * Discovered models per Pi agent, cached per agent and credential state for
- * a short TTL. `refresh` always asks Pi again; concurrent requests for the
- * same state share one run.
+ * a short TTL. Only Pi's listing is cached: GitHub labels and catalog notices
+ * are rebuilt from the agent's current alias and models on every request, so
+ * a rename or model edit never serves stale ones. `refresh` always asks Pi
+ * again; concurrent requests for the same state share one run.
  */
 export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencies) {
   const now = dependencies.now ?? Date.now;
   const ttlMs = dependencies.ttlMs ?? PI_MODEL_DISCOVERY_TTL_MS;
   const credentialState = dependencies.credentialState ?? piCredentialState;
-  const cache = new Map<string, { key: string; result: Omit<PiModelDiscoveryResult, 'cached'>; expiresAt: number }>();
-  const inFlight = new Map<string, Promise<Omit<PiModelDiscoveryResult, 'cached'>>>();
+  const cache = new Map<string, { key: string; run: PiDiscoveryRun }>();
+  const inFlight = new Map<string, Promise<PiDiscoveryRun>>();
 
-  async function run(config: AgentConfig, key: string): Promise<Omit<PiModelDiscoveryResult, 'cached'>> {
+  async function run(config: AgentConfig, key: string): Promise<PiDiscoveryRun> {
     let image = config.dockerImage;
     if (dependencies.resolveImage) {
       const resolved = await dependencies.resolveImage(config);
@@ -145,22 +167,12 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     } catch (error) {
       throw new PiModelDiscoveryError(redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 1000), 502);
     }
-    const models = discovered.map(model => toEntry(model, config.alias));
     registerPiDiscoveredModels(
       discovered.map(model => buildPiDiscoveredModelInfo(model, { shortName: getModelShortName, name: getModelName })),
       id => Boolean(MODEL_INFO_MAP[id]),
     );
-    const providers = new Set(models.map(model => model.provider));
-    const discoveredAt = now();
-    const result = {
-      agentId: config.id,
-      models,
-      providers: [...providers].sort(),
-      catalog: catalogStates(config, providers),
-      discoveredAt: new Date(discoveredAt).toISOString(),
-      expiresAt: new Date(discoveredAt + ttlMs).toISOString(),
-    };
-    cache.set(config.id, { key, result, expiresAt: discoveredAt + ttlMs });
+    const result = { discovered, discoveredAt: now() };
+    cache.set(config.id, { key, run: result });
     return result;
   }
 
@@ -173,13 +185,14 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents) };
     const key = `${config.id}:${config.dockerImage}:${credentialState(config)}`;
     const cached = cache.get(agentId);
-    if (!options.refresh && cached && cached.key === key && cached.expiresAt > now()) return { ...cached.result, cached: true };
+    if (!options.refresh && cached && cached.key === key && cached.run.discoveredAt + ttlMs > now()) return toResult(config, cached.run, ttlMs, true);
     if (cached && cached.key !== key) cache.delete(agentId);
+    // A shared run yields only Pi's listing; each caller derives labels from its own config.
     const pending = inFlight.get(key);
-    if (pending) return { ...await pending, cached: false };
+    if (pending) return toResult(config, await pending, ttlMs, false);
     const started = run(config, key).finally(() => inFlight.delete(key));
     inFlight.set(key, started);
-    return { ...await started, cached: false };
+    return toResult(config, await started, ttlMs, false);
   };
 }
 

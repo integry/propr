@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
 import { discoverPiModels, type PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
-import { groupPiDiscoveredModels, piModelDetails } from './piAgentFieldsUtils';
+import { describePiDiscoveredModelRef, groupPiDiscoveredModels, piModelDetails } from './piAgentFieldsUtils';
 import { buildSelectableModels, getModelGithubLabel } from './modelSelectionHelpers';
 
 vi.mock('../../api/agentVersionApi', () => ({
@@ -59,6 +59,12 @@ describe('Pi model discovery helpers', () => {
       .toEqual(['pi-openai-codex/gpt-6-luna']);
   });
 
+  it('describes a vendor path and variant in readable words, never as the raw ref', () => {
+    expect(describePiDiscoveredModelRef('qwen/qwen3-coder:free')).toBe('Qwen / Qwen3 Coder Free');
+    expect(describePiDiscoveredModelRef('mistralai/devstral-2512')).toBe('Mistralai / Devstral 2512');
+    expect(describePiDiscoveredModelRef('gpt-6-luna')).toBeUndefined();
+  });
+
   it('marks uncredentialed providers as needing a login and keeps Pi context windows', () => {
     const details = piModelDetails(discovery);
     expect(details['pi-anthropic/claude-opus-5-5']).toEqual({ notice: 'needs login' });
@@ -97,6 +103,10 @@ describe('AgentConfigModal Pi model discovery', () => {
     expect(within(codex).getByText('GPT 6 Luna')).toBeInTheDocument();
     expect(within(codex).getByRole('button', { name: 'GPT-6.2 Astra added' })).toBeDisabled();
     expect(within(panel).getByText(/No credentials for Anthropic, Google Gemini/)).toBeInTheDocument();
+    // Raw model refs stay internal: OpenRouter rows say vendor and model in words.
+    for (const model of discovery.models) expect(within(panel).queryByText(model.model)).not.toBeInTheDocument();
+    const openRouter = within(panel).getByRole('region', { name: 'OpenRouter' });
+    expect(within(openRouter).getByText('Qwen / Qwen3 Coder')).toBeInTheDocument();
 
     // The catalog models of providers without credentials are flagged in the model list.
     expect(screen.getAllByText('needs login')).toHaveLength(3);

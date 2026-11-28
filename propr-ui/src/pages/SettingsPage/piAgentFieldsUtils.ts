@@ -6,7 +6,7 @@ import {
   isValidAgentLoginProvider,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
-import { getModelDisplayName } from '../../utils/modelDisplay';
+import { getModelDisplayName, humanizeModelId } from '../../utils/modelDisplay';
 
 /** `pi-<provider>/<model>`, or undefined when either part is unusable. */
 export function buildPiModelId(provider: string, model: string): string | undefined {
@@ -113,6 +113,17 @@ export function describePiModel(modelId: string): string {
   const [, provider, model] = match;
   const providerLabel = getPiProviderInfo(provider)?.label ?? getModelDisplayName(provider);
   return `${getModelDisplayName(model)} via ${providerLabel}`;
+}
+
+/**
+ * Readable detail for a discovered model ref that its short name does not
+ * cover: the vendor path and variant of e.g. an OpenRouter ref
+ * (`qwen/qwen3-coder:free` → `Qwen / Qwen3 Coder Free`). Undefined for a bare
+ * model name, whose short name already says it all.
+ */
+export function describePiDiscoveredModelRef(model: string): string | undefined {
+  if (!/[/:]/.test(model)) return undefined;
+  return model.split('/').filter(Boolean).map(segment => humanizeModelId(segment)).join(' / ');
 }
 
 export interface PiDiscoveredProviderGroup<T extends { provider: string; id: string; model: string; name: string }> {

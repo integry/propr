@@ -97,6 +97,40 @@ describe('Pi model discovery service', () => {
     assert.equal(h.runs(), 4);
   });
 
+  test('a cached listing serves labels and catalog notices for the current alias and models', async () => {
+    const agents: AgentConfig[] = [{ ...pi }];
+    const h = harness({ agents });
+    const first = (await h.discovery('pi-1'))!;
+    assert.equal(first.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-pi~pi-openai-codex/gpt-6-luna');
+    assert.equal(first.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-pi-astra');
+    assert.ok(!first.catalog.some(entry => entry.id === 'pi-mistral/devstral-medium'));
+
+    agents[0] = { ...pi, alias: 'research', supportedModels: [...pi.supportedModels, 'pi-mistral/devstral-medium'] };
+    const renamed = (await h.discovery('pi-1'))!;
+    assert.equal(renamed.cached, true, 'alias and model edits do not re-run Pi');
+    assert.equal(h.runs(), 1);
+    assert.equal(renamed.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-research~pi-openai-codex/gpt-6-luna');
+    assert.equal(renamed.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-research-astra');
+    assert.deepEqual(renamed.catalog.find(entry => entry.id === 'pi-mistral/devstral-medium'), { id: 'pi-mistral/devstral-medium', provider: 'mistral', credentialed: false });
+    assert.equal(renamed.discoveredAt, first.discoveredAt);
+  });
+
+  test('requests sharing one Pi run each get labels for their own config', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const agents: AgentConfig[] = [{ ...pi }];
+    const h = harness({ agents, discover: async () => { await gate; return listed; } });
+    const before = h.discovery('pi-1');
+    await new Promise(resolve => setImmediate(resolve));
+    agents[0] = { ...pi, alias: 'research' };
+    const later = h.discovery('pi-1');
+    release();
+    const [old, renamed] = await Promise.all([before, later]);
+    assert.equal(h.runs(), 1);
+    assert.equal(old!.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-pi~pi-openai-codex/gpt-6-luna');
+    assert.equal(renamed!.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-research~pi-openai-codex/gpt-6-luna');
+  });
+
   test('concurrent requests for one credential state share a single Pi run', async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
