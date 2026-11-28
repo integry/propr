@@ -12,7 +12,7 @@ import { SetupApp, SetupBridge, buildSetupPrompts } from "./SetupApp.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import type { ConfigManager } from "../config/index.js";
 import { runChecks, type ChecksOutcome, type RunChecksOptions } from "../commands/checkCommands.js";
-import { validateAgents, agentTypesFor, type AgentValidationRow } from "../commands/agentValidation.js";
+import { validateAgents, agentTypesFor, type AgentValidationRow, type ValidateAgentsOptions } from "../commands/agentValidation.js";
 import { runSetup, type RunSetupOptions, type SetupReporter, type SetupRunResult } from "../commands/setup/engine.js";
 
 export interface DashboardProps {
@@ -88,13 +88,15 @@ export async function renderLiveChecks(
 export async function renderAgentValidation(
   orch: OrchestratorModule,
   cfg: OrchestratorConfig,
-  agentsFilter: string[] | undefined
+  agentsFilter: string[] | undefined,
+  piOptions: Pick<ValidateAgentsOptions, "piProvider" | "loadPiAgents" | "checkPiAgentHealth"> = {}
 ): Promise<AgentValidationRow[]> {
   const hub = new AgentTableHub();
   const instance = render(<AgentTableApp agents={agentTypesFor(agentsFilter, cfg)} hub={hub} />, { exitOnCtrlC: false });
 
   const rows = await validateAgents(orch, cfg, {
     agents: agentsFilter,
+    ...piOptions,
     onUpdate: (agent, update) => hub.emit({ type: "update", agent, update }),
   });
   hub.emit({ type: "done" });

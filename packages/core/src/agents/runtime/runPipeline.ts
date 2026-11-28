@@ -55,7 +55,7 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
         onTranscriptRecord: watchdog.observeLine }, () => stdout.output, () => stderr.value);
     const messageTimestamps = new Map<string, string>();
     const session = { state: { sessionIdDetected: false }, messageTimestamps, onSessionId: options.onSessionId,
-        invokeExecutionCallback: launch.invokeExecutionCallback };
+        sessionIdFromLine: options.sessionIdFromLine, invokeExecutionCallback: launch.invokeExecutionCallback };
     let pending = '';
     const captureCost = execution && launch.incrementalCaptureCost && { execution, ...launch.incrementalCaptureCost };
     let costPending = '';

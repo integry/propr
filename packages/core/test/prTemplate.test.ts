@@ -189,7 +189,7 @@ test('generateCompletionComment is its parts joined in order', async () => {
     const parts = await generateCompletionCommentParts(result, issueRef);
     const comment = await generateCompletionComment(result, issueRef);
     // Execution details carry a minute-precision timestamp; compare without it.
-    const strip = (text: string) => text.replace(/- Timestamp: .*\n/, '');
+    const strip = (text: string) => text.split('\n').filter((line) => !line.startsWith('- Timestamp: ')).join('\n');
     assert.equal(strip(comment), strip(`${parts.run}${parts.summary}${parts.digest}${parts.validation}${parts.logs}---\n${parts.trailer}`));
     assert.match(parts.trailer, /^\*This PR was created automatically/);
     assert.deepEqual(parts.stats, { executionTime: '1m 1s', totalTokens: 0, cost: 0.5 });

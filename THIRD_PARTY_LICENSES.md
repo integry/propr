@@ -62,16 +62,22 @@ Licensed under Google Terms of Service for Google Products and Antigravity
 supplemental terms.
 Source: https://codeassist.google/
 
-## opencode-ai (installed in propr/agent image)
+## @opencode/cli (installed in propr/agent image)
 
 Licensed under the MIT License (verified from the published npm package metadata).
-Source: https://github.com/sst/opencode
+Source: https://github.com/anomalyco/opencode
 
 
 ## mistral-vibe (installed in propr/agent image)
 
 Licensed under the Apache License, Version 2.0.
 Source: https://github.com/mistralai/mistral-vibe
+
+## @earendil-works/pi-coding-agent (installed in propr/agent image)
+
+Licensed under the MIT License (verified from the published npm package
+metadata of the package and its @earendil-works dependencies).
+Source: https://github.com/earendil-works/pi
 
 ---
 

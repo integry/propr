@@ -13,9 +13,9 @@ import type { ReasoningLevel } from "@propr/shared";
 /**
  * Agent type identifier.
  */
-export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe";
+export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi";
 
-export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe"] as const;
+export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi"] as const;
 
 // Keep in sync with the core unified agent image name.
 const AGENT_IMAGE_NAME = "propr/agent";
@@ -30,7 +30,7 @@ export interface AgentConfig {
   id: string;
 
   /**
-   * The agent type (claude, codex, antigravity, opencode, or vibe).
+   * The agent type (claude, codex, antigravity, opencode, vibe, or pi).
    */
   type: AgentType;
 
@@ -101,7 +101,7 @@ export interface AddAgentOptions {
   alias: string;
 
   /**
-   * The agent type (claude, codex, antigravity, opencode, or vibe).
+   * The agent type (claude, codex, antigravity, opencode, vibe, or pi).
    */
   type: AgentType;
 
@@ -350,6 +350,8 @@ function getDefaultConfigPath(type: AgentType): string {
       return join(home, ".config", "opencode");
     case "vibe":
       return join(home, ".vibe");
+    case "pi":
+      return join(home, ".pi", "agent");
     default:
       return join(home, `.${type}`);
   }
@@ -374,4 +376,33 @@ function resolveDefaultConfigPath(type: AgentType, client: ApiClient): string {
     );
   }
   return getDefaultConfigPath(type);
+}
+
+/**
+ * The stack's health check of one configured agent (`POST /api/agents/:id/health`).
+ * For Pi it is `pi auth check --no-refresh` run with the agent's own effective
+ * credentials: its store, and its provider API keys forwarded by name.
+ */
+export interface AgentHealthResponse {
+  agentId: string;
+  status: "ready" | "error" | "disabled" | "preparing";
+  model?: string;
+  error?: string;
+  errorCode?: string;
+  credentials?: { status: "ready" | "not_ready" | "invalid"; provider?: string; reason?: string };
+}
+
+export async function checkAgentHealth(
+  agentId: string,
+  client?: ApiClient,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<AgentHealthResponse> {
+  const apiClient = client ?? (await createApiClient());
+  // fresh: a login since the last check changes credentials, not config.
+  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeURIComponent(agentId)}/health`, {
+    params: { fresh: true },
+    ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  return response.data;
 }

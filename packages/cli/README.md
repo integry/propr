@@ -148,7 +148,7 @@ propr skill remove codex           # refuses modified or foreign content
 propr skill install codex --force  # preserves a timestamped backup first
 ```
 
-Target names map to `~/.codex/skills/propr` (or `$CODEX_HOME/skills/propr` when set), `~/.claude/skills/propr`, `~/.gemini/antigravity-cli/skills/propr`, `$XDG_CONFIG_HOME/opencode/skills/propr` (or `~/.config`), and `~/.vibe/skills/propr`. Run `propr skill --help` for the exact mapping.
+Target names map to `~/.codex/skills/propr` (or `$CODEX_HOME/skills/propr` when set), `~/.claude/skills/propr`, `~/.gemini/antigravity-cli/skills/propr`, `$XDG_CONFIG_HOME/opencode/skills/propr` (or `~/.config`), `~/.vibe/skills/propr`, and `~/.pi/agent/skills/propr` (or `$PI_CODING_AGENT_DIR/skills/propr` when set). Run `propr skill --help` for the exact mapping.
 
 ### Authentication
 
@@ -409,9 +409,10 @@ propr agent delete my-agent --force                      # Delete without confir
 propr agent enable my-agent                              # Enable / disable without deleting
 propr agent disable my-agent
 propr agent login antigravity                            # Log in through the agent's own Docker image
+propr agent login pi --provider anthropic                # Pi: one provider per login (add --api-key to save a key)
 ```
 
-**Agent types:** `claude`, `codex`, `antigravity`, `opencode`, `vibe`
+**Agent types:** `claude`, `codex`, `antigravity`, `opencode`, `vibe`, `pi`
 
 #### Synthetic pools
 
@@ -427,13 +428,12 @@ propr agent pool delete balanced-pool      # By ID or alias
 For OpenCode agents, install and authenticate OpenCode on the host before adding the agent:
 
 ```bash
-curl -fsSL https://opencode.ai/install | bash
+curl -fsSL https://opencode.ai/v2/install | bash
 mkdir -p ~/.config/opencode
 opencode auth login
-mkdir -p ~/.config/opencode/xdg-data/opencode && cp ~/.local/share/opencode/auth.json ~/.config/opencode/xdg-data/opencode/auth.json
 ```
 
-OpenCode stores `auth.json` under `~/.local/share/opencode`, but ProPR mounts the configured OpenCode config directory into the agent container. When using copied file-based auth, set `XDG_DATA_HOME=/home/node/.config/opencode/xdg-data` on the OpenCode agent. Use `~/.config/opencode` as the agent `configPath`.
+Use `~/.config/opencode` as the agent's `configPath`. OpenCode 2 stores provider credentials in its database under `~/.local/share/opencode`. ProPR infers that data directory from the standard config path. Set `HOST_OPENCODE_DATA_DIR` when using a different host data directory.
 
 The example model `opencode-big-pickle` is a built-in free OpenCode model. OpenCode's model list changes with auth providers; run `opencode models` after logging in and register any desired provider/model IDs with ProPR's `opencode-` prefix, such as `opencode-openai/gpt-5.5`. ProPR converts these IDs back to OpenCode's native `provider/model` syntax at execution time and does not add authenticated provider models by default.
 Dynamic OpenCode GitHub labels use the format `llm-<agent-alias>~<propr-opencode-model-id>`, for example `llm-opencode~opencode-openai/gpt-5.5`. The `~` separator is an intentional public contract — these labels are persisted on GitHub issues and resolved later for execution routing.

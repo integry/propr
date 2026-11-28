@@ -8,7 +8,7 @@ The worker selects the agent’s configured runtime, then the instance default (
 
 | Capability | Docker (`docker`) | Sprites (`sprites`) | Fly Machines (`fly-machines`) |
 | --- | --- | --- | --- |
-| Coding agents | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe | Claude Code, Codex, Antigravity | Claude Code, Codex |
+| Coding agents | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, Pi | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe | Claude Code, Codex, OpenCode, Mistral Vibe |
 | Workspace | Host worktree or clone | Clone with scoped token | Clone with scoped token |
 | Isolation and lifetime | Container per run on the operator’s daemon | One run per leased Sprite, restored to a clean checkpoint before reuse | Fresh Machine per run, destroyed after result retrieval |
 | Restricted network | Worker allowlist proxy | Sprite DNS allowlist | Restricted runs refused |
@@ -25,7 +25,7 @@ By default, each coding agent runs in a Docker container so ProPR can control ru
 - Agent credentials from a ProPR-managed per-agent directory or a configured existing host directory. Task and analysis runs get a per-run copy holding only the provider's credential and config files, and refreshed tokens are written back after the run (see [Per-run credential copies](../features/execution-safety.md#per-run-credential-copies)).
 - GitHub credentials passed through `GH_TOKEN` and `GITHUB_TOKEN`
 - Agent, model, timeout, and task metadata passed as environment variables or CLI flags
-- `--security-opt no-new-privileges`, `--cap-add CHOWN` (Vibe omits it), and Docker's default `bridge` network; the repository setup hook runs without sudo privileges before the agent entrypoint
+- `--security-opt no-new-privileges`, `--cap-add CHOWN` (Vibe and Pi omit it), and Docker's default `bridge` network; the repository setup hook runs without sudo privileges before the agent entrypoint
 - Memory, CPU, and process limits from `AGENT_CONTAINER_MEMORY_LIMIT` (default `6g`), `AGENT_CONTAINER_CPU_LIMIT` (default: available CPUs, capped at 4), and `AGENT_CONTAINER_PIDS_LIMIT` (default `512`)
 - For every agent except Vibe, the host's `/tmp/git-processor` directory (all clones and worktrees) mounted at the same path so git works in the linked worktree
 - Structured stdout, stderr, exit code, duration, session ID, and token usage capture when the CLI exposes those fields
@@ -41,6 +41,7 @@ This table maps each agent type to the unified image, its type-specific entrypoi
 | Antigravity | `propr/agent` | `Dockerfile.agent` | `scripts/antigravity-entrypoint.sh` | `HOST_ANTIGRAVITY_DIR` (`~/.gemini`) | `/home/node/.gemini` |
 | OpenCode | `propr/agent` | `Dockerfile.agent` | `scripts/opencode-entrypoint.sh` | `HOST_OPENCODE_XDG_DIR` (`~/.config/opencode`) plus `HOST_OPENCODE_DATA_DIR` | `/home/node/.config/opencode` |
 | Mistral Vibe | `propr/agent` | `Dockerfile.agent` | `scripts/vibe-entrypoint.sh` | `HOST_VIBE_DIR` (`~/.vibe`) | `/home/node/.vibe` |
+| Pi | `propr/agent` | `Dockerfile.agent` | `scripts/pi-entrypoint.sh` | `HOST_PI_DIR` (`~/.pi/agent`) | `/root/propr-pi-source` (task and analysis source), `/home/node/.pi/agent` (login) |
 
 Agent runs go through the runtime seam described in [Coding Agent Integration](./coding-agent-integration.md#runtime-seam). Docker is the default runtime (`PROPR_AGENT_RUNTIME=docker`). The container shape below is how `DockerRuntime` renders each provider's `AgentRunSpec`. With `PROPR_WORKSPACE_TRANSPORT=clone`, the worktree and git mounts are left out. The container clones the task base with a short-lived repository-scoped token and returns its result through a temporary `refs/propr/runs/<runId>/result` ref, falling back to a bundle. It also runs without `--rm` so the worker can read the result files before removing it. See [Workspace Transport](./coding-agent-integration.md#workspace-transport).
 
@@ -86,9 +87,9 @@ A runtime declares support with the `supportsRuntimePackages` capability. A cust
 
 ## Fly Machines
 
-Set `PROPR_AGENT_RUNTIME=fly-machines` on the worker or `runtime: fly-machines` on a Claude Code or Codex agent. Each task gets a new Machine in `PROPR_FLY_APP`. Set `PROPR_FLY_API_TOKEN` to a deploy token scoped to that app, or supply it in `FLY_API_TOKEN`. Use a dedicated agent app in the control plane’s Fly organization.
+Set `PROPR_AGENT_RUNTIME=fly-machines` on the worker or `runtime: fly-machines` on a Claude Code, Codex, OpenCode or Mistral Vibe agent. Each task gets a new Machine in `PROPR_FLY_APP`. Set `PROPR_FLY_API_TOKEN` to a deploy token scoped to that app, or supply it in `FLY_API_TOKEN`. Use a dedicated agent app in the control plane’s Fly organization.
 
-Build the unified agent image from the repository root with `fly deploy --remote-only --build-only --push --dockerfile Dockerfile.agent -a <agent-app>`. On an app with no releases, a remote build can push only by digest. Copy the manifest digest from the build output’s `pushing manifest … @sha256:` line and set `PROPR_FLY_IMAGE=registry.fly.io/<agent-app>@sha256:<digest>` on the worker. The selected image supplies both provider CLI versions.
+Build the unified agent image from the repository root with `fly deploy --remote-only --build-only --push --dockerfile Dockerfile.agent -a <agent-app>`. On an app with no releases, a remote build can push only by digest. Copy the manifest digest from the build output’s `pushing manifest … @sha256:` line and set `PROPR_FLY_IMAGE=registry.fly.io/<agent-app>@sha256:<digest>` on the worker. The selected image supplies every provider CLI version (the `Dockerfile.agent` pins).
 
 `PROPR_FLY_REGION` selects a region. Fly chooses the placement when it is unset. `PROPR_FLY_MACHINE_SIZE` accepts `shared-cpu-<n>x` or `performance-<n>x` and defaults to `shared-cpu-2x`. `PROPR_FLY_MACHINE_MEMORY_MB` defaults to 2048. `PROPR_FLY_BOOT_TIMEOUT` sets the time allowed for creation, image pull and guest readiness in seconds (default 300).
 
@@ -106,9 +107,22 @@ To verify a deployment, set `PROPR_FLY_LIVE_TOKEN`, `PROPR_FLY_LIVE_APP` and `PR
 
 ## Fly Sprites
 
-The Node 22 worker pins `@fly/sprites` to 0.2.5. Upstream declares Node 24 or newer. CI smoke-tests the pinned SDK on Node 22, and the live runtime suite checks service compatibility before merge. For Extension Library items see [Extensions by runtime](#extensions-by-runtime).
+The worker runs on Node 24, the range `@fly/sprites` 0.2.5 declares (`>=24.0.0`), and pins the SDK to that version. CI smoke-tests the pinned SDK on the `.nvmrc` Node version, and the live runtime suite checks service compatibility before merge. For Extension Library items see [Extensions by runtime](#extensions-by-runtime).
 
-Set `PROPR_AGENT_RUNTIME=sprites` on the worker, or set `runtime: sprites` on an individual Claude Code, Codex, or Antigravity agent. Supply an organization token in the worker’s `PROPR_SPRITES_TOKEN` environment variable (`SPRITES_TOKEN` is also accepted). The worker defaults `SPRITES_CLIENT_SIGNALS` to `0` unless the operator sets it. Runs use the clone workspace transport. Restricted runs use the Sprite's DNS allowlist, which the worker applies before the run and clears after restoring the checkpoint. Runs reach ProPR MCP as described in [ProPR MCP from Sprites](#propr-mcp-from-sprites). See [Restricted mode on Fly Sprites](../features/execution-safety.md#restricted-mode-on-fly-sprites).
+Set `PROPR_AGENT_RUNTIME=sprites` on the worker, or set `runtime: sprites` on an individual Claude Code, Codex, Antigravity, OpenCode or Mistral Vibe agent. Supply an organization token in the worker’s `PROPR_SPRITES_TOKEN` environment variable (`SPRITES_TOKEN` is also accepted). The worker defaults `SPRITES_CLIENT_SIGNALS` to `0` unless the operator sets it. Runs use the clone workspace transport. Restricted runs use the Sprite's DNS allowlist, which the worker applies before the run and clears after restoring the checkpoint. Runs reach ProPR MCP as described in [ProPR MCP from Sprites](#propr-mcp-from-sprites). See [Restricted mode on Fly Sprites](../features/execution-safety.md#restricted-mode-on-fly-sprites).
+
+### OpenCode and Mistral Vibe on remote runtimes
+
+Both agents run on Sprites and Fly Machines through the same run spec as on Docker, and end in a PR the same way. Fly Machines run the CLIs in `PROPR_FLY_IMAGE` (`Dockerfile.agent` installs both). A Sprite installs them while it is provisioned, before its clean checkpoint, so warm Sprites reuse them: OpenCode at `OPENCODE_CLI_VERSION` (the same package `Dockerfile.agent` picks: `opencode-ai` for a 1.x pin, otherwise `@opencode/cli`), `uv` at `UV_VERSION` from its release archive (checked against the published SHA-256) and `mistral-vibe` at `VIBE_CLI_VERSION` on uv-managed Python `VIBE_PYTHON_VERSION`, each read from `Dockerfile.agent` and checked with `--version`. An agent that selects another CLI version is refused on both runtimes.
+
+Credentials come from the agent configuration, as for the other agents: the per-run copy of each credential store the provider manifest lists, sent with the run and never part of an image or checkpoint.
+
+| Agent | Stores and their paths in the run | Returned after the run |
+| --- | --- | --- |
+| Mistral Vibe | `config` at `/home/node/.vibe` (`config.toml`, `settings.json`, `credentials.json`, `agents/`, `prompts/`); `MISTRAL_API_KEY` from its `.env` as a secret variable | Nothing: Vibe never refreshes through ProPR |
+| OpenCode | `config` at `/home/node/.config/opencode` and, when configured, `data` at `/home/node/.local/share/opencode-source` (`auth.json`, `account.json`) | Refreshed `auth.json` and `account.json` of either store, written back through the credential broker |
+
+Vibe's prompt file is uploaded root-owned and read-only to the path Docker binds it at (`/home/node/propr-prompt.txt`). Its runtime home (`/tmp/propr-vibe-home`, a host bind on Docker) is a directory created in the Machine or Sprite for the run. After the run the worker copies `propr-export/export.json` from it, read by the `node` user without following links, into the worker's runtime home, where Vibe's cost parsing reads it. OpenCode's output and costs come from its JSON stdout, which both runtimes capture like every agent's. Stored provider keys in the credential files (`apiKey`, `key`, `access`, `refresh` and token fields) and provider key variables (`*_API_KEY`, `*_TOKEN`) are redacted from Fly Machines output.
 
 ### ProPR MCP from Sprites
 
@@ -187,7 +201,9 @@ The worker launches the unified agent image with a prepared worktree, a generate
 
 Docker starts an init process as PID 1 with `--init`. It reaps orphaned children, forwards signals to the entrypoint, and returns its exit status. When the entrypoint execs the agent CLI, the CLI receives those signals directly.
 
-Most entrypoints start as root so they can prepare runtime directories or fix container-local ownership, then drop to the `node` user before running the CLI. Entrypoints also mark Git directories as safe, install the `gh` wrapper when present, and emit diagnostics that are captured with the task logs.
+Task runs of every agent start as root (`user: '0:0'`) so the entrypoint can prepare runtime directories or fix container-local ownership, then drop to the `node` user before running the CLI. The clone workspace transport on Fly Machines and Sprites refuses any other start, and building a task spec with the repository setup wrapper refuses it too, so local Docker runs catch a missing `user`. Vibe's read-only analysis runs are the exception: they keep the image's `node` user in their capability-free sandbox and always use the bind transport. Entrypoints also mark Git directories as safe, install the `gh` wrapper when present, and emit diagnostics that are captured with the task logs.
+
+The Antigravity and OpenCode entrypoints keep running as root after the task returns, so they can write refreshed credentials and the transcript back to host mounts. The task could change anything `node` owns, so these steps run through the shared `scripts/privileged-post-task.sh` helper. Each step gets a fixed `PATH` (`/usr/sbin:/usr/bin:/sbin:/bin`) and an emptied environment, and calls binaries by absolute path. Task files count as data only: `scripts/task-file-transfer.py` reads them as `node` and refuses symlinks, hard links and files over a size limit. It then replaces the host file atomically, without following symlinks. The entrypoints and the helper are installed root-owned, so the task cannot rewrite them while they run. `scripts/smoke-test-entrypoint-privileges.sh` checks this against the built image.
 
 Existing-account credential and launcher paths must be absolute host paths. Shell shortcuts such as `~` and `$HOME` are not expanded by launcher configuration. Direct-login accounts instead save a portable `~/.propr/agent-credentials/<agent-id>/…` path that ProPR maps to its managed host root automatically.
 
@@ -202,6 +218,7 @@ Timeouts prevent runaway jobs and make failures visible in task state. Defaults 
 | Antigravity | `ANTIGRAVITY_TIMEOUT_MS` | `86400000` (24 hours) | Not used | N/A |
 | OpenCode | `OPENCODE_TIMEOUT_MS` | `86400000` (24 hours) | Not used | N/A |
 | Mistral Vibe | `VIBE_TIMEOUT_MS` | `86400000` (24 hours) | `VIBE_MAX_TURNS` | `1000` |
+| Pi | `PI_TIMEOUT_MS` | `86400000` (24 hours) | Not used | N/A |
 
 These task-execution defaults are shared across all coding agents and match the shipped `.env.example`. Planner keyword extraction and semantic relevance scoring default to 60 minutes per call and can be adjusted with `CONTEXT_ANALYSIS_TIMEOUT_MS`.
 
@@ -256,7 +273,7 @@ docker inspect <container>
 
 ### Authentication Issues
 
-For a direct-login account, check that the managed credential root is mounted and that the agent's generated path is still `~/.propr/agent-credentials/<agent-id>/…`. For reused host credentials, check that the CLI is authenticated and the expected directory is mounted into the agent's container path. For example, Claude Code expects its selected directory at `/home/node/.claude`, while Codex expects its selected directory at `/home/node/.codex`.
+For a direct-login account, check that the managed credential root is mounted and that the agent's generated path is still `~/.propr/agent-credentials/<agent-id>/…`. For reused host credentials, check that the CLI is authenticated and the expected directory is mounted into the agent's container path. For example, Claude Code expects its selected directory at `/home/node/.claude`, while Codex expects its selected directory at `/home/node/.codex`. For an Antigravity login kept in the OS keyring, see [Antigravity troubleshooting](#troubleshooting-run-agy-to-log-in-although-you-are-signed-in).
 
 ### Docker Permission Issues
 
@@ -331,9 +348,28 @@ ANTIGRAVITY_CONFIG_PATH=/home/your-user/.gemini
 ANTIGRAVITY_TIMEOUT_MS=86400000
 ```
 
-The entrypoint prepares Antigravity runtime directories under the mounted config path and looks for auth, OAuth, credential, or token files. The agent CLI is `agy`; ProPR passes the selected model with `--model <id>` after translating ProPR model IDs into Antigravity CLI model IDs.
+The entrypoint prepares Antigravity runtime directories under the mounted config path and looks for auth, OAuth, credential, or token files. Disposable runs copy only `antigravity-cli/antigravity-oauth-token` and `antigravity-cli/settings.json` from it. When the run ends, those files are copied back to the mounted directory, so a refreshed Google token is kept. This also happens when ProPR stops the container (cancel, cost cap, watchdog or deadline): the entrypoint forwards the stop signal to `agy`, waits for it to exit, copies the files back, and exits with `143`. Goal runs mount the host directory as the runtime home, so `agy` updates the token in place. The agent CLI is `agy`; ProPR passes the selected model with `--model <id>` after translating ProPR model IDs into Antigravity CLI model IDs.
 
 ProPR also passes `--print-timeout` set to the run's timeout (`ANTIGRAVITY_TIMEOUT_MS` for tasks). From Antigravity CLI 1.5.0, a run that hits that deadline exits with code `3`, prints an `AGY_ERROR` line and writes `[agy] print timeout after ...` to stderr. ProPR records such a task as timed out, with the CLI's explanation as the error, and does not accept the partial answer of an analysis run.
+
+#### Troubleshooting: "Run 'agy' to log in" although you are signed in
+
+On macOS and on a Linux desktop with a Secret Service keyring (gnome-keyring, KWallet), `agy` 1.5.x saves its sign-in token in the OS keyring. It writes only a marker, `~/.config/antigravity/credential-user-scope`, and no `~/.gemini/antigravity-cli/antigravity-oauth-token`. Agent containers have no keyring, so a task that reuses that `~/.gemini` stops after a few seconds with `Error: authentication required. Run 'agy' to log in, then retry.`, even though `agy models` works on the host.
+
+ProPR reports this case with an actionable reason instead:
+
+- The Settings agent card, `propr check` (`Agent login: antigravity (file token)`), `propr check agents` and the MCP `get_agent_configuration` tool (`credentialStates`) report the agent as not ready when its credential directory has no file token. The check looks only for the file; it never reads the token or the keyring. If the worker can see the host home, the message names the keyring marker it found.
+- A task that fails because the entrypoint found no auth file, or because `agy` printed `authentication required`, carries the same reason. The raw CLI output stays in the task logs.
+
+Fix it in one of two ways:
+
+1. Sign in once on the host with file storage forced. This writes the file token next to your keyring login, which keeps working:
+
+   ```bash
+   AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
+   ```
+
+2. Use ProPR's managed login (**Log in to a new account** in Settings, or `propr agent login antigravity`). It runs `agy` inside a container with no keyring, so it always writes the file token.
 
 ### OpenCode
 
@@ -355,8 +391,8 @@ The entrypoint sets `OPENCODE_CONFIG_DIR=/home/node/.config/opencode` and prepar
 Install OpenCode on the host and initialize the directories ProPR can mount:
 
 ```bash
-curl -fsSL https://opencode.ai/install | bash
-# or: npm install -g opencode-ai
+curl -fsSL https://opencode.ai/v2/install | bash
+# or: npm install -g @opencode/cli
 
 mkdir -p ~/.config/opencode ~/.local/share/opencode
 opencode --version
@@ -367,18 +403,9 @@ OpenCode's config location is `~/.config/opencode`; configure OpenCode agents wi
 
 #### Auth Data
 
-OpenCode stores provider auth in `~/.local/share/opencode/auth.json`. When `HOST_OPENCODE_DATA_DIR` is set in the worker environment, ProPR mounts that host directory into OpenCode agent containers at `/home/node/.local/share/opencode`, read-write so the CLI can refresh auth metadata. When it is unset, ProPR infers the matching host data path for default config paths like `/home/your-user/.config/opencode` and mounts it when the directory exists.
+OpenCode 2 stores credentials in `~/.local/share/opencode/opencode.db`. Set `HOST_OPENCODE_DATA_DIR` to the host data directory when it differs from the sibling of the configured `~/.config/opencode` directory. Managed accounts use their own data directory.
 
-Without either data mount, make credentials available another way:
-
-- Pass provider API keys as agent `envVars`.
-- Copy `auth.json` under the mounted config tree and point `XDG_DATA_HOME` at it in the agent `envVars` (`XDG_DATA_HOME=/home/node/.config/opencode/xdg-data`). Re-sync the file after changing providers or refreshing OpenCode auth:
-
-```bash
-mkdir -p ~/.config/opencode/xdg-data/opencode && cp ~/.local/share/opencode/auth.json ~/.config/opencode/xdg-data/opencode/auth.json
-```
-
-By default the container receives `XDG_CONFIG_HOME=/home/node/.config` and `XDG_DATA_HOME=/home/node/.local/share`; the `envVars` override applies only for copied file-based auth. Authentication failures usually mean the configured config path does not point at the host's initialized OpenCode directory, `HOST_OPENCODE_DATA_DIR`/`XDG_DATA_HOME` does not point at mounted auth data, or the selected provider API key is missing or expired.
+Task and analysis containers import credential rows into a disposable database. Changes to refreshed credentials are written back only when the stored value still matches the original. ProPR tells the store formats apart by the database schema, not by how many credentials it holds. A host database with a `credential` table and series 2 tables (such as `session_v2`) is the host store, even when it is empty: OpenCode 2 `auth logout` never edits `auth.json`, so ProPR drops anything the disposable database imported from a leftover `auth.json` and never writes to that file. Otherwise the host is on series 1: it has only `auth.json`, an `opencode.db` without a `credential` table, or a series 1 database whose `credential` table series 1 never reads. In that case the run uses the credentials OpenCode imports from `auth.json`, and ProPR leaves the host database unchanged and never creates one. OAuth refreshes are written back to `auth.json` instead, in the series 1 format and keeping the file mode. An entry is only updated if the host still holds the value the run started with. The write-back also runs when ProPR stops the container: the entrypoint forwards the stop signal through `opencode-run`, which passes it on to OpenCode and waits for it to exit; only then does the entrypoint write back once, and exits with `143`. The sync is capped at a few seconds so the container exits before Docker's stop timeout, and a skipped or failed sync is logged as a warning. Provider API keys can be supplied through agent environment variables.
 
 #### Model-ID Translation
 
@@ -402,3 +429,53 @@ MISTRAL_API_KEY=...
 Vibe can use either a valid Vibe config directory or `MISTRAL_API_KEY`. The entrypoint copies config into a per-run runtime home, sets `HOME` and `VIBE_HOME` to that runtime directory, loads `.env` defaults from the Vibe home, and sets `VIBE_ACTIVE_MODEL` when ProPR selects a model.
 
 Implementation prompts are written to a temporary prompt file and passed to Vibe with its native `--prompt-file` option so the prompt does not need to appear directly in process arguments. Analysis runs can use read-only config mode and a shorter `VIBE_ANALYSIS_TIMEOUT_MS`.
+
+### Pi
+
+Pi uses `Dockerfile.agent` and the `propr/agent` image. The `pi-cli` build stage installs `@earendil-works/pi-coding-agent` at `PI_CLI_VERSION` (1.6.1 by default) and checks that `pi --help` lists every flag ProPR passes. `scripts/agent-entrypoint.sh` hands a container started with `PROPR_AGENT_TYPE=pi` (or a `pi` command) to `scripts/pi-entrypoint.sh`.
+
+Common settings:
+
+```bash
+HOST_PI_DIR=/home/your-user/.pi/agent
+PI_CONFIG_PATH=/home/your-user/.pi/agent
+PI_TIMEOUT_MS=86400000
+PI_ANALYSIS_TIMEOUT_MS=1800000
+```
+
+Pi models are stored as `pi-<provider>/<model>` (for example `pi-anthropic/claude-sonnet-5-5`) and run as `pi -p --mode json --model <provider>/<model> --no-approve`, with the prompt on stdin. Provider API keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` reach Pi through the agent's environment variables. They are passed through the Docker client's environment, so they never appear in the container's argument list.
+
+#### Credential Mount And Disposable Agent Directory
+
+For task and analysis runs the host Pi agent directory (an existing `~/.pi/agent`, `HOST_PI_DIR`/`PI_CONFIG_PATH`, or a managed `~/.propr/agent-credentials/<agent-id>/.pi/agent`) is mounted read-write under the root-only `/root` directory at `/root/propr-pi-source` (`PROPR_PI_SOURCE_DIR`). The entrypoint can write back OAuth refreshes through this mount. Pi and repository hooks run as `node` and cannot traverse it. The source cannot overlap another writable bind mount. With API keys alone, Pi runs without a source mount.
+
+The mounted directory is only a source. Each run gets a fresh, owner-only disposable agent directory at `/tmp/propr-pi-home/agent` (`PI_CODING_AGENT_DIR`), with its sessions under `sessions/`. The entrypoint imports only `auth.json`, `settings.json`, `models.json`, `AGENTS.md`, `SYSTEM.md` and `APPEND_SYSTEM.md`. Every import goes through the image's `pi-credentials.py import`, run by absolute path with a fixed `PATH` and an empty environment: it opens the plain file name under a descriptor pinned to the mounted directory with `O_NOFOLLOW`, copies only a regular file (at most 8 MiB) and creates the copy new and owner-only. A symlink, FIFO or directory under one of these names is skipped with a warning, so no link in the host directory can make root copy a file from outside it into the task's reach. Host `sessions/`, `extensions/` and `mcp.json` are never copied, and ProPR writes its own `mcp.json` from `PROPR_PI_MCP_CONFIG` when it needs MCP servers. Sessions, extensions and package installs from a run therefore never reach the host. The entrypoint refuses a runtime home that overlaps the host directory in either direction. Pi's update check, install telemetry and startup catalog fetches are turned off (`PI_SKIP_VERSION_CHECK=1`, `PI_TELEMETRY=0`, `PI_OFFLINE=1`), and the restricted-network allowlist omits `pi.dev`. `--no-approve` keeps repository-provided `.pi/` extensions, settings and prompts from loading; `AGENTS.md` and `CLAUDE.md` context files still load.
+
+The Pi CLI and reads of disposable credentials run as `node`. The credential synchronizer uses the entrypoint's privileges to update the host store, including private directories owned by a different UID. It writes a temporary file in the same directory with the original owner, group and mode, then renames it over `auth.json`. It never runs a recursive `chown`, and a symlinked `auth.json` is neither imported nor written back.
+
+The task can rewrite everything `node` owns: `/home/node` itself (so it can replace `/home/node/bin` entirely), the disposable Pi home and the workspace. So once the task exits, the entrypoint's remaining root steps (credential write-back and goal session restriction) run with a fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin` from `/`, and they call every binary by absolute path. They never source or execute anything from a task-writable location. Before the run, every root step that names a path in the disposable home (the imports, the baseline read of `auth.json`, and removing a copy without a baseline) happens while the home is still root's `0700` directory in `/tmp`; it is handed to `node` only afterwards. Repository setup runs as `node` before the entrypoint and may leave a process running, so root never resolves a path through the home once `node` owns it. Files the task could have written count only as data: they are read as `node` with `O_NOFOLLOW`, capped at 1 MiB and accepted only as a JSON object. After the run, `node` itself restricts goal session modes; root does not walk the tree the task just wrote.
+
+#### Goal Sessions
+
+Goal runs keep their sessions outside the disposable directory. The worker creates an owner-only host directory per goal, `/tmp/git-processor/pi-goal-sessions/<goal-id>` (`PI_GOAL_SESSIONS_PATH` overrides the root), and mounts it read-write at `/home/node/.propr-pi-goal-session` with `PROPR_PI_GOAL_SESSION_DIR` set. The entrypoint refuses a goal session directory inside the disposable home or the host Pi directory. The directory itself always stays owned by the worker, whatever its UID: nothing changes its owner, so a container killed with `SIGKILL` cannot leave it unusable. When the worker is not `node`, root opens it to `node` for the run through the group bits only (mode `0770`, through a descriptor opened before the run), never the other bits, so during the run nobody but its owner and its group can traverse it. When the directory's group is not one of `node`'s groups (a worker running as `1001:1001`, unlike `1001:1000`), root first sets it to `node`'s primary group. After Pi exits, including after a stop, root returns the directory to `0700` and to its original group. A run killed before that leaves the directory at `0770` with `node`'s group, and the worker restores it to `0700` at the next boundary before it lists or deletes anything. Pi keeps the task's normal umask in goal runs, so files and directories it creates in the worktree stay readable by a worker with another UID. `node` makes the session files owner-only (`0600`) after each run and again before the next one. The worker can list the saved sessions and delete them with the goal; the session files are owned by `node` (mode `0600`), so the worker never reads them. A store the worker cannot access fails with a permission error that names the directory. Pi runs with `--session-dir` on that directory and either `--session-id <id>` (a new goal session under the ID ProPR assigned) or `--session <file>` (the exact saved file of a resumed goal). The worker checks that the saved file exists before resuming, because Pi otherwise starts an empty session at a missing path. Deleting the goal removes the directory.
+
+#### Refresh Write-Back Rules
+
+After the run, `scripts/pi-credentials.py` writes OAuth token refreshes from the disposable `auth.json` back to the host `auth.json`:
+
+- Only the refresh fields of OAuth entries (`"type": "oauth"`) the host already had are written: `access`, `refresh` and `expires` (a string, a string and a finite number), plus the fields a provider's refresh re-derives when the host entry has them (`accountId`, `scopes`, `scope`). They are merged into the current host entry; every other change the task made to `auth.json`, such as another field of the entry, a new entry or an API key, stays in the disposable copy. An entry whose refresh fields are missing or mistyped is not written, API-key entries are never rewritten, and nothing is written when no refresh field changed.
+- Each provider entry is a compare-and-swap: it is written only while the host entry still equals what was imported, so a host login, logout or refresh during the run wins.
+- A login made inside a run is never written back, because it is not a refresh of an imported entry. Use a managed login or `pi auth login` on the host instead.
+- The write is atomic, under Pi's own `auth.json.lock` (the proper-lockfile lock Pi takes, stale after 30 seconds), through an owner-only temporary file. The replacement keeps the original file's UID, GID, and mode.
+- Waiting for the lock is bounded at 30 seconds, including a stale lock that cannot be removed (for example a non-empty lock directory). After that the write-back is skipped with a warning, the lock is left as it is, and the entrypoint exits with the task's status; the host keeps its previous login.
+- `auth.json` is imported only as a JSON object of at most 1 MiB, the bound the write-back reads it with. A larger or invalid file is skipped with a warning that names the fix, so Pi never runs on a login whose refresh could not be saved; the run relies on provider API keys, if any.
+- A symlinked `auth.json` is neither imported nor written back, wherever it points; the entrypoint logs a warning and the run relies on provider API keys, if any. Keep `auth.json` a regular file in the Pi directory.
+- The sync also runs when the container is stopped mid-run: the entrypoint forwards `SIGTERM`, `SIGINT` and `SIGHUP` to Pi, waits for it to exit, and then syncs before exiting with Pi's status.
+
+#### Managed Login
+
+A managed login (Settings → Agents, or `propr agent login`) runs `pi auth login <provider> --no-browser` in a login container, or `pi auth login <provider> --api-key` to save an API key. `--no-browser` uses the provider's headless flow: a device code, a code to paste back, or the final redirect URL pasted into the terminal. The container sets `PROPR_PI_LOGIN=1`, which makes the entrypoint point `PI_CODING_AGENT_DIR` straight at the mounted credential directory instead of a disposable copy, so Pi writes `<agent-dir>/auth.json` directly. ProPR-managed directories (`PROPR_MANAGED_CREDENTIALS=1`) are chowned to `node` first. An existing host directory is never chowned and must already be writable by UID 1000. The provider defaults to the provider of the agent's default model.
+
+#### Health Check
+
+The agent health check runs `pi auth check --provider <provider> --json --no-refresh` in the agent image with no network and a read-only mount of the credential directory, with the agent's provider API keys in its environment. The provider is taken from the health-check model. `propr check agents` runs the same check on the host and in the image for the provider of the configured Pi agent's default model (read from the running stack), or for `--provider <provider>`, which also covers a standalone credential directory; without either it checks the default login provider. Exit codes 0, 1 and 2 mean `ready`, `not_ready` and `invalid`. `not_ready` and `invalid` are reported as sign-in required with Pi's reason (for example `credentials_not_configured`). `--no-refresh` means the check never refreshes or rewrites OAuth tokens.

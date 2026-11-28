@@ -17,6 +17,8 @@ interface ModelSelectorProps {
   supportedModels: string[];
   defaultModel?: string;
   availableModelIds?: string[];
+  /** Per-model badges: a context window the catalog lacks, or a notice such as `needs login`. */
+  modelDetails?: Record<string, { contextWindow?: string; notice?: string }>;
   modelCustomLabels?: Record<string, string>;
   modelReasoningLevels?: Record<string, ReasoningLevel>;
   errors: Record<string, string>;
@@ -29,7 +31,7 @@ interface ModelSelectorProps {
 }
 
 const ModelSelector: React.FC<ModelSelectorProps> = ({
-  agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], modelCustomLabels, modelReasoningLevels,
+  agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], modelDetails, modelCustomLabels, modelReasoningLevels,
   errors, onModelToggle, onDefaultModelChange, onSelectAll, onDeselectAll, onCustomLabelChange,
   onReasoningLevelChange
 }) => {
@@ -83,9 +85,17 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-medium text-gray-900">{model.name}</span>
-                  {model.contextWindow && (
+                  {(model.contextWindow || modelDetails?.[model.id]?.contextWindow) && (
                     <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 text-[10px] rounded font-medium">
-                      {model.contextWindow}
+                      {model.contextWindow || modelDetails?.[model.id]?.contextWindow}
+                    </span>
+                  )}
+                  {modelDetails?.[model.id]?.notice && (
+                    <span
+                      className="px-1.5 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 text-[10px] rounded font-medium"
+                      title="The agent has no credentials for this model's provider. Log in or add the provider's API key."
+                    >
+                      {modelDetails[model.id].notice}
                     </span>
                   )}
                 </div>

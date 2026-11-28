@@ -63,7 +63,8 @@ function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
         conversationLog: response.conversationLog as ClaudeResult['conversationLog'],
         error: response.error,
         tokenUsage: response.tokenUsage,
-        computeUsage: response.computeUsage
+        computeUsage: response.computeUsage,
+        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
     };
 }
 

@@ -29,7 +29,8 @@ export function toClaudeResult(response: AgentExecutionResult): ClaudeResult {
     error: response.error,
     terminationReason: response.terminationReason,
     tokenUsage: response.tokenUsage,
-    computeUsage: response.computeUsage
+    computeUsage: response.computeUsage,
+    ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
   };
 }
 
@@ -67,6 +68,7 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
     ...(result.commitSubject && { commitSubject: result.commitSubject }),
     conversationLog: result.conversationLog,
     tokenUsage: result.tokenUsage,
+    ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
     usageMetrics: result.usageMetrics,
     ...(result.computeUsage && { computeUsage: result.computeUsage })
   };
