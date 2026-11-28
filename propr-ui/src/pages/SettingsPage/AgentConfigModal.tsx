@@ -19,6 +19,7 @@ import {
   formDataForNewAgentCredentialSetup,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
+  showsPastedCredentials, storedCredentialAgentId,
   updateModelReasoningLevel,
   validateAgentFormData,
   type AgentFormData,
@@ -246,8 +247,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       ? formData
       : formDataForNewAgentCredentialSetup(formData, credentialSetup, envVarsForCredentialSetup(formData, credentialSetup)));
 
-    const credential = pendingCredential?.value.trim() && supportsPastedAgentCredentials(formData.type)
-      && (isEditing || credentialSetup === 'paste')
+    const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
       ? pendingCredential
       : undefined;
     onSave(agentToSave, {
@@ -366,10 +366,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             }}
           />
 
-          {supportsPastedAgentCredentials(formData.type) && (isEditing || credentialSetup === 'paste') && (
+          {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
             <AgentPastedCredentials
               type={formData.type}
-              agentId={isEditing && agent?.type === formData.type ? agent.id : undefined}
+              agentId={storedCredentialAgentId(agent, formData.type)}
               value={pendingCredential}
               onChange={next => {
                 setPendingCredential(next);

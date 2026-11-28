@@ -244,23 +244,16 @@ export class AgentLoginSessionManager {
 
   write(sessionId: string, owner: string, input: string): AgentLoginSessionSnapshot {
     const session = this.requireSession(sessionId, owner);
-    if (session.status === 'running' && session.remote) {
-      if (!input || input.length > MAX_INPUT_LENGTH) {
-        throw new AgentLoginInputError(`Input must contain between 1 and ${MAX_INPUT_LENGTH} characters`);
-      }
-      session.remote.write(input).catch(error => this.appendOutput(session, `${(error as Error).message}\n`));
-      const timestamp = this.now();
-      this.touch(session, timestamp);
-      this.scheduleTimeout(session, timestamp);
-      return this.snapshot(session);
-    }
-    if (session.status !== 'running' || !session.process?.stdin.writable) {
+    // A remote login takes input through its runtime; a local one through the container's stdin.
+    const remote = session.status === 'running' ? session.remote : undefined;
+    if (!remote && (session.status !== 'running' || !session.process?.stdin.writable)) {
       throw new AgentLoginInputError('Agent login session is not accepting input');
     }
     if (!input || input.length > MAX_INPUT_LENGTH) {
       throw new AgentLoginInputError(`Input must contain between 1 and ${MAX_INPUT_LENGTH} characters`);
     }
-    session.process.stdin.write(input);
+    if (remote) remote.write(input).catch(error => this.appendOutput(session, `${(error as Error).message}\n`));
+    else session.process?.stdin.write(input);
     const timestamp = this.now();
     this.touch(session, timestamp);
     this.scheduleTimeout(session, timestamp);
