@@ -3,6 +3,7 @@ import {
   filterAntigravityAnalysisEvents,
   getAntigravityAnalysisText,
   parseAntigravityJsonl,
+  parsePiConversationLog,
   parseVibeConversationLog,
   splitAntigravityInvocations,
   type AntigravityOutputEvent,
@@ -106,7 +107,31 @@ export function parseAntigravityOutputToConversationResult(output: string): Conv
 }
 
 export function parseVibeOutputToConversationResult(output: string): ConversationResult | null {
-  const conversationLog = parseVibeConversationLog(output);
+  return claudeShapedLogToConversationResult(parseVibeConversationLog(output));
+}
+
+/**
+ * Pi `--mode json` output (tasks stream it as it runs). The core parser
+ * already names MCP tools `<server>/<tool>` and lists the calls a `codemode`
+ * script makes as their own tool events. Its `thinking` items are shown as
+ * internal reasoning, the marker the live view gives Pi thinking blocks.
+ */
+export function parsePiOutputToConversationResult(output: string): ConversationResult | null {
+  const conversationLog = parsePiConversationLog(output).map(entry => entry.type !== 'assistant' ? entry : {
+    ...entry,
+    message: {
+      ...entry.message,
+      content: entry.message.content.map(item => (item.type === 'thinking'
+        ? { type: 'text' as const, text: item.thinking ?? '', internalReasoning: true }
+        : item)),
+    },
+  });
+  return claudeShapedLogToConversationResult(conversationLog);
+}
+
+type ClaudeShapedLogEntry = { type: string; timestamp: string; message: { content: unknown; usage?: { input_tokens?: number; output_tokens?: number } } };
+
+function claudeShapedLogToConversationResult(conversationLog: ClaudeShapedLogEntry[]): ConversationResult | null {
   if (!conversationLog.length) return null;
 
   const events: Array<Record<string, unknown>> = [];

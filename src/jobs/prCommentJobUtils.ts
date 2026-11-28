@@ -49,7 +49,8 @@ export function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
         terminationReason: response.terminationReason,
         tokenUsage: response.tokenUsage,
         usageMetrics: response.usageMetrics ?? undefined,
-        computeUsage: response.computeUsage
+        computeUsage: response.computeUsage,
+        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
     };
 }
 

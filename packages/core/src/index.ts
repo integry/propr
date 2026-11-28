@@ -93,7 +93,7 @@ export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection
 export { resolveConfiguredModel } from './config/configuredModel.js';
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
-export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
+export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
@@ -139,6 +139,12 @@ export {
     createWorker,
     shutdownQueue
 } from './queue/taskQueue.js';
+export {
+    decideIssueDiskPressure,
+    issueDiskPressureMaxWaitMs,
+    ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,
+    type IssueDiskPressureWaitData,
+} from './queue/issueDiskPressureDeferral.js';
 export type {
     IssueJobData,
     AgentCapacityDeferralData,
@@ -524,6 +530,7 @@ export { OpenCodeAgent } from './agents/impl/OpenCodeAgent.js';
 export { buildOpenCodeDockerArgs, buildOpenCodePrompt, hasOpenCodeTokenUsage, isOpenCodeJsonlEvent, normalizeOpenCodeCliModelName, normalizeOpenCodeUsage, parseOpenCodeJsonl, parseOpenCodeStreamOutput, toOpenCodeExternalModelId, toProprOpenCodeExternalModelId, toProprOpenCodeModelId } from './agents/impl/openCodeUtils.js';
 export { shortHash, buildDynamicLlmLabel, buildAgentModelLlmLabel, MAX_GITHUB_LABEL_LENGTH } from '@propr/shared';
 export { normalizeOpenCodeTimestamp } from './agents/impl/openCodeTimestamp.js';
+export { OPENCODE_CODE_MODE_TOOL, openCodeCodeModeToolCalls, openCodeCodeModeToolDisplay, type OpenCodeCodeModeToolCall } from './agents/impl/openCodeCodeMode.js';
 export { toAntigravityCliModelId } from './agents/impl/antigravityModelIds.js';
 
 export {
@@ -563,9 +570,17 @@ export {
 } from './services/agentTankBundledRunner.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
+export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
+export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
+export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';
+export { buildPiModelDiscoveryDockerArgs, buildPiDiscoveredModelInfo, registerPiDiscoveredModels, runPiModelDiscovery, PI_NO_WRITE_BACK_ENV } from './agents/impl/utils/piModelDiscovery.js';
+export { buildPiExecutionResult } from './agents/impl/utils/piExecutionResult.js';
+export { readablePiToolName } from './agents/impl/utils/piOutputParser.js';
+export { toPiCliModel, toProprPiModelId, isPiModelId } from './agents/impl/piModelIds.js';
 export type {
     Agent,
     AgentConfig,
+    AgentCredentialCheckResult,
     AgentTaskOptions,
     AgentExtensionRequest,
     AgentToolPolicy,
@@ -581,6 +596,9 @@ export { CONTAINER_CONFIG_PATHS } from './agents/types.js';
 export {
     claudeToolPolicyArgs,
     codexToolPolicyArgs,
+    mcpLaunchBuilder,
+    MCP_LAUNCH_BUILDERS,
+    type McpLaunchBuilder,
     promptOnlyToolPolicyNotice,
     withPromptOnlyToolPolicy,
     PROPR_MCP_SERVER_NAME,
@@ -751,7 +769,10 @@ export {
 
 export { GeneratedPayloadStorage, generatedPayloadStorage, GENERATED_PAYLOADS } from './storage/generatedPayloads.js';
 export { generateManagedDependencies } from './storage/managedDependencies.js';
-export { WorktreeDiskPressureError, isWorktreeDiskPressureError } from './storage/lifecycle.js';
+export {
+    WorktreeDiskPressureError, isWorktreeDiskPressureError, worktreeDiskPressureDetails, worktreeDiskPressureLogFields,
+    worktreeDiskPressureMeasurementOf, formatWorktreeDiskPressure, type WorktreeDiskPressureMeasurement,
+} from './storage/lifecycle.js';
 
 export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';

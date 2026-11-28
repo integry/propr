@@ -9,6 +9,8 @@ import { callWorkflow } from './adapter.js';
 import { McpError } from './config.js';
 import { type McpTool, type ToolDeps, mutationShape, repositorySchema, idSchema, ok, workflow } from './tools.js';
 import { addTriggerAccessTools } from './toolsTriggerAccess.js';
+import { getPiModelDiscovery } from '../routes/piModelDiscoveryRoutes.js';
+import { PiModelDiscoveryError } from '../services/piModelDiscovery.js';
 
 const configurationId = z.string().min(1).max(256);
 const agentPatch = {
@@ -35,14 +37,26 @@ function loadAgentCredentialStates(agents: Awaited<ReturnType<typeof loadAgents>
 export function addConfigurationTools(tools: McpTool[], deps: ToolDeps, config: ReturnType<typeof createConfigRoutes>): void {
   addTriggerAccessTools(tools, config);
   tools.push({ name: 'get_agent_configuration', description: 'Read all direct and synthetic agent configurations and actual built-in model defaults. cliVersionStates reports, per enabled agent, the configured CLI version (cliVersionResolved) next to the version runs use right now and whether the new image is ready, still being prepared by the worker, or failed. credentialStates lists enabled agents that are not ready because their credentials cannot work in the agent container, with an actionable reason (for example an Antigravity login kept in the OS keyring). Credential paths/environment variables are excluded.', scope: 'manage', permission: 'instance.manage_agents', readOnly: true, schema: z.object({}).strict(), run: async () => { const agents = await loadAgents(); return ok({ agents: agents.map(safeAgent), cliVersionStates: await loadAgentCliVersionStates(AgentRegistry.getInstance(), agents, true), credentialStates: loadAgentCredentialStates(agents), syntheticAgents: await loadSyntheticAgents(), types: AGENT_TYPES, defaults: Object.fromEntries(Object.entries(AGENT_DEFAULTS).map(([type, value]) => [type, { models: value.defaultModels, alias: value.defaultAlias, cliVersion: value.defaultCliVersion }])), reasoningLevels: REASONING_LEVELS }); } });
+  tools.push({ name: 'discover_agent_models', description: 'List the models a Pi agent can actually use with its own credentials (pi --list-models, read-only: no token refresh or write-back), grouped data per model: provider, model, ProPR id (pi-<provider>/<model>), name, context window, max output, thinking, images and GitHub label. catalog marks ProPR catalog models whose provider has no credentials (credentialed: false, needs login). Results are cached per agent and credential state for a few minutes; refresh: true asks Pi again. Add a model with update_agent_configuration (supportedModels).', scope: 'manage', permission: 'instance.manage_agents', readOnly: true,
+    schema: z.object({ agentId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/), refresh: z.boolean().default(false) }).strict(), run: async ({ args }) => {
+      try {
+        const result = await getPiModelDiscovery()(args.agentId, { refresh: args.refresh });
+        if (!result) throw new McpError('NOT_FOUND', 'Agent not found.', 404);
+        return ok(result);
+      } catch (error) {
+        if (error instanceof PiModelDiscoveryError) throw error.status === 400 ? new McpError('INVALID_INPUT', error.message, 400) : new McpError('MODEL_DISCOVERY_UNAVAILABLE', error.message, error.status, { retryable: true });
+        throw error;
+      }
+    } });
   for (const action of ['create', 'update', 'remove'] as const) tools.push({ name: `${action}_agent_configuration`, description: `${action} a direct agent through the existing validated configuration workflow. Creation uses managed credential storage; provider login requires secure browser setup.${action === 'update' ? ' A CLI version change takes effect only after the worker prepares the new agent image (often several minutes); until then runs keep the previous version. cliVersionState and warnings report that; poll get_agent_configuration for readiness.' : ''}`, scope: 'manage', permission: 'instance.manage_agents',
     schema: z.object({ ...mutationShape, agentId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/), ...(action === 'create' ? { type: z.enum(AGENT_TYPES), alias: z.string().regex(/^[a-z0-9-]{1,63}$/), supportedModels: z.array(idSchema).min(1).max(100), defaultModel: idSchema, enabled: z.literal(false).default(false) } : action === 'update' ? agentPatch : {}) }).strict(), run: async ({ principal, args }) => {
       const agents = await loadAgents();
       const previous = agents.find(agent => agent.id === args.agentId);
       if ((action === 'create') === !!previous) throw new McpError('PRECONDITION_FAILED', 'Agent already exists or no longer exists.', 409);
       const patch = Object.fromEntries(Object.keys(agentPatch).filter(key => args[key] !== undefined).map(key => [key, args[key]]));
-      const created = { id: args.agentId, type: args.type, ...patch, configPath: isAgentLoginSupported(args.type) ? getManagedAgentConfigPath(args.agentId, args.type) : '~/.vibe', dockerImage: '' };
-      const updated = action === 'create' ? [...agents, created] : action === 'remove' ? agents.filter(agent => agent.id !== args.agentId) : agents.map(agent => agent.id === args.agentId ? { ...agent, ...patch } : agent);
+      // Only create has a type; update/remove must not resolve a default path.
+      const created = () => ({ id: args.agentId, type: args.type, ...patch, configPath: isAgentLoginSupported(args.type) ? getManagedAgentConfigPath(args.agentId, args.type) : AGENT_DEFAULTS[args.type as keyof typeof AGENT_DEFAULTS].configPath, dockerImage: '' });
+      const updated = action === 'create' ? [...agents, created()] : action === 'remove' ? agents.filter(agent => agent.id !== args.agentId) : agents.map(agent => agent.id === args.agentId ? { ...agent, ...patch } : agent);
       const response = await callWorkflow(config.postAgents, principal, { body: { agents: updated, expectedRevision: configRevision(agents) } });
       const data = response.data as { warnings?: unknown; cliVersionStates?: Array<{ agentId: string }> };
       const cliVersionState = data.cliVersionStates?.find(state => state.agentId === args.agentId);
