@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 329
+    total: 331
     documented: 91
-    undocumented: 238
+    undocumented: 240
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -1388,6 +1388,70 @@ paths:
     post:
       operationId: postApiAgentsAgentIdBuildImage
       summary: POST /api/agents/{agentId}/build-image
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/discovered-models:
+    get:
+      operationId: getApiAgentsAgentIdDiscoveredModels
+      summary: GET /api/agents/{agentId}/discovered-models
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/discovered-models/refresh:
+    post:
+      operationId: postApiAgentsAgentIdDiscoveredModelsRefresh
+      summary: POST /api/agents/{agentId}/discovered-models/refresh
       description: |-
         This route is registered but not documented yet.
 

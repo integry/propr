@@ -82,6 +82,8 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'get', path: '/mcp/artifacts/:id', auth: 'browserSession', source: 'mcp/browser.ts' },
 
   { method: 'post', path: '/api/agents/:agentId/health', auth: 'member', permission: 'instance.manage_agents', source: 'routes/agentRoutes.ts' },
+  { method: 'get', path: '/api/agents/:agentId/discovered-models', auth: 'member', permission: 'instance.manage_agents', source: 'routes/piModelDiscoveryRoutes.ts' },
+  { method: 'post', path: '/api/agents/:agentId/discovered-models/refresh', auth: 'member', permission: 'instance.manage_agents', source: 'routes/piModelDiscoveryRoutes.ts' },
   { method: 'get', path: '/api/agents/opencode/models', auth: 'member', permission: 'instance.manage_agents', source: 'routes/agentRoutes.ts' },
   { method: 'post', path: '/api/agents/chat', auth: 'member', source: 'routes/agentRoutes.ts' },
 ];

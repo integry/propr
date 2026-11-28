@@ -496,8 +496,13 @@ pi_node_path="$POST_TASK_PATH"
 cd /
 
 # Signals arriving during the sync are deferred until it finishes, so the
-# write-back completes once before the container exits.
-if [ -n "$pi_seeded_auth" ]; then
+# write-back completes once before the container exits. Read-only runs (model
+# discovery, PROPR_PI_NO_WRITE_BACK=1, set by ProPR on the docker command line)
+# mount the host Pi dir read-only and never write back, whatever Pi changed in
+# its disposable copy.
+if [ "${PROPR_PI_NO_WRITE_BACK:-}" = "1" ]; then
+    :
+elif [ -n "$pi_seeded_auth" ]; then
     # Node reads the disposable auth.json (O_NOFOLLOW, size-limited, JSON) so
     # root never follows a path through the task's directories. The root
     # writer validates both records and writes only into the pinned source dir.
