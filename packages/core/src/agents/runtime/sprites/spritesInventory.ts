@@ -13,6 +13,7 @@ import { logSpriteLeaseExpiry, readSpriteLeaseHolder, spriteLeaseExpiredError, S
 type Provider = Pick<SpritesClient, 'listAllSprites' | 'getSprite' | 'deleteSprite'>;
 export type SpritePoolRedis = Pick<Redis, 'eval' | 'set' | 'get' | 'hsetnx' | 'hget' | 'hset' | 'hgetall'>;
 type Phase = 'idle' | 'inUse' | 'provisioning';
+type SpriteCreateFence = { retryAt: number };
 // Longer than the SDK's two-minute create request. A crash during create must
 // not immediately turn a transient 404 into another worker's free slot.
 const leaseMs = 3 * 60_000;
@@ -36,29 +37,34 @@ if generation and (redis.call('HEXISTS', meta, 'firstInstall') == 1 or ${sizeMat
 local now = ${redisSeconds}
 local untilTime = tonumber(redis.call('HGET', meta, 'recoverAfter'))
 if not untilTime or not generation then
-    redis.call('HSET', meta, 'generation', ARGV[1], 'recoverAfter', now + tonumber(ARGV[2]))
+    untilTime = now + tonumber(ARGV[2])
+    redis.call('HSET', meta, 'generation', ARGV[1], 'recoverAfter', untilTime)
     redis.call('HDEL', meta, 'size')
-    return false
 end
-if now < untilTime then return false end
+if now < untilTime then return untilTime end
 return {generation, now}`;
 // A busy healthy pool can still inspect individual machines under their leases.
 // Publishing preserves legacy phases and uses the create fields to recover
 // outstanding reservations even if the runners hash alone was evicted.
 const publish = `local meta, runners = KEYS[1], KEYS[2]
+local fence = tonumber(redis.call('HGET', meta, 'recoverAfter'))
 if redis.call('HGET', meta, 'generation') ~= ARGV[1] then
     if ${sizeMatches} then return -1 end
+    if fence and fence > ${redisSeconds} then return fence end
     return 0
 end
 if redis.call('HDEL', meta, 'firstInstall') == 1 then
     if ARGV[4] == '1' then
-        redis.call('HSET', meta, 'recoverAfter', ${redisSeconds} + ${recoverySeconds})
-        return 0
+        local retryAt = ${redisSeconds} + ${recoverySeconds}
+        redis.call('HSET', meta, 'recoverAfter', retryAt)
+        return retryAt
     end
 else
-    local fence = tonumber(redis.call('HGET', meta, 'recoverAfter'))
     if fence then
-        if tonumber(ARGV[2]) < fence then return 0 end
+        if tonumber(ARGV[2]) < fence then
+            if fence > ${redisSeconds} then return fence end
+            return 0
+        end
     elseif not (${sizeMatches}) then return 0 end
 end
 for i = 5, #ARGV do redis.call('HSETNX', runners, ARGV[i], 'orphan') end
@@ -278,16 +284,18 @@ export class SpriteInventory {
     private async snapshot() {
         const { key, cap, marker } = this.config;
         const start = await this.redis.eval(beginSnapshot, 3, key, this.runners, key + ':deployment', randomUUID(), recoverySeconds, marker);
+        if (typeof start === 'number') return { retryAt: start * 1000 };
         if (!Array.isArray(start)) return;
         const [generation, listedAt] = start as [string, number];
         const listed = await this.provider.listAllSprites(this.prefix);
         const present = new Set(listed.map(sprite => sprite.name).filter(name => this.matches(name)));
         const hasPrefix = listed.some(sprite => sprite.name.startsWith(this.prefix));
         const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, ...present);
-        if (result !== 0) return { listedAt, present };
+        if (result === 1 || result === -1) return { listedAt, present };
+        if (typeof result === 'number' && result > 1) return { retryAt: result * 1000 };
     }
 
-    async reserve(name: string, speculative = false) {
+    async reserve(name: string, speculative = false): Promise<boolean | SpriteCreateFence> {
         try {
             return await withRetry(async () => {
                 let sent = performance.now();
@@ -295,6 +303,7 @@ export class SpriteInventory {
                 if (result === -1) {
                     const snapshot = await this.snapshot();
                     if (!snapshot) return false;
+                    if (snapshot.retryAt !== undefined) return snapshot;
                     sent = performance.now();
                     result = await this.admission(name, speculative);
                 }
@@ -415,7 +424,7 @@ export class SpriteInventory {
 
     private async reconcile() {
         const listing = await withRetry(() => this.snapshot(), retryOptions, 'list Sprite inventory');
-        if (!listing) return;
+        if (!listing?.present) return;
         const tracked = await this.redis.hgetall(this.runners);
         // Confirm absent slots first. A paginated listing can miss a concurrently created machine.
         for (const [name, phase] of Object.entries(tracked)) {

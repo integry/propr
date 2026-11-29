@@ -160,14 +160,15 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             const validated = validateSpriteRun(launch, envDefaults);
             const ready = await startupStep(signal, () => pool);
             const { sprite, prepared, checkedOutAt, queueMs, provisioningMs, restoreMs, packageInstallMs, packageServerInstallMs } = await startupStep(signal, async () => {
-                const acquired = await ready.acquire(signal, () => {
-                    diagnostics.push('Waiting for a Sprite');
-                    announce('Waiting for a Sprite');
-                    logger.info({ taskId: options.taskId, run: spec.name }, 'Waiting for a Sprite');
-                }, extension?.packageInstall);
+                let waitIndex = -1;
+                const acquired = await ready.acquire(signal, { onWaiting(message) {
+                    if (waitIndex < 0) waitIndex = diagnostics.length;
+                    diagnostics[waitIndex] = message;
+                    announce(message);
+                    logger.info({ taskId: options.taskId, run: spec.name }, message);
+                } }, extension?.packageInstall);
                 const checkedOutAt = Date.now();
                 if (acquired.lease) signal = AbortSignal.any([signal, acquired.lease]);
-                const waitIndex = diagnostics.indexOf('Waiting for a Sprite');
                 if (waitIndex >= 0) diagnostics.splice(waitIndex, 1);
                 let prepared: ReturnType<typeof prepareSpriteRun> | undefined;
                 try {

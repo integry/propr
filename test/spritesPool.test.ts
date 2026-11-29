@@ -257,7 +257,7 @@ test('an open inventory rebuilds lost Redis state before admitting another machi
     assert.ok(await inventory.phase(name, 'inUse'));
     assert.equal((await status()).inUse, 1);
     await redis.flushdb();
-    assert.equal(await inventory.reserve(next), false);
+    assert.deepEqual(await inventory.reserve(next), { retryAt: Number(await redis.hget(key, 'recoverAfter')) * 1000 });
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
     assert.equal(await inventory.reserve(next), false);
     assert.equal((await status()).awaitingCleanup, 1);
@@ -306,10 +306,12 @@ for (const loss of ['flush', 'flush on re-install', 'runners and lease', 'lease'
         await second.sweep();
         assert.equal(second.prefix, firstInventory.prefix);
         const next = second.prefix + randomUUID();
-        assert.equal(await second.reserve(next), false);
-        assert.equal(await second.reserve(next, true), false);
         const deadline = loss === 'lease' ? 'create:' + name : 'recoverAfter';
-        assert.ok(Number(await redis.hget(key, deadline)) * 1000 >= Date.now() + 120_000);
+        const retryAt = Number(await redis.hget(key, deadline)) * 1000;
+        const blocked = loss === 'lease' ? false : { retryAt };
+        assert.ok(retryAt >= Date.now() + 120_000);
+        assert.deepEqual(await second.reserve(next), blocked);
+        assert.deepEqual(await second.reserve(next, true), blocked);
         const failed = assert.rejects(checkout);
         // Cancel the original checkout before its uninterruptible request materializes.
         const closing = first.close();
@@ -345,7 +347,8 @@ for (const activity of ['reserve', 'heartbeat'] as const) {
         if (activity === 'reserve') {
             // Isolate restoration from the snapshot fallback.
             const list = t.mock.method(provider, 'listAllSprites', async () => { throw new Error('Unexpected listing'); });
-            assert.equal(await first.reserve(first.prefix + randomUUID()), false);
+            assert.deepEqual(await first.reserve(first.prefix + randomUUID()),
+                { retryAt: Number(await redis.hget(spritePoolKey(), 'recoverAfter')) * 1000 });
             assert.equal(list.mock.callCount(), 0);
             list.mock.restore();
         } else {
@@ -366,7 +369,8 @@ for (const activity of ['reserve', 'heartbeat'] as const) {
         t.after(() => second.close());
         await second.sweep();
         assert.equal(second.prefix, first.prefix);
-        assert.equal(await second.reserve(second.prefix + randomUUID()), false);
+        assert.deepEqual(await second.reserve(second.prefix + randomUUID()),
+            { retryAt: Number(await redis.hget(spritePoolKey(), 'recoverAfter')) * 1000 });
         await first.finish(name, 'abandon');
     });
 }
@@ -403,10 +407,12 @@ test('a delayed holder cannot dispatch a create after its original send budget',
     assert.deepEqual(provider.created, []);
 });
 
-test('a listing started before Redis loss cannot publish stale capacity', async () => {
+test('a listing started before Redis loss cannot publish stale capacity', async t => {
     const { open, provider, redis } = fixture();
     const inventory = await open();
     await redis.hdel(spritePoolKey(), 'size'); // Force recovery to take a snapshot.
+    await inventory.sweep();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
     const list = provider.listAllSprites.bind(provider);
     let first = true;
     provider.listAllSprites = async () => {
@@ -419,6 +425,8 @@ test('a listing started before Redis loss cannot publish stale capacity', async 
         return listed;
     };
     assert.equal(await inventory.reserve(inventory.prefix + randomUUID()), false);
+    assert.equal(first, false);
+    assert.equal(await redis.hget(spritePoolKey(), 'size'), null);
 });
 
 test('a legacy deployment retains its marker and reservations across migration and Redis loss', async t => {
@@ -441,7 +449,8 @@ test('a legacy deployment retains its marker and reservations across migration a
     await redis.flushdb();
     const after = await open();
     assert.equal(after.prefix, before.prefix);
-    assert.equal(await after.reserve(after.prefix + randomUUID()), false);
+    assert.deepEqual(await after.reserve(after.prefix + randomUUID()),
+        { retryAt: Number(await redis.hget(key, 'recoverAfter')) * 1000 });
     sprite.createdAt = new Date(1);
     t.mock.timers.tick(175_000);
     await after.sweep();
@@ -660,6 +669,33 @@ test('capacity deadline uses configured minutes and never sends a create', async
     await pool.close();
 });
 
+test('a Redis reset holds every slot and reports the recovery deadline when checkout times out', async t => {
+    const { start, provider, redis } = fixture();
+    const inventory = await start({ PROPR_SPRITES_MAX: '2', PROPR_SPRITES_QUEUE_TIMEOUT: '1' });
+    await inventory.sweep();
+    const pool = new SpritePool(provider, inventory);
+    t.after(() => pool.close());
+    const now = Date.UTC(2026, 10, 29, 12);
+    t.mock.timers.enable({ apis: ['Date'], now });
+    await redis.flushall();
+    let performanceNow = performance.now();
+    t.mock.method(performance, 'now', () => performanceNow);
+    const messages: string[] = [];
+    await assert.rejects(pool.acquire(new AbortController().signal, { onWaiting(message) {
+        messages.push(message);
+        t.mock.timers.tick(60_001);
+        performanceNow += 60_001;
+    } }), { message: 'ProPR is waiting up to 111 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.' });
+    assert.deepEqual(messages, [
+        'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.',
+    ]);
+    assert.deepEqual(provider.created, []);
+    t.mock.timers.tick(111_000);
+    const slot = await pool.acquire(new AbortController().signal);
+    assert.equal(provider.created.length, 1);
+    await pool.discard(slot.sprite);
+});
+
 test('a pre-dispatch failure immediately frees the reservation', async t => {
     const { open, provider, status } = fixture();
     const inventory = await open();
@@ -733,8 +769,9 @@ test('a new marker file cannot bypass the flush fence when the provider still ha
     await second.sweep();
     assert.equal(second.prefix, first.prefix);
     const key = spritePoolKey(env.PROPR_INSTANCE_ID);
-    assert.ok(Number(await redis.hget(key, 'recoverAfter')) * 1000 > Date.now() + 170_000);
-    assert.equal(await second.reserve(second.prefix + randomUUID()), false);
+    const retryAt = Number(await redis.hget(key, 'recoverAfter')) * 1000;
+    assert.ok(retryAt > Date.now() + 170_000);
+    assert.deepEqual(await second.reserve(second.prefix + randomUUID()), { retryAt });
     t.mock.timers.tick(175_000);
     await second.sweep();
     assert.equal(await redis.hlen(key + ':runners'), 1);
