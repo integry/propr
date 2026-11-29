@@ -26,6 +26,14 @@ export function jwt(expMs: number, subject = 'user-1'): string {
     return `${base64url({ alg: 'RS256', typ: 'JWT' })}.${base64url({ sub: subject, exp: Math.floor(expMs / 1000) })}.c2lnbmF0dXJl`;
 }
 
+/** A JWT-shaped access token with this raw payload JSON (which JSON.stringify could not write, e.g. a 401-digit integer). */
+export function jwtWithPayload(payloadJson: string): string {
+    return `${base64url({ alg: 'RS256', typ: 'JWT' })}.${Buffer.from(payloadJson).toString('base64url')}.c2lnbmF0dXJl`;
+}
+
+/** A JWT whose exp is an integer too large for a float: valid JSON, well under the token size limit. */
+export const OVERSIZED_EXP_JWT = jwtWithPayload(`{"sub":"refreshed","exp":${'9'.repeat(401)}}`);
+
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -65,6 +73,14 @@ export function refreshCases(format: RefreshFormat, now = Date.now()): RefreshCa
             {
                 name: "a JWT whose exp contradicts the expiry",
                 entry: refreshedAt(later, { [access]: jwt(later + DAY, 'refreshed') }), rule: new RegExp(`the JWT exp of ${access} does not match ${expiry}`),
+            },
+            {
+                name: 'a JWT has an explicit null exp',
+                entry: refreshedAt(later, { [access]: jwtWithPayload('{"sub":"refreshed","exp":null}') }), rule: new RegExp(`the JWT exp of ${access} does not match ${expiry}`),
+            },
+            {
+                name: 'a JWT exp is an integer too large for a float',
+                entry: refreshedAt(later, { [access]: OVERSIZED_EXP_JWT }), rule: new RegExp(`the JWT exp of ${access} does not match ${expiry}`),
             },
         ],
     };

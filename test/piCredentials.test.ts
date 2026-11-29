@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EPOCH_MS_FORMAT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
+import { EPOCH_MS_FORMAT, OVERSIZED_EXP_JWT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
 
 // Realistic OAuth expiries: n hours after a point just ahead of now, so a
 // larger n is a later expiry and every one is in the future.
@@ -1321,6 +1321,21 @@ describe('pi-credentials.py refresh acceptance', () => {
             const result = run.trySync();
             assert.equal(result.status, 0, result.stderr);
             assert.equal(warnings(result.stderr).length, 1, result.stderr);
+            assert.deepEqual(run.readHost(), { ...host(), anthropic: refreshedAnthropic });
+        });
+    });
+
+    test('a JWT exp too large for a float is refused without aborting a genuine refresh of another provider', () => {
+        withRun(host(), run => {
+            run.seed();
+            const oversized = { ...cases.genuine, access: OVERSIZED_EXP_JWT };
+            run.writeRuntime({ ...host(), anthropic: refreshedAnthropic, 'openai-codex': { type: 'oauth', ...oversized, accountId: 'acct' } });
+            const result = run.trySync();
+            assert.equal(result.status, 0, result.stderr);
+            assert.doesNotMatch(result.stderr, /OverflowError|Traceback/);
+            const lines = warnings(result.stderr);
+            assert.equal(lines.length, 1, result.stderr);
+            assert.match(lines[0], /^Warning: not writing Pi OAuth credentials back for openai-codex: the JWT exp of access does not match expires/);
             assert.deepEqual(run.readHost(), { ...host(), anthropic: refreshedAnthropic });
         });
     });

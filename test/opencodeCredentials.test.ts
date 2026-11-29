@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EPOCH_MS_FORMAT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
+import { EPOCH_MS_FORMAT, OVERSIZED_EXP_JWT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
 
 // Realistic OAuth expiries: n hours after a point just ahead of now, so a
 // larger n is a later expiry and every one is in the future.
@@ -492,6 +492,28 @@ finally:
                 });
             });
         }
+
+        test('a JWT exp too large for a float is refused without aborting a genuine refresh of another integration', () => {
+            withDatabaseHost((sourceDb, runtimeDb) => {
+                const anthropicSeeded = oauthValue('token-1');
+                runSql(sourceDb, `INSERT INTO credential VALUES ('cred-anthropic', 'anthropic', 'Anthropic', '${anthropicSeeded}', NULL, 'oauth', 1, 1, 1)`);
+                setValue(sourceDb, 'cred-openai', seededValue);
+                runCredentials('seed', sourceDb, runtimeDb);
+                // Each row a refresh-shaped change; the malformed one sorts first.
+                const anthropicRefreshed = oauthValue('token-2');
+                setValue(runtimeDb, 'cred-anthropic', anthropicRefreshed);
+                setValue(runtimeDb, 'cred-openai', JSON.stringify({ ...JSON.parse(seededValue), ...cases.genuine, access: OVERSIZED_EXP_JWT }));
+                const result = syncCapturing(sourceDb, runtimeDb);
+                assert.strictEqual(result.status, 0, result.stderr);
+                assert.doesNotMatch(result.stderr, /OverflowError|Traceback/);
+                const lines = warnings(result.stderr);
+                assert.strictEqual(lines.length, 1, result.stderr);
+                assert.match(lines[0], /^Warning: not writing OpenCode OAuth credentials back for openai: the JWT exp of access does not match expires/);
+                assert.strictEqual(hostValueOf(sourceDb), seededValue, 'the malformed refresh is not written');
+                const anthropicHost = (querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-anthropic'") as [string][])[0][0];
+                assert.deepStrictEqual(JSON.parse(anthropicHost), JSON.parse(anthropicRefreshed), 'the other integration\'s refresh is written');
+            });
+        });
 
         for (const genuine of [true, false]) {
             test(`${genuine ? 'accepts a genuine-looking refresh into' : 'refuses a forged refresh of'} a 1.x host's auth.json`, () => {

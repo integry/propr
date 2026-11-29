@@ -16,8 +16,9 @@ A refreshed entry is accepted only when all of these hold:
 4. Every token field has the seeded type, at most MAX_TOKEN_CHARS characters
    and no whitespace or control characters. A JWT-shaped seeded access token
    (three base64url segments whose header and payload are JSON objects) must
-   stay JWT-shaped, and the payload's `exp`, when present, must match the new
-   expiry within JWT_EXP_TOLERANCE_SECONDS.
+   stay JWT-shaped, and the payload's `exp`, when present (even as null), must
+   be a finite number matching the new expiry within
+   JWT_EXP_TOLERANCE_SECONDS.
 
 (The host entry must also still equal the baseline: that compare-and-swap is
 done by each caller, under its own lock.)
@@ -60,10 +61,19 @@ RFC3339_PATTERN = re.compile(
     r"(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))"
 )
 BASE64URL_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+MISSING_EXP = object()
 
 
-def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+def finite_number(value):
+    """A JSON number as a finite float, else None. An integer too large for a
+    float (valid JSON of any length) is no number here, not an OverflowError."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def value_type(value):
@@ -98,7 +108,8 @@ def parse_rfc3339(value):
 def expiry_seconds(value, encoding):
     """The expiry in seconds since the epoch, or None when it is not of the encoding."""
     if encoding == EPOCH_MS:
-        return value / 1000 if is_number(value) else None
+        number = finite_number(value)
+        return None if number is None else number / 1000
     return parse_rfc3339(value)
 
 
@@ -178,8 +189,9 @@ def refusal(store_format, seeded, refreshed, now=None):
         payload = jwt_payload(refreshed[access])
         if payload is None:
             return f"{access} is no longer a JWT"
-        exp = payload.get("exp")
-        if exp is not None and not (is_number(exp) and abs(exp - new_expiry) <= JWT_EXP_TOLERANCE_SECONDS):
+        # A present exp (even null) must be a number matching the new expiry.
+        exp = finite_number(payload["exp"]) if "exp" in payload else MISSING_EXP
+        if exp is not MISSING_EXP and (exp is None or abs(exp - new_expiry) > JWT_EXP_TOLERANCE_SECONDS):
             return f"the JWT exp of {access} does not match {expiry}"
     return None
 
