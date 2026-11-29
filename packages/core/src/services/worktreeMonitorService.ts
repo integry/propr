@@ -191,18 +191,16 @@ async function parseStatLine(line: string, statusOutput: string, git: SimpleGit)
 /**
  * Get the current file changes from a git worktree
  * Uses git diff --stat and git diff to get change information
- * Supply the task's starting commit for a final scan after commit and push.
+ * Supply the task's starting commit to include changes even after commit and push.
  */
 export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string): Promise<FileChange[]> {
     const logOnce = (condition: string, log: () => void) => logOncePerTaskWorktree(taskId, worktreePath, condition, log);
     try {
         const git: SimpleGit = simpleGit({ baseDir: worktreePath });
         if (comparisonRef) {
-            // Final scans must include committed changes even when unrelated
-            // untracked files remain. Compare the working tree with the task
-            // base to include any remaining tracked edits as well.
-            const base = (await git.raw(['merge-base', comparisonRef, 'HEAD'])).trim();
-            return parseCommitDiffOutput(await git.diff([base]));
+            // The same starting point covers both commits and tracked edits
+            // while the task is running and after post-processing pushes.
+            return parseCommitDiffOutput(await git.diff([comparisonRef, '--']));
         }
         const statusOutput = await getGitStatusOutput(git);
         if (!statusOutput) {
@@ -214,15 +212,16 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
                 comparisonBranch = (await git.revparse(['--abbrev-ref', '@{upstream}'])).trim();
             } catch {
                 // A clean checkout of a single-commit or shallow clone has no
-                // HEAD~1 (Sprites runs keep the local worktree clean while the
+                // parent (Sprites runs keep the local worktree clean while the
                 // agent works remotely). Nothing is committed on top of the
                 // base yet, so there are no changes to show.
-                if (!await hasParentCommit(git)) {
+                const parent = await resolveParentCommit(git);
+                if (!parent) {
                     logOnce('no-parent', () => logger.info({ worktreePath },
                         'Worktree HEAD has no parent commit (root or shallow clone); no committed changes to show'));
                     return [];
                 }
-                comparisonBranch = 'HEAD~1';
+                comparisonBranch = parent;
             }
             return parseCommitDiffOutput(await git.diff([`${comparisonBranch}...HEAD`]));
         }
@@ -249,12 +248,12 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
     }
 }
 
-async function hasParentCommit(git: SimpleGit): Promise<boolean> {
+async function resolveParentCommit(git: SimpleGit): Promise<string> {
     try {
         // simple-git does not reject on a quiet non-zero exit, so check the output too.
-        return (await git.raw(['rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}'])).trim() !== '';
+        return (await git.raw(['rev-parse', '--verify', '--quiet', 'HEAD^'])).trim();
     } catch {
-        return false;
+        return '';
     }
 }
 

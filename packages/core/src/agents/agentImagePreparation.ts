@@ -134,7 +134,7 @@ export async function resolveDefaultAgentConfig(
             dockerImage: resolution.image,
             configPath: process.env.CLAUDE_CONFIG_PATH || path.join(os.homedir(), '.claude'),
             supportedModels: [...AGENT_DEFAULTS.claude.defaultModels],
-            defaultModel: process.env.CLAUDE_MODEL || undefined,
+            defaultModel: process.env.CLAUDE_MODEL || process.env.DEFAULT_CLAUDE_MODEL || undefined,
             cliVersionType: 'default',
             cliVersionResolved: AGENT_DEFAULT_VERSIONS.claude,
         },

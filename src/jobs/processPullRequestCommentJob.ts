@@ -6,7 +6,7 @@ import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
-    getStateManager, TaskStates, ensureGitRepository, createLogFiles, UsageLimitError, recordLLMMetrics,
+    getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, UsageLimitError, recordLLMMetrics,
     loadPrimaryProcessingLabels, loadRepositoryVisualPreviewSettings,
     refineWorkflowPreviews, repositoryWorkflowPrompt,
     type CommentJobData, type UnprocessedComment, type JobResult,
@@ -79,20 +79,7 @@ interface ValidationResult {
     prCommentsForValidation?: PRComment[];
 }
 
-async function getPrimaryLabels(): Promise<string[]> {
-    try {
-        if (process.env.CONFIG_REPO) return await loadPrimaryProcessingLabels();
-    } catch (error) {
-        logger.warn({ error: (error as Error).message }, 'Failed to load primary processing labels from config, using fallback');
-    }
-    // Fallback to environment variable or default
-    const envLabels = process.env.PRIMARY_PROCESSING_LABELS;
-    if (envLabels) {
-        return envLabels.split(',').map(l => l.trim()).filter(l => l);
-    }
-    // Final fallback to PR_LABEL for backwards compatibility
-    return [process.env.PR_LABEL || 'propr'];
-}
+
 
 async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
     const { pullRequestNumber, commentId, commentBody, commentAuthor, comments, repoOwner, repoName, correlationId, ultrafixMeta: originalUltrafixMeta } = job.data;
@@ -105,7 +92,7 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
 
     correlatedLogger.debug({ commandMode: job.data.commandMode, hasCommandMeta: !!job.data.commandMeta }, 'Normalized command mode for PR comment job');
 
-    const primaryProcessingLabels = await getPrimaryLabels();
+    const primaryProcessingLabels = await loadPrimaryProcessingLabels();
     const isBatchJob = !!comments && Array.isArray(comments);
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
     const { commentsToProcess, pickedUpComments } = await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient });
@@ -124,7 +111,7 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     // A merged or closed pull request usually has no head branch left to fetch, and
     // nothing to follow up on; queued follow-ups and ultrafix cycles end here.
     if (prData.data.state === 'closed') return { skip: true, reason: prData.data.merged ? 'pull_request_merged' : 'pull_request_closed' };
-    const botUsername = process.env.GITHUB_BOT_USERNAME || 'propr-dev[bot]';
+    const botUsername = getBotUsername() || 'propr-dev[bot]';
     // Fetch ALL comments with pagination to handle PRs with 100+ comments
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     // Separate issue comments for unprocessed detection (issue comments are first in the array from fetchAllComments)

@@ -570,10 +570,10 @@ test('provider classification follows withRetry, excluding 429, usage limits, cr
 });
 
 test('replacement configuration resolves the saved setting, then the environment, then the default', () => {
-    assert.equal(resolveMaxProviderReplacements(undefined, {}), 2);
-    assert.equal(resolveMaxProviderReplacements(undefined, { MAX_PROVIDER_REPLACEMENTS: '0' }), 0);
-    assert.equal(resolveMaxProviderReplacements(4, { MAX_PROVIDER_REPLACEMENTS: '0' }), 4);
-    assert.equal(resolveMaxProviderReplacements('bogus', { MAX_PROVIDER_REPLACEMENTS: '99' }), 2);
+    assert.equal(resolveMaxProviderReplacements(undefined), 2);
+    assert.equal(resolveMaxProviderReplacements(0), 0);
+    assert.equal(resolveMaxProviderReplacements(4), 4);
+    assert.equal(resolveMaxProviderReplacements('bogus'), 2);
     assert.equal(infraLostReplacementEnabled({}), true);
     assert.equal(infraLostReplacementEnabled({ INFRA_LOST_REPLACEMENT: 'false' }), false);
     assert.equal(stopReasonExclusion('cancelled_issue_closed'), 'user_cancelled');

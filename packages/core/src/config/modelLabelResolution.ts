@@ -1,5 +1,7 @@
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
+import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
+import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 import { OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, shortHash } from '@propr/shared';
@@ -264,6 +266,13 @@ function resolveKnownModelAliasLabel(label: string, agents: { config: AgentConfi
     return { agentAlias: agent?.config.alias || agentType, model: resolvedModel };
 }
 
+export class UnknownAgentAliasError extends Error {
+    constructor(readonly alias: string) {
+        super(`No agent with alias \`${alias.replaceAll('\`', '')}\` is configured; add one in Settings → Agents (or \`create_agent_configuration\`).`);
+        this.name = 'UnknownAgentAliasError';
+    }
+}
+
 /**
  * Resolves an LLM label (e.g., "gemini-pro", "claude-opus", "codex") to an agent alias and model.
  *
@@ -277,9 +286,15 @@ function resolveKnownModelAliasLabel(label: string, agents: { config: AgentConfi
  * 7. Fall back to default agent with the label as the model name
  *
  * @param label - The LLM label without the "llm-" prefix (e.g., "gemini-pro", "claude-opus", "opus")
+ * @param options - Explicit issue labels may require a saved agent configuration.
  * @returns Object with agentAlias and model
  */
-async function resolveLlmLabel(label: string): Promise<LlmLabelResolution> {
+async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent?: boolean }): Promise<LlmLabelResolution> {
+    if (options?.requireConfiguredAgent
+        && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
+        && (await loadSyntheticAgents()).length === 0) {
+        throw new UnknownAgentAliasError(label.split(':', 1)[0]);
+    }
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 

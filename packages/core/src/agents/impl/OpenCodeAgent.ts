@@ -390,17 +390,11 @@ export class OpenCodeAgent implements Agent {
     }
 
     private async buildRunSpec(params: Omit<OpenCodeDockerArgsParams, 'config' | 'ensureConfigPath'>): Promise<AgentRunSpec> {
-        const dockerImage = this.resolveRuntimeDockerImage();
         return buildOpenCodeRunSpec({
             ...params,
-            config: { ...this.config, dockerImage },
+            config: this.config,
             ensureConfigPath: (configPath) => this.ensureHostConfigPath(configPath)
         });
-    }
-
-    private resolveRuntimeDockerImage(): string {
-        if (process.env.AGENT_DOCKER_IMAGE) return process.env.AGENT_DOCKER_IMAGE;
-        return this.config.dockerImage;
     }
 
     private ensureHostConfigPath(configPath: string): void {

@@ -542,7 +542,7 @@ propr remote-status  # backend health: daemon, workers, Redis, GitHub auth
 ```
 
 Open `https://propr.example.com`, sign in with GitHub, and confirm the dashboard
-loads. `GITHUB_USER_WHITELIST` (step 10) gates both who can **trigger** work from
+loads. The initial allowlist from `GITHUB_USER_WHITELIST` (step 10) gates both who can **trigger** work from
 GitHub and who can sign in to the Web UI and API; an empty whitelist allows every
 GitHub user. To keep unauthenticated traffic from reaching the application at
 all, put it

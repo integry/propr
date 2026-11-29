@@ -66,7 +66,7 @@ test('the all-in-one container runs allInOne.js with the union of component moun
   // Same-origin: the frontend is the API's public origin, not a UI port.
   assert.equal(cfg.frontendUrl, cfg.apiPublicUrl);
   assert.deepEqual(envValues(spec.args, 'FRONTEND_URL'), [cfg.apiPublicUrl]);
-  assert.deepEqual(envValues(spec.args, 'GITHUB_BOT_USERNAME'), [cfg.githubBotUsername]);
+  assert.deepEqual(envValues(spec.args, 'GITHUB_BOT_USERNAME'), []);
 });
 
 test('an explicit FRONTEND_URL still wins in the minimal profile', () => {

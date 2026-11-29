@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { loadSettings } from '@propr/core';
+import { loadSettings, configuredGithubUserWhitelist } from '@propr/core';
 import type { createConfigRoutes } from '../routes/configRoutes.js';
 import { configRevision } from '../routes/configRevision.js';
 import { callWorkflow } from './adapter.js';
@@ -9,38 +9,18 @@ import { type McpTool, mutationShape, ok } from './tools.js';
 /** The Settings UI stores users and exempt bots together in this list. */
 export const BOT_ALLOWLIST_SETTING = 'github_user_whitelist' as const;
 
-const GITHUB_USER_ALLOWLIST_ENV = 'GITHUB_USER_WHITELIST';
 const GITHUB_USER_BLOCKLIST_ENV = 'GITHUB_USER_BLACKLIST';
 const githubLogin = z.string().regex(/^[A-Za-z0-9-]{1,39}(\[bot\])?$/);
-
-type AllowlistSource = 'settings' | 'environment' | 'both';
 
 interface TriggerAccessSnapshot {
   allowlist: string[];
   blocklist: string[];
-  source: AllowlistSource;
-  environmentAllowlistPresent: boolean;
-}
-
-function environmentList(name: string): string[] {
-  return (process.env[name] || '').split(',').map(value => value.trim()).filter(Boolean);
-}
-
-function normalizeStoredList(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null;
-  return value.filter((entry): entry is string => typeof entry === 'string').map(entry => entry.trim()).filter(Boolean);
 }
 
 async function loadTriggerAccessSnapshot(): Promise<TriggerAccessSnapshot> {
-  const settings = await loadSettings() as Record<string, unknown>;
-  const stored = normalizeStoredList(settings[BOT_ALLOWLIST_SETTING]);
-  const environmentAllowlist = environmentList(GITHUB_USER_ALLOWLIST_ENV);
-  const environmentAllowlistPresent = environmentAllowlist.length > 0;
   return {
-    allowlist: stored ?? environmentAllowlist,
-    blocklist: environmentList(GITHUB_USER_BLOCKLIST_ENV),
-    source: stored ? (environmentAllowlistPresent ? 'both' : 'settings') : (environmentAllowlistPresent ? 'environment' : 'settings'),
-    environmentAllowlistPresent,
+    allowlist: configuredGithubUserWhitelist(await loadSettings()),
+    blocklist: (process.env[GITHUB_USER_BLOCKLIST_ENV] ?? '').split(',').map(value => value.trim()).filter(Boolean),
   };
 }
 
@@ -62,32 +42,28 @@ function uniqueLogins(values: string[]): string[] {
 }
 
 function response(snapshot: TriggerAccessSnapshot): Record<string, unknown> {
-  const editable = snapshot.source !== 'environment';
   return {
     revision: configRevision(snapshot.allowlist),
     users: {
       allowlist: snapshot.allowlist.filter(login => !isBot(login)),
       blocklist: snapshot.blocklist,
-      source: { allowlist: snapshot.source, blocklist: 'environment' },
-      editable: { allowlist: editable, blocklist: false },
+      source: { allowlist: 'settings', blocklist: 'environment' },
+      editable: { allowlist: true, blocklist: false },
       environment: {
-        ...(snapshot.environmentAllowlistPresent ? { allowlist: GITHUB_USER_ALLOWLIST_ENV } : {}),
         blocklist: GITHUB_USER_BLOCKLIST_ENV,
       },
     },
     bots: {
       allowlist: snapshot.allowlist.filter(isBot),
       allowlistDescription: `Explicit [bot]-suffixed entries from ${BOT_ALLOWLIST_SETTING} only; unsuffixed entries also authorize the corresponding [bot] login.`,
-      source: snapshot.source,
-      editable,
-      ...(snapshot.environmentAllowlistPresent ? { environmentVariable: GITHUB_USER_ALLOWLIST_ENV } : {}),
+      source: 'settings',
+      editable: true,
     },
     notes: [
       `bots.allowlist reports only explicit [bot]-suffixed entries from ${BOT_ALLOWLIST_SETTING}; it is not an exhaustive list of bots with trigger access.`,
       'An unsuffixed entry also authorizes the corresponding [bot] login because trigger enforcement matches that login after removing its [bot] suffix.',
       'An empty allowlist permits every non-bot GitHub user but filters bot accounts.',
       `${GITHUB_USER_BLOCKLIST_ENV} is environment-only and cannot be changed through MCP.`,
-      ...(snapshot.source === 'both' ? [`Persisted ${BOT_ALLOWLIST_SETTING} takes precedence; ${GITHUB_USER_ALLOWLIST_ENV} is reported for provenance and remains read-only.`] : []),
     ],
   };
 }
@@ -135,13 +111,6 @@ export function addTriggerAccessTools(tools: McpTool[], config: ReturnType<typeo
       if (!hasOperation) throw new McpError('MISSING_INPUT', 'Provide at least one non-empty add or remove operation.');
 
       const snapshot = await loadTriggerAccessSnapshot();
-      if (snapshot.source === 'environment') {
-        throw new McpError(
-          'SETTING_ENVIRONMENT_MANAGED',
-          `${BOT_ALLOWLIST_SETTING} is controlled by ${GITHUB_USER_ALLOWLIST_ENV}; change that environment variable to edit trigger access.`,
-          409,
-        );
-      }
       if (args.expectedRevision !== configRevision(snapshot.allowlist)) {
         throw new McpError('STALE_REVISION', 'Trigger access configuration changed. Read it again and retry with a new operation key.', 409);
       }

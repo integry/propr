@@ -117,6 +117,7 @@ for (const shape of ['single-commit', 'shallow'] as const) {
     }
     git(worktree, 'switch', '-c', 'task');
 
+    const base = git(worktree, 'rev-parse', 'HEAD').trim();
     const logged = { info: 0, error: 0 };
     t.mock.method(logger, 'info', () => { logged.info += 1; });
     t.mock.method(logger, 'error', () => { logged.error += 1; });
@@ -125,13 +126,15 @@ for (const shape of ['single-commit', 'shallow'] as const) {
     // A later task reusing the same worktree path reports the condition again.
     for (let poll = 0; poll < 2; poll += 1) assert.deepEqual(await getWorktreeChanges(worktree, undefined, `task-${shape}-2`), []);
     assert.deepEqual(logged, { info: 2, error: 0 });
+    for (let poll = 0; poll < 3; poll += 1) assert.deepEqual(await getWorktreeChanges(worktree, base, 'live-run'), []);
+    assert.deepEqual(logged, { info: 2, error: 0 });
 
     // Once the task commits, the commit's own changes appear as before.
     if (shape === 'single-commit') {
       await writeFile(join(worktree, 'added.txt'), 'one\n');
       git(worktree, 'add', '.');
       commit(worktree);
-      assert.deepEqual((await getWorktreeChanges(worktree)).map(file => [file.path, file.status]), [['added.txt', 'added']]);
+      assert.deepEqual((await getWorktreeChanges(worktree, base, 'live-run')).map(file => [file.path, file.status]), [['added.txt', 'added']]);
     }
   });
 }

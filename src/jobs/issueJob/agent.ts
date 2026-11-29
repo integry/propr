@@ -75,7 +75,7 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
 }
 
 export async function executeAgentAndRecordMetrics(executionParams: ExecutionParams, context: JobContext): Promise<ClaudeCodeResponse> {
-  const { worktreeInfo, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
+  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
   const { taskId, agentAlias, modelName, stateManager, correlatedLogger, correlationId } = context;
 
   // Get the agent from registry
@@ -136,7 +136,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
   const FILE_CHANGES_INTERVAL_MS = 2000;
   const fileChangesInterval = setInterval(async () => {
     try {
-      await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath);
+      await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase);
     } catch (err) {
       correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed');
     }
@@ -216,7 +216,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
 
   // Capture file changes after execution
   try {
-    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath);
+    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase);
     correlatedLogger.debug({ taskId, fileCount: fileChanges.length }, 'Captured file changes after agent execution');
   } catch (fileChangesError) {
     correlatedLogger.warn({ error: (fileChangesError as Error).message }, 'Failed to capture file changes');

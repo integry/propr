@@ -62,7 +62,7 @@ function parseAllowList(value: unknown): string[] | null {
 }
 
 /** `AGENT_NETWORK_MODE`, `AGENT_NETWORK_MODE_ENFORCED`, `AGENT_NETWORK_ALLOW` (comma separated), `AGENT_NETWORK_IGNORE_REPOSITORY_ALLOW`. */
-export function resolveInstanceNetworkPolicyEnvDefault(env: NodeJS.ProcessEnv = process.env): InstanceNetworkPolicy {
+export function resolveInstanceNetworkPolicyEnvDefault(env: NodeJS.ProcessEnv = {}): InstanceNetworkPolicy {
     const policy: InstanceNetworkPolicy = { mode: 'open', enforced: false, allow: [], ignoreRepositoryAllow: false };
     if (env.AGENT_NETWORK_MODE?.trim()) {
         const mode = parseAgentNetworkMode(env.AGENT_NETWORK_MODE);
@@ -88,12 +88,11 @@ export function resolveInstanceNetworkPolicyEnvDefault(env: NodeJS.ProcessEnv = 
 }
 
 /**
- * Stored settings override the environment defaults; `null` (or no row) means
- * "use the environment". An invalid stored value falls back to the default.
+ * Resolve stored network settings against the built-in defaults.
  */
 export function resolveInstanceNetworkPolicy(
     stored: Partial<Record<AgentNetworkSettingKey, unknown>>,
-    env: NodeJS.ProcessEnv = process.env,
+    env: NodeJS.ProcessEnv = {},
 ): InstanceNetworkPolicy {
     const policy = resolveInstanceNetworkPolicyEnvDefault(env);
     const read = <T>(key: AgentNetworkSettingKey, parse: (value: unknown) => T | null, apply: (value: T) => void): void => {

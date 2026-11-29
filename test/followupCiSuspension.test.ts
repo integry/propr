@@ -30,19 +30,17 @@ const {
     createValidationWorkflowPolicy,
     isCancelableValidationRun,
     isEligibleValidationWorkflow,
-    loadValidationWorkflowPolicyFromEnv,
     MAX_RESTORE_ATTEMPTS,
     PR_CI_SUSPENSION_LEASES_TABLE,
     PR_CI_SUSPENSIONS_TABLE,
     reconcileFollowupCiSuspensions,
     releaseFollowupCiSuspensionsForTask,
     resolveFollowupCiSuspensionTarget,
-    resolveValidationWorkflowPolicy,
     restoreFollowupCiSuspension,
     sweepFollowupCiSuspension,
-    VALIDATION_WORKFLOW_ALLOWLIST_ENV,
 } = await import('../src/jobs/followupCiSuspension.ts');
 
+const REMOVED_WORKFLOW_ENV = 'CANCEL_CI_FOLLOWUP_WORKFLOWS';
 const HEAD = 'a'.repeat(40);
 const NEW_HEAD = 'b'.repeat(40);
 const TARGET = { owner: 'integry', repo: 'propr', pullRequestNumber: 2485 };
@@ -941,22 +939,9 @@ describe('selected validation workflows', () => {
 
     test('selects nothing at all while nothing was selected', () => {
         assert.equal(eligible({ name: 'Build & Lint Check', path: '.github/workflows/pr-build-check.yml' }), false);
-        assert.equal(eligible({ name: 'Build & Lint Check', path: '.github/workflows/pr-build-check.yml' }, resolveValidationWorkflowPolicy([], {})), false);
-        assert.equal(resolveValidationWorkflowPolicy(undefined, {}).source, 'none');
-        assert.equal(resolveValidationWorkflowPolicy(['  ', ''], {}).selected.size, 0);
-    });
-
-    test('the repository selection wins over the documented environment fallback', () => {
-        const env = { [VALIDATION_WORKFLOW_ALLOWLIST_ENV]: 'pr-preview.yml' };
-        const repository = resolveValidationWorkflowPolicy(['pr-build-check.yml'], env);
-        assert.equal(repository.source, 'repository');
-        assert.equal(eligible({ name: 'Build & Lint Check', path: '.github/workflows/pr-build-check.yml' }, repository), true);
-        assert.equal(eligible({ name: 'PR Preview', path: '.github/workflows/pr-preview.yml' }, repository), false);
-
-        const fallback = resolveValidationWorkflowPolicy([], env);
-        assert.equal(fallback.source, 'environment');
-        assert.equal(eligible({ name: 'PR Preview', path: '.github/workflows/pr-preview.yml' }, fallback), true);
-        assert.equal(loadValidationWorkflowPolicyFromEnv({}).selected.size, 0);
+        assert.equal(eligible({ name: 'Build & Lint Check', path: '.github/workflows/pr-build-check.yml' }, createValidationWorkflowPolicy([], 'repository')), false);
+        assert.equal(createValidationWorkflowPolicy(undefined, 'repository').source, 'none');
+        assert.equal(createValidationWorkflowPolicy(['  ', ''], 'repository').selected.size, 0);
     });
 
     test('an unselected CI workflow that deploys keeps running while the selected validation is cancelled', async () => {
@@ -992,29 +977,14 @@ describe('selected validation workflows', () => {
         assert.deepEqual(await records(), []);
     });
 
-    test('falls back to the documented environment selection when the repository selected nothing', async () => {
-        const runs = [
-            run({ id: 1, name: 'Build & Lint Check', path: '.github/workflows/pr-build-check.yml', status: 'queued' }),
-            run({ id: 2, name: 'PR Preview', path: '.github/workflows/pr-preview.yml', event: 'pull_request_target', status: 'queued' }),
-        ];
-        const github = createGitHub(runs);
-        const policy = resolveValidationWorkflowPolicy([], { [VALIDATION_WORKFLOW_ALLOWLIST_ENV]: 'pr-preview.yml' });
-
-        const result = await beginFollowupCiSuspension({ target: TARGET, taskId: TASK_ID }, deps(github, { workflowPolicy: policy }));
-
-        assert.deepEqual(result.cancelledRunIds, [2]);
-        assert.deepEqual(await storedRunIds(), [2]);
-    });
-
-    test('an unreadable repository selection cancels nothing, and never falls back to the environment', async () => {
-        const previous = process.env[VALIDATION_WORKFLOW_ALLOWLIST_ENV];
-        process.env[VALIDATION_WORKFLOW_ALLOWLIST_ENV] = 'pr-preview.yml';
+    test('unreadable and empty repository selections both ignore the removed environment fallback', async () => {
+        const previous = process.env[REMOVED_WORKFLOW_ENV];
+        process.env[REMOVED_WORKFLOW_ENV] = 'pr-preview.yml';
         try {
             const runs = [run({ id: 1, name: 'PR Preview', path: '.github/workflows/pr-preview.yml', event: 'pull_request_target', status: 'queued' })];
             const unreadable = createGitHub(runs);
 
-            // The stored selection could not be read: the repository may well have
-            // selected workflows other than the fallback's, so nothing is cancelled.
+            // A config read failure and an empty saved list have distinct reasons.
             const skipped = await beginFollowupCiSuspension({ target: TARGET, taskId: TASK_ID }, deps(unreadable, {
                 loadSelectedWorkflows: async () => null,
             }));
@@ -1028,15 +998,16 @@ describe('selected validation workflows', () => {
 
             // A selection that was read and is genuinely empty still uses the fallback.
             const readable = createGitHub(runs);
-            const fallback = await beginFollowupCiSuspension({ target: TARGET, taskId: TASK_ID }, deps(readable, {
+            const empty = await beginFollowupCiSuspension({ target: TARGET, taskId: TASK_ID }, deps(readable, {
                 loadSelectedWorkflows: async () => [],
             }));
 
-            assert.deepEqual(fallback.cancelledRunIds, [1]);
-            assert.deepEqual(await storedRunIds(), [1]);
+            assert.equal(empty.reason, 'no_workflows_selected');
+            assert.deepEqual(empty.cancelledRunIds, []);
+            assert.deepEqual(await storedRunIds(), []);
         } finally {
-            if (previous === undefined) delete process.env[VALIDATION_WORKFLOW_ALLOWLIST_ENV];
-            else process.env[VALIDATION_WORKFLOW_ALLOWLIST_ENV] = previous;
+            if (previous === undefined) delete process.env[REMOVED_WORKFLOW_ENV];
+            else process.env[REMOVED_WORKFLOW_ENV] = previous;
         }
     });
 });

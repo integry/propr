@@ -235,3 +235,33 @@ test('an issue created by an orchestrating goal carries its parent link from the
   await processGitHubIssueJob(childJob('model-b'));
   assert.equal(nestings[2], undefined);
 });
+
+test('an unknown agent alias posts the configuration error before dispatching any children', async () => {
+  const message = 'No agent with alias `claude` is configured; add one in Settings → Agents (or `create_agent_configuration`).';
+  const issueQueueAdd = mock.fn();
+  const posted: string[] = [];
+  const deps = {
+    findSubmission: async () => undefined,
+    getAuthenticatedOctokit: async () => ({
+      request: async (endpoint: string, options: { body?: string }) => {
+        if (endpoint.startsWith('POST ')) posted.push(options.body!);
+        if (endpoint.endsWith('/comments')) return { data: [] };
+        return { data: { labels: [{ name: 'AI' }, { name: 'llm-claude' }] } };
+      },
+    }),
+    withRetry: async (fn: () => Promise<unknown>) => fn(),
+    retryConfigs: { githubApi: {} },
+    validateRepositoryInfo: async () => ({ isValid: true, repoData: { defaultBranch: 'main' } }),
+    issueQueue: { add: issueQueueAdd },
+    resolveLlmLabel: async (label: string, options: { requireConfiguredAgent: boolean }) => {
+      assert.deepEqual([label, options.requireConfiguredAgent], ['claude', true]);
+      throw new core.UnknownAgentAliasError(label);
+    },
+  } as unknown as Parameters<typeof handleDispatchWithDeps>[1];
+  const job = { id: 'missing-agent', name: 'processGitHubIssue', data: { repoOwner: 'o', repoName: 'r', number: 7 } } as Job<IssueJobData>;
+
+  await assert.rejects(handleDispatchWithDeps(job, deps), { name: 'UnrecoverableError', message });
+  assert.equal(issueQueueAdd.mock.callCount(), 0);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].split('\n')[0], message);
+});

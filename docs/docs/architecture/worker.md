@@ -222,7 +222,7 @@ ProPR then dispatches **replacement runs** instead of leaving that work lost:
 - **Transient provider errors.** When an issue run ends with a provider error
   that `withRetry` treats as retryable (5xx, overloaded, connection resets,
   timeouts) after the agent's own in-run retries, a replacement attempt is
-  dispatched, up to `MAX_PROVIDER_REPLACEMENTS` per lineage (default 2; the
+  dispatched, up to the provider failure replacement limit per lineage (default 2; the
   instance setting **Provider failure replacements** overrides the
   environment; `0` disables it). 429 and usage-limit errors are excluded: they
   already re-queue the same task until the limit resets. Credential errors and

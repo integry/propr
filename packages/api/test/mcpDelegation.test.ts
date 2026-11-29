@@ -3,7 +3,8 @@ import { after, mock, test } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { generateKeyPair, exportJWK, SignJWT, decodeJwt, calculateJwkThumbprint } from 'jose';
 import knex from 'knex';
-import { closeConnection } from '@propr/core';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
+import { db as configDb, closeConnection, loadSettingsFromConfig } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
 import { up as lifecycleMigration } from '../../core/src/db/migrations/20261001000000_add_mcp_operation_lifecycle.js';
 import { McpStore, digest } from '../mcp/store.js';
@@ -35,8 +36,11 @@ test('signed hosted delegation enforces issuer/audience/instance, current grant 
   await store.put('connect_registration', 'instance', { instanceId: config.instanceId, issuer: config.connect.issuer, installationId: 456, tunnel_id: 'tunnel-1', key_thumbprint: thumbprint, contract_version: MCP_CONNECT_CONTRACT });
   const oauth = new McpOAuthProvider(store, config);
   const policy = new McpPolicy(oauth, config);
-  const originalWhitelist = process.env.GITHUB_USER_WHITELIST;
-  process.env.GITHUB_USER_WHITELIST = 'tester';
+  async function configureWhitelist(login: string) {
+    await setPersistedConfig(configDb, 'settings', { github_user_whitelist: [login] });
+    await loadSettingsFromConfig();
+  }
+  await configureWhitelist('tester');
   let active = true;
   let checks = 0;
   let refreshed = false;
@@ -92,7 +96,9 @@ test('signed hosted delegation enforces issuer/audience/instance, current grant 
     const wrongAudience = await new SignJWT({}).setProtectedHeader({ alg: 'ES256', kid: 'fixture-key' }).setIssuer(config.connect.issuer).setAudience('wrong').setIssuedAt().setExpirationTime('60s').sign(key.privateKey);
     await assert.rejects(policy.authenticate(wrongAudience));
     active = false; await assert.rejects(policy.authenticate(token), /revoked/); active = true;
-    process.env.GITHUB_USER_WHITELIST = 'another-user'; await assert.rejects(policy.authenticate(token), /access denied/); process.env.GITHUB_USER_WHITELIST = 'tester';
+    await configureWhitelist('another-user');
+    await assert.rejects(policy.authenticate(token), /access denied/);
+    await configureWhitelist('tester');
     assert.ok(calls.every(call => call.auth !== `Bearer ${token}`), 'Delegation must never be forwarded to GitHub or introspection');
     const direct = 'propr_mcp_direct-fixture';
     await store.put('grant', 'direct-grant', { ...principal.grant, id: 'direct-grant', membershipSource: 'local', resource: config.resource });
@@ -115,7 +121,6 @@ test('signed hosted delegation enforces issuer/audience/instance, current grant 
     await assert.rejects(policy.authenticate(direct), /membership was revoked/);
   } finally {
     fetchMock.mock.restore();
-    if (originalWhitelist === undefined) delete process.env.GITHUB_USER_WHITELIST; else process.env.GITHUB_USER_WHITELIST = originalWhitelist;
     if (relayEnv.url === undefined) delete process.env.PROPR_GH_RELAY_URL; else process.env.PROPR_GH_RELAY_URL = relayEnv.url;
     if (relayEnv.token === undefined) delete process.env.PROPR_GH_RELAY_TOKEN; else process.env.PROPR_GH_RELAY_TOKEN = relayEnv.token;
     await db.destroy();

@@ -1,7 +1,8 @@
+import { getBotUsername } from './configLoader.js';
 import { isGithubUserWhitelisted } from '../utils/userWhitelist.js';
 
 function configuredBotUsername(): string {
-    return (process.env.GITHUB_BOT_USERNAME || 'propr-dev[bot]').trim();
+    return (getBotUsername() || 'propr-dev[bot]').trim();
 }
 
 export function isAuthorizedIssueTriggerActor(triggeredBy: string | undefined | null): boolean {

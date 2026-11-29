@@ -1,6 +1,7 @@
 import { test, describe, beforeEach, afterEach, after, mock } from 'node:test';
 import assert from 'node:assert';
-import { buildAuthPayload, closeConnection, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, getUserWhitelist } from '@propr/core';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
+import { db, loadSettingsFromConfig, buildAuthPayload, closeConnection, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, getUserWhitelist } from '@propr/core';
 import type { SystemTaskJobData } from '@propr/core';
 
 /**
@@ -349,28 +350,32 @@ describe('System Task Authorization', () => {
     });
 
     describe('Whitelist (fail-closed) — exercises getUserWhitelist()', () => {
-        test('empty GITHUB_USER_WHITELIST returns empty array (fail-closed)', () => {
-            saveAndSetEnv('GITHUB_USER_WHITELIST', '');
+        async function configure(whitelist: string[]) {
+            await setPersistedConfig(db, 'settings', { github_user_whitelist: whitelist });
+            await loadSettingsFromConfig();
+        }
+        test('empty persisted allowlist returns empty array (fail-closed)', async () => {
+            await configure([]);
             const whitelist = getUserWhitelist();
-            assert.strictEqual(whitelist.length, 0, 'Empty env should return empty whitelist');
+            assert.strictEqual(whitelist.length, 0, 'Empty settings should return empty whitelist');
         });
 
-        test('configured whitelist returns expected users', () => {
-            saveAndSetEnv('GITHUB_USER_WHITELIST', 'bob,charlie');
+        test('configured whitelist returns expected users', async () => {
+            await configure(['bob', 'charlie']);
             const whitelist = getUserWhitelist();
             assert.ok(whitelist.includes('bob'));
             assert.ok(whitelist.includes('charlie'));
             assert.ok(!whitelist.includes('alice'), 'alice should not be in whitelist');
         });
 
-        test('user in whitelist passes includes check', () => {
-            saveAndSetEnv('GITHUB_USER_WHITELIST', 'alice,bob');
+        test('user in whitelist passes includes check', async () => {
+            await configure(['alice', 'bob']);
             const whitelist = getUserWhitelist();
             assert.strictEqual(whitelist.includes('alice'), true);
         });
 
-        test('whitelist check is case-sensitive', () => {
-            saveAndSetEnv('GITHUB_USER_WHITELIST', 'Alice');
+        test('whitelist check is case-sensitive', async () => {
+            await configure(['Alice']);
             const whitelist = getUserWhitelist();
             assert.strictEqual(whitelist.includes('alice'), false);
             assert.strictEqual(whitelist.includes('Alice'), true);

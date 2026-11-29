@@ -1,2 +1,8 @@
-// Re-export from the single source of truth in @propr/shared.
-export { getGithubUserWhitelist, isGithubUserWhitelisted } from '@propr/shared';
+import { isGithubUserWhitelisted as isWhitelisted } from '@propr/shared';
+import { getUserWhitelist } from '../daemon/configLoader.js';
+
+export const getGithubUserWhitelist = getUserWhitelist;
+
+export function isGithubUserWhitelisted(login: string | undefined | null): boolean {
+    return isWhitelisted(login, getUserWhitelist());
+}

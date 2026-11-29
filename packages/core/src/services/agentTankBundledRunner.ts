@@ -1,3 +1,4 @@
+import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 /**
  * Bundled Agent Tank transport.
  *
@@ -302,9 +303,9 @@ async function resolveAgentImage(): Promise<string> {
         if (configured) return configured;
     } catch (error) {
         logger.debug({ error: (error as Error).message },
-            'Agent registry unavailable for bundled Agent Tank; falling back to the configured image name');
+            'Agent registry unavailable for bundled Agent Tank; using the bundled image name');
     }
-    return process.env.AGENT_DOCKER_IMAGE || 'propr/agent:latest';
+    return readManagedAgentPin()?.image ?? 'propr/agent:latest';
 }
 
 /** Build the credential sources for every eligible enabled agent. */

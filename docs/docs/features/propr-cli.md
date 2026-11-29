@@ -597,7 +597,7 @@ Settings keys:
 |-----|-------------|
 | `default_agent_alias` | Alias of the default implementation agent |
 | `worker_concurrency` | Number of concurrent workers for processing tasks |
-| `max_provider_replacements` | Replacement attempts after a run ends with a transient provider failure (0 disables, max 10; overrides `MAX_PROVIDER_REPLACEMENTS`, default 2) |
+| `max_provider_replacements` | Replacement attempts after a run ends with a transient provider failure (0 disables, max 10, default 2) |
 | `github_user_whitelist` | GitHub usernames allowed to use the system |
 | `analysis_model_fast` | Used by `/review` to gather repository context before the review |
 | `planner_context_model` | Model for planner context generation |
@@ -628,9 +628,9 @@ Settings keys:
 | `agent_run_usage_pause_percent` | Defer or skip unattended agent runs at or above this % of provider subscription usage (50–100, default 90) |
 | `automation_unproductive_run_threshold` | Consecutive unproductive scheduled automation runs before the owner is notified (1–50, default 3) |
 | `agent_degenerate_output_limit` | Consecutive whitespace-only deltas that stop a run (0 disables; `default` restores `AGENT_DEGENERATE_OUTPUT_LIMIT`) |
-| `agent_network_mode` | Agent container network, `open` or `restricted` (`default` restores `AGENT_NETWORK_MODE`). See [Restricted Network Mode](./execution-safety.md#restricted-network-mode). |
+| `agent_network_mode` | Agent container network, `open` or `restricted` `default` restores the built-in default. See [Restricted Network Mode](./execution-safety.md#restricted-network-mode). |
 | `agent_network_mode_enforced` | With restricted mode, stop repositories choosing `open` (`true`/`false`; `default` restores `AGENT_NETWORK_MODE_ENFORCED`) |
-| `agent_network_allow` | Comma-separated hosts every restricted run may reach (`default` restores `AGENT_NETWORK_ALLOW`) |
+| `agent_network_allow` | Comma-separated hosts every restricted run may reach `default` restores the built-in default |
 | `agent_network_ignore_repository_allow` | With enforced restricted mode, ignore hosts repositories add in `network.allow` (`true`/`false`; `default` restores `AGENT_NETWORK_IGNORE_REPOSITORY_ALLOW`) |
 | `token_outlier_multiplier` | [Token alert](../operations/metrics.md#token-outlier-alerts) when a run uses more than this multiple of its baseline median tokens (1.5–100, default 4) |
 | `token_outlier_min_tokens` | Runs at or below this many total tokens never raise a token alert (default 500000) |

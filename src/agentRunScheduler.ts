@@ -1,8 +1,7 @@
 import type { Knex } from 'knex';
 import {
-    getGithubUserWhitelist,
-    isGithubUserWhitelisted,
     nextCronOccurrence,
+    isGithubUserWhitelisted,
     parseCronExpression,
     isAutomationRunState,
     isTerminalAutomationRunState,
@@ -11,6 +10,8 @@ import {
 } from '@propr/shared';
 import {
     AgentRunTriggerError,
+    configuredGithubUserWhitelist,
+    getConfigWithClient,
     admitAgentDefinitionScheduleSlot,
     claimAgentDefinitionScheduleSlot,
     createAgentRunCostGate,
@@ -128,7 +129,8 @@ export async function isAgentOwnerInstanceMember(ownerId: string, database: Knex
     const grant = await database('github_user_grants').where({ github_user_id: ownerId })
         .first<{ github_username?: string } | undefined>('github_username');
     const username = grant?.github_username || member?.github_username || null;
-    if (getGithubUserWhitelist().length > 0 && !isGithubUserWhitelisted(username)) return false;
+    const settings = await getConfigWithClient<Record<string, unknown>>('settings', {}, database, true);
+    if (!isGithubUserWhitelisted(username, configuredGithubUserWhitelist(settings ?? {}))) return false;
     if (member || grant) return true;
     return username !== null && bootstrapAdminUsernames().includes(username.toLowerCase());
 }
