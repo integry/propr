@@ -44,6 +44,7 @@ import {
   FLY_GH_PRIVATE_KEY_SECRET,
   FLY_MACHINE_CONFIG_FILE,
   FLY_MACHINE_STOP_TOKEN_SECRET,
+  flyRelayUrlSecrets,
   renderFlyMachineConfigJson,
   renderFlyToml,
   validateFlyAppName,
@@ -85,6 +86,8 @@ export interface FlyDeployInput {
   generatedSecrets: Record<string, string>;
   /** Existing app's secret names, when already read for relay planning. */
   existingSecretNames?: ReadonlySet<string>;
+  /** The relay plan supplied the URL because it was absent from the stack .env. */
+  relaySuppliedUrl?: boolean;
 }
 
 export interface FlyDeployResult {
@@ -181,7 +184,8 @@ export async function runFlyDeploy(
   const volumeSizeGb = await confirmVolumeCapacity(plan, volume, target, log);
 
   const existing = input.existingSecretNames ?? new Set(await target.secretNames(plan.app));
-  const toSet: Record<string, string> = { ...input.secrets };
+  const secrets = { ...input.secrets };
+  const toSet = input.relaySuppliedUrl ? flyRelayUrlSecrets(secrets, existing) : secrets;
   // The container must write the GitHub App key file and point
   // GH_PRIVATE_KEY_PATH at it whenever the app has the key secret, or
   // GH_AUTH_MODE=app has no key to sign with: the key this run uploads (from a

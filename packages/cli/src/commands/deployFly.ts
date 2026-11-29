@@ -45,6 +45,7 @@ import {
   FLY_GH_PRIVATE_KEY_SECRET,
   FLY_MACHINE_STOP_TOKEN_SECRET,
   flyPublicUrl,
+  flyRelayUrlSecrets,
   selectEnvFileSecrets,
   validateFlyAppName,
   validateFlyVolumeName,
@@ -341,8 +342,11 @@ export function planFlyDryRunSecrets(
   generatedSecrets: Record<string, string>,
 ): { secrets: Record<string, string>; intake?: ReturnType<typeof selectFlyIntakeMode> } {
   const relay = plannedFlyRelaySecrets(prepared.relayPlan, prepared.secrets);
-  const secrets = { ...prepared.secrets, ...relay };
   const existing = prepared.existingSecretNames ?? new Set<string>();
+  let secrets = { ...prepared.secrets, ...relay };
+  if (relay?.PROPR_GH_RELAY_URL && !("PROPR_GH_RELAY_URL" in prepared.secrets)) {
+    secrets = flyRelayUrlSecrets(secrets, existing);
+  }
   const intake = relay ? selectFlyIntakeMode(secrets, existing) : undefined;
   Object.assign(secrets, intake?.secrets);
   for (const [name, value] of Object.entries(generatedSecrets)) {
@@ -461,7 +465,8 @@ export async function deployPreparedFly(
     Object.assign(secrets, relay.secrets);
     if (relay.enrollment) log(`Enrolled GitHub relay token ${relay.enrollment.tokenId} for installation ${relay.enrollment.installationId}.`);
   }
-  const result = await runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets, existingSecretNames }, target, log);
+  const relaySuppliedUrl = Boolean(relay?.secrets.PROPR_GH_RELAY_URL) && !("PROPR_GH_RELAY_URL" in prepared.secrets);
+  const result = await runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets, existingSecretNames, relaySuppliedUrl }, target, log);
   if (options.relay === true && relay?.enrollment && existingSecretNames?.has("PROPR_GH_RELAY_TOKEN")) {
     log(`After verifying sign-in, revoke the previous relay token for ${plan.app}. Deploy enrollments for this app have labels starting with "fly:${plan.app}@". Keep the new token ${relay.enrollment.tokenId}.`);
     log("Find the previous token ID with `propr relay list --url <previous-relay-url> --installation <previous-installation-id>`, then pass the ID and the same options to `propr relay revoke`.");

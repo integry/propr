@@ -22,6 +22,7 @@ import {
   buildAppEnv,
   buildMachineConfig,
   FLY_GH_PRIVATE_KEY_SECRET,
+  FLY_HOSTED_RELAY_URL_SECRET,
   FLY_MACHINE_STOP_TOKEN_SECRET,
   renderFlyMachineConfigJson,
   renderFlyToml,
@@ -68,6 +69,37 @@ test("dry run uses existing Fly secret names for device sign-in and app containe
   lines.length = 0;
   await assert.rejects(runDeployFly({ ...options, relay: false }), /would serve a UI nobody can sign in to/);
   assert.match(lines.join("\n"), /existing Fly secret names could not be checked/);
+});
+
+test("dry run maps a retained hosted relay URL without a local device client ID", async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-hosted-dry-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => dir);
+  const envFile = join(dir, ".env");
+  writeFileSync(envFile, "PROPR_ADMIN_USERS=octocat\n");
+  const options = { app: "my-propr", backend: "api", token: "test-token", envFile, out: dir, dryRun: true };
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    return new URL(url).pathname.endsWith("/secrets")
+      ? Response.json({ secrets: ["PROPR_GH_RELAY_TOKEN", FLY_HOSTED_RELAY_URL_SECRET, "SPRITES_TOKEN"].map((name) => ({ name })) })
+      : Response.json({});
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+
+  await runDeployFly(options);
+
+  assert.match(lines.join("\n"), /Sign-in: +GitHub device sign-in/);
+  const machine = JSON.parse(readFileSync(join(dir, "propr-machine.json"), "utf8"));
+  const app = machine.containers.find((container: JsonObject) => container.name === "app");
+  assert.deepEqual(
+    app.secrets.find(({ env_var }: { env_var: string }) => env_var === "PROPR_GH_RELAY_URL"),
+    { name: FLY_HOSTED_RELAY_URL_SECRET, env_var: "PROPR_GH_RELAY_URL" },
+  );
+  assert.deepEqual(
+    app.secrets.find(({ env_var }: { env_var: string }) => env_var === "SPRITES_TOKEN"),
+    { name: "SPRITES_TOKEN", env_var: "SPRITES_TOKEN" },
+  );
 });
 
 test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents, always on", () => {

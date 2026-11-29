@@ -27,7 +27,7 @@
 import { DEFAULT_PROPR_GH_RELAY_URL, parseTruthyEnvValue, validateRelayUrl } from "@propr/shared";
 import { enrollRelayToken, type RelayClientOptions } from "../../api/relay.js";
 import { discoverInstallationId } from "../relayCommands.js";
-import { FLY_GH_PRIVATE_KEY_SECRET } from "./flyMachineConfig.js";
+import { FLY_GH_PRIVATE_KEY_SECRET, flyRelayUrlSecretName } from "./flyMachineConfig.js";
 
 export interface FlyRelayOptions {
   relay?: boolean;
@@ -126,7 +126,7 @@ function relayBaseUrl(options: FlyRelayOptions, secrets: Record<string, string>)
 }
 
 export function hasFlyRelay(names: ReadonlySet<string> | undefined): boolean {
-  return names?.has("PROPR_GH_RELAY_TOKEN") === true && names.has("PROPR_GH_RELAY_URL");
+  return names?.has("PROPR_GH_RELAY_TOKEN") === true && flyRelayUrlSecretName(names) !== undefined;
 }
 
 /**
@@ -153,7 +153,7 @@ export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, s
     // Connect and device sign-in read PROPR_GH_RELAY_URL without the hosted
     // default the GitHub API path applies, so pin it next to an existing token.
     const signInNeedsUrl = context.connect || (context.deviceSignIn === true && hasRelayToken);
-    if (signInNeedsUrl && !secrets.PROPR_GH_RELAY_URL?.trim() && !context.existingSecretNames?.has("PROPR_GH_RELAY_URL")) {
+    if (signInNeedsUrl && !secrets.PROPR_GH_RELAY_URL?.trim() && !flyRelayUrlSecretName(context.existingSecretNames)) {
       return { kind: "fill-url", baseUrl: relayBaseUrl(options, secrets), keepOwnApp };
     }
     return { kind: "none", keepOwnApp };

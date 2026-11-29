@@ -23,7 +23,7 @@
  */
 
 import { DEFAULT_PROPR_GH_RELAY_URL, canonicalProprHttpUrlOrigin, parseTruthyEnvValue } from "@propr/shared";
-import { buildAppEnv, flyPublicUrl, type FlyDeployPlan } from "./flyMachineConfig.js";
+import { buildAppEnv, FLY_HOSTED_RELAY_URL_SECRET, flyPublicUrl, flyRelayUrlSecretName, type FlyDeployPlan } from "./flyMachineConfig.js";
 import { hasFlyRelay } from "./flyRelay.js";
 
 export type FlyBrowserAuth = "connect" | "github" | "device" | "demo";
@@ -93,8 +93,8 @@ function normalizedRelayUrl(value: string): string | undefined {
  * values cannot be read back, so a client left on the app by an earlier
  * deploy is not evidence, and the stack .env has to carry it. `relay` is the
  * relay plan: an enrollment this run makes counts as a relay token. Fly's
- * secret names establish presence, while hosted-relay detection needs a URL
- * value from the stack .env or the relay plan.
+ * secret names establish presence. The deploy-owned hosted URL secret also
+ * identifies the retained URL when there is no operator-managed URL.
  */
 export function planFlyBrowserAuth(
   plan: FlyDeployPlan,
@@ -108,8 +108,11 @@ export function planFlyBrowserAuth(
   // Values uploaded by this run overwrite the retained credentials, even if blank.
   const token = secrets.PROPR_GH_RELAY_TOKEN;
   const relayToken = relay.kind === "enroll" || (token === undefined ? hasFlyRelay(existingSecretNames) : Boolean(token.trim()));
-  const relayUrl = relay.baseUrl ?? secrets.PROPR_GH_RELAY_URL?.trim();
-  const hasRelayUrl = relayUrl === undefined ? existingSecretNames?.has("PROPR_GH_RELAY_URL") === true : Boolean(relayUrl);
+  const retainedUrlSecret = flyRelayUrlSecretName(existingSecretNames);
+  const suppliedUrl = relay.baseUrl ?? secrets.PROPR_GH_RELAY_URL?.trim();
+  const retainedHostedUrl = suppliedUrl === undefined && retainedUrlSecret === FLY_HOSTED_RELAY_URL_SECRET;
+  const relayUrl = suppliedUrl ?? (retainedHostedUrl ? DEFAULT_PROPR_GH_RELAY_URL : undefined);
+  const hasRelayUrl = relayUrl === undefined ? retainedUrlSecret !== undefined : Boolean(relayUrl);
   const knownHostedRelay = relayUrl !== undefined && normalizedRelayUrl(relayUrl) === normalizedRelayUrl(DEFAULT_PROPR_GH_RELAY_URL);
   if (relayToken && installationIsOwnApp(secrets, relay)) {
     throw new Error(
@@ -117,6 +120,16 @@ export function planFlyBrowserAuth(
         + "Pass --relay to hand GitHub API calls to the relay App (the deploy enrolls a relay token and writes that App's installation id), "
         + "pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
         + `or add your own App's client id and secret (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET, callback URL ${flyOAuthCallbackUrl(plan)}) to the stack .env.`,
+    );
+  }
+  // A hosted URL identifies the relay, but cannot identify the installation
+  // when an own App's credentials also survived an earlier deploy.
+  if (relayToken && retainedHostedUrl && existingSecretNames?.has("GH_APP_ID")
+    && existingSecretNames.has("GH_INSTALLATION_ID")
+    && !((secrets.GH_AUTH_MODE ?? "").trim().toLowerCase() === "relay" && secrets.GH_INSTALLATION_ID?.trim())) {
+    throw new Error(
+      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: the retained GH_INSTALLATION_ID may belong to your own GitHub App. `
+        + "Set GH_AUTH_MODE=relay and GH_INSTALLATION_ID to the hosted relay App's installation in the stack .env, or use GitHub OAuth or ProPR Connect for browser sign-in.",
     );
   }
   let relayHint: string;
