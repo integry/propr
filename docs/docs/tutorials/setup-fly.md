@@ -90,7 +90,9 @@ Idle shutdown is **off by default**. Add `--idle-shutdown 15m` to opt in. The fl
 
 For credentials such as the Sprites token, the Fly Machines deploy token or the GitHub OAuth client secrets, add the entries to your private environment file and rerun the deploy command above. If you set a new secret directly on the control-plane app, for example with `fly secrets set SPRITES_TOKEN="$SPRITES_TOKEN" --app "$APP"`, rerun `propr deploy fly` with the same app and deployment options. Use the environment file from the original deploy and update any entries there that would overwrite the secrets you just set.
 
-The redeploy reads the names from `fly secrets list` and adds the corresponding environment variable mappings to the ProPR app container. Fly can report a new secret as **Deployed** before that mapping exists. After redeploying with a Sprites token, verify it by running an agent configured for Sprites.
+The redeploy reads the names from `fly secrets list` and adds the corresponding environment variable mappings to the ProPR app container. If the app already has `PROPR_GH_RELAY_TOKEN` and `PROPR_GH_RELAY_URL`, the redeploy reuses them unless your environment file supplies replacements or you pass `--relay` to enroll a new token. Reusing them requires no `propr login`.
+
+Fly can report a new secret as **Deployed** before that mapping exists. After redeploying with a Sprites token, verify it by running an agent configured for Sprites.
 
 ### Install headless Claude credentials
 

@@ -25,11 +25,12 @@ import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
 import { planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
 import { flyDeployEnablesMcp, generateFlySecrets } from "./deploy/flyGeneratedSecrets.js";
-import { describeFlyBrowserAuth, flyOAuthCallbackUrl, planFlyBrowserAuth, type FlyBrowserAuth } from "./deploy/flyBrowserAuth.js";
+import { describeFlyBrowserAuth, flyOAuthCallbackUrl, flyWantsDeviceSignIn, planFlyBrowserAuth, type FlyBrowserAuth } from "./deploy/flyBrowserAuth.js";
 import {
   createFlyctlTarget,
   createMachinesApiTarget,
   flyRuntimeCredentialNote,
+  readExistingFlySecretNames,
   runFlyDeploy,
   writeFlyFiles,
   type FlyDeployResult,
@@ -273,10 +274,11 @@ export interface PreparedFlyDeploy extends CollectedSecrets {
   plan: FlyDeployPlan;
   relayPlan: ReturnType<typeof planFlyRelay>;
   browserAuth: FlyBrowserAuth;
+  existingSecretNames?: ReadonlySet<string>;
 }
 
 /**
- * Everything the deploy decides before contacting Fly, dry run or not. Validates the
+ * Everything the deploy decides before enrollment or provisioning. Validates the
  * runtime, administrator, relay and sign-in configuration before provisioning.
  */
 export function prepareFlyDeploy(
@@ -285,23 +287,32 @@ export function prepareFlyDeploy(
   envFileValues: Record<string, string>,
   githubToken: string | undefined,
   readFile?: (path: string) => string,
+  existingSecretNames?: ReadonlySet<string>,
 ): PreparedFlyDeploy {
   const plan = resolveFlyDeployPlan(options, images);
   if (!envFileValues.PROPR_ADMIN_USERS?.split(",").some((login) => login.trim())) {
     throw new Error("Set PROPR_ADMIN_USERS to at least one administrator's GitHub login in the environment or stack .env.");
   }
   const { secrets, notes } = collectFlySecrets(plan, options, envFileValues, readFile);
-  const relayPlan = planFlyRelay(options, secrets, { connect: Boolean(plan.tunnel), githubToken });
-  const browserAuth = planFlyBrowserAuth(plan, secrets);
+  const relayPlan = planFlyRelay(options, secrets, {
+    connect: Boolean(plan.tunnel),
+    deviceSignIn: flyWantsDeviceSignIn(plan, secrets),
+    githubToken,
+    existingSecretNames,
+  });
+  const browserAuth = planFlyBrowserAuth(plan, secrets, relayPlan, existingSecretNames);
   if (browserAuth === "github") {
     notes.push(`Browser sign-in uses the stack's GitHub OAuth client; its callback URL must be ${flyOAuthCallbackUrl(plan)}.`);
+  }
+  if (browserAuth === "device") {
+    notes.push("Browser sign-in uses GitHub device flow with the relay's GitHub App. Device Flow must be enabled on that App.");
   }
   // Fly secrets are only ever added or replaced: a PROPR_DEMO_MODE=true left
   // by an earlier deploy would keep the API in demo mode (no sign-in at all)
   // while this run reports GitHub or Connect sign-in, so switch it off explicitly.
   if (browserAuth !== "demo" && !secrets.PROPR_DEMO_MODE) secrets.PROPR_DEMO_MODE = "false";
   plan.mcp = flyDeployEnablesMcp(secrets, browserAuth);
-  return { plan, secrets, notes, relayPlan, browserAuth };
+  return { plan, secrets, notes, relayPlan, browserAuth, existingSecretNames };
 }
 
 /**
@@ -328,18 +339,19 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   const envFile = readEnvFile(options, rootDir);
   if (envFile.path) console.log(`Reading secrets from ${envFile.path}.`);
   const githubToken = configManager.getGithubToken();
-  // Fails before any Fly call when the Machine could not work (see prepareFlyDeploy).
+  const outDir = resolve(options.out ?? "propr-fly");
+  const target = options.dryRun ? undefined : selectTarget(options, outDir);
+  const existingSecretNames = target ? await readExistingFlySecretNames(target, options.app) : undefined;
   const prepared = prepareFlyDeploy(options, manifest.images, {
     PROPR_ADMIN_USERS: process.env.PROPR_ADMIN_USERS ?? "",
     // Uploaded instead of a generated one; the stack .env still wins.
     SYSTEM_TASK_SECRET: process.env.SYSTEM_TASK_SECRET ?? "",
     ...envFile.values,
-  }, githubToken);
+  }, githubToken, undefined, existingSecretNames);
   const { plan, notes, relayPlan, browserAuth } = prepared;
-  const outDir = resolve(options.out ?? "propr-fly");
   const generatedSecrets = generateFlySecrets(plan);
 
-  if (options.dryRun) {
+  if (!target) {
     const { secrets: dryRunSecrets, intake } = planFlyDryRunSecrets(prepared, generatedSecrets);
     // A real run creates the Machine's stop token unless one is given or already set.
     if (plan.idleShutdownAfter && !dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET]) dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] = "(created on deploy)";
@@ -358,7 +370,6 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
     return;
   }
 
-  const target = selectTarget(options, outDir);
   const context = { githubToken, label: `fly:${plan.app}@${hostname()}`, generatedSecrets };
   const result = await deployPreparedFly(prepared, options, target, context, (line) => console.log(line));
   for (const note of notes) console.log(`Note: ${note}`);
@@ -374,15 +385,26 @@ export async function deployPreparedFly(
   log: (line: string) => void = () => {},
   relayDeps?: FlyRelayDeps,
 ): Promise<FlyDeployResult> {
-  const { plan } = prepared;
+  const { plan, existingSecretNames } = prepared;
   const secrets = { ...prepared.secrets };
-  const relayContext = { connect: Boolean(plan.tunnel), githubToken: context.githubToken, label: context.label };
+  const relayContext = {
+    connect: Boolean(plan.tunnel),
+    deviceSignIn: prepared.browserAuth === "device",
+    githubToken: context.githubToken,
+    label: context.label,
+    existingSecretNames,
+  };
   const relay = await resolveFlyRelaySecrets(options, secrets, relayContext, relayDeps);
   if (relay) {
     Object.assign(secrets, relay.secrets);
-    if (relay.enrolledInstallationId) log(`Enrolled a GitHub relay token for installation ${relay.enrolledInstallationId}.`);
+    if (relay.enrollment) log(`Enrolled GitHub relay token ${relay.enrollment.tokenId} for installation ${relay.enrollment.installationId}.`);
   }
-  return runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets }, target, log);
+  const result = await runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets, existingSecretNames }, target, log);
+  if (options.relay === true && relay?.enrollment && existingSecretNames?.has("PROPR_GH_RELAY_TOKEN")) {
+    log(`After verifying sign-in, revoke the previous relay token for ${plan.app}. Deploy enrollments for this app have labels starting with "fly:${plan.app}@". Keep the new token ${relay.enrollment.tokenId}.`);
+    log("Find the previous token ID with `propr relay list --url <previous-relay-url> --installation <previous-installation-id>`, then pass the ID and the same options to `propr relay revoke`.");
+  }
+  return result;
 }
 
 export function createDeployCommand(): Command {

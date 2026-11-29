@@ -46,6 +46,7 @@ import {
   FLY_MACHINE_STOP_TOKEN_SECRET,
   renderFlyMachineConfigJson,
   renderFlyToml,
+  validateFlyAppName,
   type FlyDeployPlan,
 } from "./flyMachineConfig.js";
 
@@ -82,6 +83,8 @@ export interface FlyDeployInput {
   secrets: Record<string, string>;
   /** Uploaded only when the app does not already have a secret of that name. */
   generatedSecrets: Record<string, string>;
+  /** Existing app's secret names, when already read for relay planning. */
+  existingSecretNames?: ReadonlySet<string>;
 }
 
 export interface FlyDeployResult {
@@ -101,6 +104,12 @@ export function flyRuntimeCredentialNote(plan: FlyDeployPlan, names: ReadonlySet
   if (plan.agentRuntime === "fly-machines" && !names.has("PROPR_FLY_API_TOKEN") && !names.has("FLY_API_TOKEN")) {
     return `Set the agent app's deploy token as PROPR_FLY_API_TOKEN or FLY_API_TOKEN on ${plan.app}, then rerun propr deploy fly to pass it to the app container.`;
   }
+}
+
+export async function readExistingFlySecretNames(target: FlyDeployTarget, app: string): Promise<ReadonlySet<string> | undefined> {
+  const appError = validateFlyAppName(app);
+  if (appError) throw new Error(appError);
+  if ((await target.appOwner(app)).exists) return new Set(await target.secretNames(app));
 }
 
 /**
@@ -171,7 +180,7 @@ export async function runFlyDeploy(
     : `Reusing volume ${plan.volumeName} in ${plan.region}.`);
   const volumeSizeGb = await confirmVolumeCapacity(plan, volume, target, log);
 
-  const existing = new Set(await target.secretNames(plan.app));
+  const existing = input.existingSecretNames ?? new Set(await target.secretNames(plan.app));
   const toSet: Record<string, string> = { ...input.secrets };
   // The container must write the GitHub App key file and point
   // GH_PRIVATE_KEY_PATH at it whenever the app has the key secret, or

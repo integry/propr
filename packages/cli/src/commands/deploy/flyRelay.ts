@@ -38,20 +38,23 @@ export interface FlyRelayOptions {
 export interface FlyRelayContext {
   /** Connect browser sign-in is selected (the tunnel flags were given). */
   connect: boolean;
+  /** Browsers sign in with device flow through the relay (no tunnel, OAuth client or demo). */
+  deviceSignIn?: boolean;
   /** GitHub token from `propr login`, if any. */
   githubToken?: string;
+  /** Names listed by Fly before enrollment. */
+  existingSecretNames?: ReadonlySet<string>;
 }
 
 export interface FlyRelayDeps {
   discoverInstallationId: (client: RelayClientOptions) => Promise<string>;
-  enrollRelayToken: (client: RelayClientOptions, body: { installationId: string; label: string }) => Promise<{ token: string }>;
+  enrollRelayToken: (client: RelayClientOptions, body: { installationId: string; label: string }) => Promise<{ token: string; token_id: string }>;
 }
 
 export interface FlyRelayResult {
   /** Secrets to merge over the collected ones. */
   secrets: Record<string, string>;
-  /** Set when a new relay token was enrolled. */
-  enrolledInstallationId?: string;
+  enrollment?: { installationId: string; tokenId: string };
 }
 
 /** keepOwnApp: the own App keeps GitHub API auth next to any relay credentials in the Machine env. */
@@ -122,13 +125,16 @@ function relayBaseUrl(options: FlyRelayOptions, secrets: Record<string, string>)
   return baseUrl;
 }
 
+export function hasFlyRelay(names: ReadonlySet<string> | undefined): boolean {
+  return names?.has("PROPR_GH_RELAY_TOKEN") === true && names.has("PROPR_GH_RELAY_URL");
+}
+
 /**
  * Decide what relay work the deploy needs, and fail on combinations that
- * cannot produce a working Machine. Synchronous and side-effect free, so it
- * runs before any Fly call (and on --dry-run).
+ * cannot produce a working Machine. Runs before enrollment or provisioning.
  */
 export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, string>, context: FlyRelayContext): RelayPlan {
-  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim());
+  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim()) || hasFlyRelay(context.existingSecretNames);
   const connectNeedsToken = context.connect && !hasRelayToken;
   const auto = options.relay === undefined;
 
@@ -144,9 +150,12 @@ export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, s
   const keepOwnApp = keepsOwnApp(options, secrets);
   if (keepOwnApp) assertOwnAppInstallation(secrets);
   if (!enroll) {
-    // Connect reads PROPR_GH_RELAY_URL without the hosted default the GitHub
-    // API path applies, so pin it next to an existing token.
-    if (context.connect && !secrets.PROPR_GH_RELAY_URL?.trim()) return { kind: "fill-url", baseUrl: relayBaseUrl(options, secrets), keepOwnApp };
+    // Connect and device sign-in read PROPR_GH_RELAY_URL without the hosted
+    // default the GitHub API path applies, so pin it next to an existing token.
+    const signInNeedsUrl = context.connect || (context.deviceSignIn === true && hasRelayToken);
+    if (signInNeedsUrl && !secrets.PROPR_GH_RELAY_URL?.trim() && !context.existingSecretNames?.has("PROPR_GH_RELAY_URL")) {
+      return { kind: "fill-url", baseUrl: relayBaseUrl(options, secrets), keepOwnApp };
+    }
     return { kind: "none", keepOwnApp };
   }
   if (!context.githubToken) {
@@ -191,9 +200,10 @@ export async function resolveFlyRelaySecrets(
   const installationId = options.installation ?? sharedAppInstallation(secrets) ?? (await deps.discoverInstallationId(client));
   const enrolled = await deps.enrollRelayToken(client, { installationId, label: context.label });
   const relay = { PROPR_GH_RELAY_URL: plan.baseUrl, PROPR_GH_RELAY_TOKEN: enrolled.token };
+  const enrollment = { installationId, tokenId: enrolled.token_id };
   if (plan.keepOwnApp) {
     // GH_INSTALLATION_ID stays the own App's; the token carries the shared one.
-    return { secrets: { ...relay, ...authMode }, enrolledInstallationId: installationId };
+    return { secrets: { ...relay, ...authMode }, enrollment };
   }
-  return { secrets: { ...relay, GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: installationId }, enrolledInstallationId: installationId };
+  return { secrets: { ...relay, GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: installationId }, enrollment };
 }

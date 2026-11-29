@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_PROPR_GH_RELAY_URL, parseTruthyEnvValue, resolveGithubAuthMode, validateIntakeModePrerequisites, type GithubEventIntakeMode } from "@propr/shared";
 import { deployPreparedFly, planFlyDryRunSecrets, prepareFlyDeploy, type DeployFlyOptions } from "../deployFly.js";
-import type { FlyDeployTarget } from "./flyDeployRunner.js";
+import { readExistingFlySecretNames, type FlyDeployTarget } from "./flyDeployRunner.js";
 import { buildAppEnv, buildMachineConfig, FLY_GH_PRIVATE_KEY_PATH, FLY_GH_PRIVATE_KEY_SECRET } from "./flyMachineConfig.js";
 import type { FlyRelayDeps } from "./flyRelay.js";
 
@@ -50,15 +50,16 @@ function flyApp() {
 
 const relayDeps: FlyRelayDeps = {
   discoverInstallationId: async () => "9001",
-  enrollRelayToken: async () => ({ token: "shared-relay-token" }),
+  enrollRelayToken: async () => ({ token: "shared-relay-token", token_id: "first-token-id" }),
 };
 
 /** One run, sequenced as runDeployFly sequences it. */
-async function deploy(app: ReturnType<typeof flyApp>, flags: Omit<DeployFlyOptions, "app">, envFile: Record<string, string>, githubToken?: string, deps: FlyRelayDeps = relayDeps) {
+async function deploy(app: ReturnType<typeof flyApp>, flags: Omit<DeployFlyOptions, "app">, envFile: Record<string, string>, githubToken?: string, deps: FlyRelayDeps = relayDeps, log?: (line: string) => void) {
   const options = { app: "my-propr", legacyDocker: true, ...flags };
-  const prepared = prepareFlyDeploy(options, IMAGES, { PROPR_ADMIN_USERS: "owner", ...envFile }, githubToken, () => "-----BEGIN KEY-----\n");
+  const names = await readExistingFlySecretNames(app.target, options.app);
+  const prepared = prepareFlyDeploy(options, IMAGES, { PROPR_ADMIN_USERS: "owner", ...envFile }, githubToken, () => "-----BEGIN KEY-----\n", names);
   const context = { githubToken, label: "fly:my-propr@h", generatedSecrets: { SESSION_SECRET: "s" } };
-  await deployPreparedFly(prepared, options, app.target, context, () => {}, deps);
+  await deployPreparedFly(prepared, options, app.target, context, log, deps);
   return app.machineEnv();
 }
 
@@ -101,8 +102,8 @@ test("redeploying an own-App app with relay credentials switches GitHub API auth
   assert.equal(second.GH_INSTALLATION_ID, "321");
   assert.deepEqual(authModes(second), ["relay", "relay"]);
 
-  // An enrollment on a later run binds its own installation again.
-  const third = await deploy(app, {}, OAUTH_ENV, "gh");
+  // A forced enrollment on a later run binds its own installation again.
+  const third = await deploy(app, { relay: true }, OAUTH_ENV, "gh");
   assert.equal(third.GH_AUTH_MODE, "relay");
   assert.equal(third.GH_INSTALLATION_ID, "9001");
 });
@@ -122,6 +123,54 @@ test("a run without GitHub credentials leaves the earlier relay enrollment in ch
   const second = await deploy(app, {}, OAUTH_ENV);
   assert.equal(second.GH_AUTH_MODE, "relay");
   assert.deepEqual(authModes(second), ["relay", "relay"]);
+});
+
+test("a device sign-in redeploy reuses the relay credentials listed only on Fly", async () => {
+  const app = flyApp();
+  const flags = { agentRuntime: "sprites", legacyDocker: false };
+  await deploy(app, flags, {}, "gh");
+
+  const unexpectedEnrollment: FlyRelayDeps = {
+    discoverInstallationId: async () => assert.fail("redeploy discovered an installation"),
+    enrollRelayToken: async () => assert.fail("redeploy enrolled a token"),
+  };
+  let secretListings = 0;
+  const secretNames = app.target.secretNames;
+  app.target.secretNames = async (name) => {
+    secretListings += 1;
+    return secretNames(name);
+  };
+  const setSecrets = app.target.setSecrets;
+  app.target.setSecrets = async (name, values) => {
+    assert.equal(Object.hasOwn(values, "PROPR_GH_RELAY_TOKEN"), false);
+    assert.equal(Object.hasOwn(values, "PROPR_GH_RELAY_URL"), false);
+    await setSecrets(name, values);
+  };
+
+  for (const githubToken of [undefined, "gh"]) {
+    const env = await deploy(app, flags, {}, githubToken, unexpectedEnrollment);
+    // machineEnv only contains secrets explicitly mapped into the app container.
+    assert.equal(env.PROPR_GH_RELAY_TOKEN, "shared-relay-token");
+    assert.equal(env.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
+    assert.deepEqual(authModes(env), ["relay", "relay"]);
+  }
+  assert.equal(secretListings, 2, "each redeploy reuses a single secret-name listing");
+});
+
+test("--relay rotates the Fly-only token and identifies the previous enrollment for revocation", async () => {
+  const app = flyApp();
+  await deploy(app, {}, {}, "gh");
+  const lines: string[] = [];
+  const env = await deploy(app, { relay: true }, {}, "gh", {
+    ...relayDeps,
+    enrollRelayToken: async () => ({ token: "replacement-secret", token_id: "replacement-id" }),
+  }, (line) => lines.push(line));
+  assert.equal(env.PROPR_GH_RELAY_TOKEN, "replacement-secret");
+  const guidance = lines.join("\n");
+  assert.match(guidance, /propr relay revoke/);
+  assert.match(guidance, /fly:my-propr@/);
+  assert.match(guidance, /Keep the new token replacement-id/);
+  assert.ok(lines.every((line) => !line.includes("replacement-secret")));
 });
 
 test("redeploying an own-App app without new GitHub credentials keeps the App key wired into the Machine", async () => {
