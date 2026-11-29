@@ -123,6 +123,10 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   // Antigravity's raw terminal treats LF as Ctrl+J and expects CR for Enter.
   const enterKey = agent.type === 'antigravity' ? '\r' : '\n';
 
+  // Terminal output accumulates, so an earlier menu stays visible after the OAuth link arrives.
+  const showGoogleLoginHint = agent.type === 'antigravity' && session?.status === 'running'
+    && session.output.lastIndexOf('Select login method:') > session.output.lastIndexOf('https://');
+
   const close = useCallback(async () => {
     if (closingRef.current) return;
     closingRef.current = true;
@@ -396,7 +400,11 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
                 {key.label}
               </button>
             ))}
-            <span className="ml-1">Use these for provider and login-method menus.</span>
+            <span className="ml-1">
+              {showGoogleLoginHint
+                ? 'Google OAuth is selected by default. Click the Enter button to continue.'
+                : 'Use these for provider and login-method menus.'}
+            </span>
           </div>
         </div>
 

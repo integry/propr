@@ -132,13 +132,23 @@ describe('AgentLoginModal', () => {
 
   it('sends carriage return for Antigravity menu selections and authorization codes', async () => {
     const antigravity = { ...agent, id: 'antigravity-1', type: 'antigravity' as const, alias: 'Antigravity' };
+    const menu = 'Select login method:\n > 1. Google OAuth\n   2. Use a Google Cloud project';
+    const hint = 'Google OAuth is selected by default. Click the Enter button to continue.';
+    vi.mocked(startAgentLogin).mockResolvedValue({ ...runningSession, output: menu });
+    vi.mocked(sendAgentLoginInput).mockResolvedValue({
+      ...runningSession,
+      output: menu + '\nOpen https://accounts.google.com/ and enter the authorization code.',
+    });
     render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
-    await screen.findByText('Waiting for login');
+    await screen.findByText(hint);
 
     fireEvent.click(screen.getByRole('button', { name: 'Enter' }));
     await waitFor(() => {
       expect(sendAgentLoginInput).toHaveBeenNthCalledWith(1, antigravity.id, runningSession.id, '\r');
     });
+
+    await screen.findByRole('link', { name: 'https://accounts.google.com/' });
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Login response or confirmation code'), {
       target: { value: 'example-code' },
