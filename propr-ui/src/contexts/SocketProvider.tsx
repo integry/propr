@@ -10,6 +10,7 @@ import {
   handleDesktopAccessCode,
   subscribeDesktopConnectionScope,
 } from '../api/apiClient';
+import { navigateToBrowserLogin } from '../api/browserLoginNavigation';
 import { isDesktopRuntime } from '../config/runtimeMode';
 import { reportGitHubTokenRefreshError } from '../api/githubTokenRefresh';
 import {
@@ -39,6 +40,18 @@ const noDisableReasons: SocketProviderDisableReasons = {
   demoMode: false,
   currentUserLoading: false,
   currentUserAbsent: false,
+};
+
+interface SocketAuthenticationErrorData {
+  code?: string;
+  reason?: string;
+}
+
+/** A browser socket refused for a new GitHub sign-in goes to the login page, like an HTTP 401. */
+const routeBrowserReauth = (value: SocketAuthenticationErrorData | undefined): boolean => {
+  if (isDesktopRuntime() || value?.code !== 'GITHUB_REAUTH_REQUIRED') return false;
+  navigateToBrowserLogin(value.code, value.reason);
+  return true;
 };
 
 const refreshDesktopActiveWork = (): void => {
@@ -171,13 +184,15 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({
       handleDisconnected();
       refreshDesktopActiveWork();
       console.error('[SocketContext] Connection error:', error.message);
-      const code = (error as Error & { data?: { code?: string } }).data?.code;
-      if (reportGitHubTokenRefreshError(code)) return;
-      handleAuthenticationCode(code);
+      const data = (error as Error & { data?: SocketAuthenticationErrorData }).data;
+      if (routeBrowserReauth(data)) return;
+      if (reportGitHubTokenRefreshError(data?.code)) return;
+      handleAuthenticationCode(data?.code);
     };
 
-    const authenticationError = (value: { code?: string } | undefined) => {
+    const authenticationError = (value: SocketAuthenticationErrorData | undefined) => {
       if (!isCurrentScope()) return;
+      if (routeBrowserReauth(value)) return;
       if (reportGitHubTokenRefreshError(value?.code)) return;
       if (isDesktopRuntime()) {
         handleAuthenticationCode(value?.code, true);
@@ -434,9 +449,5 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({
     ...activitySurface.subscriptions,
   };
 
-  return (
-    <SocketContext.Provider value={value}>
-      {children}
-    </SocketContext.Provider>
-  );
+  return <SocketContext.Provider value={value}>{children}</SocketContext.Provider>;
 };

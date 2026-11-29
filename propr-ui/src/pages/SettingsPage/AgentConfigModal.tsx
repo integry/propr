@@ -1,22 +1,25 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Eye, EyeOff, ExternalLink } from 'lucide-react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
   getManagedAgentConfigPath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
+  supportsPastedAgentCredentials,
   type ReasoningLevel,
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
+import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
+import MistralApiKeyField from './MistralApiKeyField';
 import {
   createNewAgentFormData,
   buildAgentConfig,
   formDataForNewAgentCredentialSetup,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
+  showsPastedCredentials, storedCredentialAgentId,
   updateModelReasoningLevel,
   validateAgentFormData,
   type AgentFormData,
@@ -44,29 +47,25 @@ interface AgentConfigModalProps {
   agent: AgentConfig | null;
   existingAliases: string[];
   onClose: () => void;
-  onSave: (agent: AgentConfig, options?: { loginAfterSave: boolean }) => void;
+  onSave: (agent: AgentConfig, options?: { loginAfterSave: boolean; credential?: PendingAgentCredential }) => void;
   saving?: boolean;
+  onStoredCredentialRemoved?: (agentId: string) => void;
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent,
-  existingAliases,
-  onClose,
-  onSave,
-  saving = false,
+  agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved,
 }) => {
   const isEditing = agent !== null;
 
   const [formData, setFormData] = useState<AgentFormData>(createNewAgentFormData);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
+  const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
-
-  const [showApiKey, setShowApiKey] = useState(false);
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -131,8 +130,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const handleTypeChange = (newType: AgentType) => {
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
-    // API-key credentials are a Pi option; other types fall back to a login.
-    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'apiKey';
+    setPendingCredential(null);
+    // Pasted credentials and API keys depend on the type; others fall back to a login.
+    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste' || credentialSetup === 'apiKey';
+    if (credentialSetup === 'paste' && !supportsPastedAgentCredentials(newType)) setCredentialSetup('login');
     if (credentialSetup === 'apiKey' && newType !== 'pi') setCredentialSetup('login');
     setFormData(prev => ({
       ...prev,
@@ -164,8 +165,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setErrors(prev => ({ ...prev, configPath: '', apiKeys: '' }));
     setFormData(prev => ({
       ...prev,
-      // API keys keep a managed (initially empty) Pi dir, not the host one.
-      configPath: (next === 'login' || next === 'apiKey') && isAgentLoginSupported(prev.type)
+      // Pasted credentials and API keys keep a managed (initially empty) dir, not the host one.
+      configPath: (next === 'login' || next === 'paste' || next === 'apiKey') && isAgentLoginSupported(prev.type)
         ? getManagedAgentConfigPath(prev.id!, prev.type)
         : AGENT_DEFAULTS[prev.type].configPath,
     }));
@@ -232,6 +233,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const validateForm = (): boolean => {
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isEditing ? undefined : credentialSetup);
+    if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
+      newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
+    }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -250,12 +254,16 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       ? formData
       : formDataForNewAgentCredentialSetup(formData, credentialSetup, envVarsForCredentialSetup(formData, credentialSetup)));
 
+    const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
+      ? pendingCredential
+      : undefined;
     onSave(agentToSave, {
       loginAfterSave: shouldLoginAfterSave(
         isEditing,
         credentialSetup,
         formData.type,
       ),
+      ...(credential ? { credential } : {}),
     });
   };
 
@@ -290,46 +298,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             onVersionChange={handleVersionChange}
           />
 
-          {/* Mistral API Key - Only shown for Vibe agents */}
           {formData.type === 'vibe' && (
-            <div>
-              <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="mistralApiKey">
-                Mistral API Key
-              </label>
-              <div className="relative">
-                <input
-                  type={showApiKey ? 'text' : 'password'}
-                  id="mistralApiKey"
-                  value={formData.envVars?.MISTRAL_API_KEY || ''}
-                  onChange={(e) => setFormData(prev => ({
-                    ...prev,
-                    envVars: { ...prev.envVars, MISTRAL_API_KEY: e.target.value }
-                  }))}
-                  placeholder="Enter your Mistral API key"
-                  className="w-full px-3 py-1.5 pr-10 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 font-mono text-sm"
-                  autoComplete="off"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey(!showApiKey)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                  title={showApiKey ? 'Hide API key' : 'Show API key'}
-                >
-                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <p className="mt-1 text-xs text-gray-500 flex items-center gap-1">
-                Get your API key from
-                <a
-                  href="https://chat.mistral.ai/code/extensions"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary-600 hover:text-primary-700 inline-flex items-center gap-0.5"
-                >
-                  Mistral AI <ExternalLink className="w-3 h-3" />
-                </a>
-              </p>
-            </div>
+            <MistralApiKeyField
+              value={formData.envVars?.MISTRAL_API_KEY || ''}
+              onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
+            />
           )}
 
           {/* Alias */}
@@ -364,6 +337,20 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               setFormData(prev => ({ ...prev, configPath }));
             }}
           />
+
+          {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
+            <AgentPastedCredentials
+              type={formData.type}
+              agentId={storedCredentialAgentId(agent, formData.type)}
+              value={pendingCredential}
+              onChange={next => {
+                setPendingCredential(next);
+                setErrors(prev => ({ ...prev, pastedCredential: '' }));
+              }}
+              onStoredCredentialRemoved={onStoredCredentialRemoved}
+              error={errors.pastedCredential}
+            />
+          )}
 
           {formData.type === 'pi' && (
             <PiAgentFields

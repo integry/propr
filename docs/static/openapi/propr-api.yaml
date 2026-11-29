@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 335
+    total: 344
     documented: 95
-    undocumented: 240
+    undocumented: 249
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -1491,6 +1491,106 @@ paths:
       x-propr-permission: instance.manage_agents
       x-undocumented: true
       x-legacy-error: true
+  /api/agents/{agentId}/credentials:
+    get:
+      operationId: getApiAgentsAgentIdCredentials
+      summary: GET /api/agents/{agentId}/credentials
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+    put:
+      operationId: putApiAgentsAgentIdCredentials
+      summary: PUT /api/agents/{agentId}/credentials
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/credentials/{kind}:
+    delete:
+      operationId: deleteApiAgentsAgentIdCredentialsKind
+      summary: DELETE /api/agents/{agentId}/credentials/{kind}
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
   /api/agents/{agentId}/discovered-models:
     get:
       operationId: getApiAgentsAgentIdDiscoveredModels
@@ -1843,6 +1943,54 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
       x-legacy-error: true
+  /api/auth/device/cancel:
+    post:
+      operationId: postApiAuthDeviceCancel
+      summary: POST /api/auth/device/cancel
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/device/poll:
+    post:
+      operationId: postApiAuthDevicePoll
+      summary: POST /api/auth/device/poll
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/device/start:
+    post:
+      operationId: postApiAuthDeviceStart
+      summary: POST /api/auth/device/start
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
   /api/auth/github:
     get:
       operationId: startGitHubLogin
@@ -1884,6 +2032,54 @@ paths:
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
+      x-legacy-error: true
+  /api/auth/reauth-reason:
+    get:
+      operationId: getApiAuthReauthReason
+      summary: GET /api/auth/reauth-reason
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/reauth-reason/clear:
+    post:
+      operationId: postApiAuthReauthReasonClear
+      summary: POST /api/auth/reauth-reason/clear
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/sign-in-method:
+    get:
+      operationId: getApiAuthSignInMethod
+      summary: GET /api/auth/sign-in-method
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
       x-legacy-error: true
   /api/auth/user:
     get:

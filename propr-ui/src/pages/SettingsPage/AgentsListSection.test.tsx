@@ -5,6 +5,13 @@ import { checkAgentHealth } from '../../api/agentHealthApi';
 import AgentsListSection from './AgentsListSection';
 
 vi.mock('../../api/agentHealthApi', () => ({ checkAgentHealth: vi.fn() }));
+const credentialApi = vi.hoisted(() => ({
+  getAgentCredentials: vi.fn(),
+  clearAgentCredential: vi.fn(),
+  setAgentCredential: vi.fn(),
+}));
+vi.mock('../../api/agentCredentialApi', () => credentialApi);
+vi.mock('../../api/proprApi', () => ({ getOpenCodeModels: vi.fn().mockResolvedValue({ models: [] }) }));
 
 beforeEach(() => {
   vi.mocked(checkAgentHealth).mockReset().mockImplementation(async agentId => ({ agentId, status: 'ready', model: 'test' }));
@@ -288,6 +295,34 @@ describe('agent health checks', () => {
     await screen.findByText('Ready');
     expect(checkAgentHealth).toHaveBeenCalledTimes(2);
     expect(checkAgentHealth).toHaveBeenLastCalledWith('vibe-1', expect.any(String), true);
+  });
+
+  it('rechecks a Ready agent after its only stored credential is removed', async () => {
+    credentialApi.getAgentCredentials.mockResolvedValue({
+      agentId: 'codex-1', loginPresent: false,
+      credentials: [{ kind: 'openai-api-key', set: true, last4: 'WXYZ' }, { kind: 'codex-auth-json', set: false }],
+    });
+    credentialApi.clearAgentCredential.mockResolvedValue({
+      agentId: 'codex-1', loginPresent: false,
+      credentials: [{ kind: 'openai-api-key', set: false }, { kind: 'codex-auth-json', set: false }],
+    });
+    render(<AgentsListSection {...props} agents={[agents[0]]} />);
+    expect(await screen.findByText('Ready')).toBeVisible();
+    expect(checkAgentHealth).toHaveBeenCalledTimes(1);
+
+    vi.mocked(checkAgentHealth).mockResolvedValueOnce({
+      agentId: 'codex-1', status: 'error', errorCode: 'auth_required', error: 'No credential stored for this agent',
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for codex' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Edit/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(credentialApi.clearAgentCredential).toHaveBeenCalledWith('codex-1', 'openai-api-key'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => expect(checkAgentHealth).toHaveBeenCalledTimes(2));
+    expect(checkAgentHealth).toHaveBeenLastCalledWith('codex-1', expect.any(String), true);
+    expect(await screen.findByRole('alert')).toHaveTextContent('No credential stored for this agent');
+    expect(screen.queryByText('Ready')).not.toBeInTheDocument();
   });
 
   it('ignores a stale result after an agent is disabled or edited', async () => {

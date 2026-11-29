@@ -305,7 +305,7 @@ export function prepareFlyDeploy(
     notes.push(`Browser sign-in uses the stack's GitHub OAuth client; its callback URL must be ${flyOAuthCallbackUrl(plan)}.`);
   }
   if (browserAuth === "device") {
-    notes.push("Browser sign-in uses GitHub device flow with the relay's GitHub App. Device Flow must be enabled on that App.");
+    notes.push("Browser sign-in uses GitHub device flow with the relay's GitHub App: no OAuth App or callback URL. Device Flow must be enabled on that App.");
   }
   // Fly secrets are only ever added or replaced: a PROPR_DEMO_MODE=true left
   // by an earlier deploy would keep the API in demo mode (no sign-in at all)

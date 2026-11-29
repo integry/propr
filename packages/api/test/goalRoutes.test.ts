@@ -1,5 +1,8 @@
 /* eslint-disable max-lines -- goal route regressions share one database and route fixture */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { mock, test } from 'node:test';
 import type { Request, Response } from 'express';
 import knex from 'knex';
@@ -539,9 +542,40 @@ test('goal routes keep metadata owner-scoped and queue ordinary input on the sam
         assert.equal(stoppingDelete.state.status, 409);
         assert.equal((await database('goals').where({ goal_id: 'goal-9' }).first()).desired_state, 'cancelled');
 
-        const deleted = response();
-        await routes.remove(request('owner-2', { goalId: 'goal-9' }), deleted.res);
-        assert.equal(deleted.state.status, 204);
+        // A Pi session store the worker cannot remove keeps the goal, so deleting it again retries the removal.
+        const sessionsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-route-pi-sessions-'));
+        const previousSessionsRoot = process.env.PI_GOAL_SESSIONS_PATH;
+        process.env.PI_GOAL_SESSIONS_PATH = sessionsRoot;
+        const sessionDir = path.join(sessionsRoot, 'goal-9');
+        fs.mkdirSync(sessionDir);
+        fs.writeFileSync(path.join(sessionDir, '2026-11-28_session-1.jsonl'), '{}\n');
+        try {
+            const realRm = fs.promises.rm;
+            const deniedRm = mock.method(fs.promises, 'rm', async (target: fs.PathLike, options?: fs.RmOptions) => {
+                if (String(target) === sessionDir) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+                return realRm(target, options);
+            });
+            const denied = response();
+            try {
+                await routes.remove(request('owner-2', { goalId: 'goal-9' }), denied.res);
+            } finally {
+                deniedRm.mock.restore();
+            }
+            assert.equal(denied.state.status, 409);
+            assert.match((denied.state.body as { message: string }).message, /permission denied.*delete it again to retry/s);
+            assert.ok(await database('goals').where({ goal_id: 'goal-9' }).first());
+            assert.ok(await database('tasks').where({ task_id: 'goal-task-9' }).first());
+            assert.ok(fs.existsSync(sessionDir));
+
+            const deleted = response();
+            await routes.remove(request('owner-2', { goalId: 'goal-9' }), deleted.res);
+            assert.equal(deleted.state.status, 204);
+            assert.equal(fs.existsSync(sessionDir), false);
+        } finally {
+            if (previousSessionsRoot === undefined) delete process.env.PI_GOAL_SESSIONS_PATH;
+            else process.env.PI_GOAL_SESSIONS_PATH = previousSessionsRoot;
+            fs.rmSync(sessionsRoot, { recursive: true, force: true });
+        }
         assert.equal(await database('goals').where({ goal_id: 'goal-9' }).first(), undefined);
         assert.equal(await database('tasks').where({ task_id: 'goal-task-9' }).first(), undefined);
         assert.equal(await database('task_history').where({ task_id: 'goal-task-9' }).first(), undefined);

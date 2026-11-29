@@ -8,7 +8,9 @@ login or logout during the run wins. Only the refresh fields of an existing
 OAuth entry are written back (REFRESH_FIELDS), merged into the current host
 entry: any other change the task made to auth.json stays in the disposable
 copy. API-key entries are never rewritten, and nothing is written when no
-refresh field changed. When the disposable copy cannot be read back after the
+refresh field changed. A changed entry is written only when it looks like a
+genuine OAuth refresh (the shared oauth_refresh_policy.py); otherwise the host
+entry is kept and one warning names the provider and the failed rule. When the disposable copy cannot be read back after the
 run (oversized, not a JSON object, not a regular file) while the seed held
 OAuth logins, the host file is kept and the possibly lost refresh is reported.
 
@@ -33,6 +35,7 @@ Usage:
 """
 
 import errno
+import importlib.util
 import json
 import math
 import os
@@ -166,20 +169,41 @@ def refresh_fields(seeded_entry):
     return fields
 
 
-def refresh_update(seeded_entry, runtime_entry):
-    """The refresh fields Pi changed in one entry, or None when it is no valid refresh."""
-    if not all(name in runtime_entry and check(runtime_entry[name]) for name, check in TOKEN_FIELDS.items()):
+def load_refresh_policy():
+    """The shared refresh check (oauth_refresh_policy.py), loaded by path from
+    this script's root-owned directory: never through sys.path, no bytecode."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oauth_refresh_policy.py")
+    spec = importlib.util.spec_from_file_location("propr_oauth_refresh_policy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MISSING = object()
+
+
+def refresh_update(seeded_entry, runtime_entry, provider="?", policy=None):
+    """The refresh fields Pi changed in one entry, or None when nothing changed
+    or the change is no genuine refresh (then with one warning)."""
+    fields = refresh_fields(seeded_entry)
+    # A format field the refresh did not return is no change: the host keeps its own.
+    changed = any(runtime_entry.get(name, MISSING) != seeded_entry.get(name, MISSING) for name in TOKEN_FIELDS) or any(
+        name in runtime_entry and runtime_entry[name] != seeded_entry.get(name) for name in fields if name not in TOKEN_FIELDS
+    )
+    if not changed:
         return None
-    update = {}
-    for name, check in refresh_fields(seeded_entry).items():
-        if name not in runtime_entry:
-            # A format field the refresh did not return: the host keeps its own.
-            continue
-        if not check(runtime_entry[name]):
-            return None
-        if runtime_entry[name] != seeded_entry.get(name):
-            update[name] = runtime_entry[name]
-    return update or None
+    policy = policy or load_refresh_policy()
+    reason = policy.refusal("pi", seeded_entry, runtime_entry)
+    if reason is None:
+        for name, check in fields.items():
+            if name in runtime_entry and not check(runtime_entry[name]):
+                reason = f"{name} has the wrong type"
+                break
+    if reason is not None:
+        policy.warn_refused("Pi", provider, reason)
+        return None
+    return {name: runtime_entry[name] for name in fields if name in runtime_entry and runtime_entry[name] != seeded_entry.get(name)}
 
 
 def write_private(path, content, original=None):
@@ -332,16 +356,19 @@ def refreshed_entries(seeded, runtime):
 
     Only these fields are ever written back. Every other change to the runtime
     copy (other fields of the entry, new or removed entries, API keys) stays
-    disposable, and an entry whose refresh fields are missing or mistyped is
-    not written at all.
+    disposable, and an entry whose change does not look like a genuine OAuth
+    refresh (oauth_refresh_policy.py: new access token, later expiry, refresh
+    token kept or rotated, seeded formats) is not written at all.
     """
     if not isinstance(seeded, dict) or not isinstance(runtime, dict):
         return {}
     changes = {}
-    for provider, entry in runtime.items():
+    policy = None
+    for provider, entry in sorted(runtime.items()):
         if not (is_oauth(entry) and is_oauth(seeded.get(provider))):
             continue
-        update = refresh_update(seeded[provider], entry)
+        policy = policy or load_refresh_policy()
+        update = refresh_update(seeded[provider], entry, provider, policy)
         if update:
             changes[provider] = update
     return changes

@@ -55,6 +55,13 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     type: 'claude',
     containerConfigPath: '/home/node/.claude',
     command: ['claude', 'auth', 'login'],
+    // Claude Code 2.1+ prints a compacted `oauth/authorize?<scopes><challenge>`
+    // sign-in link by default; ask for the full URL (client_id, redirect_uri,
+    // code_challenge and state) so the link in the session output is the one
+    // the CLI's own OAuth flow is waiting on, on every runtime.
+    environment: {
+      CLAUDE_CODE_FULL_SIGN_IN_LINK: '1',
+    },
   },
   codex: {
     type: 'codex',
