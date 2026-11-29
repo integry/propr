@@ -60,6 +60,20 @@ export const WORKSPACE_AGENT_USER = 'node';
  */
 export const WORKSPACE_DIRECT_AGENT_LAUNCH = 'propr-workspace-transport:run-as-agent';
 
+/** The remote runtimes launch scratch runs from a clean image or checkpoint. */
+export const SCRATCH_WORKSPACE_SCRIPT = `set -eu
+workspace="$1"
+shift
+mkdir -p -- "$workspace"
+cd -- "$workspace"
+contents="$(ls -A)"
+if [ -n "$contents" ]; then
+    echo "ProPR scratch workspace: $workspace is not empty" >&2
+    exit ${WORKSPACE_BOOTSTRAP_FAILURE_EXIT}
+fi
+chown ${WORKSPACE_AGENT_USER}:${WORKSPACE_AGENT_USER} .
+exec su-exec ${WORKSPACE_AGENT_USER} "$@"`;
+
 /**
  * Whether a run's `user` (`uid[:gid]` or `name[:group]`) starts the transport
  * wrapper as root, the one identity that can drop the setup hook and agent to

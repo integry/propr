@@ -5,7 +5,7 @@ import { execSync } from 'child_process';
 import logger from '../../utils/logger.js';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
-import { assertNativeGoalRuntime, runAgent } from '../runtime/registry.js';
+import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
@@ -34,6 +34,7 @@ import { failedExecutionResult, usageLimitExecutionResult, recordUnreturnedFaile
 export { UsageLimitError };
 
 const DEFAULT_CODEX_MAX_TURNS = 1000;
+const CODEX_ANALYSIS_WORKSPACE = '/tmp/codex-analysis';
 const ANALYSIS_AGENT_TANK_TIMEOUT_MS = parseInt(process.env.ANALYSIS_AGENT_TANK_TIMEOUT_MS || '2000', 10);
 
 type CodexExecutionOutput = ExecutionResult;
@@ -265,19 +266,21 @@ export class CodexAgent implements Agent {
 
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
-        const analysisWorkspace = readOnlyWorkspacePath || this.ensureAnalysisWorkspace();
-
         try {
+            const analysisWorkspace = readOnlyWorkspacePath || (getAgentRuntime(this.config).capabilities.supportsBindMounts
+                ? this.ensureAnalysisWorkspace()
+                : CODEX_ANALYSIS_WORKSPACE);
             const effectiveReasoningLevel = await this.resolveEffectiveReasoningLevel(reasoningLevel, effectiveModel, useConfiguredReasoningLevel);
             const runSpec = this.buildRunSpec({
                 worktreePath: analysisWorkspace,
-                ...await prepareAnalysisGitAccess(options, analysisWorkspace),
+                ...await prepareAnalysisGitAccess(options, analysisWorkspace, this.config),
                 modelName: effectiveModel === 'unknown' ? undefined : effectiveModel,
                 issueNumber: 0, jsonOutput: true, taskId, executionType, reasoningLevel: effectiveReasoningLevel,
                 readOnlyWorkspace: !!readOnlyWorkspacePath,
                 repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands,
             });
 
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'codex',
                 async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
@@ -319,7 +322,7 @@ export class CodexAgent implements Agent {
      * Ensures the analysis workspace directory exists as a git repo writable by the container node user.
      */
     private ensureAnalysisWorkspace(): string {
-        const workspace = '/tmp/codex-analysis';
+        const workspace = CODEX_ANALYSIS_WORKSPACE;
         try {
             if (!fs.existsSync(workspace)) fs.mkdirSync(workspace, { recursive: true });
             if (!fs.existsSync(`${workspace}/.git`)) {

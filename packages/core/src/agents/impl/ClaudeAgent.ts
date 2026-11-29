@@ -329,7 +329,7 @@ export class ClaudeAgent implements Agent {
                 useConfiguredReasoningLevel
             );
             const runSpec = buildClaudeRunSpec(this.config, this.maxTurns, {
-                worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path),
+                worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path, this.config),
                 modelName: effectiveModel, issueNumber: 0, systemPrompt: 'You are a helpful assistant.',
                 tools: analysisWorkspace.tools, taskId, executionType,
                 readOnlyWorkspace: analysisWorkspace.readOnly,
@@ -337,6 +337,7 @@ export class ClaudeAgent implements Agent {
                 reasoningLevel: effectiveReasoningLevel
             });
 
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'claude',
                 async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },

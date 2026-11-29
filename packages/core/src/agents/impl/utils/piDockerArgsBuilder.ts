@@ -1,11 +1,15 @@
 import fs from 'fs';
 import path from 'node:path';
+import { AgentRunSpecBuilder, agentRunNetwork } from '../../runtime/agentRunSpec.js';
+import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
+import type { AgentRunSpec } from '../../runtime/types.js';
+import { resolveAgentContainerResources } from '../../agentContainerResources.js';
 import type { AgentConfig, AgentToolPolicy } from '../../types.js';
 import type { PiThinkingLevel } from '../../../config/configManagerReasoning.js';
 import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../../agentGitAccess.js';
 import { agentContainerNetwork } from '../../agentContainerNetwork.js';
 import { piToolPolicyArgs } from '../../agentToolPolicy.js';
-import { buildAgentContainerResourceArgs, wrapDockerRunArgsWithRepoSetup } from '../../../claude/docker/repoSetupWrapper.js';
+import { wrapDockerRunArgsWithRepoSetup } from '../../../claude/docker/repoSetupWrapper.js';
 import { openCodeEnvVarRejection } from '../openCodeEnvForwarding.js';
 import { toPiCliModel } from '../piModelIds.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
@@ -59,6 +63,8 @@ export interface PiDockerArgsParams {
 
 export interface PiDockerInvocation {
     args: string[];
+    /** Analysis also carries a runtime-neutral spec for runtimes without Docker. */
+    spec?: AgentRunSpec;
     /**
      * Secret values the container reads through `-e NAME`, passed in the docker
      * client's environment so they never appear in its argument list.
@@ -185,27 +191,41 @@ export function buildPiDockerArgs(params: PiDockerArgsParams, githubToken: strin
     // Tool policies (MCP servers, extension items) only apply to task runs.
     const toolPolicy = analysis ? undefined : params.toolPolicy;
     const { secretEnv, configEnv, cliArgs: toolPolicyArgs } = buildPiContainerEnv({ config, githubToken, repositoryInspection, toolPolicy, environment: analysis ? undefined : params.environment });
-    const workspaceMode = analysis ? 'ro' : 'rw';
     const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
     const configMountArgs = buildPiConfigMountArgs({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
     const containerName = buildPiContainerName(config.alias, executionType || (issueNumber === 0 ? 'analysis' : `issue-${issueNumber}`), taskId, modelName);
+    if (analysis) {
+        const builder = new AgentRunSpecBuilder({
+            agentType: 'pi', image: config.dockerImage, alias: config.alias, name: containerName, stdin: true,
+            user: '0:0', network: agentRunNetwork(agentContainerNetwork()),
+            workspace: { hostPath: worktreePath, containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : WORKSPACE, readOnly: true },
+        }).workspaceMount()
+            .dockerOptions(gitMountArgs, 'git')
+            .dockerOptions(configMountArgs, 'credential')
+            .env('PROPR_AGENT_TYPE', 'pi')
+            .env('PROPR_PI_SOURCE_DIR', PI_CONTAINER_SOURCE_DIR)
+            .env('PROPR_PI_RUNTIME_HOME', PI_CONTAINER_RUNTIME_HOME)
+            .env('PROPR_REPO_SETUP', '0');
+        for (const name of [...Object.keys(secretEnv), ...Object.keys(configEnv)]) builder.env(name);
+        builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential')
+            .command(...buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection }));
+        const spec = Object.assign(builder.build(), { resources: resolveAgentContainerResources() });
+        return { args: renderDockerRunArgs(spec), spec, secretEnv, configEnv };
+    }
     const dockerArgs = [
         'run', '--rm', '-i', '--name', containerName, '--security-opt', 'no-new-privileges', '--network', agentContainerNetwork(toolPolicy), '--user', '0:0',
-        // The scout sees the repository only through its MCP server's root, never the working directory.
-        '-v', `${worktreePath}:${repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : WORKSPACE}:${workspaceMode}`,
+        '-v', `${worktreePath}:${WORKSPACE}:rw`,
         ...gitMountArgs,
         ...configMountArgs,
         ...(goalSession ? ['-v', `${goalSession.hostDir}:${PI_CONTAINER_GOAL_SESSION_DIR}:rw`, '-e', `${PI_GOAL_SESSION_DIR_ENV}=${PI_CONTAINER_GOAL_SESSION_DIR}`] : []),
         '-e', 'PROPR_AGENT_TYPE=pi',
         '-e', `PROPR_PI_SOURCE_DIR=${PI_CONTAINER_SOURCE_DIR}`,
         '-e', `PROPR_PI_RUNTIME_HOME=${PI_CONTAINER_RUNTIME_HOME}`,
-        ...(analysis ? ['-e', 'PROPR_REPO_SETUP=0'] : []),
         ...Object.keys(secretEnv).flatMap(name => ['-e', name]),
         ...Object.keys(configEnv).flatMap(name => ['-e', name]),
         ...buildAgentGitCredentialArgs(),
         '-w', WORKSPACE, config.dockerImage,
         ...buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection, toolPolicyArgs, goalSession }),
     ];
-    if (analysis) return { args: [dockerArgs[0], ...buildAgentContainerResourceArgs(), ...dockerArgs.slice(1)], secretEnv, configEnv };
     return { args: wrapDockerRunArgsWithRepoSetup(dockerArgs, config.dockerImage, 'pi'), secretEnv, configEnv };
 }

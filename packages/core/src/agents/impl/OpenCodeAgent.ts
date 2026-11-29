@@ -6,7 +6,7 @@ import path from 'path';
 import { execSync } from 'child_process';
 import logger from '../../utils/logger.js';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
-import { runAgent } from '../runtime/registry.js';
+import { getAgentRuntime, runAgent } from '../runtime/registry.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
@@ -171,16 +171,19 @@ export class OpenCodeAgent implements Agent {
         const effectiveModel = model || this.config.defaultModel || 'unknown';
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands === true, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
-        const analysisWorkspace = resolveOpenCodeAnalysisWorkspace(
-            readOnlyWorkspacePath,
-            () => this.ensureAnalysisWorkspace(),
-            workspacePath => this.cleanupAnalysisWorkspace(workspacePath)
-        );
-        const analysisConfigPath = this.createAnalysisConfigSnapshot();
-        const analysisDataPath = this.resolveAnalysisDataPath();
-
+        let analysisWorkspace: OpenCodeAnalysisWorkspace | undefined;
+        let analysisConfigPath: string | undefined;
         try {
-            const runSpec = await this.buildRunSpec({ worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path), modelName: effectiveModel === 'unknown' ? undefined : effectiveModel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: true, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands === true, configPath: analysisConfigPath, dataPath: analysisDataPath });
+            const remoteScratch = !readOnlyWorkspacePath && !getAgentRuntime(this.config).capabilities.supportsBindMounts;
+            analysisWorkspace = resolveOpenCodeAnalysisWorkspace(
+                remoteScratch ? DEFAULT_OPENCODE_ANALYSIS_ROOT : readOnlyWorkspacePath,
+                () => this.ensureAnalysisWorkspace(),
+                workspacePath => this.cleanupAnalysisWorkspace(workspacePath)
+            );
+            analysisConfigPath = this.createAnalysisConfigSnapshot();
+            const analysisDataPath = this.resolveAnalysisDataPath();
+            const runSpec = await this.buildRunSpec({ worktreePath: analysisWorkspace.path, ...await prepareAnalysisGitAccess(options, analysisWorkspace.path, this.config), modelName: effectiveModel === 'unknown' ? undefined : effectiveModel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: true, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands === true, configPath: analysisConfigPath, dataPath: analysisDataPath });
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'opencode',
                 async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, timeout: resolveAnalysisTimeout(timeoutMs), stdinData: analysisPrompt, taskId, model: effectiveModel === 'unknown' ? undefined : effectiveModel }),
@@ -207,8 +210,8 @@ export class OpenCodeAgent implements Agent {
             }
             return { response: '', modelUsed: effectiveModel, executionTimeMs, success: false, error: err.message };
         } finally {
-            analysisWorkspace.cleanup();
-            this.cleanupAnalysisConfigSnapshot(analysisConfigPath);
+            analysisWorkspace?.cleanup();
+            if (analysisConfigPath) this.cleanupAnalysisConfigSnapshot(analysisConfigPath);
         }
     }
 
