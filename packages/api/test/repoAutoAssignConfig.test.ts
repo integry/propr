@@ -1,4 +1,5 @@
 import type { RepoToMonitor } from '@propr/core';
+import { resolveGitHubAttachmentCapacity } from '@propr/shared';
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 import { normalizeRepoConfig, preserveRepoSettings, withDefaultRepoOptions } from '../routes/configRepoValidation.js';
@@ -17,6 +18,7 @@ after(async () => {
 function createResponse() {
   return {
     statusCode: 200,
+    setHeader() {},
     body: undefined as Record<string, unknown> | undefined,
     status(code: number) { this.statusCode = code; return this; },
     json(payload: Record<string, unknown>) { this.body = payload; return this; }
@@ -34,6 +36,7 @@ function createRoutes(previousRepos: RepoToMonitor[], saveMonitoredRepos: Return
     } as never,
     configStore: {
       loadMonitoredReposRaw: async () => previousRepos,
+      loadGitHubAttachmentCapacity: async () => resolveGitHubAttachmentCapacity(),
       saveMonitoredRepos,
       clearRemovedRepositoryIndexData: async () => {}
     } as never,
@@ -183,6 +186,7 @@ test('POST /api/config/repos persists the options and rejects invalid values wit
   // The stored values are what GET hands back.
   const read = createResponse();
   await createRoutes(saveMonitoredRepos.mock.calls[0]!.arguments[0], saveMonitoredRepos).getRepos({} as never, read as never);
+  assert.equal(read.statusCode, 200);
   assert.deepEqual((read.body?.repos_to_monitor as RepoToMonitor[]).map(autoAssignOf), [['repo-1', true, 'octocat', true]]);
 
   for (const [field, value] of [['autoAssignPullRequests', 'yes'], ['autoAssignDefaultAssignee', 'not a login'], ['autoAssignRequestReview', 0]] as const) {

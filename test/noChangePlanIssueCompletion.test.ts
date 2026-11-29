@@ -44,6 +44,8 @@ await mock.module('@propr/core', {
         generateCompletionComment: mock.fn(async (result: { repositoryValidation?: string }) => ['Completed.', result?.repositoryValidation].filter(Boolean).join('\n\n')),
         gateAutoMergeArming: mock.fn(),
         getAuthenticatedOctokit: mock.fn(async () => octokit),
+        getBotUsername: () => undefined,
+        getFollowupKeywords: () => [],
         getPrimaryProcessingLabels: mock.fn(() => ['AI']),
         linkPRToPlanIssue: mock.fn(async () => undefined),
         processCommentEvent: mock.fn(async () => undefined),
