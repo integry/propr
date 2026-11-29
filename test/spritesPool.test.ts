@@ -220,6 +220,29 @@ test('different deployments in one provider organization and Redis database have
     assert.deepEqual(provider.deleted, [foreign.name]);
 });
 
+test('a fresh installation in a shared Sprites organization can start with a distinct instance ID', async t => {
+    const { start, provider, redis } = fixture();
+    for (const name of [
+        'propr-1111111111111111-one', 'propr-1111111111111111-two',
+        'propr-2222222222222222-one', 'propr-3333333333333333-one', 'propr-4444444444444444-one',
+        'propr-unrelated',
+    ]) await provider.createSprite(name);
+
+    await assert.rejects(start(), {
+        message: 'Cannot initialize a Sprite deployment marker. '
+            + 'Found Sprites with an unknown deployment marker in this organization '
+            + '(5 total, example prefixes propr-1111111111111111-, propr-2222222222222222-, propr-3333333333333333-). '
+            + 'Set a distinct PROPR_INSTANCE_ID for this installation, or delete those Sprites with sprite destroy <name> if they are orphans from a removed installation.',
+    });
+    assert.equal(await redis.get(spritePoolKey() + ':deployment'), null);
+
+    const inventory = await start({ PROPR_INSTANCE_ID: 'second-installation' });
+    t.after(() => inventory.close());
+    await inventory.sweep();
+    assert.ok(provider.created.every(sprite => !sprite.name.startsWith(inventory.prefix)));
+    assert.deepEqual(provider.deleted, []);
+});
+
 test('an open inventory rebuilds lost Redis state before admitting another machine', async t => {
     const { open, provider, redis, status } = fixture();
     const inventory = await open();
@@ -316,7 +339,7 @@ for (const activity of ['reserve', 'heartbeat'] as const) {
         const markerKey = spritePoolKey() + ':deployment';
         const join = () => start({ DATA_DIR: mkdtempSync(path.join(data, 'new-')) });
         await redis.flushall();
-        await assert.rejects(join(), /Sprites with an unknown marker exist/);
+        await assert.rejects(join(), /Sprites with an unknown deployment marker in this organization \(1 total,/);
         assert.equal(await redis.get(markerKey), null);
 
         if (activity === 'reserve') {

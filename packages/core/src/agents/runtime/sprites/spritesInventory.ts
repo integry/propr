@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- marker, reservation and recovery logic share the inventory's Redis transactions */
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createInstanceId } from '../../../idle/idleParticipants.js';
@@ -163,15 +164,21 @@ async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env:
     if (!isDeploymentMarker(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     // A worker without a durable marker must not claim an organization with an
     // unrecognized deployment. A concurrent heartbeat may still restore its marker.
-    const hasUnknownSprites = randomInstall && (await provider.listAllSprites('propr-'))
-        .some(sprite => /^propr-[0-9a-f]{16}-/.test(sprite.name));
+    const unknownPrefixes = randomInstall ? (await provider.listAllSprites('propr-'))
+        .flatMap(sprite => sprite.name.match(/^propr-[0-9a-f]{16}-/) ?? []) : [];
+    const hasUnknownSprites = unknownPrefixes.length > 0;
     // A stable marker may have in-flight creates even when the provider listing is empty.
     const marker = await redis.eval(`if ARGV[3] == '0' and redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
             and redis.call('HLEN', KEYS[1]) == 1 then
             redis.call('HSET', KEYS[1], 'firstInstall', 1)
         end
         return redis.call('GET', KEYS[2])`, 2, key, markerKey, candidate, randomInstall ? observed ?? '' : '', hasUnknownSprites ? '1' : '0');
-    if (!marker && hasUnknownSprites) throw new Error('Cannot initialize a Sprite deployment marker while Sprites with an unknown marker exist');
+    if (!marker && hasUnknownSprites) {
+        const examples = [...new Set(unknownPrefixes)].slice(0, 3).join(', ');
+        throw new Error('Cannot initialize a Sprite deployment marker. '
+            + `Found Sprites with an unknown deployment marker in this organization (${unknownPrefixes.length} total, example prefixes ${examples}). `
+            + 'Set a distinct PROPR_INSTANCE_ID for this installation, or delete those Sprites with sprite destroy <name> if they are orphans from a removed installation.');
+    }
     if (!isDeploymentMarker(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
     if (!saved && createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
     return marker;
