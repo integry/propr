@@ -104,6 +104,27 @@ test('a run at the shared cap reports its wait and excludes it from compute usag
     await idle.release!();
 });
 
+test('a task waiting after a Redis reset logs the Sprite recovery deadline', { timeout: 5000 }, async t => {
+    const { builder } = fixture();
+    const provider = new FakeSpriteOrganization();
+    const redis = new Redis({ port: 9002 });
+    const runtime = new SpritesRuntime(provider, { DATA_DIR: installationDir(), PROPR_SPRITES_TOKEN: token }, redis, noPackages);
+    t.after(() => runtime.close());
+    await runtime.initialize();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 29, 12) });
+    await redis.flushall();
+    const cancellation = new AbortController();
+    const run = runtime.start(builder.build(), { signal: cancellation.signal });
+    const stopped = assert.rejects(run.wait(), /cancelled/);
+    const output = await new Promise<string>(resolve => run.stderr.once('data', chunk => resolve(String(chunk))));
+    const message = 'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.';
+    assert.equal(output, message + '\n');
+    assert.deepEqual((await run.inspect()).diagnostics, [message]);
+    assert.deepEqual(provider.created, []);
+    cancellation.abort(new Error('cancelled'));
+    await stopped;
+});
+
 test('lease loss stops the holder while a concurrent sweep preserves its running session', { timeout: 12_000 }, async t => {
     const { builder } = fixture();
     const provider = new FakeSpriteOrganization();

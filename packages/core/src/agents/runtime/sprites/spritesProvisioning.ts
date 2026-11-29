@@ -3,13 +3,15 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SpriteInventory, spriteGone } from './spritesInventory.js';
 import path from 'node:path';
-import { calculateDelay } from '../../../utils/retryHandler.js';
 import logger from '../../../utils/logger.js';
 import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
 import { projectRoot, readSpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
-import { provisionedPackages, queueWindow, slotPoolKey, SpritePoolCapacityError, spritePoolKey, type Slot } from './spritesSlot.js';
+import {
+    createSpriteQueueWait, provisionedPackages, queueWindow, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
+    type Slot, type SpriteQueueObserver,
+} from './spritesSlot.js';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
@@ -196,8 +198,12 @@ export class SpritePool {
         return true;
     }
 
-    /** A clean Sprite whose checkpoint has exactly the current runtime packages and the run's package MCP servers installed. */
-    async acquire(signal: AbortSignal, onWaiting?: () => void, servers?: RemotePackageInstall, { maxQueueMs }: { maxQueueMs?: number } = {}): Promise<Slot & { queueMs: number }> {
+    /**
+     * A clean Sprite whose checkpoint matches the run's runtime packages and package MCP servers.
+     * A plain callback signals capacity waits. An observer receives a message for each kind of wait.
+     */
+    async acquire(signal: AbortSignal, observer?: SpriteQueueObserver, servers?: RemotePackageInstall,
+        { maxQueueMs }: { maxQueueMs?: number } = {}): Promise<Slot & { queueMs: number }> {
         signal.throwIfAborted();
         if (this.closed) throw new Error('Sprite pool is closed');
         const serversDigest = packageServersDigest(servers?.servers);
@@ -205,30 +211,27 @@ export class SpritePool {
         const inventory = this.inventory;
         const minutes = inventory?.queueMinutes ?? 10;
         const queue = queueWindow(minutes, maxQueueMs);
-        const timeout = () => new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
-        const started = Date.now();
         const deadline = performance.now() + queue.ms;
-        let attempt = 0;
-        const elapsedQueueMs = () => attempt ? Date.now() - started : 0;
+        const waiting = createSpriteQueueWait(observer);
+        const queueError = () => waiting.recoveryError()
+            ?? new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
         const reserveForRun = async (name: string) => {
             if (!inventory) return true;
             const reserving = inventory.reserve(name);
-            const admissionSignal = AbortSignal.any([
-                signal, AbortSignal.timeout(Math.max(0, Math.ceil(deadline - performance.now()))),
-            ]);
-            let reserved: boolean;
+            const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
+            const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
+            let reserved: Awaited<typeof reserving>;
             try { reserved = await startupStep(admissionSignal, () => reserving); }
             catch (error) {
                 if (!admissionSignal.aborted) throw error;
-                void reserving.then(ok => ok ? inventory.finish(name, 'gone') : undefined).catch(() => {});
+                void reserving.then(ok => ok === true ? inventory.finish(name, 'gone') : undefined).catch(() => {});
                 signal.throwIfAborted();
-                throw timeout();
+                throw queueError();
             }
-            if (reserved) return true;
-            if (await this.evictForCap(key)) return false;
-            if (!attempt) onWaiting?.();
-            const backoff = calculateDelay(attempt++, { baseDelay: 1000, maxDelay: 5000, exponentialBase: 2, jitter: true });
-            await delay(Math.min(backoff, deadline - performance.now()), undefined, { signal });
+            if (reserved === true) return true;
+            const retryAt = reserved && reserved.retryAt;
+            if (!retryAt && await this.evictForCap(key)) return false;
+            await waiting.wait(retryAt, deadline, signal);
             return false;
         };
 
@@ -238,11 +241,11 @@ export class SpritePool {
         const key = spritePoolKey(packagesDigest, serversDigest);
         for (;;) {
             signal.throwIfAborted();
-            if (performance.now() >= deadline) throw timeout();
+            if (performance.now() >= deadline) throw queueError();
             this.retireStaleIdle(packagesDigest);
             // Only a Sprite built for exactly these runtime packages and package servers is reused.
             let slot = this.takeIdle(key);
-            let queueMs = elapsedQueueMs();
+            let queueMs = waiting.elapsedMs();
             const replacement = slot ? undefined : this.takeReplacement(packagesDigest, key);
             if (replacement) {
                 try { slot = await this.claim(replacement, signal); }
@@ -257,7 +260,7 @@ export class SpritePool {
                 await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
                 const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
                 if (!await reserveForRun(name)) continue;
-                queueMs = elapsedQueueMs();
+                queueMs = waiting.elapsedMs();
                 if (signal.aborted) {
                     await this.inventory?.finish(name, 'gone'); // No create request was sent.
                     signal.throwIfAborted();
@@ -339,7 +342,7 @@ export class SpritePool {
         }
         if (this.closed) return;
         const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
-        if (this.inventory && !await this.inventory.reserve(name, true)) return;
+        if (this.inventory && await this.inventory.reserve(name, true) !== true) return;
         if (this.closed) {
             await this.inventory?.finish(name, 'gone');
             return;
