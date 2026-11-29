@@ -104,6 +104,7 @@ await mock.module('@propr/core', { namedExports: {
     parentScopeFromCommentJob, runWithAgentAdmissionParent,
     preventWithdrawnJob: async () => null,
     getAuthenticatedOctokit: async () => octokit,
+    getBotUsername: () => 'propr-dev[bot]',
     hashTaskAttemptToken: () => 'hash', logger: { ...log, withCorrelation: () => log },
     retryConfigs: { githubApi: {} }, withRetry: async (fn: () => unknown) => fn(),
     runWithExecutionAbortSignal: async (_signal: unknown, fn: () => unknown) => fn(),
