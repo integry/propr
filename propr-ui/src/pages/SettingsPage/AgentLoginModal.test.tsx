@@ -130,6 +130,25 @@ describe('AgentLoginModal', () => {
     });
   });
 
+  it('sends carriage return for Antigravity menu selections and authorization codes', async () => {
+    const antigravity = { ...agent, id: 'antigravity-1', type: 'antigravity' as const, alias: 'Antigravity' };
+    render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
+    await screen.findByText('Waiting for login');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enter' }));
+    await waitFor(() => {
+      expect(sendAgentLoginInput).toHaveBeenNthCalledWith(1, antigravity.id, runningSession.id, '\r');
+    });
+
+    fireEvent.change(screen.getByLabelText('Login response or confirmation code'), {
+      target: { value: 'example-code' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(sendAgentLoginInput).toHaveBeenNthCalledWith(2, antigravity.id, runningSession.id, 'example-code\r');
+    });
+  });
+
   it('cancels a session that finishes starting after the dialog unmounts', async () => {
     let resolveStart!: (session: typeof runningSession) => void;
     vi.mocked(startAgentLogin).mockReturnValue(new Promise(resolve => {

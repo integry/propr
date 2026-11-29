@@ -120,6 +120,8 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const inputRef = useRef<HTMLInputElement>(null);
   const sessionId = session?.id;
   const sessionStatus = session?.status;
+  // Antigravity's raw terminal treats LF as Ctrl+J and expects CR for Enter.
+  const enterKey = agent.type === 'antigravity' ? '\r' : '\n';
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -291,7 +293,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
 
   const submitInput = (event: React.FormEvent) => {
     event.preventDefault();
-    void sendTerminalInput(`${input}\n`, true);
+    void sendTerminalInput(`${input}${enterKey}`, true);
   };
 
   return (
@@ -381,7 +383,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
             {[
               { label: '↑', value: '\u001b[A', title: 'Up arrow' },
               { label: '↓', value: '\u001b[B', title: 'Down arrow' },
-              { label: 'Enter', value: '\n', title: 'Enter' },
+              { label: 'Enter', value: enterKey, title: 'Enter' },
             ].map(key => (
               <button
                 key={key.title}
