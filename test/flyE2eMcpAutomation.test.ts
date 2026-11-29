@@ -23,8 +23,7 @@ const dataDir = await mkdtemp(path.join(tmpdir(), 'fly-e2e-mcp-automation-'));
 process.env.NODE_ENV = 'test';
 process.env.DATA_DIR = dataDir;
 process.env.DB_FILENAME = path.join(dataDir, 'core.sqlite');
-// The fixture deploy: env-monitored repository, Sprites runtime, forced forward, no public URL.
-process.env.GITHUB_REPOS_TO_MONITOR = REPOSITORY;
+// The fixture deploy uses Sprites with a forced forward and no public URL.
 process.env.PROPR_AGENT_RUNTIME = 'sprites';
 process.env.PROPR_SPRITES_MCP_TRANSPORT = 'forward';
 process.env.PROPR_INTERNAL_API_URL = 'http://127.0.0.1:4000';
@@ -100,15 +99,16 @@ test('the Fly MCP payload is created and started through the REST routes under P
     },
   });
 
-  // The live run's 400: the daemon monitors the env repository, but admission reads the stored list.
-  assert.deepEqual(core.getReposFromEnv(), [REPOSITORY]);
+  // Admission and the daemon both require a persisted repository.
+  await core.loadReposFromConfig();
+  assert.deepEqual(core.getRepos(), []);
   const refused = await call(routes.create, request({ body }));
   assert.deepEqual([refused.status, refused.body], [400, { error: `Repositories are not enabled: ${REPOSITORY}`, code: 'AGENT_INVALID' }]);
 
-  // The daemon's startup (loadAllConfigs) seeds the empty stored list from GITHUB_REPOS_TO_MONITOR;
-  // the workflow no longer seeds it.
-  assert.doesNotMatch(workflow, /saveMonitoredRepos/);
-  assert.deepEqual(await core.seedMonitoredReposFromEnvironment(), [REPOSITORY]);
+  assert.match(workflow, /--repo "\$REPO"/);
+  await core.saveMonitoredRepos([{ id: 'fixture', name: REPOSITORY, enabled: true }]);
+  await core.loadReposFromConfig();
+  assert.deepEqual(core.getRepos(), [REPOSITORY]);
   assert.deepEqual((await core.loadMonitoredReposRaw()).map(repo => [repo.name, repo.enabled]), [[REPOSITORY, true]]);
   const created = await call(routes.create, request({ body }));
   assert.equal(created.status, 201, JSON.stringify(created.body));

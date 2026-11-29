@@ -8,19 +8,20 @@ import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
 import { projectRoot, readSpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
-import { provisionedPackages, slotPoolKey, spritePoolKey, type Slot } from './spritesSlot.js';
+import {
+    createSpriteQueueWait, provisionedPackages, queueWindow, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
+    type Slot, type SpriteQueueObserver,
+} from './spritesSlot.js';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
-import { createSpriteQueueWait, type SpriteQueueObserver } from './spritesSlot.js';
 
-export { startupStep };
+export { startupStep, SpritePoolCapacityError, type Slot };
 export { readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
 
 export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
-export type { Slot };
 
 const noPackages: SpritePackageSource = async () => [];
 
@@ -201,17 +202,19 @@ export class SpritePool {
      * A clean Sprite whose checkpoint matches the run's runtime packages and package MCP servers.
      * A plain callback signals capacity waits. An observer receives a message for each kind of wait.
      */
-    async acquire(signal: AbortSignal, observer?: SpriteQueueObserver, servers?: RemotePackageInstall): Promise<Slot & { queueMs: number }> {
+    async acquire(signal: AbortSignal, observer?: SpriteQueueObserver, servers?: RemotePackageInstall,
+        { maxQueueMs }: { maxQueueMs?: number } = {}): Promise<Slot & { queueMs: number }> {
         signal.throwIfAborted();
         if (this.closed) throw new Error('Sprite pool is closed');
         const serversDigest = packageServersDigest(servers?.servers);
         signal = AbortSignal.any([signal, this.shutdown.signal]);
         const inventory = this.inventory;
         const minutes = inventory?.queueMinutes ?? 10;
-        const timeout = () => new Error(`No Sprite available: cap ${inventory?.cap} reached after ${minutes}m`);
-        const deadline = performance.now() + minutes * 60_000;
+        const queue = queueWindow(minutes, maxQueueMs);
+        const deadline = performance.now() + queue.ms;
         const waiting = createSpriteQueueWait(observer);
-        const queueError = () => waiting.recoveryError() ?? timeout();
+        const queueError = () => waiting.recoveryError()
+            ?? new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
         const reserveForRun = async (name: string) => {
             if (!inventory) return true;
             const reserving = inventory.reserve(name);

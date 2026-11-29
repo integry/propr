@@ -1,30 +1,44 @@
-import { randomUUID } from 'node:crypto';
-import { isGitHubLogin } from '@propr/shared';
+import { getGithubUserWhitelist, isGitHubLogin, parseMaxProviderReplacements } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
-import { loadMonitoredRepos, loadMonitoredReposRaw, loadSettings, loadAiPrimaryTag, loadPrimaryProcessingLabels, type RepoToMonitor } from '../config/configManager.js';
+import { loadMonitoredRepos, loadMonitoredReposRaw, loadAiPrimaryTag, loadPrimaryProcessingLabels, loadFollowupKeywords, configuredGithubUserWhitelist } from '../config/configManager.js';
+import { db } from '../db/connection.js';
+import { AGENT_WATCHDOG_SETTING_DEFINITIONS, resolveAgentWatchdogEnvDefault } from '../config/agentWatchdogSettings.js';
+import { resolveInstanceNetworkPolicyEnvDefault } from '../network/networkPolicy.js';
+import { normalizeAgentTankSettings } from '../config/configManagerAgents.js';
+import { getConfigStrict, getConfigWithClient, saveConfig } from '../config/configStore.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
 import type { RepositoryFilter } from '../webhook/webhookHandler.js';
+import type { Knex } from 'knex';
 
-interface Settings {
-    github_user_whitelist?: string[];
-    worker_concurrency?: number;
-    analysis_model_fast?: string;
-    [key: string]: unknown;
-}
-
-let AI_PRIMARY_TAG = process.env.AI_PRIMARY_TAG ?? 'AI';
-let primaryProcessingLabels: string[] = [];
+let aiPrimaryTag = 'AI';
+let primaryProcessingLabels = ['AI'];
+let followupKeywords: string[] = [];
 let monitoredRepos: string[] = [];
-let GITHUB_USER_WHITELIST: string[] = (process.env.GITHUB_USER_WHITELIST ?? '').split(',').filter(u => u);
-let GITHUB_BOT_USERNAME: string | undefined = process.env.GITHUB_BOT_USERNAME;
-/** False while GITHUB_BOT_USERNAME holds the default used after a failed detection. */
-let botUsernameVerified = !!GITHUB_BOT_USERNAME;
+let userWhitelist: string[] = [];
+let botUsername: string | undefined;
+let botUsernameVerified = false;
+let warnedAboutRemovedEnvironmentSettings = false;
 
-export function getReposFromEnv(environment: NodeJS.ProcessEnv = process.env): string[] {
-    const configuredRepos = environment.GITHUB_REPOS_TO_MONITOR;
-    if (!configuredRepos) return [];
-    return configuredRepos.split(',').map(r => r.trim()).filter(r => r);
+const removedEnvironmentSettings = {
+    GITHUB_REPOS_TO_MONITOR: 'propr repo add or Repositories',
+    AI_PRIMARY_TAG: 'propr setting update ai-primary-tag',
+    PRIMARY_PROCESSING_LABELS: 'Settings → Workflow & PR rules',
+    PR_LABEL: 'Settings → Workflow & PR rules',
+    PR_FOLLOWUP_TRIGGER_KEYWORDS: 'Settings → Workflow & PR rules',
+    GITHUB_BOT_USERNAME: 'the GitHub App identity detected from the installation',
+    CANCEL_CI_FOLLOWUP_WORKFLOWS: 'Repositories → Automation',
+    ANALYSIS_MODEL_FAST: 'Settings → AI models & reasoning',
+    PLANNER_CONTEXT_MODEL: 'Settings → AI models & reasoning',
+    PLANNER_GENERATION_MODEL: 'Settings → AI models & reasoning',
+};
+
+export function warnAboutRemovedEnvironmentSettings(environment: NodeJS.ProcessEnv = process.env): void {
+    for (const [variable, replacement] of Object.entries(removedEnvironmentSettings)) {
+        if (environment[variable] !== undefined) {
+            logger.warn({ variable }, `${variable} is no longer used. Use ${replacement}.`);
+        }
+    }
 }
 
 export function getRepos(): string[] {
@@ -108,10 +122,8 @@ export async function getNonBlockingChecksForRepository(
  * only workflows follow-up CI cancellation may ever cancel. Branch-specific
  * entries share a repository name, so every entry's selection counts.
  *
- * Returns null when the configuration could not be read at all. That is not an
- * empty selection: a repository whose stored selection is unknown must not have
- * any other workflow cancelled on its behalf, so the caller skips cancellation
- * instead of falling back to the environment allowlist.
+ * Returns null when the selection could not be read, so the caller skips
+ * cancellation until the configuration is readable.
  */
 export async function getCancelCiDuringFollowupWorkflowsForRepository(
     owner: string,
@@ -219,36 +231,24 @@ async function isRepositoryOptionEnabled(
     }
 }
 
-export async function resolveMonitoredRepositories(
-    environment: NodeJS.ProcessEnv = process.env,
-    loadPersisted: () => Promise<string[]> = loadMonitoredRepos,
-): Promise<string[]> {
-    const environmentRepos = getReposFromEnv(environment);
-    return environment.CONFIG_REPO || environmentRepos.length === 0
-        ? loadPersisted()
-        : environmentRepos;
-}
-
 export function getAiPrimaryTag(): string {
-    return AI_PRIMARY_TAG;
+    return aiPrimaryTag;
 }
 
 export function getPrimaryProcessingLabels(): string[] {
     return primaryProcessingLabels;
 }
 
+export function getFollowupKeywords(): string[] {
+    return followupKeywords;
+}
+
 export function getUserWhitelist(): string[] {
-    if (!process.env.CONFIG_REPO) {
-        return (process.env.GITHUB_USER_WHITELIST ?? '')
-            .split(',')
-            .map(user => user.trim())
-            .filter(Boolean);
-    }
-    return GITHUB_USER_WHITELIST;
+    return userWhitelist;
 }
 
 export function getBotUsername(): string | undefined {
-    return GITHUB_BOT_USERNAME;
+    return botUsername;
 }
 
 async function detectInstallationBotUsername(): Promise<string> {
@@ -256,183 +256,168 @@ async function detectInstallationBotUsername(): Promise<string> {
     const { data: installation } = await octokit.request('GET /installation');
     const appSlug = (installation as { app_slug?: unknown }).app_slug;
     if (typeof appSlug !== 'string' || !appSlug) throw new Error('GitHub did not report the installation App slug');
-    GITHUB_BOT_USERNAME = `${appSlug}[bot]`;
+    botUsername = `${appSlug}[bot]`;
     botUsernameVerified = true;
-    logger.info({ botUsername: GITHUB_BOT_USERNAME }, 'Auto-detected bot username');
-    return GITHUB_BOT_USERNAME;
+    logger.info({ botUsername }, 'Auto-detected bot username');
+    return botUsername;
 }
 
 export async function detectBotUsername(): Promise<string> {
-    if (GITHUB_BOT_USERNAME) return GITHUB_BOT_USERNAME;
+    if (botUsername) return botUsername;
 
     try {
         return await detectInstallationBotUsername();
     } catch (error) {
         const err = error as Error;
         logger.warn({ error: err.message }, 'Failed to auto-detect bot username, will use default');
-        GITHUB_BOT_USERNAME = 'propr-dev[bot]';
-        return GITHUB_BOT_USERNAME;
+        botUsername = 'propr-dev[bot]';
+        return botUsername;
     }
 }
 
 /**
- * ProPR's bot login as configured or reported by GitHub, never the default that
+ * ProPR's bot login as reported by GitHub, with stricter checks than
  * `detectBotUsername` falls back to. Decisions about what ProPR owns need the real
  * identity: when only the fallback is cached, detection is retried, and a failure
  * throws instead of guessing.
  */
 export async function detectVerifiedBotUsername(): Promise<string> {
-    if (GITHUB_BOT_USERNAME && botUsernameVerified) return GITHUB_BOT_USERNAME;
+    if (botUsername && botUsernameVerified) return botUsername;
     return detectInstallationBotUsername();
 }
 
 export async function loadReposFromConfig(): Promise<void> {
     try {
-        const usesPersistedConfiguration = !!process.env.CONFIG_REPO || getReposFromEnv().length === 0;
-        monitoredRepos = await resolveMonitoredRepositories();
-        if (usesPersistedConfiguration) {
-            logger.info({ repos: monitoredRepos }, 'Successfully loaded monitored repositories from persisted configuration');
-        } else {
-            logger.info({ repos: monitoredRepos }, 'Using repositories from environment variable');
-        }
+        monitoredRepos = await loadMonitoredRepos();
     } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message }, 'Failed to load repositories from config, falling back to environment variable');
-        monitoredRepos = getReposFromEnv();
+        monitoredRepos = [];
+        logger.error({ error: (error as Error).message }, 'Failed to load monitored repositories from persisted configuration');
+    }
+}
+
+async function bootstrapInstanceSettings(): Promise<void> {
+    const allowlist = getGithubUserWhitelist();
+    const maxReplacements = parseMaxProviderReplacements(process.env.MAX_PROVIDER_REPLACEMENTS);
+    if (allowlist.length === 0 && maxReplacements === null) return;
+
+    const key = 'settings';
+    const config = () => db('system_configs').where({ key });
+    // Compare and swap so simultaneous service startup or a Settings write
+    // cannot overwrite a configured allowlist or other settings.
+    for (;;) {
+        const row = await config().first('value');
+        const stored = row ? (typeof row.value === 'string' ? JSON.parse(row.value) : row.value) ?? {} : {};
+        const missing = {
+            ...(allowlist.length > 0 && !Array.isArray(stored.github_user_whitelist) && { github_user_whitelist: allowlist }),
+            ...(maxReplacements !== null && parseMaxProviderReplacements(stored.max_provider_replacements) === null
+                && { max_provider_replacements: maxReplacements }),
+        };
+        if (Object.keys(missing).length === 0) return;
+        const value = JSON.stringify({ ...stored, ...missing });
+        if (!row) {
+            await db('system_configs').insert({ key, value, updated_at: db.fn.now(), created_at: db.fn.now() }).onConflict('key').ignore();
+        } else if (await config().where('value', row.value).update({ value, updated_at: db.fn.now() })) {
+            return;
+        }
+    }
+}
+
+async function importAgentTankDefaults(trx: Knex.Transaction, env: { mode?: string; url?: string }): Promise<void> {
+    const key = 'agent_tank';
+    const raw = await getConfigWithClient<unknown>(key, null, trx, true).catch((error: unknown) => {
+        // Unparseable JSON previously fell back to the environment too.
+        if (error instanceof SyntaxError) return null;
+        throw error;
+    });
+    const defaults = normalizeAgentTankSettings(env);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        await saveConfig(key, defaults, trx);
+        return;
+    }
+
+    const saved = raw as Record<string, unknown>;
+    const missing = {
+        ...(env.mode && !('mode' in saved) && !('enabled' in saved) && { mode: defaults.mode, enabled: defaults.enabled }),
+        ...(env.url && (typeof saved.url !== 'string' || !saved.url.trim()) && { url: defaults.url }),
+    };
+    if (Object.keys(missing).length > 0) await saveConfig(key, { ...saved, ...missing }, trx);
+}
+
+/** Import legacy environment defaults into the database once per setting. */
+export async function bootstrapEnvironmentSettings(): Promise<void> {
+    if (!warnedAboutRemovedEnvironmentSettings) {
+        warnAboutRemovedEnvironmentSettings();
+        warnedAboutRemovedEnvironmentSettings = true;
+    }
+    await bootstrapInstanceSettings();
+    const env = process.env;
+    const network = resolveInstanceNetworkPolicyEnvDefault(env);
+    const entries: Record<string, unknown> = {
+        ...(env.AGENT_NETWORK_MODE !== undefined && { agent_network_mode: network.mode }),
+        ...(env.AGENT_NETWORK_MODE_ENFORCED !== undefined && { agent_network_mode_enforced: network.enforced }),
+        ...(env.AGENT_NETWORK_ALLOW !== undefined && { agent_network_allow: network.allow }),
+        ...(env.AGENT_NETWORK_IGNORE_REPOSITORY_ALLOW !== undefined && { agent_network_ignore_repository_allow: network.ignoreRepositoryAllow }),
+    };
+
+    for (const definition of AGENT_WATCHDOG_SETTING_DEFINITIONS) {
+        if (env[definition.env]?.trim()) entries[definition.key] = resolveAgentWatchdogEnvDefault(definition, env);
+    }
+    const ciWait = Number(env.ULTRAFIX_CI_WAIT_TIMEOUT_MS);
+    if (Number.isSafeInteger(ciWait) && ciWait > 0) entries.ultrafix_ci_wait_timeout_ms = ciWait;
+
+    const agentTankEnv = { mode: env.AGENT_TANK_MODE?.trim(), url: env.AGENT_TANK_URL?.trim() };
+    const keys = Object.keys(entries);
+    if (agentTankEnv.mode || agentTankEnv.url) keys.push('agent_tank');
+    if (keys.length > 0) {
+        await db.transaction(async trx => {
+            const now = trx.fn.now();
+            const prefix = 'environment_default_imported:';
+            const imported = await trx('system_configs')
+                .insert(keys.map(key => ({
+                    key: prefix + key, value: 'true', updated_at: now, created_at: now,
+                }))).onConflict('key').ignore().returning('key');
+            // The marker insert acquires SQLite's write lock before reading the
+            // Agent Tank record, so settings edits cannot interleave with the merge.
+            const importedKeys = imported.map(row => row.key.slice(prefix.length));
+            if (importedKeys.includes('agent_tank')) await importAgentTankDefaults(trx, agentTankEnv);
+
+            const otherKeys = importedKeys.filter(key => key !== 'agent_tank');
+            if (otherKeys.length === 0) return;
+            // A legacy null override meant "use the environment". Import that
+            // effective value once, then honor any later reset to the built-in default.
+            await trx('system_configs').insert(otherKeys.map(key => ({
+                key, value: JSON.stringify(entries[key]), updated_at: now, created_at: now,
+            }))).onConflict('key').merge(['value', 'updated_at']).where('system_configs.value', 'null');
+        });
     }
 }
 
 export async function loadSettingsFromConfig(): Promise<void> {
     invalidateSettingsCache();
-    try {
-        if (process.env.CONFIG_REPO) {
-            const settings: Settings = await loadSettings();
-
-            if (settings.github_user_whitelist && Array.isArray(settings.github_user_whitelist)) {
-                GITHUB_USER_WHITELIST = settings.github_user_whitelist;
-                process.env.GITHUB_USER_WHITELIST = settings.github_user_whitelist.join(',');
-                logger.info({ whitelist: GITHUB_USER_WHITELIST }, 'Successfully loaded github_user_whitelist from config repo');
-            } else if (process.env.GITHUB_USER_WHITELIST) {
-                GITHUB_USER_WHITELIST = (process.env.GITHUB_USER_WHITELIST ?? '').split(',').filter(u => u);
-                logger.info({ whitelist: GITHUB_USER_WHITELIST }, 'Using github_user_whitelist from environment variable');
-            }
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.warn({ error: err.message }, 'Failed to load settings from config, using environment variable');
-    }
+    const settings = await getConfigStrict<Record<string, unknown>>('settings', {}) ?? {};
+    userWhitelist = configuredGithubUserWhitelist(settings);
+    followupKeywords = await loadFollowupKeywords();
 }
 
 export async function loadAiPrimaryTagFromConfig(): Promise<void> {
-    try {
-        if (process.env.CONFIG_REPO) {
-            AI_PRIMARY_TAG = await loadAiPrimaryTag();
-            logger.info({ ai_primary_tag: AI_PRIMARY_TAG }, 'Successfully loaded ai_primary_tag from config repo');
-        } else if (process.env.AI_PRIMARY_TAG) {
-            AI_PRIMARY_TAG = process.env.AI_PRIMARY_TAG;
-            logger.info({ ai_primary_tag: AI_PRIMARY_TAG }, 'Using ai_primary_tag from environment variable');
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.warn({ error: err.message }, 'Failed to load ai_primary_tag from config, using default or environment variable');
-        AI_PRIMARY_TAG = process.env.AI_PRIMARY_TAG ?? 'AI';
-    }
+    aiPrimaryTag = await loadAiPrimaryTag();
 }
 
 export async function loadPrimaryProcessingLabelsFromConfig(): Promise<void> {
-    try {
-        if (process.env.CONFIG_REPO) {
-            primaryProcessingLabels = await loadPrimaryProcessingLabels();
-            logger.info({ primary_processing_labels: primaryProcessingLabels }, 'Successfully loaded primary_processing_labels from config repo');
-        } else if (process.env.PRIMARY_PROCESSING_LABELS) {
-            primaryProcessingLabels = process.env.PRIMARY_PROCESSING_LABELS.split(',').map(l => l.trim()).filter(l => l);
-            logger.info({ primary_processing_labels: primaryProcessingLabels }, 'Using primary_processing_labels from environment variable');
-        } else {
-            primaryProcessingLabels = [AI_PRIMARY_TAG];
-            logger.info({ primary_processing_labels: primaryProcessingLabels }, 'Using AI_PRIMARY_TAG as default primary processing label');
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.warn({ error: err.message }, 'Failed to load primary_processing_labels from config, using default');
-        primaryProcessingLabels = [AI_PRIMARY_TAG ?? 'AI'];
-    }
-}
-
-export interface MonitoredRepoSeedDependencies {
-    /** The stored list, or null when it was never stored (the key is absent). */
-    loadStored?: () => Promise<RepoToMonitor[] | null>;
-    save?: (repos: RepoToMonitor[]) => Promise<unknown>;
-    /** Whether the one-time seed already ran on this instance. */
-    loadSeeded?: () => Promise<boolean>;
-    markSeeded?: () => Promise<unknown>;
-    newId?: () => string;
-}
-
-/** Set once the environment seed has written the stored list; it never seeds again after that. */
-export const REPOS_SEEDED_FROM_ENV_KEY = 'repos_seeded_from_env';
-
-/**
- * Seed the stored repository list from GITHUB_REPOS_TO_MONITOR once, when it
- * was never stored. The daemon watches the environment list, but automation
- * admission, list_repositories and the Repositories page read the stored list,
- * so a fresh instance configured only through the environment (any
- * `propr deploy fly`, or a stack .env) would otherwise refuse every automation
- * with "Repositories are not enabled". Only a list that was never stored is
- * seeded (the key is absent and the `repos_seeded_from_env` marker is unset):
- * a list a user saved, even an empty one after removing every repository on
- * purpose, is theirs and is never changed here, and neither is anything after
- * the first seed. The reads are strict, so a failed read never overwrites a
- * stored list. Returns the seeded names.
- */
-export async function seedMonitoredReposFromEnvironment(
-    environment: NodeJS.ProcessEnv = process.env,
-    deps: MonitoredRepoSeedDependencies = {},
-): Promise<string[]> {
-    if (environment.CONFIG_REPO || environment.PROPR_DEMO_MODE === 'true') return [];
-    const names = [...new Map(getReposFromEnv(environment).map(name => [name.toLowerCase(), name])).values()];
-    if (names.length === 0) return [];
-    const needsStore = !deps.loadStored || !deps.save || !deps.loadSeeded || !deps.markSeeded;
-    const configManager = needsStore ? await import('../config/configManager.js') : undefined;
-    const loadStored = deps.loadStored ?? (() => configManager!.getConfigStrict<RepoToMonitor[] | null>('repos_to_monitor', null));
-    const save = deps.save ?? configManager!.saveMonitoredRepos;
-    const loadSeeded = deps.loadSeeded ?? (async () => (await configManager!.getConfigStrict<boolean | null>(REPOS_SEEDED_FROM_ENV_KEY, null)) === true);
-    const markSeeded = deps.markSeeded ?? (() => configManager!.saveConfig(REPOS_SEEDED_FROM_ENV_KEY, true));
-    if (await loadSeeded()) return [];
-    if ((await loadStored()) !== null) return [];
-    const newId = deps.newId ?? randomUUID;
-    await save(names.map(name => ({ id: newId(), name, enabled: true })));
-    await markSeeded();
-    logger.info({ repos: names }, 'Seeded the stored repository list from GITHUB_REPOS_TO_MONITOR');
-    return names;
+    primaryProcessingLabels = await loadPrimaryProcessingLabels();
 }
 
 export async function loadAllConfigs(): Promise<void> {
-    try {
-        await seedMonitoredReposFromEnvironment();
-    } catch (error) {
-        logger.warn({ error: (error as Error).message }, 'Could not seed the stored repository list from GITHUB_REPOS_TO_MONITOR');
-    }
-    await loadReposFromConfig();
-    await loadSettingsFromConfig();
-    await loadAiPrimaryTagFromConfig();
-    await loadPrimaryProcessingLabelsFromConfig();
+    await bootstrapEnvironmentSettings();
+    await reloadConfigs();
     await detectBotUsername();
 }
 
 export async function reloadConfigs(): Promise<void> {
-    try {
-        // Repository configuration is persisted by the standard CLI/UI setup even
-        // when no legacy CONFIG_REPO is configured, so it must always be refreshed.
-        await loadReposFromConfig();
-        // Settings updates must always invalidate the settings cache. Loading the
-        // legacy repository-backed values remains conditional inside this function.
-        await loadSettingsFromConfig();
-        if (process.env.CONFIG_REPO) {
-            await loadAiPrimaryTagFromConfig();
-            await loadPrimaryProcessingLabelsFromConfig();
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message }, 'Failed to reload config');
-    }
+    await Promise.all([
+        loadReposFromConfig(),
+        loadSettingsFromConfig(),
+        loadAiPrimaryTagFromConfig(),
+        loadPrimaryProcessingLabelsFromConfig(),
+    ]);
 }

@@ -21,17 +21,53 @@ opencode_data_dir="$xdg_data_home/opencode"
 opencode_source_data="${PROPR_OPENCODE_SOURCE_DATA:-}"
 opencode_ephemeral="${PROPR_EPHEMERAL_STATE:-0}"
 opencode_credential_files=("auth.json" "account.json")
-opencode_credentials_helper="${PROPR_OPENCODE_CREDENTIALS_HELPER:-/opt/propr/opencode-credentials.py}"
+# The privileged writer always comes from the image; an override (used by the
+# unprivileged tests) is honoured only when not running as root.
+if [ "$EUID" = "0" ]; then
+    opencode_credentials_helper=/opt/propr/opencode-credentials.py
+else
+    opencode_credentials_helper="${PROPR_OPENCODE_CREDENTIALS_HELPER:-/opt/propr/opencode-credentials.py}"
+fi
 opencode_write_back_timeout="${PROPR_CREDENTIAL_WRITE_BACK_TIMEOUT:-6}"
+opencode_credential_max_bytes=1048576
+# Write-back baselines of the copied credential files: the SHA-256 of the
+# exact bytes imported for the run (or "absent"), taken with root's rights
+# before the task and kept in this shell.
+declare -A opencode_file_baselines=()
+# The OpenCode 2 credential baseline, read with root's rights right after the
+# import, before any node process runs (see below).
+opencode_host_baseline=""
 
 if [ "$opencode_ephemeral" = "1" ]; then
     mkdir -p "$opencode_data_dir"
     if [ -n "$opencode_source_data" ] && [ -d "$opencode_source_data" ]; then
+        # Pin the host store (fd 9, never passed to a node process): the
+        # baseline and the write-back of opencode.db and auth.json open plain
+        # names under it, whatever the store's owner and mode.
+        if ! { exec 9<"$opencode_source_data/"; }; then
+            echo "Warning: could not open the OpenCode host data directory; refreshed credentials will not be written back" >&2
+        fi
+        # Each file is read once: the copy the run gets and its write-back
+        # baseline come from the same bytes, so a host login while the
+        # container starts cannot leave them apart.
         for credential_file in "${opencode_credential_files[@]}"; do
-            if [ -f "$opencode_source_data/$credential_file" ]; then
-                cp -p "$opencode_source_data/$credential_file" "$opencode_data_dir/$credential_file"
+            if file_baseline="$(propr_import_task_file "$opencode_source_data" "$credential_file" "$opencode_credential_max_bytes" "$opencode_data_dir")"; then
+                opencode_file_baselines[$credential_file]="$file_baseline"
+            else
+                echo "Warning: could not read the OpenCode host $credential_file; a refresh of it will not be written back" >&2
+                if [ -f "$opencode_source_data/$credential_file" ]; then
+                    cp -p "$opencode_source_data/$credential_file" "$opencode_data_dir/$credential_file"
+                fi
             fi
         done
+        # The OpenCode 2 baseline. A 1.x host's entries come from the
+        # auth.json just imported (OpenCode imports that copy into the
+        # disposable database), not from the host file a second time, so a
+        # host login while OpenCode initializes is never mistaken for a
+        # refresh. Read before node runs anything in the disposable directory.
+        if ! opencode_host_baseline="$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I -B "$opencode_credentials_helper" baseline "$opencode_data_dir")"; then
+            opencode_host_baseline=""
+        fi
     fi
     echo "Using disposable OpenCode data directory at $opencode_data_dir" >&2
 fi
@@ -223,7 +259,7 @@ run_supervised_task() {
     trap 'forward_signal HUP' HUP
     set +e
     # su-exec and env both exec, so $! is the task itself.
-    su-exec node env --default-signal=INT,QUIT HOME="$task_home" USER=node LOGNAME=node "$@" 0<&0 &
+    su-exec node env --default-signal=INT,QUIT HOME="$task_home" USER=node LOGNAME=node "$@" 0<&0 9<&- &
     supervised_task_pid=$!
     # A signal that arrived before the PID was known.
     if [ -n "$supervised_signal" ]; then
@@ -260,20 +296,34 @@ run_supervised_task() {
 # a forwarded stop signal), so a rotated OAuth token survives the container.
 # Everything the task left behind is data: run only through
 # run_privileged_post_task, and copy only with propr_copy_task_file_back.
-opencode_credential_max_bytes=1048576
+#
+# The host store may be a private directory of any UID (say 0700, owned by
+# 1001), which node cannot traverse. So node only reads the disposable state,
+# and the final write keeps the entrypoint's root rights: into the pinned
+# directory, keeping each file's owner, group and mode, through a temporary
+# file in the same directory (or, for opencode.db, one SQLite transaction in
+# place). Nothing on the host is chowned. Every write is a compare-and-swap
+# against the baseline taken before the run, so a host login wins.
 write_back_credentials() {
     local credential_file status
     if [ -n "$opencode_source_data" ] && [ -d "$opencode_source_data" ]; then
         for credential_file in "${opencode_credential_files[@]}"; do
-            # OpenCode 2 never updates auth.json; sync owns write-backs, and
-            # copying the seeded file back would undo a host login.
-            if [ "${sync_database:-0}" = "1" ] && [ "$credential_file" = "auth.json" ]; then
+            # With the OpenCode 2 CLI, sync owns the credential write-back:
+            # OpenCode 2 never updates auth.json, and copying the seeded file
+            # back would undo a host login.
+            if [ "${opencode2_cli:-0}" = "1" ] && [ "$credential_file" = "auth.json" ]; then
+                continue
+            fi
+            if [ -z "${opencode_file_baselines[$credential_file]:-}" ]; then
                 continue
             fi
             status=0
             propr_copy_task_file_back "$opencode_data_dir" "$credential_file" \
-                "$opencode_source_data" "$credential_file" "$opencode_credential_max_bytes" 0600 || status=$?
-            if [ "$status" != "0" ] && [ "$status" != "3" ]; then
+                "$opencode_source_data" "$credential_file" "$opencode_credential_max_bytes" 0600 \
+                "--if-unchanged=${opencode_file_baselines[$credential_file]}" || status=$?
+            if [ "$status" = "4" ]; then
+                echo "OpenCode host $credential_file changed during the run (a new login on the host); keeping the host file" >&2
+            elif [ "$status" != "0" ] && [ "$status" != "3" ]; then
                 echo "Warning: could not sync refreshed OpenCode credential file $credential_file" >&2
             fi
         done
@@ -283,9 +333,15 @@ write_back_credentials() {
         # Bounded so a stopped container still exits before Docker's 10 s stop
         # timeout. The helper's writes are atomic (SQLite transaction, temp
         # file + rename), so an interrupted sync leaves the host store as it
-        # was. It runs as node; the helper is root-owned in /opt/propr.
-        if ! /usr/bin/timeout --kill-after=1 "$opencode_write_back_timeout" \
-            "${propr_node_exec[@]}" /usr/bin/python3 -I "$opencode_credentials_helper" sync "$source_db" "$runtime_db"; then
+        # was. node exports the disposable rows as data; the root-owned helper
+        # in /opt/propr validates them against the baseline and writes only
+        # into the pinned host directory (fd 9).
+        if ! {
+            printf '%s\n%s\n' "$opencode_baseline" "$opencode_imported"
+            /usr/bin/timeout --kill-after=1 "$opencode_write_back_timeout" \
+                "${propr_node_exec[@]}" /usr/bin/python3 -I -B "$opencode_credentials_helper" export "$runtime_db" 9<&-
+        } | /usr/bin/timeout --kill-after=1 "$opencode_write_back_timeout" \
+            /usr/bin/python3 -I -B "$opencode_credentials_helper" sync-from-stdin; then
             echo "Warning: could not write refreshed OpenCode credentials back to the host store" >&2
         fi
     fi
@@ -299,17 +355,48 @@ if [ $# -gt 0 ]; then
         source_db="$opencode_source_data/opencode.db"
         runtime_db="$opencode_data_dir/opencode.db"
         sync_database=0
+        opencode2_cli=0
+        opencode_baseline=""
+        opencode_imported=""
         # Probe as node: OpenCode opens its log file even for --version, and a
         # root-owned log/ under the node-owned data dir breaks every later run.
-        if [ -n "$opencode_source_data" ] && { [ -f "$source_db" ] || [ -f "$opencode_source_data/auth.json" ]; } && [[ "$(su-exec node env HOME=/home/node opencode --version)" == "opencode v2."* ]]; then
+        if [ -n "$opencode_source_data" ] && { [ -f "$source_db" ] || [ -f "$opencode_source_data/auth.json" ]; } && [[ "$(su-exec node env HOME=/home/node opencode --version 9<&-)" == "opencode v2."* ]]; then
             # Initialize the disposable schema (including v1 JSON migration)
             # before importing credentials. Keep the host session DB out of it.
             # seed classifies the host by schema: a 2.x DB is authoritative even
             # when empty; a 1.x host (only auth.json, no credential table, or a
             # 1.x schema) gets refreshes written back to auth.json by sync.
-            su-exec node env HOME=/home/node opencode auth list --standalone >/dev/null
-            su-exec node python3 "$opencode_credentials_helper" seed "$source_db" "$runtime_db"
-            sync_database=1
+            su-exec node env HOME=/home/node opencode auth list --standalone >/dev/null 9<&-
+            opencode2_cli=1
+            # The baseline was read with root's rights (the store may be
+            # private to another UID) and stays in this shell; node imports
+            # it into the disposable database without seeing the host store.
+            # seed reports the rows the run starts with (for a 1.x host, the
+            # ones OpenCode just imported from auth.json); taken before the
+            # task and kept here, so only those rows can refresh a host entry,
+            # never a login the task adds for the same integration.
+            opencode_baseline="$opencode_host_baseline"
+            if [ "${opencode_baseline:0:1}" = "{" ] \
+                && opencode_imported="$(printf '%s\n' "$opencode_baseline" | su-exec node python3 -I -B "$opencode_credentials_helper" seed "$runtime_db" 9<&-)" \
+                && [ "${opencode_imported:0:1}" = "{" ]; then
+                sync_database=1
+            else
+                opencode_baseline=""
+                opencode_imported=""
+                # Fail closed. Without a baseline (say the host opencode.db is
+                # a symlink, which the helper refuses) or a seed, the host is
+                # unclassified: an OpenCode 2 host's authoritative, possibly
+                # empty credential table has not replaced what OpenCode just
+                # imported from a leftover legacy auth.json, which OpenCode 2
+                # logout leaves behind. Drop those credentials and their copy;
+                # the run keeps only independently supplied authentication.
+                # If they cannot be dropped, the task does not start.
+                if ! su-exec node python3 -I -B "$opencode_credentials_helper" discard "$runtime_db" 9<&-; then
+                    echo "Error: could not drop the OpenCode credentials imported for this run after the host credentials could not be recorded; not starting the task" >&2
+                    exit 1
+                fi
+                echo "Warning: could not record the OpenCode host credentials; the run starts without stored OpenCode credentials (only environment or config authentication applies) and refreshed credentials will not be written back" >&2
+            fi
         fi
         run_supervised_task /home/node "$@"
         # From here on the task has run: root steps follow privileged-post-task.sh.
@@ -321,22 +408,22 @@ if [ $# -gt 0 ]; then
         # store, so there is nothing to write back and exec hands signals
         # straight to the agent.
         cd /home/node/workspace
-        exec su-exec node env HOME=/home/node USER=node LOGNAME=node "$@"
+        exec su-exec node env HOME=/home/node USER=node LOGNAME=node "$@" 9<&-
     elif [ "$opencode_ephemeral" = "1" ] && [ -n "$opencode_source_data" ] && [ -d "$opencode_source_data" ]; then
         # Remote runtimes (Fly Machines, Sprites) start the entrypoint as node.
         # Refreshed logins still go back to the per-run store copy, which the
         # runtime returns to the agent configuration's credential store.
         set +e
-        "$@"
+        "$@" 9<&-
         command_status=$?
         set -e
 
         write_back_credentials
         exit "$command_status"
     else
-        exec "$@"
+        exec "$@" 9<&-
     fi
 else
     echo "No command provided, starting interactive shell" >&2
-    exec /bin/bash
+    exec /bin/bash 9<&-
 fi

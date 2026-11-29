@@ -1,7 +1,13 @@
-import { after, test } from 'node:test';
+import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS = '@propr';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
+
+before(async () => {
+    const { db, loadSettingsFromConfig } = await import('@propr/core');
+    await setPersistedConfig(db, 'followup_keywords', ['@propr']);
+    await loadSettingsFromConfig();
+});
 const { pullRequestJobAllowed } = await import('../src/jobs/prCommentLabelGate.js');
 
 after(async () => {

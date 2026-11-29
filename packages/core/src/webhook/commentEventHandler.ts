@@ -918,7 +918,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const hasProcessingLabel = await prHasProcessingLabel(prLabels);
 
     // Check trigger: PR must have a processing label OR comment must contain trigger keyword
-    const triggerResult = checkCommentTrigger(comment.body, correlationId);
+    const triggerResult = checkCommentTrigger(comment.body, correlationId, config.PR_FOLLOWUP_TRIGGER_KEYWORDS);
     if (isMissingCommentTrigger(hasProcessingLabel, triggerResult.isTriggered, isSystemCiFollowupComment)) {
         correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id }, 'PR does not have processing label and comment does not contain trigger keyword, skipping');
         return { status: 'ignored', reason: 'no_comment_trigger' };

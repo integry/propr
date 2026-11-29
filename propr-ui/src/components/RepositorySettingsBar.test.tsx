@@ -67,15 +67,11 @@ describe('RepositorySettingsBar follow-up CI cancellation', () => {
     expect(screen.queryByRole('textbox', { name: workflowsName })).not.toBeInTheDocument();
   });
 
-  it('asks for a selection and discloses the instance fallback while the enabled option selects nothing', () => {
+  it('asks for a selection while the enabled option selects nothing', () => {
     renderBar({ cancelCiDuringFollowup: true });
 
     expect(screen.getByRole('textbox', { name: workflowsName })).toBeInTheDocument();
-    // Clearing the selection hands the decision to the environment fallback, so
-    // the empty state must not promise that nothing is cancelled.
-    expect(screen.getByText(/No workflows selected for this repository, so the instance-wide/)).toBeInTheDocument();
-    expect(screen.getByText(/nothing is cancelled when your operator left it unset/)).toBeInTheDocument();
-    expect(screen.getAllByText('CANCEL_CI_FOLLOWUP_WORKFLOWS').length).toBeGreaterThan(0);
+    expect(screen.getByText(/follow-up runs leave CI running/)).toBeInTheDocument();
   });
 
   it('shows the selected workflows and reports an edited selection as exact identities', async () => {

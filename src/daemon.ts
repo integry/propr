@@ -37,6 +37,7 @@ import {
     monitoredRepositoryFilter,
     getBotUsername,
     getUserWhitelist,
+    getFollowupKeywords,
     getPrimaryProcessingLabels,
     loadSettingsFromConfig
 } from '@propr/core';
@@ -80,9 +81,7 @@ const redisClient = new Redis({
 
 const POLLING_INTERVAL_MS = parseInt(process.env.POLLING_INTERVAL_MS || '60000', 10);
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
-const DEFAULT_MODEL_NAME = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel();
 const GITHUB_USER_BLACKLIST = (process.env.GITHUB_USER_BLACKLIST || '').split(',').filter(u => u);
-const PR_FOLLOWUP_TRIGGER_KEYWORDS = (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS !== undefined ? process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS : '').split(',').filter(k => k.trim()).map(k => k.trim());
 const ENABLE_PR_COMMENT_POLLING = process.env.ENABLE_PR_COMMENT_POLLING === undefined
     ? true
     : parseTruthyEnvValue(process.env.ENABLE_PR_COMMENT_POLLING);
@@ -93,7 +92,7 @@ const CONFIG_EVENT_CHANNEL = 'system:config:events';
 function getCommentConfig(): CommentEventConfig {
     return {
         redisClient,
-        PR_FOLLOWUP_TRIGGER_KEYWORDS,
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
         processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
             processCommentEvent(payload, eventType, correlationId, getCommentConfig())
@@ -139,7 +138,8 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
-                    PR_FOLLOWUP_TRIGGER_KEYWORDS,
+                    GITHUB_BOT_USERNAME: getBotUsername(),
+                    PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN
                 });
             }
@@ -285,7 +285,6 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     let routingService: RoutingWebSocketIntakeService | null = null;
     let routingStatusPublisher: RoutingStatusPublisher | null = null;
 
-    const commentConfig = getCommentConfig();
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const GITHUB_BOT_USERNAME = getBotUsername();
     const GITHUB_USER_WHITELIST = getUserWhitelist();
@@ -330,11 +329,11 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         repositories: repos,
         primaryProcessingLabels: primaryProcessingLabels,
         modelLabelPattern: MODEL_LABEL_PATTERN,
-        defaultModelName: DEFAULT_MODEL_NAME,
+        defaultModelName: getDefaultModel(),
         botUsername: GITHUB_BOT_USERNAME || 'not configured',
         userWhitelist: GITHUB_USER_WHITELIST.length > 0 ? GITHUB_USER_WHITELIST : '',
         userBlacklist: GITHUB_USER_BLACKLIST.length > 0 ? GITHUB_USER_BLACKLIST : 'no users blocked',
-        prFollowupTriggerKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS.length > 0 ? PR_FOLLOWUP_TRIGGER_KEYWORDS : 'any comment triggers',
+        prFollowupTriggerKeywords: getFollowupKeywords(),
         resetPerformed: !!options.reset
     };
 
@@ -345,9 +344,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     const initSharedWebhookHandler = async (): Promise<void> => {
         await initializeWebhookHandler({
             issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
-            commentProcessor: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => processCommentEvent(payload, eventType, correlationId, commentConfig),
-            commentDeletedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentDeleted(payload, eventType, correlationId, commentConfig),
-            commentEditedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentEdited(payload, eventType, correlationId, commentConfig),
+            commentProcessor: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => processCommentEvent(payload, eventType, correlationId, getCommentConfig()),
+            commentDeletedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig()),
+            commentEditedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentEdited(payload, eventType, correlationId, getCommentConfig()),
             redisClient,
             repositoryFilter: monitoredRepositoryFilter,
         });

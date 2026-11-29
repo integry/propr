@@ -37,6 +37,26 @@ On the **personal Free plan**, adding a card gives $5 monthly usage, up to three
 
 Exhausting the $5 automatically switches the organization to Pay As You Go and bills the **whole month from the first cent**. A manual upgrade has the same billing effect. Check Billing for other workloads sharing that allowance. [Fly Free plan](https://docs.fly.io/about/free-plan)
 
+### Worked example for a busy installation
+
+The ProPR maintainers use their own production instance to run ProPR’s development. Over the 30 days ending November 25, 2026, it handled about 175 agent runs a day (about 5,250 in the month) and used about 650 agent-hours. The median run lasted about 3 minutes, with about 90% under 20 minutes and 99% under 50 minutes.
+
+At least one run was active about 40% of the time. One run was active about 19% of the time, two about 11%, three about 5%, and four or more about 5%. The peak was about 10 concurrent runs. The control plane (API, worker, indexing, Redis and daemon) used about 2 GB of RAM. On disk, it held about 10 GB of data and about 16 GB of worktrees.
+
+**Monthly Fly budget** = always-on control-plane Machine cost + (provisioned volume GB × monthly rate per GB) + (agent-hours × runner hourly rate).
+
+Add about 7% to the runner hours for ephemeral Machine boot time. For this profile, start with a shared-CPU control-plane Machine with 2 GB of RAM, about 26 GB of volume capacity before headroom, and roughly 700 billable runner-hours if all runs use ephemeral Machines. The estimates below use Ashburn as a reference for Machine pricing. Use the rates for your Machine sizes and region. [Fly pricing](https://docs.fly.io/about/pricing)
+
+| Setup | What runs where | Estimated Fly cost per month at the time of writing |
+| --- | --- | ---: |
+| Lean | Fly control plane and shared-CPU Machines as runners, for example with 4 shared CPUs and 4 GB of RAM per Machine. | About $40–50 |
+| Comfortable | Fly control plane and Sprites or performance Machines, for example with 2 performance CPUs and 4 GB of RAM per Machine. | About $65–90 |
+| Hybrid (planned) | Control plane and up to five concurrent runners on your own host. Allow roughly 50–130 billable shared-CPU runner-hours for bursts beyond five. [Runner-pools proposal](https://github.com/integry/propr/issues/3806#issue-body) | About $2–5 for Fly runners only |
+
+This all-Fly profile requires **Pay As You Go**. The Free plan’s three Machines leave two runner slots after the control plane, and the separate three-Sprite limit is also below peak demand. The proposed volume exceeds the 5 GB per-volume limit. Peak concurrency determines how many runner slots you need, overlapping runs add to billed agent-hours, and worktrees account for most of the volume. Those figures tell you more about cost than the run count alone.
+
+Fly bills Sprites for actual CPU and memory usage. Agents spend much of their time waiting for the model, so the Sprite estimate is provisional until the maintainers can use measured `compute_*` usage from their production instance. All estimates exclude model subscriptions and usage billed through API keys. [Sprite pricing](https://fly.io/sprites/#pricing)
+
 ## Deploy the Machine
 
 Install the ProPR CLI and sign in with `fly auth login`. Choose an available app name and a private environment file (mode 0600) with one literal `NAME=value` per line.
@@ -46,21 +66,24 @@ export APP=my-propr ORG=personal REGION=iad RUNTIME=sprites
 export ENV_FILE=/absolute/private/path/fly.env
 ```
 
-Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins, and `GITHUB_REPOS_TO_MONITOR` to the target owner/repository. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys. On first start, the stored repository list is seeded once from `GITHUB_REPOS_TO_MONITOR`, so automations can use the repository straight away. Later changes in Settings, including removing every repository, are kept across restarts.
+Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys.
 
 - **Your own GitHub App.** Add `GH_APP_ID`, `GH_INSTALLATION_ID`, `PROPR_GH_PRIVATE_KEY_B64` (single-line base64 PEM) and `GH_WEBHOOK_SECRET` to the file. For browser sign-in add `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET`, with callback `https://<app>.fly.dev/api/auth/github/callback`. Install the App on the repository with [ProPR’s GitHub permissions](../operations/github-auth.md#create-your-own-app). Set its signed JSON webhook to `https://<app>.fly.dev/webhook` and subscribe to issue and pull request events. The CLI mounts the key at `/etc/propr/github-app.pem` and selects direct webhook intake.
+- **Shared ProPR App without a tunnel.** Install the shared ProPR App on the repository and sign in with `propr login`. The CLI enrolls a relay token, and browsers sign in at `https://<app>.fly.dev` with [GitHub device sign-in](../operations/github-auth.md#device-sign-in): no OAuth App is needed.
 - **ProPR Connect.** Install the shared ProPR App on the repository, sign in with `propr login` and pass the Connect tunnel flags when deploying. The CLI can enroll the relay token and configure browser sign-in and event delivery. [GitHub relay and Connect](../operations/deploy-fly.md#github-relay-and-connect)
 
 For **Sprites**, set `SPRITES_TOKEN` for your organization. For **Fly Machines**, set `RUNTIME=fly-machines` in your shell and add the separate agent app name (`PROPR_FLY_APP`), its deploy token (`PROPR_FLY_API_TOKEN`) and the unified agent image digest (`PROPR_FLY_IMAGE`) to the file. On the Free Plan, also add `PROPR_FLY_MACHINES_MAX=2` (3 Machines minus the control plane; subtract other apps' Machines too). [Fly Machines runtime requirements](../architecture/agent-runtime.md#fly-machines)
 
 Instance runtime packages (Settings → Agent runtime packages) are installed on each Sprite when it is provisioned, and changing the list replaces warm Sprites. On Fly Machines, the first run after the list changes builds a derived agent image with the packages installed: a short-lived `propr-build-*` Machine in the agent app runs `apt-get`, and the worker pushes the result to `registry.fly.io/<agent-app>:propr-packages-<hash>`. Every later run with the same list and agent image starts from that image's digest with nothing to install, on any worker; a changed list or a new `PROPR_FLY_IMAGE` builds a new one. `PROPR_FLY_API_TOKEN` therefore needs push access to the agent app's repository. If the image cannot be built, the run installs the packages at Machine start instead. Package names are checked against the agent image's Debian package index when the list is saved, and again before a derived image build, a fallback start-time install and a new Sprite, so a misspelled name is refused without starting a Machine or Sprite. A derived image or warm Sprite already built with the list keeps being used even if the archive later drops a name or pinned version. Old `propr-packages-*` tags are not deleted automatically. [Derived Fly images](../architecture/agent-runtime.md#derived-fly-images) For tools a single repository needs, install them in `.propr/setup.sh` instead, which runs before every run on both runtimes. [Runtime packages per runtime](../architecture/agent-runtime.md#runtime-packages)
 
-For headless Claude, optionally add `CLAUDE_SETTINGS_B64` to the file. Use single-line base64 of a settings JSON containing an `env` object with a dedicated `ANTHROPIC_API_KEY`.
+For headless Claude, optionally add `CLAUDE_SETTINGS_B64` to the file. Use single-line base64 of a settings JSON containing an `env` object with a dedicated `ANTHROPIC_API_KEY`. You can skip this and set up credentials in the Web UI after deployment instead, see [Agent credentials](#agent-credentials).
 
 ```bash
 propr deploy fly --app "$APP" --org "$ORG" --region "$REGION" \
-  --agent-runtime "$RUNTIME" --env-file "$ENV_FILE"
+  --agent-runtime "$RUNTIME" --env-file "$ENV_FILE" --repo owner/repo
 ```
+
+With `--repo`, the CLI waits for the API after deployment and adds the repository using the GitHub credentials from `propr login` or `GH_TOKEN`. Use an instance administrator’s credentials. Pass multiple repositories after `--repo`, or add them later in **Repositories** or with `propr remote "https://$APP.fly.dev"` followed by `propr repo add owner/repo`. Existing entries keep their saved settings.
 
 The CLI uses its launcher manifest’s app image. When testing an unreleased checkout, pass `--image` with a published control-plane image built from that checkout.
 
@@ -100,10 +123,19 @@ JS
 flyctl ssh console --app "$APP" --container app -C "sh -c 'cd /usr/src/app && echo $setup | base64 -d | node --input-type=module'"
 ```
 
+### Agent credentials
+
+A Fly instance has no Docker daemon, so agent credentials are set up in one of two ways in **Settings → Agents**. Both write to the agent's managed credential directory on the mounted volume, which both runtimes read.
+
+- **Paste a key or token.** When adding the agent, choose **Paste a key or token**: an Anthropic API key or a `claude setup-token` token for Claude Code, an OpenAI API key or a copied `~/.codex/auth.json` for Codex. To change it later, open **Edit** on the agent card. The value is never shown again, only that it is set and its last four characters. [Paste credentials](../features/agents-and-models.md#paste-credentials-instead-of-logging-in)
+- **Log in interactively.** Choose **Log in to a new account**, or **Log in** on the agent card. The login CLI runs on the agent runtime: on a Sprite with `--agent-runtime sprites`, or on an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` with `--agent-runtime fly-machines`. A new Sprite takes a few minutes to provision. When the login finishes, ProPR copies the login files into the agent's store and deletes the Sprite or Machine. The login uses one Sprite or Machine slot (`PROPR_SPRITES_MAX`, `PROPR_FLY_MACHINES_MAX`); with every slot busy it fails after 30 seconds and names the cap. [Interactive login without Docker](../features/agents-and-models.md#interactive-login-without-docker)
+
+The agent card then shows **Ready** when the runtime token is valid, the CLI version or agent image resolves and the agent has a credential. It never prepares a local agent image on these instances.
+
 ### Verify an issue run
 
 1. Confirm that `https://<app>.fly.dev/health` returns HTTP 200.
-2. Configure at least one agent. In **Settings → Agents**, add an agent, choose its alias and default model, sign in to the provider and enable the agent. For headless Claude setup with `CLAUDE_SETTINGS_B64`, use the MCP tool `create_agent_configuration` with agent ID `claude` to use the settings installed on the volume. Set an alias, supported models and a default model you can access. New MCP configurations start disabled, so call `update_agent_configuration` with `enabled: true`.
+2. Configure at least one agent. In **Settings → Agents**, add an agent, choose its alias and default model, paste a key or token or sign in to the provider (see [Agent credentials](#agent-credentials)) and enable the agent. For headless Claude setup with `CLAUDE_SETTINGS_B64`, use the MCP tool `create_agent_configuration` with agent ID `claude` to use the settings installed on the volume. Set an alias, supported models and a default model you can access. New MCP configurations start disabled, so call `update_agent_configuration` with `enabled: true`.
 3. Apply `llm-<alias>` to a small issue to select that agent’s default model (for example, `llm-claude` for alias `claude`), then add the `AI` trigger label. Check that its PR contains the requested edit and that the task’s compute usage names the selected runtime.
 
 To check idle wake, close the UI, wait until `fly machine list --app "$APP"` shows `stopped`, then apply the same labels to another issue. Use Fly’s Machine list to observe the transition to `started`. Visiting the instance yourself would also wake it.

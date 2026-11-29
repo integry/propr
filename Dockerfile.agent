@@ -290,6 +290,7 @@ COPY scripts/opencode-credentials.py /opt/propr/opencode-credentials.py
 COPY scripts/pi-credentials.py /opt/propr/pi-credentials.py
 COPY scripts/privileged-post-task.sh /opt/propr/privileged-post-task.sh
 COPY scripts/task-file-transfer.py /opt/propr/task-file-transfer.py
+COPY scripts/oauth_refresh_policy.py /opt/propr/oauth_refresh_policy.py
 COPY --chown=node:node scripts/opencode-run.sh /usr/local/bin/opencode-run
 COPY --chown=node:node scripts/vibe-prompt-file-runner.py /usr/local/bin/propr-vibe-prompt-file
 RUN set -eu; \

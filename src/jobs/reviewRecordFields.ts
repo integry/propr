@@ -68,9 +68,17 @@ function matchFieldHeader(line: string): FieldHeader | null {
     };
 }
 
-/** Whether any line of a record body is shaped like a top-level field line. */
-export function hasRecordFieldHeader(block: string): boolean {
-    return block.split(/\r?\n/).some(line => matchFieldHeader(line) !== null);
+/**
+ * Whether any line of a record body is a top-level field line for one of
+ * `keys`, given in normalized form (lowercase, without spaces or hyphens).
+ * Field-shaped lines with any other label, such as a `- **Shared GID:** ...`
+ * bullet, are ordinary Markdown.
+ */
+export function hasRecordFieldHeader(block: string, keys: ReadonlySet<string>): boolean {
+    return block.split(/\r?\n/).some(line => {
+        const header = matchFieldHeader(expandStructuralTabs(line).trimEnd());
+        return header !== null && keys.has(header.key);
+    });
 }
 
 interface ContinuationLine {
