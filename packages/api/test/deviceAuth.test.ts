@@ -1,19 +1,20 @@
 /**
  * Dashboard sign-in through GitHub device flow (#3867), end to end through
  * Express sessions with GitHub mocked. Run with:
- * `NODE_ENV=test npx tsx --test packages/api/test/deviceAuth.test.ts`
+ * `npm run test:server -- packages/api/test/deviceAuth.test.ts`
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
 
 const dataDir = await mkdtemp(join(tmpdir(), 'propr-device-auth-'));
 process.env.DATA_DIR = dataDir;
 process.env.DB_FILENAME = join(dataDir, 'propr.sqlite');
 
-const { closeConnection, loadSettingsFromConfig, runMigrations, saveSettings } = await import('@propr/core');
+const { closeConnection, db, loadSettingsFromConfig } = await import('@propr/core');
 const {
   DEVICE_SESSION_START_LIMIT,
   userCanAccessRelayInstallation,
@@ -32,7 +33,10 @@ const {
 const logs: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+  await loadSettingsFromConfig();
+
   logs.length = 0;
   for (const level of ['log', 'warn', 'error'] as const) {
     console[level] = (...args: unknown[]) => {
@@ -231,13 +235,8 @@ test('device sign-in: a user without access to the relay installation gets no se
   }
 });
 
-test('device sign-in: the instance whitelist still applies', async t => {
-  await runMigrations();
-  t.after(async () => {
-    await saveSettings({ github_user_whitelist: [] });
-    await loadSettingsFromConfig();
-  });
-  await saveSettings({ github_user_whitelist: ['someone-else'] });
+test('device sign-in: the instance whitelist still applies', async () => {
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: ['someone-else'] });
   await loadSettingsFromConfig();
 
   const harness = await startHarness();
