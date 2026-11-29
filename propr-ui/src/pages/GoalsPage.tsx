@@ -1,5 +1,5 @@
 import { useAgentExecutionCapabilities } from '../hooks/useAgentExecutionCapabilities';
-import { ActiveRuntimeNotes, RuntimeCapabilityNote, runtimeLabel, runtimeNames, runtimeForAgent } from '../components/AgentExecutionRuntime';
+import { ActiveRuntimeNotes, RuntimeCapabilityNote } from '../components/AgentExecutionRuntime';
 import { formatRelativeTime } from '../utils/dateFormat';
 import TextareaAutosize from 'react-textarea-autosize';
 import { CreationDialog } from '../components/CreationDialog';
@@ -26,7 +26,7 @@ import TodoList from '../components/TaskDetails/TodoList';
 import ExecutionEventLog from '../components/TaskDetails/ExecutionEventLog';
 import ThinkingLog from '../components/TaskDetails/ThinkingLog';
 import { useThinkingLog } from '../components/TaskDetails/useThinkingLog';
-import { GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
+import { runtimeLabel, runtimeNames, runtimeForAgent, GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
 import VisualPreviewGallery from '../components/VisualPreviewGallery';
 import { RepositorySelector, type RepoOption } from '../components/RepositorySelector';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';

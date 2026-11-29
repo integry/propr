@@ -1,7 +1,7 @@
-import { RuntimeCapabilityNote, runtimeNames } from '../../../components/AgentExecutionRuntime';
+import { RuntimeCapabilityNote } from '../../../components/AgentExecutionRuntime';
 import { useAgentExecutionCapabilities } from '../../../hooks/useAgentExecutionCapabilities';
 import { useState } from 'react';
-import { EXTENSION_LIBRARY_LIMITS, type ExtensionLibraryServer } from '@propr/shared';
+import { runtimeNames, EXTENSION_LIBRARY_LIMITS, type ExtensionLibraryServer } from '@propr/shared';
 import { ExtensionItemRow } from './ExtensionItemRow';
 import { ExtensionServerForm } from './ExtensionServerForm';
 import { ExtensionOAuthConnection } from './ExtensionOAuthConnection';

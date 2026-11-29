@@ -1,4 +1,5 @@
-import { RuntimeCapabilityNote, runtimeLabel } from '../AgentExecutionRuntime';
+import { runtimeLabel } from '@propr/shared';
+import { RuntimeCapabilityNote } from '../AgentExecutionRuntime';
 import { Puzzle } from 'lucide-react';
 import type { TaskExtensionsPreview } from '../../api/taskSubmissions';
 

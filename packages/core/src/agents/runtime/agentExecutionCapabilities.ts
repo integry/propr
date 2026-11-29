@@ -1,4 +1,6 @@
-import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
+import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
+import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
 import type { AgentConfig } from '../types.js';
 import { runtimeExtensionCapabilities } from './extensionCapabilities.js';
@@ -73,3 +75,40 @@ export function buildAgentExecutionCapabilities(
     };
 }
 
+/** Apply the launch runtime's extension support to the advisory New Task preview. */
+export async function previewRuntimeExtensions(
+    set: ResolvedExtensionSet, revision: number, context: { executionRuntime?: string; networkMode?: 'open' | 'restricted' },
+    catalog: OperatorCatalog,
+): Promise<TaskExtensionsPreview> {
+    const { executionRuntime, networkMode } = context;
+    const catalogStdio = new Set<string>();
+    const filtered = executionRuntime ? await applyRuntimeSupport(
+        set, { servers: [], skills: [], autoApply: true },
+        await extensionRuntimeSupport({ runtime: executionRuntime }, networkMode, catalog.environment),
+        async server => {
+            if (server.kind !== 'catalog') return serverExtensionClass(server);
+            try {
+                const entry = await catalog.resolve(server.catalogId, server.digest, server.tools, server.capability);
+                const extensionClass = serverExtensionClass(server, entry.kind);
+                if (extensionClass === 'catalogMcp') catalogStdio.add(server.name);
+                return extensionClass;
+            } catch {
+                return 'unavailable';
+            }
+        },
+    ) : { set };
+    const droppedExtensions = [...(filtered.dropped?.servers ?? []), ...(filtered.dropped?.skills ?? [])];
+    const droppedCatalogStdio = droppedExtensions.filter(name => catalogStdio.has(name));
+    const runtimeHints = executionRuntime && droppedExtensions.length ? {
+        runtime: executionRuntime,
+        droppedExtensions,
+        ...(droppedCatalogStdio.length && { droppedCatalogStdio }),
+    } : undefined;
+    return {
+        qualified: true,
+        revision,
+        servers: filtered.set.servers.map(server => ({ name: server.name, capability: server.capability })),
+        skills: filtered.set.skills.map(skill => ({ name: skill.bundle.name })),
+        ...(runtimeHints && { runtimeHints }),
+    };
+}

@@ -19,6 +19,11 @@ interface CliVersionSelectorProps {
   onVersionChange: (version: string) => void;
 }
 
+function CliVersionRestriction({ restriction, refusal, pinnedVersion }: Pick<CliVersionSelectorProps, 'restriction' | 'refusal' | 'pinnedVersion'>) {
+  if (!restriction) return null;
+  return <RuntimeCapabilityNote>{refusal ?? `${restriction}${pinnedVersion ? ` (${pinnedVersion})` : ''}.`}</RuntimeCapabilityNote>;
+}
+
 const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
   agentType, cliVersionType, cliVersion, cliVersionResolved, restriction, refusal, pinnedVersion,
   versionData, versionLoading, onVersionTypeChange, onVersionChange
@@ -43,7 +48,7 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
       ))}
     </div>
 
-    {restriction && <RuntimeCapabilityNote>{refusal ?? `${restriction}${pinnedVersion ? ` (${pinnedVersion})` : ''}.`}</RuntimeCapabilityNote>}
+    <CliVersionRestriction restriction={restriction} refusal={refusal} pinnedVersion={pinnedVersion} />
 
     {cliVersionType === 'default' && !restriction && (
       <div className="bg-gray-50 border border-gray-200 rounded-md p-2">

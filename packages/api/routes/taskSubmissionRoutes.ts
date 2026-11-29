@@ -1,4 +1,4 @@
-import { prepareRepositoryWorkflow } from '../../../src/jobs/repositoryWorkflow.js';
+import { previewRuntimeNetworkMode } from './agentExecutionCapabilityRoutes.js';
 import { sealSubmissionExtensions } from '../../core/src/services/taskSubmissionService.js';
 import { reconcileSubmissionIntake, type SubmissionIntakeEvidence } from '../../core/src/services/taskSubmissionIntake.js';
 import { ExtensionError, ExtensionLibraryStore } from '../../core/src/extensions/extensionProfileStore.js';
@@ -10,7 +10,7 @@ import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import {
   AttachmentService, AgentRegistry, getAuthenticatedOctokit, loadMonitoredReposRaw,
-  describeAgentExecutionRuntime, effectiveAgentRuntimeName, loadInstanceNetworkPolicy, registeredAgentRuntimes, resolveNetworkPolicy,
+  describeAgentExecutionRuntime, effectiveAgentRuntimeName, registeredAgentRuntimes,
   loadPrimaryProcessingLabels, resolvePlanIssueDefaultSelection, resolveLlmLabel, safeAddLabel, logger,
   insertTaskSubmission, resumeTaskSubmission, completeTodosForIssue, submissionMarker, submissionAssetPath, resolveVisualPreviewUploadToken,
   type MulterFile, type SubmissionAttachment, type SubmissionPayload, type TaskSubmission,
@@ -468,17 +468,7 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
       const resolved = await resolveRouting({ agentAlias, model });
       const executionRuntime = await effectiveAgentRuntimeName({ runtime: resolved.runtimeOverride });
       const descriptor = registeredAgentRuntimes().includes(executionRuntime) ? describeAgentExecutionRuntime(executionRuntime) : undefined;
-      let networkMode: 'open' | 'restricted' | undefined;
-      if (descriptor && descriptor.restrictedNetwork !== 'proxy') {
-        // A preview is advisory. GitHub or policy-read failures must not hide the extension preview.
-        try {
-          const instance = await loadInstanceNetworkPolicy();
-          const [repoOwner, repoName] = repository.split('/');
-          const workflow = instance.mode === 'restricted' && instance.enforced ? undefined
-            : await prepareRepositoryWorkflow({ octokit: await getOctokit(), repoOwner, repoName, baseBranch: config?.baseBranch });
-          networkMode = resolveNetworkPolicy(instance, workflow?.config.network).mode;
-        } catch { /* No effective network hint when policy is unavailable. */ }
-      }
+      const networkMode = await previewRuntimeNetworkMode(descriptor, repository, config?.baseBranch, getOctokit);
       const preview = await new ExtensionLibraryStore(db).taskPreview({
         repository, agentAlias: resolved.agentAlias, runtime: resolved.runtime ?? '', cliVersion: resolved.cliVersion,
         executionRuntime: descriptor?.runtime, networkMode,

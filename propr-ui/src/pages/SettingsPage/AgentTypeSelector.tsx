@@ -1,10 +1,30 @@
-import { agentRuntimeLabel, type AgentExecutionRuntimeCapability } from '@propr/shared';
-import { RuntimeCapabilityNote, runtimeLabel } from '../../components/AgentExecutionRuntime';
+import { runtimeLabel, agentRuntimeLabel, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { RuntimeBetaBadge, RuntimeCapabilityNote } from '../../components/AgentExecutionRuntime';
 import React from 'react';
 import {
   AGENT_DISPLAY_ORDER,
   type AgentType,
 } from '../../config/modelDefinitions';
+
+export function AgentRuntimeSelector({ data, value, onChange }: {
+  data?: AgentExecutionCapabilities;
+  value?: string;
+  onChange: (runtime: string | undefined) => void;
+}) {
+  if (!data) return null;
+  const runtimeName = value || data.defaultRuntime;
+  const runtimeOptions = [...new Set([data.defaultRuntime, ...data.activeRuntimes, ...(value ? [value] : [])])];
+  if (!runtimeName || (!isBetaAgentRuntime(runtimeName) && runtimeOptions.length < 2)) return null;
+  return <div>
+    <label htmlFor="agent-execution-runtime" className="mb-1 block text-sm font-medium text-gray-700">Agent runtime <RuntimeBetaBadge runtime={runtimeName} /></label>
+    <select id="agent-execution-runtime" value={value || ''} disabled={runtimeOptions.length < 2}
+      className="rounded-md border border-gray-300 bg-gray-50 px-2 py-1.5 text-sm"
+      onChange={event => onChange(event.target.value || undefined)}>
+      <option value="">Instance default ({runtimeLabel(data.defaultRuntime)}{isBetaAgentRuntime(data.defaultRuntime) ? ' · Beta' : ''})</option>
+      {runtimeOptions.map(kind => <option key={kind} value={kind}>{runtimeLabel(kind)}{isBetaAgentRuntime(kind) ? ' · Beta' : ''}</option>)}
+    </select>
+  </div>;
+}
 
 interface AgentTypeSelectorProps {
   value: AgentType;

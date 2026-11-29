@@ -1,5 +1,5 @@
-import { RuntimeBetaBadge, runtimeLabel } from '../AgentExecutionRuntime';
-import { isBetaAgentRuntime } from '@propr/shared';
+import { RuntimeBetaBadge } from '../AgentExecutionRuntime';
+import { runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
 import React from 'react';
 import { Cpu } from 'lucide-react';
 import type { ComputeUsage } from './types';

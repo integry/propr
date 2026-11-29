@@ -1,5 +1,10 @@
 import type { Request, Response } from 'express';
-import { buildAgentExecutionCapabilities, db, effectiveAgentRuntimeName, getConfigWithClient, loadAgents, saveConfig } from '@propr/core';
+import {
+  buildAgentExecutionCapabilities, db, effectiveAgentRuntimeName, getAuthenticatedOctokit, getConfigWithClient, loadAgents,
+  loadInstanceNetworkPolicy, resolveNetworkPolicy, saveConfig,
+} from '@propr/core';
+import type { AgentExecutionRuntimeCapability } from '@propr/shared';
+import { prepareRepositoryWorkflow } from '../../../src/jobs/repositoryWorkflow.js';
 
 export function createAgentExecutionCapabilityRoutes({
   load = loadAgents,
@@ -35,3 +40,19 @@ export function createAgentExecutionCapabilityRoutes({
   };
 }
 
+/** An advisory hint can be omitted if GitHub or the network policy is unavailable. */
+export async function previewRuntimeNetworkMode(
+  descriptor: AgentExecutionRuntimeCapability | undefined, repository: string, baseBranch: string | undefined,
+  getOctokit: typeof getAuthenticatedOctokit,
+) {
+  if (!descriptor || descriptor.restrictedNetwork === 'proxy') return undefined;
+  try {
+    const instance = await loadInstanceNetworkPolicy();
+    if (instance.mode === 'restricted' && instance.enforced) return 'restricted';
+    const [repoOwner, repoName] = repository.split('/');
+    const workflow = await prepareRepositoryWorkflow({ octokit: await getOctokit(), repoOwner, repoName, baseBranch });
+    return resolveNetworkPolicy(instance, workflow?.config.network).mode;
+  } catch {
+    return undefined;
+  }
+}

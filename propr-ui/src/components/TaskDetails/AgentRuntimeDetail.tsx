@@ -1,4 +1,5 @@
-import { RuntimeBetaBadge, runtimeLabel } from '../AgentExecutionRuntime';
+import { runtimeLabel } from '@propr/shared';
+import { RuntimeBetaBadge } from '../AgentExecutionRuntime';
 import React from 'react';
 import type { HistoryItem } from './types';
 

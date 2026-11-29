@@ -1,13 +1,10 @@
 import { useState, type ReactNode } from 'react';
 import { Info, X } from 'lucide-react';
 import {
-  AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS,
-  isBetaAgentRuntime, type AgentExecutionCapabilities,
+  FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS,
+  isBetaAgentRuntime, runtimeNames,
 } from '@propr/shared';
 import { dismissFlyBeta, useAgentExecutionCapabilities } from '../hooks/useAgentExecutionCapabilities';
-
-export const runtimeLabel = (runtime: string) => AGENT_EXECUTION_RUNTIME_LABELS[runtime] ?? runtime;
-export const runtimeNames = (runtimes: readonly string[]) => runtimes.map(runtimeLabel).join(', ');
 
 export function RuntimeBetaBadge({ runtime }: { runtime: string }) {
   if (!isBetaAgentRuntime(runtime)) return null;
@@ -19,11 +16,6 @@ export function RuntimeCapabilityNote({ children, className = '' }: { children: 
   return <p role="note" className={`my-1 text-xs leading-5 text-slate-600 ${className}`}>
     {children}{' '}<a href={RUNTIME_CAPABILITY_DOCS} target="_blank" rel="noreferrer" className={linkClass}>Runtime capabilities</a>
   </p>;
-}
-
-export function runtimeForAgent(data: AgentExecutionCapabilities | undefined, agentId: string | undefined) {
-  const name = data?.agents.find(agent => agent.id === agentId)?.runtime;
-  return data?.runtimes.find(runtime => runtime.runtime === name);
 }
 
 export function ActiveRuntimeNotes({ feature, className }: { feature: 'network' | 'repository-network' | 'runtime-packages' | 'mcp' | 'goals'; className?: string }) {

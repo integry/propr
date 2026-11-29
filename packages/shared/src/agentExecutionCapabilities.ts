@@ -3,6 +3,8 @@ import type { AgentType } from './modelDefinitions.js';
 export const AGENT_EXECUTION_RUNTIME_LABELS: Readonly<Record<string, string>> = {
   docker: 'Docker', sprites: 'Sprites', 'fly-machines': 'Fly Machines',
 };
+export const runtimeLabel = (runtime: string) => AGENT_EXECUTION_RUNTIME_LABELS[runtime] ?? runtime;
+export const runtimeNames = (runtimes: readonly string[]) => runtimes.map(runtimeLabel).join(', ');
 export const isBetaAgentRuntime = (runtime: string) => runtime === 'sprites' || runtime === 'fly-machines';
 
 export interface AgentExecutionRuntimeCapability {
@@ -29,6 +31,11 @@ export interface AgentExecutionCapabilities {
   agents: { id: string; alias: string; runtime: string; typeSupported?: boolean; cliVersionRefusal?: string; pinnedCliVersion?: string }[];
   flyBeta: boolean;
   flyBetaDismissed: boolean;
+}
+
+export function runtimeForAgent(data: AgentExecutionCapabilities | undefined, agentId: string | undefined) {
+  const name = data?.agents.find(agent => agent.id === agentId)?.runtime;
+  return data?.runtimes.find(runtime => runtime.runtime === name);
 }
 
 export const RUNTIME_CAPABILITY_DOCS = 'https://docs.propr.dev/docs/architecture/agent-runtime';

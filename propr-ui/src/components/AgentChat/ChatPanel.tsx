@@ -1,4 +1,5 @@
-import { RuntimeCapabilityNote, runtimeForAgent, runtimeNames } from '../AgentExecutionRuntime';
+import { runtimeForAgent, runtimeNames } from '@propr/shared';
+import { RuntimeCapabilityNote } from '../AgentExecutionRuntime';
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
 import { formatModelName } from '../../utils/modelDisplay';
 import React, { useRef, useEffect, useMemo } from 'react';
