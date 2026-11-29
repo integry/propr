@@ -6,9 +6,10 @@ import { db } from '../db/connection.js';
 import { AGENT_WATCHDOG_SETTING_DEFINITIONS, resolveAgentWatchdogEnvDefault } from '../config/agentWatchdogSettings.js';
 import { resolveInstanceNetworkPolicyEnvDefault } from '../network/networkPolicy.js';
 import { normalizeAgentTankSettings } from '../config/configManagerAgents.js';
-import { getConfigStrict } from '../config/configStore.js';
+import { getConfigStrict, getConfigWithClient, saveConfig } from '../config/configStore.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
 import type { RepositoryFilter } from '../webhook/webhookHandler.js';
+import type { Knex } from 'knex';
 
 let aiPrimaryTag = 'AI';
 let primaryProcessingLabels = ['AI'];
@@ -321,6 +322,27 @@ async function bootstrapInstanceSettings(): Promise<void> {
     }
 }
 
+async function importAgentTankDefaults(trx: Knex.Transaction, env: { mode?: string; url?: string }): Promise<void> {
+    const key = 'agent_tank';
+    const raw = await getConfigWithClient<unknown>(key, null, trx, true).catch((error: unknown) => {
+        // Unparseable JSON previously fell back to the environment too.
+        if (error instanceof SyntaxError) return null;
+        throw error;
+    });
+    const defaults = normalizeAgentTankSettings(env);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        await saveConfig(key, defaults, trx);
+        return;
+    }
+
+    const saved = raw as Record<string, unknown>;
+    const missing = {
+        ...(env.mode && !('mode' in saved) && !('enabled' in saved) && { mode: defaults.mode, enabled: defaults.enabled }),
+        ...(env.url && (typeof saved.url !== 'string' || !saved.url.trim()) && { url: defaults.url }),
+    };
+    if (Object.keys(missing).length > 0) await saveConfig(key, { ...saved, ...missing }, trx);
+}
+
 /** Import legacy environment defaults into the database once per setting. */
 export async function bootstrapEnvironmentSettings(): Promise<void> {
     if (!warnedAboutRemovedEnvironmentSettings) {
@@ -340,27 +362,32 @@ export async function bootstrapEnvironmentSettings(): Promise<void> {
     for (const definition of AGENT_WATCHDOG_SETTING_DEFINITIONS) {
         if (env[definition.env]?.trim()) entries[definition.key] = resolveAgentWatchdogEnvDefault(definition, env);
     }
-    if (env.AGENT_TANK_MODE?.trim() || env.AGENT_TANK_URL?.trim()) {
-        entries.agent_tank = normalizeAgentTankSettings({ mode: env.AGENT_TANK_MODE?.trim(), url: env.AGENT_TANK_URL });
-    }
     const ciWait = Number(env.ULTRAFIX_CI_WAIT_TIMEOUT_MS);
     if (Number.isSafeInteger(ciWait) && ciWait > 0) entries.ultrafix_ci_wait_timeout_ms = ciWait;
 
-    if (Object.keys(entries).length > 0) {
+    const agentTankEnv = { mode: env.AGENT_TANK_MODE?.trim(), url: env.AGENT_TANK_URL?.trim() };
+    const keys = Object.keys(entries);
+    if (agentTankEnv.mode || agentTankEnv.url) keys.push('agent_tank');
+    if (keys.length > 0) {
         await db.transaction(async trx => {
             const now = trx.fn.now();
             const prefix = 'environment_default_imported:';
             const imported = await trx('system_configs')
-                .insert(Object.keys(entries).map(key => ({
+                .insert(keys.map(key => ({
                     key: prefix + key, value: 'true', updated_at: now, created_at: now,
                 }))).onConflict('key').ignore().returning('key');
-            if (imported.length === 0) return;
+            // The marker insert acquires SQLite's write lock before reading the
+            // Agent Tank record, so settings edits cannot interleave with the merge.
+            const importedKeys = imported.map(row => row.key.slice(prefix.length));
+            if (importedKeys.includes('agent_tank')) await importAgentTankDefaults(trx, agentTankEnv);
+
+            const otherKeys = importedKeys.filter(key => key !== 'agent_tank');
+            if (otherKeys.length === 0) return;
             // A legacy null override meant "use the environment". Import that
             // effective value once, then honor any later reset to the built-in default.
-            await trx('system_configs').insert(imported.map(row => {
-                const key = row.key.slice(prefix.length);
-                return { key, value: JSON.stringify(entries[key]), updated_at: now, created_at: now };
-            })).onConflict('key').merge(['value', 'updated_at']).where('system_configs.value', 'null');
+            await trx('system_configs').insert(otherKeys.map(key => ({
+                key, value: JSON.stringify(entries[key]), updated_at: now, created_at: now,
+            }))).onConflict('key').merge(['value', 'updated_at']).where('system_configs.value', 'null');
         });
     }
 }

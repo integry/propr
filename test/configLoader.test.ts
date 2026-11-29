@@ -106,3 +106,82 @@ test('legacy environment defaults become persisted settings and respect later re
     await core.bootstrapEnvironmentSettings();
     assert.equal((await core.loadInstanceNetworkPolicy()).mode, 'open');
 });
+
+const tankKey = 'agent_tank';
+const tankImportMarker = `environment_default_imported:${tankKey}`;
+const tankEnvUrl = 'http://127.0.0.1:5432';
+const tankSavedUrl = 'http://127.0.0.1:6789';
+
+const tankImportCases = [
+    {
+        saved: { enabled: true }, imported: { enabled: true, url: tankEnvUrl }, mode: 'external', url: tankEnvUrl,
+    },
+    {
+        saved: { enabled: false }, imported: { enabled: false, url: tankEnvUrl }, mode: 'disabled', url: tankEnvUrl,
+    },
+    {
+        saved: { mode: 'external' }, imported: { mode: 'external', url: tankEnvUrl }, mode: 'external', url: tankEnvUrl,
+    },
+    {
+        saved: { mode: 'external', url: '  ' }, imported: { mode: 'external', url: tankEnvUrl }, mode: 'external', url: tankEnvUrl,
+    },
+    {
+        saved: {}, imported: { mode: 'bundled', enabled: true, url: tankEnvUrl }, mode: 'bundled', url: tankEnvUrl,
+    },
+    {
+        saved: { url: tankSavedUrl }, imported: { url: tankSavedUrl, mode: 'bundled', enabled: true }, mode: 'bundled', url: tankSavedUrl,
+    },
+    {
+        saved: { mode: 'disabled', enabled: true, url: tankSavedUrl },
+        imported: { mode: 'disabled', enabled: true, url: tankSavedUrl }, mode: 'disabled', url: tankSavedUrl,
+    },
+];
+
+test('Agent Tank bootstrap fills missing legacy fields and preserves saved settings', async t => {
+    t.after(() => {
+        delete process.env.AGENT_TANK_MODE;
+        delete process.env.AGENT_TANK_URL;
+    });
+    for (const { saved, imported, mode, url } of tankImportCases) {
+        await t.test(`imports defaults for ${JSON.stringify(saved)}`, async () => {
+            process.env.AGENT_TANK_MODE = ' bundled ';
+            process.env.AGENT_TANK_URL = ` ${tankEnvUrl} `;
+            await core.db('system_configs').where({ key: tankImportMarker }).delete();
+            await core.saveConfig(tankKey, saved);
+            await core.bootstrapEnvironmentSettings();
+
+            delete process.env.AGENT_TANK_MODE;
+            delete process.env.AGENT_TANK_URL;
+            assert.deepEqual(await core.getConfig(tankKey, null), imported);
+            assert.deepEqual(await core.loadAgentTankSettings(), { mode, enabled: mode !== 'disabled', url });
+        });
+    }
+
+    await core.saveConfig(tankKey, {});
+    process.env.AGENT_TANK_MODE = 'external';
+    process.env.AGENT_TANK_URL = tankSavedUrl;
+    await core.bootstrapEnvironmentSettings();
+    assert.deepEqual(await core.getConfig(tankKey, null), {});
+});
+
+test('Agent Tank bootstrap retries when writing a partial record fails', async t => {
+    delete process.env.AGENT_TANK_MODE;
+    process.env.AGENT_TANK_URL = tankEnvUrl;
+    t.after(() => { delete process.env.AGENT_TANK_URL; });
+    await core.db('system_configs').where({ key: tankImportMarker }).delete();
+    await core.saveConfig(tankKey, {});
+
+    await core.db.raw(`CREATE TRIGGER reject_tank_import BEFORE UPDATE ON system_configs
+        WHEN NEW.key = 'agent_tank' BEGIN SELECT RAISE(ABORT, 'Agent Tank test write failed'); END`);
+    try {
+        await assert.rejects(core.bootstrapEnvironmentSettings(), /Agent Tank test write failed/);
+        assert.equal(await core.getConfig(tankImportMarker, null), null);
+        assert.deepEqual(await core.getConfig(tankKey, null), {});
+    } finally {
+        await core.db.raw('DROP TRIGGER reject_tank_import');
+    }
+
+    await core.bootstrapEnvironmentSettings();
+    assert.equal(await core.getConfig(tankImportMarker, null), true);
+    assert.deepEqual(await core.getConfig(tankKey, null), { url: tankEnvUrl });
+});
