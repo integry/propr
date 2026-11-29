@@ -2,16 +2,12 @@
  * Dashboard sign-in through GitHub device flow (#3867), end to end through
  * Express sessions with GitHub mocked. Run with:
  * `NODE_ENV=test npx tsx --test packages/api/test/deviceAuth.test.ts`
- */import assert from 'node:assert/strict';
+ */
+import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, test } from 'node:test';
-import type { AddressInfo } from 'node:net';
 import { closeConnection } from '@propr/core';
-import express from 'express';
-import session from 'express-session';
-import { pollGitHubDeviceToken, requestGitHubDeviceCode } from '@propr/shared';
 import {
   DEVICE_SESSION_START_LIMIT,
-  registerDeviceSignInRoutes,
   userCanAccessRelayInstallation,
 } from '../deviceAuth.js';
 import {
@@ -146,12 +142,13 @@ test('device sign-in: the code belongs to the browser that started it', async ()
     assert.equal(stale.body.error, 'device_login_missing');
 
     // Starts must be JSON (forces a CORS preflight cross-origin).
-    const form = await fetch(`${harness.origin}/api/auth/device/start`, {
+    const form = await new Browser(harness.origin).request('/api/auth/device/start', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'x=1',
     });
     assert.equal(form.status, 415);
+    await form.body?.cancel();
   } finally {
     await harness.close();
   }
@@ -266,24 +263,14 @@ test('device sign-in: starts are limited per session', async () => {
 });
 
 test('device sign-in: starts are limited per IP', async () => {
-  const github = fakeGitHub();
-  const app = express();
-  app.use(express.json());
-  app.use(session({ secret: 'device-auth-test-secret-with-sufficient-length', resave: false, saveUninitialized: false }));
-  registerDeviceSignInRoutes(app, {
-    env: {}, now: Date.now, fetchImpl: github.fetchImpl, requestCode: requestGitHubDeviceCode, pollToken: pollGitHubDeviceToken,
-    relayInstallationToken: async () => RELAY_INSTALLATION_TOKEN, finishLogin: () => {},
-  }, { PROPR_DEVICE_SIGN_IN_START_RATE_LIMIT_MAX: '2' });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const harness = await startHarness({ PROPR_DEVICE_SIGN_IN_START_RATE_LIMIT_MAX: '2' });
   try {
     // Fresh sessions every time: only the IP bucket can stop them.
     const statuses = [];
-    for (let i = 0; i < 3; i++) statuses.push((await new Browser(origin).post('/api/auth/device/start')).status);
+    for (let i = 0; i < 3; i++) statuses.push((await new Browser(harness.origin).post('/api/auth/device/start')).status);
     assert.deepEqual(statuses, [200, 200, 429]);
   } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await harness.close();
   }
 });
 
