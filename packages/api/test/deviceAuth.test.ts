@@ -5,7 +5,8 @@
  */
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, test } from 'node:test';
-import { closeConnection } from '@propr/core';
+import { closeConnection, db, loadSettingsFromConfig } from '@propr/core';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
 import {
   DEVICE_SESSION_START_LIMIT,
   userCanAccessRelayInstallation,
@@ -23,7 +24,6 @@ import {
 
 const logs: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
-const originalEnv = { ...process.env };
 
 beforeEach(() => {
   logs.length = 0;
@@ -32,13 +32,10 @@ beforeEach(() => {
       logs.push(args.map(arg => (arg instanceof Error ? `${arg.message} ${arg.stack}` : typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
     };
   }
-  delete process.env.GITHUB_USER_WHITELIST;
 });
 
 afterEach(() => {
   Object.assign(console, originalConsole);
-  for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
-  Object.assign(process.env, originalEnv);
 });
 
 after(async () => {
@@ -226,11 +223,17 @@ test('device sign-in: a user without access to the relay installation gets no se
   }
 });
 
-test('device sign-in: the instance whitelist still applies', async () => {
+test('device sign-in: the instance whitelist still applies', async (t) => {
+  t.after(async () => {
+    await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+    await loadSettingsFromConfig();
+  });
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: ['someone-else'] });
+  await loadSettingsFromConfig();
+
   const harness = await startHarness();
   const browser = new Browser(harness.origin);
   try {
-    process.env.GITHUB_USER_WHITELIST = 'someone-else';
     const start = await browser.post('/api/auth/device/start');
     harness.clock.now += 5_000;
     harness.github.tokenAnswers.push({ access_token: ACCESS_TOKEN });
