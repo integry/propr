@@ -16,8 +16,9 @@ import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
 import {
-    FIX_COMMAND_COPY_LABEL, highestReviewRecordNumber, parsePublishableReview, parseStructuredReview,
-    publishedReviewScore, renderPublicReview,
+    analyzePublishableReview, FIX_COMMAND_COPY_LABEL, highestReviewRecordNumber, parsePublishableReview,
+    parseStructuredReview, publishedReviewScore, renderPublicReview, type PublishableReviewAnalysis,
+    type ReviewRejection,
 } from './reviewOutputParser.js';
 
 /** HTML comment marker prefix used to identify AI review comments. */
@@ -347,12 +348,30 @@ function formatOmittedDiffFilesForComment(omittedFiles: string[], reasons: Omitt
     ].join('\n');
 }
 
-/** One sentence saying why a successful reviewer call produced nothing publishable. */
+/**
+ * Validate a reviewer response exactly as `buildReviewComment` does, so callers
+ * can log why a review was rejected or which suggestions were shown verbatim.
+ */
+export function analyzeReviewResponse(
+    response: string, options: { changedFilePaths?: readonly string[] } = {},
+): PublishableReviewAnalysis {
+    return analyzePublishableReview(normalizeSuggestionMetadata(response), { changedFilePaths: options.changedFilePaths });
+}
+
+/** A one-line description of a review rejection, e.g. `Actionable Findings F2: ...`. */
+export function formatReviewRejection(rejection: ReviewRejection): string {
+    return `${rejection.section}${rejection.record ? ` ${rejection.record}` : ''}: ${rejection.rule}`;
+}
+
+/** Why a successful reviewer call produced nothing publishable; never empty. */
 export function describeInvalidReviewOutput(response: string): string {
     if (!response.trim()) return 'The reviewer returned no text.';
-    return parsePublishableReview(response)
-        ? 'The review cited files this pull request does not change, so it is not shown.'
-        : 'The review output could not be parsed, so it is not shown.';
+    if (parsePublishableReview(response)) {
+        return 'The review cited files this pull request does not change, so it is not shown.';
+    }
+    const { rejection } = analyzePublishableReview(response);
+    const reason = rejection ? ` Rejected at ${formatReviewRejection(rejection)}.` : '';
+    return `The review output could not be parsed, so it is not shown.${reason}`;
 }
 
 /** One sentence saying why a reviewer call failed; never empty. */
