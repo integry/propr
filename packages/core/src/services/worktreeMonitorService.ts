@@ -168,6 +168,17 @@ function countDiffLines(diff: string): { linesAdded: number; linesRemoved: numbe
     return { linesAdded, linesRemoved };
 }
 
+async function getUntrackedFileChange(git: SimpleGit, path: string): Promise<FileChange | null> {
+    try {
+        const diff = await git.diff(['--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', `./${path}`]);
+        if (!diff) return null;
+        return { path, status: 'added', diff, ...countDiffLines(diff) };
+    } catch (error) {
+        logger.debug({ path, error: (error as Error).message }, 'Failed to read untracked file diff');
+        return null;
+    }
+}
+
 /**
  * Parse a single stat line and create a FileChange object
  */
@@ -209,13 +220,8 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
             const trackedPaths = new Set(files.map(file => file.path));
             for (const path of untracked) {
                 if (trackedPaths.has(path) || path.endsWith('/')) continue;
-                try {
-                    const diff = await git.diff(['--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', `./${path}`]);
-                    if (!diff) continue;
-                    files.push({ path, status: 'added', diff, ...countDiffLines(diff) });
-                } catch (error) {
-                    logger.debug({ path, error: (error as Error).message }, 'Failed to read untracked file diff');
-                }
+                const file = await getUntrackedFileChange(git, path);
+                if (file) files.push(file);
             }
             return files;
         }
