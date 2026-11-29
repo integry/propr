@@ -43,7 +43,9 @@ export interface RegistryApi {
 
 class RegistryHttpError extends Error {
     constructor(method: string, path: string, readonly status: number) {
-        super(`Fly registry ${method} ${path.replace(/\?.*$/, '')} returned HTTP ${status}`);
+        const queryStart = path.indexOf('?');
+        const pathWithoutQuery = queryStart === -1 ? path : path.slice(0, queryStart);
+        super(`Fly registry ${method} ${pathWithoutQuery} returned HTTP ${status}`);
     }
 }
 
