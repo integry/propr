@@ -6,6 +6,7 @@ import { protectStorageQueue } from '../core/src/storage/lifecycle.js';
 import { createDefaultStorageService, createInstanceStorageRoutes } from './routes/instanceStorageRoutes.js';
 import { startDashboardReadService, type DashboardReadService } from './services/dashboardReadService.js';
 import { createUsageTipsRoutes } from './routes/usageTipsRoutes.js';
+import { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import { dashboardNarrativeModel } from './routes/dashboardNarrativeModel.js';
 import { isDashboardSummaryEnabled } from './routes/dashboardSummarySetting.js';
 import { officialCachePrice } from './routes/analyticsPricing.js';
@@ -477,6 +478,7 @@ export function setupRoutes(): void {
   const userRepoPreferencesRoutes = createUserRepoPreferencesRoutes();
   const agentRuntimeRoutes = createAgentRuntimeRoutes({ getRuntimeBuildQueue: () => runtimeBuildQueue });
   const usageTipsRoutes = createUsageTipsRoutes();
+  const agentExecutionCapabilityRoutes = createAgentExecutionCapabilityRoutes();
   const notificationRoutes = createNotificationRoutes({ webPushDispatcherConfigured, resolvedWebPushConfiguration });
   const voiceBriefingService = createVoiceBriefingService({
     database: db,
@@ -543,6 +545,7 @@ export function setupRoutes(): void {
     taskRoutes,
     taskSubmissionRoutes,
     usageTipsRoutes,
+    agentExecutionCapabilityRoutes,
     userRepoPreferencesRoutes,
     voiceRoutes,
     taskSubmissionUpload,

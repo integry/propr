@@ -1,3 +1,5 @@
+import { RuntimeBetaBadge, runtimeLabel } from '../../components/AgentExecutionRuntime';
+import { isBetaAgentRuntime } from '@propr/shared';
 import { formatModelName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
@@ -154,6 +156,7 @@ const LegacyModelsToggle: React.FC<{
 
 interface AgentCardProps {
   agent: AgentConfig;
+  executionRuntime?: string;
   onLogin: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -189,6 +192,7 @@ const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState 
 
 const AgentCard: React.FC<AgentCardProps> = ({
   agent,
+  executionRuntime,
   onLogin,
   onEdit,
   onDelete,
@@ -354,6 +358,9 @@ const AgentCard: React.FC<AgentCardProps> = ({
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
       )}
 
+      {executionRuntime && isBetaAgentRuntime(executionRuntime) && <p className="mt-1 text-xs text-slate-500">
+        {runtimeLabel(executionRuntime)} <RuntimeBetaBadge runtime={executionRuntime} />
+      </p>}
       {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
       <div id={modelsId} hidden={!expanded} className="mt-2">

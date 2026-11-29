@@ -1,3 +1,5 @@
+import { agentRuntimeLabel, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { RuntimeCapabilityNote, runtimeLabel } from '../../components/AgentExecutionRuntime';
 import React from 'react';
 import {
   AGENT_DISPLAY_ORDER,
@@ -6,10 +8,11 @@ import {
 
 interface AgentTypeSelectorProps {
   value: AgentType;
+  runtime?: AgentExecutionRuntimeCapability;
   onChange: (type: AgentType) => void;
 }
 
-const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange }) => (
+const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange, runtime }) => (
   <div>
     <span className="block text-gray-700 mb-1.5 font-medium text-sm">Agent type</span>
     <div className="flex flex-wrap gap-1 bg-gray-100 rounded-full p-1 w-fit">
@@ -18,7 +21,9 @@ const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange }
           key={type}
           type="button"
           onClick={() => onChange(type)}
-          className={`px-4 py-1.5 rounded-full text-sm font-medium capitalize transition-all ${
+          disabled={runtime && !runtime.agentTypes.includes(type)}
+          title={runtime && !runtime.agentTypes.includes(type) ? `${runtimeLabel(runtime.runtime)} cannot run ${agentRuntimeLabel(type)}` : undefined}
+          className={`px-4 py-1.5 rounded-full text-sm font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
             value === type
               ? 'bg-white text-gray-900 shadow-sm'
               : 'text-gray-600 hover:text-gray-900'
@@ -28,6 +33,8 @@ const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange }
         </button>
       ))}
     </div>
+    {runtime && AGENT_DISPLAY_ORDER.some(type => !runtime.agentTypes.includes(type)) &&
+      <RuntimeCapabilityNote>{runtimeLabel(runtime.runtime)} cannot run {AGENT_DISPLAY_ORDER.filter(type => !runtime.agentTypes.includes(type)).map(agentRuntimeLabel).join(', ')}.</RuntimeCapabilityNote>}
   </div>
 );
 

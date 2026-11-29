@@ -1,3 +1,4 @@
+import { prepareRepositoryWorkflow } from '../../../src/jobs/repositoryWorkflow.js';
 import { sealSubmissionExtensions } from '../../core/src/services/taskSubmissionService.js';
 import { reconcileSubmissionIntake, type SubmissionIntakeEvidence } from '../../core/src/services/taskSubmissionIntake.js';
 import { ExtensionError, ExtensionLibraryStore } from '../../core/src/extensions/extensionProfileStore.js';
@@ -9,6 +10,7 @@ import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import {
   AttachmentService, AgentRegistry, getAuthenticatedOctokit, loadMonitoredReposRaw,
+  describeAgentExecutionRuntime, effectiveAgentRuntimeName, loadInstanceNetworkPolicy, registeredAgentRuntimes, resolveNetworkPolicy,
   loadPrimaryProcessingLabels, resolvePlanIssueDefaultSelection, resolveLlmLabel, safeAddLabel, logger,
   insertTaskSubmission, resumeTaskSubmission, completeTodosForIssue, submissionMarker, submissionAssetPath, resolveVisualPreviewUploadToken,
   type MulterFile, type SubmissionAttachment, type SubmissionPayload, type TaskSubmission,
@@ -80,7 +82,7 @@ export async function routing(body: { agentAlias?: string; model?: string; exten
       throw Object.assign(new Error('Selected extension agent/model cannot be routed exactly through GitHub issues'), { status: 400 });
     }
   }
-  return { agentAlias: agent.config.alias, model, routingLabel: label, runtime: agent.config.type, ...(agent.config.cliVersionResolved ? { cliVersion: agent.config.cliVersionResolved } : {}) };
+  return { agentAlias: agent.config.alias, model, routingLabel: label, runtime: agent.config.type, ...(agent.config.runtime ? { runtimeOverride: agent.config.runtime } : {}), ...(agent.config.cliVersionResolved ? { cliVersion: agent.config.cliVersionResolved } : {}) };
 }
 
 async function storeUploads(files: MulterFile[]): Promise<SubmissionAttachment[]> {
@@ -462,9 +464,30 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
       const agentAlias = typeof req.query.agentAlias === 'string' && req.query.agentAlias ? req.query.agentAlias : undefined;
       const model = typeof req.query.model === 'string' && req.query.model ? req.query.model : undefined;
       if (isDemoMode()) { res.json({ qualified: false, revision: 0, servers: [], skills: [] }); return; }
-      await checkAccess(req, repository);
+      const config = await checkAccess(req, repository);
       const resolved = await resolveRouting({ agentAlias, model });
-      res.json(await new ExtensionLibraryStore(db).taskPreview({ repository, agentAlias: resolved.agentAlias, runtime: resolved.runtime ?? '', cliVersion: resolved.cliVersion }));
+      const executionRuntime = await effectiveAgentRuntimeName({ runtime: resolved.runtimeOverride });
+      const descriptor = registeredAgentRuntimes().includes(executionRuntime) ? describeAgentExecutionRuntime(executionRuntime) : undefined;
+      let networkMode: 'open' | 'restricted' | undefined;
+      if (descriptor && descriptor.restrictedNetwork !== 'proxy') {
+        // A preview is advisory. GitHub or policy-read failures must not hide the extension preview.
+        try {
+          const instance = await loadInstanceNetworkPolicy();
+          const [repoOwner, repoName] = repository.split('/');
+          const workflow = instance.mode === 'restricted' && instance.enforced ? undefined
+            : await prepareRepositoryWorkflow({ octokit: await getOctokit(), repoOwner, repoName, baseBranch: config?.baseBranch });
+          networkMode = resolveNetworkPolicy(instance, workflow?.config.network).mode;
+        } catch { /* No effective network hint when policy is unavailable. */ }
+      }
+      const preview = await new ExtensionLibraryStore(db).taskPreview({
+        repository, agentAlias: resolved.agentAlias, runtime: resolved.runtime ?? '', cliVersion: resolved.cliVersion,
+        executionRuntime: descriptor?.runtime, networkMode,
+      });
+      const restrictedNetwork = descriptor?.restrictedNetwork;
+      if (networkMode === 'restricted' && (restrictedNetwork === 'refused' || restrictedNetwork === 'dns-allowlist')) {
+        preview.runtimeHints = { ...preview.runtimeHints, runtime: executionRuntime, restrictedNetwork };
+      }
+      res.json(preview);
     } catch (error) { await sendError(req, res, error); }
   };
   return { submit, get, retry, extensions };

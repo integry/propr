@@ -1,3 +1,4 @@
+import { ActiveRuntimeNotes } from '../../components/AgentExecutionRuntime';
 import { useCallback, useEffect, useState } from 'react';
 import {
   getMcpAdminSettings,
@@ -337,6 +338,7 @@ export default function McpServerSection({ onError }: McpServerSectionProps) {
       </>}
       status={<SettingsStatus tone={statusTone(data)} role="status">{statusLabel(data)}</SettingsStatus>}
     >
+      <ActiveRuntimeNotes feature="mcp" />
       {successMessage && (
         <p className="mb-4 max-w-2xl text-[12px] leading-5 text-slate-500" role="status">{successMessage}</p>
       )}

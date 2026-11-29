@@ -59,6 +59,8 @@ Fly bills Sprites for actual CPU and memory usage. Agents spend much of their ti
 
 ## Deploy the Machine
 
+> **Fly.io support is in beta**, including Fly deployment and the Sprites and Fly Machines runtimes. See [runtime capabilities](../architecture/agent-runtime.md) and [share feedback](https://github.com/integry/propr/issues).
+
 Install the ProPR CLI and sign in with `fly auth login`. Choose an available app name and a private environment file (mode 0600) with one literal `NAME=value` per line.
 
 ```bash

@@ -1,0 +1,138 @@
+import { expect, test, type Page } from '@playwright/test';
+import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { capture, installSettingsFixture } from './settings-layout.fixture';
+import { attention, dashboardResponses, fixture as dashboardFixture, running } from './dashboard-sections.fixture';
+import { fixture as taskFixture } from './new-task.fixture';
+
+const docker: AgentExecutionRuntimeCapability = {
+  runtime: 'docker', bindMounts: true, goals: true, playgroundWithoutRepository: true,
+  restrictedNetwork: 'proxy', runtimePackages: true, mcpPrivateNetwork: true, mcpReachableUrl: true,
+  mcpReverseForward: false, reattach: true, workspaceTransports: ['bind', 'clone'],
+  extensions: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }, agentTypes: AGENT_TYPES,
+  cliVersion: 'selectable',
+};
+const sprites: AgentExecutionRuntimeCapability = {
+  ...docker, runtime: 'sprites', bindMounts: false, goals: false, playgroundWithoutRepository: false,
+  restrictedNetwork: 'dns-allowlist', mcpPrivateNetwork: false, mcpReverseForward: true,
+  reattach: false, workspaceTransports: ['clone'], extensions: { ...docker.extensions, catalogMcp: false },
+  agentTypes: ['claude', 'codex', 'antigravity', 'opencode', 'vibe'], cliVersion: 'pinned',
+};
+const fly: AgentExecutionRuntimeCapability = {
+  ...sprites, runtime: 'fly-machines', restrictedNetwork: 'refused', mcpReverseForward: false,
+  agentTypes: ['claude', 'codex', 'opencode', 'vibe'], cliVersion: 'image',
+};
+
+const agent = {
+  id: 'codex', alias: 'codex', type: 'codex', enabled: true, dockerImage: 'propr/agent:test',
+  configPath: AGENT_DEFAULTS.codex.configPath, supportedModels: [AGENT_MODELS.codex[0].id], defaultModel: AGENT_MODELS.codex[0].id,
+};
+
+async function runtimeFixture(page: Page, runtime: AgentExecutionRuntimeCapability) {
+  const response: AgentExecutionCapabilities = {
+    defaultRuntime: runtime.runtime, activeRuntimes: [runtime.runtime], runtimes: [docker, sprites, fly],
+    agents: [{ id: agent.id, alias: agent.alias, runtime: runtime.runtime, typeSupported: true, pinnedCliVersion: '0.171.0' }],
+    flyBeta: runtime !== docker, flyBetaDismissed: false,
+  };
+  await page.route('**/api/agent-runtime-capabilities', route => route.fulfill({ json: response }));
+  await page.route('**/api/agent-runtime-capabilities/dismiss-fly-beta', route => {
+    expect(route.request().method()).toBe('POST');
+    response.flyBetaDismissed = true;
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.route('**/api/auth/demo-mode', route => route.fulfill({ json: { demoMode: false } }));
+  await page.route('**/api/auth/user', route => route.fulfill({ json: {
+    id: 'test-user', login: 'fixture', username: 'fixture', displayName: 'Fixture Operator', email: null, avatarUrl: null,
+    role: 'admin', permissions: ['instance.manage_agents', 'instance.manage_settings'], authorizationSource: 'local',
+  } }));
+}
+
+test('Fly beta notice is dismissible on the Dashboard and always visible in Settings', async ({ page }) => {
+  await dashboardFixture(page, { width: 1440, height: 900 });
+  await installSettingsFixture(page);
+  // The last-installed broad route is checked first; prefer the Dashboard fixture for its own requests.
+  const dashboard = dashboardResponses(attention, running);
+  await page.route(url => url.pathname in dashboard, route => route.fulfill({ json: dashboard[new URL(route.request().url()).pathname] }));
+  await runtimeFixture(page, fly);
+  await page.route('**/api/instance/catalog', route => route.fulfill({ json: {
+    agents: [agent], defaultAgentAlias: agent.alias, repositories: [{ name: 'example/workspace', enabled: true }],
+  } }));
+  await page.route('**/api/config/repos', route => route.fulfill({ json: {
+    success: true, repos_to_monitor: [{ id: 'workspace', name: 'example/workspace', enabled: true }],
+  } }));
+  await page.goto('/');
+  const notice = page.getByRole('complementary', { name: 'Fly.io beta' });
+  await expect(notice).toBeVisible();
+  await expect(notice.getByRole('link')).toHaveCount(3);
+  await capture(page, 'fly-beta-dashboard', notice);
+  await notice.getByRole('button', { name: 'Dismiss Fly.io beta notice' }).click();
+  await expect(notice).toHaveCount(0);
+  const loaded = page.waitForResponse(response => response.url().endsWith('/api/agent-runtime-capabilities'));
+  await page.reload();
+  expect((await (await loaded).json()).flyBetaDismissed).toBe(true);
+  await expect(notice).toHaveCount(0);
+  await page.goto('/settings');
+  await page.getByRole('tab', { name: 'Agent extensions & packages' }).click();
+  await expect(notice).toBeVisible();
+  await expect(notice.getByRole('button')).toHaveCount(0);
+  await capture(page, 'fly-beta-settings', notice);
+  await page.getByRole('tab', { name: 'Sandbox & network' }).click();
+  const network = page.getByRole('region', { name: 'Agent network' });
+  await expect(network.getByText(/Fly Machines refuses restricted-network runs/)).toBeVisible();
+  await capture(page, 'fly-machines-network-settings', network);
+});
+
+test('Fly Machines shows the workspace requirement in New Goal and effective restriction in New Task', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await taskFixture(page);
+  await runtimeFixture(page, fly);
+  await page.route(url => url.pathname === '/api/goals', route => route.fulfill({ json: { goals: [] } }));
+  await page.route('**/api/goals/capabilities', route => route.fulfill({ json: { agents: [] } }));
+  await page.route(url => url.pathname === '/api/task-submission-extensions', route => route.fulfill({ json: {
+    qualified: true, revision: 1, servers: [], skills: [],
+    runtimeHints: { runtime: 'fly-machines', restrictedNetwork: 'refused', droppedExtensions: ['Repository metadata'], droppedCatalogStdio: ['Repository metadata'] },
+  } }));
+  await page.goto('/goals?new=1');
+  const goal = page.getByRole('dialog', { name: 'New goal' });
+  await expect(goal.getByText(/Goals need Docker with a bind-mounted workspace/)).toBeVisible();
+  await expect(goal.getByRole('button', { name: 'Start goal' })).toBeDisabled();
+  await capture(page, 'fly-new-goal', goal);
+  await page.goto('/tasks/new');
+  await page.getByRole('button', { name: 'Select a repository' }).click();
+  await page.getByRole('button', { name: /acme.*billing/ }).click();
+  await expect(page.getByText(/Fly Machines refuses runs in this repository/)).toBeVisible();
+  await page.locator('summary', { hasText: 'Advanced Options' }).click();
+  await expect(page.getByText(/Preinstalled stdio servers need Docker/)).toBeVisible();
+  await capture(page, 'fly-new-task', page.getByText(/Fly Machines refuses runs in this repository/));
+});
+
+test('Sprites limits the CLI picker and Docker displays no runtime restrictions or beta notices', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, sprites);
+  await page.route('**/api/config/agents', route => route.fulfill({ json: { agents: [agent] } }));
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+  await page.route('**/api/agents/codex/health**', route => route.fulfill({ json: {
+    agentId: agent.id, status: 'ready', model: agent.defaultModel,
+  } }));
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'More actions for codex' }).click();
+  await page.getByRole('menuitem', { name: 'Edit path' }).click();
+  await expect(page.getByText(/Sprites uses the pinned CLI version/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Version', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Custom', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeDisabled();
+  await capture(page, 'sprites-cli-version', page.getByText(/Sprites uses the pinned CLI version/));
+  await page.getByRole('button', { name: 'Close agent configuration' }).click();
+
+  await runtimeFixture(page, docker);
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'More actions for codex' })).toBeVisible();
+  await expect(page.getByRole('complementary', { name: 'Fly.io beta' })).toHaveCount(0);
+  await expect(page.getByText('Beta', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'More actions for codex' }).click();
+  await page.getByRole('menuitem', { name: 'Edit path' }).click();
+  await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeEnabled();
+  await capture(page, 'docker-cli-version', page.getByRole('button', { name: 'NPM Tag' }));
+});

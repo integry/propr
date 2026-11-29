@@ -19,7 +19,7 @@ import {
   ExtensionSecretReplaceRequest,
   JsonObject,
 } from './schemas.js';
-import { AgentRunAdmissionReport } from './schemasAdmission.js';
+import { AgentExecutionCapabilitySummary, AgentRunAdmissionReport } from './schemasAdmission.js';
 import { ExtensionLibraryRead } from './schemasExtensionOAuth.js';
 import type { RouteDoc } from './types.js';
 
@@ -178,6 +178,19 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     description: 'Redis, queue, worker and agent health, the same snapshot the dashboard header shows.',
     tags: ['System'],
     responses: { 200: { description: 'The health snapshot.', schema: JsonObject } },
+  },
+
+  'GET /api/agent-runtime-capabilities': {
+    operationId: 'getAgentRuntimeCapabilities',
+    summary: 'Get agent execution runtime capabilities',
+    tags: ['System'],
+    responses: { 200: { description: 'Runtime capabilities and Fly.io beta notice state for the caller.', schema: AgentExecutionCapabilitySummary } },
+  },
+  'POST /api/agent-runtime-capabilities/dismiss-fly-beta': {
+    operationId: 'dismissFlyBetaNotice',
+    summary: 'Dismiss the Fly.io beta notice for the caller',
+    tags: ['System'],
+    responses: { 200: { description: 'The dismissal was saved.', schema: JsonObject } },
   },
 
   'GET /api/agent-run-admission': {

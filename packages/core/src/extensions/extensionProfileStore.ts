@@ -1,3 +1,4 @@
+import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from './extensionRuntimeSupport.js';
  
 import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
@@ -339,11 +340,30 @@ export class ExtensionLibraryStore {
    * credentials or limits. Write servers are listed; they apply only with the
    * submission's write opt-in.
    */
-  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null }): Promise<TaskExtensionsPreview> {
+  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null; executionRuntime?: string; networkMode?: 'open' | 'restricted' }): Promise<TaskExtensionsPreview> {
     const { snapshot, set } = await this.resolveCurrent({ repository: context.repository, agentAlias: context.agentAlias, runtime: context.runtime, cliVersion: context.cliVersion });
     // A runtime without support names the agent on the form, when items would otherwise apply.
     if (!agentRuntimeSupportsExtensions(context.runtime, context.cliVersion)) return { qualified: false, revision: snapshot.revision, servers: [], skills: [], ...(set.skipped.some(item => item.reason === 'runtime') ? { unsupported: { agentAlias: context.agentAlias, runtime: context.runtime } } : {}) };
-    return { qualified: true, revision: snapshot.revision, servers: set.servers.map(s => ({ name: s.name, capability: s.capability })), skills: set.skills.map(s => ({ name: s.bundle.name })) };
+    const catalogStdio = new Set<string>();
+    const filtered = context.executionRuntime ? await applyRuntimeSupport(
+      set, { servers: [], skills: [], autoApply: true },
+      await extensionRuntimeSupport({ runtime: context.executionRuntime }, context.networkMode, this.environment),
+      async server => {
+        if (server.kind !== 'catalog') return serverExtensionClass(server);
+        try {
+          const entry = await this.catalog.resolve(server.catalogId, server.digest, server.tools, server.capability);
+          const extensionClass = serverExtensionClass(server, entry.kind);
+          if (extensionClass === 'catalogMcp') catalogStdio.add(server.name);
+          return extensionClass;
+        } catch { return 'unavailable'; }
+      },
+    ) : { set };
+    const droppedExtensions = [...(filtered.dropped?.servers ?? []), ...(filtered.dropped?.skills ?? [])];
+    const droppedCatalogStdio = droppedExtensions.filter(name => catalogStdio.has(name));
+    return { qualified: true, revision: snapshot.revision, servers: filtered.set.servers.map(s => ({ name: s.name, capability: s.capability })),
+      skills: filtered.set.skills.map(s => ({ name: s.bundle.name })),
+      ...(context.executionRuntime && droppedExtensions.length && { runtimeHints: { runtime: context.executionRuntime, droppedExtensions, ...(droppedCatalogStdio.length && { droppedCatalogStdio }) } }),
+    };
   }
   /**
    * The library set of a run whose runtime cannot receive extensions: every

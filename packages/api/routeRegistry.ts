@@ -1,3 +1,4 @@
+import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import type { Express, RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
 import type { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
@@ -66,6 +67,7 @@ interface OperationalRouteDeps extends IntegrationSignalRouteDeps {
   taskHistoryRoutes: ReturnType<typeof routes.createTaskHistoryRoutes>;
   taskRoutes: ReturnType<typeof routes.createTaskRoutes>;
   taskSubmissionRoutes: ReturnType<typeof createTaskSubmissionRoutes>;
+  agentExecutionCapabilityRoutes: ReturnType<typeof createAgentExecutionCapabilityRoutes>;
   usageTipsRoutes: ReturnType<typeof createUsageTipsRoutes>;
   userRepoPreferencesRoutes: ReturnType<typeof routes.createUserRepoPreferencesRoutes>;
   voiceRoutes: ReturnType<typeof routes.createVoiceRoutes>;
@@ -206,6 +208,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     taskHistoryRoutes,
     taskRoutes,
     taskSubmissionRoutes,
+    agentExecutionCapabilityRoutes,
     usageTipsRoutes,
     userRepoPreferencesRoutes,
     voiceRoutes,
@@ -302,6 +305,8 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     ['get', '/api/task/:taskId/assignable-users', taskAssignmentRoutes.getAssignableUsers],
     ['get', '/api/queue/stats', queueRoutes.getQueueStats],
     ['get', '/api/agent-run-admission', agentRunAdmissionRoutes.getAgentRunAdmission],
+    ['get', '/api/agent-runtime-capabilities', agentExecutionCapabilityRoutes.get],
+    ['post', '/api/agent-runtime-capabilities/dismiss-fly-beta', agentExecutionCapabilityRoutes.dismiss],
     ['get', '/api/activity', queueRoutes.getActivity],
     ['get', '/api/metrics', queueRoutes.getMetrics],
     ['get', '/api/llm-metrics', llmMetricsRoutes.getSummary],

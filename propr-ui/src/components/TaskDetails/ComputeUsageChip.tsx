@@ -1,3 +1,5 @@
+import { RuntimeBetaBadge, runtimeLabel } from '../AgentExecutionRuntime';
+import { isBetaAgentRuntime } from '@propr/shared';
 import React from 'react';
 import { Cpu } from 'lucide-react';
 import type { ComputeUsage } from './types';
@@ -35,6 +37,7 @@ export const ComputeUsageChip: React.FC<{ computeUsage?: ComputeUsage }> = ({ co
     >
       <Cpu size={12} aria-hidden="true" />
       {parts.join(' · ')}
+      {isBetaAgentRuntime(runtime) && <> · {runtimeLabel(runtime)}<RuntimeBetaBadge runtime={runtime} /></>}
     </span>
   );
 };

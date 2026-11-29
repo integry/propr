@@ -20,6 +20,7 @@ import { FlyPackageImages } from './fly/derivedImage.js';
 import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
 import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './fly/launch.js';
+import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
@@ -57,7 +58,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
-        if (config?.cliVersionType && config.cliVersionType !== 'default') return 'Fly Machines uses the CLI version in PROPR_FLY_IMAGE';
+        return flyCliVersionRefusal(config);
     }
 
     /**

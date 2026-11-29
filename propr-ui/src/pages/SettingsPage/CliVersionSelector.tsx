@@ -1,3 +1,4 @@
+import { RuntimeCapabilityNote } from '../../components/AgentExecutionRuntime';
 import { formatDate } from '../../utils/dateFormat';
 import React from 'react';
 import { CliVersionType } from '../../api/proprApi';
@@ -7,6 +8,9 @@ import { AvailableVersionsResponse } from '../../api/agentVersionApi';
 interface CliVersionSelectorProps {
   agentType: AgentType;
   cliVersionType: CliVersionType;
+  restriction?: string;
+  refusal?: string;
+  pinnedVersion?: string;
   cliVersion?: string;
   cliVersionResolved?: string;
   versionData: AvailableVersionsResponse | null;
@@ -16,7 +20,7 @@ interface CliVersionSelectorProps {
 }
 
 const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
-  agentType, cliVersionType, cliVersion, cliVersionResolved,
+  agentType, cliVersionType, cliVersion, cliVersionResolved, restriction, refusal, pinnedVersion,
   versionData, versionLoading, onVersionTypeChange, onVersionChange
 }) => (
   <div>
@@ -27,7 +31,8 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
           key={type}
           type="button"
           onClick={() => onVersionTypeChange(type)}
-          className={`px-3 py-1 rounded-full text-xs font-medium capitalize transition-all ${
+          disabled={!!restriction && type !== 'default'}
+          className={`px-3 py-1 rounded-full text-xs font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
             cliVersionType === type
               ? 'bg-white text-gray-900 shadow-sm'
               : 'text-gray-600 hover:text-gray-900'
@@ -38,7 +43,9 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
       ))}
     </div>
 
-    {cliVersionType === 'default' && (
+    {restriction && <RuntimeCapabilityNote>{refusal ?? `${restriction}${pinnedVersion ? ` (${pinnedVersion})` : ''}.`}</RuntimeCapabilityNote>}
+
+    {cliVersionType === 'default' && !restriction && (
       <div className="bg-gray-50 border border-gray-200 rounded-md p-2">
         <span className="text-sm text-gray-600">
           Using default version: <code className="bg-gray-100 px-1.5 py-0.5 rounded font-mono text-xs">{AGENT_DEFAULTS[agentType].defaultCliVersion}</code>
@@ -46,7 +53,7 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
       </div>
     )}
 
-    {cliVersionType === 'tag' && (
+    {cliVersionType === 'tag' && !restriction && (
       <div>
         <select
           value={cliVersion || ''}
@@ -65,7 +72,7 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
       </div>
     )}
 
-    {cliVersionType === 'specific' && (
+    {cliVersionType === 'specific' && !restriction && (
       <div>
         <select
           value={cliVersion || ''}
@@ -84,7 +91,7 @@ const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
       </div>
     )}
 
-    {cliVersionType === 'custom' && (
+    {cliVersionType === 'custom' && !restriction && (
       <div>
         <input
           type="text"

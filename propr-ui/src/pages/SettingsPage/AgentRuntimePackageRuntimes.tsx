@@ -1,3 +1,4 @@
+import { RuntimeBetaBadge } from '../../components/AgentExecutionRuntime';
 import { SettingsStatus, type SettingsStatusTone } from './SettingsLayout';
 import type { AgentRuntimePackageRuntimeState } from '../../api/agentRuntimeApi';
 
@@ -21,7 +22,7 @@ export function AgentRuntimePackageRuntimes({ runtimes }: { runtimes?: AgentRunt
         <li key={runtime.runtime} className="px-3 py-2">
           <div className="flex items-center justify-between gap-3">
             <span className="min-w-0">
-              <span className="text-xs font-medium text-slate-800">{runtime.label}</span>
+              <span className="text-xs font-medium text-slate-800">{runtime.label}<RuntimeBetaBadge runtime={runtime.runtime} /></span>
               <span className="ml-2 text-[11px] text-slate-500">{runtime.source}</span>
             </span>
             <SettingsStatus tone={tone(runtime.status)}>
