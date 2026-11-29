@@ -271,6 +271,12 @@ describe('pasted credentials', () => {
         assert.throws(() => applyPastedCredential('codex-auth-json', '[]', undefined), /JSON object/);
         assert.equal(removePastedCredential('codex-auth-json', Buffer.from(JSON.stringify(auth))), null);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{}}', undefined), /has no "type"/);
+        assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"api"}}', undefined), /has no credential/);
+        assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"oauth","expires":1}}', undefined), /has no credential/);
+        assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"custom","key":"k"}}', undefined), /unsupported type/);
+        for (const valid of [{ a: { type: 'api', key: 'k' } }, { a: { type: 'oauth', refresh: 'r', access: '', expires: 1 } }, { a: { type: 'wellknown', key: 'K', token: 't' } }]) {
+            assert.deepEqual(JSON.parse(applyPastedCredential('opencode-auth-json', JSON.stringify(valid), undefined).toString()), valid);
+        }
     });
 
     test('removing a Codex kind the auth.json no longer holds keeps the kind that replaced it', () => {

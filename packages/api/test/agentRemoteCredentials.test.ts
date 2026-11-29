@@ -92,6 +92,31 @@ describe('pasted agent credentials', () => {
     await assert.rejects(setAgentPastedCredential(codex, 'codex-auth-json', 'not json'), /not valid JSON/);
   });
 
+  test('a credential-free OpenCode auth.json is refused, keeps the working file, and never reports Ready', async () => {
+    const opencode = agent('opencode');
+    const authFile = path.join(root, opencode.id, '.local/share/opencode/auth.json');
+    const working = { anthropic: { type: 'api', key: 'sk-ant-api03-workingkey1234' } };
+    await setAgentPastedCredential(opencode, 'opencode-auth-json', JSON.stringify(working));
+    const before = fs.readFileSync(authFile);
+    for (const invalid of [
+      { anthropic: { type: 'api' } },
+      { anthropic: { type: 'api', key: '   ' } },
+      { anthropic: { type: 'oauth', expires: 1 } },
+      { anthropic: { type: 'wellknown' } },
+      { anthropic: { type: 'unknown', key: 'k' } },
+      { anthropic: { type: 'api', key: 'sk-ant-api03-key0000' }, openai: { type: 'api' } },
+    ]) {
+      await assert.rejects(setAgentPastedCredential(opencode, 'opencode-auth-json', JSON.stringify(invalid)), AgentCredentialInputError, JSON.stringify(invalid));
+      assert.deepEqual(fs.readFileSync(authFile), before, 'a refused paste leaves the working auth.json in place');
+    }
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+
+    // A credential-free file that reached the store another way is reported unset, not Ready.
+    fs.writeFileSync(authFile, JSON.stringify({ anthropic: { type: 'api' } }));
+    assert.deepEqual(readAgentCredentialStatus(opencode).credentials, [{ kind: 'opencode-auth-json', set: false }]);
+    assert.match((await remoteCredentialProblem(opencode)) ?? '', /No credentials are stored/);
+  });
+
   test('a stale Remove of one Codex kind keeps the other kind that replaced it', async () => {
     const codex = agent('codex');
     const authFile = path.join(storeDir(codex), 'auth.json');
@@ -358,7 +383,7 @@ describe('interactive login on a remote runtime (no Docker socket)', () => {
     assert.deepEqual(remoteLoginDirectories(opencode, descriptor), ['/home/node/.config/opencode', '/home/node/.local/share/opencode']);
     const reads: string[] = [];
     const stored = await collectRemoteLoginFiles(opencode, descriptor, {
-      async readFile(file) { reads.push(file); return file.endsWith('share/opencode/auth.json') ? Buffer.from('{"a":{"type":"api"}}') : undefined; },
+      async readFile(file) { reads.push(file); return file.endsWith('share/opencode/auth.json') ? Buffer.from('{"a":{"type":"api","key":"k"}}') : undefined; },
     });
     assert.equal(stored, 1);
     assert.ok(reads.includes('/home/node/.local/share/opencode/account.json'));

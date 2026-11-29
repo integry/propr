@@ -84,12 +84,41 @@ function validateCodexAuth(auth: JsonObject): void {
     }
 }
 
+/**
+ * The fields that hold the credential of each OpenCode authentication type
+ * (`opencode auth login` writes `api` keys, `oauth` tokens and `wellknown`
+ * key/token pairs). An entry is usable when one of them is a non-empty string.
+ */
+const OPENCODE_CREDENTIAL_FIELDS: Record<string, readonly string[]> = {
+    api: ['key'],
+    oauth: ['refresh', 'access'],
+    wellknown: ['key', 'token'],
+};
+
+/** The credential an OpenCode auth.json entry holds, or undefined when it holds none of its type's credential fields. */
+function openCodeEntrySecret(entry: unknown): string | undefined {
+    if (!isObject(entry) || typeof entry.type !== 'string') return undefined;
+    const fields = Object.hasOwn(OPENCODE_CREDENTIAL_FIELDS, entry.type) ? OPENCODE_CREDENTIAL_FIELDS[entry.type] : [];
+    for (const field of fields) {
+        const value = entry[field];
+        if (typeof value === 'string' && value.trim()) return value;
+    }
+    return undefined;
+}
+
 function validateOpenCodeAuth(auth: JsonObject): void {
     const providers = Object.entries(auth);
     if (providers.length === 0) throw new PastedCredentialError('auth.json lists no providers. Copy it after `opencode auth login`.');
     for (const [provider, entry] of providers) {
         if (!isObject(entry) || typeof entry.type !== 'string') {
             throw new PastedCredentialError(`auth.json entry "${provider}" has no "type"`);
+        }
+        const fields = Object.hasOwn(OPENCODE_CREDENTIAL_FIELDS, entry.type) ? OPENCODE_CREDENTIAL_FIELDS[entry.type] : undefined;
+        if (!fields) {
+            throw new PastedCredentialError(`auth.json entry "${provider}" has unsupported type "${entry.type}"; expected ${Object.keys(OPENCODE_CREDENTIAL_FIELDS).join(', ')}`);
+        }
+        if (openCodeEntrySecret(entry) === undefined) {
+            throw new PastedCredentialError(`auth.json entry "${provider}" (type "${entry.type}") has no credential; expected a non-empty ${fields.map(field => `"${field}"`).join(' or ')}`);
         }
     }
 }
@@ -194,13 +223,13 @@ function safeObject(current: Buffer | undefined): JsonObject | undefined {
 
 const nonEmpty = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined;
 
+/** The first usable credential in an OpenCode auth.json; entries without one leave the kind unset. */
 function openCodeSecret(file: JsonObject): string | undefined {
     for (const entry of Object.values(file)) {
-        if (!isObject(entry)) continue;
-        const token = nonEmpty(entry.key) ?? nonEmpty(entry.refresh) ?? nonEmpty(entry.access);
-        if (token) return token;
+        const secret = openCodeEntrySecret(entry);
+        if (secret !== undefined) return secret;
     }
-    return Object.keys(file).length > 0 ? '' : undefined;
+    return undefined;
 }
 
 const STORED_SECRET: Record<PastedAgentCredentialKind, (file: JsonObject) => string | undefined> = {
