@@ -1,7 +1,7 @@
 /**
  * Dashboard sign-in through GitHub device flow (#3867), end to end through
  * Express sessions with GitHub mocked. Run with:
- * `NODE_ENV=test npx tsx --test packages/api/test/deviceAuth.test.ts`
+ * `npm run test:server -- packages/api/test/deviceAuth.test.ts`
  */
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, test } from 'node:test';
@@ -25,7 +25,10 @@ import {
 const logs: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+  await loadSettingsFromConfig();
+
   logs.length = 0;
   for (const level of ['log', 'warn', 'error'] as const) {
     console[level] = (...args: unknown[]) => {
