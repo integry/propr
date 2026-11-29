@@ -11,6 +11,7 @@ import {
   subscribeDesktopConnectionScope,
 } from '../api/apiClient';
 import { isDesktopRuntime } from '../config/runtimeMode';
+import { reportGitHubTokenRefreshError } from '../api/githubTokenRefresh';
 import {
   reportPackagedAcceptanceRendererLifecycle,
   reportPackagedAcceptanceSocketConnectInvocation,
@@ -171,11 +172,13 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({
       refreshDesktopActiveWork();
       console.error('[SocketContext] Connection error:', error.message);
       const code = (error as Error & { data?: { code?: string } }).data?.code;
+      if (reportGitHubTokenRefreshError(code)) return;
       handleAuthenticationCode(code);
     };
 
     const authenticationError = (value: { code?: string } | undefined) => {
       if (!isCurrentScope()) return;
+      if (reportGitHubTokenRefreshError(value?.code)) return;
       if (isDesktopRuntime()) {
         handleAuthenticationCode(value?.code, true);
       } else {
