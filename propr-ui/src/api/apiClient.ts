@@ -4,6 +4,7 @@ import type { DesktopBridge } from '../../../apps/desktop/src/shared/contract';
 import { getRuntimeApiBaseUrlState, pathWithActiveHostedTunnelFlow } from '../config/runtimeConfig';
 import { currentUiPathname, isDesktopRuntime, navigateToUiPath } from '../config/runtimeMode';
 import { DESKTOP_ACCESS_INVALID_EVENT, DESKTOP_GITHUB_AUTHORIZATION_REQUIRED_EVENT, GITHUB_REAUTH_REASON_MESSAGES, knownGitHubReauthReason } from '../desktop/types';
+import { reportGitHubTokenRefreshError } from './githubTokenRefresh';
 import { demoModeUnavailableResponse } from './demoModeRequestGate';
 
 export interface DesktopConnectionScope {
@@ -414,12 +415,18 @@ export const apiFetch = async (
     }
     return response;
   };
-  const response = guardResponse(await requestClient.fetch(input, requestInit));
+  let response = guardResponse(await requestClient.fetch(input, requestInit));
   const retry = isReplayableApiRequest(input, init, options)
     && await shouldRetryAfterTokenRefresh(response);
   checkCurrent();
-  if (retry && isCurrentDesktopScope(requestScope)) return guardResponse(await requestClient.fetch(input, requestInit));
-  checkCurrent();
+  if (retry && isCurrentDesktopScope(requestScope)) {
+    response = guardResponse(await requestClient.fetch(input, requestInit));
+  }
+  if (response.status === 503) {
+    const data = await parseApiErrorBody(response);
+    checkCurrent();
+    reportGitHubTokenRefreshError(data?.code);
+  }
   return response;
 };
 

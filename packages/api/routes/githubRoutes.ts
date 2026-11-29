@@ -62,7 +62,7 @@ export async function handleAuthError(req: Request, res: Response): Promise<void
     return;
   }
 
-  if (refreshResult.status === 'temporarily-unavailable') {
+  if (refreshResult.status !== 'reauth-required') {
     res.status(503).json({
       error: 'GitHub token refresh unavailable',
       code: 'GITHUB_TOKEN_REFRESH_UNAVAILABLE',

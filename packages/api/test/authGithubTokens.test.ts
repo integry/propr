@@ -1,5 +1,6 @@
 /* eslint-disable max-lines -- session refresh behavior and persistence regressions share one harness */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { after, afterEach, test } from 'node:test';
 import { closeConnection } from '@propr/core';
 import knex from 'knex';
@@ -33,14 +34,14 @@ function createUser(overrides: Partial<GitHubUser> = {}): GitHubUser {
   };
 }
 
-function createRequest(user: GitHubUser): Request & {
+function createRequest(user: GitHubUser, sessionID = randomUUID()): Request & {
   saveCalls: number;
   logoutCalls: number;
   destroyCalls: number;
 } {
   const request = {
     user,
-    sessionID: 'session-1',
+    sessionID,
     headers: {},
     isAuthenticated: () => true,
     saveCalls: 0,
@@ -133,23 +134,47 @@ test('ensureAuthenticated refreshes an expired GitHub token before continuing', 
   assert.equal(req.saveCalls, 1);
 });
 
-test('ensureAuthenticated reports a temporary error when refresh fails recoverably', async () => {
+test('ensureAuthenticated keeps the session and backs off on temporary refresh failures', async () => {
   configureDemoMode(false);
-  const req = createRequest(createUser());
-  const { response, status, body } = createJsonResponse();
-  globalThis.fetch = async () => new Response('{}', { status: 503 });
+  let now = Date.now();
+  Date.now = () => now;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    if (fetchCalls < 3) return new Response('{}', { status: 503 });
+    return Response.json({ access_token: 'recovered-token', expires_in: 3600 });
+  };
+  const user = createUser();
+  const sessionId = randomUUID();
+  const expectUnavailable = async () => {
+    const req = createRequest({ ...user }, sessionId);
+    const { response, status, body } = createJsonResponse();
+    assert.equal(await runEnsureAuthenticated(req, response), false);
+    assert.equal(status(), 503);
+    assert.deepEqual(body(), {
+      error: 'GitHub token refresh unavailable',
+      code: 'GITHUB_TOKEN_REFRESH_UNAVAILABLE',
+      message: 'GitHub authentication could not be refreshed right now. Please retry shortly.',
+    });
+    assert.equal(req.logoutCalls, 0);
+    assert.equal(req.destroyCalls, 0);
+    assert.equal(req.saveCalls, 0);
+    assert.deepEqual(req.user, user);
+  };
 
-  const nextCalled = await runEnsureAuthenticated(req, response);
-
-  assert.equal(nextCalled, false);
-  assert.equal(status(), 503);
-  assert.deepEqual(body(), {
-    error: 'GitHub token refresh unavailable',
-    code: 'GITHUB_TOKEN_REFRESH_UNAVAILABLE',
-    message: 'GitHub authentication could not be refreshed right now. Please retry shortly.',
-  });
-  assert.equal(req.logoutCalls, 0);
-  assert.equal(req.destroyCalls, 0);
+  await Promise.all([expectUnavailable(), expectUnavailable()]);
+  await expectUnavailable();
+  assert.equal(fetchCalls, 1);
+  now += 30_000;
+  await expectUnavailable();
+  now += 30_000;
+  await expectUnavailable();
+  assert.equal(fetchCalls, 2);
+  now += 30_000;
+  const req = createRequest({ ...user }, sessionId);
+  assert.equal(await runEnsureAuthenticated(req, createJsonResponse().response), true);
+  assert.equal(req.user?.accessToken, 'recovered-token');
+  assert.equal(fetchCalls, 3);
 });
 
 test('refreshes a Connect-issued session through the relay', async () => {
@@ -189,7 +214,7 @@ test('refreshes a Connect-issued session through the relay', async () => {
 test('ensureAuthenticated coalesces concurrent expired-token refreshes for one session', async () => {
   configureDemoMode(false);
   const req1 = createRequest(createUser({ accessToken: 'expired-token-1' }));
-  const req2 = createRequest(createUser({ accessToken: 'expired-token-2' }));
+  const req2 = createRequest(createUser({ accessToken: 'expired-token-2' }), req1.sessionID);
   const response1 = createJsonResponse();
   const response2 = createJsonResponse();
   let fetchCalls = 0;
