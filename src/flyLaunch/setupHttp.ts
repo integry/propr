@@ -13,12 +13,12 @@ export function readCookie(request: IncomingMessage, name: string): string | und
     return undefined;
 }
 
-export async function readForm(request: IncomingMessage): Promise<URLSearchParams> {
+export async function readForm(request: IncomingMessage, additionalBodyBytes = 0): Promise<URLSearchParams> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of request) {
         size += (chunk as Buffer).length;
-        if (size > MAX_BODY_BYTES) throw new GithubSetupError('The form is too large.');
+        if (size > MAX_BODY_BYTES + additionalBodyBytes) throw new GithubSetupError('The form is too large.');
         chunks.push(chunk as Buffer);
     }
     return new URLSearchParams(Buffer.concat(chunks).toString('utf8'));

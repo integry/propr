@@ -113,6 +113,8 @@ fieldset.runtimes{border:0;padding:0;margin:8px 0 0}fieldset.runtimes legend{fon
 .option{padding:12px 14px;margin:0 0 8px}.option:has(input:checked){border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)}
 .option>label.choice{margin:0;display:flex;gap:10px;align-items:baseline;font-weight:600;cursor:pointer}.option .desc{font-weight:400;color:var(--faint);font-size:13px}
 label.choice{display:flex;gap:8px;align-items:baseline;font-weight:500;margin:12px 0 0}label.choice input{margin:0;flex:none;transform:translateY(2px)}
+.repository-choices{max-height:15rem;overflow:auto;margin:12px 0 16px;padding:2px 12px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
+.repository-choices label.choice{margin:8px 0;cursor:pointer}
 .panel{margin:4px 0 0 26px}@supports selector(:has(*)){.option:not(:has(input[name=runtime]:checked)) .panel{display:none}}
 ol.scope{margin:8px 0 0;padding-left:20px;font-size:13px;color:var(--muted)}ol.scope li{margin:0 0 2px}
 .cmd{display:flex;gap:8px;align-items:flex-start;margin:8px 0 0}.cmd pre{flex:1;margin:0;padding:8px 10px;background:#111827;color:#F9FAFB;border-radius:6px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all}

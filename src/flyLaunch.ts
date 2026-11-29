@@ -14,8 +14,8 @@
  *   3. What the wizard saved, and the env `propr deploy fly` derives from the
  *      app name, fill the variables the environment leaves unset.
  *   4. The control plane starts in this process (allInOne.ts); migrations run
- *      there, as on every other deploy, then the wizard's repositories are
- *      registered before the API or event intake starts.
+ *      there, as on every other deploy, then the repositories selected in
+ *      the wizard are registered before the API or event intake starts.
  *
  * Only names are logged, never secret values. The setup code is the one
  * value printed on purpose: reading it from the logs proves Fly access.
@@ -72,18 +72,18 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env): Pr
     // and honor any later changes to the list through the Repositories page.
     return async () => {
         if (!config.completedAt || config.repositoriesRegistered) return;
-        if (config.repositories?.length) {
+        if (config.selectedRepositories !== undefined) {
             const { loadMonitoredReposStrict, saveMonitoredRepos } = await import('@propr/core');
             const { normalizeRepoConfig } = await import('../packages/api/routes/configRepoValidation.js');
             const { appendMissingRepos } = await import('../packages/api/routes/configRoutesRepos.js');
-            const candidates = config.repositories.map(name => {
+            const candidates = config.selectedRepositories.map(name => {
                 const result = normalizeRepoConfig({ name, enabled: true });
                 if (!result.ok) throw new Error(result.error);
                 return result.value;
             });
             const previous = await loadMonitoredReposStrict();
             const repos = appendMissingRepos(previous, candidates);
-            if (repos !== previous) await saveMonitoredRepos(repos);
+            if (repos !== previous || repos.length === 0) await saveMonitoredRepos(repos);
         }
         writeLaunchConfig(store, { ...config, repositoriesRegistered: true });
     };

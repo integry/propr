@@ -15,7 +15,7 @@
  *       sign in with GitHub's device flow (connectRoutes.ts; a pasted
  *       token while the App does not enable it) to enroll a relay token;
  *     - your own App (advanced): manifest flow → install;
- *   → administrator sign-in → agent runtime → finish (idle shutdown opt-in;
+ *   → administrator sign-in → agent runtime → finish (repository selection and idle shutdown opt-in;
  *   on the ProPR App path it registers the /wake URL with Connect).
  *
  * Writes: every step's handler awaits GitHub or a runtime check before it
@@ -172,6 +172,10 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         store, instance, publicUrl, appName, relayUrl, keyExists, commitConfig, send, redirect, log,
         labelHost: options.labelHost, deviceClientId: options.deviceClientId, fetcher: options.fetcher, now: options.now,
     });
+    const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
+        finishPage(instance, RUNTIME_LABELS[config.runtime!], error, {
+            path: githubPath(config), checked: config.runtimeCheck, repositories: config.repositories, selected, idle,
+        });
 
     /** `form`: which GitHub form an error came from, so the page shows it there. */
     const stepPage = async (config: LaunchConfig, error?: string, form?: 'connect' | 'own-app'): Promise<string> => {
@@ -181,7 +185,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             case 'install': return installPage(instance, config.github!.slug, error);
             case 'admin': return adminPage(instance, config.repositories ?? [], error, path);
             case 'runtime': return showRuntime(config, error);
-            case 'finish': return finishPage(instance, RUNTIME_LABELS[config.runtime!], error, { path, checked: config.runtimeCheck });
+            case 'finish': return showFinish(config, error);
         }
     };
 
@@ -320,9 +324,23 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
 
     const finishSetup: Route = async ({ request, response, config, step }) => {
         if (step !== 'finish') return redirect(response, '/setup');
-        const form = await readForm(request);
+        const repositories = config.repositories ?? [];
+        // Allow submitting every offered checkbox while keeping the request size bounded.
+        const encodedChoices = new URLSearchParams(repositories.map<[string, string]>(repository => ['repository', repository]));
+        const form = await readForm(request, encodedChoices.toString().length);
+        const available = new Set(repositories);
+        const selected = new Set(form.getAll('repository'));
         const idle = form.get('idleShutdown') === 'on';
-        const wakeTarget = idle ? await registerWake(config) : undefined;
+        if ([...selected].some(repository => !available.has(repository))) {
+            throw new GithubSetupError('Choose repositories from this GitHub App installation.');
+        }
+        let wakeTarget: string | undefined;
+        try {
+            if (idle) wakeTarget = await registerWake(config);
+        } catch (error) {
+            if (!(error instanceof GithubSetupError)) throw error;
+            return send(response, 400, showFinish(config, error.message, selected, idle));
+        }
         const final = await commitConfig(latest => {
             if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
             const env = { ...latest.env };
@@ -330,7 +348,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             delete env.PROPR_IDLE_SHUTDOWN_AFTER;
             if (idle) Object.assign(env, { PROPR_IDLE_SHUTDOWN: 'on', PROPR_IDLE_SHUTDOWN_AFTER: FLY_LAUNCH_IDLE_SHUTDOWN_AFTER });
             const connect = latest.connect && wakeTarget ? { ...latest.connect, wakeTarget } : latest.connect;
-            return { ...latest, env, ...(connect ? { connect } : {}), completedAt: new Date().toISOString() };
+            return { ...latest, env, ...(connect ? { connect } : {}), selectedRepositories: [...selected], completedAt: new Date().toISOString() };
         });
         access.close();
         done = true;

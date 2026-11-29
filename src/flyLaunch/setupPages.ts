@@ -180,7 +180,6 @@ export function adminPage(instance: InstanceInfo, repositories: string[], error?
         error,
         notice: error ? undefined : found,
         body: `<p>Sign in with GitHub: your account becomes this instance's first administrator.</p>
-${repositories.length ? '<p>ProPR will monitor every repository on this installation when setup finishes. You can change the list on the Repositories page.</p>' : ''}
 <p class="hint">You can add others later in Settings → Access.</p>
 ${path === 'connect'
     ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'
@@ -193,9 +192,23 @@ const IDLE_WHY: Record<GithubPath, string> = {
     connect: 'This registers the instance\'s <code>/wake</code> URL with ProPR Connect. While the Machine is stopped, Connect keeps GitHub events for it (on the free tier the newest 25, for one hour), wakes it through <code>/wake</code> and replays them once it reconnects; a request to the UI also starts it. The Machine stops only after Connect has acknowledged the wake hint.',
 };
 
+function repositoryPicker(repositories: string[], selected: ReadonlySet<string>): string {
+    if (!repositories.length) return '<p>No repositories are available to monitor. You can add them on the Repositories page after setup.</p>';
+    return `<fieldset class="runtimes" aria-describedby="repository-help repository-warning">
+<legend>Which repositories should this instance monitor?</legend>
+<p id="repository-help" class="hint">Leave all boxes unchecked to start without monitoring any repositories. You can change this on the Repositories page.</p>
+<p id="repository-warning" class="warn">If another ProPR instance already monitors a repository you select, both instances will process its events.</p>
+<div class="repository-choices">${repositories.map(repository => {
+        const name = escapeHtml(repository);
+        return `<label class="choice"><input type="checkbox" name="repository" value="${name}"${selected.has(repository) ? ' checked' : ''}> <span>${name}</span></label>`;
+    }).join('')}</div></fieldset>`;
+}
+
 /** `checked`: what the runtime check found, shown as the step's notice. */
-export function finishPage(instance: InstanceInfo, runtime: string, error?: string, options: { path?: GithubPath; checked?: string } = {}): string {
-    const { path = 'own-app', checked } = options;
+export function finishPage(instance: InstanceInfo, runtime: string, error?: string, options: {
+    path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean;
+} = {}): string {
+    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
     return renderPage(instance, {
         title: 'Start ProPR',
         step: 'finish',
@@ -204,7 +217,8 @@ export function finishPage(instance: InstanceInfo, runtime: string, error?: stri
         notice: error ? undefined : checked,
         body: `<p>Agent runtime: <strong>${escapeHtml(runtime)}</strong>. Everything is saved on the volume and survives restarts and idle stops.</p>
 <form method="post" action="/setup/finish">
-<label class="choice"><input type="checkbox" name="idleShutdown" value="on"> Stop the Machine when idle (after 15 minutes without work)</label>
+${repositoryPicker(repositories, selected)}
+<label class="choice"><input type="checkbox" name="idleShutdown" value="on"${idle ? ' checked' : ''}> Stop the Machine when idle (after 15 minutes without work)</label>
 <p class="hint">Off by default; a request starts the Machine again.</p>
 ${why(IDLE_WHY[path])}
 <button type="submit" data-busy="Starting…">Finish setup and start ProPR</button></form>

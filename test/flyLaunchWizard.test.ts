@@ -360,7 +360,7 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(installed.status, 303);
     const summary = await (await h.request('/setup', { cookie })).text();
     assert.match(summary, /App installed on 2 repositories: octo\/repo, octo\/other/);
-    assert.match(summary, /ProPR will monitor every repository on this installation/);
+    assert.doesNotMatch(summary, /ProPR will monitor every repository/);
 
     // 4. The administrator signs in with the App's OAuth client.
     const signin = await h.request('/setup/github/signin', { cookie });
@@ -388,6 +388,7 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(sprites.status, 303);
     const finishPage = await (await h.request('/setup', { cookie })).text();
     assert.match(finishPage, /Agent runtime: <strong>Sprites/);
+    assert.match(finishPage, /name="repository" value="octo\/repo">/);
     assert.ok(!finishPage.includes('good-sprites'), 'tokens are never echoed');
 
     // 6. Finish: idle shutdown stays off unless chosen; the wizard completes and closes.
@@ -403,6 +404,7 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(config.env.GH_APP_ID, '42');
     assert.equal(config.env.GH_INSTALLATION_ID, '7');
     assert.deepEqual(config.repositories, DEFAULT_REPOSITORIES);
+    assert.deepEqual(config.selectedRepositories, []);
     assert.equal(config.env.GITHUB_REPOS_TO_MONITOR, undefined);
     assert.equal(config.env.PROPR_ADMIN_USERS, 'Octo');
     assert.equal(config.env.PROPR_AGENT_RUNTIME, 'sprites');
@@ -652,7 +654,7 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
     assert.equal(env.GH_OAUTH_CLIENT_SECRET, undefined);
 });
 
-test('finished dashboard setup registers the installation in SQLite once and starts without the retired repository warning', async () => {
+async function assertDashboardRepositoryRegistration(repository?: string): Promise<void> {
     const h = await startWizard({ run: true });
     const cookie = await claim(h);
     assert.equal((await enroll(h, cookie)).status, 303);
@@ -663,8 +665,19 @@ test('finished dashboard setup registers the installation in SQLite once and sta
     h.advance(5_000);
     assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
-    assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: {} })).status, 200);
-    await h.completed;
+    const finish = await (await h.request('/setup', { cookie })).text();
+    assert.match(finish, /both instances will process its events/);
+    for (const name of DEFAULT_REPOSITORIES) assert.ok(finish.includes(`name="repository" value="${name}">`));
+    assert.doesNotMatch(finish, /name="repository"[^>]* checked/);
+
+    const invalid = await h.request('/setup/finish', { method: 'POST', cookie, form: { repository: 'someone/else' } });
+    assert.equal(invalid.status, 400);
+    assert.match(await invalid.text(), /Choose repositories from this GitHub App installation/);
+    assert.equal(readLaunchConfig(h.store).completedAt, undefined);
+
+    const selected = repository ? [repository] : [];
+    assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: repository ? { repository } : {} })).status, 200);
+    assert.deepEqual((await h.completed).selectedRepositories, selected);
 
     // Use a fresh process to point the real database singleton at this wizard's volume.
     const boot = spawnSync(process.execPath, ['--import', 'tsx', '-e', `
@@ -678,13 +691,18 @@ test('finished dashboard setup registers the installation in SQLite once and sta
             await register();
             await core.bootstrapEnvironmentSettings();
             await core.loadReposFromConfig();
-            assert.deepEqual(core.getRepos(), ${JSON.stringify(DEFAULT_REPOSITORIES)});
-            const [, keep] = await core.loadMonitoredReposStrict();
-            await core.saveMonitoredRepos([{ ...keep, enabled: false }]);
+            const selected = ${JSON.stringify(selected)};
+            assert.deepEqual(core.getRepos(), selected);
+            const saved = await core.loadMonitoredReposStrict();
+            assert.deepEqual(saved.map(repo => repo.name), selected);
+            const row = await core.db('system_configs').where({ key: 'repos_to_monitor' }).first('value');
+            assert.deepEqual(JSON.parse(row.value), saved);
+            const disabled = saved.map(repo => ({ ...repo, enabled: false }));
+            if (disabled.length) await core.saveMonitoredRepos(disabled);
 
             const restart = await prepareFlyLaunch();
             await restart();
-            assert.deepEqual(await core.loadMonitoredReposStrict(), [{ ...keep, enabled: false }]);
+            assert.deepEqual(await core.loadMonitoredReposStrict(), disabled);
         } finally {
             await core.closeConnection();
         }
@@ -698,9 +716,12 @@ test('finished dashboard setup registers the installation in SQLite once and sta
     assert.equal(boot.status, 0, logs);
     assert.doesNotMatch(logs, /GITHUB_REPOS_TO_MONITOR is no longer used/);
     assert.equal(readLaunchConfig(h.store).repositoriesRegistered, true);
-});
+}
 
-test('a setup saved before repository registration recovers its list from the volume', async () => {
+test('finishing dashboard setup without choosing a repository monitors nothing', () => assertDashboardRepositoryRegistration());
+test('dashboard setup stores only explicitly selected repositories in SQLite once', () => assertDashboardRepositoryRegistration('octo/other'));
+
+test('a legacy setup recovers its available repositories without selecting them', async () => {
     const h = await startWizard();
     const env = { FLY_APP_NAME: 'propr-test' };
     writeLaunchConfig(h.store, {
@@ -710,6 +731,7 @@ test('a setup saved before repository registration recovers its list from the vo
     });
     const config = readLaunchConfig(h.store);
     assert.deepEqual(config.repositories, DEFAULT_REPOSITORIES);
+    assert.equal(config.selectedRepositories, undefined);
     applyLaunchEnv(env, h.store, config, { mcp: false, keyExists: existsSync });
     assert.ok(!Object.hasOwn(env, 'GITHUB_REPOS_TO_MONITOR'));
 });

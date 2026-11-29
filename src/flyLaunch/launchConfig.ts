@@ -56,7 +56,9 @@ export interface LaunchConfig {
     connect?: LaunchConnect;
     /** Repositories verified on the chosen GitHub App installation. */
     repositories?: string[];
-    /** The control plane imported the initial list into SQLite. */
+    /** Repositories explicitly chosen to monitor at Finish. */
+    selectedRepositories?: string[];
+    /** The control plane imported the selection into SQLite. */
     repositoriesRegistered?: boolean;
     admin?: { login: string; id: number };
     runtime?: LaunchRuntime;
@@ -70,7 +72,8 @@ const present = (value: string | undefined): value is string => typeof value ===
 export function readLaunchConfig(store: LaunchStore): LaunchConfig {
     const stored = store.readJson<Partial<LaunchConfig>>(LAUNCH_CONFIG_FILE);
     const config: LaunchConfig = { version: 1, ...stored, env: { ...(stored?.env ?? {}) } };
-    // Recover the initial list from dashboard launches saved before #3885.
+    // Recover the available choices from dashboard launches saved before #3885.
+    // Neither legacy list records consent to monitor those repositories.
     const legacyRepositories = config.env.GITHUB_REPOS_TO_MONITOR;
     if (legacyRepositories !== undefined) {
         config.repositories ??= legacyRepositories.split(',').map(repo => repo.trim()).filter(Boolean);
