@@ -4,6 +4,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EPOCH_MS_FORMAT, OVERSIZED_EXP_JWT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
+
+// Realistic OAuth expiries: n hours after a point just ahead of now, so a
+// larger n is a later expiry and every one is in the future.
+const EXPIRY_BASE = Date.now() + 60_000;
+const expiresAt = (n: number): number => EXPIRY_BASE + n * 3_600_000;
 
 const credentialsScript = path.join(process.cwd(), 'scripts/opencode-credentials.py');
 
@@ -145,9 +151,10 @@ describe('opencode-credentials.py', () => {
         runSql(runtimeDb, `${createCredentialTable}; ${rows.join('\n')}`);
     }
 
-    function refreshOpenAi(runtimeDb: string, refresh: string): void {
+    // Each later refresh moves the expiry forward, as a real one does.
+    function refreshOpenAi(runtimeDb: string, refresh: string, expiry = 99): void {
         runSql(runtimeDb, `UPDATE credential SET time_updated=99,
-            value='{"type":"oauth","methodID":"oauth","refresh":"${refresh}","access":"access-${refresh}","expires":99}'
+            value='{"type":"oauth","methodID":"oauth","refresh":"${refresh}","access":"access-${refresh}","expires":${expiresAt(expiry)}}'
             WHERE integration_id='openai'`);
     }
 
@@ -161,7 +168,7 @@ describe('opencode-credentials.py', () => {
             const sourceDb = path.join(sourceDir, 'opencode.db');
             const authJson = path.join(sourceDir, 'auth.json');
             fs.writeFileSync(authJson, JSON.stringify({
-                openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-1', expires: 1, accountId: 'acct' },
+                openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-1', expires: expiresAt(1), accountId: 'acct' },
                 openrouter: { type: 'api', key: 'router-key' }
             }), { mode: 0o600 });
             // A pre-credential-table 1.x database: sessions only, no credential table.
@@ -197,6 +204,7 @@ describe('opencode-credentials.py', () => {
     // temp file's mode whenever the script changes its mode or renames it.
     const observeTempModes = (log: string) => `
 import json, os, runpy, stat, sys
+
 os.umask(0o022)
 script, log = ${JSON.stringify(credentialsScript)}, ${JSON.stringify(log)}
 modes = []
@@ -241,7 +249,7 @@ finally:
 
                 // The refresh reaches the host in the v1 format; other fields and entries are kept.
                 assert.deepStrictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')), {
-                    openai: { type: 'oauth', refresh: 'refresh-2', access: 'access-refresh-2', expires: 99, accountId: 'acct' },
+                    openai: { type: 'oauth', refresh: 'refresh-2', access: 'access-refresh-2', expires: expiresAt(99), accountId: 'acct' },
                     openrouter: { type: 'api', key: 'router-key' }
                 });
                 assert.strictEqual(fs.statSync(dirs.authJson).mode & 0o777, 0o600);
@@ -255,7 +263,7 @@ finally:
                 // The next run imports the refreshed token, and its refresh persists too.
                 const next = containerRun(dirs, 2, (runtimeDb) => {
                     assert.deepStrictEqual(seededOpenAiRefresh(runtimeDb), [['refresh-2']]);
-                    refreshOpenAi(runtimeDb, 'refresh-3');
+                    refreshOpenAi(runtimeDb, 'refresh-3', 100);
                 });
                 assert.ok(fs.existsSync(next));
                 assert.strictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')).openai.refresh, 'refresh-3');
@@ -281,7 +289,7 @@ finally:
                 const auth = JSON.parse(fs.readFileSync(dirs.authJson, 'utf8'));
                 fs.writeFileSync(dirs.authJson, JSON.stringify({
                     ...auth,
-                    openai: { type: 'oauth', refresh: 'host-login', access: 'host-access', expires: 5 }
+                    openai: { type: 'oauth', refresh: 'host-login', access: 'host-access', expires: expiresAt(5) }
                 }));
 
                 containerRun(dirs, 2, (runtimeDb) => assert.deepStrictEqual(seededOpenAiRefresh(runtimeDb), [['host-login']]));
@@ -296,7 +304,7 @@ finally:
                     // The imported row stays as imported; the task signs in to
                     // another account of the same provider, which creates a new row.
                     runSql(db, `INSERT INTO credential VALUES ('task-login', 'openai', 'Other account',
-                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":7,"accountId":"other"}', NULL, NULL, NULL, 9, 9)`);
+                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":${expiresAt(7)},"accountId":"other"}', NULL, NULL, NULL, 9, 9)`);
                 });
                 assert.deepStrictEqual(JSON.parse(importedRecords.get(runtimeDb)!).imported.map((row: string[]) => row[1]).sort(), ['openai', 'openrouter']);
                 assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), authBefore);
@@ -308,10 +316,10 @@ finally:
                 containerRun(dirs, 1, (db) => {
                     refreshOpenAi(db, 'refresh-2');
                     runSql(db, `INSERT INTO credential VALUES ('task-login', 'openai', 'Other account',
-                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":7}', NULL, NULL, NULL, 9, 9)`);
+                        '{"type":"oauth","methodID":"oauth","refresh":"other-refresh","access":"other-access","expires":${expiresAt(7)}}', NULL, NULL, NULL, 9, 9)`);
                 });
                 assert.deepStrictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')).openai,
-                    { type: 'oauth', refresh: 'refresh-2', access: 'access-refresh-2', expires: 99, accountId: 'acct' });
+                    { type: 'oauth', refresh: 'refresh-2', access: 'access-refresh-2', expires: expiresAt(99), accountId: 'acct' });
             });
         });
 
@@ -321,7 +329,7 @@ finally:
                 containerRun(dirs, 1, (db) => {
                     // The imported openrouter row now claims to be a refreshed openai login.
                     runSql(db, `UPDATE credential SET
-                        value='{"type":"oauth","methodID":"oauth","refresh":"moved","access":"moved","expires":7}'
+                        value='{"type":"oauth","methodID":"oauth","refresh":"moved","access":"moved","expires":${expiresAt(7)}}'
                         WHERE integration_id='openrouter'; UPDATE credential SET integration_id='openai' WHERE integration_id='openrouter'`);
                 });
                 assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), authBefore);
@@ -344,7 +352,7 @@ finally:
 
         test(`does not overwrite a host login made during the run for a host with ${shape}`, () => {
             withAuthJsonHost(shape, (dirs) => {
-                const hostLogin = { type: 'oauth', refresh: 'host-login', access: 'host-access', expires: 5 };
+                const hostLogin = { type: 'oauth', refresh: 'host-login', access: 'host-access', expires: expiresAt(5) };
                 containerRun(dirs, 1, (runtimeDb) => {
                     // The task refreshes while the host CLI logs in again.
                     refreshOpenAi(runtimeDb, 'refresh-2');
@@ -365,7 +373,7 @@ finally:
 
     // OpenCode 2 credential values: JSON, OAuth or API key.
     const oauthValue = (refresh: string, extra: Record<string, unknown> = {}) =>
-        JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh, access: `access-${refresh}`, expires: 1, ...extra });
+        JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh, access: `access-${refresh}`, expires: expiresAt(Number(refresh.replace(/\D/g, '')) || 1), ...extra });
     const TOKEN_1 = oauthValue('token-1', { accountId: 'acct' });
     const ROUTER_KEY = JSON.stringify({ type: 'api', key: 'router-key' });
 
@@ -377,7 +385,7 @@ finally:
             const runtimeDb = path.join(dir, 'runtime.db');
             const authJson = path.join(dir, 'auth.json');
             // A stale legacy auth.json the host imported long ago.
-            fs.writeFileSync(authJson, JSON.stringify({ openai: { type: 'oauth', refresh: 'legacy', access: 'legacy', expires: 1 } }));
+            fs.writeFileSync(authJson, JSON.stringify({ openai: { type: 'oauth', refresh: 'legacy', access: 'legacy', expires: expiresAt(1) } }));
             runSql(sourceDb, `${opencode2Tables}; ${createCredentialTable};
                 INSERT INTO credential VALUES ('cred-openai', 'openai', 'OpenAI', '${TOKEN_1}', NULL, 'oauth', 1, 1, 1);
                 INSERT INTO credential VALUES ('cred-router', 'openrouter', 'OpenRouter', '${ROUTER_KEY}', NULL, 'api', 1, 1, 1);`);
@@ -410,13 +418,13 @@ finally:
             const authBefore = fs.readFileSync(authJson, 'utf8');
             runCredentials('seed', sourceDb, runtimeDb);
             // The refresh rotates the tokens; the task also tries to change other fields and an API key.
-            runSql(runtimeDb, `UPDATE credential SET value='${oauthValue('token-2', { expires: 2, methodID: 'task', extra: 'task' })}', time_updated=2 WHERE id='cred-openai';
+            runSql(runtimeDb, `UPDATE credential SET value='${oauthValue('token-2', { expires: expiresAt(2), methodID: 'task', extra: 'task' })}', time_updated=2 WHERE id='cred-openai';
                 UPDATE credential SET value='${JSON.stringify({ type: 'api', key: 'task-key' })}' WHERE id='cred-router'`);
             runCredentials('sync', sourceDb, runtimeDb);
 
             const rows = querySql(sourceDb, 'SELECT id, value, time_updated FROM credential ORDER BY id') as [string, string, number][];
             assert.deepStrictEqual(rows.map(([id, value, time]) => [id, JSON.parse(value), time]), [
-                ['cred-openai', { ...JSON.parse(TOKEN_1), refresh: 'token-2', access: 'access-token-2', expires: 2 }, 2],
+                ['cred-openai', { ...JSON.parse(TOKEN_1), refresh: 'token-2', access: 'access-token-2', expires: expiresAt(2) }, 2],
                 ['cred-router', JSON.parse(ROUTER_KEY), 1],
             ]);
             assert.strictEqual(fs.readFileSync(authJson, 'utf8'), authBefore);
@@ -426,7 +434,7 @@ finally:
     test('ignores a runtime value that is not a valid OAuth refresh', () => {
         withDatabaseHost((sourceDb, runtimeDb) => {
             runCredentials('seed', sourceDb, runtimeDb);
-            runSql(runtimeDb, `UPDATE credential SET value='${JSON.stringify({ type: 'oauth', refresh: 'token-2', access: 7, expires: 2 })}', time_updated=2 WHERE id='cred-openai'`);
+            runSql(runtimeDb, `UPDATE credential SET value='${JSON.stringify({ type: 'oauth', refresh: 'token-2', access: 7, expires: expiresAt(2) })}', time_updated=2 WHERE id='cred-openai'`);
             runCredentials('sync', sourceDb, runtimeDb);
             assert.deepStrictEqual(querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-openai'"), [[TOKEN_1]]);
         });
@@ -442,6 +450,96 @@ finally:
             runCredentials('sync', sourceDb, runtimeDb);
             assert.strictEqual(JSON.parse((querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-openai'") as [string][])[0][0]).refresh, 'token-2');
         });
+    });
+
+    // The write-back accepts only a change that looks like a genuine OAuth
+    // refresh (scripts/oauth_refresh_policy.py): the task can rewrite the
+    // disposable credentials itself.
+    describe('refresh acceptance', () => {
+        const cases = refreshCases(EPOCH_MS_FORMAT);
+        const seededValue = JSON.stringify({ type: 'oauth', methodID: 'oauth', ...cases.seeded, accountId: 'acct' });
+        const setValue = (db: string, id: string, value: string) =>
+            python('import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.execute("UPDATE credential SET value=?, time_updated=2 WHERE id=?", (sys.argv[3], sys.argv[2]))', db, id, value);
+        const syncCapturing = (sourceDb: string, runtimeDb: string) => syncExported(sourceDb, runtimeDb, runPython([credentialsScript, 'export', runtimeDb]).trim());
+        const hostValueOf = (sourceDb: string) => (querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-openai'") as [string][])[0][0];
+
+        test('accepts a genuine-looking refresh into a host credential table', () => {
+            withDatabaseHost((sourceDb, runtimeDb) => {
+                setValue(sourceDb, 'cred-openai', seededValue);
+                runCredentials('seed', sourceDb, runtimeDb);
+                setValue(runtimeDb, 'cred-openai', JSON.stringify({ ...JSON.parse(seededValue), ...cases.genuine }));
+                const result = syncCapturing(sourceDb, runtimeDb);
+                assert.strictEqual(result.status, 0, result.stderr);
+                assert.deepStrictEqual(warnings(result.stderr), []);
+                assert.deepStrictEqual(JSON.parse(hostValueOf(sourceDb)), { ...JSON.parse(seededValue), ...cases.genuine });
+            });
+        });
+
+        for (const { name, entry, rule } of cases.refused) {
+            test(`refuses a change where ${name}, keeps the host credential and warns once`, () => {
+                withDatabaseHost((sourceDb, runtimeDb) => {
+                    setValue(sourceDb, 'cred-openai', seededValue);
+                    runCredentials('seed', sourceDb, runtimeDb);
+                    setValue(runtimeDb, 'cred-openai', JSON.stringify({ type: 'oauth', methodID: 'oauth', ...entry, accountId: 'acct' }));
+                    const result = syncCapturing(sourceDb, runtimeDb);
+                    assert.strictEqual(result.status, 0, result.stderr);
+                    assert.strictEqual(hostValueOf(sourceDb), seededValue, 'the host credential is unchanged');
+                    const lines = warnings(result.stderr);
+                    assert.strictEqual(lines.length, 1, result.stderr);
+                    assert.match(lines[0], /^Warning: not writing OpenCode OAuth credentials back for openai: /);
+                    assert.match(lines[0], rule);
+                    assert.doesNotMatch(result.stderr, /Wrote refreshed/);
+                });
+            });
+        }
+
+        test('a JWT exp too large for a float is refused without aborting a genuine refresh of another integration', () => {
+            withDatabaseHost((sourceDb, runtimeDb) => {
+                const anthropicSeeded = oauthValue('token-1');
+                runSql(sourceDb, `INSERT INTO credential VALUES ('cred-anthropic', 'anthropic', 'Anthropic', '${anthropicSeeded}', NULL, 'oauth', 1, 1, 1)`);
+                setValue(sourceDb, 'cred-openai', seededValue);
+                runCredentials('seed', sourceDb, runtimeDb);
+                // Each row a refresh-shaped change; the malformed one sorts first.
+                const anthropicRefreshed = oauthValue('token-2');
+                setValue(runtimeDb, 'cred-anthropic', anthropicRefreshed);
+                setValue(runtimeDb, 'cred-openai', JSON.stringify({ ...JSON.parse(seededValue), ...cases.genuine, access: OVERSIZED_EXP_JWT }));
+                const result = syncCapturing(sourceDb, runtimeDb);
+                assert.strictEqual(result.status, 0, result.stderr);
+                assert.doesNotMatch(result.stderr, /OverflowError|Traceback/);
+                const lines = warnings(result.stderr);
+                assert.strictEqual(lines.length, 1, result.stderr);
+                assert.match(lines[0], /^Warning: not writing OpenCode OAuth credentials back for openai: the JWT exp of access does not match expires/);
+                assert.strictEqual(hostValueOf(sourceDb), seededValue, 'the malformed refresh is not written');
+                const anthropicHost = (querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-anthropic'") as [string][])[0][0];
+                assert.deepStrictEqual(JSON.parse(anthropicHost), JSON.parse(anthropicRefreshed), 'the other integration\'s refresh is written');
+            });
+        });
+
+        for (const genuine of [true, false]) {
+            test(`${genuine ? 'accepts a genuine-looking refresh into' : 'refuses a forged refresh of'} a 1.x host's auth.json`, () => {
+                withAuthJsonHost('auth.json only', (dirs) => {
+                    const hostEntry = { type: 'oauth', ...cases.seeded, accountId: 'acct' };
+                    fs.writeFileSync(dirs.authJson, JSON.stringify({ openai: hostEntry, openrouter: { type: 'api', key: 'router-key' } }));
+                    const before = fs.readFileSync(dirs.authJson, 'utf8');
+                    let result: ReturnType<typeof syncCapturing> | undefined;
+                    const refreshed = genuine ? cases.genuine : cases.refused[2].entry;
+                    containerRun(dirs, 1, (runtimeDb) => {
+                        const row = (querySql(runtimeDb, "SELECT id, value FROM credential WHERE integration_id='openai'") as [string, string][])[0];
+                        setValue(runtimeDb, row[0], JSON.stringify({ ...JSON.parse(row[1]), ...refreshed }));
+                    }, (sourceDb, runtimeDb) => { result = syncCapturing(sourceDb, runtimeDb); });
+                    const { status, stderr } = result!;
+                    assert.strictEqual(status, 0, stderr);
+                    if (genuine) {
+                        assert.deepStrictEqual(warnings(stderr), []);
+                        assert.deepStrictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')).openai, { ...hostEntry, ...cases.genuine });
+                    } else {
+                        assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), before);
+                        assert.strictEqual(warnings(stderr).length, 1, stderr);
+                        assert.match(stderr, /not writing OpenCode OAuth credentials back for openai: access did not change/);
+                    }
+                });
+            });
+        }
     });
 
     test('keeps a host credential replaced during the run', () => {
@@ -498,7 +596,7 @@ finally:
             // `opencode auth logout` (2.4.2) empties the table but leaves auth.json.
             runSql(sourceDb, 'DELETE FROM credential');
             fs.writeFileSync(authJson, JSON.stringify({
-                openai: { type: 'oauth', refresh: 'removed', access: 'removed', expires: 1 },
+                openai: { type: 'oauth', refresh: 'removed', access: 'removed', expires: expiresAt(1) },
                 openrouter: { type: 'api', key: 'removed-key' }
             }), { mode: 0o600 });
             const authBefore = fs.readFileSync(authJson, 'utf8');
@@ -525,7 +623,7 @@ finally:
             assert.strictEqual(fs.existsSync(runtimeDb), false, 'discard creates no database');
             // A database OpenCode has not given a credential table yet.
             runSql(runtimeDb, 'CREATE TABLE session (id TEXT PRIMARY KEY)');
-            fs.writeFileSync(runtimeAuth, JSON.stringify({ openai: { type: 'oauth', refresh: 'stale', access: 'stale', expires: 1 } }));
+            fs.writeFileSync(runtimeAuth, JSON.stringify({ openai: { type: 'oauth', refresh: 'stale', access: 'stale', expires: expiresAt(1) } }));
             discard();
             assert.strictEqual(fs.existsSync(runtimeAuth), false);
             // Rows OpenCode imported from the copy.
@@ -564,10 +662,10 @@ finally:
             const imported = path.join(dir, 'imported');
             fs.mkdirSync(host);
             fs.mkdirSync(imported);
-            const importedAuth = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-1', expires: 1 } };
+            const importedAuth = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-1', expires: expiresAt(1) } };
             fs.writeFileSync(path.join(imported, 'auth.json'), JSON.stringify(importedAuth));
             // A host login replaced auth.json after the run's copy was taken.
-            fs.writeFileSync(path.join(host, 'auth.json'), JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'a', expires: 2 } }));
+            fs.writeFileSync(path.join(host, 'auth.json'), JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'a', expires: expiresAt(2) } }));
             const sourceDb = path.join(host, 'opencode.db');
             assert.deepStrictEqual(JSON.parse(withPinnedSource(sourceDb, ['baseline', imported])), { store: 'auth.json', auth: importedAuth });
             // No imported copy: no entries to write back.

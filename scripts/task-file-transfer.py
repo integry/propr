@@ -17,7 +17,7 @@ to mounts the host reads. Neither half trusts the paths it is given:
                                       those bytes at DEST_ROOT/RELPATH (the
                                       task's copy) and prints their SHA-256,
                                       the write-back baseline
-  write ROOT RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST]
+  write ROOT RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST [--oauth-refresh=FORMAT]]
                                       run with the entrypoint's privileges;
                                       reads one frame from stdin and replaces
                                       ROOT/RELPATH with it atomically
@@ -38,14 +38,24 @@ destination directory, the destination is replaced only while it still has
 that digest, so a login or refresh made on the host during the run wins
 (status 4). An incoming file equal to the baseline is not written at all.
 
+--oauth-refresh=FORMAT (with --if-unchanged; FORMAT "antigravity") treats the
+file as a JSON OAuth token: it is written only when the change looks like a
+genuine refresh of the host token (oauth_refresh_policy.py, next to this
+script), and then only its token fields are merged into the host token, which
+keeps every other field. Otherwise the host file is kept, one warning names
+the failed rule, and the status is 5.
+
 Exit status: 0 copied (or nothing changed), 3 nothing to copy (the source does
-not exist), 4 kept the destination because it changed since the baseline, 2
+not exist), 4 kept the destination because it changed since the baseline, 5
+kept the destination because the change is no genuine OAuth refresh, 2
 refused or failed.
 """
 
 import errno
 import fcntl
 import hashlib
+import importlib.util
+import json
 import os
 import stat
 import sys
@@ -54,6 +64,9 @@ import time
 ABSENT = 3
 REFUSED = 2
 HOST_CHANGED = 4
+NOT_A_REFRESH = 5
+# The agent each --oauth-refresh format belongs to, for its warning.
+OAUTH_REFRESH_AGENTS = {"antigravity": "Antigravity"}
 ABSENT_DIGEST = "absent"
 # Bounded so a stopped container still exits before Docker's stop timeout.
 LOCK_WAIT_SECONDS = 3
@@ -72,6 +85,50 @@ class Absent(Exception):
 
 class HostChanged(Exception):
     pass
+
+
+class NotARefresh(Exception):
+    pass
+
+
+def load_refresh_policy():
+    """The shared refresh check (oauth_refresh_policy.py), loaded by path from
+    this script's root-owned directory: never through sys.path, no bytecode."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oauth_refresh_policy.py")
+    spec = importlib.util.spec_from_file_location("propr_oauth_refresh_policy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def parse_token(data):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def refreshed_token(store_format, seeded, incoming, max_bytes):
+    """The host token with the incoming token fields merged in, or NotARefresh."""
+    policy = load_refresh_policy()
+    agent = OAUTH_REFRESH_AGENTS[store_format]
+    seeded_token, incoming_token = parse_token(seeded), parse_token(incoming)
+    if seeded_token is None or incoming_token is None:
+        reason = f"the {'host' if seeded_token is None else 'refreshed'} token is not a JSON object"
+    else:
+        reason = policy.refusal(store_format, seeded_token, incoming_token)
+    if reason is not None:
+        policy.warn_refused(agent, "Google", reason)
+        raise NotARefresh(reason)
+    merged = dict(seeded_token)
+    for name in policy.FORMATS[store_format][:3]:
+        merged[name] = incoming_token[name]
+    content = json.dumps(merged, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(content) > max_bytes:
+        raise Refused(f"the refreshed token would exceed {max_bytes} bytes")
+    return content
 
 
 def components(path, absolute):
@@ -309,12 +366,12 @@ def lock_directory(dir_fd):
             time.sleep(0.05)
 
 
-def current_digest(dir_fd, name):
-    """The destination's digest, never following a symlink; "absent" when missing."""
+def current_contents(dir_fd, name, max_bytes):
+    """(digest, bytes) of the destination, never following a symlink; ("absent", None) when missing."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
-        return ABSENT_DIGEST
+        return ABSENT_DIGEST, None
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise Refused(f"destination {name!r} is a symbolic link") from None
@@ -322,9 +379,19 @@ def current_digest(dir_fd, name):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Refused(f"destination {name!r} is not a regular file")
-        return file_digest(fd)
+        digest, chunks, size = hashlib.sha256(), [], 0
+        while True:
+            chunk = os.read(fd, CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+            # Only a file within the bound can be the baseline; keep no more.
+            if size <= max_bytes:
+                chunks.append(chunk)
     finally:
         os.close(fd)
+    return digest.hexdigest(), b"".join(chunks) if size <= max_bytes else None
 
 
 def read_frame_header(stream, max_bytes):
@@ -342,8 +409,8 @@ def read_frame_header(stream, max_bytes):
     return size
 
 
-def copy_frame(stream, fd, size):
-    """Copy one frame body to fd; returns its SHA-256."""
+def copy_frame(stream, fd, size, keep=None):
+    """Copy one frame body to fd; returns its SHA-256. Appends the chunks to `keep` when given."""
     digest = hashlib.sha256()
     remaining = size
     while remaining:
@@ -352,6 +419,8 @@ def copy_frame(stream, fd, size):
             raise Refused("input ended early")
         write_all(fd, chunk)
         digest.update(chunk)
+        if keep is not None:
+            keep.append(chunk)
         remaining -= len(chunk)
     if stream.read(1):
         raise Refused("input has trailing data")
@@ -365,7 +434,7 @@ def write_all(fd, data):
         view = view[written:]
 
 
-def write(root, relpath, max_bytes, mode, parents, force_mode, baseline=None):
+def write(root, relpath, max_bytes, mode, parents, force_mode, baseline=None, oauth_refresh=None):
     stream = sys.stdin.buffer
     size = read_frame_header(stream, max_bytes)
     parts = components(relpath, absolute=False)
@@ -395,13 +464,21 @@ def write(root, relpath, max_bytes, mode, parents, force_mode, baseline=None):
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent_fd)
         created = True
         try:
-            incoming = copy_frame(stream, fd, size)
+            chunks = [] if oauth_refresh is not None else None
+            incoming = copy_frame(stream, fd, size, chunks)
             if baseline is not None:
                 if incoming == baseline:
                     # Nothing was refreshed: leave the host file as it is.
                     return
-                if current_digest(parent_fd, name) != baseline:
+                current, seeded = current_contents(parent_fd, name, max_bytes)
+                if current != baseline:
                     raise HostChanged(name)
+                if oauth_refresh is not None:
+                    # The host file still is the baseline: compare against it.
+                    content = refreshed_token(oauth_refresh, seeded if seeded is not None else b"", b"".join(chunks), max_bytes)
+                    os.ftruncate(fd, 0)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    write_all(fd, content)
             if os.geteuid() == 0:
                 os.fchown(fd, owner.st_uid, owner.st_gid)
             os.fchmod(fd, target_mode)
@@ -433,14 +510,19 @@ def main(argv):
         elif action == "snapshot" and len(argv) == 6:
             snapshot(root, path, max_bytes, argv[5])
         elif action == "write" and len(argv) >= 6:
-            flags = [flag for flag in argv[6:] if not flag.startswith("--if-unchanged=")]
+            valued = ("--if-unchanged=", "--oauth-refresh=")
+            flags = [flag for flag in argv[6:] if not flag.startswith(valued)]
             baselines = [flag.split("=", 1)[1] for flag in argv[6:] if flag.startswith("--if-unchanged=")]
-            if not set(flags) <= {"--parents", "--force-mode"} or len(baselines) > 1:
+            formats = [flag.split("=", 1)[1] for flag in argv[6:] if flag.startswith("--oauth-refresh=")]
+            if not set(flags) <= {"--parents", "--force-mode"} or len(baselines) > 1 or len(formats) > 1:
                 raise ValueError
             baseline = baselines[0] if baselines else None
             if baseline is not None and baseline != ABSENT_DIGEST and not (len(baseline) == 64 and all(c in "0123456789abcdef" for c in baseline)):
                 raise ValueError
-            write(root, path, max_bytes, int(argv[5], 8) & 0o777, "--parents" in flags, "--force-mode" in flags, baseline)
+            oauth_refresh = formats[0] if formats else None
+            if oauth_refresh is not None and (oauth_refresh not in OAUTH_REFRESH_AGENTS or baseline is None):
+                raise ValueError
+            write(root, path, max_bytes, int(argv[5], 8) & 0o777, "--parents" in flags, "--force-mode" in flags, baseline, oauth_refresh)
         else:
             raise ValueError
     except (ValueError, IndexError):
@@ -450,6 +532,8 @@ def main(argv):
         return ABSENT
     except HostChanged:
         return HOST_CHANGED
+    except NotARefresh:
+        return NOT_A_REFRESH
     except Refused as error:
         sys.stderr.write(f"task-file-transfer: refused: {error}\n")
         return REFUSED

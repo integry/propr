@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ANTIGRAVITY_FORMAT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
 
 // Agent entrypoints start as root, run the task as node, and then copy a few
 // task-written files back to host mounts. scripts/task-file-transfer.py is the
@@ -158,6 +159,115 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
 
             // Malformed baselines are usage errors.
             assert.equal(copyIfUnchanged('not-a-digest').writer, 2);
+        });
+    });
+
+    // Antigravity's token: the task can rewrite it too, so only a change that
+    // looks like a genuine OAuth refresh is written (scripts/oauth_refresh_policy.py).
+    describe('--oauth-refresh=antigravity', () => {
+        const cases = refreshCases(ANTIGRAVITY_FORMAT);
+        /** The same moment as the UTC timestamp `iso`, written as wall time at this offset ("+hh:mm", minutes up to 99). */
+        const withOffset = (iso: string, offset: string) => {
+            const minutes = (offset[0] === '-' ? -1 : 1) * (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(4, 6)));
+            return new Date(Date.parse(iso) + minutes * 60_000).toISOString().replace(/Z$/, offset);
+        };
+        // A Go oauth2.Token as agy stores it: token_type is no token field.
+        const seededToken = { ...cases.seeded, token_type: 'Bearer' };
+        function withToken(body: (paths: { runtime: string; host: string; hostToken: string; copyRefresh: () => ReturnType<typeof copy> }) => void): void {
+            withSandbox(dir => {
+                const runtime = path.join(dir, 'runtime');
+                const host = path.join(dir, 'host');
+                fs.mkdirSync(runtime);
+                fs.mkdirSync(host, { mode: 0o700 });
+                const hostToken = path.join(host, 'token');
+                fs.writeFileSync(hostToken, JSON.stringify(seededToken), { mode: 0o640 });
+                const baseline = String(transfer(['digest', host, 'token', '1024']).stdout).trim();
+                body({
+                    runtime, host, hostToken,
+                    copyRefresh: () => copy(runtime, 'token', host, 'token', 4096, '0600', `--if-unchanged=${baseline}`, '--oauth-refresh=antigravity'),
+                });
+            });
+        }
+
+        test('accepts a genuine-looking refresh whose expiry has a valid non-UTC offset', () => {
+            withToken(({ runtime, hostToken, copyRefresh }) => {
+                const refreshed = { ...cases.genuine, expiry: withOffset(String(cases.genuine.expiry), '-23:59') };
+                fs.writeFileSync(path.join(runtime, 'token'), JSON.stringify(refreshed));
+                assert.deepEqual(copyRefresh(), { reader: 0, writer: 0, stderr: '' });
+                assert.deepEqual(JSON.parse(fs.readFileSync(hostToken, 'utf8')), { ...seededToken, ...refreshed });
+            });
+        });
+
+        test('accepts a genuine-looking refresh, merging only the token fields into the host token', () => {
+            withToken(({ runtime, host, hostToken, copyRefresh }) => {
+                fs.writeFileSync(path.join(runtime, 'token'), JSON.stringify({ ...cases.genuine, token_type: 'task-edit', extra: 'task' }));
+                assert.deepEqual(copyRefresh(), { reader: 0, writer: 0, stderr: '' });
+                assert.deepEqual(JSON.parse(fs.readFileSync(hostToken, 'utf8')), { ...seededToken, ...cases.genuine });
+                assert.equal(fs.statSync(hostToken).mode & 0o777, 0o640);
+                assert.deepEqual(fs.readdirSync(host), ['token']);
+            });
+        });
+
+        const refused = [
+            ...cases.refused.map(({ name, entry, rule }) => ({ name, content: JSON.stringify(entry), rule })),
+            { name: 'the refreshed file is not JSON', content: 'token-2', rule: /the refreshed token is not a JSON object/ },
+            { name: 'the refresh token was removed', content: JSON.stringify({ ...cases.genuine, refresh_token: undefined }), rule: /refresh_token was removed/ },
+            // Out-of-range offsets that timedelta would normalize into the genuine expiry
+            // (+00:99 as +01:39), but that Go cannot read back.
+            ...['+00:99', '-00:60', '+24:00'].map(offset => ({
+                name: `the expiry has the invalid RFC 3339 offset ${offset}`,
+                content: JSON.stringify({ ...cases.genuine, expiry: withOffset(String(cases.genuine.expiry), offset) }),
+                rule: /expiry is not a valid RFC 3339 timestamp/,
+            })),
+            // The same genuine instant in spellings Python's int() and RFC 3339
+            // accept but Go's time.Time JSON decoding does not: the expiry is
+            // persisted unnormalized, so a later agy run could not read the login.
+            ...[
+                { spelling: 'a lowercase t separator', edit: (iso: string) => iso.replace('T', 't') },
+                { spelling: 'a lowercase z zone', edit: (iso: string) => iso.replace(/Z$/, 'z') },
+                { spelling: 'lowercase t and z', edit: (iso: string) => iso.replace('T', 't').replace(/Z$/, 'z') },
+                { spelling: 'a lowercase t with a numeric offset', edit: (iso: string) => withOffset(iso, '+02:00').replace('T', 't') },
+                // Arabic-Indic, fullwidth and Devanagari digits in the year, seconds and fraction.
+                { spelling: 'Unicode digits in the year', edit: (iso: string) => iso.replace(/^\d/, digit => String.fromCodePoint(0x660 + Number(digit))) },
+                { spelling: 'Unicode digits in the seconds', edit: (iso: string) => iso.replace(/(\d)\./, (_, digit: string) => `${String.fromCodePoint(0xff10 + Number(digit))}.`) },
+                { spelling: 'Unicode digits in the fraction', edit: (iso: string) => iso.replace(/\.(\d)/, (_, digit: string) => `.${String.fromCodePoint(0x966 + Number(digit))}`) },
+            ].map(({ spelling, edit }) => ({
+                name: `the expiry has ${spelling}`,
+                content: JSON.stringify({ ...cases.genuine, expiry: edit(String(cases.genuine.expiry)) }),
+                rule: /expiry is not a valid RFC 3339 timestamp/,
+            })),
+        ];
+        for (const { name, content, rule } of refused) {
+            test(`refuses a change where ${name}, keeps the host token and warns once (status 5)`, () => {
+                withToken(({ runtime, host, hostToken, copyRefresh }) => {
+                    const before = fs.readFileSync(hostToken);
+                    const inode = fs.statSync(hostToken).ino;
+                    fs.writeFileSync(path.join(runtime, 'token'), content);
+                    const result = copyRefresh();
+                    assert.equal(result.writer, 5, result.stderr);
+                    assert.deepEqual(fs.readFileSync(hostToken), before);
+                    assert.equal(fs.statSync(hostToken).ino, inode, 'not replaced');
+                    assert.deepEqual(fs.readdirSync(host), ['token'], 'no temp file left behind');
+                    const lines = warnings(result.stderr);
+                    assert.equal(lines.length, 1, result.stderr);
+                    assert.match(lines[0], /^Warning: not writing Antigravity OAuth credentials back for Google: /);
+                    assert.match(lines[0], rule);
+                });
+            });
+        }
+
+        test('refuses a first login where the host had no token, and needs --if-unchanged', () => {
+            withSandbox(dir => {
+                fs.mkdirSync(path.join(dir, 'runtime'));
+                fs.mkdirSync(path.join(dir, 'host'));
+                fs.writeFileSync(path.join(dir, 'runtime', 'token'), JSON.stringify(cases.genuine));
+                const absent = copy(path.join(dir, 'runtime'), 'token', path.join(dir, 'host'), 'token', 4096, '0600', '--if-unchanged=absent', '--oauth-refresh=antigravity');
+                assert.equal(absent.writer, 5, absent.stderr);
+                assert.match(absent.stderr, /the host token is not a JSON object/);
+                assert.equal(fs.existsSync(path.join(dir, 'host', 'token')), false);
+                assert.equal(copy(path.join(dir, 'runtime'), 'token', path.join(dir, 'host'), 'token', 4096, '0600', '--oauth-refresh=antigravity').writer, 2);
+                assert.equal(copy(path.join(dir, 'runtime'), 'token', path.join(dir, 'host'), 'token', 4096, '0600', '--if-unchanged=absent', '--oauth-refresh=unknown').writer, 2);
+            });
         });
     });
 

@@ -5,6 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// Realistic OAuth expiries: n hours after a point just ahead of now, so a
+// larger n is a later expiry and every one is in the future.
+const EXPIRY_BASE = Date.now() + 60_000;
+const expiresAt = (n: number): number => EXPIRY_BASE + n * 3_600_000;
+
+
 // ProPR stops task containers (cancel, cost cap, watchdog, deadline) with
 // `docker stop`, and docker --init signals only the entrypoint shell. The
 // OpenCode and Antigravity entrypoints must forward that signal to the agent,
@@ -168,7 +174,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
     // One line: it is embedded in a stub script as a double-quoted argument.
     const credentialTable = 'CREATE TABLE IF NOT EXISTS credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, '
         + 'connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER)';
-    const oauth = (refresh: string) => JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh, access: `access-${refresh}`, expires: 1 });
+    // A later refresh (higher number) expires later, as a real one does.
+    const oauth = (refresh: string) => JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh, access: `access-${refresh}`, expires: expiresAt(Number(refresh.replace(/\D/g, '')) || 1) });
     const sql = (db: string, script: string) => execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.executescript(sys.argv[2])', db, script]);
     const hostValue = (db: string) => execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM credential WHERE id=\'cred-openai\'").fetchone()[0])', db], { encoding: 'utf8' }).trim();
 
@@ -370,7 +377,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
     // A 1.x host store: only auth.json. `opencode auth list` (2.4.2) imports
     // its disposable copy into the disposable database as row `cred-run`.
     const legacyHostAuth = {
-        openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1, accountId: 'acct' },
+        openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: expiresAt(1), accountId: 'acct' },
         openrouter: { type: 'api', key: 'router-key' },
     };
     const writeRuntimeRow = (runtimeDb: string, statement: string, id: string, value: string) =>
@@ -397,7 +404,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
             const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: importAtInit, PROPR_TEST_TASK_EXTRA: refresh }, ready);
             assert.equal(result.code, 0, result.stderr);
             assert.deepEqual(JSON.parse(fs.readFileSync(authJson, 'utf8')), {
-                ...hostAuth, openai: { ...hostAuth.openai, refresh: 'refresh-2', access: 'access-refresh-2' },
+                ...hostAuth, openai: { ...hostAuth.openai, refresh: 'refresh-2', access: 'access-refresh-2', expires: expiresAt(2) },
             });
             assertOneWriteBack(helperLog);
             const calls = ownerCalls(sandbox);
@@ -418,7 +425,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
             // The imported row is unchanged; the task signs in to another account
             // of the same provider, which creates a new row.
             const otherLogin = writeRuntimeRow(runtimeDb, 'INSERT INTO credential VALUES (?, \'openai\', \'Other account\', ?, NULL, NULL, NULL, 2, 2)', 'cred-task',
-                JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh: 'other-refresh', access: 'other-access', expires: 7, accountId: 'other' }));
+                JSON.stringify({ type: 'oauth', methodID: 'oauth', refresh: 'other-refresh', access: 'other-access', expires: expiresAt(7), accountId: 'other' }));
             const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: importAtInit, PROPR_TEST_TASK_EXTRA: otherLogin }, ready);
             assert.equal(result.code, 0, result.stderr);
             assert.equal(fs.readFileSync(authJson, 'utf8'), before, 'the host login is kept byte for byte');
@@ -477,7 +484,7 @@ describe('opencode-entrypoint.sh stop handling', () => {
     // authoritative credential table has not replaced what `opencode auth
     // list` imported from a leftover legacy auth.json (OpenCode 2 logout
     // leaves it behind), so the task must not start with those credentials.
-    const staleAuth = { openai: { type: 'oauth', refresh: 'logged-out', access: 'access-logged-out', expires: 1 } };
+    const staleAuth = { openai: { type: 'oauth', refresh: 'logged-out', access: 'access-logged-out', expires: expiresAt(1) } };
     function staleLegacyAuth(sandbox: Sandbox, source: string, runtimeData: string) {
         const authJson = path.join(source, 'auth.json');
         fs.writeFileSync(authJson, JSON.stringify(staleAuth), { mode: 0o600 });
@@ -562,8 +569,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
             await withOpenCode(async ({ entrypoint, env, hostDb, ready, runtimeData, source, sandbox }) => {
                 fs.rmSync(hostDb);
                 const authJson = path.join(source, 'auth.json');
-                const imported = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: 1 } };
-                const hostLogin = JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'access-host-login', expires: 5 } });
+                const imported = { openai: { type: 'oauth', refresh: 'refresh-1', access: 'access-refresh-1', expires: expiresAt(1) } };
+                const hostLogin = JSON.stringify({ openai: { type: 'oauth', refresh: 'host-login', access: 'access-host-login', expires: expiresAt(5) } });
                 fs.writeFileSync(authJson, JSON.stringify(imported), { mode: 0o600 });
                 const runtimeDb = path.join(runtimeData, 'opencode.db');
                 // `opencode auth list` imports the disposable auth.json copy into
@@ -622,6 +629,14 @@ describe('opencode-entrypoint.sh stop handling', () => {
 
 describe('antigravity-entrypoint.sh stop handling', () => {
     const tokenPath = path.join('antigravity-cli', 'antigravity-oauth-token');
+    // agy's token file: a Go oauth2.Token. A refresh brings a new access token
+    // and a later expiry; the host login made during startup expires earlier.
+    const agyToken = (access: string, hours: number) => JSON.stringify({
+        access_token: `ya29.${access}`, token_type: 'Bearer', refresh_token: '1//refresh-token', expiry: new Date(expiresAt(hours)).toISOString(),
+    });
+    const AGY_TOKEN_1 = agyToken('access-1', 1);
+    const AGY_HOST_LOGIN = agyToken('host-login', 1.5);
+    const AGY_TOKEN_2 = agyToken('access-2', 2);
 
     type AntigravityContext = { entrypoint: string; env: NodeJS.ProcessEnv; hostToken: string; ready: string; plantedLog: string; sandbox: Sandbox };
     async function withAntigravity(body: (ctx: AntigravityContext) => Promise<void>, options: { foreignOwner?: number; postTask?: (sandbox: Sandbox, hostToken: string) => string } = {}): Promise<void> {
@@ -631,14 +646,14 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             const source = path.join(sandbox.dir, 'host', '.gemini');
             const hostToken = path.join(source, tokenPath);
             fs.mkdirSync(path.dirname(hostToken), { recursive: true });
-            fs.writeFileSync(hostToken, 'token-1', { mode: 0o600 });
+            fs.writeFileSync(hostToken, AGY_TOKEN_1, { mode: 0o600 });
             const ready = path.join(sandbox.dir, 'task.pid');
             // agy refreshes its Google token in the disposable HOME, plants
             // programs named like the post-task commands, then keeps working.
             sandbox.stub('fake-agy', [
                 'cat >/dev/null',
                 `if [ -n "\${PROPR_TEST_IMPORTED:-}" ]; then /bin/cp "$HOME/.gemini/${tokenPath}" "$PROPR_TEST_IMPORTED"; fi`,
-                `printf token-2 > "$HOME/.gemini/${tokenPath}"`,
+                `printf '%s' '${AGY_TOKEN_2}' > "$HOME/.gemini/${tokenPath}"`,
                 'if [ -n "${PROPR_TEST_TASK_EXTRA:-}" ]; then eval "$PROPR_TEST_TASK_EXTRA"; fi',
                 `/bin/bash ${JSON.stringify(planter)}`,
                 'if [ -n "${PROPR_TEST_HANG:-}" ]; then echo $$ > "$PROPR_TEST_HANG"; exec /bin/sleep 60; fi',
@@ -675,7 +690,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
         await withAntigravity(async ({ entrypoint, env, hostToken, ready, plantedLog }) => {
             const result = await runEntrypoint(entrypoint, command, { ...env, PROPR_TEST_EXIT: '3' }, ready);
             assert.equal(result.code, 3, result.stderr);
-            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_2);
             assert.equal(fs.statSync(hostToken).mode & 0o777, 0o600);
             assert.doesNotMatch(result.stderr, /Warning: could not/);
             assert.deepEqual(plantedRuns(plantedLog), [], 'post-task steps ran programs the task planted on PATH');
@@ -688,7 +703,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             await withAntigravity(async ({ entrypoint, env, hostToken, ready, plantedLog }) => {
                 const result = await runEntrypoint(entrypoint, command, { ...env, PROPR_TEST_HANG: ready }, ready, signal);
                 assertStopped(result, signal);
-                assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+                assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_2);
                 assert.equal(fs.statSync(hostToken).mode & 0o777, 0o600);
                 assert.deepEqual(plantedRuns(plantedLog), []);
             });
@@ -716,7 +731,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
                 ].join('; '),
             }, ready);
             assert.equal(result.code, 0, result.stderr);
-            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-1', 'the host keeps its token');
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_1, 'the host keeps its token');
             assert.match(result.stderr, /Warning: could not sync refreshed Antigravity state file antigravity-cli\/antigravity-oauth-token/);
             assert.equal(fs.lstatSync(transcript).isFile(), true, 'the planted link is replaced');
             assert.equal(fs.readFileSync(transcript, 'utf8'), '{"step":1}\n');
@@ -733,7 +748,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
             await withAntigravity(async ({ entrypoint, env, hostToken, ready, plantedLog, sandbox }) => {
                 const result = await runEntrypoint(entrypoint, command, signal ? { ...env, PROPR_TEST_HANG: ready } : env, ready, signal);
                 if (signal) assertStopped(result, signal); else assert.equal(result.code, 0, result.stderr);
-                assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+                assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_2);
                 const calls = ownerCalls(sandbox);
                 const tokenCalls = calls.filter(call => String(call[1]).startsWith('antigravity-oauth-token'));
                 assert.deepEqual(tokenCalls.filter(call => call[0] !== 'replace').map(call => [call[0], call.slice(2)]), [['fchown', [FOREIGN_ID, FOREIGN_ID]]],
@@ -753,10 +768,10 @@ describe('antigravity-entrypoint.sh stop handling', () => {
     test('a host login during the run wins over the refreshed token', async () => {
         await withAntigravity(async ({ entrypoint, env, hostToken, ready }) => {
             const result = await runEntrypoint(entrypoint, command, {
-                ...env, PROPR_TEST_TASK_EXTRA: `printf host-login > ${JSON.stringify(hostToken)}`,
+                ...env, PROPR_TEST_TASK_EXTRA: `printf '%s' '${AGY_HOST_LOGIN}' > ${JSON.stringify(hostToken)}`,
             }, ready);
             assert.equal(result.code, 0, result.stderr);
-            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'host-login');
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_HOST_LOGIN);
             assert.match(result.stderr, /Antigravity host token changed during the run/);
             assert.deepEqual(fs.readdirSync(path.dirname(hostToken)).filter(name => name.includes('propr-tmp')), []);
         });
@@ -766,11 +781,28 @@ describe('antigravity-entrypoint.sh stop handling', () => {
         await withAntigravity(async ({ entrypoint, env, hostToken, ready }) => {
             const before = fs.statSync(hostToken);
             const result = await runEntrypoint(entrypoint, command, {
-                ...env, PROPR_TEST_TASK_EXTRA: `printf token-1 > "$HOME/.gemini/${tokenPath}"`,
+                ...env, PROPR_TEST_TASK_EXTRA: `printf '%s' '${AGY_TOKEN_1}' > "$HOME/.gemini/${tokenPath}"`,
             }, ready);
             assert.equal(result.code, 0, result.stderr);
-            assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-1');
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_1);
             assert.equal(fs.statSync(hostToken).ino, before.ino, 'not replaced');
+        });
+    });
+
+    test('a token change that is no genuine refresh keeps the host token, with one warning naming the rule', async () => {
+        await withAntigravity(async ({ entrypoint, env, hostToken, ready, plantedLog }) => {
+            const before = fs.statSync(hostToken);
+            // The task swaps in another refresh token but keeps the access token.
+            const forged = JSON.stringify({ ...JSON.parse(AGY_TOKEN_1), refresh_token: '1//another-account' });
+            const result = await runEntrypoint(entrypoint, command, {
+                ...env, PROPR_TEST_TASK_EXTRA: `printf '%s' '${forged}' > "$HOME/.gemini/${tokenPath}"`,
+            }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_1);
+            assert.equal(fs.statSync(hostToken).ino, before.ino, 'not replaced');
+            assert.deepEqual(result.stderr.split('\n').filter(line => line.startsWith('Warning:') && !line.includes('Running as UID')),
+                ['Warning: not writing Antigravity OAuth credentials back for Google: access_token did not change, so the change does not look like a token refresh. The host keeps its previous login.']);
+            assert.deepEqual(plantedRuns(plantedLog), []);
         });
     });
 
@@ -784,15 +816,15 @@ describe('antigravity-entrypoint.sh stop handling', () => {
                 assert.equal(result.code, 0, result.stderr);
                 if (when === 'before') {
                     // agy refreshed the new login it was given: the refresh is kept.
-                    assert.equal(fs.readFileSync(imported, 'utf8'), 'host-login');
-                    assert.equal(fs.readFileSync(hostToken, 'utf8'), 'token-2');
+                    assert.equal(fs.readFileSync(imported, 'utf8'), AGY_HOST_LOGIN);
+                    assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_TOKEN_2);
                 } else {
                     // agy refreshed the older login: the newer host login wins.
-                    assert.equal(fs.readFileSync(imported, 'utf8'), 'token-1');
-                    assert.equal(fs.readFileSync(hostToken, 'utf8'), 'host-login');
+                    assert.equal(fs.readFileSync(imported, 'utf8'), AGY_TOKEN_1);
+                    assert.equal(fs.readFileSync(hostToken, 'utf8'), AGY_HOST_LOGIN);
                     assert.match(result.stderr, /Antigravity host token changed during the run/);
                 }
-            }, { postTask: (sandbox, hostToken) => installHostLoginPostTask(sandbox, tokenPath, hostToken, 'host-login', when) });
+            }, { postTask: (sandbox, hostToken) => installHostLoginPostTask(sandbox, tokenPath, hostToken, AGY_HOST_LOGIN, when) });
         });
     }
 });

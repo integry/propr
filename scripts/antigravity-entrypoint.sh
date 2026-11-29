@@ -342,7 +342,10 @@ run_supervised_task() {
 # the file through a temporary file in the same directory that carries the
 # original owner, group and mode; nothing on the host is chowned recursively.
 # The token is written only while the host file still matches the baseline
-# taken before the run, so a host login during the run wins.
+# taken before the run, so a host login during the run wins, and only when the
+# change looks like a genuine OAuth refresh (new access_token, later expiry,
+# refresh_token kept or rotated; see oauth_refresh_policy.py). Then only those
+# token fields are merged into the host token.
 antigravity_transcript_max_bytes=268435456
 write_back_antigravity_state() {
     local relative_path status
@@ -354,13 +357,16 @@ write_back_antigravity_state() {
                 if [ -z "$antigravity_token_baseline" ]; then
                     continue
                 fi
-                compare=("--if-unchanged=$antigravity_token_baseline")
+                compare=("--if-unchanged=$antigravity_token_baseline" --oauth-refresh=antigravity)
             fi
             status=0
             propr_copy_task_file_back "$antigravity_config_dir" "$relative_path" \
                 "$antigravity_source_config" "$relative_path" "$antigravity_state_max_bytes" 0600 --parents "${compare[@]}" || status=$?
             if [ "$status" = "4" ]; then
                 echo "Antigravity host token changed during the run (a new login on the host); keeping the host token" >&2
+            elif [ "$status" = "5" ]; then
+                # The writer already warned with the failed rule.
+                :
             elif [ "$status" != "0" ] && [ "$status" != "3" ]; then
                 echo "Warning: could not sync refreshed Antigravity state file $relative_path" >&2
             fi
