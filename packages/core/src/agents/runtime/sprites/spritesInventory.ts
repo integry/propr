@@ -24,11 +24,14 @@ const dispatchMs = localLeaseMs - createRequestMs;
 const recoverySeconds = Math.ceil(localLeaseMs / 1000) + 1;
 const redisSeconds = "tonumber(redis.call('TIME')[1])";
 const sizeMatches = "tonumber(redis.call('HGET', meta, 'size')) == redis.call('HLEN', runners)";
+const restoreMarker = `
+local marker = redis.call('GET', deployment)
+if marker and marker ~= expectedMarker then return redis.error_reply('Conflicting Sprite marker') end
+if not marker then redis.call('SETNX', deployment, expectedMarker) end`;
 const beginSnapshot = `
-local meta, runners = KEYS[1], KEYS[2]
-local marker = redis.call('GET', KEYS[3])
-if marker and marker ~= ARGV[3] then return redis.error_reply('Conflicting Sprite marker') end
-redis.call('SETNX', KEYS[3], ARGV[3])
+local meta, runners, deployment = KEYS[1], KEYS[2], KEYS[3]
+local expectedMarker = ARGV[3]
+${restoreMarker}
 local generation = redis.call('HGET', meta, 'generation')
 if generation and (redis.call('HEXISTS', meta, 'firstInstall') == 1 or ${sizeMatches}) then return {generation, ${redisSeconds}} end
 local now = ${redisSeconds}
@@ -76,7 +79,9 @@ redis.call('HSETNX', meta, 'cap', ARGV[3])
 return 1`;
 
 const reserve = `
-local meta, runners, lease, waiting = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local meta, runners, lease, waiting, deployment = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local expectedMarker = ARGV[4]
+${restoreMarker}
 local size = tonumber(redis.call('HGET', meta, 'size'))
 local cap = tonumber(redis.call('HGET', meta, 'cap'))
 if not size or not cap then return -1 end
@@ -87,7 +92,7 @@ if redis.call('GET', lease) == ARGV[2] then
     redis.call('HSET', runners, ARGV[1], 'provisioning')
     return 1
 end
-local speculative = ARGV[4] == '1'
+local speculative = ARGV[5] == '1'
 if speculative and redis.call('EXISTS', waiting) == 1 then return 0 end
 if size >= cap then
     if not speculative then redis.call('SET', waiting, ARGV[2], 'PX', 10000) end
@@ -144,7 +149,7 @@ export function spriteGone(error: unknown) {
     return (error as { statusCode?: number })?.statusCode === 404;
 }
 
-async function deploymentMarker(redis: SpritePoolRedis, env: NodeJS.ProcessEnv, key: string) {
+async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env: NodeJS.ProcessEnv, key: string) {
     const digest = createHash('sha256').update(key).digest('hex').slice(0, 16);
     const dir = env.DATA_DIR || path.join(process.cwd(), 'data');
     const file = path.join(dir, 'sprites-deployment-' + digest);
@@ -154,16 +159,26 @@ async function deploymentMarker(redis: SpritePoolRedis, env: NodeJS.ProcessEnv, 
     let saved: string | undefined;
     try { saved = readFileSync(file, 'utf8').trim(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const candidate = saved ?? (env.PROPR_INSTANCE_ID?.trim() ? digest : randomUUID().replaceAll('-', '').slice(0, 16));
-    if (!/^[0-9a-f]{16}$/.test(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     const markerKey = key + ':deployment';
+    const instanceMarker = env.PROPR_INSTANCE_ID?.trim() ? digest : undefined;
+    const existing = saved || instanceMarker ? null : await redis.get(markerKey);
+    const randomInstall = saved === undefined && instanceMarker === undefined && existing === null;
+    const candidate = saved ?? instanceMarker ?? existing ?? randomUUID().replaceAll('-', '').slice(0, 16);
+    if (!/^[0-9a-f]{16}$/.test(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
+    // A worker without a durable marker must not claim an organization with an
+    // unrecognized deployment. A concurrent heartbeat may still restore its marker.
+    const hasUnknownSprites = randomInstall && (await provider.listAllSprites('propr-'))
+        .some(sprite => /^propr-[0-9a-f]{16}-/.test(sprite.name));
+    // A stable marker may have in-flight creates even when the provider listing is empty.
+    const firstInstallGeneration = randomInstall ? observed ?? '' : '';
     const marker = await redis.eval(`
-        if redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
+        if ARGV[3] == '0' and redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
             and redis.call('HLEN', KEYS[1]) == 1 then
             redis.call('HSET', KEYS[1], 'firstInstall', 1)
         end
         return redis.call('GET', KEYS[2])
-    `, 2, key, markerKey, candidate, saved ? '' : observed ?? '');
+    `, 2, key, markerKey, candidate, firstInstallGeneration, hasUnknownSprites ? '1' : '0');
+    if (!marker && hasUnknownSprites) throw new Error('Cannot initialize a Sprite deployment marker while Sprites with an unknown marker exist');
     if (typeof marker !== 'string' || !/^[0-9a-f]{16}$/.test(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
     if (saved) return saved;
     if (createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
@@ -207,7 +222,7 @@ export class SpriteInventory {
         try {
             // Stable across worker restarts and token rotation, unique even for two installs in one Fly org.
             const key = spritePoolKey(env.PROPR_INSTANCE_ID);
-            const marker = await deploymentMarker(redis, env, key);
+            const marker = await deploymentMarker(redis, provider, env, key);
             const config = { key, cap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
             await redis.hset(key, 'cap', cap);
@@ -229,6 +244,7 @@ export class SpriteInventory {
             }, ms).unref());
         };
         every(5000, async () => {
+            await this.redis.set(this.config.key + ':deployment', this.config.marker, 'NX');
             await Promise.all([...this.owned.keys()].map(name => this.change(name, 'renew')));
         });
         every(5000, async () => {
@@ -255,8 +271,9 @@ export class SpriteInventory {
     private get runners() { return this.config.key + ':runners'; }
 
     private admission(name: string, speculative: boolean) {
-        return this.redis.eval(reserve, 4, this.config.key, this.runners, this.lease(name), this.config.key + ':waiting',
-            name, this.owner, leaseMs, speculative ? '1' : '0');
+        const { key, marker } = this.config;
+        return this.redis.eval(reserve, 5, key, this.runners, this.lease(name), key + ':waiting', key + ':deployment',
+            name, this.owner, leaseMs, marker, speculative ? '1' : '0');
     }
 
     private async snapshot() {
