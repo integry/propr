@@ -140,4 +140,18 @@ describe('runSingleReview budgeting', () => {
         assert.ok((budgetLog.estimatedTokens as number) <= 60000);
         assert.ok((renderCalls[0].budgetOmittedFiles as string[]).length > 0);
     });
+
+    test('logs why an unpublishable review was rejected, with the task ID', async () => {
+        const logs: Array<Record<string, unknown>> = [];
+        const ctx = createContext({ claude: { type: 'claude' } }, new Map(), logs);
+
+        await runSingleReview({ agentAlias: 'claude', model: 'claude-opus-5-5', label: 'Opus' }, ctx as never);
+
+        const rejectionLog = logs.find(entry => 'reviewRejection' in entry);
+        assert.ok(rejectionLog, 'the rejection is logged');
+        assert.equal(rejectionLog.taskId, 'task-1');
+        assert.equal(rejectionLog.pullRequestNumber, 7);
+        assert.deepEqual(Object.keys(rejectionLog.reviewRejection as object).sort(), ['rule', 'section']);
+        assert.equal((rejectionLog.reviewRejection as { section: string }).section, 'review');
+    });
 });
