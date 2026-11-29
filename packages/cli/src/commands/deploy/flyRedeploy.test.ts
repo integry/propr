@@ -187,10 +187,45 @@ test("a failed Machine deploy leaves hosted enrollment reusable on retry", async
   assert.equal(env.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
 });
 
-test("a retained hosted URL cannot identify an own App's installation for device sign-in", async () => {
+test("retained own App configuration blocks device sign-in for supplied and retained relay URLs", async () => {
+  const app = flyApp();
+  const first = await deploy(app, TUNNEL_FLAGS, OWN_APP_ENV, "gh");
+  assert.equal(first.PROPR_WEB_AUTH_MODE, "connect");
+  assert.equal(first.GH_AUTH_MODE, "app");
+  assert.equal(first.PROPR_GH_RELAY_TOKEN, "shared-relay-token");
+  assert.equal(first.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
+
+  const ensureApp = app.target.ensureApp;
+  app.target.ensureApp = async () => assert.fail("unsafe redeploy reached app provisioning");
+  const hostedUrl = { PROPR_GH_RELAY_URL: DEFAULT_PROPR_GH_RELAY_URL };
+  await assert.rejects(deploy(app, {}, { ...hostedUrl, GH_AUTH_MODE: "app" }), /GH_AUTH_MODE=app disables GitHub device sign-in/);
+  const invalidConfigs: Array<Record<string, string>> = [
+    {},
+    hostedUrl,
+    { ...hostedUrl, GH_AUTH_MODE: "relay" },
+    { ...hostedUrl, GH_INSTALLATION_ID: first.GH_INSTALLATION_ID },
+    { ...hostedUrl, GH_APP_ID: first.GH_APP_ID },
+    { PROPR_GH_RELAY_URL: "https://relay.example.com/v1", PROPR_GH_DEVICE_CLIENT_ID: "Iv23custom" },
+  ];
+  for (const envFile of invalidConfigs) {
+    await assert.rejects(deploy(app, {}, envFile), /GH_INSTALLATION_ID may belong to your own GitHub App/);
+  }
+
+  app.target.ensureApp = ensureApp;
+  const switched = await deploy(app, {}, { ...hostedUrl, GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: "9001" });
+  assert.equal(switched.PROPR_WEB_AUTH_MODE, undefined);
+  assert.equal(switched.GH_AUTH_MODE, "relay");
+  assert.equal(switched.GH_INSTALLATION_ID, "9001");
+  assert.equal(switched.PROPR_GH_RELAY_TOKEN, first.PROPR_GH_RELAY_TOKEN);
+});
+
+test("relay enrollment replaces the retained own App mode and installation for device sign-in", async () => {
   const app = flyApp();
   await deploy(app, TUNNEL_FLAGS, OWN_APP_ENV, "gh");
-  await assert.rejects(deploy(app, {}, {}), /retained GH_INSTALLATION_ID may belong to your own GitHub App/);
+  const switched = await deploy(app, { relay: true }, { GH_AUTH_MODE: "app" }, "gh");
+  assert.equal(switched.PROPR_WEB_AUTH_MODE, undefined);
+  assert.equal(switched.GH_AUTH_MODE, "relay");
+  assert.equal(switched.GH_INSTALLATION_ID, "9001");
 });
 
 test("an operator relay URL takes precedence over the retained hosted URL", async () => {

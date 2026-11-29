@@ -102,6 +102,30 @@ test("dry run maps a retained hosted relay URL without a local device client ID"
   );
 });
 
+test("dry run refuses device sign-in when an operator relay URL and own App are retained", async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-app-dry-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => dir);
+  const envFile = join(dir, ".env");
+  writeFileSync(envFile, "PROPR_ADMIN_USERS=octocat\nPROPR_GH_DEVICE_CLIENT_ID=Iv23custom\n");
+  const names = ["PROPR_GH_RELAY_TOKEN", "PROPR_GH_RELAY_URL", "GH_AUTH_MODE", "GH_APP_ID", "GH_INSTALLATION_ID", FLY_GH_PRIVATE_KEY_SECRET];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    return new URL(url).pathname.endsWith("/secrets")
+      ? Response.json({ secrets: names.map((name) => ({ name })) })
+      : Response.json({});
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+
+  await assert.rejects(
+    runDeployFly({ app: "my-propr", backend: "api", token: "test-token", envFile, out: dir, dryRun: true }),
+    /GH_INSTALLATION_ID may belong to your own GitHub App/,
+  );
+  assert.doesNotMatch(lines.join("\n"), /Sign-in:/);
+  assert.throws(() => readFileSync(join(dir, "propr-machine.json")), { code: "ENOENT" });
+});
+
 test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents, always on", () => {
   const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
   assert.equal(plan.org, "personal");

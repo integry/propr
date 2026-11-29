@@ -60,19 +60,6 @@ export function flyWantsDeviceSignIn(plan: FlyDeployPlan, secrets: Readonly<Reco
   return !parseTruthyEnvValue(secrets.PROPR_DEMO_MODE) && !plan.tunnel && !hasOAuthClient(secrets);
 }
 
-/**
- * Whether the Machine's GH_INSTALLATION_ID will be the own GitHub App's
- * installation (the API's device sign-in checks users against it). An
- * enrollment that hands API auth to the relay replaces it with the shared
- * App's; otherwise an ID next to GH_APP_ID is the own App's unless the stack
- * pins relay mode, the rule planFlyRelay applies (sharedAppInstallation).
- */
-function installationIsOwnApp(secrets: Readonly<Record<string, string>>, relay: FlyRelayOutcome): boolean {
-  if (relay.kind === "enroll") return relay.keepOwnApp === true;
-  return Boolean(secrets.GH_APP_ID?.trim() && secrets.GH_INSTALLATION_ID?.trim())
-    && (secrets.GH_AUTH_MODE ?? "").trim().toLowerCase() !== "relay";
-}
-
 /** Same normalization as the API's hosted-relay check (origin + path, no trailing slash). */
 function normalizedRelayUrl(value: string): string | undefined {
   try {
@@ -114,24 +101,7 @@ export function planFlyBrowserAuth(
   const relayUrl = suppliedUrl ?? (retainedHostedUrl ? DEFAULT_PROPR_GH_RELAY_URL : undefined);
   const hasRelayUrl = relayUrl === undefined ? retainedUrlSecret !== undefined : Boolean(relayUrl);
   const knownHostedRelay = relayUrl !== undefined && normalizedRelayUrl(relayUrl) === normalizedRelayUrl(DEFAULT_PROPR_GH_RELAY_URL);
-  if (relayToken && installationIsOwnApp(secrets, relay)) {
-    throw new Error(
-      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: browsers would sign in with GitHub device flow through the relay's GitHub App, but GH_INSTALLATION_ID (${secrets.GH_INSTALLATION_ID?.trim()}) is the installation of your own GitHub App (GH_APP_ID), so every user would be refused as having no access to the relay App's installation. `
-        + "Pass --relay to hand GitHub API calls to the relay App (the deploy enrolls a relay token and writes that App's installation id), "
-        + "pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
-        + `or add your own App's client id and secret (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET, callback URL ${flyOAuthCallbackUrl(plan)}) to the stack .env.`,
-    );
-  }
-  // A hosted URL identifies the relay, but cannot identify the installation
-  // when an own App's credentials also survived an earlier deploy.
-  if (relayToken && retainedHostedUrl && existingSecretNames?.has("GH_APP_ID")
-    && existingSecretNames.has("GH_INSTALLATION_ID")
-    && !((secrets.GH_AUTH_MODE ?? "").trim().toLowerCase() === "relay" && secrets.GH_INSTALLATION_ID?.trim())) {
-    throw new Error(
-      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: the retained GH_INSTALLATION_ID may belong to your own GitHub App. `
-        + "Set GH_AUTH_MODE=relay and GH_INSTALLATION_ID to the hosted relay App's installation in the stack .env, or use GitHub OAuth or ProPR Connect for browser sign-in.",
-    );
-  }
+  if (relayToken) validateDeviceInstallation(plan, secrets, relay, existingSecretNames);
   let relayHint: string;
   if (relayToken && hasRelayUrl) {
     if (knownHostedRelay || isConfiguredValue(secrets.PROPR_GH_DEVICE_CLIENT_ID)) return "device";
@@ -147,6 +117,43 @@ export function planFlyBrowserAuth(
       + "You can also pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
       + `or add the client id and secret of a GitHub App or OAuth App whose callback URL is ${flyOAuthCallbackUrl(plan)} to the stack .env.`,
   );
+}
+
+function validateDeviceInstallation(
+  plan: FlyDeployPlan,
+  secrets: Readonly<Record<string, string>>,
+  relay: FlyRelayOutcome,
+  existingSecretNames?: ReadonlySet<string>,
+): void {
+  // A successful relay enrollment that takes over API auth writes both the
+  // relay mode and its installation ID, even over explicitly supplied values.
+  if (relay.kind === "enroll" && !relay.keepOwnApp) return;
+
+  const authMode = secrets.GH_AUTH_MODE?.trim().toLowerCase();
+  const appId = secrets.GH_APP_ID?.trim();
+  const installationId = secrets.GH_INSTALLATION_ID?.trim();
+  if (relay.kind === "enroll" || (appId && installationId && authMode !== "relay")) {
+    throw new Error(
+      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: browsers would sign in with GitHub device flow through the relay's GitHub App, but GH_INSTALLATION_ID (${installationId}) is the installation of your own GitHub App (GH_APP_ID), so every user would be refused as having no access to the relay App's installation. `
+        + "Pass --relay to hand GitHub API calls to the relay App (the deploy enrolls a relay token and writes that App's installation id), "
+        + "pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
+        + `or add your own App's client id and secret (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET, callback URL ${flyOAuthCallbackUrl(plan)}) to the stack .env.`,
+    );
+  }
+
+  // The URL establishes the relay endpoint. Installation ownership needs its
+  // own evidence when App settings can carry over from an earlier deploy.
+  const mayHoldOwnAppInstallation = (appId || existingSecretNames?.has("GH_APP_ID"))
+    && (installationId || existingSecretNames?.has("GH_INSTALLATION_ID"));
+  if (authMode === "app" || (mayHoldOwnAppInstallation && !(authMode === "relay" && installationId))) {
+    const reason = authMode === "app"
+      ? "GH_AUTH_MODE=app disables GitHub device sign-in."
+      : "GH_INSTALLATION_ID may belong to your own GitHub App.";
+    throw new Error(
+      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: ${reason} `
+        + "Pass --relay to enroll a relay token and write its installation ID, or set GH_AUTH_MODE=relay and GH_INSTALLATION_ID to the relay App's installation in the stack .env. You can also use GitHub OAuth or ProPR Connect for browser sign-in.",
+    );
+  }
 }
 
 /** One summary line naming how browsers sign in. */
