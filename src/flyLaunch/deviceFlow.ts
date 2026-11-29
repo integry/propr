@@ -1,26 +1,19 @@
 /**
  * GitHub's device flow against the shared ProPR App (#3827 follow-up), used
- * by the wizard's ProPR App path to get the one-time GitHub user token that
- * relay enrollment needs, instead of a pasted token.
+ * for relay enrollment and administrator sign-in in the Fly wizard.
  *
  * Needs only the App's public client ID: no client secret, no callback URL,
  * so it works on `https://<app>.fly.dev` and any other host. The user token
- * it returns is handed straight to enrollment and dropped; it is never
+ * it returns is used for enrollment or identity verification and dropped; it is never
  * written to the volume, logged or rendered. The device code and user code
  * are never logged either; the user code is rendered only to the claimant.
  *
  * Device Flow must be enabled on the App. Until it is, GitHub answers
  * `device_flow_disabled` and the wizard falls back to a pasted token
  * (DeviceFlowDisabledError).
- *
- * TODO(#3867): #3867 ships the shared client ID next to
- * DEFAULT_PROPR_GH_RELAY_URL in @propr/shared and a device-flow helper of its
- * own. Whichever merges second should switch this module to those.
  */
 import { GithubSetupError } from './githubSetup.js';
 
-/** The shared ProPR App's (`propr-dev`) public client ID. PROPR_GH_DEVICE_CLIENT_ID overrides it. */
-export const PROPR_APP_CLIENT_ID = 'Iv23liTCmmSNYyD0NtZA';
 export const DEVICE_CODE_URL = 'https://github.com/login/device/code';
 export const DEVICE_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 export const DEVICE_VERIFICATION_URL = 'https://github.com/login/device';
@@ -87,7 +80,7 @@ const safeCode = (value: unknown, max: number): value is string => typeof value 
 export async function requestDeviceCode(clientId: string, fetcher: Fetcher = fetch): Promise<DeviceCode> {
     const { status, json } = await postForm(fetcher, DEVICE_CODE_URL, { client_id: clientId });
     if (json.error === 'device_flow_disabled') throw new DeviceFlowDisabledError();
-    if (json.error) throw new GithubSetupError('GitHub did not start the device sign-in. Try again, or paste a token instead.', status);
+    if (json.error) throw new GithubSetupError('GitHub did not start the device sign-in. Try again.', status);
     if (!safeCode(json.device_code, 1024) || !safeCode(json.user_code, 128)) throw new GithubSetupError('GitHub returned an unexpected device code. Try again.');
     // Only GitHub's own page is offered to the user, whatever the answer says.
     if (json.verification_uri !== DEVICE_VERIFICATION_URL) throw new GithubSetupError('GitHub returned an unexpected verification page. Try again.');
@@ -108,7 +101,7 @@ export async function pollDeviceToken(clientId: string, deviceCode: string, curr
         case 'authorization_pending': return { kind: 'pending' };
         case 'slow_down': return { kind: 'slow_down', interval: bounded(json.interval, currentInterval + 5, currentInterval + 5, MAX_INTERVAL_SECONDS) };
         case 'expired_token': throw new GithubSetupError('The GitHub code expired before it was entered. Start again for a new code.');
-        case 'access_denied': throw new GithubSetupError('The sign-in was cancelled on GitHub. Start again to connect this instance.');
+        case 'access_denied': throw new GithubSetupError('The sign-in was cancelled on GitHub. Start again to continue.');
         case 'device_flow_disabled': throw new DeviceFlowDisabledError();
         default: throw new GithubSetupError('GitHub did not finish the device sign-in. Start again.', status);
     }

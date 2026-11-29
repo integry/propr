@@ -13,9 +13,7 @@
  *   claim → GitHub, one of
  *     - the ProPR App (default, connectSetup.ts): install the shared App,
  *       sign in with GitHub's device flow (connectRoutes.ts; a pasted
- *       token while the App does not enable it) to enroll a relay token →
- *       register the sign-in OAuth App (TODO(#3867): dropped for #3867's
- *       `device` browser sign-in mode, by whichever of the two merges second);
+ *       token while the App does not enable it) to enroll a relay token;
  *     - your own App (advanced): manifest flow → install;
  *   → administrator sign-in → agent runtime → finish (idle shutdown opt-in;
  *   on the ProPR App path it registers the /wake URL with Connect).
@@ -38,9 +36,7 @@ import {
     adminRedirectUri, convertManifestCode, GithubSetupError, githubAppInstallUrl, githubAppRegistrationUrl, githubOAuthAuthorizeUrl,
     launchGithubAppManifest, signInAdministrator, storeManifestCredentials, verifyInstallation, SETUP_PATHS,
 } from './githubSetup.js';
-import {
-    DEFAULT_PROPR_GH_RELAY_URL, OAUTH_CALLBACK_PATH, parseSignInClient, registerWakeTarget, storeSignInClient,
-} from './connectSetup.js';
+import { DEFAULT_PROPR_GH_RELAY_URL, registerWakeTarget } from './connectSetup.js';
 import { createConnectRoutes } from './connectRoutes.js';
 import { countAppMachines, RUNTIME_ENV_KEYS, spritesNamePrefix, validateRuntimeChoice, type RuntimeValidators } from './runtimeValidation.js';
 import type { InstanceInfo } from './setupLayout.js';
@@ -48,7 +44,7 @@ import { readCookie, readForm, sendSetupAsset } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
     adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
-    signInAppPage, startingPage, type RuntimeFormValues, type SetupStep,
+    startingPage, type RuntimeFormValues, type SetupStep,
 } from './setupPages.js';
 
 export { currentSetupStep, githubPath };
@@ -70,10 +66,10 @@ export interface SetupWizardOptions {
     /** The ProPR Connect relay (PROPR_GH_RELAY_URL); the hosted one by default. */
     relayUrl?: string;
     /**
-     * The GitHub App client ID for the device sign-in that enrolls the relay
-     * token (PROPR_GH_DEVICE_CLIENT_ID). The shared ProPR App's by default,
+     * The GitHub App client ID for enrollment and administrator device sign-in
+     * (PROPR_GH_DEVICE_CLIENT_ID). The shared ProPR App's by default,
      * but only with the hosted relay: another relay's App is unknown, so it
-     * gets the pasted token unless this is set.
+     * needs this setting for device sign-in.
      */
     deviceClientId?: string;
     /** The host in the relay token label `fly:<app>@<host>`; os.hostname() by default. */
@@ -170,9 +166,8 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         admin: config.admin?.login ?? config.env.PROPR_ADMIN_USERS ?? '', controlPlaneApp: options.controlPlaneApp ?? '',
         spritesPrefix: spritesPrefix(), controlPlaneMachines: await controlPlaneMachines(),
     }, error, { ...values, path: githubPath(config) });
-    const relayUrl = options.relayUrl ?? DEFAULT_PROPR_GH_RELAY_URL;
-    const adminCallback = (config: LaunchConfig): string =>
-        adminRedirectUri(publicUrl, githubPath(config) === 'connect' ? OAUTH_CALLBACK_PATH : SETUP_PATHS.admin);
+    const relayUrl = options.relayUrl ?? readLaunchConfig(store).env.PROPR_GH_RELAY_URL ?? DEFAULT_PROPR_GH_RELAY_URL;
+    const adminCallback = adminRedirectUri(publicUrl);
     const { deviceSignIn, ...connectRoutes } = createConnectRoutes({
         store, instance, publicUrl, appName, relayUrl, keyExists, commitConfig, send, redirect, log,
         labelHost: options.labelHost, deviceClientId: options.deviceClientId, fetcher: options.fetcher, now: options.now,
@@ -184,7 +179,6 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         switch (currentSetupStep(config, keyExists())) {
             case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn() });
             case 'install': return installPage(instance, config.github!.slug, error);
-            case 'signin-app': return signInAppPage(instance, publicUrl, config.connect?.accountLogin ?? '', error);
             case 'admin': return adminPage(instance, (config.env.GITHUB_REPOS_TO_MONITOR ?? '').split(',').filter(Boolean), error, path);
             case 'runtime': return showRuntime(config, error);
             case 'finish': return finishPage(instance, RUNTIME_LABELS[config.runtime!], error, { path, checked: config.runtimeCheck });
@@ -242,41 +236,29 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         redirect(response, '/setup');
     };
 
-    const showSignInApp: Route = ({ response, config, step }) => {
-        if (step !== 'signin-app' && !(config.connect && step === 'admin')) return redirect(response, '/setup');
-        send(response, 200, signInAppPage(instance, publicUrl, config.connect?.accountLogin ?? ''));
-    };
-
-    const saveSignInApp: Route = async ({ request, response, config, step }) => {
-        if (!config.connect || (step !== 'signin-app' && step !== 'admin')) return redirect(response, '/setup');
-        const form = await readForm(request);
-        let client: { clientId: string; clientSecret: string };
-        try {
-            client = parseSignInClient(form.get('clientId'), form.get('clientSecret'));
-        } catch (error) {
-            return send(response, 400, signInAppPage(instance, publicUrl, config.connect.accountLogin, (error as Error).message));
-        }
-        await commitConfig(latest => {
-            const latestStep = currentSetupStep(latest, keyExists());
-            if (!latest.connect || (latestStep !== 'signin-app' && latestStep !== 'admin')) throw new GithubSetupError('An earlier setup step changed. Continue from here.');
-            return storeSignInClient(latest, client);
-        });
-        log('fly-launch: sign-in OAuth App stored on the volume');
-        redirect(response, '/setup');
-    };
+    const isAdminStep = (config: LaunchConfig): boolean =>
+        !config.completedAt && currentSetupStep(config, keyExists()) === 'admin';
 
     const startSignIn: Route = ({ response, config }) => {
         const clientId = config.env.GH_OAUTH_CLIENT_ID;
-        redirect(response, clientId ? githubOAuthAuthorizeUrl(clientId, adminCallback(config), issueState('admin')) : '/setup');
+        const location = isAdminStep(config) && config.github && clientId
+            ? githubOAuthAuthorizeUrl(clientId, adminCallback, issueState('admin'))
+            : '/setup';
+        redirect(response, location);
     };
 
     const adminSignedIn: Route = async ({ response, url, config }) => {
+        if (!config.github || !isAdminStep(config)) return redirect(response, '/setup');
         if (!takeState(url.searchParams.get('state'), 'admin')) throw new GithubSetupError('This sign-in link is not from this setup session. Sign in again.');
-        const { GH_OAUTH_CLIENT_ID: clientId, GH_OAUTH_CLIENT_SECRET: clientSecret } = config.env;
-        if (!clientId || !clientSecret) throw new GithubSetupError(config.connect ? 'Register the sign-in app first.' : 'Create the GitHub App first.');
-        const admin = await signInAdministrator({ clientId, clientSecret }, url.searchParams.get('code') ?? '', adminCallback(config), options.fetcher);
+        const { GH_OAUTH_CLIENT_ID: clientId, GH_OAUTH_CLIENT_SECRET: clientSecret, GH_INSTALLATION_ID: installationId } = config.env;
+        if (!clientId || !clientSecret) throw new GithubSetupError('Create the GitHub App first.');
+        const admin = await signInAdministrator({ clientId, clientSecret }, url.searchParams.get('code') ?? '', adminCallback, options.fetcher);
         await commitConfig(latest => {
-            if (latest.env.GH_OAUTH_CLIENT_ID !== clientId) throw new GithubSetupError('The sign-in app changed during the sign-in. Sign in again.');
+            if (!isAdminStep(latest) || latest.github?.appId !== config.github?.appId
+                || latest.env.GH_INSTALLATION_ID !== installationId
+                || latest.env.GH_OAUTH_CLIENT_ID !== clientId || latest.env.GH_OAUTH_CLIENT_SECRET !== clientSecret) {
+                throw new GithubSetupError('The sign-in step changed. Continue from here.');
+            }
             return { ...latest, admin, env: { ...latest.env, PROPR_ADMIN_USERS: admin.login } };
         });
         log(`fly-launch: first administrator is ${admin.login}`);
@@ -365,8 +347,9 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         'POST /setup/connect/device': connectRoutes.startDeviceSignIn,
         'GET /setup/connect/device': connectRoutes.deviceSignInProgress,
         'POST /setup/connect/device/cancel': connectRoutes.cancelDeviceSignIn,
-        'GET /setup/connect/signin-app': showSignInApp,
-        'POST /setup/connect/signin-app': saveSignInApp,
+        'POST /setup/admin/device': connectRoutes.startAdminDevice,
+        'GET /setup/admin/device': connectRoutes.adminDeviceProgress,
+        'POST /setup/admin/device/cancel': connectRoutes.cancelAdminDevice,
         'GET /setup/github/signin': startSignIn,
         [`GET ${SETUP_PATHS.admin}`]: adminSignedIn,
         'POST /setup/runtime': saveRuntime,
@@ -417,13 +400,6 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             return true;
         }
         if (url.pathname.startsWith('/setup')) return false;
-        // The ProPR App path's sign-in app has one callback, the API's; while the
-        // wizard runs it continues on the wizard's admin callback, where the
-        // claim cookie (Path=/setup) and the state are checked.
-        if (url.pathname === OAUTH_CALLBACK_PATH && request.method === 'GET') {
-            redirect(response, `${SETUP_PATHS.admin}${url.search}`);
-            return true;
-        }
         if (request.method === 'GET' || request.method === 'HEAD') {
             redirect(response, '/setup');
         } else {

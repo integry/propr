@@ -11,7 +11,7 @@
  */
 import { FAVICON_PNG, LOGO_PNG, LOGO_SIZE } from './setupAssetData.js';
 
-export type SetupStep = 'claim' | 'github' | 'install' | 'signin-app' | 'admin' | 'runtime' | 'finish';
+export type SetupStep = 'claim' | 'github' | 'install' | 'admin' | 'runtime' | 'finish';
 /** `connect`: the shared ProPR App (the default); `own-app`: an App created with the manifest flow. */
 export type GithubPath = 'connect' | 'own-app';
 
@@ -31,7 +31,6 @@ export const SETUP_STEPS: StepList = [
 export const CONNECT_SETUP_STEPS: StepList = [
     { id: 'claim', label: 'Setup code' },
     { id: 'github', label: 'GitHub' },
-    { id: 'signin-app', label: 'Sign-in app' },
     { id: 'admin', label: 'Administrator' },
     { id: 'runtime', label: 'Agent runtime' },
     { id: 'finish', label: 'Start' },

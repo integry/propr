@@ -44,7 +44,7 @@ export interface LaunchConnect {
  * Env only the ProPR App path writes. Storing an own App clears them, so a
  * relay token from an abandoned Connect enrollment never outranks the App.
  */
-export const CONNECT_ONLY_ENV_KEYS = ['PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN'] as const;
+export const CONNECT_ONLY_ENV_KEYS = ['PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'PROPR_WEB_AUTH_MODE'] as const;
 
 export interface LaunchConfig {
     version: 1;
@@ -65,7 +65,16 @@ const present = (value: string | undefined): value is string => typeof value ===
 
 export function readLaunchConfig(store: LaunchStore): LaunchConfig {
     const stored = store.readJson<Partial<LaunchConfig>>(LAUNCH_CONFIG_FILE);
-    return { version: 1, ...stored, env: { ...(stored?.env ?? {}) } };
+    const config: LaunchConfig = { version: 1, ...stored, env: { ...(stored?.env ?? {}) } };
+    if (config.connect && !config.completedAt && config.env.PROPR_WEB_AUTH_MODE !== 'device') {
+        // Resume older enrollments at device sign-in so their admin can also sign in after launch.
+        delete config.env.GH_OAUTH_CLIENT_ID;
+        delete config.env.GH_OAUTH_CLIENT_SECRET;
+        delete config.env.PROPR_ADMIN_USERS;
+        delete config.admin;
+        config.env.PROPR_WEB_AUTH_MODE = 'device';
+    }
+    return config;
 }
 
 export function writeLaunchConfig(store: LaunchStore, config: LaunchConfig): void {

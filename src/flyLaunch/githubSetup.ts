@@ -89,13 +89,9 @@ export function githubAppInstallUrl(slug: string, state: string): string {
     return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new?state=${encodeURIComponent(state)}`;
 }
 
-/**
- * Where GitHub sends the administrator back. The own App registers
- * SETUP_PATHS.admin as an extra callback; an OAuth App (the ProPR App path)
- * has a single callback, the API's, which the wizard forwards while it runs.
- */
-export function adminRedirectUri(publicUrl: string, path: string = SETUP_PATHS.admin): string {
-    return `${publicUrl.replace(/\/+$/, '')}${path}`;
+/** Where GitHub sends the administrator back on the own-App path. */
+export function adminRedirectUri(publicUrl: string): string {
+    return `${publicUrl.replace(/\/+$/, '')}${SETUP_PATHS.admin}`;
 }
 
 export function githubOAuthAuthorizeUrl(clientId: string, redirectUri: string, state: string): string {

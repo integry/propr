@@ -10,7 +10,7 @@
  * Pages never contain stored secrets; token fields are always rendered empty.
  */
 import type { RelayInstallation } from './connectSetup.js';
-import { GITHUB_OAUTH_APP_SETTINGS_URL, GITHUB_TOKEN_SETTINGS_URL, OAUTH_CALLBACK_PATH, PROPR_APP_INSTALL_URL } from './connectSetup.js';
+import { GITHUB_TOKEN_SETTINGS_URL, PROPR_APP_INSTALL_URL } from './connectSetup.js';
 import { escapeHtml, externalLink, renderPage, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
 
 export type { GithubPath, InstanceInfo, SetupStep } from './setupLayout.js';
@@ -127,18 +127,19 @@ ${ownAppError ? `<p class="error" role="alert">${escapeHtml(ownAppError)}</p>` :
 }
 
 /** The device sign-in in progress: the user code, GitHub's page, and a refresh that checks on each interval. */
-export function deviceCodePage(instance: InstanceInfo, waiting: { userCode: string; verificationUri: string; interval: number }): string {
+export function deviceCodePage(instance: InstanceInfo, waiting: { userCode: string; verificationUri: string; interval: number }, step: 'github' | 'admin' = 'github'): string {
+    const path = step === 'admin' ? '/setup/admin/device' : '/setup/connect/device';
     return renderPage(instance, {
         title: 'Confirm on GitHub',
-        step: 'github',
+        step,
         refreshSeconds: waiting.interval,
-        refreshUrl: '/setup/connect/device',
-        body: `<p>Open GitHub, enter this code and authorize the ProPR App:</p>
+        refreshUrl: path,
+        body: `<p>Open GitHub, enter this code and authorize the ProPR App${step === 'admin' ? ' to sign in as the administrator' : ''}:</p>
 <div class="cmd"><pre class="usercode" aria-label="One-time code">${escapeHtml(waiting.userCode)}</pre></div>
 ${externalLink(waiting.verificationUri, `Open ${escapeHtml(waiting.verificationUri.replace(/^https:\/\//, ''))}`, 'button')}
 <p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Waiting for GitHub… this page checks again every few seconds and continues on its own.</p>
-${why('The code proves to ProPR Connect that you can use the ProPR App\'s installation, so it can issue this instance\'s relay token. ProPR uses the GitHub sign-in for that once, then discards it; it is never stored or logged. The code works only in this browser and expires in about 15 minutes.')}
-<form method="post" action="/setup/connect/device/cancel"><button type="submit" class="link">Cancel and go back</button></form>`,
+${step === 'admin' ? '' : why('The code proves to ProPR Connect that you can use the ProPR App\'s installation, so it can issue this instance\'s relay token. ProPR uses the GitHub sign-in for that once, then discards it; it is never stored or logged. The code works only in this browser and expires in about 15 minutes.')}
+<form method="post" action="${path}/cancel"><button type="submit" class="link" data-busy="Cancelling…">Cancel and go back</button></form>`,
     });
 }
 
@@ -167,30 +168,6 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
     });
 }
 
-/**
- * The ProPR App path: register the GitHub OAuth App browsers sign in with.
- * TODO(#3867): removed once #3867's `device` sign-in mode is in (whichever merges second).
- */
-export function signInAppPage(instance: InstanceInfo, publicUrl: string, accountLogin: string, error?: string): string {
-    const callback = `${publicUrl}${OAUTH_CALLBACK_PATH}`;
-    return renderPage(instance, {
-        title: 'Register the sign-in app',
-        step: 'signin-app',
-        error,
-        notice: error ? undefined : `Connected to the ProPR App${accountLogin ? ` on ${accountLogin}` : ''} · relay token enrolled`,
-        body: `<p>Browsers sign in to this instance with a GitHub OAuth App of your own.</p>
-${why('ProPR Connect signs browsers in only through a hosted tunnel. The OAuth App only identifies who signs in; it gets no access to repositories.')}
-<ol class="todo"><li>${externalLink(GITHUB_OAUTH_APP_SETTINGS_URL, 'Register a new OAuth App on GitHub')} with:
-<ul><li>Homepage URL: <code>${escapeHtml(publicUrl)}</code></li><li>Authorization callback URL: <code>${escapeHtml(callback)}</code></li></ul></li>
-<li>Copy its <strong>Client ID</strong>, then <strong>Generate a new client secret</strong> and copy that too.</li></ol>
-<form method="post" action="/setup/connect/signin-app">
-<label for="clientId">Client ID</label><input id="clientId" name="clientId" type="text" autocomplete="off" spellcheck="false" required>
-<label for="clientSecret">Client secret</label><input id="clientSecret" name="clientSecret" type="password" autocomplete="off" required>
-<p class="hint">Stored on this instance's volume; a Fly secret <code>GH_OAUTH_CLIENT_ID</code> or <code>GH_OAUTH_CLIENT_SECRET</code> wins.</p>
-<button type="submit" data-busy="Saving…">Save and continue</button></form>`,
-    });
-}
-
 export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, path: GithubPath = 'own-app'): string {
     const app = path === 'connect' ? 'ProPR App' : 'App';
     const found = repositories.length
@@ -204,7 +181,9 @@ export function adminPage(instance: InstanceInfo, repositories: string[], error?
         notice: error ? undefined : found,
         body: `<p>Sign in with GitHub: your account becomes this instance's first administrator.</p>
 <p class="hint">You can add others later in Settings → Access.</p>
-<a class="button" href="/setup/github/signin" data-busy="Opening GitHub…">Sign in with GitHub</a>${path === 'connect' ? '<p class="hint"><a href="/setup/connect/signin-app">Use a different sign-in app</a> if GitHub refuses this one.</p>' : ''}`,
+${path === 'connect'
+    ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'
+    : '<a class="button" href="/setup/github/signin" data-busy="Opening GitHub…">Sign in with GitHub</a>'}`,
     });
 }
 

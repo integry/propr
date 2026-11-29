@@ -22,16 +22,7 @@
  *      `routing_websocket`, so the instance needs no public webhook and no
  *      App of its own.
  *
- * Browser sign-in is not part of Connect here: Connect's instance login only
- * calls back to a loopback address or an active hosted tunnel, never to
- * `https://<app>.fly.dev`. The instance signs browsers in with a GitHub OAuth
- * App the user registers (storeSignInClient), as `propr deploy fly` requires
- * GH_OAUTH_CLIENT_ID and _SECRET without the tunnel flags.
- *
- * TODO(#3867): #3867 adds a `device` browser sign-in mode for relay-enrolled
- * instances on any host. Whichever of #3852 and #3867 merges second removes
- * the sign-in app step (storeSignInClient, signInAppPage, the 'signin-app'
- * step in setupSteps.ts) and signs the first administrator in with it.
+ * Administrator and browser sign-in use the GitHub App's device flow.
  *
  * Errors never carry tokens, codes or response bodies.
  */
@@ -44,9 +35,6 @@ import type { LaunchStore } from './launchStore.js';
 export const PROPR_APP_SLUG = 'propr-dev';
 export const PROPR_APP_INSTALL_URL = `https://github.com/apps/${PROPR_APP_SLUG}/installations/new`;
 export const GITHUB_TOKEN_SETTINGS_URL = 'https://github.com/settings/personal-access-tokens/new';
-export const GITHUB_OAUTH_APP_SETTINGS_URL = 'https://github.com/settings/applications/new';
-/** The API's GitHub OAuth callback; also the sign-in app's one callback URL. */
-export const OAUTH_CALLBACK_PATH = '/api/auth/github/callback';
 export { DEFAULT_PROPR_GH_RELAY_URL };
 
 type Fetcher = typeof fetch;
@@ -160,6 +148,8 @@ export interface EnrollConnectOptions {
     /** The installation the user picked; required when the relay offers more than one. */
     installationId?: string;
     label: string;
+    /** Refuses enrollment if the wizard step or its sign-in changed during an external call. */
+    checkEnrollment?: () => void;
     relayUrl?: string;
     fetcher?: Fetcher;
 }
@@ -178,6 +168,7 @@ export async function enrollConnect(options: EnrollConnectOptions): Promise<Enro
     const relayUrl = options.relayUrl ?? DEFAULT_PROPR_GH_RELAY_URL;
     const user: RelayCall = { relayUrl, bearer: options.userToken, fetcher: options.fetcher ?? fetch };
     const installations = await discoverInstallations(user);
+    options.checkEnrollment?.();
     if (installations.length === 0) {
         throw new GithubSetupError('ProPR Connect found no ProPR App installation for this GitHub account. Install the ProPR App first (step 1), then submit the token again.');
     }
@@ -197,6 +188,7 @@ export async function enrollConnect(options: EnrollConnectOptions): Promise<Enro
     const revoke = () => revokeRelayToken(user, installation.installationId, tokenId);
     let repositories: string[];
     try {
+        options.checkEnrollment?.();
         repositories = await relayRepositories({ ...user, bearer: enrolled.token }, installation.installationId);
     } catch (error) {
         await revoke();
@@ -224,6 +216,7 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
     for (const key of OWN_APP_ENV_KEYS) delete env[key];
     Object.assign(env, {
         GH_AUTH_MODE: 'relay',
+        PROPR_WEB_AUTH_MODE: 'device',
         PROPR_GH_RELAY_URL: enrollment.relayUrl,
         PROPR_GH_RELAY_TOKEN: enrollment.relayToken,
         GH_INSTALLATION_ID: enrollment.installationId,
@@ -236,24 +229,6 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
     delete rest.admin;
     const { installationId, accountLogin, label, tokenId, tokenPrefix } = enrollment;
     return { ...rest, env, connect: { installationId, accountLogin, label, tokenId, tokenPrefix } };
-}
-
-/** GitHub OAuth App client ids: `Ov23…`/`Iv1.…` style, letters, digits, dots. */
-export function parseSignInClient(clientId: string | null | undefined, clientSecret: string | null | undefined): { clientId: string; clientSecret: string } {
-    const id = (clientId ?? '').trim();
-    const secret = (clientSecret ?? '').trim();
-    if (!/^[A-Za-z0-9.]{8,64}$/.test(id)) throw new GithubSetupError('Paste the OAuth App\'s Client ID.');
-    if (!/^[A-Za-z0-9]{20,128}$/.test(secret)) throw new GithubSetupError('Paste a client secret generated for that OAuth App.');
-    return { clientId: id, clientSecret: secret };
-}
-
-/** The sign-in app's client; a new one clears the administrator signed in with the old one. */
-export function storeSignInClient(config: LaunchConfig, client: { clientId: string; clientSecret: string }): LaunchConfig {
-    const env: Record<string, string> = { ...config.env, GH_OAUTH_CLIENT_ID: client.clientId, GH_OAUTH_CLIENT_SECRET: client.clientSecret };
-    delete env.PROPR_ADMIN_USERS;
-    const rest: LaunchConfig = { ...config, env };
-    delete rest.admin;
-    return rest;
 }
 
 /**

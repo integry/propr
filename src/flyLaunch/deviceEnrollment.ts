@@ -1,7 +1,6 @@
 /**
- * The wizard's one device sign-in at a time (deviceFlow.ts), for relay
- * enrollment on the ProPR App path. State is in memory only: the wizard has
- * a single claimant, and a restart simply starts a new code.
+ * In-memory device sign-in (deviceFlow.ts) for one wizard step. The wizard
+ * has a single claimant, and a restart simply starts a new code.
  *
  *   start() → a device code; the claimant's browser shows the user code.
  *   poll()  → asks GitHub at most once per interval (the page refreshes on
@@ -34,7 +33,9 @@ export type DeviceProgress = { kind: 'none' } | DeviceWaiting | { kind: 'token';
 export interface DeviceEnrollment {
     /** False when GitHub said the App does not enable device flow (recently), or no client ID is configured. */
     available(): boolean;
-    start(): Promise<void>;
+    /** Changes when sign-in is started again or cancelled. */
+    readonly generation: number;
+    start(): Promise<boolean>;
     poll(): Promise<DeviceProgress>;
     cancel(): void;
     hold(token: string): void;
@@ -62,6 +63,7 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
     const fetcher = options.fetcher ?? fetch;
     const now = options.now ?? Date.now;
     let flow: Flow | undefined;
+    let generation = 0;
     let polling: Promise<DeviceProgress> | undefined;
     let disabledUntil = 0;
     let held: { token: string; expiresAt: number } | undefined;
@@ -77,11 +79,15 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
         throw error;
     };
 
+    const expired = (): never => failed(new GithubSetupError('The GitHub code expired before it was entered. Start again for a new code.'));
+
     async function pollOnce(current: Flow): Promise<DeviceProgress> {
         let result;
         try {
             result = await pollDeviceToken(clientId!, current.deviceCode, current.interval, fetcher);
         } catch (error) {
+            if (flow !== current) return { kind: 'none' };
+            if (now() >= current.expiresAt) return expired();
             // A network failure keeps the code: the next refresh tries again.
             if (error instanceof DeviceFlowUnreachableError) {
                 current.nextPollAt = now() + current.interval * 1000;
@@ -90,6 +96,7 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
             return failed(error);
         }
         if (flow !== current) return { kind: 'none' };
+        if (now() >= current.expiresAt) return expired();
         if (result.kind === 'token') {
             flow = undefined;
             return { kind: 'token', token: result.token };
@@ -100,23 +107,29 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
     }
 
     return {
+        get generation() { return generation; },
         available,
         async start() {
             if (!available()) throw new DeviceFlowDisabledError();
+            const started = ++generation;
+            flow = undefined;
             held = undefined;
             let code;
             try {
                 code = await requestDeviceCode(clientId!, fetcher);
             } catch (error) {
+                if (started !== generation) return false;
                 return failed(error);
             }
+            if (started !== generation) return false;
             const at = now();
             flow = { ...code, expiresAt: at + code.expiresIn * 1000, nextPollAt: at + code.interval * 1000 };
+            return true;
         },
         async poll() {
             const current = flow;
             if (!current) return { kind: 'none' };
-            if (now() >= current.expiresAt) return failed(new GithubSetupError('The GitHub code expired before it was entered. Start again for a new code.'));
+            if (now() >= current.expiresAt) return expired();
             // Two tabs, or a refresh while a check is running: one request to GitHub at a time.
             if (polling) return waiting(current);
             if (now() < current.nextPollAt) return waiting(current);
@@ -124,6 +137,7 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
             try { return await polling; } finally { polling = undefined; }
         },
         cancel() {
+            generation++;
             flow = undefined;
             held = undefined;
         },

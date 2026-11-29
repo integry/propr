@@ -53,7 +53,7 @@ const validInput = () => ({
       ["app", "ui", "docs", "agent"].map((name) => [name, `propr/${name}:1.2.3`]),
     ),
   },
-  flyLaunchToml: '[build]\n  # comment\n  image = "propr/app:1.2.3"\n\n[processes]\n',
+  flyLaunchToml: '[build]\n  # comment\n  dockerfile = "docker/Dockerfile.app.prod"\n\n[processes]\n',
   changelog: "# Changelog\n\n## [1.2.3] - 2026-08-02\n",
   releaseNotes: validReleaseNotes(),
 });
@@ -76,25 +76,25 @@ describe("release validation", () => {
 
     const errors = validateRelease(input);
     assert.equal(errors.length, 8);
-    assert.ok(errors.some((error) => error.startsWith("fly.toml [build] image")));
+    assert.ok(errors.some((error) => error.startsWith("fly.toml [build] must build")));
     assert.ok(errors.some((error) => error.includes("@propr/api version")));
     assert.ok(errors.some((error) => error.includes("Release tag")));
     assert.ok(errors.some((error) => error.includes("CHANGELOG.md")));
   });
 
-  it("requires the Fly dashboard launch fly.toml to pull the release's app image", () => {
-    const expected = "fly.toml [build] image must be propr/app:1.2.3; found ";
-    const hint = " (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)";
-    for (const [flyLaunchToml, found] of [
-      ['[build]\n  image = "propr/app:1.2.2"\n', "propr/app:1.2.2"],
-      ['[build]\n  image = "propr/app:latest"\n', "propr/app:latest"],
-      ['[build]\n  image = "someone/app:1.2.3"\n', "someone/app:1.2.3"],
-      ['[build]\n  dockerfile = "docker/Dockerfile.app.prod"\n', "none"],
-      [undefined, "none"],
+  it("requires the default Fly dashboard config to build the production app from source", () => {
+    const dockerfile = 'dockerfile = "docker/Dockerfile.app.prod"';
+    const error = "fly.toml [build] must build docker/Dockerfile.app.prod from source (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)";
+    for (const flyLaunchToml of [
+      '[build]\n  image = "propr/app:1.2.3"\n',
+      `[build]\n  ${dockerfile}\n  image = "propr/app:1.2.3"\n`,
+      '[build]\n  dockerfile = "Dockerfile"\n',
+      `[env]\n  ${dockerfile}\n`,
+      undefined,
     ]) {
       const input = validInput();
       input.flyLaunchToml = flyLaunchToml;
-      assert.deepEqual(validateRelease(input), [`${expected}${found}${hint}`]);
+      assert.deepEqual(validateRelease(input), [error]);
     }
   });
 

@@ -15,9 +15,10 @@ import { afterEach, test } from 'node:test';
 import { readdirSync } from 'node:fs';
 import { PROPR_APP_INSTALL_URL, storeConnectEnrollment, type ConnectEnrollment } from '../src/flyLaunch/connectSetup.ts';
 import { storeManifestCredentials, type ManifestCredentials } from '../src/flyLaunch/githubSetup.ts';
-import { applyLaunchEnv, GITHUB_APP_KEY_FILE, readLaunchConfig, setupRequired, type LaunchConfig } from '../src/flyLaunch/launchConfig.ts';
+import { applyLaunchEnv, GITHUB_APP_KEY_FILE, readLaunchConfig, setupRequired, writeLaunchConfig, type LaunchConfig } from '../src/flyLaunch/launchConfig.ts';
 import { createLaunchStore, type LaunchStore } from '../src/flyLaunch/launchStore.ts';
 import { createSetupAccess, SETUP_ACCESS_FILE, SETUP_CLAIM_COOKIE } from '../src/flyLaunch/setupAccess.ts';
+import { resolveBrowserAuthMode } from '../packages/api/connectAuth.ts';
 import { createSetupWizard, runSetupWizard, SETUP_WIZARD_CLOSE_GRACE_MS, type SetupWizardOptions } from '../src/flyLaunch/setupWizard.ts';
 import { DEFAULT_AGENT_IMAGE, spritesNamePrefix, SPRITES_TOKENS_URL, type RuntimeValidators } from '../src/flyLaunch/runtimeValidation.ts';
 import { WIZARD_SCRIPT } from '../src/flyLaunch/setupLayout.ts';
@@ -111,6 +112,9 @@ interface DeviceFake {
     polls: Array<'pending' | 'slow_down' | 'token' | 'expired_token' | 'access_denied'>;
     started: string[];
     tokenPolls: number;
+    userInstallations?: number[];
+    checkInstallations?: () => Promise<void>;
+    profile?: () => Promise<{ login: string; id: number }>;
 }
 
 function deviceFake(overrides: Partial<DeviceFake> = {}): DeviceFake {
@@ -159,7 +163,11 @@ function fakeGithub(calls: string[], relay: RelayFake = relayFake(), device: Dev
                 return json({ total_count: repositories.length, repositories: repositories.slice((page - 1) * 100, page * 100).map(full_name => ({ full_name })) });
             }
             case 'POST github.com/login/oauth/access_token': return json({ access_token: 'gho_user' });
-            case 'GET api.github.com/user': return json({ login: 'Octo', id: 1001 });
+            case 'GET api.github.com/user': return json(await device.profile?.() ?? { login: 'Octo', id: 1001 });
+            case 'GET api.github.com/user/installations':
+                assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${DEVICE_USER_TOKEN}`);
+                await device.checkInstallations?.();
+                return json({ installations: (device.userInstallations ?? [77]).map(id => ({ id })) });
             default: return json({ message: 'not found' }, 404);
         }
     }) as typeof fetch;
@@ -541,9 +549,6 @@ test('an instance configured with Fly secrets (or a propr deploy fly redeploy) n
 
 // ── The ProPR App path (ProPR Connect), the default ──────────────────────────
 
-const CLIENT_ID = 'Ov23liClientIdValue1';
-const CLIENT_SECRET = 'c'.repeat(40);
-
 /** Every byte the wizard keeps on the volume. */
 function volumeText(store: LaunchStore): string {
     return readdirSync(store.dir).map(name => readFileSync(join(store.dir, name), 'utf8')).join('\n');
@@ -553,19 +558,18 @@ async function enroll(h: Harness, cookie: string, form: Record<string, string> =
     return h.request('/setup/connect/enroll', { method: 'POST', cookie, form: { githubToken: USER_TOKEN, ...form } });
 }
 
-/** Enroll, register the sign-in app and sign the administrator in through the API callback the wizard forwards. */
+async function startAdminDevice(h: Harness, cookie: string): Promise<void> {
+    const started = await h.request('/setup/admin/device', { method: 'POST', cookie });
+    assert.equal(started.status, 303);
+    assert.equal(started.headers.get('location'), '/setup/admin/device');
+}
+
 async function connectThroughAdministrator(h: Harness, cookie: string): Promise<void> {
     assert.equal((await enroll(h, cookie)).status, 303);
-    assert.equal((await h.request('/setup/connect/signin-app', { method: 'POST', cookie, form: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } })).status, 303);
-    const authorize = new URL((await h.request('/setup/github/signin', { cookie })).headers.get('location')!);
-    assert.equal(authorize.searchParams.get('client_id'), CLIENT_ID);
-    // The OAuth App's one callback is the API's; the wizard forwards it to its own admin route.
-    assert.equal(authorize.searchParams.get('redirect_uri'), `${PUBLIC_URL}/api/auth/github/callback`);
-    const query = `code=oauth-code&state=${authorize.searchParams.get('state')}`;
-    const forwarded = await h.request(`/api/auth/github/callback?${query}`);
-    assert.equal(forwarded.status, 303);
-    assert.equal(forwarded.headers.get('location'), `/setup/github/admin?${query}`);
-    assert.equal((await h.request(forwarded.headers.get('location')!, { cookie })).status, 303);
+    await startAdminDevice(h, cookie);
+    h.device.polls.push('token');
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
 }
 
 test('the GitHub step offers the ProPR App first (recommended) and your own App as the advanced choice', async () => {
@@ -580,11 +584,11 @@ test('the GitHub step offers the ProPR App first (recommended) and your own App 
     assert.match(page, /action="\/setup\/connect\/enroll"/);
     assert.match(page, /action="\/setup\/github\/start"/, 'the manifest form is still there');
     assert.match(page, /<li class="current" aria-current="step"><span class="dot" aria-hidden="true">2<\/span><span class="label"><span class="sr">2\. <\/span>GitHub</);
-    assert.match(page, /<li class="upcoming">.*?3\. <\/span>Sign-in app/);
+    assert.match(page, /<li class="upcoming">.*?3\. <\/span>Administrator/);
     assert.equal(h.calls.length, 0, 'nothing is sent anywhere until a path is chosen');
 });
 
-test('the ProPR App path end to end: enroll, sign-in app, administrator, runtime, finish with idle wake; restart-safe and the user token is never kept', async () => {
+test('the ProPR App path end to end: enroll, administrator device sign-in, runtime, finish with idle wake; restart-safe and the user token is never kept', async () => {
     const h = await startWizard({ run: true });
     const cookie = await claim(h);
     await connectThroughAdministrator(h, cookie);
@@ -609,22 +613,22 @@ test('the ProPR App path end to end: enroll, sign-in app, administrator, runtime
     assert.deepEqual(stored.connect, { installationId: '77', accountLogin: 'octo', label: 'fly:propr-test@machine-1', tokenId: 'tok-1', tokenPrefix: 'prt_rel', wakeTarget: `${PUBLIC_URL}/wake` });
     assert.equal(stored.github, undefined);
     assert.deepEqual(
-        Object.fromEntries(['GH_AUTH_MODE', 'PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'GH_INSTALLATION_ID', 'GITHUB_EVENT_INTAKE_MODE', 'GITHUB_REPOS_TO_MONITOR', 'GH_OAUTH_CLIENT_ID', 'PROPR_ADMIN_USERS', 'PROPR_IDLE_SHUTDOWN'].map(key => [key, stored.env[key]])),
+        Object.fromEntries(['GH_AUTH_MODE', 'PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'GH_INSTALLATION_ID', 'GITHUB_EVENT_INTAKE_MODE', 'GITHUB_REPOS_TO_MONITOR', 'PROPR_WEB_AUTH_MODE', 'PROPR_ADMIN_USERS', 'PROPR_IDLE_SHUTDOWN'].map(key => [key, stored.env[key]])),
         {
             GH_AUTH_MODE: 'relay', PROPR_GH_RELAY_URL: 'https://webhook.propr.dev/v1', PROPR_GH_RELAY_TOKEN: RELAY_TOKEN, GH_INSTALLATION_ID: '77',
-            GITHUB_EVENT_INTAKE_MODE: 'routing_websocket', GITHUB_REPOS_TO_MONITOR: 'octo/repo,octo/other', GH_OAUTH_CLIENT_ID: CLIENT_ID,
+            GITHUB_EVENT_INTAKE_MODE: 'routing_websocket', GITHUB_REPOS_TO_MONITOR: 'octo/repo,octo/other', PROPR_WEB_AUTH_MODE: 'device',
             PROPR_ADMIN_USERS: 'Octo', PROPR_IDLE_SHUTDOWN: 'on',
         },
     );
-    for (const key of ['GH_APP_ID', 'GH_WEBHOOK_SECRET']) assert.equal(stored.env[key], undefined, `no own-App ${key}`);
+    for (const key of ['GH_APP_ID', 'GH_WEBHOOK_SECRET', 'GH_OAUTH_CLIENT_ID', 'GH_OAUTH_CLIENT_SECRET']) assert.equal(stored.env[key], undefined, `no own-App ${key}`);
     assert.equal(existsSync(h.store.path(GITHUB_APP_KEY_FILE)), false);
     assert.equal(statSync(h.store.path('config.json')).mode & 0o777, 0o600);
 
     // The user token and everything Connect returns besides the relay token never reach the volume or the logs.
     const volume = volumeText(h.store);
-    for (const secret of [USER_TOKEN, 'ghs_relay_installation', 'gho_user', 'pws_generated']) assert.ok(!volume.includes(secret), `the volume must not contain ${secret}`);
+    for (const secret of [USER_TOKEN, 'ghs_relay_installation', DEVICE_USER_TOKEN, DEVICE_CODE, USER_CODE, 'pws_generated']) assert.ok(!volume.includes(secret), `the volume must not contain ${secret}`);
     const logged = h.logs.join('\n');
-    for (const secret of [USER_TOKEN, RELAY_TOKEN, CLIENT_SECRET, 'ghs_relay_installation', 'gho_user', h.code]) assert.ok(!logged.includes(secret), `logs must not contain ${secret}`);
+    for (const secret of [USER_TOKEN, RELAY_TOKEN, DEVICE_USER_TOKEN, DEVICE_CODE, USER_CODE, 'ghs_relay_installation', h.code]) assert.ok(!logged.includes(secret), `logs must not contain ${secret}`);
     assert.match(logged, /labelled fly:propr-test@machine-1/);
 
     // A restart boots the control plane, not the wizard, in relay mode with no public webhook.
@@ -635,7 +639,9 @@ test('the ProPR App path end to end: enroll, sign-in app, administrator, runtime
     assert.equal(env.GITHUB_EVENT_INTAKE_MODE, 'routing_websocket');
     assert.equal(env.PROPR_GH_RELAY_TOKEN, RELAY_TOKEN);
     assert.equal(env.GH_PRIVATE_KEY_PATH, undefined);
-    assert.equal(env.GH_OAUTH_CALLBACK_URL, `${PUBLIC_URL}/api/auth/github/callback`, 'the sign-in app\'s callback');
+    assert.equal(resolveBrowserAuthMode(env), 'device');
+    assert.equal(env.GH_OAUTH_CLIENT_ID, undefined);
+    assert.equal(env.GH_OAUTH_CLIENT_SECRET, undefined);
 });
 
 test('a Fly secret still wins over every value the ProPR App path stored', async () => {
@@ -656,23 +662,23 @@ test('a restart mid-setup resumes the ProPR App path where it stopped, with the 
     const first = await startWizard();
     const cookie = await claim(first);
     assert.equal((await enroll(first, cookie)).status, 303);
-    assert.match(await (await first.request('/setup', { cookie })).text(), /Register the sign-in app/);
+    assert.match(await (await first.request('/setup', { cookie })).text(), /Sign in as the administrator/);
 
     // Same volume, new process: no new code is printed, the claim cookie still works, the step is the same.
     const second = await startWizard({ store: first.store });
     assert.equal(createSetupAccess(first.store).issueCode(), null);
     const page = await (await second.request('/setup', { cookie })).text();
-    assert.match(page, /Register the sign-in app/);
-    assert.ok(page.includes(`${PUBLIC_URL}/api/auth/github/callback`), 'shows the callback URL to register');
+    assert.match(page, /Sign in as the administrator/);
+    assert.match(page, /action="\/setup\/admin\/device"/);
+    assert.doesNotMatch(page, /sign-in app|Client secret/);
     assert.equal(second.relay.enrolled.length, 0, 'nothing is enrolled again');
     assert.equal((await enroll(second, cookie)).status, 303, 'a stale enroll form only returns to the current step');
     assert.equal(second.relay.enrolled.length, 0);
 
-    // Registering the sign-in app, then the administrator, still continues from the stored state after another restart.
-    assert.equal((await second.request('/setup/connect/signin-app', { method: 'POST', cookie, form: { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET } })).status, 303);
+    await startAdminDevice(second, cookie);
     const third = await startWizard({ store: first.store });
+    assert.equal((await third.request('/setup/admin/device', { cookie })).headers.get('location'), '/setup');
     assert.match(await (await third.request('/setup', { cookie })).text(), /Sign in as the administrator/);
-    assert.match(await (await third.request('/setup/connect/signin-app', { cookie })).text(), /Register the sign-in app/, 'the sign-in app can be replaced before sign-in');
 });
 
 test('more than one installation: the wizard asks which one, keeps no token, and enrolls the one picked', async () => {
@@ -845,23 +851,120 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
     assert.equal(relay.auth.filter(entry => entry.startsWith('wake ')).length, 1, 'only the failed attempt');
 });
 
-test('the sign-in app form refuses malformed credentials and a new one clears an earlier administrator', async () => {
+test('a late own-App OAuth callback cannot replace the administrator already saved by another tab', async () => {
+    const checking = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<{ login: string; id: number }>();
+    let profiles = 0;
+    const h = await startWizard({ device: deviceFake({
+        profile: async () => {
+            if (profiles++ > 0) return { login: 'Octo', id: 1001 };
+            checking.resolve();
+            return late.promise;
+        },
+    }) });
+    const cookie = await claim(h);
+    const start = await (await h.request('/setup/github/start', { method: 'POST', cookie, form: { org: '' } })).text();
+    assert.equal((await h.request(`/setup/github/created?code=manifest-code&state=${stateIn(start)}`, { cookie })).status, 303);
+    const install = await h.request('/setup/github/install', { cookie });
+    assert.equal((await h.request(`/setup/github/installed?installation_id=7&state=${stateIn(install.headers.get('location')!)}`, { cookie })).status, 303);
+
+    const callbackPath = async () => {
+        const signin = new URL((await h.request('/setup/github/signin', { cookie })).headers.get('location')!);
+        return `/setup/github/admin?code=oauth-code&state=${signin.searchParams.get('state')}`;
+    };
+    const first = h.request(await callbackPath(), { cookie });
+    await checking.promise;
+    try {
+        assert.equal((await h.request(await callbackPath(), { cookie })).status, 303);
+    } finally {
+        late.resolve({ login: 'Late', id: 1002 });
+    }
+    assert.equal((await first).status, 400);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, 'Octo');
+});
+
+test('an unfinished legacy OAuth setup resumes at device sign-in and drops the old client after saving', async () => {
     const h = await startWizard();
     const cookie = await claim(h);
-    await connectThroughAdministrator(h, cookie);
-    const bad = await h.request('/setup/connect/signin-app', { method: 'POST', cookie, form: { clientId: 'x', clientSecret: 'y' } });
-    assert.equal(bad.status, 303, 'past the admin step the form only returns to the current step');
+    assert.equal((await enroll(h, cookie)).status, 303);
+    const legacy = readLaunchConfig(h.store);
+    delete legacy.env.PROPR_WEB_AUTH_MODE;
+    Object.assign(legacy.env, { GH_OAUTH_CLIENT_ID: 'legacy-id', GH_OAUTH_CLIENT_SECRET: 'legacy-secret', PROPR_ADMIN_USERS: 'Legacy' });
+    writeLaunchConfig(h.store, { ...legacy, runtime: 'none', admin: { login: 'Legacy', id: 1000 } });
+    const page = await (await h.request('/setup', { cookie })).text();
+    assert.match(page, /Sign in as the administrator/);
+    assert.doesNotMatch(page, /legacy-id|legacy-secret/);
+    for (const obsolete of ['/setup/connect/signin-app', '/setup/github/signin', '/api/auth/github/callback?code=old']) {
+        assert.equal((await h.request(obsolete, { cookie })).headers.get('location'), '/setup');
+    }
+    await startAdminDevice(h, cookie);
+    h.device.polls.push('token');
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
     assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, 'Octo');
+    assert.equal(readLaunchConfig(h.store).runtime, 'none');
+    assert.doesNotMatch(volumeText(h.store), /legacy-id|legacy-secret/);
+});
 
-    const h2 = await startWizard();
-    const cookie2 = await claim(h2);
-    assert.equal((await enroll(h2, cookie2)).status, 303);
-    const malformed = await h2.request('/setup/connect/signin-app', { method: 'POST', cookie: cookie2, form: { clientId: CLIENT_ID, clientSecret: 'short' } });
-    assert.equal(malformed.status, 400);
-    const page = await malformed.text();
-    assert.match(page, /client secret/);
-    assert.ok(!page.includes('short'), 'the secret is not rendered back');
-    assert.equal(readLaunchConfig(h2.store).env.GH_OAUTH_CLIENT_ID, undefined);
+test('administrator device sign-in requires the claimant and access to the enrolled installation', async () => {
+    const h = await startWizard({ device: deviceFake({ polls: ['token', 'token'], userInstallations: [78] }) });
+    const cookie = await claim(h);
+    assert.equal((await enroll(h, cookie)).status, 303);
+    assert.equal((await h.request('/setup/admin/device', { method: 'POST' })).status, 403);
+    assert.equal((await h.request('/setup/admin/device', { method: 'POST', cookie, origin: 'https://other.example' })).status, 403);
+    assert.deepEqual(h.device.started, []);
+
+    await startAdminDevice(h, cookie);
+    assert.equal((await h.request('/setup/admin/device')).status, 403);
+    const codePage = await (await h.request('/setup/admin/device', { cookie })).text();
+    assert.match(codePage, /<meta http-equiv="refresh" content="5;url=\/setup\/admin\/device">/);
+    assert.match(codePage, /authorize the ProPR App to sign in as the administrator/);
+    assert.ok(codePage.includes(USER_CODE));
+    assert.ok(!codePage.includes(DEVICE_CODE));
+    assertPageConventions(codePage, 'administrator device sign-in');
+    h.advance(5_000);
+    const denied = await h.request('/setup/admin/device', { cookie });
+    assert.equal(denied.status, 400);
+    assert.match(await denied.text(), /cannot access the enrolled ProPR App installation/);
+    assert.equal(readLaunchConfig(h.store).admin, undefined);
+
+    h.device.userInstallations = [77];
+    await startAdminDevice(h, cookie);
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    assert.equal(readLaunchConfig(h.store).admin?.login, 'Octo');
+});
+
+test('a GitHub App with device flow disabled cannot finish administrator setup', async () => {
+    const h = await startWizard({ device: deviceFake({ disabled: true }) });
+    const cookie = await claim(h);
+    assert.equal((await enroll(h, cookie)).status, 303);
+    const denied = await h.request('/setup/admin/device', { method: 'POST', cookie });
+    assert.equal(denied.status, 400);
+    assert.match(await denied.text(), /Device sign-in isn&#39;t enabled/);
+    assert.equal(readLaunchConfig(h.store).admin, undefined);
+});
+
+test('cancel and restart discard an in-flight administrator installation check', async () => {
+    const started = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const h = await startWizard({ device: deviceFake({
+        polls: ['token', 'token'], checkInstallations: async () => { started.resolve(); await held.promise; },
+    }) });
+    const cookie = await claim(h);
+    assert.equal((await enroll(h, cookie)).status, 303);
+    await startAdminDevice(h, cookie);
+    h.advance(5_000);
+    const stale = h.request('/setup/admin/device', { cookie });
+    await started.promise;
+    assert.equal((await h.request('/setup/admin/device/cancel', { method: 'POST', cookie })).status, 303);
+    await startAdminDevice(h, cookie);
+    held.resolve();
+    assert.equal((await stale).headers.get('location'), '/setup');
+    assert.equal(readLaunchConfig(h.store).admin, undefined);
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    assert.equal(readLaunchConfig(h.store).admin?.login, 'Octo');
 });
 
 test('the two paths never mix: storing one clears the other, including the App key file', () => {
@@ -884,6 +987,7 @@ test('the two paths never mix: storing one clears the other, including the App k
     assert.equal(back.connect, undefined);
     assert.equal(back.env.PROPR_GH_RELAY_TOKEN, undefined);
     assert.equal(back.env.PROPR_GH_RELAY_URL, undefined);
+    assert.equal(back.env.PROPR_WEB_AUTH_MODE, undefined);
     assert.equal(back.env.GH_AUTH_MODE, 'app');
     assert.equal(back.env.GITHUB_EVENT_INTAKE_MODE, 'direct_webhook');
 });
@@ -1043,8 +1147,7 @@ test('device sign-in: the default ProPR App path shows a GitHub code, polls on G
     assert.deepEqual(h.relay.enrolled, [{ installation_id: 77, label: 'fly:propr-test@machine-1' }]);
     assert.deepEqual(h.relay.auth.slice(0, 2), [`me Bearer ${DEVICE_USER_TOKEN}`, `enroll Bearer ${DEVICE_USER_TOKEN}`]);
     assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, RELAY_TOKEN);
-    // TODO(#3867): the sign-in app step goes once #3867's device sign-in mode is in.
-    assert.match(await (await h.request('/setup', { cookie })).text(), /Register the sign-in app/);
+    assert.match(await (await h.request('/setup', { cookie })).text(), /Sign in as the administrator/);
     assert.equal((await h.request('/setup/connect/device', { cookie })).headers.get('location'), '/setup', 'the code page is gone');
 
     const volume = volumeText(h.store);
@@ -1128,6 +1231,27 @@ test('device sign-in with more than one installation: pick without pasting anyth
     assert.equal(picked.status, 303);
     assert.deepEqual(relay.enrolled, [{ installation_id: 78, label: 'fly:propr-test@machine-1' }]);
     assert.ok(!volumeText(h.store).includes(DEVICE_USER_TOKEN));
+});
+
+test('cancelling device enrollment during relay issuance revokes the unused grant', async () => {
+    const enrolling = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const relay = relayFake({ holdEnroll: release.promise, enrollStarted: () => enrolling.resolve() });
+    const h = await startWizard({ relay, device: deviceFake({ polls: ['token'] }) });
+    const cookie = await claim(h);
+    await startDevice(h, cookie);
+    h.advance(5_000);
+    const pending = h.request('/setup/connect/device', { cookie });
+    await enrolling.promise;
+    assert.equal((await h.request('/setup/connect/device/cancel', { method: 'POST', cookie })).status, 303);
+    release.resolve();
+
+    const stale = await pending;
+    assert.equal(stale.status, 400);
+    assert.match(await stale.text(), /GitHub sign-in changed/);
+    assert.equal(readLaunchConfig(h.store).connect, undefined);
+    assert.deepEqual(relay.revoked, [{ installation_id: 77, token_id: 'tok-1' }]);
+    assert.equal(relay.auth.some(entry => entry.startsWith('mint ')), false);
 });
 
 test('a held device sign-in is used once: a second pick asks to sign in again', async () => {

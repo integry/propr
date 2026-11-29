@@ -82,11 +82,14 @@ export function validateRelease({
     }
   }
 
-  // The Fly dashboard launch's root fly.toml pulls the released app image
-  // (packages/cli/scripts/render-fly-launch-toml.ts regenerates it).
-  const flyImages = [...(flyLaunchToml ?? "").matchAll(/^\s*image\s*=\s*"([^"]*)"/gm)].map((match) => match[1]);
-  if (flyImages.length !== 1 || flyImages[0] !== `${RELEASE_IMAGE_REPOSITORIES.app}:${version}`) {
-    errors.push(`fly.toml [build] image must be ${RELEASE_IMAGE_REPOSITORIES.app}:${version}; found ${flyImages.join(", ") || "none"} (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)`);
+  // The generated dashboard config builds the checkout so startup includes the launch entry.
+  const buildTable = (flyLaunchToml ?? "").split(/^[ \t]*(?=\[)/m)
+    .find((table) => /^\[build\][ \t]*(?:#[^\r\n]*)?\r?\n/.test(table));
+  const buildSettings = (buildTable ?? "").split(/\r?\n/).slice(1)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (buildSettings.length !== 1 || !/^dockerfile[ \t]*=[ \t]*"docker\/Dockerfile\.app\.prod"(?:[ \t]*#.*)?$/.test(buildSettings[0])) {
+    errors.push("fly.toml [build] must build docker/Dockerfile.app.prod from source (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)");
   }
 
   if (tag && tag !== `v${version}`) {

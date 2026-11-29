@@ -1,6 +1,5 @@
 /**
- * Fly dashboard launch (#3827): the committed fly.toml files (root: the
- * released image; deploy/fly/source/fly.toml: build from source) and the
+ * Fly dashboard launch (#3827): the committed fly.toml files build from source. They and the
  * container entry stay generated from the `propr deploy fly` builders, so
  * they cannot drift from the CLI or from each other.
  * Run with: npx tsx --test test/flyLaunchLayout.test.ts
@@ -8,15 +7,15 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { test } from 'node:test';
 import { FLY_GENERATED_SECRETS } from '@propr/shared';
 import { buildAppEnv, FLY_DEFAULTS, FLY_REDIS_PERSISTENCE_FLAGS, type FlyDeployPlan } from '../packages/cli/src/commands/deploy/flyMachineConfig.ts';
 import {
-    FLY_LAUNCH_BOOT_ENV_KEYS, FLY_LAUNCH_DOCKERFILE, FLY_LAUNCH_ENTRYPOINT, FLY_LAUNCH_MISSING_ENTRY_MESSAGE, FLY_LAUNCH_PROCESS_SCRIPT,
-    FLY_LAUNCH_SOURCE_CONFIG, flyLaunchConfigs, flyLaunchEnv, flyLaunchPlan, renderFlyLaunchToml,
+    FLY_LAUNCH_BOOT_ENV_KEYS, FLY_LAUNCH_DOCKERFILE, FLY_LAUNCH_ENTRYPOINT, FLY_LAUNCH_PROCESS_COMMAND,
+    FLY_LAUNCH_CONFIG_PATHS, FLY_LAUNCH_SOURCE_CONFIG, flyLaunchEnv, flyLaunchPlan, renderFlyLaunchToml,
 } from '../packages/cli/src/commands/deploy/flyLaunchToml.ts';
 import { applyLaunchEnv, readLaunchConfig } from '../src/flyLaunch/launchConfig.ts';
 import { createLaunchStore } from '../src/flyLaunch/launchStore.ts';
@@ -25,32 +24,20 @@ import { resolveFlyMachineStop } from '../src/flyMachineStop.ts';
 const root = new URL('..', import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), 'utf8');
 
-const version = (JSON.parse(read('package.json')) as { version: string }).version;
-const configs = flyLaunchConfigs(version);
-const configPaths = configs.map((config) => config.path);
-
-/** A config with its [build] table (up to the next table) removed. */
-const withoutBuild = (toml: string): string => toml.replace(/^\[build\]\n(?:(?!\[).*\n)*/m, '');
+const configPaths = FLY_LAUNCH_CONFIG_PATHS;
 
 test('the committed fly.toml files are the generated ones (npx tsx packages/cli/scripts/render-fly-launch-toml.ts)', () => {
     assert.deepEqual(configPaths, ['fly.toml', FLY_LAUNCH_SOURCE_CONFIG]);
-    for (const config of configs) assert.equal(read(config.path), renderFlyLaunchToml(config.path, config.build), config.path);
+    for (const path of configPaths) assert.equal(read(path), renderFlyLaunchToml(path), path);
 });
 
-test('the root fly.toml pulls the released app image pinned to the package version', () => {
-    const toml = read('fly.toml');
-    assert.match(toml, new RegExp(`^  image = "propr/app:${version.replaceAll('.', '\\.')}"$`, 'm'));
-    assert.doesNotMatch(toml, /^\s*dockerfile\s*=/m);
-    assert.doesNotMatch(toml, /:latest"/);
-});
-
-test('the source config builds the app Dockerfile, resolved from its own directory as flyctl does', () => {
-    const toml = read(FLY_LAUNCH_SOURCE_CONFIG);
+for (const path of configPaths) test(`${path} builds the app Dockerfile from the checkout`, () => {
+    const toml = read(path);
     const dockerfile = /^  dockerfile = "([^"]+)"$/m.exec(toml)?.[1];
     assert.ok(dockerfile, 'dockerfile is set');
-    // flyctl: filepath.Join(filepath.Dir(configPath), build.dockerfile); the build context is the working directory.
-    assert.equal(posix.join(posix.dirname(FLY_LAUNCH_SOURCE_CONFIG), dockerfile), FLY_LAUNCH_DOCKERFILE);
-    assert.ok(existsSync(new URL(posix.join(posix.dirname(FLY_LAUNCH_SOURCE_CONFIG), dockerfile), root)));
+    const resolved = posix.join(posix.dirname(path), dockerfile);
+    assert.equal(resolved, FLY_LAUNCH_DOCKERFILE);
+    assert.ok(existsSync(new URL(resolved, root)));
     assert.doesNotMatch(toml, /^\s*image\s*=/m);
 });
 
@@ -64,12 +51,9 @@ test('propr deploy fly keeps its own 1 GB sizing', () => {
     assert.equal(FLY_DEFAULTS.memoryMb, 1024);
 });
 
-test('the two configs differ only in [build]', () => {
-    const [prebuilt, source] = configPaths.map((path) => read(path));
-    const body = (toml: string): string => withoutBuild(toml).split('\n').filter((line) => !line.startsWith('# ')).join('\n');
-    assert.ok(body(prebuilt).includes('[env]') && body(prebuilt).includes('[[vm]]'));
-    assert.equal(body(prebuilt), body(source));
-    assert.notEqual(prebuilt, source);
+test('the two configs differ only in the relative Dockerfile path', () => {
+    const [primary, nested] = configPaths.map(read);
+    assert.equal(nested.replace('../../../docker/', 'docker/'), primary);
 });
 
 for (const path of configPaths) test(`${path} holds no secrets and no account-specific values`, () => {
@@ -101,29 +85,26 @@ test('the entry runs Redis with the CLI flags and starts the launch entry', () =
     const script = read(FLY_LAUNCH_ENTRYPOINT);
     assert.ok(script.includes(`--bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" ${FLY_REDIS_PERSISTENCE_FLAGS} &`));
     assert.match(script, /^node dist\/src\/flyLaunch\.js &$/m);
-    for (const path of configPaths) assert.ok(read(path).includes(`  app = ${JSON.stringify(`sh -c '${FLY_LAUNCH_PROCESS_SCRIPT}'`)}\n`), path);
+    for (const path of configPaths) assert.ok(read(path).includes(`  app = ${JSON.stringify(FLY_LAUNCH_PROCESS_COMMAND)}\n`), path);
     const dockerfile = read(FLY_LAUNCH_DOCKERFILE);
     assert.match(dockerfile, new RegExp(`COPY ${FLY_LAUNCH_ENTRYPOINT} \\./${FLY_LAUNCH_ENTRYPOINT}`));
     assert.match(dockerfile, /apk add --no-cache [^\n]* valkey valkey-cli/);
 });
 
-test('an image without the launch entry logs how to build from source and exits 0 (stays stopped)', () => {
-    assert.doesNotMatch(FLY_LAUNCH_PROCESS_SCRIPT, /'/, 'fits in one single-quoted sh -c argument');
+test('the default process starts the entrypoint and fails if the image is missing it', () => {
+    const command = JSON.parse(/^  app = ("[^"]+")$/m.exec(read('fly.toml'))![1]);
     const dir = mkdtempSync(join(tmpdir(), 'fly-launch-process-'));
     try {
-        const missing = spawnSync('sh', ['-c', FLY_LAUNCH_PROCESS_SCRIPT], { cwd: dir, encoding: 'utf8' });
-        assert.equal(missing.status, 0);
-        assert.equal(missing.stdout, '');
-        assert.equal(missing.stderr.trim(), FLY_LAUNCH_MISSING_ENTRY_MESSAGE);
-        assert.ok(missing.stderr.includes(FLY_LAUNCH_SOURCE_CONFIG));
+        const missing = spawnSync('sh', ['-c', command], { cwd: dir, encoding: 'utf8' });
+        assert.ok(missing.status && missing.status > 0);
+        assert.ok(missing.stderr.includes(FLY_LAUNCH_ENTRYPOINT));
 
         const entry = join(dir, FLY_LAUNCH_ENTRYPOINT);
         mkdirSync(dirname(entry), { recursive: true });
-        writeFileSync(entry, 'echo started "$$" >&2\nexit 3\n');
-        chmodSync(entry, 0o644);
-        const present = spawnSync('sh', ['-c', `echo $$; ${FLY_LAUNCH_PROCESS_SCRIPT}`], { cwd: dir, encoding: 'utf8' });
+        writeFileSync(entry, 'echo started\nexit 3\n');
+        const present = spawnSync('sh', ['-c', command], { cwd: dir, encoding: 'utf8' });
         assert.equal(present.status, 3, 'the entry exit code is the container exit code');
-        assert.equal(present.stderr.trim(), `started ${present.stdout.trim()}`, 'exec keeps the same process');
+        assert.equal(present.stdout.trim(), 'started');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

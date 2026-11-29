@@ -12,12 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deploy from the Fly dashboard** (#3827)
   - A committed root `fly.toml`, generated from the `propr deploy fly`
     builders, lets **Launch an App → From GitHub** run the control plane with
-    ProPR and Redis (Valkey) in one container. It pulls the released
-    `propr/app:<version>` image (no build); `release:verify` keeps the pin at
-    the package version. `deploy/fly/source/fly.toml`, picked with the
-    dashboard's Config path, builds a modified fork from source instead. The
-    prebuilt path works from the next release: an older image logs how to
-    use the source config and stays stopped.
+    ProPR and Redis (Valkey) in one container. Fly builds the production app
+    image from the selected GitHub checkout.
   - The launch configs size the Machine at 512 MB with 512 MB of swap, so an
     always-on instance fits the Free Plan's $5 credit (about $3.20 a month);
     `fly scale memory 1024` raises it. `propr deploy fly` keeps 1 GB.
@@ -34,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     enrolls a relay token
     labelled `fly:<app>@<host>`. It then stores relay auth with
     `routing_websocket` intake, so no public webhook or own App is needed.
-    Browser sign-in uses a GitHub OAuth App you register. The advanced
+    Administrator and browser sign-in use GitHub device flow. The advanced
     choice creates your own App with the manifest flow, as before.
   - Idle shutdown (off by default) needs no stop token in this layout. On
     the ProPR App path it registers the instance's `/wake` URL with Connect,

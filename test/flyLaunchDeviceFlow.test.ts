@@ -63,3 +63,45 @@ test('a network failure while polling keeps the code; disabled is rechecked afte
 
     assert.equal(createDeviceEnrollment({}).available(), false, 'no client ID: never offered');
 });
+
+test('cancelled starts and failed polls from an older device sign-in cannot replace the current code', async () => {
+    const staleStart = Promise.withResolvers<Response>();
+    const stalePoll = Promise.withResolvers<Response>();
+    const starts = [staleStart.promise, Promise.resolve(Response.json(CODE)), Promise.resolve(Response.json({ ...CODE, user_code: 'NEXT-1234' }))];
+    const fetcher: typeof fetch = async url => String(url).endsWith('/device/code') ? starts.shift()! : stalePoll.promise;
+    let now = 0;
+    const device = createDeviceEnrollment({ clientId: 'Iv23li', fetcher, now: () => now });
+
+    const cancelled = device.start();
+    device.cancel();
+    await device.start();
+    staleStart.resolve(Response.json({ ...CODE, user_code: 'STALE-1234' }));
+    assert.equal(await cancelled, false);
+    const current = await device.poll();
+    assert.equal(current.kind, 'waiting');
+    assert.equal(current.userCode, CODE.user_code);
+
+    now += 5_000;
+    const pending = device.poll();
+    await device.start();
+    stalePoll.resolve(Response.json({ error: 'device_flow_disabled' }, { status: 400 }));
+    assert.deepEqual(await pending, { kind: 'none' });
+    assert.equal(device.available(), true);
+    const next = await device.poll();
+    assert.equal(next.kind, 'waiting');
+    assert.equal(next.userCode, 'NEXT-1234');
+});
+
+test('a token returned after the local device deadline does not authorize the attempt', async () => {
+    const delayed = Promise.withResolvers<Response>();
+    const fetcher: typeof fetch = async url => String(url).endsWith('/device/code') ? Response.json(CODE) : delayed.promise;
+    let now = 0;
+    const device = createDeviceEnrollment({ clientId: 'Iv23li', fetcher, now: () => now });
+    await device.start();
+    now += 5_000;
+    const polling = device.poll();
+    now = CODE.expires_in * 1_000;
+    delayed.resolve(Response.json({ access_token: 'late-token' }));
+    await assert.rejects(polling, /code expired/);
+    assert.deepEqual(await device.poll(), { kind: 'none' });
+});
