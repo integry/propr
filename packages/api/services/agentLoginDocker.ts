@@ -18,6 +18,7 @@ import {
   AgentConfigPathUnavailableError,
   assertCodexConfigPathAvailable,
   resolveDefaultConfigPath,
+  sizeOpenCodeLoginPty,
   type AgentConfig,
 } from '@propr/core';
 import type { DockerCommandResult } from './agentLoginDockerProcess.js';
@@ -217,7 +218,7 @@ export function buildAgentLoginCreateArgs(
     ...environment,
     '-w', CONTAINER_WORKSPACE,
     image,
-    ...descriptor.command,
+    ...(agent.type === 'opencode' ? sizeOpenCodeLoginPty(descriptor.command) : descriptor.command),
   ];
 }
 

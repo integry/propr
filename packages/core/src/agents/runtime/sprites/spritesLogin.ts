@@ -2,7 +2,7 @@ import type { Sprite } from '@fly/sprites';
 import logger from '../../../utils/logger.js';
 import {
     assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
-    REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment,
+    REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, sizeOpenCodeLoginPty,
     RemoteLoginCapacityError, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesProvisioning.js';
@@ -44,7 +44,9 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
             await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', 'mkdir', '-p', '-m', '700', ...directories], { cwd: REMOTE_LOGIN_HOME, timeout: 30_000 });
         }
         const environment = remoteLoginEnvironment(request, SPRITE_LOGIN_PATH);
-        const command = sprite.spawn('sudo', ['-n', SU_EXEC, 'node', 'env', '-i', ...environment, ...request.command],
+        // The exec size parameters alone can leave the child PTY at zero columns.
+        const args = request.agentType === 'opencode' ? sizeOpenCodeLoginPty(request.command) : request.command;
+        const command = sprite.spawn('sudo', ['-n', SU_EXEC, 'node', 'env', '-i', ...environment, ...args],
             { tty: true, cwd: REMOTE_LOGIN_HOME, cols: REMOTE_LOGIN_COLUMNS, rows: REMOTE_LOGIN_ROWS });
         const listeners: Array<(chunk: string) => void> = [];
         const buffered: string[] = [];
@@ -52,8 +54,8 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
             if (listeners.length === 0) buffered.push(chunk);
             else for (const listener of listeners) listener(chunk);
         };
-        command.stdout.on('data', (chunk: Buffer | string) => emit(chunk.toString()));
-        command.stderr.on('data', (chunk: Buffer | string) => emit(chunk.toString()));
+        command.stdout.setEncoding('utf8').on('data', emit);
+        command.stderr.setEncoding('utf8').on('data', emit);
         const exited = new Promise<number>((resolve, reject) => {
             command.once('exit', (code: number) => resolve(code));
             command.once('error', (error: Error) => reject(error));
