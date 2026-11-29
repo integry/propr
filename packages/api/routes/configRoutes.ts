@@ -135,9 +135,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     const result = await withConfigLock(redisClient, lockKey, async lock => {
       return saveThenPublishConfigUpdate({
         save: () => save(validated.value),
-        publish: async () => {
-          await publishConfigUpdate(subtype);
-        },
+        publish: () => publishConfigUpdate(subtype),
         lock,
         publicationContext: subtype,
         committedErrorMessage,
@@ -223,9 +221,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
             await lock.assertLockHeld();
           });
         },
-        publish: async () => {
-          await publishConfigUpdate('repos_update');
-        },
+        publish: () => publishConfigUpdate('repos_update'),
         lock,
         publicationContext: 'repos_update',
         committedErrorMessage: 'Repository configuration was saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
@@ -375,47 +371,25 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     '/api/config/primary-processing-labels GET'
   );
 
-  async function postPrimaryProcessingLabels(req: Request, res: Response): Promise<void> {
-    const bodyValidation = validateJsonObjectBody(req.body);
-    if (!bodyValidation.ok) {
-      res.status(400).json({ error: bodyValidation.error });
-      return;
+  const postPrimaryProcessingLabels = createJsonPostHandler<string[]>({
+    lockKey: 'config:primary-processing-labels:lock',
+    pickValue: body => body.primary_processing_labels,
+    validate: value => {
+      const labels = validateStringArray(value, 'primary_processing_labels');
+      if (typeof labels === 'string' || labels.length === 0) return failure('primary_processing_labels must be a non-empty array of strings');
+      const normalized = normalizeStringEntries(labels);
+      return normalized.length > 0 ? success(normalized) : failure('At least one valid label is required');
+    },
+    save: labels => configStore.savePrimaryProcessingLabels(labels),
+    subtype: 'primary_processing_labels_update',
+    body: labels => ({ primary_processing_labels: labels }),
+    committedErrorMessage: 'Primary processing labels were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
+    activity: {
+      description: labels => `Updated primary processing labels (${labels.length} labels)`,
+      idSuffix: 'primary-processing-labels-update',
+      type: 'config_updated'
     }
-
-    const { primary_processing_labels } = bodyValidation.value;
-    if (!Array.isArray(primary_processing_labels) || primary_processing_labels.length === 0) {
-      res.status(400).json({ error: 'primary_processing_labels must be a non-empty array of strings' });
-      return;
-    }
-    if (!primary_processing_labels.every(label => typeof label === 'string')) {
-      res.status(400).json({ error: 'primary_processing_labels must be a non-empty array of strings' });
-      return;
-    }
-    const labels = normalizeStringEntries(primary_processing_labels);
-    if (labels.length === 0) {
-      res.status(400).json({ error: 'At least one valid label is required' });
-      return;
-    }
-
-    const result = await withConfigLock(redisClient, 'config:primary-processing-labels:lock', async lock => {
-      return saveThenPublishConfigUpdate({
-        save: () => configStore.savePrimaryProcessingLabels(labels),
-        publish: async () => {
-          await publishConfigUpdate('primary_processing_labels_update');
-        },
-        lock,
-        publicationContext: 'primary_processing_labels_update',
-        committedErrorMessage: 'Primary processing labels were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
-        successBody: { success: true, primary_processing_labels: labels }
-      });
-    });
-    if (result.status === 200) {
-      try {
-        await logActivityHelper(`Updated primary processing labels (${labels.length} labels)`, 'primary-processing-labels-update', 'config_updated', req.user?.username);
-      } catch (error) { console.error('Failed to log primary processing labels update activity:', error); }
-    }
-    res.status(result.status).json(result.body);
-  }
+  });
 
   async function getSummarizationSettings(_req: Request, res: Response): Promise<void> {
     try {

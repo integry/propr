@@ -268,7 +268,7 @@ function resolveKnownModelAliasLabel(label: string, agents: { config: AgentConfi
 
 export class UnknownAgentAliasError extends Error {
     constructor(readonly alias: string) {
-        super(`No agent with alias \`${alias.replaceAll('\`', '')}\` is configured; add one in Settings → Agents (or \`create_agent_configuration\`).`);
+        super(`No agent with alias \`${alias.replaceAll('`', '')}\` is configured; add one in Settings → Agents (or \`create_agent_configuration\`).`);
         this.name = 'UnknownAgentAliasError';
     }
 }

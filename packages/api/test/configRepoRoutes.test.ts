@@ -100,22 +100,14 @@ test('POST repository config persists an enabled option without enabling other r
 
 test('POST repository config synchronizes changed visual previews across branch entries', async () => {
   const saveMonitoredRepos = mock.fn(async () => true);
-  const routes = createRepoPostRoutes([
-    {
-      id: 'repo-main',
-      name: 'integry/propr',
-      enabled: true,
-      baseBranch: 'main',
-      visualPreview: { enabled: false, types: ['image'] }
-    },
-    {
-      id: 'repo-release',
-      name: 'integry/propr',
-      enabled: true,
-      baseBranch: 'release',
-      visualPreview: { enabled: false, types: ['image'] }
-    }
-  ], saveMonitoredRepos);
+  const previousRepos: RepoToMonitor[] = ['main', 'release'].map(baseBranch => ({
+    id: `repo-${baseBranch}`,
+    name: 'integry/propr',
+    enabled: true,
+    baseBranch,
+    visualPreview: { enabled: false, types: ['image'] }
+  }));
+  const routes = createRepoPostRoutes(previousRepos, saveMonitoredRepos);
   const response = createResponse();
   const visualPreview = {
     githubAttachmentPlan: 'paid' as const,
@@ -124,20 +116,8 @@ test('POST repository config synchronizes changed visual previews across branch 
     instructions: 'Show desktop and mobile.'
   };
 
-  await routes.postRepos({
-    body: {
-      repos_to_monitor: [
-        { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', visualPreview },
-        {
-          id: 'repo-release',
-          name: 'integry/propr',
-          enabled: true,
-          baseBranch: 'release',
-          visualPreview: { enabled: false, types: ['image'] }
-        }
-      ]
-    }
-  } as never, response as never);
+  const repos = [{ ...previousRepos[0], visualPreview }, previousRepos[1]];
+  await routes.postRepos({ body: { repos_to_monitor: repos } } as never, response as never);
 
   assert.equal(response.statusCode, 200);
   assert.deepEqual(

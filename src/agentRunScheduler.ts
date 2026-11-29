@@ -131,8 +131,7 @@ export async function isAgentOwnerInstanceMember(ownerId: string, database: Knex
     const username = grant?.github_username || member?.github_username || null;
     const settings = await getConfigWithClient<Record<string, unknown>>('settings', {}, database, true);
     if (!isGithubUserWhitelisted(username, configuredGithubUserWhitelist(settings ?? {}))) return false;
-    if (member || grant) return true;
-    return username !== null && bootstrapAdminUsernames().includes(username.toLowerCase());
+    return Boolean(member || grant || (username && bootstrapAdminUsernames().includes(username.toLowerCase())));
 }
 
 /**

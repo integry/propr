@@ -6,7 +6,6 @@ import { getDefaultModel, resolveModelAlias } from '../config/modelAliases.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentExecutionResult, AgentTerminationReason, AnalysisResult } from '../agents/types.js';
 import { generateTaskImportPrompt, IssueRef, IssueDetails } from './prompts/promptGenerator.js';
-import { buildClaudeDockerImage as buildDockerImageInternal } from './docker/dockerExecutor.js';
 import { runAgent } from '../agents/runtime/registry.js';
 import { buildClaudeServiceRunSpec } from './claudeServiceRunSpec.js';
 import {
@@ -270,7 +269,7 @@ export async function generateTaskSummary(options: GenerateTaskSummaryOptions): 
     }
 }
 
-export const buildClaudeDockerImage = buildDockerImageInternal;
+export { buildClaudeDockerImage } from './docker/dockerExecutor.js';
 
 export { generateTaskImportPrompt };
 

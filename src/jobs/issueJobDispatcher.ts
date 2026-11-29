@@ -411,6 +411,31 @@ function admissionParentLink(issue: CurrentIssueData, target: IssueJobData): Pic
     return { agentAdmissionParent: scope };
 }
 
+async function handleDispatchFailure(
+    error: unknown,
+    context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
+    deps: DispatcherDeps,
+): Promise<never> {
+    const { job, issueRef, submission, octokit, log } = context;
+    const { id: jobId } = job;
+    if (error instanceof UnknownAgentAliasError && octokit) {
+        log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
+        await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
+            kind: 'agent-configuration', scope: 'dispatch', fingerprint: error.alias, body: error.message,
+        }, { log });
+        if (submission) await deps.recordDispatchFailure(submission.id, error.message);
+        throw new UnrecoverableError(error.message);
+    }
+    if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
+    log.error({
+        jobId,
+        issue: issueRef.number,
+        errMessage: (error as Error).message,
+        stack: (error as Error).stack
+    }, 'Error in matrix dispatcher, job will fail and not dispatch children');
+    throw error;
+}
+
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
     const { id: jobId, name: jobName, data: issueRef } = job;
     const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
@@ -518,21 +543,6 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         return { status: 'dispatched', jobsEnqueued, issueNumber: issueRef.number };
 
     } catch (error) {
-        if (error instanceof UnknownAgentAliasError && octokit) {
-            correlatedLogger.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
-            await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
-                kind: 'agent-configuration', scope: 'dispatch', fingerprint: error.alias, body: error.message,
-            }, { log: correlatedLogger });
-            if (submission) await deps.recordDispatchFailure(submission.id, error.message);
-            throw new UnrecoverableError(error.message);
-        }
-        if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
-        correlatedLogger.error({
-            jobId,
-            issue: issueRef.number,
-            errMessage: (error as Error).message,
-            stack: (error as Error).stack
-        }, 'Error in matrix dispatcher, job will fail and not dispatch children');
-        throw error;
+        return handleDispatchFailure(error, { job, issueRef, submission, octokit, log: correlatedLogger }, deps);
     }
 }
