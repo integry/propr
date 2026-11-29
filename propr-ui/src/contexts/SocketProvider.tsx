@@ -449,9 +449,5 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({
     ...activitySurface.subscriptions,
   };
 
-  return (
-    <SocketContext.Provider value={value}>
-      {children}
-    </SocketContext.Provider>
-  );
+  return <SocketContext.Provider value={value}>{children}</SocketContext.Provider>;
 };
