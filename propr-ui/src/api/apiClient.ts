@@ -1,9 +1,10 @@
 import { DEMO_MODE_READ_ONLY_CODE, DESKTOP_TRANSPORT_SCOPE_HEADER } from '@propr/shared';
 import { normalizeApiBaseUrl, ProprClient, ProprClientError } from '@propr/client';
 import type { DesktopBridge } from '../../../apps/desktop/src/shared/contract';
-import { getRuntimeApiBaseUrlState, pathWithActiveHostedTunnelFlow } from '../config/runtimeConfig';
-import { currentUiPathname, isDesktopRuntime, navigateToUiPath } from '../config/runtimeMode';
+import { getRuntimeApiBaseUrlState } from '../config/runtimeConfig';
+import { isDesktopRuntime } from '../config/runtimeMode';
 import { DESKTOP_ACCESS_INVALID_EVENT, DESKTOP_GITHUB_AUTHORIZATION_REQUIRED_EVENT, GITHUB_REAUTH_REASON_MESSAGES, knownGitHubReauthReason } from '../desktop/types';
+import { navigateToBrowserLogin } from './browserLoginNavigation';
 import { reportGitHubTokenRefreshError } from './githubTokenRefresh';
 import { demoModeUnavailableResponse } from './demoModeRequestGate';
 
@@ -317,10 +318,7 @@ const throwUnauthorizedResponse = async (data: ApiErrorBody | null, response: Re
       ? 'This desktop connection was revoked or expired.'
       : 'Desktop authentication is required.');
   }
-  if (currentUiPathname() === '/login') throw new Error('Authentication required');
-  // Preserve only the validated active flow so login/OAuth cannot be driven by
-  // arbitrary raw URL input or copied sessionStorage.
-  navigateToUiPath(pathWithActiveHostedTunnelFlow('/login'));
+  navigateToBrowserLogin(data?.code, data?.reason);
   throw new Error('Authentication required');
 };
 
