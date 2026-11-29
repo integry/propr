@@ -14,7 +14,10 @@ import path from 'node:path';
 
 const TRANSFER = path.join(process.cwd(), 'scripts/task-file-transfer.py');
 const HELPER = path.join(process.cwd(), 'scripts/privileged-post-task.sh');
-const ENTRYPOINTS = fs.readdirSync(path.join(process.cwd(), 'scripts')).filter(name => name.endsWith('-entrypoint.sh'));
+// Agent-image entrypoints only. fly-launch-entrypoint.sh is the control-plane (app image) entry for
+// Fly dashboard launches: it starts ProPR and Valkey, never runs a task, and ships in Dockerfile.app.prod.
+const APP_IMAGE_ENTRYPOINTS = new Set(['fly-launch-entrypoint.sh']);
+const ENTRYPOINTS = fs.readdirSync(path.join(process.cwd(), 'scripts')).filter(name => name.endsWith('-entrypoint.sh') && !APP_IMAGE_ENTRYPOINTS.has(name));
 
 function withSandbox(body: (dir: string) => void): void {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'propr-post-task-')));
