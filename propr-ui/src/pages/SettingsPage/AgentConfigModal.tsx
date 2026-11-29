@@ -38,14 +38,11 @@ interface AgentConfigModalProps {
   onClose: () => void;
   onSave: (agent: AgentConfig, options?: { loginAfterSave: boolean; credential?: PendingAgentCredential }) => void;
   saving?: boolean;
+  onStoredCredentialRemoved?: (agentId: string) => void;
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent,
-  existingAliases,
-  onClose,
-  onSave,
-  saving = false,
+  agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved,
 }) => {
   const isEditing = agent !== null;
 
@@ -375,6 +372,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 setPendingCredential(next);
                 setErrors(prev => ({ ...prev, pastedCredential: '' }));
               }}
+              onStoredCredentialRemoved={onStoredCredentialRemoved}
               error={errors.pastedCredential}
             />
           )}

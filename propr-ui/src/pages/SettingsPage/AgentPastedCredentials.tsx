@@ -20,6 +20,8 @@ interface AgentPastedCredentialsProps {
   agentId?: string;
   value: PendingAgentCredential | null;
   onChange: (next: PendingAgentCredential | null) => void;
+  /** Called after a stored credential is removed, so the agent's health can be rechecked. */
+  onStoredCredentialRemoved?: (agentId: string) => void;
   error?: string;
 }
 
@@ -84,7 +86,7 @@ const CredentialInput: React.FC<{
  * when the agent is saved and is never shown again. Saved agents show which
  * kinds are set, with the last four characters only.
  */
-const AgentPastedCredentials: React.FC<AgentPastedCredentialsProps> = ({ type, agentId, value, onChange, error }) => {
+const AgentPastedCredentials: React.FC<AgentPastedCredentialsProps> = ({ type, agentId, value, onChange, onStoredCredentialRemoved, error }) => {
   const definitions = useMemo(() => pastedAgentCredentialDefinitions(type), [type]);
   const [selected, setSelected] = useState<PastedAgentCredentialKind | undefined>(value?.kind ?? definitions[0]?.kind);
   const [status, setStatus] = useState<AgentCredentialStatusResponse | null>(null);
@@ -121,6 +123,7 @@ const AgentPastedCredentials: React.FC<AgentPastedCredentialsProps> = ({ type, a
     setStatusError(null);
     try {
       setStatus(await clearAgentCredential(agentId, definition.kind));
+      onStoredCredentialRemoved?.(agentId);
     } catch (removeError) {
       setStatusError((removeError as Error).message);
     } finally {

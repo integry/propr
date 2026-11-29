@@ -204,6 +204,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
             onCloseAddModal?.();
           }}
           onSave={handleSaveAgent}
+          onStoredCredentialRemoved={recheck}
           saving={saving}
         />
       )}
