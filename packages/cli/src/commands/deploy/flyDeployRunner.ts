@@ -94,6 +94,15 @@ export interface FlyDeployResult {
   deployed: string;
 }
 
+export function flyRuntimeCredentialNote(plan: FlyDeployPlan, names: ReadonlySet<string>): string | undefined {
+  if (plan.agentRuntime === "sprites" && !names.has("SPRITES_TOKEN") && !names.has("PROPR_SPRITES_TOKEN")) {
+    return `For Sprites agent runs, set SPRITES_TOKEN or PROPR_SPRITES_TOKEN on ${plan.app}, then rerun propr deploy fly to pass it to the app container.`;
+  }
+  if (plan.agentRuntime === "fly-machines" && !names.has("PROPR_FLY_API_TOKEN") && !names.has("FLY_API_TOKEN")) {
+    return `Set the agent app's deploy token as PROPR_FLY_API_TOKEN or FLY_API_TOKEN on ${plan.app}, then rerun propr deploy fly to pass it to the app container.`;
+  }
+}
+
 /**
  * Make sure the data volume really has the plan's capacity. Reuse matches by
  * name and region only, so a volume from an earlier, smaller deploy (1 GB by
@@ -195,10 +204,11 @@ export async function runFlyDeploy(
   }
   // Size everything carved out of the volume (the legacy Docker filesystem)
   // from its confirmed capacity. Containers in a multi-container Machine see
-  // only the secrets they list, so list every secret the app will have,
-  // including ones left by earlier deploys (Fly never removes them).
+  // only the secrets they list. Include all names returned by Fly, including
+  // secrets set outside ProPR, as well as the ones staged by this deploy.
+  const secretNames = new Set([...existing, ...Object.keys(toSet)]);
   const deployPlan: FlyDeployPlan = {
-    ...plan, volumeSizeGb, githubAppKey, secretNames: [...new Set([...existing, ...Object.keys(toSet)])].sort(),
+    ...plan, volumeSizeGb, githubAppKey, secretNames: [...secretNames].sort(),
   };
   await target.setSecrets(plan.app, toSet);
   const secretsSet = Object.keys(toSet).sort();
@@ -208,6 +218,8 @@ export async function runFlyDeploy(
 
   const deployed = await target.deploy(deployPlan, volume, log);
   log(deployed);
+  const credentialNote = flyRuntimeCredentialNote(plan, secretNames);
+  if (credentialNote) log(`Note: ${credentialNote}`);
   return { appCreated, volumeCreated: volume.created, secretsSet, secretsKept, volumeSizeGb, deployed };
 }
 

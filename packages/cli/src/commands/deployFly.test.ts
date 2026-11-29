@@ -193,15 +193,14 @@ test("a base64 GitHub App key already in the stack .env wires the key file witho
   assert.equal(bare.githubAppKey, false);
 });
 
-test("without a tunnel flag the local tunnel token is not copied and a missing Sprites token is noted", () => {
+test("without a tunnel flag the local tunnel token is not copied", () => {
   const saved = process.env.SPRITES_TOKEN;
   delete process.env.SPRITES_TOKEN;
   try {
     const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
-    const { secrets, notes } = collectFlySecrets(plan, { app: "my-propr" }, { PROPR_UI_TUNNEL_TOKEN: "local", TUNNEL_TOKEN: "x" });
+    const { secrets } = collectFlySecrets(plan, { app: "my-propr" }, { PROPR_UI_TUNNEL_TOKEN: "local", TUNNEL_TOKEN: "x" });
     assert.deepEqual(secrets, {});
     assert.equal(plan.tunnel, undefined);
-    assert.ok(notes.some((n) => n.includes("No Sprites token")));
   } finally {
     if (saved !== undefined) process.env.SPRITES_TOKEN = saved;
   }

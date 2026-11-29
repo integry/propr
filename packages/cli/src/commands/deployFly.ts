@@ -29,6 +29,7 @@ import { describeFlyBrowserAuth, flyOAuthCallbackUrl, planFlyBrowserAuth, type F
 import {
   createFlyctlTarget,
   createMachinesApiTarget,
+  flyRuntimeCredentialNote,
   runFlyDeploy,
   writeFlyFiles,
   type FlyDeployResult,
@@ -204,17 +205,11 @@ export function collectFlySecrets(
 
   const spritesToken = options.spritesToken ?? process.env.SPRITES_TOKEN;
   if (spritesToken) secrets.SPRITES_TOKEN = spritesToken;
-  else if (plan.agentRuntime === "sprites" && !secrets.SPRITES_TOKEN) {
-    notes.push("No Sprites token: agent runs fail until you set one (`fly secrets set SPRITES_TOKEN=... --app " + plan.app + "`, or rerun with --sprites-token).");
-  }
   if (options.machineStopToken) {
     if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token is only used with --idle-shutdown");
     secrets[FLY_MACHINE_STOP_TOKEN_SECRET] = options.machineStopToken.trim();
   }
   if (options.agentFlyToken) secrets.PROPR_FLY_API_TOKEN = options.agentFlyToken;
-  else if (plan.agentRuntime === "fly-machines" && !secrets.PROPR_FLY_API_TOKEN && !secrets.FLY_API_TOKEN) {
-    notes.push("No agent Fly token: create a deploy token for the agent app and pass --agent-fly-token.");
-  }
   return { secrets, notes };
 }
 
@@ -357,6 +352,8 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
       console.log(`Note: the Fly Free plan caps volumes at ${FLY_FREE_PLAN_MAX_VOLUME_GB} GB; a real run checks org ${plan.org}'s plan and stops before creating anything if this ${plan.volumeSizeGb} GB volume does not fit.`);
     }
     for (const note of notes) console.log(`Note: ${note}`);
+    const credentialNote = flyRuntimeCredentialNote(plan, new Set(Object.keys(dryRunSecrets)));
+    if (credentialNote) console.log(`Note: If the app has no runtime token yet, follow these steps. ${credentialNote}`);
     printSummary(plan, browserAuth);
     return;
   }
