@@ -86,6 +86,44 @@ function sync(sourceDb: string, runtimeDb: string, script = credentialsScript): 
 
 const runCredentialsSeed = seed;
 
+/**
+ * export while another connection (say a surviving task child) holds an
+ * exclusive lock on the disposable database past SQLite's busy timeout.
+ */
+function exportWhileLocked(runtimeDb: string): { status: number; stdout: string; stderr: string } {
+    return JSON.parse(python(`import json, sqlite3, subprocess, sys
+lock = sqlite3.connect(sys.argv[2], isolation_level=None)
+lock.execute("BEGIN EXCLUSIVE")
+result = subprocess.run([sys.executable, "-I", "-B", sys.argv[1], "export", sys.argv[2]], capture_output=True, text=True)
+print(json.dumps({"status": result.returncode, "stdout": result.stdout, "stderr": result.stderr}))`, credentialsScript, runtimeDb));
+}
+
+/** sync-from-stdin with EXPORTED as the third record, as the entrypoint pipes it. */
+function syncExported(sourceDb: string, runtimeDb: string, exported: string) {
+    return spawnPinned(sourceDb, credentialsScript, ['sync-from-stdin'], `${baselines.get(runtimeDb)}\n${importedRecords.get(runtimeDb)}\n${exported}\n`);
+}
+
+/**
+ * A failed export is refused, never taken for an export without refreshes: the
+ * nonzero exit is what makes the entrypoint warn that nothing was written back.
+ */
+function assertFailedExportRefused(sourceDb: string, runtimeDb: string): void {
+    const exported = exportWhileLocked(runtimeDb);
+    assert.notStrictEqual(exported.status, 0, `export of a locked database must fail: ${exported.stdout}`);
+    assert.strictEqual(exported.stdout, '');
+    assert.match(exported.stderr, /OpenCode credential transfer failed: database is locked/);
+    for (const record of [exported.stdout.trim(), '{"rows":null}', '{}', '{"rows":[["id"]]}']) {
+        const result = syncExported(sourceDb, runtimeDb, record);
+        assert.strictEqual(result.status, 3, `record ${JSON.stringify(record)}: ${result.stderr}`);
+        assert.match(result.stderr, /OpenCode credential transfer refused: (missing|invalid exported)/);
+        assert.doesNotMatch(result.stderr, /Wrote refreshed/);
+    }
+    // A successful export without rows is still a successful sync that writes nothing.
+    const empty = syncExported(sourceDb, runtimeDb, '{"rows":[]}');
+    assert.strictEqual(empty.status, 0, empty.stderr);
+    assert.strictEqual(empty.stderr, '');
+}
+
 function runCredentials(action: 'seed' | 'sync', sourceDb: string, runtimeDb: string): void {
     if (action === 'seed') seed(sourceDb, runtimeDb); else sync(sourceDb, runtimeDb);
 }
@@ -221,6 +259,16 @@ finally:
                 });
                 assert.ok(fs.existsSync(next));
                 assert.strictEqual(JSON.parse(fs.readFileSync(dirs.authJson, 'utf8')).openai.refresh, 'refresh-3');
+                assert.deepStrictEqual(hostCredentialRows(dirs.sourceDb), []);
+            });
+        });
+
+        test(`refuses a failed export instead of reporting a sync for a host with ${shape}`, () => {
+            withAuthJsonHost(shape, (dirs) => {
+                const authBefore = fs.readFileSync(dirs.authJson, 'utf8');
+                containerRun(dirs, 1, (runtimeDb) => refreshOpenAi(runtimeDb, 'refresh-2'), assertFailedExportRefused);
+                // The refresh is not written back, and the host keeps its file.
+                assert.strictEqual(fs.readFileSync(dirs.authJson, 'utf8'), authBefore);
                 assert.deepStrictEqual(hostCredentialRows(dirs.sourceDb), []);
             });
         });
@@ -381,6 +429,18 @@ finally:
             runSql(runtimeDb, `UPDATE credential SET value='${JSON.stringify({ type: 'oauth', refresh: 'token-2', access: 7, expires: 2 })}', time_updated=2 WHERE id='cred-openai'`);
             runCredentials('sync', sourceDb, runtimeDb);
             assert.deepStrictEqual(querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-openai'"), [[TOKEN_1]]);
+        });
+    });
+
+    test('refuses a failed export instead of reporting a sync to a host credential table', () => {
+        withDatabaseHost((sourceDb, runtimeDb) => {
+            runCredentials('seed', sourceDb, runtimeDb);
+            runSql(runtimeDb, `UPDATE credential SET value='${oauthValue('token-2')}', time_updated=2 WHERE id='cred-openai'`);
+            assertFailedExportRefused(sourceDb, runtimeDb);
+            assert.deepStrictEqual(querySql(sourceDb, "SELECT value, time_updated FROM credential WHERE id='cred-openai'"), [[TOKEN_1, 1]]);
+            // Once the database is readable again, the same refresh is written back.
+            runCredentials('sync', sourceDb, runtimeDb);
+            assert.strictEqual(JSON.parse((querySql(sourceDb, "SELECT value FROM credential WHERE id='cred-openai'") as [string][])[0][0]).refresh, 'token-2');
         });
     });
 

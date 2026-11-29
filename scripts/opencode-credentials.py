@@ -31,10 +31,13 @@ the steps are split by who runs them:
                    (environment, config).
   export RUNTIME_DB
                    node, after the task. Prints the disposable credential
-                   rows as one JSON record.
+                   rows as one JSON record; exits nonzero, printing nothing,
+                   when the database cannot be read.
   sync-from-stdin  root, after the task. Reads the baseline, the imported
                    identities and the exported record on stdin and writes OAuth refreshes back into the
-                   pinned host store.
+                   pinned host store. A missing or invalid record (a failed
+                   export) is refused with a nonzero exit, never taken for an
+                   export without refreshes.
 
 The host store is classified by schema, not by row count. An OpenCode 2
 database (a `credential` table plus 2.x-only tables) is authoritative even
@@ -293,11 +296,12 @@ def connect_runtime(path):
 # ---- export (node, after the task) ---------------------------------------
 
 def export(runtime_path):
-    try:
-        with connect_runtime(runtime_path) as runtime:
-            rows = runtime.execute("SELECT id, integration_id, value, time_updated FROM credential").fetchall()
-    except sqlite3.Error:
-        return {"rows": None}
+    # An unreadable database (say a surviving task child holds an exclusive
+    # lock) raises: main exits nonzero, and the entrypoint warns that the
+    # refreshes were not written back. Only a successful query yields rows,
+    # possibly none.
+    with connect_runtime(runtime_path) as runtime:
+        rows = runtime.execute("SELECT id, integration_id, value, time_updated FROM credential").fetchall()
     return {"rows": [list(row) for row in rows]}
 
 
@@ -331,17 +335,19 @@ def refresh_update(seeded, refreshed):
 
 
 def runtime_rows(runtime):
-    rows = runtime.get("rows") if isinstance(runtime, dict) else None
-    if not isinstance(rows, list):
-        return []
-    return [row for row in rows if isinstance(row, list) and len(row) == 4 and isinstance(row[0], str) and isinstance(row[1], str)]
+    """The exported rows; refuses a record that is no successful export, so a failed export is never taken for "no refreshes"."""
+    rows = runtime.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(row, list) and len(row) == 4 for row in rows):
+        raise WriteBackRefused("invalid exported credential rows")
+    # Task-written values: a row whose ID or integration is not text is no refresh.
+    return [row for row in rows if isinstance(row[0], str) and isinstance(row[1], str)]
 
 
-def sync_database(base, runtime):
+def sync_database(base, exported):
     """Write refreshes into the host credential table; returns the integrations written."""
     seeded = {row[0]: row for row in base.get("rows") or [] if isinstance(row, list) and len(row) == len(COLUMNS)}
     changes = []
-    for row_id, _integration, value, time_updated in runtime_rows(runtime):
+    for row_id, _integration, value, time_updated in exported:
         original = seeded.get(row_id)
         if original is None or value == original[3]:
             continue
@@ -435,7 +441,7 @@ def imported_identities(imported):
     return {row[0]: row[1] for row in rows if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and isinstance(row[1], str)}
 
 
-def sync_auth_json(base, imported, runtime):
+def sync_auth_json(base, imported, exported):
     """Write refreshes back to a 1.x host's auth.json; returns the integrations written."""
     seeded = base.get("auth")
     if not isinstance(seeded, dict):
@@ -443,7 +449,7 @@ def sync_auth_json(base, imported, runtime):
     identities = imported_identities(imported)
     updates = {}
     ambiguous = set()
-    for row_id, integration_id, value, _time_updated in runtime_rows(runtime):
+    for row_id, integration_id, value, _time_updated in exported:
         # Only a row imported from the host entry, still for its integration.
         if identities.get(row_id) != integration_id:
             continue
@@ -484,13 +490,17 @@ def sync_from_stdin(stream):
     base = read_record(stream)
     imported = read_record(stream)
     runtime = read_record(stream)
+    # The entrypoint only syncs after a successful baseline and seed, so a
+    # missing record means a step failed: refuse (nonzero, with a warning)
+    # rather than report a sync that wrote nothing.
     if base is None or imported is None or runtime is None:
-        return []
+        raise WriteBackRefused("missing baseline, imported or exported credential record")
+    exported = runtime_rows(runtime)
     if base.get("store") == STORE_DATABASE:
-        return sync_database(base, runtime)
+        return sync_database(base, exported)
     if base.get("store") == STORE_AUTH_JSON:
-        return sync_auth_json(base, imported, runtime)
-    return []
+        return sync_auth_json(base, imported, exported)
+    raise WriteBackRefused("unknown host credential store")
 
 
 def main(argv):
