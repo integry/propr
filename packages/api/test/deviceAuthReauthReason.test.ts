@@ -108,9 +108,38 @@ test('after the session is cleared, a following request without a session still 
     fresh.jar.set(REAUTH_REASON_COOKIE, DEVICE_SIGN_IN_EXPIRED);
     assert.deepEqual((await fresh.getWithStatus('/api/auth/user')).body, REAUTH_BODY);
 
-    // Another tab still holding the destroyed session id.
-    tab.jar.set(REAUTH_REASON_COOKIE, DEVICE_SIGN_IN_EXPIRED);
-    assert.deepEqual((await tab.getWithStatus('/api/auth/user')).body, REAUTH_BODY);
+    // Another request still carries the destroyed session ID and no reason cookie.
+    assert.equal(tab.jar.has(REAUTH_REASON_COOKIE), false);
+    const tampered = tab.tab();
+    tampered.jar.set('connect.sid', `${tampered.jar.get('connect.sid')}invalid-signature`);
+    assert.deepEqual(await tampered.getWithStatus('/api/auth/user'), { status: 401, body: { error: 'Unauthorized' } });
+    assert.deepEqual(await tab.getWithStatus('/api/auth/user'), { status: 401, body: REAUTH_BODY });
+    assert.equal(tab.jar.get(REAUTH_REASON_COOKIE), DEVICE_SIGN_IN_EXPIRED);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('all five concurrent requests with a rejected device renewal return the reason', async () => {
+  const harness = await startHarness();
+  try {
+    harness.clock.now = Date.now() - 9 * 60 * 60 * 1000;
+    const browser = new Browser(harness.origin);
+    await signIn(harness, browser);
+    let renewalAttempts = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.startsWith(RELAY)) return originalFetch(input, init);
+      renewalAttempts++;
+      return Response.json({ error: 'bad_refresh_token' }, { status: 400 });
+    }) as typeof fetch;
+    const tabs = Array.from({ length: 5 }, () => browser.tab());
+    const results = await Promise.all(tabs.map(tab => tab.getWithStatus('/api/auth/user')));
+    for (const [index, result] of results.entries()) {
+      assert.deepEqual(result, { status: 401, body: REAUTH_BODY });
+      assert.equal(tabs[index].jar.get(REAUTH_REASON_COOKIE), DEVICE_SIGN_IN_EXPIRED);
+    }
+    assert.equal(renewalAttempts, 1);
   } finally {
     await harness.close();
   }
@@ -131,10 +160,13 @@ test('a successful sign-in clears the remembered reason', async () => {
 test('once the login page has shown it, the reason is forgotten', async () => {
   const { harness, browser } = await clearedDeviceSession();
   try {
+    assert.deepEqual(await browser.get('/api/auth/reauth-reason'), { reason: DEVICE_SIGN_IN_EXPIRED });
+    assert.equal(browser.jar.get(REAUTH_REASON_COOKIE), DEVICE_SIGN_IN_EXPIRED);
     const cleared = await browser.post('/api/auth/reauth-reason/clear');
     assert.equal(cleared.status, 200);
     assert.deepEqual(cleared.body, { reason: DEVICE_SIGN_IN_EXPIRED });
     assert.equal(browser.jar.has(REAUTH_REASON_COOKIE), false);
+    assert.deepEqual(await browser.get('/api/auth/reauth-reason'), { reason: null });
     assert.deepEqual((await browser.post('/api/auth/reauth-reason/clear')).body, { reason: null });
     assert.deepEqual((await browser.getWithStatus('/api/auth/user')).body, { error: 'Unauthorized' });
   } finally {

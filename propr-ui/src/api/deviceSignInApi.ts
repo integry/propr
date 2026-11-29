@@ -86,3 +86,14 @@ export const cancelDeviceSignIn = async (attempt: string): Promise<void> => {
 export const clearRememberedReauthReason = async (): Promise<void> => {
   await postJson('/api/auth/reauth-reason/clear', {}).catch(() => undefined);
 };
+
+export const getRememberedReauthReason = async (): Promise<string | null> => {
+  try {
+    const response = await apiFetch(`${API_BASE_URL}/api/auth/reauth-reason`, { credentials: 'include', cache: 'no-store' });
+    if (!response.ok) return null;
+    const body = await response.json() as { reason?: unknown };
+    return body?.reason === 'device_sign_in_expired' ? body.reason : null;
+  } catch {
+    return null;
+  }
+};

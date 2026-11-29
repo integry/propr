@@ -11,7 +11,7 @@ import { pollGitHubDeviceToken, requestGitHubDeviceCode } from '@propr/shared';
 import { createDeviceFinishLogin, ensureAuthenticated } from '../auth.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from '../deviceAuth.js';
 import type { GitHubUser } from '../authTypes.js';
-import { clearReauthReasonHandler } from '../reauthReasonCookie.js';
+import { clearReauthReasonHandler, generateSessionId, reauthReasonHandler } from '../reauthReasonCookie.js';
 
 export const ACCESS_TOKEN = 'ghu_device_secret_access_token';
 export const REFRESH_TOKEN = 'ghr_device_secret_refresh_token';
@@ -95,7 +95,7 @@ export async function startHarness(
   testPassport.serializeUser((user, done) => done(null, user));
   testPassport.deserializeUser((user: Express.User, done) => done(null, user));
   app.use(express.json());
-  app.use(session({ secret: 'device-auth-test-secret-with-sufficient-length', resave: false, saveUninitialized: false }));
+  app.use(session({ secret: 'device-auth-test-secret-with-sufficient-length', genid: generateSessionId, resave: false, saveUninitialized: false }));
   app.use(testPassport.initialize());
   app.use(testPassport.session());
   const deps: DeviceSignInDependencies = {
@@ -117,6 +117,7 @@ export async function startHarness(
     res.json({ login: (req.user as GitHubUser | undefined)?.login });
   });
   app.post('/api/auth/reauth-reason/clear', clearReauthReasonHandler);
+  app.get('/api/auth/reauth-reason', reauthReasonHandler);
   app.get('/session-user', (req, res) => {
     // Test-only peek at the stored credential shape.
     const user = req.user as GitHubUser | undefined;

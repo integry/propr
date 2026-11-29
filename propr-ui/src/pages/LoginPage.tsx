@@ -3,6 +3,7 @@ import { useSearchParams, useLocation, useNavigate } from 'react-router-dom';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useDemoMode } from '../contexts/DemoModeContext';
 import { getCurrentUser } from '../api/proprApi';
+import { getRememberedReauthReason } from '../api/deviceSignInApi';
 import {
   getApiBaseUrl,
   isHostedUiOrigin,
@@ -175,8 +176,14 @@ const LoginPage: React.FC = () => {
   const isOAuthCompletion = searchParams.get('oauth_complete') === 'true';
   // A failed sign-in must stay visible even when an older session would still
   // authenticate, otherwise a renewal failure looks like success.
-  const authError = loginErrorMessage(searchParams.get('error'));
-  useClearReauthReason(searchParams.get('error'), Boolean(desktop));
+  const urlErrorCode = searchParams.get('error');
+  const [rememberedError, setRememberedError] = useState<{ locationKey: string; code: string | null }>({
+    locationKey: location.key,
+    code: null,
+  });
+  const errorCode = urlErrorCode || (rememberedError.locationKey === location.key ? rememberedError.code : null);
+  const authError = loginErrorMessage(errorCode);
+  useClearReauthReason(errorCode, Boolean(desktop));
   const hostedOAuthFlowRef = useRef<HostedOAuthFlow | null>(null);
   const nextHostedOAuthFlowIdRef = useRef(0);
 
@@ -228,13 +235,22 @@ const LoginPage: React.FC = () => {
 
     // Skip automatic session recovery in demo mode or right after an explicit
     // logout, since silently logging the user back in would be surprising.
-    if (isDemoMode || loggedOut || isOAuthCompletion || authError) {
+    if (isDemoMode || loggedOut || isOAuthCompletion || urlErrorCode) {
       setIsRecovering(false);
       return;
     }
 
     let cancelled = false;
     (async () => {
+      if (!desktop) {
+        const reason = await getRememberedReauthReason();
+        if (cancelled) return;
+        if (reason) {
+          setRememberedError({ locationKey: location.key, code: reason });
+          setIsRecovering(false);
+          return;
+        }
+      }
       try {
         await getCurrentUser();
         if (cancelled) return;
@@ -251,7 +267,7 @@ const LoginPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [authError, isDemoMode, isDemoModeLoading, isOAuthCompletion, loggedOut, navigate, returnPathWithActiveFlow]);
+  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigate, returnPathWithActiveFlow, urlErrorCode]);
 
   useEffect(() => () => {
     stopHostedOAuthFlow(true);

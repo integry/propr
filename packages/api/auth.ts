@@ -13,8 +13,18 @@ import { validateGitHubToken } from './authBearer.js';
 import { desktopAuthService, INSTANCE_TOKEN_PREFIX } from './desktopAuthService.js';
 import { configureDemoMode, getDemoUser, isDemoMode } from './demoMode.js';
 import { clearSessionForReauth, isGitHubTokenExpired, refreshGitHubTokenWithResult } from './authGithubTokens.js';
-import { githubReauthResponseBody } from './deviceGrantRenewal.js';
-import { clearReauthReason, clearReauthReasonHandler, rememberReauthReason, rememberedReauthReason, unauthenticatedResponseBody } from './reauthReasonCookie.js';
+import { DEVICE_SIGN_IN_EXPIRED, githubReauthResponseBody, isDeviceGrant } from './deviceGrantRenewal.js';
+import {
+    clearReauthReason,
+    clearReauthReasonHandler,
+    destroyedSessionReason,
+    generateSessionId,
+    reauthReasonHandler,
+    rememberDestroyedSessionReason,
+    rememberReauthReason,
+    rememberedReauthReason,
+    unauthenticatedResponseBody,
+} from './reauthReasonCookie.js';
 import { getValidatedRedirectTo, getDefaultRedirectUrl } from './authRedirect.js';
 import { isUserWhitelisted } from './userWhitelist.js';
 import type { GitHubUser } from './authTypes.js';
@@ -405,6 +415,7 @@ export function setupAuth(app: Express, demoModeAtStartup = isDemoMode()): Socke
         const sessionMiddleware = session({
             store: redisStore,
             secret: sessionSecret!,
+            genid: generateSessionId,
             resave: false,
             saveUninitialized: false,
             rolling: true, // Extend session expiration on each request
@@ -521,7 +532,8 @@ export function setupAuth(app: Express, demoModeAtStartup = isDemoMode()): Socke
         res.json(authenticatedUserResponse(req.user, req.authorization));
     });
 
-    // The login page has shown the remembered re-sign-in reason: forget it.
+    // Let the login page read the remembered reason and clear it after showing it.
+    app.get('/api/auth/reauth-reason', reauthReasonHandler);
     app.post('/api/auth/reauth-reason/clear', clearReauthReasonHandler);
 
     app.get('/api/auth/demo-mode', (_req: Request, res: Response) => {
@@ -624,10 +636,24 @@ function socketReauthRequired(user: GitHubUser): SocketAuthenticationError {
     return new SocketAuthenticationError('GITHUB_REAUTH_REQUIRED', 'GitHub authentication expired', githubReauthResponseBody(user).reason);
 }
 
-/** Clear a session that needs a new sign-in, remembering its reason for this browser's next requests. */
-async function clearSessionAndRememberReason(req: Request, res: Response, reauthBody: Record<string, string>): Promise<void> {
-    await clearSessionForReauth(req);
-    rememberReauthReason(res, reauthBody.reason);
+/** Report a rejected renewal. Each concurrent response can be the first one the browser sees. */
+async function rejectGitHubSession(req: Request, res: Response): Promise<void> {
+    const body = githubReauthResponseBody(req.user);
+    if (body.reason === DEVICE_SIGN_IN_EXPIRED) {
+        // Publish before destroying the session so a store miss can still report why.
+        await rememberDestroyedSessionReason(req, body.reason);
+        await new Promise<void>(resolve => {
+            req.session.destroy(error => {
+                if (error) console.error('Error destroying session after GitHub auth invalidation:', error);
+                resolve();
+            });
+        });
+        clearSessionCookie(res);
+        rememberReauthReason(res, body.reason);
+    } else if (req.user?.githubAuthInvalid) {
+        await clearSessionForReauth(req);
+    }
+    res.status(401).json(body);
 }
 
 // Keep REST precedence identical to Socket.IO: demo, session, instance token, GitHub bearer.
@@ -650,9 +676,7 @@ export async function ensureAuthenticated(
     // Session-based auth (Passport)
     if (req.isAuthenticated()) {
         if (req.user?.githubAuthInvalid) {
-            const reauthBody = githubReauthResponseBody(req.user);
-            await clearSessionAndRememberReason(req, res, reauthBody);
-            res.status(401).json(reauthBody);
+            await rejectGitHubSession(req, res);
             return;
         }
 
@@ -669,9 +693,7 @@ export async function ensureAuthenticated(
         if (isGitHubTokenExpired(req)) {
             const refreshResult = await timeApiStage('auth.session-grant-sync', () => refreshGitHubTokenWithResult(req, true));
             if (refreshResult.status === 'reauth-required' || req.user?.githubAuthInvalid) {
-                const reauthBody = githubReauthResponseBody(req.user);
-                if (req.user?.githubAuthInvalid) await clearSessionAndRememberReason(req, res, reauthBody);
-                res.status(401).json(reauthBody);
+                await rejectGitHubSession(req, res);
                 return;
             }
             if (refreshResult.status === 'temporarily-unavailable') {
@@ -683,11 +705,9 @@ export async function ensureAuthenticated(
             // downstream route can use an access token invalidated by rotation.
             // Temporary proactive-refresh failures do not invalidate a token
             // whose recorded expiry is still in the future.
-            await timeApiStage('auth.session-grant-sync', () => refreshGitHubTokenWithResult(req));
-            if (req.user?.githubAuthInvalid) {
-                const reauthBody = githubReauthResponseBody(req.user);
-                await clearSessionAndRememberReason(req, res, reauthBody);
-                res.status(401).json(reauthBody);
+            const refreshResult = await timeApiStage('auth.session-grant-sync', () => refreshGitHubTokenWithResult(req));
+            if (req.user?.githubAuthInvalid || (refreshResult.status === 'reauth-required' && isDeviceGrant(req.user))) {
+                await rejectGitHubSession(req, res);
                 return;
             }
         }
@@ -747,5 +767,10 @@ export async function ensureAuthenticated(
         return;
     }
 
-    res.status(401).json(unauthenticatedResponseBody(req));
+    const reason = await destroyedSessionReason(req);
+    if (reason) {
+        clearSessionCookie(res);
+        rememberReauthReason(res, reason);
+    }
+    res.status(401).json(unauthenticatedResponseBody(req, reason));
 }
