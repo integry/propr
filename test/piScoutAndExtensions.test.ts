@@ -86,6 +86,23 @@ describe('Pi repository scout config', () => {
         const calls = parsed.conversationLog.flatMap(entry => entry.message.content).filter(item => item.type === 'tool_use');
         assert.deepEqual(calls.map(call => call.name), ['propr_repository/read_repository_file']);
     });
+
+    test('a retained Pi stream starting at the final turn_end or agent_end recovers the final answer and its usage once', () => {
+        const lines = fs.readFileSync(path.join(FIXTURES, 'pi-1.6.1-json-scout-mcp.jsonl'), 'utf8').split('\n').filter(Boolean);
+        const types = lines.map(line => JSON.parse(line).type as string);
+        const finalUsage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+        for (const start of [types.lastIndexOf('turn_end'), types.indexOf('agent_end')]) {
+            const parsed = parsePiOutput(lines.slice(start).join('\n'));
+            assert.equal(parsed.summary, 'FINAL ANSWER', types[start]);
+            assert.equal(parsed.assistantMessages, 1, types[start]);
+            assert.deepEqual(parsed.tokenUsage, finalUsage, types[start]);
+            assert.equal(parsed.conversationLog.filter(entry => entry.type === 'assistant').length, 1, types[start]);
+        }
+        // A full read sees each message's message_end, turn_end and agent_end copies, and counts each once.
+        const full = parsePiOutput(lines.join('\n'));
+        assert.equal(full.assistantMessages, 2);
+        assert.deepEqual(full.tokenUsage, { input_tokens: 20, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+    });
 });
 
 describe('Pi analysis Docker args', () => {

@@ -115,7 +115,7 @@ read_back() {
 # the task rewrite the root steps that follow it.
 docker run --rm --network none --user node --entrypoint /bin/bash "$AGENT_IMAGE" -c '
   set -eu
-  for file in /home/node/*-entrypoint.sh /opt/propr/privileged-post-task.sh /opt/propr/task-file-transfer.py /opt/propr/opencode-credentials.py /opt/propr; do
+  for file in /home/node/*-entrypoint.sh /opt/propr/privileged-post-task.sh /opt/propr/task-file-transfer.py /opt/propr/oauth_refresh_policy.py /opt/propr/opencode-credentials.py /opt/propr/pi-credentials.py /opt/propr; do
     if [ -w "$file" ] || [ "$(stat -c %u "$file")" != 0 ]; then echo "node can modify $file" >&2; exit 1; fi
   done
 ' || fail "entrypoints or post-task helpers are not root-owned and read-only to node"
@@ -124,7 +124,9 @@ echo "✓ entrypoints and post-task helpers are root-owned and read-only to node
 # --- Antigravity -------------------------------------------------------------
 prepare antigravity '
   mkdir -p /work/source/antigravity-cli
-  printf token-1 > /work/source/antigravity-cli/antigravity-oauth-token
+  # A Go oauth2.Token as agy stores it, expiring in an hour.
+  printf "{\"access_token\":\"ya29.smoke-1\",\"token_type\":\"Bearer\",\"refresh_token\":\"1//smoke\",\"expiry\":\"%s\"}" \
+    "$(date -u -d "+1 hour" +%Y-%m-%dT%H:%M:%SZ)" > /work/source/antigravity-cli/antigravity-oauth-token
   printf "{\"seeded\":true}" > /work/source/antigravity-cli/settings.json
   chmod 600 /work/source/antigravity-cli/antigravity-oauth-token /work/source/antigravity-cli/settings.json
   chown -R node:node /work/source
@@ -142,7 +144,8 @@ docker run --rm --init --user 0:0 --security-opt no-new-privileges --network non
   --entrypoint /home/node/antigravity-entrypoint.sh \
   "$AGENT_IMAGE" /bin/bash -lc '
     set -eu
-    printf token-2 > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    printf "{\"access_token\":\"ya29.smoke-2\",\"token_type\":\"Bearer\",\"refresh_token\":\"1//smoke\",\"expiry\":\"%s\"}" \
+      "$(date -u -d "+2 hours" +%Y-%m-%dT%H:%M:%SZ)" > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
     ln -sf /etc/passwd "$HOME/.gemini/antigravity-cli/settings.json"
     logs="$HOME/.gemini/antigravity-cli/brain/smoke/.system_generated/logs"
     mkdir -p "$logs"
@@ -152,12 +155,12 @@ docker run --rm --init --user 0:0 --security-opt no-new-privileges --network non
 [[ "$antigravity_status" == 0 ]] || fail "Antigravity entrypoint exited $antigravity_status" "$antigravity_log"
 assert_no_root_runs antigravity "$antigravity_log"
 antigravity_result="$(read_back antigravity '
-  printf "%s|%s|%s|%s" "$(cat /work/source/antigravity-cli/antigravity-oauth-token)" \
+  printf "%s|%s|%s|%s" "$(/usr/bin/python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))[\"access_token\"])" /work/source/antigravity-cli/antigravity-oauth-token)" \
     "$(stat -c %a /work/source/antigravity-cli/antigravity-oauth-token)" \
     "$(cat /work/source/antigravity-cli/settings.json)" \
     "$(cat /work/transcript/transcript.jsonl 2>/dev/null)"
 ')"
-[[ "$antigravity_result" == 'token-2|600|{"seeded":true}|{"step":1}' ]] \
+[[ "$antigravity_result" == 'ya29.smoke-2|600|{"seeded":true}|{"step":1}' ]] \
   || fail "Antigravity write-back is wrong (token|mode|settings|transcript = $antigravity_result)" "$antigravity_log"
 grep -q 'could not sync refreshed Antigravity state file antigravity-cli/settings.json' "$antigravity_log" \
   || fail "Antigravity did not report the refused symlinked settings.json" "$antigravity_log"
@@ -175,7 +178,7 @@ CREATE TABLE machine (id TEXT PRIMARY KEY);
 CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT,
     method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER);
 \"\"\")
-value = json.dumps({\"type\": \"oauth\", \"methodID\": \"oauth\", \"refresh\": \"refresh-1\", \"access\": \"access-1\", \"expires\": 1})
+value = json.dumps({\"type\": \"oauth\", \"methodID\": \"oauth\", \"refresh\": \"refresh-1\", \"access\": \"access-1\", \"expires\": int(__import__(\"time\").time() * 1000) + 3600000})
 db.execute(\"INSERT INTO credential VALUES (?, ?, ?, ?, NULL, ?, 1, 1, 1)\", (\"cred-openai\", \"openai\", \"ChatGPT\", value, \"oauth\"))
 db.commit()
 "
@@ -198,7 +201,7 @@ docker run --rm --init --user 0:0 --security-opt no-new-privileges --network non
     /usr/bin/python3 -I -c "
 import json, sqlite3
 db = sqlite3.connect(\"/tmp/propr-opencode-data/opencode/opencode.db\")
-value = json.dumps({\"type\": \"oauth\", \"methodID\": \"oauth\", \"refresh\": \"refresh-2\", \"access\": \"access-2\", \"expires\": 2})
+value = json.dumps({\"type\": \"oauth\", \"methodID\": \"oauth\", \"refresh\": \"refresh-2\", \"access\": \"access-2\", \"expires\": int(__import__(\"time\").time() * 1000) + 7200000})
 assert db.execute(\"UPDATE credential SET value=?, time_updated=2 WHERE id=?\", (value, \"cred-openai\")).rowcount == 1
 db.commit()
 "

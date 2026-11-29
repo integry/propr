@@ -10,9 +10,17 @@
  * `reviewRecordFields.ts`; older single-line records parse unchanged.
  */
 
-import { extractRecordFields, formatRecordFields, hasRecordFieldHeader } from './reviewRecordFields.js';
+import { extractRecordFields, formatRecordFields } from './reviewRecordFields.js';
 import { parseReviewFindingCategory, type ReviewFindingCategory } from './reviewFindingCategory.js';
 import { stripAiReviewMarkers } from './aiReviewMarkerStrip.js';
+import {
+    escapeRegExp, extractMarkdownRecords, extractMarkdownSection, hasExpectedSections, hasSequentialRecordHeadings,
+    MACHINE_FINDING_FIELDS, PUBLIC_FINDING_FIELDS, reject, type ParseDiagnostics, type ReviewRejection,
+} from './reviewMarkdownRecords.js';
+import { parseSuggestionRecords, type ReviewSuggestion } from './reviewSuggestionRecords.js';
+
+export type { ReviewRejection } from './reviewMarkdownRecords.js';
+export type { ReviewSuggestion } from './reviewSuggestionRecords.js';
 
 export type ReviewOutputStatus = 'valid_with_blockers' | 'valid_clean' | 'invalid';
 
@@ -27,12 +35,6 @@ export interface ActionableFinding {
     introducedByPRExplanation: string;
     requiredForMerge: true;
     minimumCorrection: string;
-}
-
-export interface ReviewSuggestion {
-    id: string;
-    title: string;
-    description: string;
 }
 
 export interface StructuredReviewResult {
@@ -73,96 +75,25 @@ function invalidReview(): StructuredReviewResult {
     return { status: 'invalid', actionableFindings: [], suggestions: [], score: null };
 }
 
-function escapeRegExp(value: string): string {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function extractMarkdownSection(body: string, heading: string): string {
-    const headingRe = new RegExp(`^##[ \\t]+${escapeRegExp(heading)}(?:[ \\t]+.*)?$`, 'im');
-    const match = headingRe.exec(body);
-    if (!match) return '';
-    const contentStart = match.index + match[0].length;
-    const rest = body.slice(contentStart);
-    const nextHeading = /^##\s+/m.exec(rest);
-    return (nextHeading ? rest.slice(0, nextHeading.index) : rest).trim();
-}
-
-interface MarkdownRecord {
-    id: string;
-    title: string;
-    body: string;
-}
-
-function extractMarkdownRecords(section: string, prefix: 'F' | 'S'): MarkdownRecord[] {
-    const headingRe = new RegExp(`^###[ \\t]+(${prefix}\\d+)[ \\t]*(?::|[-—])[ \\t]*(.+)$`, 'gim');
-    const matches = [...section.matchAll(headingRe)];
-    return matches.map((match, index) => ({
-        id: match[1].toUpperCase(),
-        title: match[2].trim(),
-        body: section.slice(
-            (match.index ?? 0) + match[0].length,
-            matches[index + 1]?.index ?? section.length,
-        ).trim(),
-    }));
-}
-
-function hasExactlyOneSection(body: string, heading: string): boolean {
-    const headingRe = new RegExp(`^##[ \\t]+${escapeRegExp(heading)}[ \\t]*$`, 'gim');
-    return [...body.matchAll(headingRe)].length === 1;
-}
-
-function hasExpectedSections(body: string, headings: readonly string[]): boolean {
-    const sectionMatches = headings.map(heading => {
-        const headingRe = new RegExp(`^##[ \\t]+${escapeRegExp(heading)}[ \\t]*$`, 'im');
-        return headingRe.exec(body);
-    });
-    const actualHeadings = [...body.matchAll(/^##[ \t]+(.+?)[ \t]*$/gm)]
-        .map(match => match[1].trim());
-
-    return sectionMatches.every((match): match is RegExpExecArray => match !== null)
-        && sectionMatches.every((match, index) => index === 0 || match!.index > sectionMatches[index - 1]!.index)
-        && headings.every(heading => hasExactlyOneSection(body, heading))
-        && actualHeadings.length === headings.length
-        && actualHeadings.every((heading, index) => heading === headings[index]);
-}
-
-function hasSequentialRecordHeadings(
-    section: string,
-    records: MarkdownRecord[],
-    prefix: 'F' | 'S',
-    options: { requireFirstId?: number } = {},
-): boolean {
-    const allRecordHeadings = [
-        ...section.matchAll(new RegExp(`^###[ \\t]+${prefix}\\d+\\b.*$`, 'gim')),
-    ];
-    const firstNumber = Number.parseInt(records[0]?.id.slice(1) ?? '', 10);
-    return allRecordHeadings.length === records.length
-        && Number.isInteger(firstNumber)
-        && firstNumber >= 1
-        && (options.requireFirstId === undefined || firstNumber === options.requireFirstId)
-        && records.every((record, index) => record.id === `${prefix}${firstNumber + index}`);
-}
-
-// `category` is optional in both contracts so records written before it parse.
-const MACHINE_FINDING_FIELDS: ReadonlySet<string> = new Set([
-    'category',
-    'violatedrequirement',
-    'evidence',
-    'introducedbypr',
-    'requiredformerge',
-    'minimumcorrection',
-]);
-
-const PUBLIC_FINDING_FIELDS: ReadonlySet<string> = new Set(['category', 'requiredbehavior', 'evidence', 'minimumfix']);
-
-function parseMachineActionableRecords(section: string): ActionableFinding[] | null {
+function parseMachineActionableRecords(section: string, diagnostics?: ParseDiagnostics): ActionableFinding[] | null {
+    const sectionName = 'Actionable Findings';
     const records = extractMarkdownRecords(section, 'F');
-    if (records.length === 0 || !hasSequentialRecordHeadings(section, records, 'F', { requireFirstId: 1 })) return null;
+    if (records.length === 0) {
+        return reject(diagnostics, { section: sectionName, rule: 'expected `No actionable findings.` or `### F1:` records' });
+    }
+    if (!hasSequentialRecordHeadings(section, records, 'F', { requireFirstId: 1 })) {
+        return reject(diagnostics, { section: sectionName, rule: 'F# headings must be well formed and numbered sequentially from F1' });
+    }
 
     const findings: ActionableFinding[] = [];
     for (const record of records) {
         const fields = extractRecordFields(record.body, MACHINE_FINDING_FIELDS);
-        if (!fields) return null;
+        if (!fields) {
+            return reject(diagnostics, {
+                section: sectionName, record: record.id,
+                rule: 'record contains unsupported formatting, an unknown field, or a duplicate field',
+            });
+        }
         const violatedRequirement = fields.get('violatedrequirement') ?? '';
         const evidence = fields.get('evidence') ?? '';
         const introducedByPR = fields.get('introducedbypr') ?? '';
@@ -170,8 +101,18 @@ function parseMachineActionableRecords(section: string): ActionableFinding[] | n
         const minimumCorrection = fields.get('minimumcorrection') ?? '';
         const introducedByPRExplanation = introducedByPR.replace(/^true\b\s*(?:[-—:]\s*)?/i, '').trim();
         const category = parseReviewFindingCategory(fields.get('category'));
-        if (!category || !violatedRequirement || !evidence || !introducedByPRExplanation || !minimumCorrection) return null;
-        if (!/^true\b/i.test(introducedByPR) || !/^true\b/i.test(requiredForMerge)) return null;
+        if (!category || !violatedRequirement || !evidence || !introducedByPRExplanation || !minimumCorrection) {
+            return reject(diagnostics, {
+                section: sectionName, record: record.id,
+                rule: 'record is missing a required field or has an unknown category',
+            });
+        }
+        if (!/^true\b/i.test(introducedByPR) || !/^true\b/i.test(requiredForMerge)) {
+            return reject(diagnostics, {
+                section: sectionName, record: record.id,
+                rule: '`introducedByPR` and `requiredForMerge` must both be true',
+            });
+        }
         findings.push({
             id: record.id,
             title: record.title,
@@ -224,27 +165,6 @@ function parsePublicActionableRecords(section: string): ActionableFinding[] | nu
     return findings;
 }
 
-function parseSuggestionRecords(
-    section: string,
-    options: { requireDescription: boolean; requireFirstId?: number },
-): ReviewSuggestion[] | null {
-    if (section.trim() === 'No suggestions.') return [];
-
-    const records = extractMarkdownRecords(section, 'S');
-    if (
-        records.length === 0
-        || !hasSequentialRecordHeadings(section, records, 'S', { requireFirstId: options.requireFirstId })
-        || records.some(record => options.requireDescription && record.body === '')
-        || records.some(record => hasRecordFieldHeader(record.body))
-        || records.some(record => /^#{1,6}[ \t]+/m.test(record.body))
-    ) return null;
-    return records.map(record => ({
-        id: record.id,
-        title: record.title,
-        description: record.body,
-    }));
-}
-
 function parsePublicSuggestionRecords(section: string): ReviewSuggestion[] | null {
     if (!section.startsWith(`${SUGGESTIONS_INTRODUCTION}\n`)) return null;
     const recordsSection = section.slice(SUGGESTIONS_INTRODUCTION.length).trim();
@@ -253,7 +173,7 @@ function parsePublicSuggestionRecords(section: string): ReviewSuggestion[] | nul
     if (recordsSection !== 'No suggestions.' && !/^### S\d+\b/.test(recordsSection)) return null;
     // Description-less S# headings were used by older public comments. Keep
     // them parseable even though new machine output requires an explanation.
-    const suggestions = parseSuggestionRecords(recordsSection, { requireDescription: false });
+    const suggestions = parseSuggestionRecords(recordsSection, { requireDescription: false, sectionName: 'Suggestions' });
     return suggestions?.map(suggestion => ({
         ...suggestion,
         title: suggestion.title.replace(/^🟢[ \t]+/, ''),
@@ -263,8 +183,8 @@ function parsePublicSuggestionRecords(section: string): ReviewSuggestion[] | nul
 interface ReviewContract {
     headings: readonly [string, string, string, string];
     cleanSentinel: string;
-    parseFindings(section: string): ActionableFinding[] | null;
-    parseSuggestions(section: string): ReviewSuggestion[] | null;
+    parseFindings(section: string, diagnostics?: ParseDiagnostics): ActionableFinding[] | null;
+    parseSuggestions(section: string, diagnostics?: ParseDiagnostics): ReviewSuggestion[] | null;
 }
 
 const MACHINE_CONTRACT: ReviewContract = {
@@ -272,7 +192,12 @@ const MACHINE_CONTRACT: ReviewContract = {
     cleanSentinel: 'No actionable findings.',
     parseFindings: parseMachineActionableRecords,
     // Reviewers number their own output from S1; publishing renumbers it PR-wide.
-    parseSuggestions: section => parseSuggestionRecords(section, { requireDescription: true, requireFirstId: 1 }),
+    // A suggestion body is free-form prose, so one that breaks the record
+    // grammar is shown verbatim rather than discarding the whole review.
+    parseSuggestions: (section, diagnostics) => parseSuggestionRecords(section, {
+        requireDescription: true, requireFirstId: 1, degradeMalformed: true,
+        sectionName: 'Suggestions and Follow-ups', diagnostics,
+    }),
 };
 
 const PUBLIC_CONTRACT: ReviewContract = {
@@ -282,8 +207,14 @@ const PUBLIC_CONTRACT: ReviewContract = {
     parseSuggestions: parsePublicSuggestionRecords,
 };
 
-function parseContract(body: string, contract: ReviewContract): StructuredReviewResult {
-    if (!hasExpectedSections(body, contract.headings)) return invalidReview();
+function parseContract(body: string, contract: ReviewContract, diagnostics?: ParseDiagnostics): StructuredReviewResult {
+    if (!hasExpectedSections(body, contract.headings)) {
+        reject(diagnostics, {
+            section: 'review',
+            rule: `expected exactly the sections ${contract.headings.map(heading => `\`## ${heading}\``).join(', ')} in that order`,
+        });
+        return invalidReview();
+    }
 
     const [overallHeading, findingsHeading, suggestionsHeading, scoreHeading] = contract.headings;
     const overallSection = extractMarkdownSection(body, overallHeading);
@@ -292,8 +223,14 @@ function parseContract(body: string, contract: ReviewContract): StructuredReview
     const scoreSection = extractMarkdownSection(body, scoreHeading);
     const scoreMatches = [...scoreSection.matchAll(SCORE_LINE_RE)];
     const score = scoreMatches.length === 1 ? Number.parseInt(scoreMatches[0][2], 10) : null;
-    const suggestions = contract.parseSuggestions(suggestionSection);
-    if (!overallSection || suggestions === null || score === null || score < 1 || score > 10) {
+    if (!overallSection) {
+        reject(diagnostics, { section: overallHeading, rule: 'section is empty' });
+        return invalidReview();
+    }
+    const suggestions = contract.parseSuggestions(suggestionSection, diagnostics);
+    if (suggestions === null) return invalidReview();
+    if (score === null || score < 1 || score > 10) {
+        reject(diagnostics, { section: scoreHeading, rule: 'expected exactly one `Score: N/10` line with N from 1 to 10' });
         return invalidReview();
     }
 
@@ -301,7 +238,7 @@ function parseContract(body: string, contract: ReviewContract): StructuredReview
         return { status: 'valid_clean', actionableFindings: [], suggestions, score };
     }
 
-    const actionableFindings = contract.parseFindings(findingsSection);
+    const actionableFindings = contract.parseFindings(findingsSection, diagnostics);
     if (actionableFindings === null) return invalidReview();
     return {
         status: actionableFindings.length === 0 ? 'valid_clean' : 'valid_with_blockers',
@@ -407,21 +344,46 @@ function formatPublicSuggestions(suggestions: ReviewSuggestion[]): string {
     ].filter(Boolean).join('\n\n')).join('\n\n');
 }
 
+export interface PublishableReviewAnalysis {
+    publishable: { cleaned: string; parsed: StructuredReviewResult } | null;
+    /** Why nothing is published; set exactly when `publishable` is null. */
+    rejection?: ReviewRejection;
+    /** Suggestions published verbatim because their bodies broke the record grammar. */
+    degradedSuggestions: string[];
+}
+
+/** Validate a machine-oriented reviewer response and explain any rejection. */
+export function analyzePublishableReview(
+    body: string, options: Pick<PublicReviewRenderOptions, 'changedFilePaths'> = {},
+): PublishableReviewAnalysis {
+    const diagnostics: ParseDiagnostics = { degradedSuggestions: [] };
+    const rejected = (rejection: ReviewRejection): PublishableReviewAnalysis =>
+        ({ publishable: null, rejection, degradedSuggestions: diagnostics.degradedSuggestions });
+    if (ERROR_REVIEW_MARKER_RE.test(body)) return rejected({ section: 'review', rule: 'response is an error review' });
+    const cleaned = prepareReviewBody(body);
+    const parsed = parseContract(cleaned, MACHINE_CONTRACT, diagnostics);
+    if (parsed.status === 'invalid') {
+        return rejected(diagnostics.rejection ?? { section: 'review', rule: 'response does not follow the review contract' });
+    }
+    const uncited = options.changedFilePaths
+        ? parsed.actionableFindings.find(finding =>
+            !evidenceReferencesChangedFile(finding.evidence, options.changedFilePaths!),
+        )
+        : undefined;
+    if (uncited) {
+        return rejected({
+            section: 'Actionable Findings', record: uncited.id,
+            rule: 'evidence does not cite a file this pull request changes',
+        });
+    }
+    return { publishable: { cleaned, parsed }, degradedSuggestions: diagnostics.degradedSuggestions };
+}
+
 /** The validated review `renderPublicReview` publishes, or null when it publishes none. */
 export function parsePublishableReview(
     body: string, options: Pick<PublicReviewRenderOptions, 'changedFilePaths'> = {},
 ): { cleaned: string; parsed: StructuredReviewResult } | null {
-    if (ERROR_REVIEW_MARKER_RE.test(body)) return null;
-    const cleaned = prepareReviewBody(body);
-    const parsed = parseContract(cleaned, MACHINE_CONTRACT);
-    if (parsed.status === 'invalid') return null;
-    if (
-        options.changedFilePaths
-        && parsed.actionableFindings.some(finding =>
-            !evidenceReferencesChangedFile(finding.evidence, options.changedFilePaths!),
-        )
-    ) return null;
-    return { cleaned, parsed };
+    return analyzePublishableReview(body, options).publishable;
 }
 
 /** The score a published review shows: the parsed score under any external cap. */

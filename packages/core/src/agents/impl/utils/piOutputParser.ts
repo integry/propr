@@ -61,6 +61,8 @@ interface PiEvent {
     errorMessage?: string;
     /** `turn_end` only: the toolResult messages of the turn, also reported by execution records and message_end. */
     toolResults?: unknown[];
+    /** `agent_end` only: every message of the run, each also reported by its message_end. */
+    messages?: unknown[];
     /** `message_update` only: one streaming step of the current assistant message. */
     assistantMessageEvent?: { type?: string; contentIndex?: number; content?: unknown };
 }
@@ -184,6 +186,16 @@ function timestampOf(message: PiMessage | undefined, fallback: string): string {
     return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : fallback;
 }
 
+/**
+ * An assistant message's identity: the creation time each copy of it carries,
+ * else its `responseId` (providers may reuse one across a run's messages).
+ */
+function assistantIdentity(message: PiMessage): string | undefined {
+    const ms = message.timestamp;
+    if (typeof ms === 'number' && Number.isFinite(ms)) return String(ms);
+    return typeof message.responseId === 'string' && message.responseId ? `response:${message.responseId}` : undefined;
+}
+
 function toolUseItem(id: string | undefined, name: unknown, input: unknown): PiConversationContentItem {
     return { type: 'tool_use', id, name: readablePiToolName(typeof name === 'string' && name ? name : undefined), input: input ?? {} };
 }
@@ -226,6 +238,8 @@ class PiOutputAccumulator {
     private cost = 0;
     private costComplete = true;
     private readonly toolResults = new Set<string>();
+    /** Identities of the assistant messages already added, so a recovered copy is added only once. */
+    private readonly assistantIds = new Set<string>();
     /** Calls already announced by a tool_use entry, from an assistant block or an execution record. */
     private readonly emittedCalls = new Set<string>();
     /** Name and arguments of each call, from the earliest execution record that carried them. */
@@ -260,7 +274,12 @@ class PiOutputAccumulator {
                 if (typeof event.toolCallId === 'string') this.addToolExecution(event, event.toolCallId);
                 return;
             case 'turn_end':
+                // The turn's assistant message first, so its tool calls are announced with their arguments.
+                this.recoverAssistant(event.message);
                 this.addTurnToolResults(event.toolResults);
+                return;
+            case 'agent_end':
+                if (Array.isArray(event.messages)) this.recoverAssistant(event.messages.findLast(message => isRecord(message) && message.role === 'assistant'));
                 return;
             case 'agent_settled':
                 this.result.settled = true;
@@ -292,7 +311,21 @@ class PiOutputAccumulator {
         }
     }
 
+    /**
+     * A retained stream may start after an assistant message's message_end,
+     * at the turn_end or agent_end that also carries it. The copy is added only
+     * when its message_end was not, which a message without an identity cannot show.
+     */
+    private recoverAssistant(message: unknown): void {
+        if (!isRecord(message) || message.role !== 'assistant') return;
+        const id = assistantIdentity(message as PiMessage);
+        if (!id || this.assistantIds.has(id)) return;
+        this.addMessage(message as PiMessage);
+    }
+
     private addAssistant(message: PiMessage, timestamp: string): void {
+        const id = assistantIdentity(message);
+        if (id) this.assistantIds.add(id);
         // message_end carries the message's authoritative content.
         this.streamedBlocks.clear();
         this.result.assistantMessages += 1;

@@ -44,6 +44,12 @@ export interface PiStreamState {
   toolCalls: Map<string, PiToolCall>;
   emittedToolUseIds: Set<string>;
   emittedToolResultIds: Set<string>;
+  /**
+   * Identities of the assistant messages already projected, from `message_end`
+   * or a recovered copy, so `turn_end`/`agent_end` add only a message whose
+   * `message_end` retention trimmed and a full read counts usage once.
+   */
+  endedMessageIds: Set<string>;
   /** Latest real timestamp seen; tool and update records carry none. */
   lastTimestamp: string | null;
 }
@@ -79,6 +85,7 @@ export function createPiStreamState(): PiStreamState {
     toolCalls: new Map(),
     emittedToolUseIds: new Set(),
     emittedToolResultIds: new Set(),
+    endedMessageIds: new Set(),
     lastTimestamp: null,
   };
 }
@@ -257,6 +264,7 @@ function addUsage(state: PiParseState, usage: unknown): void {
 
 function processAssistantMessageEnd(message: JsonRecord, timestamp: string, state: PiParseState): void {
   state.pi.messageId = messageIdentity(message);
+  if (state.pi.messageId) state.pi.endedMessageIds.add(state.pi.messageId);
   const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
   if (Array.isArray(content)) {
     content.forEach((block, index) => {
@@ -312,13 +320,37 @@ function processToolExecution(event: JsonRecord, timestamp: string, state: PiPar
   }
 }
 
+/**
+ * Projects an assistant message from a `turn_end` or `agent_end` copy when its
+ * own `message_end` was trimmed by retention. A message without an identity
+ * cannot be told apart from one already projected, so it is left alone.
+ */
+function recoverAssistantMessage(message: unknown, fallbackTimestamp: string, state: PiParseState): void {
+  if (!isRecord(message) || message.role !== 'assistant') return;
+  const id = messageIdentity(message);
+  if (!id || state.pi.endedMessageIds.has(id)) return;
+  const own = messageTimestamp(message);
+  if (own) state.pi.lastTimestamp = own;
+  processAssistantMessageEnd(message, own ?? fallbackTimestamp, state);
+}
+
 function processTurnEnd(event: JsonRecord, timestamp: string, state: PiParseState): void {
+  // The turn's assistant message first, so its tool calls are announced with their arguments.
+  recoverAssistantMessage(event.message, timestamp, state);
   if (!Array.isArray(event.toolResults)) return;
   for (const result of event.toolResults) {
     if (!isRecord(result) || typeof result.toolCallId !== 'string') continue;
     rememberToolCall(state, result.toolCallId, result.toolName, undefined);
-    emitToolResult(state, result.toolCallId, { content: result.content, isError: result.isError === true }, timestamp);
+    // Each result's own time, as the stored parser reads it.
+    emitToolResult(state, result.toolCallId, { content: result.content, isError: result.isError === true }, messageTimestamp(result) ?? timestamp);
   }
+}
+
+/** `agent_end` lists the run's messages; its last assistant message is the final answer. */
+function processAgentEnd(event: JsonRecord, timestamp: string, state: PiParseState): void {
+  if (!Array.isArray(event.messages)) return;
+  const final = event.messages.findLast(message => isRecord(message) && message.role === 'assistant');
+  recoverAssistantMessage(final, timestamp, state);
 }
 
 /**
@@ -357,6 +389,7 @@ export function processPiRecord(event: unknown, fallbackTimestamp: string, state
   if (type === 'message_update') processMessageUpdate(record.assistantMessageEvent as JsonRecord, timestamp, state);
   else if (PI_TOOL_EVENT_TYPES.has(type)) processToolExecution(record, timestamp, state);
   else if (type === 'turn_end') processTurnEnd(record, timestamp, state);
+  else if (type === 'agent_end') processAgentEnd(record, timestamp, state);
   return true;
 }
 
