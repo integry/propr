@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, test } from 'node:test';
 import { AGENT_LOGIN_DESCRIPTORS } from '@propr/shared';
-import { sanitizeTerminalChunk, type TerminalSanitizerState } from '../services/agentLoginTerminal.js';
+import { AgentLoginTerminal, sanitizeTerminalChunk, type TerminalSanitizerState } from '../services/agentLoginTerminal.js';
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'agentLoginTranscripts');
 
@@ -26,6 +26,32 @@ function sanitize(text: string, chunkSize = 7): string {
   }
   return output;
 }
+
+describe('OpenCode login terminal', () => {
+  test('renders split SGR and character-sized chunks like the whole menu', () => {
+    const chunks = ['\u001b', '[90m┌\u001b[39m  Connect an integration\r\n',
+      '\u001b[?25l◆  Select integration\r\n│  ● OpenCode\r\n│  ○ OpenAI\r\n└'];
+    const text = chunks.join('');
+    const render = (frames: string[]) => {
+      const terminal = new AgentLoginTerminal(1024);
+      for (const frame of frames) terminal.append(frame);
+      return terminal.snapshot();
+    };
+    const expected = '┌  Connect an integration\n◆  Select integration\n│  ● OpenCode\n│  ○ OpenAI\n└';
+    assert.equal(render([text]), expected);
+    assert.equal(render(chunks), expected);
+    assert.equal(render(Array.from(text)), expected);
+  });
+
+  test('overwrites CR-redrawn rows and applies OpenCode cursor-up/erase redraws', () => {
+    const terminal = new AgentLoginTerminal(1024);
+    const text = 'Loading providers…\r\u001b[2KConnect an integration\r\n'
+      + '│  ● OpenCode\r\n│  ○ OpenAI\r\n└'
+      + '\u001b[999D\u001b[2A\u001b[J│  ○ OpenCode\r\n│  ● OpenAI\r\n└';
+    for (const character of text) terminal.append(character);
+    assert.equal(terminal.snapshot(), 'Connect an integration\n│  ○ OpenCode\n│  ● OpenAI\n└');
+  });
+});
 
 const AUTHORIZE_URL = /https:\/\/claude\.com\/cai\/oauth\/authorize\?\S+/gu;
 

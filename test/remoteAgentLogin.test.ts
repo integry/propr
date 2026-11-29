@@ -232,9 +232,12 @@ describe('Sprites interactive login', () => {
         // Wide enough that no CLI wraps or truncates a sign-in URL.
         assert.deepEqual(calls.spawnOptions[0], { tty: true, cwd: '/home/node', cols: 1000, rows: 40 });
         const output: string[] = [];
-        command.stdout.write('Enter code ABCD-1234\n');
+        const prompt = '┌ Enter code ABCD-1234\n';
+        const bytes = Buffer.from(prompt);
+        command.stdout.write(bytes.subarray(0, 1));
         login.onOutput(chunk => output.push(chunk));
-        assert.deepEqual(output, ['Enter code ABCD-1234\n']);
+        for (const byte of bytes.subarray(1)) command.stdout.write(Buffer.from([byte]));
+        assert.equal(output.join(''), prompt);
         await login.write('\r');
         assert.deepEqual(calls.stdin, ['\r']);
         command.emit('exit', 0);
@@ -243,6 +246,16 @@ describe('Sprites interactive login', () => {
         await assert.rejects(login.readFile('/etc/shadow'), /Invalid remote login path/);
         await login.close();
         assert.deepEqual(discarded, ['propr-abc-1']);
+    });
+
+    test('sets the OpenCode terminal size inside the Sprite PTY before launching the CLI', async () => {
+        const { sprite, calls } = fakeSprite();
+        const login = await startSpriteLogin({ acquire: async () => ({ sprite }) as never, discard: async () => {} },
+            request({ agentType: 'opencode', command: ['opencode', 'auth', 'login'], directories: [] }));
+        assert.deepEqual(calls.spawned[0].slice(-7), [
+            '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', 'opencode', 'auth', 'login',
+        ]);
+        await login.close();
     });
 
     test('a full pool fails with the cap and PROPR_SPRITES_MAX in the message', async () => {
