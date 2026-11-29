@@ -23,12 +23,26 @@ const script = join(import.meta.dirname, 'signing-key-verification.mjs');
 
 // Disposable keys only; every GnuPG home is a fresh test directory, never the host keyring.
 async function key(root, name, { expired = false, revoked = false } = {}) {
-  const home = join(root, name);
-  await mkdir(home, { mode: 0o700 });
   const passphrase = `disposable-${name}-passphrase`;
-  const args = ['--homedir', home, ...(expired ? ['--faked-system-time', '1577836800'] : []),
-    '--batch', '--pinentry-mode', 'loopback', '--passphrase-fd', '0'];
-  run('gpg', [...args, '--quick-generate-key', `${name} <${name}@example.invalid>`, 'rsa2048', 'sign', '1d'], { input: passphrase });
+  const generate = home => {
+    const args = ['--homedir', home, ...(expired ? ['--faked-system-time', '1577836800'] : []),
+      '--batch', '--pinentry-mode', 'loopback', '--passphrase-fd', '0'];
+    run('gpg', [...args, '--quick-generate-key', `${name} <${name}@example.invalid>`, 'rsa2048', 'sign', '1d'], { input: passphrase });
+    return args;
+  };
+  let home = await mkdtemp(join(root, `${name}-`));
+  let args;
+  try {
+    args = generate(home);
+  } catch (error) {
+    // GnuPG has intermittently failed to self-sign these disposable keys in CI.
+    // Retry only this generation error, using a fresh home for the second attempt.
+    if (error.status !== 2 || !/^gpg: key generation failed: Corrupted protection$/m.test(error.stderr)) throw error;
+    run('gpgconf', ['--homedir', home, '--kill', 'gpg-agent']);
+    await rm(home, { recursive: true, force: true });
+    home = await mkdtemp(join(root, `${name}-`));
+    args = generate(home);
+  }
   const fingerprint = run('gpg', ['--homedir', home, '--with-colons', '--list-keys'])
     .split('\n').find(line => line.startsWith('fpr:')).split(':')[9];
   if (revoked) {
