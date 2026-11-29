@@ -218,9 +218,8 @@ export class SpritePool {
         const reserveForRun = async (name: string) => {
             if (!inventory) return true;
             const reserving = inventory.reserve(name);
-            const admissionSignal = AbortSignal.any([
-                signal, AbortSignal.timeout(Math.max(0, Math.ceil(deadline - performance.now()))),
-            ]);
+            const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
+            const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
             let reserved: Awaited<typeof reserving>;
             try { reserved = await startupStep(admissionSignal, () => reserving); }
             catch (error) {
