@@ -56,12 +56,13 @@ export { UsageLimitError };
 function resolveClaudeAnalysisWorkspace(
     readOnlyWorkspacePath: string | undefined,
     allowReadOnlyCommands: boolean
-): { path: string; tools: string; readOnly: boolean; repositoryInspection: boolean } {
+): { path: string; kind: 'repository' | 'scratch'; tools: string; readOnly: boolean; repositoryInspection: boolean } {
     if (!readOnlyWorkspacePath) {
-        return { path: '/tmp/claude-analysis', tools: '', readOnly: false, repositoryInspection: false };
+        return { path: '/tmp/claude-analysis', kind: 'scratch', tools: '', readOnly: false, repositoryInspection: false };
     }
     return {
         path: readOnlyWorkspacePath,
+        kind: 'repository',
         tools: '',
         readOnly: true,
         repositoryInspection: allowReadOnlyCommands,
@@ -337,7 +338,7 @@ export class ClaudeAgent implements Agent {
                 reasoningLevel: effectiveReasoningLevel
             });
 
-            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
+            runSpec.workspace.kind = analysisWorkspace.kind;
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'claude',
                 async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },

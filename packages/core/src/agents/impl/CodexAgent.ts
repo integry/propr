@@ -267,9 +267,7 @@ export class CodexAgent implements Agent {
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
         try {
-            const analysisWorkspace = readOnlyWorkspacePath || (getAgentRuntime(this.config).capabilities.supportsBindMounts
-                ? this.ensureAnalysisWorkspace()
-                : CODEX_ANALYSIS_WORKSPACE);
+            const analysisWorkspace = readOnlyWorkspacePath || this.prepareScratchWorkspace();
             const effectiveReasoningLevel = await this.resolveEffectiveReasoningLevel(reasoningLevel, effectiveModel, useConfiguredReasoningLevel);
             const runSpec = this.buildRunSpec({
                 worktreePath: analysisWorkspace,
@@ -319,10 +317,11 @@ export class CodexAgent implements Agent {
     }
 
     /**
-     * Ensures the analysis workspace directory exists as a git repo writable by the container node user.
+     * Prepares a writable Git workspace for runtimes that bind-mount it from the host.
      */
-    private ensureAnalysisWorkspace(): string {
+    private prepareScratchWorkspace(): string {
         const workspace = CODEX_ANALYSIS_WORKSPACE;
+        if (!getAgentRuntime(this.config).capabilities.supportsBindMounts) return workspace;
         try {
             if (!fs.existsSync(workspace)) fs.mkdirSync(workspace, { recursive: true });
             if (!fs.existsSync(`${workspace}/.git`)) {

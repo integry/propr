@@ -151,6 +151,12 @@ function assertMachineConfigSize(bytes: number, extension: FlyExtensionLaunch | 
         + 'Remove large skill bundles or package MCP servers from the run, or run it on the sprites or docker runtime.');
 }
 
+function buildScratchCommand(provider: RemoteAgentType): string[] {
+    // The clone's setup wrapper normally seeds Claude's private config before dropping to node.
+    const script = provider === 'claude' ? claudeConfigSeedScript() + '\n' + SCRATCH_WORKSPACE_SCRIPT : SCRATCH_WORKSPACE_SCRIPT;
+    return ['/bin/bash', '-c', script, 'propr-scratch', AGENT_WORKSPACE_PATH, ...helper, 'agent'];
+}
+
 export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, config: FlyConfig, extension?: FlyExtensionLaunch) {
     const { clone, containerPath, provider } = validateLaunch(spec, options);
     const files: MachineLaunch['config']['files'] = [];
@@ -196,11 +202,9 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     // resolved environment on its node side while keeping workflow reports trusted.
     const hookBin = '/opt/propr/fly-hook';
     if (setup) add(hookBin + '/su-exec', '#!/bin/sh\nshift\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' hook "$@"\n', 0o755);
-    // The clone's setup wrapper normally seeds Claude's private config before dropping to node.
-    const scratchScript = provider === 'claude' ? claudeConfigSeedScript() + '\n' + SCRATCH_WORKSPACE_SCRIPT : SCRATCH_WORKSPACE_SCRIPT;
     const command = clone
         ? ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])]
-        : ['/bin/bash', '-c', scratchScript, 'propr-scratch', AGENT_WORKSPACE_PATH, ...helper, 'agent'];
+        : buildScratchCommand(provider);
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
     add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');
