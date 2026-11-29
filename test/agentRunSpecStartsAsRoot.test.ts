@@ -59,7 +59,8 @@ const base = { worktreePath: '/tmp/starts-as-root-worktree', githubToken: 'gh-to
  * are checked below for starting as root and for remote runtimes refusing them.
  */
 const ARGV_ONLY_AGENT_TYPES = ['pi'] as const satisfies readonly AgentType[];
-type SpecAgentType = Exclude<AgentType, typeof ARGV_ONLY_AGENT_TYPES[number]>;
+type ArgvOnlyAgentType = typeof ARGV_ONLY_AGENT_TYPES[number];
+type SpecAgentType = Exclude<AgentType, ArgvOnlyAgentType>;
 
 /** The task (execute) spec each agent type builds; keyed by AgentType so a new agent fails to typecheck and to run here. */
 const taskSpecs: Record<SpecAgentType, () => AgentRunSpec[]> = {
@@ -74,9 +75,24 @@ const taskSpecs: Record<SpecAgentType, () => AgentRunSpec[]> = {
     })],
 };
 
+/** The task `docker run` arguments of each Docker-only agent type. */
+const dockerOnlyTaskArgs: Record<ArgvOnlyAgentType, () => string[]> = {
+    pi: () => buildPiDockerArgs({ config: config('pi'), worktreePath: base.worktreePath, modelName: 'pi-anthropic/claude-sonnet-5-5', issueNumber: base.issueNumber, taskId: base.taskId, gitMountArgs: [] }, base.githubToken).args,
+};
+
 test('every agent type has a task spec case', () => {
     assert.deepEqual([...Object.keys(taskSpecs), ...ARGV_ONLY_AGENT_TYPES].sort(), [...AGENT_TYPES].sort());
+    assert.deepEqual(Object.keys(dockerOnlyTaskArgs).sort(), [...ARGV_ONLY_AGENT_TYPES].sort());
 });
+
+for (const type of ARGV_ONLY_AGENT_TYPES) {
+    test(`${type}: the Docker-only task run starts as root`, () => {
+        const args = dockerOnlyTaskArgs[type]();
+        const userIndex = args.indexOf('--user');
+        assert.ok(userIndex >= 0, `${type} starts as the image user`);
+        assert.ok(cloneRunStartsAsRoot(args[userIndex + 1]), `${type} starts as ${args[userIndex + 1]}`);
+    });
+}
 
 for (const type of Object.keys(taskSpecs) as SpecAgentType[]) {
     test(`${type}: the task spec starts as root and passes the clone workspace transport's root gate`, async () => {

@@ -1071,6 +1071,21 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
         });
       }
     }
+    // A Pi goal keeps its conversation in its own session store; nothing can
+    // resume it once the goal is gone. The store goes first so a failed removal
+    // (e.g. EACCES/EPERM on a store another user owns) keeps the goal, and
+    // deleting it again retries the removal. A draft never ran, so has none.
+    if (row.desired_state !== 'draft') {
+      try {
+        await removePiGoalSessions(row.goal_id);
+      } catch (error) {
+        logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove Pi sessions of goal being deleted');
+        return void res.status(409).json({
+          error: 'Goal sessions could not be removed',
+          message: `${(error as Error).message} The goal was kept; delete it again to retry.`,
+        });
+      }
+    }
     const deleted = await deps.db.transaction(async trx => {
       const query = trx('goals').where({ goal_id: row.goal_id, owner_id: row.owner_id });
       if (row.desired_state === 'draft') query.where('desired_state', 'draft');
@@ -1086,10 +1101,6 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     if (!deleted) return void res.status(409).json({ error: 'Goal state changed before deletion' });
     await deleteGoalAttachmentDirectory(row.goal_id).catch(error => {
       logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove deleted goal attachments');
-    });
-    // A Pi goal keeps its conversation in its own session store; nothing can resume it now.
-    await removePiGoalSessions(row.goal_id).catch(error => {
-      logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove deleted goal Pi sessions');
     });
     await getEventPublisher().publishGoalUpdate({ goalId: row.goal_id, repository: row.repository, ownerId: row.owner_id });
     res.status(204).send();

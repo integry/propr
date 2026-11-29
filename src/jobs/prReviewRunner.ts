@@ -7,7 +7,9 @@ import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings }
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
 import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
-import { buildReviewErrorComment, type ReviewRecordStartNumbers } from './reviewCommentFormatter.js';
+import {
+    analyzeReviewResponse, buildReviewErrorComment, formatReviewRejection, type ReviewRecordStartNumbers,
+} from './reviewCommentFormatter.js';
 import { buildReviewCommentWithReservedRecordRanges } from './reviewFindingNumberAllocator.js';
 
 const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
@@ -159,6 +161,12 @@ export async function runSingleReview(
             executionTimeMs: analysisResult.executionTimeMs, responseLength: analysisResult.response.length,
         }, 'Review analysis completed');
 
+        if (analysisResult.success) {
+            logReviewOutputValidation(correlatedLogger, analysisResult.response, {
+                taskId, pullRequestNumber, model: analysisResult.modelUsed || model, changedFilePaths: ctx.changedFilePaths,
+            });
+        }
+
         const costUsd = await calculateReviewCost(analysisResult, analysisResult.modelUsed || model, correlatedLogger);
         const { reviewCommentBody, findingCount, suggestionCount } = await buildReviewCommentWithReservedRecordRanges(
             assignment, analysisResult, taskUrl, {
@@ -203,6 +211,31 @@ export async function runSingleReview(
         }
 
         return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, commentId: errorComment?.data.id, commentUrl: errorComment?.data.html_url, error: errorMsg, prompt: reviewPrompt };
+    }
+}
+
+/**
+ * Log why a reviewer response will not be published, or which suggestions are
+ * shown verbatim, so an invalid-review comment can be traced to its cause.
+ */
+function logReviewOutputValidation(
+    log: Logger,
+    response: string,
+    context: { taskId: string; pullRequestNumber: number; model: string; changedFilePaths?: readonly string[] },
+): void {
+    const { taskId, pullRequestNumber, model } = context;
+    if (!response.trim()) {
+        log.warn({ taskId, pullRequestNumber, model, reviewRejection: { section: 'review', rule: 'response is empty' } },
+            'Review output rejected');
+        return;
+    }
+    const { rejection, degradedSuggestions } = analyzeReviewResponse(response, { changedFilePaths: context.changedFilePaths });
+    if (rejection) {
+        log.warn({ taskId, pullRequestNumber, model, reviewRejection: rejection },
+            `Review output rejected: ${formatReviewRejection(rejection)}`);
+    } else if (degradedSuggestions.length > 0) {
+        log.warn({ taskId, pullRequestNumber, model, degradedSuggestions },
+            'Review suggestions broke the record grammar and are shown verbatim');
     }
 }
 

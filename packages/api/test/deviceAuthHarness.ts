@@ -3,10 +3,18 @@
  * Passport and a fake GitHub that can hold its answers mid-request.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import session from 'express-session';
 import passport from 'passport';
+import { Agent, fetch as fetchWithDispatcher, Headers as ClientHeaders, type RequestInit as ClientRequestInit, type Response as ClientResponse } from 'undici';
 import { pollGitHubDeviceToken, requestGitHubDeviceCode } from '@propr/shared';
 import { createDeviceFinishLogin, ensureAuthenticated } from '../auth.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from '../deviceAuth.js';
@@ -84,18 +92,46 @@ export interface Harness {
   close: () => Promise<void>;
 }
 
+async function createHarnessTls() {
+  const directory = await mkdtemp(join(tmpdir(), 'propr-device-auth-tls-'));
+  const keyPath = join(directory, 'key.pem');
+  const certPath = join(directory, 'cert.pem');
+  try {
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+      '-keyout', keyPath, '-out', certPath,
+    ], { stdio: 'ignore' });
+    const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+    return { key, cert, dispatcher: new Agent({ connect: { ca: cert } }) };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+let harnessTls: ReturnType<typeof createHarnessTls> | undefined;
+
 export async function startHarness(
   env: NodeJS.ProcessEnv = {},
   captureGrants: (req: express.Request) => Promise<void> = async () => {},
 ): Promise<Harness> {
+  const { key, cert } = await (harnessTls ??= createHarnessTls());
   const github = fakeGitHub();
   const clock = { now: Date.parse('2026-11-28T10:00:00Z') };
   const app = express();
   const testPassport = new passport.Passport();
   testPassport.serializeUser((user, done) => done(null, user));
   testPassport.deserializeUser((user: Express.User, done) => done(null, user));
+  // Leave room for the scenarios that deliberately exercise the device route's own limits.
+  app.use(rateLimit({ windowMs: 60_000, limit: 600, standardHeaders: 'draft-8', legacyHeaders: false }));
   app.use(express.json());
-  app.use(session({ secret: 'device-auth-test-secret-with-sufficient-length', genid: generateSessionId, resave: false, saveUninitialized: false }));
+  app.use(session({
+    secret: 'device-auth-test-secret-with-sufficient-length',
+    genid: generateSessionId,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { secure: true, httpOnly: true, sameSite: 'lax' },
+  }));
   app.use(testPassport.initialize());
   app.use(testPassport.session());
   const deps: DeviceSignInDependencies = {
@@ -107,7 +143,9 @@ export async function startHarness(
     relayInstallationToken: async () => RELAY_INSTALLATION_TOKEN,
     finishLogin: createDeviceFinishLogin(captureGrants),
   };
-  registerDeviceSignInRoutes(app, deps, { PROPR_DEVICE_SIGN_IN_START_RATE_LIMIT_MAX: '100' });
+  registerDeviceSignInRoutes(app, deps, {
+    PROPR_DEVICE_SIGN_IN_START_RATE_LIMIT_MAX: env.PROPR_DEVICE_SIGN_IN_START_RATE_LIMIT_MAX ?? '100',
+  });
   app.get('/me', (req, res) => {
     const user = req.user as GitHubUser | undefined;
     res.json({ authenticated: req.isAuthenticated(), login: user?.login, source: user?.oauthSource });
@@ -123,11 +161,11 @@ export async function startHarness(
     const user = req.user as GitHubUser | undefined;
     res.json({ hasAccessToken: user?.accessToken === ACCESS_TOKEN, hasRefreshToken: user?.refreshToken === REFRESH_TOKEN, tokenExpiresAt: user?.tokenExpiresAt, refreshTokenExpiresAt: user?.refreshTokenExpiresAt });
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
+  const server = createServer({ key, cert }, app).listen(0, '127.0.0.1');
+  await once(server, 'listening');
   const { port } = server.address() as AddressInfo;
   return {
-    origin: `http://127.0.0.1:${port}`,
+    origin: `https://127.0.0.1:${port}`,
     github,
     clock,
     close: () => new Promise<void>(resolve => server.close(() => resolve())),
@@ -148,13 +186,26 @@ export class Browser {
     for (const [name, value] of this.jar) tab.jar.set(name, value);
     return tab;
   }
-  async post(path: string, body: unknown = {}) {
-    const response = await fetch(`${this.origin}${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(this.cookie ? { cookie: this.cookie } : {}) },
-      body: JSON.stringify(body),
+  async request(path: string, init: ClientRequestInit = {}) {
+    assert.ok(harnessTls, 'start the device auth harness before making requests');
+    const { dispatcher } = await harnessTls;
+    const headers = new ClientHeaders(init.headers);
+    if (this.cookie) headers.set('cookie', this.cookie);
+    const response = await fetchWithDispatcher(`${this.origin}${path}`, {
+      ...init,
+      headers,
+      dispatcher,
+      redirect: 'error',
     });
     this.remember(response);
+    return response;
+  }
+  async post(path: string, body: unknown = {}) {
+    const response = await this.request(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
     const text = await response.text();
     return { status: response.status, text, body: (text ? JSON.parse(text) : {}) as Record<string, unknown> };
   }
@@ -162,11 +213,10 @@ export class Browser {
     return (await this.getWithStatus(path)).body;
   }
   async getWithStatus(path: string) {
-    const response = await fetch(`${this.origin}${path}`, { headers: this.cookie ? { cookie: this.cookie } : {} });
-    this.remember(response);
+    const response = await this.request(path);
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   }
-  private remember(response: Response) {
+  private remember(response: ClientResponse) {
     for (const setCookie of response.headers.getSetCookie()) {
       const [pair, ...attributes] = setCookie.split(';');
       const separator = pair.indexOf('=');

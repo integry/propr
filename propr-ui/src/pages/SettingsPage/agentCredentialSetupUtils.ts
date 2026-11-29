@@ -2,6 +2,7 @@ import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
   isAgentLoginSupported,
+  supportsPastedAgentCredentials,
   type ReasoningLevel,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
@@ -12,14 +13,28 @@ import {
 import { piApiKeyDefaultModel } from './piAgentFieldsUtils';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
-/** apiKey: provider API keys in the agent's environment variables (Pi). */
-export type CredentialSetup = 'login' | 'existing' | 'apiKey';
+/**
+ * paste: a pasted key or token written to the agent's credential store;
+ * apiKey: provider API keys in the agent's environment variables (Pi).
+ */
+export type CredentialSetup = 'login' | 'paste' | 'existing' | 'apiKey';
+
+/** The pasted-credential section shows on every edit and on a new agent set up by pasting. */
+export function showsPastedCredentials(type: AgentType, isEditing: boolean, credentialSetup: CredentialSetup): boolean {
+  return supportsPastedAgentCredentials(type) && (isEditing || credentialSetup === 'paste');
+}
+
+/** Stored credentials belong to the saved agent only while its type is unchanged. */
+export function storedCredentialAgentId(agent: AgentConfig | null, type: AgentType): string | undefined {
+  return agent && agent.type === type ? agent.id : undefined;
+}
 
 /** Credential setups a new agent of this type can choose. */
 export function credentialSetupOptions(type: AgentType): { value: CredentialSetup; label: string }[] {
   if (!isAgentLoginSupported(type)) return [];
   return [
     { value: 'login', label: 'Log in to a new account' },
+    ...(supportsPastedAgentCredentials(type) ? [{ value: 'paste' as const, label: 'Paste a key or token' }] : []),
     { value: 'existing', label: 'Use existing config' },
     ...(type === 'pi' ? [{ value: 'apiKey' as const, label: 'Use API keys' }] : []),
   ];

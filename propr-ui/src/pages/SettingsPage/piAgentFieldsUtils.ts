@@ -60,7 +60,7 @@ export function envVarsAfterTypeChange(
  */
 export function envVarsForCredentialSetup(
   agent: Pick<AgentConfig, 'type' | 'supportedModels' | 'defaultModel' | 'envVars'>,
-  credentialSetup: 'login' | 'existing' | 'apiKey',
+  credentialSetup: 'login' | 'paste' | 'existing' | 'apiKey',
 ): Record<string, string> {
   const envVars = agent.envVars ?? {};
   if (agent.type !== 'pi' || credentialSetup === 'apiKey') return envVars;
