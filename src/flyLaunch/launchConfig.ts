@@ -54,6 +54,10 @@ export interface LaunchConfig {
     github?: LaunchGithubApp;
     /** The shared ProPR App through ProPR Connect. Never set together with `github`. */
     connect?: LaunchConnect;
+    /** Repositories verified on the chosen GitHub App installation. */
+    repositories?: string[];
+    /** The control plane imported the initial list into SQLite. */
+    repositoriesRegistered?: boolean;
     admin?: { login: string; id: number };
     runtime?: LaunchRuntime;
     /** What the runtime check found ("Token works · …"), shown on the finish step; never a token. */
@@ -66,6 +70,12 @@ const present = (value: string | undefined): value is string => typeof value ===
 export function readLaunchConfig(store: LaunchStore): LaunchConfig {
     const stored = store.readJson<Partial<LaunchConfig>>(LAUNCH_CONFIG_FILE);
     const config: LaunchConfig = { version: 1, ...stored, env: { ...(stored?.env ?? {}) } };
+    // Recover the initial list from dashboard launches saved before #3885.
+    const legacyRepositories = config.env.GITHUB_REPOS_TO_MONITOR;
+    if (legacyRepositories !== undefined) {
+        config.repositories ??= legacyRepositories.split(',').map(repo => repo.trim()).filter(Boolean);
+        delete config.env.GITHUB_REPOS_TO_MONITOR;
+    }
     if (config.connect && !config.completedAt && config.env.PROPR_WEB_AUTH_MODE !== 'device') {
         // Resume older enrollments at device sign-in so their admin can also sign in after launch.
         delete config.env.GH_OAUTH_CLIENT_ID;

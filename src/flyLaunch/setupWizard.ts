@@ -179,7 +179,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         switch (currentSetupStep(config, keyExists())) {
             case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn() });
             case 'install': return installPage(instance, config.github!.slug, error);
-            case 'admin': return adminPage(instance, (config.env.GITHUB_REPOS_TO_MONITOR ?? '').split(',').filter(Boolean), error, path);
+            case 'admin': return adminPage(instance, config.repositories ?? [], error, path);
             case 'runtime': return showRuntime(config, error);
             case 'finish': return finishPage(instance, RUNTIME_LABELS[config.runtime!], error, { path, checked: config.runtimeCheck });
         }
@@ -240,9 +240,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             if (latest.github?.appId !== appId) throw new GithubSetupError('The GitHub App changed while the installation was checked. Install again.');
             if (currentSetupStep(latest, keyExists()) !== 'install') throw new GithubSetupError('The installation step changed. Continue from here.');
             const env: Record<string, string> = { ...latest.env, GH_INSTALLATION_ID: installationId };
-            if (repositories.length) env.GITHUB_REPOS_TO_MONITOR = repositories.join(',');
-            else delete env.GITHUB_REPOS_TO_MONITOR;
-            return { ...latest, env };
+            return { ...latest, env, repositories };
         });
         log(`fly-launch: GitHub App installed (installation ${installationId}, ${repositories.length} repositories)`);
         redirect(response, '/setup');

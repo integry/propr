@@ -1,6 +1,6 @@
 import { getIntegerSettingOrDefault } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings } from '@propr/shared';
-import { assertConfigRevision, effectiveGithubUserWhitelist } from './configRevision.js';
+import { assertConfigRevision, configRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
@@ -15,7 +15,7 @@ import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
 import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
+import { appendMissingRepos, loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -135,9 +135,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     const result = await withConfigLock(redisClient, lockKey, async lock => {
       return saveThenPublishConfigUpdate({
         save: () => save(validated.value),
-        publish: async () => {
-          await publishConfigUpdate(subtype);
-        },
+        publish: () => publishConfigUpdate(subtype),
         lock,
         publicationContext: subtype,
         committedErrorMessage,
@@ -156,12 +154,16 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   const getFollowupIgnoreKeywords = createJsonGetHandler(() => configStore.loadFollowupIgnoreKeywords(), followup_ignore_keywords => ({ followup_ignore_keywords }), 'Failed to load followup ignore keywords', '/api/config/followup-ignore-keywords GET');
   const postFollowupIgnoreKeywords = createJsonPostHandler({ lockKey: 'config:ignore-keywords:lock', pickValue: body => body.followup_ignore_keywords, validate: followup_ignore_keywords => parseNormalizedStringArrayResult(followup_ignore_keywords, 'followup_ignore_keywords'), save: followup_ignore_keywords => configStore.saveFollowupIgnoreKeywords(followup_ignore_keywords), subtype: 'followup_ignore_keywords_update', body: followup_ignore_keywords => ({ followup_ignore_keywords }), committedErrorMessage: 'Follow-up ignore keywords were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.' });
 
-  const getRepos = createJsonGetHandler(
-    () => loadReposWithAttachmentCapacity(configStore),
-    repos_to_monitor => ({ repos_to_monitor }),
-    'Failed to load repository configuration',
-    '/api/config/repos GET'
-  );
+  async function getRepos(_req: Request, res: Response): Promise<void> {
+    try {
+      const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
+      res.setHeader('X-ProPR-Config-Revision', configRevision(stored));
+      res.json({ repos_to_monitor: decorated });
+    } catch (error) {
+      console.error('Error in /api/config/repos GET:', error);
+      res.status(500).json({ error: 'Failed to load repository configuration' });
+    }
+  }
 
   async function postRepos(req: Request, res: Response): Promise<void> {
     const bodyValidation = validateJsonObjectBody(req.body);
@@ -170,7 +172,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       return;
     }
 
-    const { repos_to_monitor } = bodyValidation.value;
+    const { repos_to_monitor, addOnly, expectedRevision } = bodyValidation.value;
+    if (addOnly !== undefined && typeof addOnly !== 'boolean') {
+      res.status(400).json({ error: 'addOnly must be a boolean' });
+      return;
+    }
     if (!Array.isArray(repos_to_monitor)) {
       res.status(400).json({ error: 'repos_to_monitor must be an array' });
       return;
@@ -186,8 +192,15 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       validatedRepos.push(normalized.value);
     }
     const result = await withConfigLock(redisClient, 'config:repos:lock', async lock => {
-      const previousRepos = await configStore.loadMonitoredReposRaw(); assertConfigRevision(req.body.expectedRevision, previousRepos);
-      const processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
+      const previousRepos = await configStore.loadMonitoredReposRaw();
+      assertConfigRevision(expectedRevision, previousRepos);
+      let processedRepos: RepoToMonitor[];
+      if (addOnly) {
+        processedRepos = appendMissingRepos(previousRepos, validatedRepos);
+        if (processedRepos === previousRepos) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
+      } else {
+        processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
+      }
       return saveThenPublishConfigUpdate({
         save: async () => {
           await database.transaction(async trx => {
@@ -201,9 +214,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
             await lock.assertLockHeld();
           });
         },
-        publish: async () => {
-          await publishConfigUpdate('repos_update');
-        },
+        publish: () => publishConfigUpdate('repos_update'),
         lock,
         publicationContext: 'repos_update',
         committedErrorMessage: 'Repository configuration was saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
@@ -232,7 +243,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         configStore.loadDefaultMaxCostUsd()
       ]);
       const settings = loadedSettings as Record<string, unknown>;
-      const envDefaults = { worker_concurrency: parseInt(process.env.WORKER_CONCURRENCY || '5', 10), github_user_whitelist: (process.env.GITHUB_USER_WHITELIST || '').split(',').filter(u => u.trim()), analysis_model_fast: process.env.ANALYSIS_MODEL_FAST || '', planner_context_model: process.env.PLANNER_CONTEXT_MODEL || '', planner_generation_model: process.env.PLANNER_GENERATION_MODEL || '' };
+      const defaults = { worker_concurrency: parseInt(process.env.WORKER_CONCURRENCY || '5', 10), github_user_whitelist: [], analysis_model_fast: '', planner_context_model: '', planner_generation_model: '' };
       const invalidIntegerSettings: Record<string, unknown> = {};
       const autoFollowup = getIntegerSettingOrDefault({ name: 'auto_followup_score_threshold', value: autoFollowupThreshold, defaultValue: DEFAULT_AUTO_FOLLOWUP_SCORE_THRESHOLD, minimum: 0, maximum: 9 });
       const ultrafixGoal = getIntegerSettingOrDefault({ name: 'ultrafix_rating_goal', value: ultrafixRatingGoal, defaultValue: DEFAULT_ULTRAFIX_RATING_GOAL, minimum: 1, maximum: 10 });
@@ -247,13 +258,13 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       }
       res.json({
         default_agent_alias: settings.default_agent_alias as string | undefined,
-        worker_concurrency: settings.worker_concurrency ?? envDefaults.worker_concurrency,
-        github_user_whitelist: settings.github_user_whitelist ?? envDefaults.github_user_whitelist,
-        analysis_model_fast: settings.analysis_model_fast ?? envDefaults.analysis_model_fast,
-        planner_context_model: settings.planner_context_model ?? envDefaults.planner_context_model,
-        planner_generation_model: settings.planner_generation_model ?? envDefaults.planner_generation_model,
+        worker_concurrency: settings.worker_concurrency ?? defaults.worker_concurrency,
+        github_user_whitelist: settings.github_user_whitelist ?? defaults.github_user_whitelist,
+        analysis_model_fast: settings.analysis_model_fast ?? defaults.analysis_model_fast,
+        planner_context_model: settings.planner_context_model ?? defaults.planner_context_model,
+        planner_generation_model: settings.planner_generation_model ?? defaults.planner_generation_model,
         max_provider_replacements: parseMaxProviderReplacements(settings.max_provider_replacements)
-          ?? parseMaxProviderReplacements(process.env.MAX_PROVIDER_REPLACEMENTS) ?? DEFAULT_MAX_PROVIDER_REPLACEMENTS,
+          ?? DEFAULT_MAX_PROVIDER_REPLACEMENTS,
         pr_review_prompt: typeof settings.pr_review_prompt === 'string' ? settings.pr_review_prompt : '',
         pr_review_context_enabled: typeof settings.pr_review_context_enabled === 'boolean' ? settings.pr_review_context_enabled : true,
         pr_review_context_model: typeof settings.pr_review_context_model === 'string' ? settings.pr_review_context_model : '',
@@ -325,7 +336,10 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     }
 
     const result = await withConfigLock(redisClient, SETTINGS_CONFIG_LOCK_KEY, async lock => {
-      if (bodyValidation.value.expectedRevision !== undefined && 'github_user_whitelist' in settingsValidation.value) assertConfigRevision(bodyValidation.value.expectedRevision, effectiveGithubUserWhitelist(await configStore.loadSettings() as Record<string, unknown>));
+      if (bodyValidation.value.expectedRevision !== undefined && 'github_user_whitelist' in settingsValidation.value) {
+        const current = await configStore.loadSettings();
+        assertConfigRevision(bodyValidation.value.expectedRevision, configManager.configuredGithubUserWhitelist(current));
+      }
       await validateDefaultAgentSetting(settingsValidation.value, configStore);
       return saveSettingsWithRollback({ settings: settingsValidation.value, publishConfigUpdate, configStore, database, lock });
     });
@@ -350,47 +364,25 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     '/api/config/primary-processing-labels GET'
   );
 
-  async function postPrimaryProcessingLabels(req: Request, res: Response): Promise<void> {
-    const bodyValidation = validateJsonObjectBody(req.body);
-    if (!bodyValidation.ok) {
-      res.status(400).json({ error: bodyValidation.error });
-      return;
+  const postPrimaryProcessingLabels = createJsonPostHandler<string[]>({
+    lockKey: 'config:primary-processing-labels:lock',
+    pickValue: body => body.primary_processing_labels,
+    validate: value => {
+      const labels = validateStringArray(value, 'primary_processing_labels');
+      if (typeof labels === 'string' || labels.length === 0) return failure('primary_processing_labels must be a non-empty array of strings');
+      const normalized = normalizeStringEntries(labels);
+      return normalized.length > 0 ? success(normalized) : failure('At least one valid label is required');
+    },
+    save: labels => configStore.savePrimaryProcessingLabels(labels),
+    subtype: 'primary_processing_labels_update',
+    body: labels => ({ primary_processing_labels: labels }),
+    committedErrorMessage: 'Primary processing labels were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
+    activity: {
+      description: labels => `Updated primary processing labels (${labels.length} labels)`,
+      idSuffix: 'primary-processing-labels-update',
+      type: 'config_updated'
     }
-
-    const { primary_processing_labels } = bodyValidation.value;
-    if (!Array.isArray(primary_processing_labels) || primary_processing_labels.length === 0) {
-      res.status(400).json({ error: 'primary_processing_labels must be a non-empty array of strings' });
-      return;
-    }
-    if (!primary_processing_labels.every(label => typeof label === 'string')) {
-      res.status(400).json({ error: 'primary_processing_labels must be a non-empty array of strings' });
-      return;
-    }
-    const labels = normalizeStringEntries(primary_processing_labels);
-    if (labels.length === 0) {
-      res.status(400).json({ error: 'At least one valid label is required' });
-      return;
-    }
-
-    const result = await withConfigLock(redisClient, 'config:primary-processing-labels:lock', async lock => {
-      return saveThenPublishConfigUpdate({
-        save: () => configStore.savePrimaryProcessingLabels(labels),
-        publish: async () => {
-          await publishConfigUpdate('primary_processing_labels_update');
-        },
-        lock,
-        publicationContext: 'primary_processing_labels_update',
-        committedErrorMessage: 'Primary processing labels were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
-        successBody: { success: true, primary_processing_labels: labels }
-      });
-    });
-    if (result.status === 200) {
-      try {
-        await logActivityHelper(`Updated primary processing labels (${labels.length} labels)`, 'primary-processing-labels-update', 'config_updated', req.user?.username);
-      } catch (error) { console.error('Failed to log primary processing labels update activity:', error); }
-    }
-    res.status(result.status).json(result.body);
-  }
+  });
 
   async function getSummarizationSettings(_req: Request, res: Response): Promise<void> {
     try {

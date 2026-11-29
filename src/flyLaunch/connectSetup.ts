@@ -52,7 +52,7 @@ export interface ConnectEnrollment extends LaunchConnect {
 }
 
 /** Own-App values cleared when the ProPR App path is stored, so App auth never outranks the relay. */
-const OWN_APP_ENV_KEYS = ['GH_APP_ID', 'GH_WEBHOOK_SECRET', 'GH_OAUTH_CLIENT_ID', 'GH_OAUTH_CLIENT_SECRET', 'GH_INSTALLATION_ID', 'GITHUB_REPOS_TO_MONITOR', 'PROPR_ADMIN_USERS'];
+const OWN_APP_ENV_KEYS = ['GH_APP_ID', 'GH_WEBHOOK_SECRET', 'GH_OAUTH_CLIENT_ID', 'GH_OAUTH_CLIENT_SECRET', 'GH_INSTALLATION_ID', 'PROPR_ADMIN_USERS'];
 
 /** The relay token label `propr deploy fly` uses: `fly:<app>@<host>`, within the relay's 128 characters. */
 export function relayTokenLabel(app: string, host: string = hostname()): string {
@@ -223,12 +223,11 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
         GITHUB_EVENT_INTAKE_MODE: 'routing_websocket',
         PROPR_DEMO_MODE: 'false',
     });
-    if (enrollment.repositories.length) env.GITHUB_REPOS_TO_MONITOR = enrollment.repositories.join(',');
     const rest: LaunchConfig = { ...config };
     delete rest.github;
     delete rest.admin;
     const { installationId, accountLogin, label, tokenId, tokenPrefix } = enrollment;
-    return { ...rest, env, connect: { installationId, accountLogin, label, tokenId, tokenPrefix } };
+    return { ...rest, env, repositories: enrollment.repositories, connect: { installationId, accountLogin, label, tokenId, tokenPrefix } };
 }
 
 /**

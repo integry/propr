@@ -20,7 +20,7 @@ interface AllowedHostsFieldsProps {
   onCommit: (value: string[] | null) => void;
 }
 
-/** The instance allowlist: the environment default (null) or a custom list, which may be empty. */
+/** The instance allowlist: the built-in default (null) or a custom list, which may be empty. */
 function AllowedHostsFields({ savedAllow, defaultAllow, onCommit }: AllowedHostsFieldsProps) {
   const [allowDraft, setAllowDraft] = useState(() => (savedAllow ?? []).join('\n'));
   const [allowEdited, setAllowEdited] = useState(false);
@@ -65,7 +65,7 @@ function AllowedHostsFields({ savedAllow, defaultAllow, onCommit }: AllowedHosts
           }}
           className={SETTINGS_CONTROL}
         >
-          <option value={DEFAULT_OPTION}>{`Environment default (${defaultAllow.length ? `${defaultAllow.length} host${defaultAllow.length === 1 ? '' : 's'}` : 'none'})`}</option>
+          <option value={DEFAULT_OPTION}>{`Built-in default (${defaultAllow.length ? `${defaultAllow.length} host${defaultAllow.length === 1 ? '' : 's'}` : 'none'})`}</option>
           <option value={CUSTOM_ALLOW_OPTION}>Custom list</option>
         </select>
       </SettingsField>

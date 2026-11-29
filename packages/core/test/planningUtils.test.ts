@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mock, test } from 'node:test';
+import { after, mock, test } from 'node:test';
 
 const findRelevantFiles = mock.fn(async (_worktreePath: string, _prompt: string, options: { branch?: string }) => {
   void options;
@@ -42,6 +42,9 @@ await mock.module('../src/utils/logger.js', {
 });
 
 const { findFilesForPlan } = await import('../src/services/planning/planningUtils.js');
+const { closeConnection } = await import('../src/db/connection.js');
+
+after(closeConnection);
 
 test('passes the configured branch to relevance scoring', async () => {
   await findFilesForPlan({

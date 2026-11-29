@@ -326,11 +326,6 @@ function getPreferredModelForAgent(config: AgentConfig): string | null {
 }
 
 function getDefaultModel(): ModelId | null {
-    // Try env var first (explicit user configuration)
-    if (process.env.DEFAULT_CLAUDE_MODEL) {
-        return process.env.DEFAULT_CLAUDE_MODEL;
-    }
-
     // Try the configured default agent's model from settings
     try {
         const registry = AgentRegistry.getInstance();
@@ -454,6 +449,7 @@ export {
     getAllCustomLabels,
     resolveCustomLabel,
     resolveLlmLabel,
+    UnknownAgentAliasError,
     resolveReviewModels,
     ReviewModelResolutionError,
     type ReviewAssignment,

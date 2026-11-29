@@ -7,7 +7,7 @@
 import { getAuthenticatedOctokit, getCancelCiDuringFollowupWorkflowsForRepository, logger } from '@propr/core';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
 import {
-    resolveValidationWorkflowPolicy, VALIDATION_WORKFLOW_SELECTION_UNREADABLE, type ValidationWorkflowPolicy,
+    createValidationWorkflowPolicy, VALIDATION_WORKFLOW_SELECTION_UNREADABLE, type ValidationWorkflowPolicy,
 } from './followupCiSuspensionPolicy.js';
 import type { SuspensionLeaseDeps } from './followupCiSuspensionLease.js';
 
@@ -42,14 +42,7 @@ export function resolveLog(deps: CiSuspensionDeps): SuspensionLogger {
 }
 
 /**
- * The workflows this repository's operator selected. Nothing is inferred: with
- * no repository selection the documented environment fallback is consulted, and
- * with neither, the resulting policy selects nothing at all.
- *
- * A selection that could not be read is kept apart from a selection that is
- * genuinely empty. Only the latter hands the decision to the environment
- * fallback; an unreadable one cancels nothing, because the repository may well
- * have selected workflows other than the fallback's.
+ * The stored workflow selection, with a separate result for read failures.
  */
 export async function resolvePolicy(
     deps: CiSuspensionDeps,
@@ -59,7 +52,7 @@ export async function resolvePolicy(
     const loadSelected = deps.loadSelectedWorkflows ?? getCancelCiDuringFollowupWorkflowsForRepository;
     const selection = await loadSelected(target.owner, target.repo);
     if (selection === null || selection === undefined) return VALIDATION_WORKFLOW_SELECTION_UNREADABLE;
-    return resolveValidationWorkflowPolicy(selection);
+    return createValidationWorkflowPolicy(selection, 'repository');
 }
 
 export function delay(deps: CiSuspensionDeps, ms: number): Promise<void> {

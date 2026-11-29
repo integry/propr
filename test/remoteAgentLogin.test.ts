@@ -405,7 +405,8 @@ describe('remote runtime readiness', () => {
             assert.match(missing?.error ?? '', /PROPR_SPRITES_TOKEN/);
             const pinned = await checkRemoteRuntimeReadiness({ ...agent, type, cliVersionType: 'specific', cliVersion: '0.0.1', cliVersionResolved: '0.0.1' },
                 'sprites', { PROPR_SPRITES_TOKEN: 't' }, { listSprites: async () => ({}) });
-            assert.match(pinned?.error ?? '', new RegExp(`runs only ${type} CLI ${version.replace(/\./g, '\\.')}`));
+            const expected = `runs only ${type} CLI ${version}`;
+            assert.ok(pinned?.error?.includes(expected), `Expected ${JSON.stringify(pinned?.error)} to contain ${JSON.stringify(expected)}`);
         }
     });
 

@@ -12,6 +12,9 @@
  * See flyMachineConfig.ts for the Machine layout and docs/docs/tutorials/deploy-fly.md.
  */
 
+import { setTimeout as delay } from "node:timers/promises";
+import { createApiClientWithConfig } from "../api/client.js";
+import { addRepo } from "../api/repos.js";
 import { Command } from "commander";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -60,6 +63,7 @@ import { exceedsFreePlanVolumeCap, FLY_FREE_PLAN_MAX_VOLUME_GB } from "./deploy/
 
 export interface DeployFlyOptions {
   app: string;
+  repo?: string[];
   org?: string;
   region?: string;
   memory?: string;
@@ -181,6 +185,10 @@ export function collectFlySecrets(
 ): CollectedSecrets {
   const notes: string[] = [];
   const secrets = selectEnvFileSecrets(envFileValues);
+  if ('GITHUB_REPOS_TO_MONITOR' in envFileValues) {
+    delete secrets.GITHUB_REPOS_TO_MONITOR;
+    notes.push('GITHUB_REPOS_TO_MONITOR has been retired. Pass --repo or run propr repo add after deployment.');
+  }
   for (const key of ENV_FILE_TUNNEL_KEYS) {
     if (key in secrets) {
       delete secrets[key];
@@ -261,6 +269,7 @@ function printSummary(plan: FlyDeployPlan, browserAuth: FlyBrowserAuth): void {
   console.log("Next steps:");
   console.log("  If no agent is configured yet, add and enable one in Settings → Agents before labeling an issue.");
   console.log(`  propr remote ${url}     # point this CLI at the Fly control plane`);
+  console.log("  propr repo add owner/repo            # add repositories after first boot");
   console.log(`  fly logs --app ${plan.app}            # watch the first boot`);
 }
 
@@ -291,6 +300,12 @@ export function prepareFlyDeploy(
   githubToken: string | undefined,
   readFile?: (path: string) => string,
 ): PreparedFlyDeploy {
+  for (const repo of options.repo ?? []) {
+    if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo)) throw new Error(`Invalid --repo "${repo}"; expected owner/repo.`);
+  }
+  if (options.repo?.length && !options.dryRun && !githubToken) {
+    throw new Error("--repo requires a GitHub token for an instance administrator. Sign in with propr login or set GH_TOKEN.");
+  }
   const plan = resolveFlyDeployPlan(options, images);
   if (!envFileValues.PROPR_ADMIN_USERS?.split(",").some((login) => login.trim())) {
     throw new Error("Set PROPR_ADMIN_USERS to at least one administrator's GitHub login in the environment or stack .env.");
@@ -339,7 +354,7 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   const manifest = loadLauncherManifest();
   const envFile = readEnvFile(options, rootDir);
   if (envFile.path) console.log(`Reading secrets from ${envFile.path}.`);
-  const githubToken = configManager.getGithubToken();
+  const githubToken = process.env.GH_TOKEN || configManager.getGithubToken();
   // Fails before any Fly call when the Machine could not work (see prepareFlyDeploy).
   const prepared = prepareFlyDeploy(options, manifest.images, {
     PROPR_ADMIN_USERS: process.env.PROPR_ADMIN_USERS ?? "",
@@ -364,6 +379,7 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
       console.log(`Note: the Fly Free plan caps volumes at ${FLY_FREE_PLAN_MAX_VOLUME_GB} GB; a real run checks org ${plan.org}'s plan and stops before creating anything if this ${plan.volumeSizeGb} GB volume does not fit.`);
     }
     for (const note of notes) console.log(`Note: ${note}`);
+    if (options.repo?.length) console.log(`Repositories to add after first boot: ${options.repo.join(", ")}`);
     printSummary(plan, browserAuth);
     return;
   }
@@ -373,6 +389,34 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   const result = await deployPreparedFly(prepared, options, target, context, (line) => console.log(line));
   for (const note of notes) console.log(`Note: ${note}`);
   printSummary({ ...plan, volumeSizeGb: result.volumeSizeGb }, browserAuth);
+
+  if (options.repo?.length) {
+    const url = flyPublicUrl(plan.app);
+    const client = createApiClientWithConfig(configManager, { baseUrl: url, token: githubToken });
+    await waitForFlyHealth(url);
+    for (const repository of options.repo) {
+      try {
+        await addRepo(repository, { ifMissing: true }, client);
+      } catch (error) {
+        throw new Error(`Deployed successfully, but could not configure ${repository}. ${(error as Error).message}`, { cause: error });
+      }
+      console.log(`Repository configured: ${repository}`);
+    }
+  }
+}
+
+async function waitForFlyHealth(url: string): Promise<void> {
+  const deadline = Date.now() + 90_000;
+  do {
+    const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    if (response?.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    await response?.body?.cancel();
+    await delay(2_000);
+  } while (Date.now() < deadline);
+  throw new Error(`Deployed successfully, but ${url}/health did not become ready for repository setup.`);
 }
 
 /** Enroll or complete the relay credentials, then run the deploy sequence against `target`. */
@@ -407,6 +451,7 @@ export function createDeployCommand(): Command {
     .command("fly")
     .description("Run the control plane (all-in-one + Redis) on one Fly Machine")
     .requiredOption("--app <name>", "Fly app name (becomes https://<name>.fly.dev)")
+    .option("--repo <owner/repo...>", "Add repositories through the API after first boot (requires an instance administrator’s GitHub token)")
     .option("--org <slug>", `Fly organization (default: ${FLY_DEFAULTS.org})`)
     .option("--region <code>", `Fly region (default: ${FLY_DEFAULTS.region})`)
     .option("--memory <mb>", `Machine memory in MB (default: ${FLY_DEFAULTS.memoryMb})`)

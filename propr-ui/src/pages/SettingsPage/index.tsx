@@ -277,7 +277,7 @@ const AdminSettingsPage: React.FC = () => {
         />
       )
     },
-    { id: 'agent-network', category: 'sandbox', searchText: 'agent network restricted open egress proxy allowlist firewall hosts outbound internet enforce AGENT_NETWORK_ALLOW environment default custom list network interface denied hosts',
+    { id: 'agent-network', category: 'sandbox', searchText: 'agent network restricted open egress proxy allowlist firewall hosts outbound internet enforce AGENT_NETWORK_ALLOW built-in default custom list network interface denied hosts',
       content: <AgentNetworkSettingsSection values={settings} defaults={settings.agent_network_defaults} onCommit={handleAgentRunSettingChange} /> },
     {
       id: 'agent-watchdog',

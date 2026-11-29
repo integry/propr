@@ -63,7 +63,7 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
 
 1. **Fork** `integry/propr` into your GitHub account or organization.
 2. In the Fly dashboard, choose **Launch an App → From GitHub**, pick the fork and the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. The fork's root `fly.toml` builds `docker/Dockerfile.app.prod` from the checkout and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The first build may take more than 15 minutes. Later builds can reuse Fly’s build cache. Do not add secrets; the instance generates them.
-3. When the deploy finishes, open the app's **Live Logs** (or run `fly logs`) and find the line `ProPR setup code: XXXX-XXXX-XXXX`.
+3. When the deploy finishes, open the app's **Live Logs** (or run `fly logs`) and find the line `ProPR setup code: XXXX-XXXX-XXXX`. The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
 4. Open `https://<app>.fly.dev/setup` and enter the code. The first browser to enter it claims the instance; anyone else, even with the code, is shut out. A restart before the claim prints a new code.
 5. **Connect GitHub.** Choose one of two paths:
    - **Use the ProPR App (recommended, the default).** The same path `propr deploy fly` takes (see [GitHub relay and Connect](../operations/deploy-fly.md#github-relay-and-connect)): the shared ProPR App delivers GitHub events through ProPR Connect, so the instance needs no public webhook and no App of its own.
@@ -190,7 +190,7 @@ export APP=my-propr ORG=personal REGION=iad RUNTIME=sprites
 export ENV_FILE=/absolute/private/path/fly.env
 ```
 
-Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins, and `GITHUB_REPOS_TO_MONITOR` to the target owner/repository. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys. On first start, the stored repository list is seeded once from `GITHUB_REPOS_TO_MONITOR`, so automations can use the repository straight away. Later changes in Settings, including removing every repository, are kept across restarts.
+Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys.
 
 - **Your own GitHub App.** Add `GH_APP_ID`, `GH_INSTALLATION_ID`, `PROPR_GH_PRIVATE_KEY_B64` (single-line base64 PEM) and `GH_WEBHOOK_SECRET` to the file. For browser sign-in add `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET`, with callback `https://<app>.fly.dev/api/auth/github/callback`. Install the App on the repository with [ProPR’s GitHub permissions](../operations/github-auth.md#create-your-own-app). Set its signed JSON webhook to `https://<app>.fly.dev/webhook` and subscribe to issue and pull request events. The CLI mounts the key at `/etc/propr/github-app.pem` and selects direct webhook intake.
 - **Shared ProPR App without a tunnel.** Install the shared ProPR App on the repository and sign in with `propr login`. The CLI enrolls a relay token, and browsers sign in at `https://<app>.fly.dev` with [GitHub device sign-in](../operations/github-auth.md#device-sign-in): no OAuth App is needed.
@@ -204,8 +204,10 @@ For headless Claude, optionally add `CLAUDE_SETTINGS_B64` to the file. Use singl
 
 ```bash
 propr deploy fly --app "$APP" --org "$ORG" --region "$REGION" \
-  --agent-runtime "$RUNTIME" --env-file "$ENV_FILE"
+  --agent-runtime "$RUNTIME" --env-file "$ENV_FILE" --repo owner/repo
 ```
+
+With `--repo`, the CLI waits for the API after deployment and adds the repository using the GitHub credentials from `propr login` or `GH_TOKEN`. Use an instance administrator’s credentials. Pass multiple repositories after `--repo`, or add them later in **Repositories** or with `propr remote "https://$APP.fly.dev"` followed by `propr repo add owner/repo`. Existing entries keep their saved settings.
 
 The CLI uses its launcher manifest’s app image. When testing an unreleased checkout, pass `--image` with a published control-plane image built from that checkout.
 

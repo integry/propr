@@ -77,6 +77,9 @@ import {
 import { agentLoginSessionManager } from './services/agentLoginSessionManager.js';
 import { checkAndExecuteDelayedReindex } from './routes/indexingQueueHelpers.js';
 import {
+  bootstrapEnvironmentSettings,
+  detectBotUsername,
+  getFollowupKeywords,
   createManagedPreviewStorageClient,
   generateCorrelationId,
   processWebhookEvent,
@@ -180,12 +183,11 @@ const redisRuntimeConfig = getRedisRuntimeConfig();
 const ioRedisClient = demoMode ? null : new Redis(redisRuntimeConfig.url, redisRuntimeConfig.options);
 
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
-const PR_FOLLOWUP_TRIGGER_KEYWORDS = (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS !== undefined ? process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS : '').split(',').filter(k => k.trim()).map(k => k.trim());
 
 function getCommentConfig(): CommentEventConfig {
     return {
         redisClient: getIoRedisClient(),
-        PR_FOLLOWUP_TRIGGER_KEYWORDS,
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
         processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
             processCommentEvent(payload, eventType, correlationId, getCommentConfig())
@@ -715,6 +717,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
   try {
     console.log('SQLite persistence is enabled');
     await runMigrations();
+    if (!demoMode) await bootstrapEnvironmentSettings();
     // API chat and health checks launch agents: refuse a policy that would leave one uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
     // Copy extension profiles into the extension library once; never blocks startup.
@@ -750,6 +753,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       // Subscribe first, then enqueue the initial load through the same serial
       // chain so no settings update can race with the startup snapshot.
       await configReloadSubscription.reload();
+      await detectBotUsername();
       await initializePushSubscriptionMaintenance();
       visualPreviewOAuthRefreshScheduler = await startVisualPreviewOAuthRefreshScheduler();
       try {

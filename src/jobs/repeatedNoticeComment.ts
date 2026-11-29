@@ -87,7 +87,7 @@ export function proprBotUsernames(): Set<string> {
     // Namespace access: suites that mock the core module without this export still load.
     const getBotUsername = (core as { getBotUsername?: () => string | undefined }).getBotUsername;
     return new Set(
-        [getBotUsername?.(), process.env.GITHUB_BOT_USERNAME, DEFAULT_BOT_USERNAME].filter((name): name is string => Boolean(name)),
+        [getBotUsername?.(), DEFAULT_BOT_USERNAME].filter((name): name is string => Boolean(name)),
     );
 }
 

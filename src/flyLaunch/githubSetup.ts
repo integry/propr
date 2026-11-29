@@ -117,7 +117,7 @@ export async function convertManifestCode(code: string, fetcher: Fetcher = fetch
 export function storeManifestCredentials(store: LaunchStore, config: LaunchConfig, credentials: ManifestCredentials): LaunchConfig {
     store.writeText(GITHUB_APP_KEY_FILE, credentials.pem.endsWith('\n') ? credentials.pem : `${credentials.pem}\n`);
     const env = { ...config.env };
-    for (const key of ['GH_INSTALLATION_ID', 'GITHUB_REPOS_TO_MONITOR', 'PROPR_ADMIN_USERS', ...CONNECT_ONLY_ENV_KEYS]) delete env[key];
+    for (const key of ['GH_INSTALLATION_ID', 'PROPR_ADMIN_USERS', ...CONNECT_ONLY_ENV_KEYS]) delete env[key];
     Object.assign(env, {
         GH_APP_ID: String(credentials.id),
         GH_WEBHOOK_SECRET: credentials.webhook_secret!,
@@ -130,6 +130,7 @@ export function storeManifestCredentials(store: LaunchStore, config: LaunchConfi
     const rest: LaunchConfig = { ...config };
     delete rest.admin;
     delete rest.connect;
+    delete rest.repositories;
     return {
         ...rest,
         env,

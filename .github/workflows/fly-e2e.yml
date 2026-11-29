@@ -257,21 +257,17 @@ jobs:
           rm -f "$OUT/agent-credential"
           while IFS= read -r value; do echo "::add-mask::$value"; done < "$OUT/credential-values"
           [[ -s $OUT/credential-values ]] || echo "::warning::$AGENT_CREDENTIAL_KEY holds no credential value to search the logs for"
-          if [[ $EXTENSIONS == true ]]; then
-            # The Extension Library API needs a durable instance administrator. The
-            # fixture token's user becomes a bootstrap administrator and claims the role.
-            login=$(gh api user --jq .login)
-            [[ $login =~ ^[A-Za-z0-9-]+$ ]]
-            echo "EXT_ADMIN=$login" >> "$GITHUB_ENV"
-            if ! grep -E "^PROPR_ADMIN_USERS=" "$ENV_FILE" | tr ',=' '\n\n' | grep -qixF "$login"; then
-              sed -i "s/^PROPR_ADMIN_USERS=.*/&,$login/" "$ENV_FILE"
-            fi
+          # The repository configuration API requires an instance administrator.
+          login=$(gh api user --jq .login)
+          [[ $login =~ ^[A-Za-z0-9-]+$ ]] || exit 1
+          [[ $EXTENSIONS != true ]] || echo "EXT_ADMIN=$login" >> "$GITHUB_ENV"
+          if ! grep -E "^PROPR_ADMIN_USERS=" "$ENV_FILE" | tr ',=' '\n\n' | grep -qixF "$login"; then
+            sed -i "s/^PROPR_ADMIN_USERS=.*/&,$login/" "$ENV_FILE"
           fi
           openssl rand -hex 32 > "$OUT/hook-secret"
           {
             echo "GH_OAUTH_CLIENT_ID=$OAUTH_CLIENT_ID"
             echo "GH_OAUTH_CLIENT_SECRET=$OAUTH_CLIENT_SECRET"
-            echo "GITHUB_REPOS_TO_MONITOR=$REPO"
             # Capacity mode: two runs at once against a one-Machine cap, so the second must queue.
             if [[ $CAPACITY == true ]]; then echo "WORKER_CONCURRENCY=2"; else echo "WORKER_CONCURRENCY=1"; fi
             [[ $AGENT_RUNTIME != sprites ]] || echo "PROPR_SPRITES_MAX=1"
@@ -318,7 +314,7 @@ jobs:
           flyctl auth docker
           docker push "$IMAGE"
           propr deploy fly --app "$APP" --org "$ORG" --region "$REGION" --image "$IMAGE" \
-            --backend flyctl --agent-runtime "$AGENT_RUNTIME" --idle-shutdown "$IDLE_AFTER" \
+            --backend flyctl --agent-runtime "$AGENT_RUNTIME" --idle-shutdown "$IDLE_AFTER" --repo "$REPO" \
             --machine-stop-token "$stop_token" --env-file "$ENV_FILE" --no-relay --out "$OUT/propr-fly" 2>&1 |
             redact_fly_tokens
           status=$(curl --fail --retry 8 --retry-all-errors -o /dev/null -w '%{http_code}' "https://$APP.fly.dev/health")
@@ -798,7 +794,6 @@ jobs:
             email: null, avatarUrl: null, accessToken: token, oauthSource: 'github' });
           if (!captured) throw new Error('The GitHub user grant was not recorded');
           console.log(`Recorded the GitHub grant for ${login}`);
-          // No repository seed: the daemon seeds the stored list from GITHUB_REPOS_TO_MONITOR at startup.
           await closeConnection();
           process.exit(0);
           JS

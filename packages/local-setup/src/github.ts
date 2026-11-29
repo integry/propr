@@ -24,9 +24,8 @@
  *
  *   - **User whitelist** — which GitHub users may trigger ProPR. Saved through
  *     the settings API when the backend is running (a partial update that never
- *     clobbers unrelated settings), and mirrored into `.env` so the value
- *     survives a restart. {@link saveWhitelist} owns that routing and degrades to
- *     an `.env`-only write when the backend is down or the API call fails.
+ *     clobbers unrelated settings). Without a running backend, setup records a
+ *     bootstrap value in `.env` for databases with no saved allowlist.
  *
  * Like the rest of the setup module these helpers are UI-agnostic and free of
  * Docker/network imports: side effects are passed in as callbacks so the engine
@@ -242,9 +241,8 @@ export interface SaveWhitelistParams {
 
 /**
  * Persist the user whitelist, preferring the settings API when the backend is
- * running so the change takes effect immediately without a restart, and always
- * mirroring into `.env` so it survives one. If the API call fails we fall back
- * to the `.env` write and report the error rather than abort setup.
+ * running. Without a reachable backend, write the bootstrap value to `.env`
+ * for databases that have never stored an allowlist.
  *
  * The settings-API path issues a *partial* update (only the whitelist key), so
  * unrelated settings are never overwritten.
@@ -254,8 +252,6 @@ export async function saveWhitelist(params: SaveWhitelistParams): Promise<SaveWh
   if (backendRunning) {
     try {
       await saveViaSettings(users);
-      // Mirror into `.env` so the whitelist persists across `propr start`.
-      saveViaEnv(users);
       return { target: "settings", count: users.length };
     } catch (error) {
       // The backend rejected the update (or was unreachable after all) — keep

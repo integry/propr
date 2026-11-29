@@ -5,12 +5,13 @@
  * credentials. Run with: npx tsx --test test/flyLaunchWizard.test.ts
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { readdirSync } from 'node:fs';
 import { PROPR_APP_INSTALL_URL, storeConnectEnrollment, type ConnectEnrollment } from '../src/flyLaunch/connectSetup.ts';
@@ -357,7 +358,9 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const again = await h.request('/setup/github/install', { cookie });
     const installed = await h.request(`/setup/github/installed?installation_id=7&setup_action=install&state=${stateIn(again.headers.get('location')!)}`, { cookie });
     assert.equal(installed.status, 303);
-    assert.match(await (await h.request('/setup', { cookie })).text(), /octo\/repo/);
+    const summary = await (await h.request('/setup', { cookie })).text();
+    assert.match(summary, /App installed on 2 repositories: octo\/repo, octo\/other/);
+    assert.match(summary, /ProPR will monitor every repository on this installation/);
 
     // 4. The administrator signs in with the App's OAuth client.
     const signin = await h.request('/setup/github/signin', { cookie });
@@ -399,7 +402,8 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(setupRequired(config, {}), false, 'the wizard never starts again');
     assert.equal(config.env.GH_APP_ID, '42');
     assert.equal(config.env.GH_INSTALLATION_ID, '7');
-    assert.equal(config.env.GITHUB_REPOS_TO_MONITOR, 'octo/repo,octo/other');
+    assert.deepEqual(config.repositories, DEFAULT_REPOSITORIES);
+    assert.equal(config.env.GITHUB_REPOS_TO_MONITOR, undefined);
     assert.equal(config.env.PROPR_ADMIN_USERS, 'Octo');
     assert.equal(config.env.PROPR_AGENT_RUNTIME, 'sprites');
     assert.equal(config.env.SPRITES_TOKEN, 'good-sprites');
@@ -616,14 +620,15 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
     assert.deepEqual(stored.connect, { installationId: '77', accountLogin: 'octo', label: 'fly:propr-test@machine-1', tokenId: 'tok-1', tokenPrefix: 'prt_rel', wakeTarget: `${PUBLIC_URL}/wake` });
     assert.equal(stored.github, undefined);
     assert.deepEqual(
-        Object.fromEntries(['GH_AUTH_MODE', 'PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'GH_INSTALLATION_ID', 'GITHUB_EVENT_INTAKE_MODE', 'GITHUB_REPOS_TO_MONITOR', 'PROPR_WEB_AUTH_MODE', 'PROPR_ADMIN_USERS', 'PROPR_IDLE_SHUTDOWN'].map(key => [key, stored.env[key]])),
+        Object.fromEntries(['GH_AUTH_MODE', 'PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'GH_INSTALLATION_ID', 'GITHUB_EVENT_INTAKE_MODE', 'PROPR_WEB_AUTH_MODE', 'PROPR_ADMIN_USERS', 'PROPR_IDLE_SHUTDOWN'].map(key => [key, stored.env[key]])),
         {
             GH_AUTH_MODE: 'relay', PROPR_GH_RELAY_URL: 'https://webhook.propr.dev/v1', PROPR_GH_RELAY_TOKEN: RELAY_TOKEN, GH_INSTALLATION_ID: '77',
-            GITHUB_EVENT_INTAKE_MODE: 'routing_websocket', GITHUB_REPOS_TO_MONITOR: 'octo/repo,octo/other', PROPR_WEB_AUTH_MODE: 'device',
+            GITHUB_EVENT_INTAKE_MODE: 'routing_websocket', PROPR_WEB_AUTH_MODE: 'device',
             PROPR_ADMIN_USERS: 'Octo', PROPR_IDLE_SHUTDOWN: 'on',
         },
     );
-    for (const key of ['GH_APP_ID', 'GH_WEBHOOK_SECRET', 'GH_OAUTH_CLIENT_ID', 'GH_OAUTH_CLIENT_SECRET']) assert.equal(stored.env[key], undefined, `no own-App ${key}`);
+    for (const key of ['GH_APP_ID', 'GH_WEBHOOK_SECRET', 'GH_OAUTH_CLIENT_ID', 'GH_OAUTH_CLIENT_SECRET', 'GITHUB_REPOS_TO_MONITOR']) assert.equal(stored.env[key], undefined, `no ${key}`);
+    assert.deepEqual(stored.repositories, DEFAULT_REPOSITORIES);
     assert.equal(existsSync(h.store.path(GITHUB_APP_KEY_FILE)), false);
     assert.equal(statSync(h.store.path('config.json')).mode & 0o777, 0o600);
 
@@ -645,6 +650,68 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
     assert.equal(resolveBrowserAuthMode(env), 'device');
     assert.equal(env.GH_OAUTH_CLIENT_ID, undefined);
     assert.equal(env.GH_OAUTH_CLIENT_SECRET, undefined);
+});
+
+test('finished dashboard setup registers the installation in SQLite once and starts without the retired repository warning', async () => {
+    const h = await startWizard({ run: true });
+    const cookie = await claim(h);
+    assert.equal((await enroll(h, cookie)).status, 303);
+    const summary = await (await h.request('/setup', { cookie })).text();
+    assert.match(summary, /ProPR App installed on 2 repositories: octo\/repo, octo\/other/);
+    await startAdminDevice(h, cookie);
+    h.device.polls.push('token');
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
+    assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: {} })).status, 200);
+    await h.completed;
+
+    // Use a fresh process to point the real database singleton at this wizard's volume.
+    const boot = spawnSync(process.execPath, ['--import', 'tsx', '-e', `
+        import assert from 'node:assert/strict';
+        import { prepareFlyLaunch } from './src/flyLaunch.ts';
+        const register = await prepareFlyLaunch();
+        assert.equal(process.env.GITHUB_REPOS_TO_MONITOR, undefined);
+        const core = await import('@propr/core');
+        try {
+            await core.runMigrations();
+            await register();
+            await core.bootstrapEnvironmentSettings();
+            await core.loadReposFromConfig();
+            assert.deepEqual(core.getRepos(), ${JSON.stringify(DEFAULT_REPOSITORIES)});
+            const [, keep] = await core.loadMonitoredReposStrict();
+            await core.saveMonitoredRepos([{ ...keep, enabled: false }]);
+
+            const restart = await prepareFlyLaunch();
+            await restart();
+            assert.deepEqual(await core.loadMonitoredReposStrict(), [{ ...keep, enabled: false }]);
+        } finally {
+            await core.closeConnection();
+        }
+    `], {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, NODE_ENV: 'test', FLY_APP_NAME: 'propr-test', DATA_DIR: dirname(h.store.dir), LOG_LEVEL: 'info' },
+        timeout: 30_000,
+    });
+    const logs = boot.stdout + boot.stderr;
+    assert.ifError(boot.error);
+    assert.equal(boot.status, 0, logs);
+    assert.doesNotMatch(logs, /GITHUB_REPOS_TO_MONITOR is no longer used/);
+    assert.equal(readLaunchConfig(h.store).repositoriesRegistered, true);
+});
+
+test('a setup saved before repository registration recovers its list from the volume', async () => {
+    const h = await startWizard();
+    const env = { FLY_APP_NAME: 'propr-test' };
+    writeLaunchConfig(h.store, {
+        version: 1,
+        env: { GITHUB_REPOS_TO_MONITOR: 'octo/repo, octo/other' },
+        completedAt: '2026-11-29T20:00:00.000Z',
+    });
+    const config = readLaunchConfig(h.store);
+    assert.deepEqual(config.repositories, DEFAULT_REPOSITORIES);
+    applyLaunchEnv(env, h.store, config, { mcp: false, keyExists: existsSync });
+    assert.ok(!Object.hasOwn(env, 'GITHUB_REPOS_TO_MONITOR'));
 });
 
 test('a Fly secret still wins over every value the ProPR App path stored', async () => {
@@ -722,13 +789,13 @@ test('an installation with more than 1,000 repositories is stored whole on both 
     const install = await own.request('/setup/github/install', { cookie: ownCookie });
     assert.equal((await own.request(`/setup/github/installed?installation_id=7&setup_action=install&state=${stateIn(install.headers.get('location')!)}`, { cookie: ownCookie })).status, 303);
     assert.equal(pages(own), 11);
-    assert.deepEqual(readLaunchConfig(own.store).env.GITHUB_REPOS_TO_MONITOR?.split(','), repositories);
+    assert.deepEqual(readLaunchConfig(own.store).repositories, repositories);
 
     // ProPR App: enrollment lists every page with the minted installation token.
     const connected = await startWizard({ repositories });
     assert.equal((await enroll(connected, await claim(connected))).status, 303);
     assert.equal(pages(connected), 11);
-    assert.deepEqual(readLaunchConfig(connected.store).env.GITHUB_REPOS_TO_MONITOR?.split(','), repositories);
+    assert.deepEqual(readLaunchConfig(connected.store).repositories, repositories);
 });
 
 test('an installation listing that never ends is an error, never a partial repository list', async () => {
@@ -738,7 +805,7 @@ test('an installation listing that never ends is an error, never a partial repos
     assert.equal(response.status, 400);
     assert.match(await response.text(), /could not read them all, so nothing was saved/);
     assert.equal(readLaunchConfig(h.store).connect, undefined);
-    assert.equal(readLaunchConfig(h.store).env.GITHUB_REPOS_TO_MONITOR, undefined);
+    assert.equal(readLaunchConfig(h.store).repositories, undefined);
     assert.deepEqual(h.relay.revoked, [{ installation_id: 77, token_id: 'tok-1' }]);
 });
 

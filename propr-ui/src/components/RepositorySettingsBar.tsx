@@ -195,7 +195,7 @@ const CancelCiDuringFollowupControl: React.FC<{
           {parseWorkflowInput(workflows) === null && <p role="alert">Close quoted workflow names and separate them with commas. Changes have not been saved.</p>}
           {selected.length === 0 ? (
             <p role="status" className="text-amber-700">
-              No workflows selected for this repository, so the instance-wide <code>CANCEL_CI_FOLLOWUP_WORKFLOWS</code> fallback decides what is cancelled: whatever it lists is cancelled here, and nothing is cancelled when your operator left it unset. Select the validation workflows to cancel above.
+              Select the validation workflows to cancel. Until then, follow-up runs leave CI running.
             </p>
           ) : (
             <p role="status" className="text-slate-500">

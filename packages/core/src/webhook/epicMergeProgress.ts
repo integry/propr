@@ -150,7 +150,7 @@ async function listBotComments(octokit: EpicProgressOctokit, owner: string, repo
     const data = octokit.paginate
         ? await octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', parameters)
         : (await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', parameters)).data;
-    const botUsernames = new Set([getBotUsername(), process.env.GITHUB_BOT_USERNAME, 'propr-dev[bot]'].filter(Boolean));
+    const botUsernames = new Set([getBotUsername(), 'propr-dev[bot]'].filter(Boolean));
     return (Array.isArray(data) ? data : []).flatMap(comment => {
         if (!isRecord(comment) || typeof comment.id !== 'number' || typeof comment.body !== 'string') return [];
         const login = isRecord(comment.user) && typeof comment.user.login === 'string' ? comment.user.login : '';

@@ -180,6 +180,7 @@ export function adminPage(instance: InstanceInfo, repositories: string[], error?
         error,
         notice: error ? undefined : found,
         body: `<p>Sign in with GitHub: your account becomes this instance's first administrator.</p>
+${repositories.length ? '<p>ProPR will monitor every repository on this installation when setup finishes. You can change the list on the Repositories page.</p>' : ''}
 <p class="hint">You can add others later in Settings → Access.</p>
 ${path === 'connect'
     ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'

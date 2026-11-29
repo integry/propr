@@ -241,3 +241,12 @@ test("the plan summary (dry run included) shows a legacy plan's persistent rootf
   assert.match(describeFlyRootfs(resolveFlyDeployPlan({ app: "my-propr", legacyDocker: true, rootfsSize: "40" }, IMAGES))[1], /\$6\.00\/month/);
   assert.deepEqual(describeFlyRootfs(resolveFlyDeployPlan({ app: "my-propr" }, IMAGES)), []);
 });
+
+test("retired repository environment input is excluded from Fly secrets", () => {
+  const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
+  const { secrets, notes } = collectFlySecrets(plan, { app: "my-propr" }, {
+    GITHUB_REPOS_TO_MONITOR: "owner/old",
+  });
+  assert.equal(secrets.GITHUB_REPOS_TO_MONITOR, undefined);
+  assert.match(notes.join("\n"), /--repo or run propr repo add/);
+});
