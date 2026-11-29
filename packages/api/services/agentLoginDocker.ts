@@ -1,4 +1,3 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +20,7 @@ import {
   resolveDefaultConfigPath,
   type AgentConfig,
 } from '@propr/core';
+import type { DockerCommandResult } from './agentLoginDockerProcess.js';
 
 const CONTAINER_WORKSPACE = '/home/node/workspace';
 
@@ -221,29 +221,37 @@ export function buildAgentLoginCreateArgs(
   ];
 }
 
-export interface DockerCommandResult {
-  stdout: string;
-  stderr: string;
+type RunDocker = (args: string[]) => Promise<DockerCommandResult>;
+
+/** Make the agent image available to the local Docker daemon, pulling it when it is missing. */
+export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void): Promise<void> {
+  try {
+    await runDocker(['image', 'inspect', image]);
+  } catch {
+    output(`Agent image ${image} is not available locally; pulling it now…\n`);
+    try {
+      await runDocker(['pull', image]);
+    } catch (pullError) {
+      throw new AgentLoginInputError(
+        `Agent image "${image}" is unavailable and could not be pulled: ${(pullError as Error).message}`,
+      );
+    }
+  }
 }
 
-export function defaultRunDocker(args: string[]): Promise<DockerCommandResult> {
-  return new Promise((resolve, reject) => {
-    const timeout = args[0] === 'pull' ? 5 * 60_000 : 30_000;
-    execFile('docker', args, { timeout, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error((stderr || stdout || error.message).trim()));
-        return;
-      }
-      resolve({ stdout, stderr });
-    });
-  });
-}
-
-export function defaultSpawnDocker(args: string[]): ChildProcessWithoutNullStreams {
-  const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
-  const command = ['docker', ...args].map(shellQuote).join(' ');
-  // Docker refuses to attach a container TTY when its own stdin is a pipe.
-  // script(1) supplies the controlling PTY while keeping Node's stdin/stdout
-  // pipeable for the browser session.
-  return spawn('script', ['-qefc', command, '/dev/null'], { stdio: ['pipe', 'pipe', 'pipe'] });
+/** Remove the login containers labelled with this stack's scope; returns how many were removed. */
+export async function removeOrphanedAgentLoginContainers(runDocker: RunDocker, scope: string): Promise<number> {
+  const { stdout } = await runDocker([
+    'ps',
+    '-aq',
+    '--filter', 'label=propr.agent-login=true',
+    '--filter', `label=propr.agent-login.scope=${scope}`,
+  ]);
+  const containerIds = stdout
+    .split(/\s+/)
+    .map(value => value.trim())
+    .filter(value => /^[a-fA-F0-9]{12,64}$/.test(value));
+  if (containerIds.length === 0) return 0;
+  await runDocker(['rm', '-f', ...containerIds]);
+  return containerIds.length;
 }
