@@ -72,11 +72,13 @@ propr_as_node() {
     "${propr_node_exec[@]}" "$@"
 }
 
-# propr_copy_task_file_back SOURCE_ROOT SOURCE_RELPATH DEST_ROOT DEST_RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST]
+# propr_copy_task_file_back SOURCE_ROOT SOURCE_RELPATH DEST_ROOT DEST_RELPATH MAX_BYTES MODE [--parents] [--force-mode] [--if-unchanged=DIGEST [--oauth-refresh=FORMAT]]
 # SOURCE_RELPATH may instead be match:SUFFIX for the first file under
 # SOURCE_ROOT whose path ends in /SUFFIX. Returns 0 when copied (or, with
 # --if-unchanged, when nothing changed), 3 when there is no source file, 4 when
-# --if-unchanged kept a destination that changed since its baseline, and 2
+# --if-unchanged kept a destination that changed since its baseline, 5 when
+# --oauth-refresh kept the destination because the change is no genuine OAuth
+# refresh (the writer has already printed the warning), and 2
 # (after a diagnostic on stderr) otherwise. Call it through
 # run_privileged_post_task.
 propr_copy_task_file_back() {
@@ -96,6 +98,9 @@ propr_copy_task_file_back() {
     fi
     if [ "${statuses[0]}" = "0" ] && [ "${statuses[1]}" = "4" ]; then
         return 4
+    fi
+    if [ "${statuses[0]}" = "0" ] && [ "${statuses[1]}" = "5" ]; then
+        return 5
     fi
     if [ "${statuses[0]}" != "0" ] || [ "${statuses[1]}" != "0" ]; then
         return 2

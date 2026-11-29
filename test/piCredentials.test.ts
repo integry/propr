@@ -4,6 +4,12 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EPOCH_MS_FORMAT, refreshCases, warnings } from './fixtures/oauthRefreshCases.js';
+
+// Realistic OAuth expiries: n hours after a point just ahead of now, so a
+// larger n is a later expiry and every one is in the future.
+const EXPIRY_BASE = Date.now() + 60_000;
+const expiresAt = (n: number): number => EXPIRY_BASE + n * 3_600_000;
 
 const credentialsScript = path.join(process.cwd(), 'scripts/pi-credentials.py');
 
@@ -21,7 +27,7 @@ function runCredentials(...args: string[]): string {
 }
 
 const oauth = (suffix: string, extra: AuthEntry = {}): AuthEntry => ({
-    type: 'oauth', access: `access-${suffix}`, refresh: `refresh-${suffix}`, expires: Number(suffix.replace(/\D/g, '') || 1), ...extra
+    type: 'oauth', access: `access-${suffix}`, refresh: `refresh-${suffix}`, expires: expiresAt(Number(suffix.replace(/\D/g, '') || 1)), ...extra
 });
 
 const hostAuth = (): Auth => ({
@@ -124,12 +130,12 @@ describe('pi-credentials.py', () => {
             // added endpoint and a removed field. Only the tokens go back.
             run.writeRuntime({
                 ...hostAuth(),
-                anthropic: { type: 'oauth', access: 'access-2', refresh: 'refresh-2', expires: 2, enterpriseUrl: 'https://task.example' },
+                anthropic: { type: 'oauth', access: 'access-2', refresh: 'refresh-2', expires: expiresAt(2), enterpriseUrl: 'https://task.example' },
             });
             run.sync();
             assert.deepEqual(run.readHost(), {
                 ...hostAuth(),
-                anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: 2 },
+                anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: expiresAt(2) },
             });
         });
     });
@@ -162,7 +168,7 @@ describe('pi-credentials.py', () => {
                 { ...refreshed, expires: true },
                 { ...refreshed, access: 2 },
                 { ...refreshed, refresh: null },
-                { type: 'oauth', access: 'access-2', expires: 2 },
+                { type: 'oauth', access: 'access-2', expires: expiresAt(2) },
             ]) {
                 // JSON.stringify writes Infinity as null; write it raw.
                 fs.writeFileSync(run.runtime, JSON.stringify({ ...hostAuth(), anthropic: broken }).replace('"expires":null', '"expires":1e999'));
@@ -554,7 +560,7 @@ credentials, host, lock, runtime, snapshot = sys.argv[1:6]
 sync = subprocess.Popen([sys.executable, "-I", "-B", credentials, "sync", host, runtime, snapshot])
 time.sleep(0.5)
 auth = json.load(open(host))
-auth["anthropic"] = {"type": "oauth", "access": "access-host", "refresh": "refresh-host", "expires": 5}
+auth["anthropic"] = {"type": "oauth", "access": "access-host", "refresh": "refresh-host", "expires": ${expiresAt(5)}}
 open(host, "w").write(json.dumps(auth))
 os.rmdir(lock)
 sys.exit(sync.wait())
@@ -692,9 +698,10 @@ if [ -n "\${PROPR_PI_GOAL_SESSION_DIR:-}" ]; then
 fi
 python3 -c '
 import json, os, sys
+
 path = os.path.join(os.environ["PI_CODING_AGENT_DIR"], "auth.json")
 auth = json.load(open(path))
-auth["anthropic"] = {**auth["anthropic"], "access": "access-2", "refresh": "refresh-2", "expires": 2}
+auth["anthropic"] = {**auth["anthropic"], "access": "access-2", "refresh": "refresh-2", "expires": ${expiresAt(2)}}
 json.dump(auth, open(path, "w"))
 '
 if [ -n "\${PROPR_TEST_RETARGET_AUTH:-}" ]; then
@@ -797,7 +804,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
             assert.doesNotMatch(result.stdout, /\S/, 'diagnostics stay off stdout');
 
             const host = JSON.parse(fs.readFileSync(path.join(dirs.source, 'auth.json'), 'utf8')) as Auth;
-            assert.deepEqual(host, { ...hostAuth(), anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: 2 } });
+            assert.deepEqual(host, { ...hostAuth(), anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: expiresAt(2) } });
             assert.equal(fs.statSync(path.join(dirs.source, 'auth.json')).mode & 0o777, 0o600);
         });
     });
@@ -989,7 +996,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 const taskPid = Number(fs.readFileSync(ready, 'utf8').trim());
                 assert.throws(() => process.kill(taskPid, 0), `the task was stopped, not orphaned: ${stderr}`);
                 const host = JSON.parse(fs.readFileSync(path.join(dirs.source, 'auth.json'), 'utf8')) as Auth;
-                assert.deepEqual(host, { ...hostAuth(), anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: 2 } });
+                assert.deepEqual(host, { ...hostAuth(), anthropic: { ...hostAuth().anthropic, access: 'access-2', refresh: 'refresh-2', expires: expiresAt(2) } });
             });
         });
     }
@@ -1267,6 +1274,54 @@ done
             assert.equal(host.anthropic.refresh, 'refresh-2', 'the real helper wrote the refresh back');
             assert.equal(fs.statSync(path.join(dirs.source, 'auth.json')).mode & 0o777, 0o600);
             for (const file of fs.readdirSync(goalSessions)) assert.equal(fs.statSync(path.join(goalSessions, file)).mode & 0o777, 0o600, `${file} restricted by the real chmod`);
+        });
+    });
+});
+
+// The write-back accepts only a change that looks like a genuine OAuth refresh
+// (scripts/oauth_refresh_policy.py); the task can rewrite auth.json itself.
+describe('pi-credentials.py refresh acceptance', () => {
+    const cases = refreshCases(EPOCH_MS_FORMAT);
+    const host = (): Auth => ({ ...hostAuth(), 'openai-codex': { type: 'oauth', ...cases.seeded, accountId: 'acct' } });
+
+    test('accepts a genuine-looking refresh: new access token, later expiry, rotated refresh token', () => {
+        withRun(host(), run => {
+            run.seed();
+            run.writeRuntime({ ...host(), 'openai-codex': { ...host()['openai-codex'], ...cases.genuine } });
+            const result = run.trySync();
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(warnings(result.stderr), []);
+            assert.match(result.stderr, /Wrote refreshed Pi OAuth credentials back for: openai-codex/);
+            assert.deepEqual(run.readHost(), { ...host(), 'openai-codex': { ...host()['openai-codex'], ...cases.genuine } });
+        });
+    });
+
+    for (const { name, entry, rule } of cases.refused) {
+        test(`refuses a change where ${name}, keeps the host entry and warns once`, () => {
+            withRun(host(), run => {
+                run.seed();
+                const before = fs.readFileSync(run.host);
+                run.writeRuntime({ ...host(), 'openai-codex': { type: 'oauth', ...entry, accountId: 'acct' } });
+                const result = run.trySync();
+                assert.equal(result.status, 0, result.stderr);
+                assert.deepEqual(fs.readFileSync(run.host), before, 'the host auth.json is unchanged');
+                const lines = warnings(result.stderr);
+                assert.equal(lines.length, 1, result.stderr);
+                assert.match(lines[0], /^Warning: not writing Pi OAuth credentials back for openai-codex: /);
+                assert.match(lines[0], rule);
+                assert.doesNotMatch(result.stderr, /Wrote refreshed/);
+            });
+        });
+    }
+
+    test('a refused entry does not hold back a genuine refresh of another provider', () => {
+        withRun(host(), run => {
+            run.seed();
+            run.writeRuntime({ ...host(), anthropic: refreshedAnthropic, 'openai-codex': { type: 'oauth', ...cases.refused[0].entry, accountId: 'acct' } });
+            const result = run.trySync();
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(warnings(result.stderr).length, 1, result.stderr);
+            assert.deepEqual(run.readHost(), { ...host(), anthropic: refreshedAnthropic });
         });
     });
 });

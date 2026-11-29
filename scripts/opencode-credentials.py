@@ -47,7 +47,10 @@ and never created.
 
 Only OAuth token fields are written back (OAUTH_REFRESH_FIELDS, plus
 accountId where the host entry has one), merged into what the host holds now,
-and only for an entry the host still holds exactly as in the baseline, so a
+only for a change that looks like a genuine OAuth refresh (the shared
+oauth_refresh_policy.py; any other change is refused with one warning naming
+the integration and the failed rule), and only for an entry the host still
+holds exactly as in the baseline, so a
 host login, logout or its own refresh during the run wins. Task-written data
 is validated and size-limited. The host database is updated in place in one
 immediate transaction (SQLite keeps its owner and mode, and gives journal
@@ -59,6 +62,7 @@ A symlinked host database or auth.json is neither read nor written.
 
 import errno
 import fcntl
+import importlib.util
 import json
 import math
 import os
@@ -317,21 +321,42 @@ def parse_oauth(value):
     return entry if isinstance(entry, dict) and entry.get("type") == "oauth" else None
 
 
-def refresh_update(seeded, refreshed):
-    """The OAuth token fields a run changed in one entry, or None when it is no valid refresh."""
-    if not all(name in refreshed and check(refreshed[name]) for name, check in OAUTH_REFRESH_FIELDS.items()):
-        return None
+def load_refresh_policy():
+    """The shared refresh check (oauth_refresh_policy.py), loaded by path from
+    this script's root-owned directory: never through sys.path, no bytecode."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oauth_refresh_policy.py")
+    spec = importlib.util.spec_from_file_location("propr_oauth_refresh_policy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MISSING = object()
+
+
+def refresh_update(seeded, refreshed, integration_id="?"):
+    """The OAuth token fields a run changed in one entry, or None when nothing
+    changed or the change is no genuine refresh (then with one warning)."""
     fields = dict(OAUTH_REFRESH_FIELDS)
     fields.update({name: check for name, check in FORMAT_REFRESH_FIELDS.items() if name in seeded})
-    update = {}
-    for name, check in fields.items():
-        if name not in refreshed:
-            continue
-        if not check(refreshed[name]):
-            return None
-        if refreshed[name] != seeded.get(name):
-            update[name] = refreshed[name]
-    return update or None
+    # A format field the refresh did not return is no change: the host keeps its own.
+    changed = any(refreshed.get(name, MISSING) != seeded.get(name, MISSING) for name in OAUTH_REFRESH_FIELDS) or any(
+        name in refreshed and refreshed[name] != seeded.get(name) for name in fields if name not in OAUTH_REFRESH_FIELDS
+    )
+    if not changed:
+        return None
+    policy = load_refresh_policy()
+    reason = policy.refusal("opencode", seeded, refreshed)
+    if reason is None:
+        for name, check in fields.items():
+            if name in refreshed and not check(refreshed[name]):
+                reason = f"{name} has the wrong type"
+                break
+    if reason is not None:
+        policy.warn_refused("OpenCode", integration_id, reason)
+        return None
+    return {name: refreshed[name] for name in fields if name in refreshed and refreshed[name] != seeded.get(name)}
 
 
 def runtime_rows(runtime):
@@ -354,7 +379,7 @@ def sync_database(base, exported):
         seeded_entry, refreshed = parse_oauth(original[3]), parse_oauth(value)
         if seeded_entry is None or refreshed is None:
             continue
-        update = refresh_update(seeded_entry, refreshed)
+        update = refresh_update(seeded_entry, refreshed, original[1])
         if update:
             stamp = time_updated if isinstance(time_updated, int) and not isinstance(time_updated, bool) else original[8]
             changes.append((row_id, original, update, stamp))
@@ -456,7 +481,7 @@ def sync_auth_json(base, imported, exported):
         seeded_entry, refreshed = seeded.get(integration_id), parse_oauth(value)
         if not isinstance(seeded_entry, dict) or seeded_entry.get("type") != "oauth" or refreshed is None:
             continue
-        update = refresh_update(seeded_entry, refreshed)
+        update = refresh_update(seeded_entry, refreshed, integration_id)
         if not update:
             continue
         if integration_id in updates and updates[integration_id] != update:

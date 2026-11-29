@@ -390,7 +390,7 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
   mkdir -p "$pi_source"
   docker run --rm --network none --user 0:0 -v "$pi_source:/source:rw" --entrypoint sh "$AGENT_TAG" -ec '
     mkdir -p /source/sessions /source/extensions
-    printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":1}}" > /source/auth.json
+    printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":$(( $(date +%s) * 1000 + 3600000 ))}}" > /source/auth.json
     printf "%s" "{}" > /source/settings.json
     printf "%s" "{}" > /source/mcp.json
     chown -R "$1:$2" /source
@@ -414,7 +414,7 @@ for pi_source_owner in 1000:1000 1001:1001 1001:1000; do
     printf %s {} > /tmp/goal-sessions/old-session.jsonl
     chown 1000:1000 /tmp/goal-sessions/old-session.jsonl
     chmod 644 /tmp/goal-sessions/old-session.jsonl
-    printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"new-a\",\"refresh\":\"new-r\",\"expires\":2}}" > /tmp/propr-pi-refreshed.json
+    printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"new-a\",\"refresh\":\"new-r\",\"expires\":$(( $(date +%s) * 1000 + 7200000 ))}}" > /tmp/propr-pi-refreshed.json
     chmod 644 /tmp/propr-pi-refreshed.json
     /opt/propr/pi-entrypoint.sh sh -ec "
       test \"\$(id -u)\" = 1000
@@ -482,7 +482,7 @@ echo "✓ Pi isolates 1000:1000, 1001:1001 and 1001:1000 credential sources from
 pi_source="$DATA_DIR/pi-source-swap"
 mkdir -p "$pi_source"
 docker run --rm --network none --user 0:0 -v "$pi_source:/source:rw" --entrypoint sh "$AGENT_TAG" -ec '
-  printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":1}}" > /source/auth.json
+  printf "%s" "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":$(( $(date +%s) * 1000 + 3600000 ))}}" > /source/auth.json
   chown -R 1001:1001 /source
   chmod 700 /source
   chmod 600 /source/auth.json
@@ -602,7 +602,7 @@ CREATE TABLE machine (id TEXT PRIMARY KEY);
 CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT,
     method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER);
 """)
-value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-1", "access": "access-1", "expires": 1})
+value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-1", "access": "access-1", "expires": int(__import__("time").time() * 1000) + 3600000})
 db.execute("INSERT INTO credential VALUES (?, ?, ?, ?, NULL, ?, 1, 1, 1)", ("cred-openai", "openai", "ChatGPT", value, "oauth"))
 db.commit()
 db.close()
@@ -622,7 +622,7 @@ os.chmod("/source/opencode.db", 0o600)
     "$AGENT_TAG" python3 -c '
 import json, os, sqlite3, time
 db = sqlite3.connect("/tmp/propr-opencode-data/opencode/opencode.db")
-value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-2", "access": "access-2", "expires": 2})
+value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-2", "access": "access-2", "expires": int(time.time() * 1000) + 7200000})
 assert db.execute("UPDATE credential SET value=?, time_updated=2 WHERE id=?", (value, "cred-openai")).rowcount == 1
 db.commit()
 open("/tmp/propr-refreshed", "w").close()
@@ -650,7 +650,9 @@ print(refresh, owner("/source"), *("%s=%s" % (name, owner(os.path.join("/source"
   docker run --rm --user 0:0 -e "STORE_OWNER=$stop_owner" -v "$antigravity_stop_source:/source" --entrypoint sh "$AGENT_TAG" -c '
     set -eu
     mkdir -p /source/antigravity-cli
-    printf token-1 > /source/antigravity-cli/antigravity-oauth-token
+    # A Go oauth2.Token as agy stores it, expiring in an hour.
+    printf "{\"access_token\":\"ya29.smoke-1\",\"token_type\":\"Bearer\",\"refresh_token\":\"1//smoke\",\"expiry\":\"%s\"}" \
+      "$(date -u -d "+1 hour" +%Y-%m-%dT%H:%M:%SZ)" > /source/antigravity-cli/antigravity-oauth-token
     chmod 600 /source/antigravity-cli/antigravity-oauth-token
     chmod 700 /source /source/antigravity-cli
     chown -R "$STORE_OWNER" /source
@@ -662,17 +664,18 @@ print(refresh, owner("/source"), *("%s=%s" % (name, owner(os.path.join("/source"
     -v "$antigravity_stop_source:/home/node/.gemini-source:rw" \
     --entrypoint /home/node/antigravity-entrypoint.sh \
     "$AGENT_TAG" /bin/bash -lc '
-      printf token-2 > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+      printf "{\"access_token\":\"ya29.smoke-2\",\"token_type\":\"Bearer\",\"refresh_token\":\"1//smoke\",\"expiry\":\"%s\"}" \
+        "$(date -u -d "+2 hours" +%Y-%m-%dT%H:%M:%SZ)" > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
       : > /tmp/propr-refreshed
       exec sleep 120
     ' propr-antigravity
   antigravity_host_token="$(docker run --rm --user 0:0 -v "$antigravity_stop_source:/source:ro" --entrypoint sh "$AGENT_TAG" -c '
-    printf "%s %s %s %s" "$(cat /source/antigravity-cli/antigravity-oauth-token)" \
+    printf "%s %s %s %s" "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))[\"access_token\"])" /source/antigravity-cli/antigravity-oauth-token)" \
       "$(stat -c %u:%g:%a /source/antigravity-cli/antigravity-oauth-token)" \
       "$(stat -c %u:%g:%a /source/antigravity-cli)" \
       "$(ls -A /source/antigravity-cli | tr "\n" " ")"
   ')"
-  if [ "$antigravity_host_token" != "token-2 $stop_owner:600 $stop_owner:700 antigravity-oauth-token " ]; then
+  if [ "$antigravity_host_token" != "ya29.smoke-2 $stop_owner:600 $stop_owner:700 antigravity-oauth-token " ]; then
     echo "✗ Antigravity did not write the refreshed token back to the $stop_owner host store after docker stop, keeping owner and mode (token, file, dir, entries: $antigravity_host_token)"
     cat "$DATA_DIR/antigravity-$stop_suffix-stop.log"
     exit 1
