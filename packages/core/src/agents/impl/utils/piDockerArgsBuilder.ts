@@ -5,7 +5,12 @@ import type { PiThinkingLevel } from '../../../config/configManagerReasoning.js'
 import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../../agentGitAccess.js';
 import { agentContainerNetwork } from '../../agentContainerNetwork.js';
 import { piToolPolicyArgs } from '../../agentToolPolicy.js';
-import { buildAgentContainerResourceArgs, wrapDockerRunArgsWithRepoSetup } from '../../../claude/docker/repoSetupWrapper.js';
+import { applyAgentRunLaunchWrapper } from '../../../claude/docker/repoSetupWrapper.js';
+import { resolveAgentContainerResources } from '../../agentContainerResources.js';
+import { AGENT_WORKSPACE_PATH, AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../../runtime/agentRunSpec.js';
+import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
+import { PI_CONTAINER_SOURCE_DIR } from '../../runtime/remoteRunMounts.js';
+import type { AgentRunSpec } from '../../runtime/types.js';
 import { openCodeEnvVarRejection } from '../openCodeEnvForwarding.js';
 import { toPiCliModel } from '../piModelIds.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
@@ -13,7 +18,7 @@ import { buildPiRepositoryScoutArgs, buildPiRepositoryScoutConfig, REPOSITORY_SC
 import { PI_CONTAINER_GOAL_SESSION_DIR, PI_GOAL_SESSION_DIR_ENV, piGoalSessionCliArgs, type PiGoalSession } from './piGoalSession.js';
 
 /** Root-only traversal protects the write-back mount from Pi and repository hooks. */
-export const PI_CONTAINER_SOURCE_DIR = '/root/propr-pi-source';
+export { PI_CONTAINER_SOURCE_DIR } from '../../runtime/remoteRunMounts.js';
 /**
  * The disposable Pi home pi-entrypoint.sh creates fresh for each run and
  * chowns to node; nothing is bind-mounted under it, so no path in it is ever
@@ -21,7 +26,7 @@ export const PI_CONTAINER_SOURCE_DIR = '/root/propr-pi-source';
  */
 export const PI_CONTAINER_RUNTIME_HOME = '/tmp/propr-pi-home';
 export const PI_CONTAINER_SESSION_DIR = `${PI_CONTAINER_RUNTIME_HOME}/agent/sessions`;
-const WORKSPACE = '/home/node/workspace';
+export const PI_NO_WRITE_BACK_ENV = 'PROPR_PI_NO_WRITE_BACK';
 /** pi-entrypoint.sh writes this variable's value to `<PI_CODING_AGENT_DIR>/mcp.json`. */
 export const PI_MCP_CONFIG_ENV = 'PROPR_PI_MCP_CONFIG';
 
@@ -29,7 +34,7 @@ export const PI_MCP_CONFIG_ENV = 'PROPR_PI_MCP_CONFIG';
 const RESERVED_PI_ENV_NAMES = new Set([
     'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR', 'PROPR_PI_SOURCE_DIR', 'PROPR_PI_RUNTIME_HOME',
     'PROPR_PI_CREDENTIALS_HELPER', 'PROPR_PI_MCP_CONFIG', 'PROPR_PI_GOAL_SESSION_DIR', 'PROPR_PI_LOGIN', 'PROPR_PI_NODE_PATH',
-    'PROPR_AGENT_TYPE', 'HOME', 'USER', 'PATH',
+    'PROPR_AGENT_TYPE', PI_NO_WRITE_BACK_ENV, 'HOME', 'USER', 'PATH',
 ]);
 
 export interface PiDockerArgsParams {
@@ -57,18 +62,17 @@ export interface PiDockerArgsParams {
     environment?: Record<string, string>;
 }
 
-export interface PiDockerInvocation {
-    args: string[];
-    /**
-     * Secret values the container reads through `-e NAME`, passed in the docker
-     * client's environment so they never appear in its argument list.
-     */
+export interface PiRunInvocation {
+    spec: AgentRunSpec;
+    /** Values are passed by name so they stay out of Docker argv. */
     secretEnv: Record<string, string>;
-    /**
-     * Non-secret values too large or too structured for argv (the generated
-     * `mcp.json`), passed the same way. It names token variables, never values.
-     */
     configEnv: Record<string, string>;
+}
+
+export type PiDockerInvocation = Omit<PiRunInvocation, 'spec'> & { args: string[] };
+
+export function renderPiDockerInvocation({ spec, ...env }: PiRunInvocation): PiDockerInvocation {
+    return { ...env, args: renderDockerRunArgs(spec) };
 }
 
 /** The agent's configured env vars that may reach Pi (provider API keys and the like). */
@@ -159,9 +163,9 @@ function volumeHostPaths(mountArgs: string[]): string[] {
  * workspace (analysis, the scout's repository root) is a second path to the
  * same credential files just as a writable one is.
  */
-function buildPiConfigMountArgs(params: { configPath?: string; taskReadablePaths: string[]; gitMountArgs: string[] }): string[] {
+function checkPiConfigMountOverlap(params: { configPath?: string; taskReadablePaths: string[]; gitMountArgs: string[] }): void {
     const { configPath } = params;
-    if (!configPath || !fs.existsSync(configPath)) return [];
+    if (!configPath || !fs.existsSync(configPath)) return;
     const source = fs.realpathSync(configPath);
     for (const hostPath of [...params.taskReadablePaths, ...volumeHostPaths(params.gitMountArgs)]) {
         const readable = fs.existsSync(hostPath) ? fs.realpathSync(hostPath) : path.resolve(hostPath);
@@ -169,7 +173,6 @@ function buildPiConfigMountArgs(params: { configPath?: string; taskReadablePaths
             throw new Error('The Pi credential source overlaps a task-readable container mount');
         }
     }
-    return ['-v', `${configPath}:${PI_CONTAINER_SOURCE_DIR}:rw`];
 }
 
 /**
@@ -177,7 +180,7 @@ function buildPiConfigMountArgs(params: { configPath?: string; taskReadablePaths
  * pi-entrypoint.sh can seed and chown the disposable Pi home; every Pi process
  * runs as node.
  */
-export function buildPiDockerArgs(params: PiDockerArgsParams, githubToken: string): PiDockerInvocation {
+export function buildPiRunSpec(params: PiDockerArgsParams, githubToken: string, workspaceFree = false): PiRunInvocation {
     const { config, worktreePath, configPath, modelName, thinkingLevel, issueNumber, taskId, executionType, mode = 'execute', repositoryInspection = false, goalSession } = params;
     const analysis = mode === 'analysis';
     if (repositoryInspection && !analysis) throw new Error('Repository inspection requires analysis mode');
@@ -187,25 +190,61 @@ export function buildPiDockerArgs(params: PiDockerArgsParams, githubToken: strin
     const { secretEnv, configEnv, cliArgs: toolPolicyArgs } = buildPiContainerEnv({ config, githubToken, repositoryInspection, toolPolicy, environment: analysis ? undefined : params.environment });
     const workspaceMode = analysis ? 'ro' : 'rw';
     const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
-    const configMountArgs = buildPiConfigMountArgs({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
+    if (!workspaceFree) checkPiConfigMountOverlap({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
     const containerName = buildPiContainerName(config.alias, executionType || (issueNumber === 0 ? 'analysis' : `issue-${issueNumber}`), taskId, modelName);
-    const dockerArgs = [
-        'run', '--rm', '-i', '--name', containerName, '--security-opt', 'no-new-privileges', '--network', agentContainerNetwork(toolPolicy), '--user', '0:0',
-        // The scout sees the repository only through its MCP server's root, never the working directory.
-        '-v', `${worktreePath}:${repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : WORKSPACE}:${workspaceMode}`,
-        ...gitMountArgs,
-        ...configMountArgs,
-        ...(goalSession ? ['-v', `${goalSession.hostDir}:${PI_CONTAINER_GOAL_SESSION_DIR}:rw`, '-e', `${PI_GOAL_SESSION_DIR_ENV}=${PI_CONTAINER_GOAL_SESSION_DIR}`] : []),
-        '-e', 'PROPR_AGENT_TYPE=pi',
-        '-e', `PROPR_PI_SOURCE_DIR=${PI_CONTAINER_SOURCE_DIR}`,
-        '-e', `PROPR_PI_RUNTIME_HOME=${PI_CONTAINER_RUNTIME_HOME}`,
-        ...(analysis ? ['-e', 'PROPR_REPO_SETUP=0'] : []),
-        ...Object.keys(secretEnv).flatMap(name => ['-e', name]),
-        ...Object.keys(configEnv).flatMap(name => ['-e', name]),
-        ...buildAgentGitCredentialArgs(),
-        '-w', WORKSPACE, config.dockerImage,
-        ...buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection, toolPolicyArgs, goalSession }),
-    ];
-    if (analysis) return { args: [dockerArgs[0], ...buildAgentContainerResourceArgs(), ...dockerArgs.slice(1)], secretEnv, configEnv };
-    return { args: wrapDockerRunArgsWithRepoSetup(dockerArgs, config.dockerImage, 'pi'), secretEnv, configEnv };
+    const builder = new AgentRunSpecBuilder({
+        agentType: 'pi', image: config.dockerImage, alias: config.alias, name: containerName, stdin: true, user: '0:0',
+        network: agentRunNetwork(agentContainerNetwork(toolPolicy)), mcpGrant: agentRunMcpGrant(toolPolicy),
+        workspace: {
+            hostPath: worktreePath,
+            containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : AGENT_WORKSPACE_PATH,
+            readOnly: workspaceMode === 'ro',
+            ...(analysis && { mode: workspaceFree ? 'none' : 'bind' }),
+        },
+    });
+    if (!workspaceFree) builder.workspaceMount().dockerOptions(gitMountArgs, 'git');
+    addPiEnvironment(builder, configPath, false, goalSession);
+    if (analysis) builder.env('PROPR_REPO_SETUP', '0');
+    for (const name of [...Object.keys(secretEnv), ...Object.keys(configEnv)]) builder.env(name);
+    builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential');
+    builder.command(...buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection, toolPolicyArgs, goalSession }));
+    const spec = builder.build();
+    if (analysis) spec.resources = resolveAgentContainerResources();
+    else applyAgentRunLaunchWrapper(spec, 'pi');
+    return { spec, secretEnv, configEnv };
+}
+
+function addPiEnvironment(builder: AgentRunSpecBuilder, configPath: string | undefined, readOnly: boolean, goalSession?: PiGoalSession): void {
+    if (configPath && fs.existsSync(configPath)) {
+        // Docker binds the canonical store directly for Pi's root-only, per-entry write-back.
+        // Remote runtimes materialize the same declaration through the credential broker.
+        builder.credentialBind(configPath, PI_CONTAINER_SOURCE_DIR, readOnly, { provider: 'pi', store: 'config', perRun: !goalSession });
+    }
+    if (goalSession) builder.bind(goalSession.hostDir, PI_CONTAINER_GOAL_SESSION_DIR, false, 'data').env(PI_GOAL_SESSION_DIR_ENV, PI_CONTAINER_GOAL_SESSION_DIR);
+    builder.env('PROPR_AGENT_TYPE', 'pi')
+        .env('PROPR_PI_SOURCE_DIR', PI_CONTAINER_SOURCE_DIR)
+        .env('PROPR_PI_RUNTIME_HOME', PI_CONTAINER_RUNTIME_HOME);
+}
+
+export function buildPiDockerArgs(params: PiDockerArgsParams, githubToken: string): PiDockerInvocation {
+    return renderPiDockerInvocation(buildPiRunSpec(params, githubToken));
+}
+
+/** Offline Pi commands read a disposable copy of the agent's configuration. */
+export function buildPiProbeRunSpec(params: { config: AgentConfig; configPath?: string; taskId?: string }, probe: string,
+    command: string[], env: Record<string, string> = {}): PiRunInvocation {
+    const { config, configPath, taskId } = params;
+    const alias = (config.alias || 'pi').replace(/[^a-zA-Z0-9_.-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 64) || 'pi';
+    const secretEnv = forwardablePiEnvVars(config.envVars);
+    const builder = new AgentRunSpecBuilder({
+        agentType: 'pi', image: config.dockerImage, alias: config.alias, name: `${alias}-${probe}-${createContainerExecutionId(taskId)}`.slice(0, 128),
+        stdin: true, user: '0:0', network: { mode: 'none', name: 'none' },
+        workspace: { hostPath: '', containerPath: AGENT_WORKSPACE_PATH, readOnly: true, mode: 'none' },
+    });
+    addPiEnvironment(builder, configPath, true);
+    for (const [name, value] of Object.entries(env)) builder.env(name, value);
+    for (const name of Object.keys(secretEnv)) builder.env(name);
+    const spec = builder.command(...command).build();
+    spec.pull = 'never';
+    return { spec, secretEnv, configEnv: {} };
 }

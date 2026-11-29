@@ -15,7 +15,7 @@ import type { FlyConfig } from './config.js';
 import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, wrapper } from './wrapper.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { FLY_PATH as PATH, flyPackageInstallSpec } from './packages.js';
-import { isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
+import { PI_REMOTE_SOURCE_DIR, isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
     writeReturnedRuntimeFile, type RemoteAgentType, type RemoteRuntimeHome } from '../remoteRunMounts.js';
 import logger from '../../../utils/logger.js';
 
@@ -29,9 +29,9 @@ export function unsupportedFlyMount(m: Bind) {
     return unsupportedRemoteRunMount(m);
 }
 
-/** What Fly Machines refuses for an agent type, or undefined for Claude Code, Codex, Mistral Vibe and OpenCode. */
+/** What Fly Machines refuses for an unsupported agent type. */
 export function unsupportedFlyAgentType(type: string): string | undefined {
-    return isRemoteAgentType(type) ? undefined : 'Fly Machines supports Claude Code, Codex, Mistral Vibe and OpenCode';
+    return isRemoteAgentType(type) ? undefined : 'Fly Machines supports Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Pi';
 }
 
 function validateLaunch(spec: AgentRunSpec, options: AgentRunOptions) {
@@ -40,13 +40,14 @@ function validateLaunch(spec: AgentRunSpec, options: AgentRunOptions) {
         spec.security.securityOpts.some(opt => !['no-new-privileges', 'seccomp=unconfined', 'apparmor=unconfined'].includes(opt))) {
         throw new Error('Fly Machines cannot provide the requested mount or security restrictions');
     }
-    if (spec.workspace.mode !== 'clone' || spec.workspace.readOnly || containerPath !== '/home/node/workspace'
-        || clone?.script !== WORKSPACE_TRANSPORT_SCRIPT || clone.resultDir !== WORKSPACE_TRANSPORT_RESULT_DIR)
+    const workspaceFree = spec.workspace.mode === 'none';
+    if (!workspaceFree && (spec.workspace.mode !== 'clone' || spec.workspace.readOnly || containerPath !== '/home/node/workspace'
+        || clone?.script !== WORKSPACE_TRANSPORT_SCRIPT || clone.resultDir !== WORKSPACE_TRANSPORT_RESULT_DIR))
         throw new Error('Fly Machines requires a prepared writable clone workspace');
     const provider = spec.profile.agentType;
     const refusal = unsupportedFlyAgentType(provider);
     if (refusal || !isRemoteAgentType(provider)) throw new Error(refusal);
-    return { clone, containerPath, provider } as const;
+    return { clone: workspaceFree ? undefined : clone, containerPath, provider } as const;
 }
 
 type AddFile = (target: string, content: string | Buffer, mode?: number) => void;
@@ -70,8 +71,8 @@ function prepareMounts(mounts: readonly AgentRunMount[], provider: RemoteAgentTy
         if (m.credentialStore) {
             const { store } = m.credentialStore;
             if (m.credentialStore.provider !== provider || storePaths.has(store)) throw new Error('Mismatched Fly credential store');
-            requests.push({ provider, id: store, store, canonicalRoot: m.source });
-            storePaths.set(store, m.target);
+            requests.push({ provider, id: store, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly });
+            storePaths.set(store, provider === 'pi' ? PI_REMOTE_SOURCE_DIR : m.target);
         } else if (m.target === SEED) {
             const file = readRegularFileInside(path.dirname(m.source), path.basename(m.source), MAX_RETURNED_CREDENTIAL_BYTES);
             if (!file || file === 'oversized') throw new Error('Invalid Claude configuration seed');
@@ -168,6 +169,11 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     const credentialNames = credentialEnvNames(provider, env);
     const extensionStaged = stageExtension(extension, add);
     const secrets = redactableSecrets([transportToken, ...extensionStaged.secrets, ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(k => env.get(k))]);
+    if (provider === 'pi') env.set('PROPR_PI_SOURCE_DIR', PI_REMOTE_SOURCE_DIR);
+    if (provider === 'antigravity') {
+        env.set('AGY_CLI_DISABLE_AUTO_UPDATE', 'true');
+        env.set('PROPR_ANTIGRAVITY_SOURCE_CONFIG', storePaths.get('config') ?? '');
+    }
     const environment = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node' };
     // Only trusted values enter the root shell. Provider settings such as
     // BASH_ENV, PATH and LD_PRELOAD take effect after dropping privileges.
@@ -176,9 +182,9 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
         PROPR_REPO_SETUP_STRICT: env.get('PROPR_REPO_SETUP_STRICT') === '1' ? '1' : '0',
         PROPR_CLAUDE_JSON_SEED: provider === 'claude' ? SEED : '',
         PROPR_EXECUTION_TIMEOUT_MS: String(options.timeout ?? 300_000),
-        [E.path]: containerPath, [E.remote]: clone.remote, [E.branch]: clone.branch, [E.baseRef]: clone.baseRef,
+        ...(clone && { [E.path]: containerPath, [E.remote]: clone.remote, [E.branch]: clone.branch, [E.baseRef]: clone.baseRef,
         [E.baseCommit]: clone.baseCommit, [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: RUN + '/workspace',
-        [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken };
+        [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken }) };
     const setup = spec.repoSetup;
     add(AGENT, JSON.stringify({ env: environment, argv: providerArgv(spec, provider) }));
     add(WRAPPER, wrapper, 0o644);
@@ -187,7 +193,8 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     // resolved environment on its node side while keeping workflow reports trusted.
     const hookBin = '/opt/propr/fly-hook';
     if (setup) add(hookBin + '/su-exec', '#!/bin/sh\nshift\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' hook "$@"\n', 0o755);
-    const command = ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])];
+    const command = clone ? ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])]
+        : [...(spec.network.mode === 'none' ? ['/usr/bin/unshare', '--net'] : []), '/usr/local/bin/su-exec', 'node', ...helper, 'agent'];
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
     add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');

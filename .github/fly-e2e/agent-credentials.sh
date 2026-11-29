@@ -13,6 +13,8 @@
 #   codex     CODEX_AUTH_B64        auth.json      (Codex's login, e.g. {"OPENAI_API_KEY": "..."})
 #   vibe      VIBE_ENV_B64          .env           (MISTRAL_API_KEY=...)
 #   opencode  OPENCODE_CONFIG_B64   opencode.json  (a provider with options.apiKey; set "model" too)
+#   antigravity  ANTIGRAVITY_TOKEN_B64  antigravity-cli/antigravity-oauth-token
+#   pi           PI_AUTH_B64            auth.json (Pi provider credentials)
 #
 # The run's agent and model come from the input; PROPR_E2E_<AGENT>_MODEL in the env file overrides
 # the agent's default model (OpenCode's must name the configured provider, e.g. openrouter/...).
@@ -23,6 +25,8 @@ agent_credential_key() {
     codex) echo CODEX_AUTH_B64 ;;
     vibe) echo VIBE_ENV_B64 ;;
     opencode) echo OPENCODE_CONFIG_B64 ;;
+    antigravity) echo ANTIGRAVITY_TOKEN_B64 ;;
+    pi) echo PI_AUTH_B64 ;;
     *) return 1 ;;
   esac
 }
@@ -33,6 +37,8 @@ agent_credential_file() {
     codex) echo auth.json ;;
     vibe) echo .env ;;
     opencode) echo opencode.json ;;
+    antigravity) echo antigravity-cli/antigravity-oauth-token ;;
+    pi) echo auth.json ;;
     *) return 1 ;;
   esac
 }

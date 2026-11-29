@@ -8,7 +8,7 @@ import { CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/
 import type { AgentRunOptions } from '../dockerRuntime.js';
 import type { AgentRunMount, AgentRunSpec } from '../types.js';
 import type { ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
-import { isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteCredentialStoreTarget, remoteRuntimeHome,
+import { PI_REMOTE_SOURCE_DIR, isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteCredentialStoreTarget, remoteRuntimeHome,
     unsupportedRemoteRunMount, writeReturnedRuntimeFile, type RemoteRuntimeHome } from '../remoteRunMounts.js';
 import type { AgentType } from '../../types.js';
 import type { CredentialStoreKind } from '../../credentials/providerManifests.js';
@@ -22,9 +22,9 @@ const runTmp = '/opt/propr/run/tmp';
 /** Where a provider's store lives while the agent runs: Antigravity's in its disposable HOME, the others at their bind targets. */
 function liveStorePath(provider: AgentType, store: CredentialStoreKind): string | undefined {
     if (provider === 'antigravity') return store === 'config' ? antigravityHome + '/.gemini' : undefined;
+    if (provider === 'pi') return store === 'config' ? PI_REMOTE_SOURCE_DIR : undefined;
     return remoteCredentialStoreTarget(provider, store);
 }
-const isSpriteProvider = (provider: AgentType) => provider === 'antigravity' || isRemoteAgentType(provider);
 export const spriteLauncher = '/opt/propr/launcher.py';
 const python = ['/usr/bin/python3', '-I', spriteLauncher];
 type Bind = Extract<AgentRunMount, { type: 'bind' }>;
@@ -39,11 +39,10 @@ export function extensionSkillPath(relative: string): string {
 
 export function unsupportedMount(mount: Bind): string | undefined {
     const store = mount.credentialStore;
-    if (store?.perRun && liveStorePath(store.provider, store.store)) return;
+    if (store?.perRun && store.provider === 'antigravity' && liveStorePath(store.provider, store.store)) return;
     if (mount.target === SEED && mount.readOnly && mount.purpose === 'credential') return;
     if (['logs', 'scratch'].includes(mount.purpose) && mount.target.startsWith('/tmp/') && path.normalize(mount.target) === mount.target) return;
     // Vibe's prompt file and runtime home.
-    if (store) return `cannot provide the ${mount.purpose} mount at ${mount.target}`;
     return unsupportedRemoteRunMount(mount);
 }
 
@@ -119,16 +118,16 @@ function writableClone(spec: AgentRunSpec) {
 
 export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = []) {
     const { spec, options, token } = launch;
-    const clone = writableClone(spec);
+    const clone = spec.workspace.mode === 'none' ? undefined : writableClone(spec);
     const provider = spec.profile.agentType;
-    if (!isSpriteProvider(provider)) throw new Error(`Unsupported Sprites provider: ${provider}`);
+    if (!isRemoteAgentType(provider)) throw new Error(`Unsupported Sprites provider: ${provider}`);
     const binds = supportedBinds(spec);
     const { env, transportToken } = runEnvironment(launch, defaults, true);
     // Each store of the agent configuration (OpenCode has a config and a data store), copied per run.
     const credentials = binds.filter(m => m.credentialStore).map(m => {
         const { store } = m.credentialStore!;
         if (m.credentialStore!.provider !== provider) throw new Error('Mismatched Sprite credential store');
-        return { id: store, provider, store, canonicalRoot: m.source };
+        return { id: store, provider, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly };
     });
     if (new Set(credentials.map(c => c.id)).size !== credentials.length) throw new Error('Mismatched Sprite credential store');
     const prompts = binds.filter(isRemotePromptMount);
@@ -136,13 +135,13 @@ export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = 
     const argv = spec.repoSetup
         ? ['/bin/bash', '-c', spec.repoSetup.script, `/opt/propr/entrypoints/${provider}-entrypoint.sh`, ...spec.args]
         : [spec.entrypoint ?? `/opt/propr/entrypoints/${provider}-entrypoint.sh`, ...spec.args];
-    const transportEnv = { PATH, HOME: '/root', [E.path]: spec.workspace.containerPath, [E.remote]: clone.remote,
+    const transportEnv = { PATH, HOME: '/root', ...(clone && { [E.path]: spec.workspace.containerPath, [E.remote]: clone.remote,
         [E.branch]: clone.branch, [E.baseRef]: clone.baseRef, [E.baseCommit]: clone.baseCommit,
-        [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: '/opt/propr/result' };
+        [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: '/opt/propr/result' }) };
     const stdin = options.stdinData ?? '';
     const directories = binds.filter(m => ['logs', 'scratch', 'runtime-home'].includes(m.purpose)).map(m => m.target);
     checkPayload(JSON.stringify({ argv, directories, transportEnv, transportToken, stdin, env: Object.fromEntries(env) }), token);
-    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin };
+    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin, clone };
 }
 
 function checkPayload(payload: string, token: string) {
@@ -154,6 +153,7 @@ export function prepareSpriteRun(launch: SpriteLaunch,
     const { options, token, inputPath } = launch;
     const { provider, binds, credentials, argv } = validated;
     const { env, transportToken } = runEnvironment(launch, defaults);
+    if (provider === 'pi') env.set('PROPR_PI_SOURCE_DIR', PI_REMOTE_SOURCE_DIR);
     env.set('PROPR_EXECUTION_TIMEOUT_MS', String(options.timeout ?? 300_000));
     const home = provider === 'antigravity' ? antigravityHome : '/home/node';
     Object.entries({ PATH, HOME: home, USER: 'node', LOGNAME: 'node', LANG: 'C.UTF-8', DISABLE_AUTOUPDATER: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' })
@@ -183,8 +183,10 @@ export function prepareSpriteRun(launch: SpriteLaunch,
         return [extensionSkillPath(file.path), file.content.toString('base64')];
     });
     const upload = JSON.stringify({
-        transport: ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent'],
-        transportEnv: { ...validated.transportEnv, [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken },
+        transport: validated.clone
+            ? ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent']
+            : [...(launch.spec.network.mode === 'none' ? ['/usr/bin/unshare', '--net'] : []), '/usr/local/bin/su-exec', 'node', ...python, 'agent'],
+        transportEnv: { ...validated.transportEnv, ...(validated.clone && { [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken }) },
         stdin: validated.stdin, files, extensions, prompts,
         agent: { env: environment, argv, directories, claudeSeed: claudeSeed(binds, token),
             stores: liveStores, outputs: outputs.map(output => output.live) },

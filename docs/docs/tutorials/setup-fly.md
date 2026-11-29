@@ -74,6 +74,8 @@ Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of admini
 
 For **Sprites**, set `SPRITES_TOKEN` for your organization. For **Fly Machines**, set `RUNTIME=fly-machines` in your shell and add the separate agent app name (`PROPR_FLY_APP`), its deploy token (`PROPR_FLY_API_TOKEN`) and the unified agent image digest (`PROPR_FLY_IMAGE`) to the file. On the Free Plan, also add `PROPR_FLY_MACHINES_MAX=2` (3 Machines minus the control plane; subtract other apps' Machines too). [Fly Machines runtime requirements](../architecture/agent-runtime.md#fly-machines)
 
+Both runtimes support Claude Code, Codex, Antigravity CLI, OpenCode, Mistral Vibe and Pi. Goal sessions require Docker. For restricted outbound networking on Fly, choose Sprites.
+
 Instance runtime packages (Settings → Agent runtime packages) are installed on each Sprite when it is provisioned, and changing the list replaces warm Sprites. On Fly Machines, the first run after the list changes builds a derived agent image with the packages installed: a short-lived `propr-build-*` Machine in the agent app runs `apt-get`, and the worker pushes the result to `registry.fly.io/<agent-app>:propr-packages-<hash>`. Every later run with the same list and agent image starts from that image's digest with nothing to install, on any worker; a changed list or a new `PROPR_FLY_IMAGE` builds a new one. `PROPR_FLY_API_TOKEN` therefore needs push access to the agent app's repository. If the image cannot be built, the run installs the packages at Machine start instead. Package names are checked against the agent image's Debian package index when the list is saved, and again before a derived image build, a fallback start-time install and a new Sprite, so a misspelled name is refused without starting a Machine or Sprite. A derived image or warm Sprite already built with the list keeps being used even if the archive later drops a name or pinned version. Old `propr-packages-*` tags are not deleted automatically. [Derived Fly images](../architecture/agent-runtime.md#derived-fly-images) For tools a single repository needs, install them in `.propr/setup.sh` instead, which runs before every run on both runtimes. [Runtime packages per runtime](../architecture/agent-runtime.md#runtime-packages)
 
 For headless Claude, optionally add `CLAUDE_SETTINGS_B64` to the file. Use single-line base64 of a settings JSON containing an `env` object with a dedicated `ANTHROPIC_API_KEY`. You can skip this and set up credentials in the Web UI after deployment instead, see [Agent credentials](#agent-credentials).
@@ -186,7 +188,7 @@ Each run points the App webhook at the disposable Machine and sets a fresh signi
 
 ### Agent input
 
-The `agent` input (`claude`, `codex`, `vibe` or `opencode`, default `claude`; nightly runs use Claude Code) selects the agent the fixture issue runs on, through its `llm-<agent>` label. The workflow configures it as Claude is configured: an agent with ID and alias `<agent>` on its managed credential directory, with one credential file from `FLY_E2E_APP_ENV` (or `FLY_E2E_APP_ENV_EXTRA`) installed there. Every runtime then copies that file to the run as part of the agent configuration's credential store. The run adds no repository secrets.
+The `agent` input (`claude`, `codex`, `vibe`, `opencode`, `antigravity` or `pi`, default `claude`; nightly runs use Claude Code) selects the agent the fixture issue runs on, through its `llm-<agent>` label. The workflow configures it as Claude is configured: an agent with ID and alias `<agent>` on its managed credential directory, with one credential file from `FLY_E2E_APP_ENV` (or `FLY_E2E_APP_ENV_EXTRA`) installed there. Every runtime then copies that file to the run as part of the agent configuration's credential store. The run adds no repository secrets.
 
 | Agent | `FLY_E2E_APP_ENV` or `FLY_E2E_APP_ENV_EXTRA` key (single-line base64) | Installed as |
 | --- | --- | --- |
@@ -194,6 +196,8 @@ The `agent` input (`claude`, `codex`, `vibe` or `opencode`, default `claude`; ni
 | Codex | `CODEX_AUTH_B64` | `auth.json` (Codex's login, for example `{"OPENAI_API_KEY": "…"}`) |
 | Mistral Vibe | `VIBE_ENV_B64` | `.env` with `MISTRAL_API_KEY=…` |
 | OpenCode | `OPENCODE_CONFIG_B64` | `opencode.json` with a provider and its `options.apiKey` |
+| Antigravity CLI | `ANTIGRAVITY_TOKEN_B64` | `antigravity-cli/antigravity-oauth-token` from an Antigravity CLI login |
+| Pi | `PI_AUTH_B64` | `auth.json` with credentials for the configured Pi model’s provider |
 
 `PROPR_E2E_<AGENT>_MODEL` in the same file overrides the agent's default model; OpenCode's must name the configured provider (for example `openrouter/…`). When the selected agent's key is missing, the run says so in its summary and skips. The step summary names the agent and the CLI version `Dockerfile.agent` pins for it, and the linked PR. Before upload, the worker log is searched for Fly token fragments (`redact_fly_tokens`) and for every credential value in the installed file; on Fly Machines the agent image the run built and the derived image are searched for those values too. A last step checks that no app, Machine or Sprite of the run is left. The fixture repository needs the `llm-<agent>` label for each agent you run.
 

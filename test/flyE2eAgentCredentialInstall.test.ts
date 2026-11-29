@@ -26,6 +26,8 @@ const scratch = mkdtempSync(path.join(tmpdir(), 'fly-e2e-credential-install-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const CREDENTIALS = {
+  antigravity: { key: 'ANTIGRAVITY_TOKEN_B64', file: 'antigravity-cli/antigravity-oauth-token', content: '{"access_token":"fixture-access-token"}\n' },
+  pi: { key: 'PI_AUTH_B64', file: 'auth.json', content: '{"openrouter":{"type":"api","key":"fixture-openrouter-key"}}\n' },
   opencode: { key: 'OPENCODE_CONFIG_B64', file: 'opencode.json', content: '{"model":"opencode/big-pickle"}\n' },
   vibe: { key: 'VIBE_ENV_B64', file: '.env', content: 'MISTRAL_API_KEY=fixture-mistral-key-0123456789\n' },
 } as const;
@@ -71,7 +73,7 @@ function sessionEnv(name: string, session: Record<string, string>, appEnviron: R
 
 const encoded = (agent: Agent) => Buffer.from(CREDENTIALS[agent].content).toString('base64');
 
-for (const agent of ['opencode', 'vibe'] as const) {
+for (const agent of ['opencode', 'vibe', 'antigravity', 'pi'] as const) {
   test(`${agent}: installs with PROPR_MANAGED_CREDENTIALS_DIR unset, under DATA_DIR/agent-credentials, where the saved configPath resolves`, () => {
     const dataDir = path.join(scratch, `${agent}-data`);
     const env = sessionEnv(agent, { DATA_DIR: dataDir, [CREDENTIALS[agent].key]: encoded(agent) });
@@ -79,7 +81,7 @@ for (const agent of ['opencode', 'vibe'] as const) {
     assert.equal(result.status, 0, result.stderr);
 
     const configPath = savedConfigPath(agent, env);
-    if (agent === 'opencode') assert.equal(configPath, getManagedAgentConfigPath('opencode', 'opencode'));
+    if (agent !== 'vibe') assert.equal(configPath, getManagedAgentConfigPath(agent, agent));
     // The app on Fly: the deploy sets PROPR_MANAGED_CREDENTIALS_DIR to $DATA_DIR/agent-credentials.
     const store = resolveConfigPath(configPath, { HOME: '/home/node', PROPR_CONTAINERIZED: '1', PROPR_MANAGED_CREDENTIALS_DIR: path.join(dataDir, 'agent-credentials') });
     assert.ok(store.startsWith(path.join(dataDir, 'agent-credentials') + path.sep), store);

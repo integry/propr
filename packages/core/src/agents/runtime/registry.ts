@@ -150,7 +150,7 @@ export function assertAgentRuntimeSupports(runtime: ProviderAgentRuntime, spec: 
     const { capabilities, kind } = runtime;
     if (!capabilities.supportsBindMounts) assertMountsProvided(runtime, spec);
     const transport = spec.workspace.mode;
-    if (transport && !runtimeWorkspaceTransports(capabilities).includes(transport)) {
+    if (transport && transport !== 'none' && !runtimeWorkspaceTransports(capabilities).includes(transport)) {
         throw new Error(`Agent runtime "${kind}" cannot run the "${transport}" workspace transport for ${spec.name}`);
     }
     const grant = spec.mcpGrant;
@@ -237,8 +237,8 @@ export async function runAgent(
     if (extensionRefusal) throw extensionRefusal;
     await assertRuntimePackagesSupported(runtime, spec);
     const resolved = await withAgentRunNetworkRequirement(spec, options);
-    const mode = resolveWorkspaceTransportMode(resolved, runtime.capabilities);
-    if (!runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
+    const mode = spec.workspace.mode === 'none' ? 'none' : resolveWorkspaceTransportMode(resolved, runtime.capabilities);
+    if (mode !== 'none' && !runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
         throw new Error(`Agent runtime "${runtime.kind}" cannot run the "${mode}" workspace transport for ${resolved.name}`);
     }
     // Workspace transport changes only the checkout and its git mounts. Runtimes
@@ -252,9 +252,14 @@ export async function runAgent(
             ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : options;
         const startedAt = Date.now();
-        if (mode === 'bind') {
+        if (mode !== 'clone') {
             assertAgentRuntimeSupports(runtime, runSpec);
-            return finalizeRunResult(runtime.kind, startedAt, await runtime.start(runSpec, runOptions).wait());
+            const handle = runtime.start(runSpec, runOptions);
+            try {
+                return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
+            } finally {
+                if (mode === 'none') await handle.release?.();
+            }
         }
         return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
             transport: await createWorkspaceTransport(mode),

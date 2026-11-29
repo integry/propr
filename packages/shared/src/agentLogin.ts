@@ -90,6 +90,8 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     // credential dir instead of a disposable copy, so the login is kept.
     command: ['pi', 'auth', 'login'],
     environment: {
+      // Remote login launches the CLI directly as node.
+      PI_CODING_AGENT_DIR: '/home/node/.pi/agent',
       PROPR_PI_LOGIN: '1',
       PROPR_PI_SOURCE_DIR: '/home/node/.pi/agent',
     },

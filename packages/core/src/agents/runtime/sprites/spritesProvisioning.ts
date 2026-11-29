@@ -36,6 +36,7 @@ async function complete(stream: AsyncIterable<StreamMessage>) {
 
 const setupFiles = ['sprites-agent-setup.sh', 'sprites-launcher.py', 'sprites-mcp-forward.sh', 'gh-wrapper.sh', 'extension-stdio-bridge.mjs',
     'claude-entrypoint.sh', 'codex-entrypoint.sh', 'antigravity-entrypoint.sh', 'opencode-entrypoint.sh', 'vibe-entrypoint.sh',
+    'pi-entrypoint.sh', 'pi-credentials.py', 'oauth_refresh_policy.py', 'privileged-post-task.sh', 'task-file-transfer.py', 'opencode-credentials.py',
     'opencode-run.sh', 'vibe-prompt-file-runner.py'];
 
 export class SpritePool {

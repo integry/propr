@@ -62,6 +62,8 @@ type Discoverer = Pick<Agent, 'discoverModels'>;
 export interface PiModelDiscoveryDependencies {
   loadAgents: () => Promise<AgentConfig[]>;
   createAgent: (config: AgentConfig) => Discoverer;
+  /** The selected runtime, including the worker's default when the agent has none. */
+  resolveRuntime?: (config: AgentConfig) => Promise<string>;
   /** The image the discovery runs on; an error means it cannot run yet. */
   resolveImage?: (config: AgentConfig) => Promise<{ image?: string; error?: string }>;
   /** A fingerprint of the agent's credential state; a change invalidates the cache. */
@@ -182,8 +184,9 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     if (!saved) return undefined;
     if (saved.type !== 'pi') throw new PiModelDiscoveryError('Model discovery is available for Pi agents only.', 400);
     // Match the image runs resolve: the bundle tag is shared by every agent.
-    const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents) };
-    const key = `${config.id}:${config.dockerImage}:${credentialState(config)}`;
+    const runtime = dependencies.resolveRuntime ? await dependencies.resolveRuntime(saved) : saved.runtime;
+    const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents), runtime };
+    const key = `${config.id}:${config.dockerImage}:${config.runtime ?? ''}:${config.cliVersionResolved ?? config.cliVersion ?? ''}:${credentialState(config)}`;
     const cached = cache.get(agentId);
     if (!options.refresh && cached && cached.key === key && cached.run.discoveredAt + ttlMs > now()) return toResult(config, cached.run, ttlMs, true);
     if (cached && cached.key !== key) cache.delete(agentId);

@@ -1,9 +1,7 @@
-import { execFile } from 'child_process';
-import fs from 'fs';
 import { describePiAuthStoreRefusal, interpretPiAuthCheckResult, parsePiAuthCheckResult } from '@propr/shared';
 import type { AgentConfig, AgentCredentialCheckResult } from '../../types.js';
-import { forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SOURCE_DIR, type PiDockerInvocation } from './piDockerArgsBuilder.js';
-import { createContainerExecutionId } from './containerExecutionId.js';
+import { runAgent } from '../../runtime/registry.js';
+import { buildPiProbeRunSpec, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
 
 /**
  * `docker run` arguments for `pi auth check --provider <p> --json --no-refresh`.
@@ -11,26 +9,15 @@ import { createContainerExecutionId } from './containerExecutionId.js';
  * the entrypoint's write-back has nothing to write. It reads local state only,
  * so it runs with no network and no workspace.
  */
-export function buildPiAuthCheckDockerArgs(params: { config: AgentConfig; configPath?: string; provider: string; taskId?: string }): PiDockerInvocation {
-    const { config, configPath, provider } = params;
+export function buildPiAuthCheckRunSpec(params: { config: AgentConfig; configPath?: string; provider: string; taskId?: string }): PiRunInvocation {
+    const { provider } = params;
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) throw new Error(`Invalid Pi provider "${provider}"`);
-    const secretEnv = forwardablePiEnvVars(config.envVars);
-    const configMountArgs = configPath && fs.existsSync(configPath) ? ['-v', `${configPath}:${PI_CONTAINER_SOURCE_DIR}:ro`] : [];
-    const containerName = `${(config.alias || 'pi').replace(/[^a-zA-Z0-9_.-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 64) || 'pi'}-auth-check-${createContainerExecutionId(params.taskId)}`;
-    return {
-        args: [
-            'run', '--pull=never', '--rm', '-i', '--name', containerName.slice(0, 128), '--security-opt', 'no-new-privileges', '--network', 'none', '--user', '0:0',
-            ...configMountArgs,
-            '-e', 'PROPR_AGENT_TYPE=pi',
-            '-e', `PROPR_PI_SOURCE_DIR=${PI_CONTAINER_SOURCE_DIR}`,
-            '-e', `PROPR_PI_RUNTIME_HOME=${PI_CONTAINER_RUNTIME_HOME}`,
-            ...Object.keys(secretEnv).flatMap(name => ['-e', name]),
-            config.dockerImage,
-            'pi', 'auth', 'check', '--provider', provider, '--json', '--no-refresh',
-        ],
-        secretEnv,
-        configEnv: {},
-    };
+    return buildPiProbeRunSpec(params, 'auth-check', ['pi', 'auth', 'check', '--provider', provider, '--json', '--no-refresh']);
+}
+
+export function buildPiAuthCheckDockerArgs(params: Parameters<typeof buildPiAuthCheckRunSpec>[0]): PiDockerInvocation & PiRunInvocation {
+    const invocation = buildPiAuthCheckRunSpec(params);
+    return { ...invocation, ...renderPiDockerInvocation(invocation) };
 }
 
 function describe(status: AgentCredentialCheckResult['status'], provider: string, reason?: string): string | undefined {
@@ -59,25 +46,28 @@ export function parsePiAuthCheckOutput(stdout: string, exitCode: number | null, 
 export interface PiAuthCheckCommandResult { stdout: string; stderr: string; exitCode: number | null }
 export type PiAuthCheckRunner = (args: string[], env: Record<string, string>, timeoutMs: number) => Promise<PiAuthCheckCommandResult>;
 
-/** Runs docker with the secrets in its client environment only, never in argv. */
-export const runDockerForPiAuthCheck: PiAuthCheckRunner = (args, env, timeoutMs) => new Promise((resolve, reject) => {
-    execFile('docker', args, { env: { ...process.env, ...env }, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (error && typeof code !== 'number') {
-            reject(new Error((error as { killed?: boolean }).killed ? 'pi auth check timed out' : String(stderr || error.message).trim()));
-            return;
-        }
-        resolve({ stdout: String(stdout), stderr: String(stderr), exitCode: error ? (code as number) : 0 });
+export type PiProbeOptions = { timeoutMs?: number; config?: AgentConfig; run?: PiAuthCheckRunner };
+
+export function runPiProbe(invocation: PiRunInvocation | PiDockerInvocation, { timeoutMs = 60_000, config, run }: PiProbeOptions): Promise<PiAuthCheckCommandResult> {
+    if (run) {
+        const { args, secretEnv } = 'spec' in invocation ? renderPiDockerInvocation(invocation) : invocation;
+        return run(args, secretEnv, timeoutMs);
+    }
+    if (!('spec' in invocation)) throw new Error('A Pi probe requires a run spec');
+    return runAgent(config, invocation.spec, {
+        timeout: timeoutMs,
+        extraEnvVars: invocation.secretEnv,
+        networkPolicyExempt: 'Pi local credential and model catalog probe (no network)',
     });
-});
+}
 
 /**
  * Runs the check. Without Pi's JSON result line the run is a docker or
  * entrypoint failure, reported with its stderr, whatever the exit code (an
  * entrypoint `set -e` failure exits 1, the same as "no credentials").
  */
-export async function runPiAuthCheck(invocation: PiDockerInvocation, provider: string, options: { timeoutMs?: number; run?: PiAuthCheckRunner } = {}): Promise<AgentCredentialCheckResult> {
-    const { stdout, stderr, exitCode } = await (options.run ?? runDockerForPiAuthCheck)(invocation.args, invocation.secretEnv, options.timeoutMs ?? 60_000);
+export async function runPiAuthCheck(invocation: PiRunInvocation | PiDockerInvocation, provider: string, options: PiProbeOptions = {}): Promise<AgentCredentialCheckResult> {
+    const { stdout, stderr, exitCode } = await runPiProbe(invocation, options);
     if (!parsePiAuthCheckResult(stdout)) {
         const detail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 500) || 'no output';
         throw new Error(`pi auth check could not run (exit code ${exitCode ?? 'none'}): ${detail}`);
