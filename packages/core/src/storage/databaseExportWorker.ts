@@ -100,7 +100,10 @@ const SQLite = require(d.sqliteModule);
       for (const row of copy.prepare('SELECT rowid, snapshot FROM extension_library_revisions').all()) update.run(JSON.stringify(publicExtensionProfile(JSON.parse(row.snapshot))), row.rowid);
     }
     if (copy.prepare("SELECT 1 FROM pragma_table_info('task_submissions') WHERE name='extension_authorization'").get()) copy.exec("UPDATE task_submissions SET extension_authorization = NULL");
-    if (copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_run_grants'").get()) copy.exec('DELETE FROM extension_run_grants');
+    // Run grants and one-use command authorizations belong to the live instance.
+    for (const table of ['extension_run_grants', 'plugin_command_write_grants']) {
+      if (copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) copy.exec('DELETE FROM ' + table);
+    }
     // OAuth connections, pending sign-ins, plugin connection secrets and plugin webhook installation keys (the unguessable
     // URL segment, stored in plaintext) are credential custody: erased, so a restore starts Not connected and a plugin's
     // webhook URLs get a new key on first use. The audit trails stay.

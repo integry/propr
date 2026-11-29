@@ -1,4 +1,4 @@
-import { PLUGIN_REPOSITORY_PATTERN, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
+import { formatModelName, PLUGIN_REPOSITORY_PATTERN, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
 import { eventName } from './eventSelection.js';
 
 /**
@@ -35,7 +35,7 @@ export const NOTIFICATION_SETTINGS = {
   events: 'events', reviewThreshold: 'reviewThreshold', proprUrl: 'proprUrl', repositoryDestinations: 'repositoryDestinations',
 } as const;
 /** The review threshold when neither the setting nor the review's own goal gives one. */
-export const DEFAULT_REVIEW_THRESHOLD = 80;
+export const DEFAULT_REVIEW_THRESHOLD = 8;
 
 export type NotificationTone = 'success' | 'failure' | 'warning' | 'info';
 export interface NotificationFact { label: string; value: string }
@@ -56,6 +56,10 @@ export interface Notification {
 /** A coded value (a state, a model or a category): short, without spaces. Anything else, prose included, is left out. */
 const CODE = /^[A-Za-z0-9._:/@+-]{1,64}$/;
 const code = (value: unknown): string | null => (typeof value === 'string' && CODE.test(value) ? value : null);
+const modelName = (value: unknown): string | null => {
+  const id = code(value);
+  return id === null ? null : formatModelName(id);
+};
 const integer = (value: unknown): number | null => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null);
 /** A finite number as given: scores and thresholds are compared unrounded. */
 const finite = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
@@ -65,7 +69,7 @@ const score = (value: unknown): number | null => { const number = finite(value);
 /**
  * A score and its threshold for display: to one decimal, or as many more (up
  * to six) as it takes for the shown numbers to compare as the actual ones do
- * (79.96 against 80 is shown as 79.96 and 80, not as 80 and 80).
+ * (7.996 against 8 is shown as 7.996 and 8).
  */
 function shownAgainst(value: number, threshold: number): [number, number] {
   const below = value < threshold;
@@ -97,7 +101,7 @@ export function selectedKinds(settings: PluginSettingValues): NotificationKind[]
 /** The threshold a scored review is compared with: the setting, else the review's goal, else `DEFAULT_REVIEW_THRESHOLD`. */
 export function reviewThreshold(settings: PluginSettingValues, event: Pick<RepositoryEvent, 'payload'>): number {
   const setting = settings[NOTIFICATION_SETTINGS.reviewThreshold];
-  if (typeof setting === 'number' && Number.isFinite(setting)) return setting;
+  if (typeof setting === 'number' && setting >= 1 && setting <= 10) return setting;
   return finite(event.payload.goal) ?? DEFAULT_REVIEW_THRESHOLD;
 }
 
@@ -166,7 +170,7 @@ function describe(kind: NotificationKind, event: RepositoryEvent, settings: Plug
       fact('Score', shownScore);
       fact('Threshold', threshold);
       fact('Review cycle', integer(p.cycle));
-      fact('Reviewer model', code(p.reviewerModel));
+      fact('Reviewer model', modelName(p.reviewerModel));
       return { tone: below ? 'warning' : 'success', title: `${subject} in ${repository} scored ${shownScore}, ${below ? 'below' : 'at or above'} ${threshold}`, facts };
     }
     case 'pull_request.ultrafix_ended': {
@@ -182,7 +186,7 @@ function describe(kind: NotificationKind, event: RepositoryEvent, settings: Plug
     case 'task.failed': {
       fact('Failure', code(p.failureCategory) ?? code(p.terminalReason));
       fact('Agent', code(p.agent));
-      fact('Model', code(p.model));
+      fact('Model', modelName(p.model));
       fact('Attempts', integer(p.attempts));
       const minutes = integer(p.durationMs);
       if (minutes !== null) fact('Duration', `${Math.max(1, Math.round(minutes / 60_000))} min`);

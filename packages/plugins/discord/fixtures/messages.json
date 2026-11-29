@@ -27,17 +27,17 @@
     },
     "embeds": [
       {
-        "title": "Pull request #12 in acme/api scored 72.5, below 90",
+        "title": "Pull request #12 in acme/api scored 7, below 9",
         "color": 16361509,
         "fields": [
           {
             "name": "Score",
-            "value": "72.5",
+            "value": "7",
             "inline": true
           },
           {
             "name": "Threshold",
-            "value": "90",
+            "value": "9",
             "inline": true
           },
           {
@@ -47,7 +47,7 @@
           },
           {
             "name": "Reviewer model",
-            "value": "claude-opus-5-5",
+            "value": "Pi Claude Opus 5.5",
             "inline": true
           }
         ],
@@ -63,27 +63,22 @@
     },
     "embeds": [
       {
-        "title": "Pull request #12 in acme/api scored 94, at or above 90",
+        "title": "Pull request #12 in acme/api scored 10, at or above 8",
         "color": 3046706,
         "fields": [
           {
             "name": "Score",
-            "value": "94",
+            "value": "10",
             "inline": true
           },
           {
             "name": "Threshold",
-            "value": "90",
-            "inline": true
-          },
-          {
-            "name": "Review cycle",
-            "value": "3",
+            "value": "8",
             "inline": true
           },
           {
             "name": "Reviewer model",
-            "value": "claude-opus-5-5",
+            "value": "GPT-5.6 Mini",
             "inline": true
           }
         ],
@@ -109,7 +104,7 @@
           },
           {
             "name": "Final score",
-            "value": "92",
+            "value": "9.2",
             "inline": true
           }
         ],
@@ -170,7 +165,7 @@
           },
           {
             "name": "Model",
-            "value": "claude-opus-5-5",
+            "value": "GPT-5.6 Mini",
             "inline": true
           },
           {

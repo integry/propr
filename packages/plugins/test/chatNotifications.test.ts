@@ -102,6 +102,12 @@ for (const id of IDS) {
     assert.deepEqual(events.items.enum, [...NOTIFICATION_KINDS]);
     assert.deepEqual(events.default, [...NOTIFICATION_KINDS]);
     assert.equal(manifest.settings.properties.repositoryDestinations.type, 'object');
+    for (const reviewThreshold of [1, 8.5, 10]) {
+      assert.equal(validatePluginSettings(manifest.settings, { reviewThreshold }).ok, true);
+    }
+    for (const reviewThreshold of [0, 10.1, 80]) {
+      assert.equal(validatePluginSettings(manifest.settings, { reviewThreshold }).ok, false);
+    }
   });
 
   test(`${id}: webhook URLs are accepted only on the vendor's documented webhook host and path`, () => {
@@ -149,6 +155,17 @@ for (const id of IDS) {
     // A journal event the plugins do not cover (task.completed) posts nothing, even if delivered.
     const unsubscribed = { ...CHAT_FIXTURE_EVENTS['task.failed'], type: 'completed' };
     assert.equal((await k.notify(eventInput(unsubscribed), k.ctx) as { skipped: string }).skipped, 'not_selected');
+  });
+
+  test(`${id}: a task failure renders a catalog name and preserves the model ID in the input`, async () => {
+    const k = await kit(id);
+    const model = 'pi-anthropic/claude-opus-5-5';
+    const failed = CHAT_FIXTURE_EVENTS['task.failed'];
+    const input = eventInput({ ...failed, payload: { ...failed.payload, model } });
+    await k.notify(input, k.ctx);
+    assert.match(k.requests[0].init.body!, /Pi Claude Opus 5\.5/);
+    assert.ok(!k.requests[0].init.body!.includes(model));
+    assert.equal(input.event.payload.model, model);
   });
 
   test(`${id}: per-repository destinations send a repository's events to its webhook, or nowhere`, async () => {
@@ -246,10 +263,10 @@ for (const id of IDS) {
       headIssue: SENTINEL, cycle: SENTINEL, finalScore: SENTINEL, nested: { secret: SENTINEL },
     };
     const secretUrls = PLUGINS[id].urls.map(url => url.replace(/[a-d]{12,}|tok-[a-d]+|sig-[a-d]+/, match => `${match}${SENTINEL}`));
-    const k = await kit(id, { reviewThreshold: 50 }, Object.fromEntries(DESTINATIONS.map((name, i) => [name, secretUrls[i]])));
+    const k = await kit(id, { reviewThreshold: 5 }, Object.fromEntries(DESTINATIONS.map((name, i) => [name, secretUrls[i]])));
     const results: unknown[] = [];
     for (const kind of NOTIFICATION_KINDS) {
-      const event = { ...CHAT_FIXTURE_EVENTS[kind], payload: kind.startsWith('review') ? { ...leaky, score: kind === 'review.below_threshold' ? 10 : 90 } : leaky, entityId: kind === 'task.failed' ? prose : CHAT_FIXTURE_EVENTS[kind].entityId };
+      const event = { ...CHAT_FIXTURE_EVENTS[kind], payload: kind.startsWith('review') ? { ...leaky, score: kind === 'review.below_threshold' ? 1 : 9 } : leaky, entityId: kind === 'task.failed' ? prose : CHAT_FIXTURE_EVENTS[kind].entityId };
       results.push(await k.notify(eventInput(event), k.ctx));
     }
     assert.equal(k.requests.length, NOTIFICATION_KINDS.length, 'every event was still posted');
@@ -265,30 +282,30 @@ for (const id of IDS) {
   });
 }
 
-test('the shared formatting compares a review with the threshold setting, else the review goal, else 80', () => {
+test('the shared formatting compares a review with the threshold setting, else the review goal, else 8', () => {
   const review = (score: number, goal: number | null): RepositoryEvent => ({ ...CHAT_FIXTURE_EVENTS['review.below_threshold'], payload: { score, goal } });
-  assert.equal(notificationKind({}, review(85, 90)), 'review.below_threshold');
-  assert.equal(notificationKind({}, review(90, 90)), 'review.at_or_above_threshold', 'at the threshold is at or above it');
-  assert.equal(notificationKind({ reviewThreshold: 85 }, review(85, 90)), 'review.at_or_above_threshold');
-  assert.equal(notificationKind({}, review(79, null)), 'review.below_threshold');
-  assert.equal(notificationKind({}, review(80, null)), 'review.at_or_above_threshold');
+  assert.equal(notificationKind({}, review(8.5, 9)), 'review.below_threshold');
+  assert.equal(notificationKind({}, review(9, 9)), 'review.at_or_above_threshold', 'at the threshold is at or above it');
+  assert.equal(notificationKind({ reviewThreshold: 8.5 }, review(8.5, 9)), 'review.at_or_above_threshold');
+  assert.equal(notificationKind({}, review(7.9, null)), 'review.below_threshold');
+  assert.equal(notificationKind({}, review(8, null)), 'review.at_or_above_threshold');
   assert.equal(notificationKind({}, { ...review(1, 1), payload: { score: 'high' } }), null, 'a review without a numeric score is not posted');
   // Fractional scores, thresholds and goals are compared unrounded; only the display is rounded, never across the threshold.
-  assert.equal(notificationKind({ reviewThreshold: 80 }, review(79.96, null)), 'review.below_threshold');
-  assert.equal(notificationKind({ reviewThreshold: 79.96 }, review(79.95, null)), 'review.below_threshold');
-  assert.equal(notificationKind({ reviewThreshold: 79.96 }, review(79.96, null)), 'review.at_or_above_threshold');
-  assert.equal(notificationKind({}, review(89.96, 90)), 'review.below_threshold', 'the review goal is compared unrounded too');
-  assert.equal(notificationKind({}, review(90.04, 90.05)), 'review.below_threshold');
-  assert.equal(notificationKind({}, review(90.05, 90.05)), 'review.at_or_above_threshold');
-  const below = { events: ['review.below_threshold'], reviewThreshold: 80 };
-  assert.equal(buildNotification(review(79.96, null), { events: ['review.at_or_above_threshold'], reviewThreshold: 80 }), null, 'no success notice for a score just below');
-  const nearMiss = buildNotification(review(79.96, null), below)!;
+  assert.equal(notificationKind({ reviewThreshold: 8 }, review(7.996, null)), 'review.below_threshold');
+  assert.equal(notificationKind({ reviewThreshold: 7.996 }, review(7.995, null)), 'review.below_threshold');
+  assert.equal(notificationKind({ reviewThreshold: 7.996 }, review(7.996, null)), 'review.at_or_above_threshold');
+  assert.equal(notificationKind({}, review(8.996, 9)), 'review.below_threshold', 'the review goal is compared unrounded too');
+  assert.equal(notificationKind({}, review(9.004, 9.005)), 'review.below_threshold');
+  assert.equal(notificationKind({}, review(9.005, 9.005)), 'review.at_or_above_threshold');
+  const below = { events: ['review.below_threshold'], reviewThreshold: 8 };
+  assert.equal(buildNotification(review(7.996, null), { events: ['review.at_or_above_threshold'], reviewThreshold: 8 }), null, 'no success notice for a score just below');
+  const nearMiss = buildNotification(review(7.996, null), below)!;
   assert.equal(nearMiss.tone, 'warning');
-  assert.match(nearMiss.title, /scored 79\.96, below 80$/);
-  assert.deepEqual(nearMiss.facts.filter(f => ['Score', 'Threshold'].includes(f.label)).map(f => f.value), ['79.96', '80']);
-  const nearGoal = buildNotification(review(89.96, 90), { events: ['review.below_threshold'] })!;
-  assert.match(nearGoal.title, /scored 89\.96, below 90$/);
-  assert.match(buildNotification(review(72.54, 90), { events: ['review.below_threshold'] })!.title, /scored 72\.5, below 90$/, 'away from the threshold one decimal is shown');
+  assert.match(nearMiss.title, /scored 7\.996, below 8$/);
+  assert.deepEqual(nearMiss.facts.filter(f => ['Score', 'Threshold'].includes(f.label)).map(f => f.value), ['7.996', '8']);
+  const nearGoal = buildNotification(review(8.996, 9), { events: ['review.below_threshold'] })!;
+  assert.match(nearGoal.title, /scored 8\.996, below 9$/);
+  assert.match(buildNotification(review(7.254, 9), { events: ['review.below_threshold'] })!.title, /scored 7\.3, below 9$/, 'away from the threshold one decimal is shown');
   // Without a ProPR address, or with an unacceptable one, messages carry only GitHub links.
   const task = CHAT_FIXTURE_EVENTS['task.failed'];
   const links = (proprUrl?: string) => buildNotification(task, { events: ['task.failed'], ...(proprUrl === undefined ? {} : { proprUrl }) })!.links.map(l => l.url);

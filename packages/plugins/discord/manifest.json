@@ -125,10 +125,10 @@
       },
       "reviewThreshold": {
         "type": "number",
-        "minimum": 0,
-        "maximum": 100,
+        "minimum": 1,
+        "maximum": 10,
         "label": "Review threshold",
-        "help": "Scores below this are 'below the threshold'. Leave empty to use the review's own goal (or 80 when it has none)."
+        "help": "Threshold on the 1–10 review scale. Leave empty to use the review's own goal, or 8 for an ordinary review."
       },
       "proprUrl": {
         "type": "string",

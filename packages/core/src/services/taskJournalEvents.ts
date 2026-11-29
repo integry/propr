@@ -149,12 +149,16 @@ export function buildTaskJournalEvent(transition: TaskJournalTransition, metadat
     if (!base) return null;
     let payload: TaskEventPayload | TaskTerminalEventPayload = base.payload;
     if (type === 'completed' || type === 'failed' || type === 'cancelled') {
+        const pullRequest = pullRequestOutcome(state, base.payload.kind, metadata);
+        const publishedPr = base.payload.kind === 'implementation' && pullRequest === 'opened'
+            ? positiveInteger(state.prResult?.prNumber) : null;
         payload = {
             ...base.payload,
+            prNumber: publishedPr ?? base.payload.prNumber,
             status: type,
             terminalReason: code(state.terminalReason),
             durationMs: runDurationMs(state),
-            pullRequest: pullRequestOutcome(state, base.payload.kind, metadata),
+            pullRequest,
             failureCategory: failureCategory(state, metadata),
         } satisfies TaskTerminalEventPayload;
     }
@@ -163,8 +167,8 @@ export function buildTaskJournalEvent(transition: TaskJournalTransition, metadat
         domain: 'task',
         type,
         entityId: state.taskId,
-        issueNumber: base.payload.issueNumber,
-        prNumber: base.payload.prNumber,
+        issueNumber: payload.issueNumber,
+        prNumber: payload.prNumber,
         payload: { ...payload },
         // Each transition writes a new version, so a republished transition appends nothing.
         dedupeKey: `task:${state.taskId}:${type}:v${state.version ?? 0}`,

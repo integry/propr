@@ -59,6 +59,12 @@ async function fixture(t: TestContext) {
   await database('instance_members').insert([{ github_user_id: '1', role: 'admin' }]);
   for (const migration of [identityMigration, grantMigration, libraryMigration, oauthMigration, pluginMigration, pluginStateMigration, journalMigration, deliveriesMigration, webhookKeysMigration, commandSettingsMigration]) await migration(database);
   const environment = { SYSTEM_TASK_SECRET: 'synthetic-plugin-custody', PROPR_EGRESS_SOCKET_DIR: path.join(root, 'egress'), PATH: process.env.PATH };
+  const previousEgressDir = process.env.PROPR_EGRESS_SOCKET_DIR;
+  process.env.PROPR_EGRESS_SOCKET_DIR = environment.PROPR_EGRESS_SOCKET_DIR;
+  resources.defer(() => {
+    if (previousEgressDir === undefined) delete process.env.PROPR_EGRESS_SOCKET_DIR;
+    else process.env.PROPR_EGRESS_SOCKET_DIR = previousEgressDir;
+  });
   const manifests = [notionManifest()];
   const plugins = new PluginStore(database, environment, async () => manifests, Date.now, new PluginContributions(new ExtensionLibraryStore(database, environment), officialPluginAssets));
   const library = plugins.library;

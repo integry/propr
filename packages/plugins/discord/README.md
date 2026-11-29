@@ -23,7 +23,7 @@ The full reference (events, message format, retries) is
    in **Settings** › **Repository destinations**, map `owner/repo` to
    `webhook-2`, `webhook-3`, `webhook-4` or `none`.
 5. In **Settings**, keep or narrow **Events to post**, set a **Review threshold**
-   (empty: the review's goal, or 80) and the **ProPR address** for task links.
+   from 1 to 10 (empty uses the review's goal, or 8) and the **ProPR address** for task links.
 6. **Enable** the plugin.
 
 ## Files

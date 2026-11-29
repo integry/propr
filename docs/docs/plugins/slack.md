@@ -216,8 +216,8 @@ it goes.
 | `epic_queue.completed` | An epic queue completes. |
 
 All nine are selected by default. The review threshold is the **Review
-threshold** setting; when it is empty, the review's own goal is used, or 80 when
-the review has none. A score equal to the threshold is "at or above".
+threshold** setting and uses the 1–10 review scale. Leave it empty to use
+the review's own goal, or 8 for an ordinary review. A score equal to the threshold is "at or above".
 
 Messages are short: one title line, a few facts and links to the pull
 request, the issue and, when **ProPR address** is set, the task in the ProPR UI.
@@ -315,7 +315,7 @@ expects an answer within three seconds
 | Setting | Description |
 | --- | --- |
 | **Events to post** (`events`) | The events above; all by default. |
-| **Review threshold** (`reviewThreshold`) | 0 to 100. Empty: the review's goal, or 80. |
+| **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
 | **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. In app mode only `none` applies. |
 | **Delivery mode** (`mode`) | `incoming-webhook` (default) or `app`. |

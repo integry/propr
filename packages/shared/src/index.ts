@@ -20,6 +20,8 @@ export {
   typeBadgeColors,
 } from './modelDefinitions.js';
 
+export { formatGeminiModelVariant, formatModelName, getModelDisplayName, humanizeModelId } from './modelDisplay.js';
+
 // Export event definitions for real-time updates
 export {
   TASK_UPDATE,

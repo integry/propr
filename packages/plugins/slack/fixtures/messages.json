@@ -30,13 +30,13 @@
     ]
   },
   "review.below_threshold": {
-    "text": "Pull request #12 in acme/api scored 72.5, below 90",
+    "text": "Pull request #12 in acme/api scored 7, below 9",
     "blocks": [
       {
         "type": "section",
         "text": {
           "type": "mrkdwn",
-          "text": ":warning: *Pull request #12 in acme/api scored 72.5, below 90*"
+          "text": ":warning: *Pull request #12 in acme/api scored 7, below 9*"
         }
       },
       {
@@ -44,11 +44,11 @@
         "fields": [
           {
             "type": "mrkdwn",
-            "text": "*Score*\n72.5"
+            "text": "*Score*\n7"
           },
           {
             "type": "mrkdwn",
-            "text": "*Threshold*\n90"
+            "text": "*Threshold*\n9"
           },
           {
             "type": "mrkdwn",
@@ -56,7 +56,7 @@
           },
           {
             "type": "mrkdwn",
-            "text": "*Reviewer model*\nclaude-opus-5-5"
+            "text": "*Reviewer model*\nPi Claude Opus 5.5"
           }
         ]
       },
@@ -72,13 +72,13 @@
     ]
   },
   "review.at_or_above_threshold": {
-    "text": "Pull request #12 in acme/api scored 94, at or above 90",
+    "text": "Pull request #12 in acme/api scored 10, at or above 8",
     "blocks": [
       {
         "type": "section",
         "text": {
           "type": "mrkdwn",
-          "text": ":white_check_mark: *Pull request #12 in acme/api scored 94, at or above 90*"
+          "text": ":white_check_mark: *Pull request #12 in acme/api scored 10, at or above 8*"
         }
       },
       {
@@ -86,19 +86,15 @@
         "fields": [
           {
             "type": "mrkdwn",
-            "text": "*Score*\n94"
+            "text": "*Score*\n10"
           },
           {
             "type": "mrkdwn",
-            "text": "*Threshold*\n90"
+            "text": "*Threshold*\n8"
           },
           {
             "type": "mrkdwn",
-            "text": "*Review cycle*\n3"
-          },
-          {
-            "type": "mrkdwn",
-            "text": "*Reviewer model*\nclaude-opus-5-5"
+            "text": "*Reviewer model*\nGPT-5.6 Mini"
           }
         ]
       },
@@ -132,7 +128,7 @@
           },
           {
             "type": "mrkdwn",
-            "text": "*Final score*\n92"
+            "text": "*Final score*\n9.2"
           }
         ]
       },
@@ -212,7 +208,7 @@
           },
           {
             "type": "mrkdwn",
-            "text": "*Model*\nclaude-opus-5-5"
+            "text": "*Model*\nGPT-5.6 Mini"
           },
           {
             "type": "mrkdwn",

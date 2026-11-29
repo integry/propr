@@ -377,7 +377,7 @@ and change labels, and nothing else: no connection, no outbound host.
   "settings": {
     "type": "object",
     "properties": {
-      "threshold": { "type": "number", "label": "Threshold", "help": "Scores below this get the label.", "minimum": 0, "maximum": 100, "integer": true, "default": 80 },
+      "threshold": { "type": "number", "label": "Threshold", "help": "Scores below this get the label.", "minimum": 1, "maximum": 10, "integer": true, "default": 8 },
       "label": { "type": "string", "label": "Label", "default": "needs-attention", "maxLength": 50 }
     },
     "required": []
@@ -396,7 +396,7 @@ import { definePluginHandler, type PluginEventInput, type ReviewScoredEventPaylo
 export const onReviewScored = definePluginHandler<PluginEventInput, { labelled: boolean }>(async ({ event }, ctx) => {
   if (event.prNumber === null) return { labelled: false };
   const { score } = event.payload as unknown as ReviewScoredEventPayload;
-  const threshold = typeof ctx.settings.threshold === 'number' ? ctx.settings.threshold : 80;
+  const threshold = typeof ctx.settings.threshold === 'number' ? ctx.settings.threshold : 8;
   const label = typeof ctx.settings.label === 'string' && ctx.settings.label ? ctx.settings.label : 'needs-attention';
   // Adding or removing a label twice changes nothing, so a repeated delivery is harmless.
   if (score < threshold) await ctx.propr.addLabel(event.repository, event.prNumber, label);

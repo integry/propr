@@ -6,6 +6,9 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import knex from 'knex';
+import { up as createCommandSettings } from '../src/db/migrations/20261116120000_plugin_command_settings.js';
+import { createPluginCommandWriteGrant } from '../src/plugins/pluginCommandSettings.js';
 import { configuredExportSecrets, DatabaseExportLockError, DatabaseExports } from '../src/storage/databaseExport.js';
 import { isExportSecretName } from '../src/storage/databaseExportWorker.js';
 import { recoverExpiredExportLocks } from '../src/storage/databaseExportLease.js';
@@ -80,6 +83,17 @@ async function settled(exports: DatabaseExports, id: string, authority = allow) 
 
 test('real WAL writer: coherent restorable customer database, integrity, metadata and DB-only privacy', async t => {
   const f = await fixture(t);
+  const grants = knex({ client: 'better-sqlite3', connection: { filename: f.source }, useNullAsDefault: true });
+  let grantId: string;
+  try {
+    await createCommandSettings(grants);
+    grantId = await createPluginCommandWriteGrant(grants, {
+      pluginId: 'example-pack', command: 'deploy', repository: 'acme/app', number: 42, actor: '1', servers: ['example-write'],
+    });
+  } finally { await grants.destroy(); }
+  const readSourceGrant = () => f.db.prepare('SELECT * FROM plugin_command_write_grants WHERE id = ?').get(grantId);
+  const sourceGrant = readSourceGrant();
+  assert.equal(sourceGrant.consumed_at, null);
   // Public/path configuration may legitimately occur in customer records.
   for (const [name, value] of Object.entries({ WEB_PUSH_VAPID_PUBLIC_KEY: 'encrypted-customer-canary', HOST_GH_PRIVATE_KEY: 'customer content survives' })) {
     const previous = process.env[name]; process.env[name] = value;
@@ -122,6 +136,8 @@ test('real WAL writer: coherent restorable customer database, integrity, metadat
       assert.equal(JSON.parse(db.prepare('SELECT descriptor FROM extension_skill_bundles').get().descriptor).digest, 'immutable-skill-digest');
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM extension_run_grants').get().n, 0);
       assert.equal(data.includes(Buffer.from('previous-execution-lease-canary')), false);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM plugin_command_write_grants').get().n, 0);
+      assert.equal(data.includes(Buffer.from(grantId)), false);
       // OAuth token custody and pending sign-ins are erased; the audit trail is kept.
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM extension_oauth_connections').get().n, 0);
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM extension_oauth_pending').get().n, 0);
@@ -139,6 +155,8 @@ test('real WAL writer: coherent restorable customer database, integrity, metadat
       assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM system_configs WHERE key='agents'").get().value), [{ id: 'agent', alias: 'My agent' }]);
       db.prepare('INSERT INTO customer(body) VALUES(?)').run('restored write');
     } finally { db.close(); }
+    assert.deepEqual(readSourceGrant(), sourceGrant);
+    assert.equal(f.db.prepare('SELECT token_hash FROM extension_run_grants').get().token_hash, 'previous-execution-lease-canary');
     await assert.rejects(f.exports.redeem('instance', f.exports.generation, job.operationId, 'admin', allow));
   } finally { await download.file.close(); await download.dispose(); }
 });

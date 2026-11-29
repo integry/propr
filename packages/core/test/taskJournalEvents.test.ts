@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
+import { syncBack as syncLinear } from '../../plugins/linear/handlers.js';
+import { syncBack as syncJira } from '../../plugins/jira/handlers.js';
+import { syncBack as syncSentry } from '../../plugins/sentry/handlers.js';
+import { createTestPluginContext } from '../../plugins/testing/index.js';
+import { readProgress, ticketKey } from '../../plugins/_shared/trackerRecords.js';
 import { up as createJournal } from '../src/db/migrations/20261112160000_create_repository_events.js';
 import { up as addTaskDomain } from '../src/db/migrations/20261114120000_add_task_repository_event_domain.js';
 
@@ -87,11 +92,39 @@ test('an implementation task journals queued, started and completed in order wit
   assert.deepEqual(events[0], { type: 'queued', entityId: 'issue-42', issueNumber: 42, prNumber: null, payload: base });
   assert.deepEqual(events[1].payload, base);
   const { durationMs, ...terminal } = events[2].payload;
-  assert.deepEqual(terminal, { ...base, status: 'completed', terminalReason: null, pullRequest: 'opened', failureCategory: null });
+  assert.equal(events[2].issueNumber, 42);
+  assert.equal(events[2].prNumber, 77);
+  assert.deepEqual(terminal, { ...base, prNumber: 77, status: 'completed', terminalReason: null, pullRequest: 'opened', failureCategory: null });
   assert.equal(typeof durationMs, 'number');
   assert.ok((durationMs as number) >= 0);
   // Task state already has its own realtime event; the journal publishes no second one.
   assert.equal(activity.length, 0);
+});
+
+test('trackers link the published pull request from the persisted task completion', async () => {
+  await runToProcessing('issue-42', issueRef());
+  await manager.markTaskCompleted('issue-42', { prCreated: true, prNumber: 77 });
+  const events = await listRepositoryEvents(database, { repository, domains: ['task'] });
+  const event = events.find(entry => entry.type === 'completed');
+  assert.ok(event);
+  const input = { kind: 'event', event, attempt: 1, deliveryId: 'task-completed-42' } as const;
+
+  for (const [id, syncBack] of [['linear', syncLinear], ['jira', syncJira], ['sentry', syncSentry]] as const) {
+    const ticketId = 'ticket-42';
+    const k = createTestPluginContext({
+      pluginId: id,
+      settings: { syncEvents: id === 'linear' ? ['pull_request.opened'] : [] },
+      state: { [ticketKey(ticketId)]: [{ t: ticketId, k: 'ENG-42', r: repository, n: 42, s: 'created', at: Date.now() }] },
+    });
+    k.respond('https://api.linear.app/graphql', { json: { data: { commentCreate: { success: true } } } });
+    const result = await syncBack(input, k.ctx);
+    assert.deepEqual((await readProgress(k.ctx, ticketId)).p, [77], id);
+    assert.equal(result.skipped, id === 'linear' ? null : 'switched_off', id);
+    if (id === 'linear') {
+      assert.equal(result.ticket, 'ENG-42');
+      assert.equal(result.commented, true);
+    }
+  }
 });
 
 test('a pull request follow-up journals queued, started and completed, and reports the pull request as updated', async () => {

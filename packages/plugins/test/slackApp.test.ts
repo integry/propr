@@ -339,14 +339,14 @@ test('no message contains code, logs, prompt text, tool output or credentials (s
     token: `xoxb-${SENTINEL}`, reason: prose, blockedReason: prose, terminalReason: prose, failureCategory: prose, model: prose, agent: prose, kind: prose,
     reviewerModel: prose, source: prose, outcome: prose, baseRef: prose, taskId: prose, nested: { secret: SENTINEL },
   };
-  const k = await kit({ ...APP_SETTINGS, reviewThreshold: 50 });
+  const k = await kit({ ...APP_SETTINGS, reviewThreshold: 5 });
   const results: unknown[] = [];
   // A mention whose request is the sentinel: it goes into the issue, never into a Slack message, a log line or a result.
   const body = EVENTS.requests.mention.body.replace('Fix the redirect after login', `Fix ${SENTINEL} <https://x.example.com|${SENTINEL}>`);
   results.push(await k.onSlackEvent({ ...webhookInput('mention'), body }, k.ctx));
   assert.ok(String((k.issues()[0].args[1] as { body: string }).body).includes(SENTINEL), 'the request is the issue body');
   for (const kind of NOTIFICATION_KINDS) {
-    const event = { ...CHAT_FIXTURE_EVENTS[kind], issueNumber: 101, payload: kind.startsWith('review') ? { ...leaky, score: kind === 'review.below_threshold' ? 10 : 90 } : leaky, entityId: kind === 'task.failed' ? prose : CHAT_FIXTURE_EVENTS[kind].entityId };
+    const event = { ...CHAT_FIXTURE_EVENTS[kind], issueNumber: 101, payload: kind.startsWith('review') ? { ...leaky, score: kind === 'review.below_threshold' ? 1 : 9 } : leaky, entityId: kind === 'task.failed' ? prose : CHAT_FIXTURE_EVENTS[kind].entityId };
     results.push(await k.notify(eventInput(event), k.ctx));
   }
   assert.equal(k.posted().length, NOTIFICATION_KINDS.length + 1, 'the reply and every event were posted');
