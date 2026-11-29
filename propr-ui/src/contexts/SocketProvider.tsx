@@ -12,6 +12,7 @@ import {
 } from '../api/apiClient';
 import { navigateToBrowserLogin } from '../api/browserLoginNavigation';
 import { isDesktopRuntime } from '../config/runtimeMode';
+import { reportGitHubTokenRefreshError } from '../api/githubTokenRefresh';
 import {
   reportPackagedAcceptanceRendererLifecycle,
   reportPackagedAcceptanceSocketConnectInvocation,
@@ -185,12 +186,14 @@ export const SocketProvider: React.FC<SocketProviderProps> = ({
       console.error('[SocketContext] Connection error:', error.message);
       const data = (error as Error & { data?: SocketAuthenticationErrorData }).data;
       if (routeBrowserReauth(data)) return;
+      if (reportGitHubTokenRefreshError(data?.code)) return;
       handleAuthenticationCode(data?.code);
     };
 
     const authenticationError = (value: SocketAuthenticationErrorData | undefined) => {
       if (!isCurrentScope()) return;
       if (routeBrowserReauth(value)) return;
+      if (reportGitHubTokenRefreshError(value?.code)) return;
       if (isDesktopRuntime()) {
         handleAuthenticationCode(value?.code, true);
       } else {

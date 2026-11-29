@@ -13,6 +13,7 @@ import { DemoModeProvider } from './contexts/DemoModeProvider'
 import DemoModeBanner from './components/DemoModeBanner'
 import './App.css'
 import { checkProprApiCompatibility, ProprCompatibilityCheckError } from './api/compatibility'
+import { logout } from './api/proprApi'
 import {
   hostedUiConnectionIssue,
   getRuntimeApiBaseUrlState,
@@ -65,6 +66,43 @@ const LoadingSpinner: React.FC = () => (
     <div className="h-12 w-12 animate-spin rounded-full border-4 border-gray-200 border-t-blue-600" />
   </div>
 );
+
+const GitHubRenewalNotice: React.FC<{
+  retry: () => Promise<void>;
+  retrying: boolean;
+}> = ({ retry, retrying }) => {
+  useDocumentTitle('GitHub sign-in unavailable');
+  return (
+    <main className={`flex ${appViewportHeight()} w-full overflow-y-auto bg-slate-50 px-4 py-6`}>
+      <section aria-labelledby="github-renewal-title" className="m-auto w-full max-w-lg rounded-lg border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <img src={publicAssetUrl('/media/logo-and-name.png')} alt="ProPR" className="mb-5 h-8 w-auto" />
+        <h1 id="github-renewal-title" className="text-xl font-semibold text-slate-950">
+          GitHub sign-in can’t be renewed right now
+        </h1>
+        <p className="mt-2 text-sm leading-6 text-slate-600">
+          You’re still signed in. Try again in a moment, or sign out to sign in again.
+        </p>
+        <div className="mt-5 flex flex-wrap gap-3">
+          <button
+            type="button"
+            disabled={retrying}
+            onClick={() => { void retry().catch(() => undefined); }}
+            className="min-h-11 rounded-md bg-primary-600 px-4 text-sm font-medium text-white hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2 disabled:opacity-60"
+          >
+            {retrying ? 'Retrying…' : 'Retry'}
+          </button>
+          <button
+            type="button"
+            onClick={() => { void logout(); }}
+            className="min-h-11 rounded-md border border-slate-300 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2"
+          >
+            Sign out
+          </button>
+        </div>
+      </section>
+    </main>
+  );
+};
 
 const CompatibilityBlocked: React.FC<{ title: string; message: string }> = ({ title, message }) => (
   <div className="flex min-h-screen items-center justify-center bg-gray-50 px-4">
@@ -160,6 +198,8 @@ const AppContent: React.FC = () => {
     currentUserAbsent,
     currentUserLoading,
     isInitialLoading,
+    githubRenewalUnavailable,
+    currentUserRefreshing,
     refreshCurrentUser,
   } = useCurrentUserBootstrap({ isDemoMode, socketConnected });
 
@@ -169,7 +209,9 @@ const AppContent: React.FC = () => {
 
   // Keep the provider mounted for lifecycle attribution, but do not construct a
   // socket until the active desktop scope has an authenticated REST user.
-  const content = isDemoModeLoading || isInitialLoading ? <LoadingSpinner /> : (
+  const content = githubRenewalUnavailable ? (
+    <GitHubRenewalNotice retry={refreshCurrentUser} retrying={currentUserRefreshing} />
+  ) : isDemoModeLoading || isInitialLoading ? <LoadingSpinner /> : (
       <ToastProvider>
         <AppViewport banner={<DemoModeBanner />} offset={isDemoMode}>
             <AuthProvider user={currentUser} refreshUser={refreshCurrentUser}>
@@ -187,73 +229,24 @@ const AppContent: React.FC = () => {
                     <Route path="/login" element={<LoginPage />} />
                     <Route path="/desktop/pairing" element={<DesktopPairingPage />} />
                     <Route path="/revert" element={<RevertPage />} />
-                    <Route
-                      path="/"
-                      element={
-                        <Layout>
-                          <Dashboard />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/" element={<Layout><Dashboard /></Layout>} />
                     <Route path="/inbox" element={<Layout><InboxPage /></Layout>} />
                     <Route path="/analytics" element={<Layout><AnalyticsPage /></Layout>} />
                     {/* One route for the list and a selected repository
                         (`/repositories/<owner>/<repo>`), so selecting one keeps
                         the page mounted. */}
-                    <Route
-                      path="/repositories/*"
-                      element={
-                        <Layout>
-                          <RepositoriesPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/tasks"
-                      element={
-                        <Layout>
-                          <TasksPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/repositories/*" element={<Layout><RepositoriesPage /></Layout>} />
+                    <Route path="/tasks" element={<Layout><TasksPage /></Layout>} />
                     <Route path="/tasks/new" element={<Layout><TasksPage /><NewTaskPage /></Layout>} />
-                    <Route
-                      path="/tasks/:taskId"
-                      element={
-                        <Layout>
-                          <TasksPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/tasks/:taskId" element={<Layout><TasksPage /></Layout>} />
                     <Route path="/goals/:goalId?" element={<Layout><GoalsPage /></Layout>} />
                     <Route path="/automations/:definitionId?" element={<Layout><AgentsPage /></Layout>} />
                     <Route path="/automations/new" element={<Layout><AgentsPage isNew /></Layout>} />
                     <Route path="/automations/:definitionId/runs/:runId?" element={<Layout><AgentsPage section="runs" /></Layout>} />
                     <Route path="/agents/*" element={<LegacyAgentsRedirect />} />
-                    <Route
-                      path="/studio/new"
-                      element={
-                        <Layout>
-                          <PlanStudioPage isNew />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/studio/:draftId"
-                      element={
-                        <Layout>
-                          <PlanStudioPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/plans"
-                      element={
-                        <Layout>
-                          <PlansPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/studio/new" element={<Layout><PlanStudioPage isNew /></Layout>} />
+                    <Route path="/studio/:draftId" element={<Layout><PlanStudioPage /></Layout>} />
+                    <Route path="/plans" element={<Layout><PlansPage /></Layout>} />
                     <Route
                       path="/ai-agents"
                       element={
@@ -264,14 +257,7 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="/settings"
-                      element={
-                        <Layout>
-                          <SettingsPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/settings" element={<Layout><SettingsPage /></Layout>} />
                     <Route
                       path="/admin/members"
                       element={
@@ -282,22 +268,8 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="/summaries/:owner/:repo"
-                      element={
-                        <Layout>
-                          <SummaryBrowserPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/llm-logs"
-                      element={
-                        <Layout>
-                          <LlmLogsPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/summaries/:owner/:repo" element={<Layout><SummaryBrowserPage /></Layout>} />
+                    <Route path="/llm-logs" element={<Layout><LlmLogsPage /></Layout>} />
                     <Route
                       path="/mcp-logs"
                       element={
@@ -308,14 +280,7 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="*"
-                      element={
-                        <Layout>
-                          <NotFoundRouteContent />
-                        </Layout>
-                      }
-                    />
+                    <Route path="*" element={<Layout><NotFoundRouteContent /></Layout>} />
                       </Routes>
                     </Suspense>
                   </RouteChunkErrorBoundary>
@@ -335,14 +300,15 @@ const AppContent: React.FC = () => {
     currentUserLoading,
     currentUserAbsent,
   };
+  const socketDisabled = githubRenewalUnavailable || Object.values(disableReasons).some(Boolean);
   return (
     <SocketProvider
       onConnectionChange={setSocketConnected}
       onAuthenticationError={refreshCurrentUser}
-      disabled={Object.values(disableReasons).some(Boolean)}
+      disabled={socketDisabled}
       disableReasons={disableReasons}
     >
-      <SocketBootstrap disabled={Object.values(disableReasons).some(Boolean)}
+      <SocketBootstrap disabled={socketDisabled}
         identity={currentUser?.id ?? 'anonymous'} fallback={<LoadingSpinner />}>
         {content}
       </SocketBootstrap>

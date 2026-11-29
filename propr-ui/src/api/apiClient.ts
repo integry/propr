@@ -5,6 +5,7 @@ import { getRuntimeApiBaseUrlState } from '../config/runtimeConfig';
 import { isDesktopRuntime } from '../config/runtimeMode';
 import { DESKTOP_ACCESS_INVALID_EVENT, DESKTOP_GITHUB_AUTHORIZATION_REQUIRED_EVENT, GITHUB_REAUTH_REASON_MESSAGES, knownGitHubReauthReason } from '../desktop/types';
 import { navigateToBrowserLogin } from './browserLoginNavigation';
+import { reportGitHubTokenRefreshError } from './githubTokenRefresh';
 import { demoModeUnavailableResponse } from './demoModeRequestGate';
 
 export interface DesktopConnectionScope {
@@ -246,16 +247,6 @@ export const isDemoModeReadOnlyError = (error: unknown): error is DemoModeReadOn
     && (error as { code?: unknown }).code === DEMO_MODE_READ_ONLY_CODE
   );
 
-const shouldRetryAfterTokenRefresh = async (response: Response): Promise<boolean> => {
-  if (response.status !== 401) return false;
-  try {
-    const data = await response.clone().json() as { code?: string };
-    return data.code === TOKEN_REFRESHED_CODE;
-  } catch {
-    return false;
-  }
-};
-
 const parseApiErrorBody = async (response: Response): Promise<ApiErrorBody | null> => {
   try {
     return await response.clone().json() as ApiErrorBody;
@@ -263,6 +254,9 @@ const parseApiErrorBody = async (response: Response): Promise<ApiErrorBody | nul
     return null;
   }
 };
+
+const shouldRetryAfterTokenRefresh = async (response: Response): Promise<boolean> =>
+  response.status === 401 && (await parseApiErrorBody(response))?.code === TOKEN_REFRESHED_CODE;
 
 const getApiErrorMessage = (data: ApiErrorBody | null): string | undefined =>
   data?.message || data?.error;
@@ -293,8 +287,7 @@ export const handleDesktopAccessCode = async (
     window.dispatchEvent(new Event(INSTANCE_AUTHORIZATION_CHANGED_EVENT));
     return 'authorization-changed';
   }
-  if (!scope) return 'retryable';
-  if (DEFINITIVE_INSTANCE_TOKEN_CODES.has(code)) {
+  if (scope && DEFINITIVE_INSTANCE_TOKEN_CODES.has(code)) {
     const result = await scope.bridge.connection.invalidate({
       profileId: scope.profileId,
       transportScope: scope.transportScope,
@@ -310,7 +303,6 @@ export const handleDesktopAccessCode = async (
       }));
       return 'invalidated';
     }
-    return 'retryable';
   }
   return 'retryable';
 };
@@ -412,12 +404,18 @@ export const apiFetch = async (
     }
     return response;
   };
-  const response = guardResponse(await requestClient.fetch(input, requestInit));
+  let response = guardResponse(await requestClient.fetch(input, requestInit));
   const retry = isReplayableApiRequest(input, init, options)
     && await shouldRetryAfterTokenRefresh(response);
   checkCurrent();
-  if (retry && isCurrentDesktopScope(requestScope)) return guardResponse(await requestClient.fetch(input, requestInit));
-  checkCurrent();
+  if (retry && isCurrentDesktopScope(requestScope)) {
+    response = guardResponse(await requestClient.fetch(input, requestInit));
+  }
+  if (response.status === 503) {
+    const data = await parseApiErrorBody(response);
+    checkCurrent();
+    reportGitHubTokenRefreshError(data?.code);
+  }
   return response;
 };
 
