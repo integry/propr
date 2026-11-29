@@ -1,4 +1,3 @@
-import { loadAiPrimaryTag } from '../config/configManager.js';
 import logger from './logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 
@@ -205,7 +204,12 @@ async function handleIssueFailure(
     try {
         const octokit = await getAuthenticatedOctokit();
 
-        const triggeringLabel = issueRef.triggeringLabel ?? await loadAiPrimaryTag();
+        let triggeringLabel = issueRef.triggeringLabel;
+        if (triggeringLabel == null) {
+            // Load config only when a GitHub issue needs the default label.
+            const { loadAiPrimaryTag } = await import('../config/configManager.js');
+            triggeringLabel = await loadAiPrimaryTag();
+        }
         const processingTag = `${triggeringLabel}-processing`;
         const failureLabel = generateFailureLabel(triggeringLabel, errorCategory);
 
