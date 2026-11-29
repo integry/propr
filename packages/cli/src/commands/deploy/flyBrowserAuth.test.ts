@@ -46,6 +46,12 @@ test("an operator relay needs its own App's client ID for device sign-in", () =>
   assert.equal(prepare({}, { ...custom, PROPR_GH_DEVICE_CLIENT_ID: "Iv23custom" }).browserAuth, "device");
 });
 
+test("a relay URL must meet the API's hosted-relay rules to use the default device client ID", () => {
+  const url = "https://webhook.propr.dev/v1?custom=1";
+  assert.throws(() => prepare({}, { PROPR_GH_RELAY_TOKEN: "existing", PROPR_GH_RELAY_URL: url }), /PROPR_GH_DEVICE_CLIENT_ID/);
+  assert.throws(() => prepare({ relayUrl: url }, {}), /PROPR_GH_DEVICE_CLIENT_ID/);
+});
+
 test("a deploy with no relay token, tunnel or OAuth client is refused before provisioning", () => {
   // Not logged in, so no relay token can be enrolled.
   for (const flags of [{}, { dryRun: true }]) {

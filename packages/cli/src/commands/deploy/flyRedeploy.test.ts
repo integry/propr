@@ -125,7 +125,7 @@ test("a run without GitHub credentials leaves the earlier relay enrollment in ch
   assert.deepEqual(authModes(second), ["relay", "relay"]);
 });
 
-test("a device sign-in redeploy reuses the relay credentials listed only on Fly", async () => {
+test("a device sign-in redeploy reuses the Fly relay token with an explicit hosted URL", async () => {
   const app = flyApp();
   const flags = { agentRuntime: "sprites", legacyDocker: false };
   await deploy(app, flags, {}, "gh");
@@ -143,18 +143,54 @@ test("a device sign-in redeploy reuses the relay credentials listed only on Fly"
   const setSecrets = app.target.setSecrets;
   app.target.setSecrets = async (name, values) => {
     assert.equal(Object.hasOwn(values, "PROPR_GH_RELAY_TOKEN"), false);
-    assert.equal(Object.hasOwn(values, "PROPR_GH_RELAY_URL"), false);
     await setSecrets(name, values);
   };
 
   for (const githubToken of [undefined, "gh"]) {
-    const env = await deploy(app, flags, {}, githubToken, unexpectedEnrollment);
+    const env = await deploy(app, flags, { PROPR_GH_RELAY_URL: DEFAULT_PROPR_GH_RELAY_URL }, githubToken, unexpectedEnrollment);
     // machineEnv only contains secrets explicitly mapped into the app container.
     assert.equal(env.PROPR_GH_RELAY_TOKEN, "shared-relay-token");
     assert.equal(env.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
     assert.deepEqual(authModes(env), ["relay", "relay"]);
   }
   assert.equal(secretListings, 2, "each redeploy reuses a single secret-name listing");
+});
+
+test("removing Connect from a deployment with a retained custom relay requires a device client ID", async () => {
+  const app = flyApp();
+  const customUrl = "https://relay.example.com/v1";
+  const first = await deploy(app, { ...TUNNEL_FLAGS, relayUrl: customUrl }, {}, "gh");
+  assert.equal(first.PROPR_WEB_AUTH_MODE, "connect");
+  assert.equal(first.PROPR_GH_RELAY_URL, customUrl);
+  assert.equal(first.PROPR_GH_DEVICE_CLIENT_ID, undefined);
+
+  const connected = await deploy(app, TUNNEL_FLAGS, {});
+  assert.equal(connected.PROPR_WEB_AUTH_MODE, "connect");
+  assert.equal(connected.PROPR_GH_RELAY_URL, customUrl);
+
+  const originalEnsureApp = app.target.ensureApp;
+  app.target.ensureApp = async () => assert.fail("unsafe redeploy reached app provisioning");
+  const invalidConfigs: Array<Record<string, string>> = [
+    {},
+    { PROPR_GH_RELAY_TOKEN: "local-token" },
+    { PROPR_GH_DEVICE_CLIENT_ID: "changeme" },
+  ];
+  for (const envFile of invalidConfigs) {
+    await assert.rejects(deploy(app, {}, envFile), /cannot verify.*PROPR_GH_RELAY_URL.*PROPR_GH_DEVICE_CLIENT_ID/s);
+  }
+  for (const key of ["PROPR_GH_RELAY_URL", "PROPR_GH_RELAY_TOKEN"]) {
+    await assert.rejects(
+      deploy(app, {}, { [key]: " ", PROPR_GH_DEVICE_CLIENT_ID: "Iv23custom" }),
+      /cannot use device sign-in/,
+    );
+  }
+
+  app.target.ensureApp = originalEnsureApp;
+  const device = await deploy(app, {}, { PROPR_GH_DEVICE_CLIENT_ID: "Iv23custom" });
+  assert.equal(device.PROPR_WEB_AUTH_MODE, undefined);
+  assert.equal(device.PROPR_GH_RELAY_URL, customUrl);
+  assert.equal(device.PROPR_GH_RELAY_TOKEN, first.PROPR_GH_RELAY_TOKEN);
+  assert.equal(device.PROPR_GH_DEVICE_CLIENT_ID, "Iv23custom");
 });
 
 test("--relay rotates the Fly-only token and identifies the previous enrollment for revocation", async () => {
