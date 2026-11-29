@@ -332,19 +332,31 @@ export function prepareFlyDeploy(
 
 /**
  * The secrets a dry run reports, and the intake it selects: the relay auth
- * mode and URL a real run adds (no enrollment, so no network call), then the
- * intake check on the result, as a real run sequences them. Fly is not asked
- * for the secrets an earlier deploy left, so only this run's count. An
- * enrollment's token is unknown here, so its intake is not checked.
+ * mode and URL a real run adds, then the intake check on the result. Existing
+ * secrets count by name only. An enrollment's token is unknown here, so its
+ * intake is not checked.
  */
 export function planFlyDryRunSecrets(
-  prepared: Pick<PreparedFlyDeploy, "secrets" | "relayPlan">,
+  prepared: Pick<PreparedFlyDeploy, "secrets" | "relayPlan" | "existingSecretNames">,
   generatedSecrets: Record<string, string>,
 ): { secrets: Record<string, string>; intake?: ReturnType<typeof selectFlyIntakeMode> } {
   const relay = plannedFlyRelaySecrets(prepared.relayPlan, prepared.secrets);
   const secrets = { ...prepared.secrets, ...relay };
-  const intake = relay ? selectFlyIntakeMode(secrets, new Set()) : undefined;
-  return { secrets: { ...secrets, ...intake?.secrets, ...generatedSecrets }, intake };
+  const existing = prepared.existingSecretNames ?? new Set<string>();
+  const intake = relay ? selectFlyIntakeMode(secrets, existing) : undefined;
+  Object.assign(secrets, intake?.secrets);
+  for (const [name, value] of Object.entries(generatedSecrets)) {
+    if (!existing.has(name) && !(name in secrets)) secrets[name] = value;
+  }
+  return { secrets, intake };
+}
+
+async function readFlyDryRunSecretNames(options: DeployFlyOptions, outDir: string): Promise<ReadonlySet<string> | undefined> {
+  try {
+    return (await readExistingFlySecretNames(selectTarget(options, outDir), options.app)) ?? new Set();
+  } catch {
+    console.log("Dry run: existing Fly secret names could not be checked. Using local configuration only.");
+  }
 }
 
 export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
@@ -356,7 +368,9 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   const githubToken = process.env.GH_TOKEN || configManager.getGithubToken();
   const outDir = resolve(options.out ?? "propr-fly");
   const target = options.dryRun ? undefined : selectTarget(options, outDir);
-  const existingSecretNames = target ? await readExistingFlySecretNames(target, options.app) : undefined;
+  const existingSecretNames = target
+    ? await readExistingFlySecretNames(target, options.app)
+    : await readFlyDryRunSecretNames(options, outDir);
   const prepared = prepareFlyDeploy(options, manifest.images, {
     PROPR_ADMIN_USERS: process.env.PROPR_ADMIN_USERS ?? "",
     // Uploaded instead of a generated one; the stack .env still wins.
@@ -369,9 +383,13 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   if (!target) {
     const { secrets: dryRunSecrets, intake } = planFlyDryRunSecrets(prepared, generatedSecrets);
     // A real run creates the Machine's stop token unless one is given or already set.
-    if (plan.idleShutdownAfter && !dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET]) dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] = "(created on deploy)";
-    const files = writeFlyFiles({ ...plan, secretNames: Object.keys(dryRunSecrets) }, outDir);
-    console.log(`Dry run: wrote ${files.flyToml} and ${files.machineConfig}; nothing was sent to Fly.`);
+    if (plan.idleShutdownAfter && !dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] && !existingSecretNames?.has(FLY_MACHINE_STOP_TOKEN_SECRET)) {
+      dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] = "(created on deploy)";
+    }
+    const secretNames = new Set([...(existingSecretNames ?? []), ...Object.keys(dryRunSecrets)]);
+    const githubAppKey = plan.githubAppKey || secretNames.has(FLY_GH_PRIVATE_KEY_SECRET);
+    const files = writeFlyFiles({ ...plan, githubAppKey, secretNames: [...secretNames].sort() }, outDir);
+    console.log(`Dry run: wrote ${files.flyToml} and ${files.machineConfig}; no changes made on Fly.`);
     console.log(`Secrets that would be set: ${Object.keys(dryRunSecrets).sort().join(", ") || "(none)"}`);
     if (intake) console.log(intake.summary);
     if (relayPlan.kind === "enroll") console.log("Note: a real run enrolls a GitHub relay token for this Machine.");
@@ -379,8 +397,8 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
       console.log(`Note: the Fly Free plan caps volumes at ${FLY_FREE_PLAN_MAX_VOLUME_GB} GB; a real run checks org ${plan.org}'s plan and stops before creating anything if this ${plan.volumeSizeGb} GB volume does not fit.`);
     }
     for (const note of notes) console.log(`Note: ${note}`);
-    const credentialNote = flyRuntimeCredentialNote(plan, new Set(Object.keys(dryRunSecrets)));
-    if (credentialNote) console.log(`Note: If the app has no runtime token yet, follow these steps. ${credentialNote}`);
+    const credentialNote = flyRuntimeCredentialNote(plan, secretNames);
+    if (credentialNote) console.log(`Note: ${existingSecretNames ? "" : "If the app has no runtime token yet, follow these steps. "}${credentialNote}`);
     if (options.repo?.length) console.log(`Repositories to add after first boot: ${options.repo.join(", ")}`);
     printSummary(plan, browserAuth);
     return;
