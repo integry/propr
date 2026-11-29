@@ -10,8 +10,8 @@ import { spritePoolKey } from '@propr/shared';
  * while that worker still owns the lease. Reserving a Sprite for removal replaces
  * the lease with the remover's token in the same script that checks no Sprite is
  * busy, so a checkout racing the removal fails its lease check and the run
- * provisions a new Sprite instead. A Sprite already in use or being provisioned
- * refuses the whole reservation.
+ * provisions a new Sprite instead. A live lease for a Sprite in use or being
+ * provisioned blocks the whole reservation, as does an outstanding create record.
  *
  * Names are never reused, so a revoked worker lease never comes back. A reservation
  * left behind by a crash expires; the pool's sweep then reconciles the Sprite.
@@ -40,8 +40,11 @@ const reserveScript = `
 local runners, meta = KEYS[1], KEYS[2]
 local busy = 0
 for i = 3, #ARGV do
-    local phase = redis.call('HGET', runners, ARGV[i])
-    if phase == 'inUse' or phase == 'provisioning' or redis.call('HEXISTS', meta, 'create:' .. ARGV[i]) == 1 then busy = busy + 1 end
+    local name = ARGV[i]
+    local phase = redis.call('HGET', runners, name)
+    local active = (phase == 'inUse' or phase == 'provisioning') and redis.call('EXISTS', meta .. ':lease:' .. name) == 1
+    -- A create record needs reconciliation even after its lease expires.
+    if active or redis.call('HEXISTS', meta, 'create:' .. name) == 1 then busy = busy + 1 end
 end
 if busy > 0 then return busy end
 for i = 3, #ARGV do

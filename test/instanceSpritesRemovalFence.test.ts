@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -63,6 +64,74 @@ async function idleSprite(pool: SpritePool) {
     await pool.release(slot);
     return slot.sprite.name;
 }
+
+for (const phase of ['inUse', 'provisioning'] as const) {
+    test(`cleanup removes a crashed worker's ${phase} Sprite after its lease expires`, async t => {
+        const { organization, env, inventory, pool, apiRedis, redis } = await fixture();
+        t.after(() => pool.close());
+        const key = spritePoolKey();
+        let name: string;
+        if (phase === 'inUse') {
+            name = (await pool.acquire(new AbortController().signal)).sprite.name;
+        } else {
+            name = inventory.prefix + randomUUID();
+            assert.equal(await inventory.reserve(name), true);
+            await organization.createSprite(name);
+            // Exercise a leftover provisioning phase without a durable create record.
+            await redis.hdel(key, 'create:' + name);
+        }
+        inventory.stopRenewing(name);
+        await pool.close();
+        const lease = `${key}:lease:${name}`;
+        const ttl = await redis.pttl(lease);
+        assert.ok(ttl > 0);
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() + ttl + 1 });
+        assert.equal(await redis.exists(lease), 0);
+        assert.equal(await redis.hget(key + ':runners', name), phase);
+
+        const routes = createInstanceSpritesRoutes({ env, redis: apiRedis, createProvider: () => sprites(organization) });
+        const listed = await call(routes.getSprites, undefined);
+        assert.equal(listed.status, 200);
+        assert.equal(listed.json.count, 1);
+        assert.equal(listed.json.busy, 0);
+
+        const removed = await call(routes.removeSprites, { count: 1 });
+        assert.equal(removed.status, 200);
+        assert.deepEqual(removed.json, { deleted: 1, failed: [] });
+        assert.deepEqual(organization.deleted, [name]);
+        assert.equal(await redis.hget(key + ':runners', name), null);
+        assert.equal(await redis.hget(key, 'size'), '0');
+        assert.equal(await redis.exists(lease), 0);
+    });
+}
+
+test('an expired provisioning lease still blocks removal while a create record exists', async t => {
+    const { organization, env, inventory, pool, apiRedis, redis } = await fixture();
+    t.after(() => pool.close());
+    const key = spritePoolKey();
+    const name = inventory.prefix + randomUUID();
+    assert.equal(await inventory.reserve(name), true);
+    await organization.createSprite(name);
+    inventory.stopRenewing(name);
+    await pool.close();
+    const lease = `${key}:lease:${name}`;
+    const ttl = await redis.pttl(lease);
+    const create = await redis.hget(key, 'create:' + name);
+    assert.ok(ttl > 0 && create);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + ttl + 1 });
+    assert.equal(await redis.exists(lease), 0);
+    assert.ok(Number(create) * 1000 < Date.now());
+
+    const routes = createInstanceSpritesRoutes({ env, redis: apiRedis, createProvider: () => sprites(organization) });
+    const { status: code, json } = await call(routes.removeSprites, { count: 1 });
+    assert.equal(code, 409);
+    assert.equal(json.code, 'SPRITES_BUSY');
+    assert.equal(json.busy, 1);
+    assert.deepEqual(organization.deleted, []);
+    assert.equal(await redis.hget(key + ':runners', name), 'provisioning');
+    assert.equal(await redis.hget(key, 'create:' + name), create);
+    assert.equal(await redis.exists(lease), 0);
+});
 
 test('a Sprite allocated after the zero-busy snapshot refuses the removal and is not deleted', async t => {
     const { organization, env, pool, apiRedis, status } = await fixture();
