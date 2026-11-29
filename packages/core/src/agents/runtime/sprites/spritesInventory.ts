@@ -24,12 +24,10 @@ const dispatchMs = localLeaseMs - createRequestMs;
 const recoverySeconds = Math.ceil(localLeaseMs / 1000) + 1;
 const redisSeconds = "tonumber(redis.call('TIME')[1])";
 const sizeMatches = "tonumber(redis.call('HGET', meta, 'size')) == redis.call('HLEN', runners)";
-const restoreMarker = `
-local marker = redis.call('GET', deployment)
+const restoreMarker = `local marker = redis.call('GET', deployment)
 if marker and marker ~= expectedMarker then return redis.error_reply('Conflicting Sprite marker') end
 if not marker then redis.call('SETNX', deployment, expectedMarker) end`;
-const beginSnapshot = `
-local meta, runners, deployment = KEYS[1], KEYS[2], KEYS[3]
+const beginSnapshot = `local meta, runners, deployment = KEYS[1], KEYS[2], KEYS[3]
 local expectedMarker = ARGV[3]
 ${restoreMarker}
 local generation = redis.call('HGET', meta, 'generation')
@@ -43,10 +41,11 @@ if not untilTime or not generation then
 end
 if now < untilTime then return false end
 return {generation, now}`;
-const publish = `
-local meta, runners = KEYS[1], KEYS[2]
+// A busy healthy pool can still inspect individual machines under their leases.
+// Publishing preserves legacy phases and uses the create fields to recover
+// outstanding reservations even if the runners hash alone was evicted.
+const publish = `local meta, runners = KEYS[1], KEYS[2]
 if redis.call('HGET', meta, 'generation') ~= ARGV[1] then
-    -- A busy healthy pool can still inspect individual machines under their leases.
     if ${sizeMatches} then return -1 end
     return 0
 end
@@ -62,8 +61,6 @@ else
     elseif not (${sizeMatches}) then return 0 end
 end
 for i = 5, #ARGV do redis.call('HSETNX', runners, ARGV[i], 'orphan') end
--- Preserve legacy phases. The create fields index outstanding reservations
--- even if the runners hash alone was evicted.
 for _, field in ipairs(redis.call('HKEYS', meta)) do
     if string.sub(field, 1, 6) == 'propr-' then
         redis.call('HSET', runners, field, redis.call('HGET', meta, field))
@@ -78,8 +75,7 @@ redis.call('HSETNX', meta, 'orphansDeleted', '0')
 redis.call('HSETNX', meta, 'cap', ARGV[3])
 return 1`;
 
-const reserve = `
-local meta, runners, lease, waiting, deployment = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+const reserve = `local meta, runners, lease, waiting, deployment = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local expectedMarker = ARGV[4]
 ${restoreMarker}
 local size = tonumber(redis.call('HGET', meta, 'size'))
@@ -110,8 +106,7 @@ const removeRunner = `if redis.call('HDEL', KEYS[1], ARGV[1]) == 1 then
         if redis.call('HEXISTS', KEYS[3], 'size') == 1 then redis.call('HINCRBY', KEYS[3], 'size', -1) end
     end
     redis.call('HDEL', KEYS[3], 'create:' .. ARGV[1])`;
-const missing = `
-local phase = redis.call('HGET', KEYS[1], ARGV[1])
+const missing = `local phase = redis.call('HGET', KEYS[1], ARGV[1])
 if phase == 'idle' or phase == 'inUse' then
     ${removeRunner}
     redis.call('DEL', KEYS[2])
@@ -119,8 +114,7 @@ end
 return 1`;
 
 // Every mutation after reservation is fenced, including a cleaner's final acknowledgement.
-const update = `
-if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+const update = `if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
 local action = ARGV[4]
 if action == 'gone' or action == 'deleted' then
     ${removeRunner}
@@ -149,10 +143,13 @@ export function spriteGone(error: unknown) {
     return (error as { statusCode?: number })?.statusCode === 404;
 }
 
+function isDeploymentMarker(value: unknown): value is string {
+    return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+}
+
 async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env: NodeJS.ProcessEnv, key: string) {
     const digest = createHash('sha256').update(key).digest('hex').slice(0, 16);
-    const dir = env.DATA_DIR || path.join(process.cwd(), 'data');
-    const file = path.join(dir, 'sprites-deployment-' + digest);
+    const file = path.join(env.DATA_DIR || path.join(process.cwd(), 'data'), 'sprites-deployment-' + digest);
     // A delayed opener may initialize only the generation it observed before reading the file.
     await redis.hsetnx(key, 'generation', randomUUID());
     const observed = await redis.hget(key, 'generation');
@@ -160,28 +157,23 @@ async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env:
     try { saved = readFileSync(file, 'utf8').trim(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     const markerKey = key + ':deployment';
-    const instanceMarker = env.PROPR_INSTANCE_ID?.trim() ? digest : undefined;
-    const existing = saved || instanceMarker ? null : await redis.get(markerKey);
-    const randomInstall = saved === undefined && instanceMarker === undefined && existing === null;
-    const candidate = saved ?? instanceMarker ?? existing ?? randomUUID().replaceAll('-', '').slice(0, 16);
-    if (!/^[0-9a-f]{16}$/.test(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
+    const existing = saved ?? (env.PROPR_INSTANCE_ID?.trim() ? digest : await redis.get(markerKey));
+    const randomInstall = existing === null;
+    const candidate = existing ?? randomUUID().replaceAll('-', '').slice(0, 16);
+    if (!isDeploymentMarker(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     // A worker without a durable marker must not claim an organization with an
     // unrecognized deployment. A concurrent heartbeat may still restore its marker.
     const hasUnknownSprites = randomInstall && (await provider.listAllSprites('propr-'))
         .some(sprite => /^propr-[0-9a-f]{16}-/.test(sprite.name));
     // A stable marker may have in-flight creates even when the provider listing is empty.
-    const firstInstallGeneration = randomInstall ? observed ?? '' : '';
-    const marker = await redis.eval(`
-        if ARGV[3] == '0' and redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
+    const marker = await redis.eval(`if ARGV[3] == '0' and redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
             and redis.call('HLEN', KEYS[1]) == 1 then
             redis.call('HSET', KEYS[1], 'firstInstall', 1)
         end
-        return redis.call('GET', KEYS[2])
-    `, 2, key, markerKey, candidate, firstInstallGeneration, hasUnknownSprites ? '1' : '0');
+        return redis.call('GET', KEYS[2])`, 2, key, markerKey, candidate, randomInstall ? observed ?? '' : '', hasUnknownSprites ? '1' : '0');
     if (!marker && hasUnknownSprites) throw new Error('Cannot initialize a Sprite deployment marker while Sprites with an unknown marker exist');
-    if (typeof marker !== 'string' || !/^[0-9a-f]{16}$/.test(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
-    if (saved) return saved;
-    if (createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
+    if (!isDeploymentMarker(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
+    if (!saved && createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
     return marker;
 }
 
@@ -438,11 +430,9 @@ export class SpriteInventory {
     private async inspect(name: string, absentAt?: number) {
         const cleaner = randomUUID();
         // Only a listing begun after the outstanding create window can establish absence.
-        if (!await this.redis.eval(`
-            local untilTime = redis.call('HGET', KEYS[1], 'create:' .. ARGV[1])
+        if (!await this.redis.eval(`local untilTime = redis.call('HGET', KEYS[1], 'create:' .. ARGV[1])
             if ARGV[4] ~= '' and untilTime and tonumber(untilTime) > tonumber(ARGV[4]) then return false end
-            return redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3], 'NX')
-        `, 2, this.config.key, this.lease(name), name, cleaner, leaseMs, absentAt ?? '')) return;
+            return redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3], 'NX')`, 2, this.config.key, this.lease(name), name, cleaner, leaseMs, absentAt ?? '')) return;
         try {
             let sprite;
             try {
