@@ -1,6 +1,8 @@
 name: Fly end-to-end smoke
 
 on:
+  push:
+    branches: [fly-e2e-run]
   workflow_dispatch:
     inputs:
       agent_runtime:
@@ -46,7 +48,7 @@ concurrency:
 
 jobs:
   fixture:
-    if: github.event_name == 'workflow_dispatch' || vars.FLY_E2E_NIGHTLY == 'true'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || vars.FLY_E2E_NIGHTLY == 'true'
     runs-on: ubuntu-latest
     outputs:
       enabled: ${{ steps.check.outputs.enabled }}
