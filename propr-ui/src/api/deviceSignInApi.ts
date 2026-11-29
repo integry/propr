@@ -81,3 +81,8 @@ export const pollDeviceSignIn = async (attempt: string): Promise<DeviceSignInPol
 export const cancelDeviceSignIn = async (attempt: string): Promise<void> => {
   await postJson('/api/auth/device/cancel', { attempt }).catch(() => undefined);
 };
+
+/** The login page is showing why a new sign-in is needed: the API can forget the reason it remembered. */
+export const clearRememberedReauthReason = async (): Promise<void> => {
+  await postJson('/api/auth/reauth-reason/clear', {}).catch(() => undefined);
+};

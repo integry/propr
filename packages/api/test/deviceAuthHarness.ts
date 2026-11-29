@@ -11,6 +11,7 @@ import { pollGitHubDeviceToken, requestGitHubDeviceCode } from '@propr/shared';
 import { createDeviceFinishLogin, ensureAuthenticated } from '../auth.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from '../deviceAuth.js';
 import type { GitHubUser } from '../authTypes.js';
+import { clearReauthReasonHandler } from '../reauthReasonCookie.js';
 
 export const ACCESS_TOKEN = 'ghu_device_secret_access_token';
 export const REFRESH_TOKEN = 'ghr_device_secret_refresh_token';
@@ -115,6 +116,7 @@ export async function startHarness(
   app.get('/api/auth/user', (req, res, next) => { void ensureAuthenticated(req, res, next); }, (req, res) => {
     res.json({ login: (req.user as GitHubUser | undefined)?.login });
   });
+  app.post('/api/auth/reauth-reason/clear', clearReauthReasonHandler);
   app.get('/session-user', (req, res) => {
     // Test-only peek at the stored credential shape.
     const user = req.user as GitHubUser | undefined;
@@ -132,12 +134,17 @@ export async function startHarness(
 }
 
 export class Browser {
-  cookie = '';
+  /** Cookies by name, as the browser would send them back. */
+  readonly jar = new Map<string, string>();
   constructor(private readonly origin: string) {}
+  /** The `Cookie` header this browser sends. */
+  get cookie(): string {
+    return [...this.jar].map(([name, value]) => `${name}=${value}`).join('; ');
+  }
   /** Another tab of the same browser: it shares this session cookie. */
   tab(): Browser {
     const tab = new Browser(this.origin);
-    tab.cookie = this.cookie;
+    for (const [name, value] of this.jar) tab.jar.set(name, value);
     return tab;
   }
   async post(path: string, body: unknown = {}) {
@@ -148,7 +155,7 @@ export class Browser {
     });
     this.remember(response);
     const text = await response.text();
-    return { status: response.status, text, body: JSON.parse(text) as Record<string, unknown> };
+    return { status: response.status, text, body: (text ? JSON.parse(text) : {}) as Record<string, unknown> };
   }
   async get(path: string) {
     return (await this.getWithStatus(path)).body;
@@ -159,8 +166,18 @@ export class Browser {
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   }
   private remember(response: Response) {
-    const setCookie = response.headers.get('set-cookie');
-    if (setCookie) this.cookie = setCookie.split(';')[0];
+    for (const setCookie of response.headers.getSetCookie()) {
+      const [pair, ...attributes] = setCookie.split(';');
+      const separator = pair.indexOf('=');
+      const name = pair.slice(0, separator).trim();
+      const expired = attributes.some(attribute => {
+        const [key, value = ''] = attribute.trim().split('=');
+        if (key.toLowerCase() === 'max-age') return Number(value) <= 0;
+        return key.toLowerCase() === 'expires' && Date.parse(value) <= Date.now();
+      });
+      if (expired) this.jar.delete(name);
+      else this.jar.set(name, pair.slice(separator + 1).trim());
+    }
   }
 }
 

@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 339
+    total: 340
     documented: 95
-    undocumented: 244
+    undocumented: 245
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -1932,6 +1932,22 @@ paths:
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
+      x-legacy-error: true
+  /api/auth/reauth-reason/clear:
+    post:
+      operationId: postApiAuthReauthReasonClear
+      summary: POST /api/auth/reauth-reason/clear
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
       x-legacy-error: true
   /api/auth/sign-in-method:
     get:

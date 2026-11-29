@@ -412,6 +412,12 @@ holds the App's secret:
   then sets the grant to `reauth_required` and ends the browser session, and
   the next page load opens the login page with the device sign-in and the
   message "Your GitHub sign-in expired. Sign in again with a new code."
+  The live socket reports the same reason. So that other tabs and parallel
+  requests show the message too, the API also sets a 10-minute
+  `propr_reauth_reason` cookie (`HttpOnly`, `SameSite=Lax`, `Secure` over
+  HTTPS) whose only possible value is `device_sign_in_expired`; it holds no
+  user data. Unauthenticated `401`s from that browser carry the reason until
+  the login page has shown it or the user signs in again.
 - Any other failure is retryable and leaves the grant and the session active:
   5xx, `429`, other 4xx, timeouts and network errors.
 

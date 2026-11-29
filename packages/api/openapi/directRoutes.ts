@@ -55,6 +55,7 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'get', path: '/api/auth/user', auth: 'member', source: 'auth.ts' },
   { method: 'get', path: '/api/auth/demo-mode', auth: 'public', source: 'auth.ts' },
   { method: 'get', path: '/api/auth/sign-in-method', auth: 'public', source: 'auth.ts' },
+  { method: 'post', path: '/api/auth/reauth-reason/clear', auth: 'public', source: 'auth.ts' },
   { method: 'post', path: '/api/auth/device/start', auth: 'public', source: 'deviceAuth.ts' },
   { method: 'post', path: '/api/auth/device/poll', auth: 'public', source: 'deviceAuth.ts' },
   { method: 'post', path: '/api/auth/device/cancel', auth: 'public', source: 'deviceAuth.ts' },

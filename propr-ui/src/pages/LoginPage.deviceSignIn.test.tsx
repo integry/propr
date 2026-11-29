@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { getCurrentUser } from '../api/proprApi';
 import {
   cancelDeviceSignIn,
+  clearRememberedReauthReason,
   DeviceSignInRequestError,
   getSignInMethod,
   pollDeviceSignIn,
@@ -24,6 +25,7 @@ vi.mock('../api/deviceSignInApi', async (importOriginal) => {
     startDeviceSignIn: vi.fn(),
     pollDeviceSignIn: vi.fn(),
     cancelDeviceSignIn: vi.fn(async () => undefined),
+    clearRememberedReauthReason: vi.fn(async () => undefined),
   };
 });
 
@@ -95,6 +97,20 @@ describe('LoginPage device sign-in', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Your GitHub sign-in expired. Sign in again with a new code.');
     fireEvent.click(await deviceButton());
     expect(await screen.findByLabelText('GitHub sign-in code')).toHaveTextContent('WDJB-MJHT');
+  });
+
+  it('asks the API to forget the remembered reason once the message is shown, and only then', async () => {
+    const view = renderLogin('/login?error=device_sign_in_expired');
+    expect(await screen.findByText('Your GitHub sign-in expired. Sign in again with a new code.')).toBeInTheDocument();
+    await waitFor(() => expect(clearRememberedReauthReason).toHaveBeenCalledOnce());
+    view.unmount();
+
+    for (const entry of ['/login?error=not_authorized', '/login?logged_out=true']) {
+      const other = renderLogin(entry);
+      await deviceButton();
+      other.unmount();
+    }
+    expect(clearRememberedReauthReason).toHaveBeenCalledOnce();
   });
 
   it('shows GitHub failures and lets the user start again', async () => {

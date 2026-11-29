@@ -13,6 +13,7 @@ import { publicAssetUrl } from '../config/runtimeMode';
 import { useDesktop } from '../desktop/DesktopContext';
 import { useRefreshCurrentUser } from '../contexts/AuthContext';
 import { loginErrorMessage } from './loginErrors';
+import { useClearReauthReason } from './useClearReauthReason';
 import { useDeviceSignIn } from './useDeviceSignIn';
 import DeviceSignInPanel, { GitHubMark } from './DeviceSignInPanel';
 
@@ -175,6 +176,7 @@ const LoginPage: React.FC = () => {
   // A failed sign-in must stay visible even when an older session would still
   // authenticate, otherwise a renewal failure looks like success.
   const authError = loginErrorMessage(searchParams.get('error'));
+  useClearReauthReason(searchParams.get('error'), Boolean(desktop));
   const hostedOAuthFlowRef = useRef<HostedOAuthFlow | null>(null);
   const nextHostedOAuthFlowIdRef = useRef(0);
 
