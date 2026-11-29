@@ -25,15 +25,24 @@ interface PassportSessionData {
 
 const DEFAULT_REVALIDATION_INTERVAL_MS = 60_000;
 
+interface SocketAuthenticationErrorData {
+  code: string;
+  /** Present when the login page can explain why, e.g. `device_sign_in_expired`. */
+  reason?: string;
+}
+
 interface SocketAuthenticationFailure extends Error {
-  data?: { code: string };
+  data?: SocketAuthenticationErrorData;
+}
+
+function socketAuthenticationErrorData(error: unknown): SocketAuthenticationErrorData {
+  if (!(error instanceof SocketAuthenticationError)) return { code: 'AUTHENTICATION_FAILED' };
+  return error.reason ? { code: error.code, reason: error.reason } : { code: error.code };
 }
 
 function socketAuthenticationFailure(error: unknown): SocketAuthenticationFailure {
   const failure = new Error('WebSocket authentication failed') as SocketAuthenticationFailure;
-  failure.data = {
-    code: error instanceof SocketAuthenticationError ? error.code : 'AUTHENTICATION_FAILED',
-  };
+  failure.data = socketAuthenticationErrorData(error);
   return failure;
 }
 
@@ -158,14 +167,12 @@ export function configureSocketAuthentication(
             data.principal = principal;
             return true;
           } catch (error) {
-            const code = error instanceof SocketAuthenticationError
-              ? error.code
-              : 'AUTHENTICATION_FAILED';
+            const errorData = socketAuthenticationErrorData(error);
             console.warn(
-              `[SocketAuthentication] Disconnecting socket ${socket.id} after revalidation failed (${code})`,
+              `[SocketAuthentication] Disconnecting socket ${socket.id} after revalidation failed (${errorData.code})`,
             );
             delete data.principal;
-            socket.emit('authentication:error', { code });
+            socket.emit('authentication:error', errorData);
             socket.disconnect(true);
             return false;
           }
