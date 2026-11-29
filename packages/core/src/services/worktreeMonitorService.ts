@@ -193,14 +193,31 @@ async function parseStatLine(line: string, statusOutput: string, git: SimpleGit)
  * Uses git diff --stat and git diff to get change information
  * Supply the task's starting commit to include changes even after commit and push.
  */
-export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string): Promise<FileChange[]> {
+export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string, options?: { includeUntracked?: boolean }): Promise<FileChange[]> {
     const logOnce = (condition: string, log: () => void) => logOncePerTaskWorktree(taskId, worktreePath, condition, log);
     try {
         const git: SimpleGit = simpleGit({ baseDir: worktreePath });
         if (comparisonRef) {
             // The same starting point covers both commits and tracked edits
             // while the task is running and after post-processing pushes.
-            return parseCommitDiffOutput(await git.diff([comparisonRef, '--']));
+            // Discover untracked paths first so a file staged during this scan
+            // can still be picked up by the tracked diff and reported once.
+            const untracked = options?.includeUntracked
+                ? (await git.raw(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+                : [];
+            const files = parseCommitDiffOutput(await git.diff([comparisonRef, '--']));
+            const trackedPaths = new Set(files.map(file => file.path));
+            for (const path of untracked) {
+                if (trackedPaths.has(path) || path.endsWith('/')) continue;
+                try {
+                    const diff = await git.diff(['--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', `./${path}`]);
+                    if (!diff) continue;
+                    files.push({ path, status: 'added', diff, ...countDiffLines(diff) });
+                } catch (error) {
+                    logger.debug({ path, error: (error as Error).message }, 'Failed to read untracked file diff');
+                }
+            }
+            return files;
         }
         const statusOutput = await getGitStatusOutput(git);
         if (!statusOutput) {
@@ -347,8 +364,8 @@ export async function clearFileChanges(taskId: string): Promise<void> {
  * Update file changes by scanning the worktree and storing results
  * This is the main function to call during task execution
  */
-export async function updateFileChangesFromWorktree(taskId: string, worktreePath: string, comparisonRef?: string): Promise<FileChange[]> {
-    const changes = await getWorktreeChanges(worktreePath, comparisonRef, taskId);
+export async function updateFileChangesFromWorktree(taskId: string, worktreePath: string, comparisonRef?: string, options?: { includeUntracked?: boolean }): Promise<FileChange[]> {
+    const changes = await getWorktreeChanges(worktreePath, comparisonRef, taskId, options);
     await storeFileChanges(taskId, changes);
     return changes;
 }

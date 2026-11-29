@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { checkCommentTrigger, closeConnection, db, getFollowupKeywords, loadSettingsFromConfig } from '@propr/core';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
+import { createConfigRoutes } from '../routes/configRoutes.js';
 import {
   CONFIG_EVENT_CHANNEL,
   startConfigReloadSubscription,
@@ -74,6 +77,38 @@ test('API config subscription reloads repository updates', async () => {
   await subscription.close();
 
   assert.equal(reloads, 2);
+});
+
+test('saving follow-up keywords changes subsequent API comment trigger decisions', async t => {
+  t.after(closeConnection);
+  await setPersistedConfig(db, 'followup_keywords', ['!old']);
+  const subscriber = new FakeSubscriber();
+  const redisClient = {
+    duplicate: () => subscriber,
+    set: async () => 'OK',
+    eval: async () => 1,
+    publish: async (channel: string, message: string) => {
+      assert.equal(channel, CONFIG_EVENT_CHANNEL);
+      subscriber.listener?.(message);
+      return 1;
+    },
+  };
+  const subscription = await startConfigReloadSubscription(redisClient, loadSettingsFromConfig);
+  t.after(() => subscription.close());
+  await subscription.reload();
+  const triggers = (body: string) => checkCommentTrigger(body, null, getFollowupKeywords()).isTriggered;
+  assert.equal(triggers('Please follow up !old'), true);
+  assert.equal(triggers('Please follow up !new'), false);
+
+  const routes = createConfigRoutes({ redisClient: redisClient as never });
+  let status: number | undefined;
+  const response = { status: (code: number) => { status = code; return { json() {} }; } };
+  await routes.postFollowupKeywords({ body: { followup_keywords: ['!new'] } } as never, response as never);
+  assert.equal(status, 200);
+  // Drain the notification reload without invoking a manual reload.
+  await subscription.close();
+  assert.equal(triggers('Please follow up !old'), false);
+  assert.equal(triggers('Please follow up !new'), true);
 });
 
 test('API config subscription ignores unrelated and malformed events', async () => {

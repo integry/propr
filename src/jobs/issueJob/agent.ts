@@ -134,12 +134,12 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
 
   // Start periodic file changes updates during agent execution
   const FILE_CHANGES_INTERVAL_MS = 2000;
-  const fileChangesInterval = setInterval(async () => {
-    try {
-      await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase);
-    } catch (err) {
-      correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed');
-    }
+  let fileChangesPoll: Promise<unknown> | undefined;
+  const fileChangesInterval = setInterval(() => {
+    if (fileChangesPoll) return;
+    fileChangesPoll = updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true })
+      .catch(err => correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed'))
+      .finally(() => { fileChangesPoll = undefined; });
   }, FILE_CHANGES_INTERVAL_MS);
 
   // Execute task via agent abstraction
@@ -216,7 +216,9 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
 
   // Capture file changes after execution
   try {
-    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase);
+    // An in-flight poll can still be writing the live snapshot after the timer stops.
+    await fileChangesPoll;
+    const fileChanges = await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true });
     correlatedLogger.debug({ taskId, fileCount: fileChanges.length }, 'Captured file changes after agent execution');
   } catch (fileChangesError) {
     correlatedLogger.warn({ error: (fileChangesError as Error).message }, 'Failed to capture file changes');

@@ -81,6 +81,8 @@ test('the final scan preserves all task commits after pushing to the task upstre
   assert.equal(added.linesRemoved, 0);
   assert.equal(changes.length, 2);
   await writeFile(join(directory, 'untracked.log'), 'leftover agent output\n');
+  await writeFile(join(directory, '.git', 'info', 'exclude'), '*.tmp\n');
+  await writeFile(join(directory, 'scratch.tmp'), 'ignored\n');
   assert.deepEqual(await getWorktreeChanges(directory, base), changes);
 
   // Ordinary live scans still compare uncommitted edits with HEAD.
@@ -94,6 +96,19 @@ test('the final scan preserves all task commits after pushing to the task upstre
   const final = await getWorktreeChanges(directory, base);
   assert.equal(final.length, 2);
   assert.match(final.find(file => file.path === 'existing.txt')!.diff, /-original\n\+live edit/);
+
+  const scanLive = () => getWorktreeChanges(directory, base, 'live-run', { includeUntracked: true });
+  const liveFromBase = await scanLive();
+  assert.deepEqual(liveFromBase.map(file => file.path).sort(), [path, 'existing.txt', 'untracked.log']);
+  assert.deepEqual(liveFromBase.filter(file => file.path !== 'untracked.log'), final);
+  const untracked = liveFromBase.find(file => file.path === 'untracked.log')!;
+  assert.deepEqual([untracked.status, untracked.linesAdded, untracked.linesRemoved], ['added', 1, 0]);
+  assert.match(untracked.diff, /\+leftover agent output/);
+
+  // Removing a path from the index leaves both a tracked deletion and an untracked file.
+  git('rm', '--cached', 'existing.txt');
+  const overlapping = await scanLive();
+  assert.deepEqual(overlapping.filter(file => file.path === 'existing.txt').map(file => file.status), ['deleted']);
 });
 
 for (const shape of ['single-commit', 'shallow'] as const) {
@@ -129,12 +144,13 @@ for (const shape of ['single-commit', 'shallow'] as const) {
     for (let poll = 0; poll < 3; poll += 1) assert.deepEqual(await getWorktreeChanges(worktree, base, 'live-run'), []);
     assert.deepEqual(logged, { info: 2, error: 0 });
 
-    // Once the task commits, the commit's own changes appear as before.
-    if (shape === 'single-commit') {
-      await writeFile(join(worktree, 'added.txt'), 'one\n');
-      git(worktree, 'add', '.');
-      commit(worktree);
-      assert.deepEqual((await getWorktreeChanges(worktree, base, 'live-run')).map(file => [file.path, file.status]), [['added.txt', 'added']]);
-    }
+    const scan = () => getWorktreeChanges(worktree, base, 'live-run', { includeUntracked: true });
+    const checkAdded = async () => assert.deepEqual((await scan()).map(file => [file.path, file.status]), [['added.txt', 'added']]);
+    await writeFile(join(worktree, 'added.txt'), 'one\n');
+    await checkAdded();
+    git(worktree, 'add', 'added.txt');
+    await checkAdded();
+    commit(worktree);
+    await checkAdded();
   });
 }
