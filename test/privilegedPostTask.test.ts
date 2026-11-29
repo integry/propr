@@ -219,6 +219,23 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
                 content: JSON.stringify({ ...cases.genuine, expiry: withOffset(String(cases.genuine.expiry), offset) }),
                 rule: /expiry is not a valid RFC 3339 timestamp/,
             })),
+            // The same genuine instant in spellings Python's int() and RFC 3339
+            // accept but Go's time.Time JSON decoding does not: the expiry is
+            // persisted unnormalized, so a later agy run could not read the login.
+            ...[
+                { spelling: 'a lowercase t separator', edit: (iso: string) => iso.replace('T', 't') },
+                { spelling: 'a lowercase z zone', edit: (iso: string) => iso.replace(/Z$/, 'z') },
+                { spelling: 'lowercase t and z', edit: (iso: string) => iso.replace('T', 't').replace(/Z$/, 'z') },
+                { spelling: 'a lowercase t with a numeric offset', edit: (iso: string) => withOffset(iso, '+02:00').replace('T', 't') },
+                // Arabic-Indic, fullwidth and Devanagari digits in the year, seconds and fraction.
+                { spelling: 'Unicode digits in the year', edit: (iso: string) => iso.replace(/^\d/, digit => String.fromCodePoint(0x660 + Number(digit))) },
+                { spelling: 'Unicode digits in the seconds', edit: (iso: string) => iso.replace(/(\d)\./, (_, digit: string) => `${String.fromCodePoint(0xff10 + Number(digit))}.`) },
+                { spelling: 'Unicode digits in the fraction', edit: (iso: string) => iso.replace(/\.(\d)/, (_, digit: string) => `.${String.fromCodePoint(0x966 + Number(digit))}`) },
+            ].map(({ spelling, edit }) => ({
+                name: `the expiry has ${spelling}`,
+                content: JSON.stringify({ ...cases.genuine, expiry: edit(String(cases.genuine.expiry)) }),
+                rule: /expiry is not a valid RFC 3339 timestamp/,
+            })),
         ];
         for (const { name, content, rule } of refused) {
             test(`refuses a change where ${name}, keeps the host token and warns once (status 5)`, () => {

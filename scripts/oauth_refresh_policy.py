@@ -57,8 +57,11 @@ FORMATS = {
     "antigravity": ("access_token", "refresh_token", "expiry", RFC3339),
 }
 
+# Only the form Go's time.Time JSON decoding reads back: ASCII digits (not
+# every Unicode digit int() accepts) and uppercase T and Z (RFC 3339 allows
+# lowercase, Go does not). The expiry is persisted as written, unnormalized.
 RFC3339_PATTERN = re.compile(
-    r"(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))"
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(?:(Z)|([+-])([0-9]{2}):([0-9]{2}))"
 )
 BASE64URL_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
 MISSING_EXP = object()
