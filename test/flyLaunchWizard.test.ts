@@ -142,7 +142,7 @@ function deviceRoute(device: DeviceFake, key: string, init: RequestInit | undefi
 /** What GET /installation/repositories serves, 100 per page like GitHub. */
 const DEFAULT_REPOSITORIES = ['octo/repo', 'octo/other'];
 
-function fakeGithub(calls: string[], relay: RelayFake = relayFake(), device: DeviceFake = deviceFake(), repositories: string[] = DEFAULT_REPOSITORIES): typeof fetch {
+function fakeGithub(calls: string[], relay: RelayFake = relayFake(), device: DeviceFake = deviceFake(), repositories: string[] = DEFAULT_REPOSITORIES, githubResponse?: WizardOverrides['githubResponse']): typeof fetch {
     return (async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(String(input));
         const key = `${init?.method ?? 'GET'} ${url.host}${url.pathname}`;
@@ -152,6 +152,8 @@ function fakeGithub(calls: string[], relay: RelayFake = relayFake(), device: Dev
         if (relayed) return relayed;
         const deviced = deviceRoute(device, key, init, json);
         if (deviced) return deviced;
+        const overridden = await githubResponse?.(key);
+        if (overridden) return overridden;
         switch (key) {
             case 'POST api.github.com/app-manifests/manifest-code/conversions': return json(credentials(), 201);
             case 'GET api.github.com/app/installations/7': return json({ id: 7, app_id: 42 });
@@ -206,6 +208,7 @@ interface WizardOverrides {
     countMachines?: () => Promise<number | undefined>;
     /** The installation's repositories; two by default. */
     repositories?: string[];
+    githubResponse?: (key: string) => Response | Promise<Response> | undefined;
 }
 
 async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
@@ -223,7 +226,7 @@ async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
     const calls: string[] = [];
     const logs: string[] = [];
     const options: SetupWizardOptions = {
-        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', fetcher: fakeGithub(calls, relay, device, overrides.repositories), log: message => logs.push(message),
+        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', fetcher: fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
         now: () => clock,
         ...(overrides.relayUrl ? { relayUrl: overrides.relayUrl } : {}),
         ...(overrides.deviceClientId ? { deviceClientId: overrides.deviceClientId } : {}),
@@ -788,6 +791,87 @@ test('an enrollment still running when the own App is stored is refused under th
     assert.equal(stored.env.PROPR_GH_RELAY_TOKEN, undefined);
     assert.equal(existsSync(h.store.path(GITHUB_APP_KEY_FILE)), true);
     assert.deepEqual(readdirSync(h.store.dir).filter(name => name.endsWith('.tmp')), [], 'every write was a complete rename');
+});
+
+test('a delayed manifest conversion preserves the accepted Connect enrollment and administrator', { timeout: 5_000 }, async () => {
+    const converting = Promise.withResolvers<void>();
+    const conversion = Promise.withResolvers<Response>();
+    const h = await startWizard({ githubResponse: key => {
+        if (key !== 'POST api.github.com/app-manifests/manifest-code/conversions') return undefined;
+        converting.resolve();
+        return conversion.promise;
+    } });
+    const cookie = await claim(h);
+    const manifestCallback = async () => {
+        const start = await h.request('/setup/github/start', { method: 'POST', cookie, form: { org: '' } });
+        return `/setup/github/created?code=manifest-code&state=${stateIn(await start.text())}`;
+    };
+    const afterEnrollment = await manifestCallback();
+    const pending = h.request(await manifestCallback(), { cookie });
+    await converting.promise;
+    let accepted: LaunchConfig;
+    try {
+        await connectThroughAdministrator(h, cookie);
+        accepted = readLaunchConfig(h.store);
+        assert.equal(accepted.env.PROPR_GH_RELAY_TOKEN, RELAY_TOKEN);
+        assert.equal(accepted.connect?.tokenId, 'tok-1');
+        assert.deepEqual(accepted.admin, { login: 'Octo', id: 1001 });
+    } finally {
+        conversion.resolve(Response.json(credentials(), { status: 201 }));
+    }
+
+    const late = await pending;
+    assert.equal(late.status, 400);
+    assert.match(await late.text(), /The GitHub setup step changed/);
+    assert.equal((await h.request('/setup/github/start', { method: 'POST', cookie, form: { org: '' } })).status, 400);
+    assert.equal((await h.request(afterEnrollment, { cookie })).status, 400);
+    assert.equal(h.calls.filter(key => key.endsWith('/conversions')).length, 1, 'a stale callback never calls GitHub');
+    assert.deepEqual(readLaunchConfig(h.store), accepted);
+    assert.deepEqual(h.relay.revoked, [], 'the accepted relay token remains active');
+    assert.equal(existsSync(h.store.path(GITHUB_APP_KEY_FILE)), false);
+});
+
+test('a delayed installation check preserves the installation accepted for the same App', { timeout: 5_000 }, async () => {
+    const checking = Promise.withResolvers<void>();
+    const installation = Promise.withResolvers<Response>();
+    const h = await startWizard({ githubResponse: key => {
+        if (key === 'GET api.github.com/app/installations/9') {
+            checking.resolve();
+            return installation.promise;
+        }
+        if (key === 'POST api.github.com/app/installations/9/access_tokens') return Response.json({ token: 'ghs_other_installation' }, { status: 201 });
+        return undefined;
+    } });
+    const cookie = await claim(h);
+    const start = await h.request('/setup/github/start', { method: 'POST', cookie, form: { org: '' } });
+    const created = await h.request(`/setup/github/created?code=manifest-code&state=${stateIn(await start.text())}`, { cookie });
+    assert.equal(created.status, 303);
+    const installationCallback = async () => {
+        const install = await h.request('/setup/github/install', { cookie });
+        return `/setup/github/installed?installation_id=9&state=${stateIn(install.headers.get('location')!)}`;
+    };
+    const afterSignIn = await installationCallback();
+    const pending = h.request(await installationCallback(), { cookie });
+    await checking.promise;
+    let accepted: LaunchConfig;
+    try {
+        assert.equal((await h.request(`/setup/github/installed?installation_id=7&state=${stateIn(created.headers.get('location')!)}`, { cookie })).status, 303);
+        const signin = await h.request('/setup/github/signin', { cookie });
+        assert.equal((await h.request(`/setup/github/admin?code=oauth-code&state=${stateIn(signin.headers.get('location')!)}`, { cookie })).status, 303);
+        accepted = readLaunchConfig(h.store);
+        assert.equal(accepted.env.GH_INSTALLATION_ID, '7');
+        assert.deepEqual(accepted.admin, { login: 'Octo', id: 1001 });
+    } finally {
+        installation.resolve(Response.json({ id: 9, app_id: 42 }));
+    }
+
+    const late = await pending;
+    assert.equal(late.status, 400);
+    assert.match(await late.text(), /The installation step changed/);
+    assert.equal((await h.request('/setup/github/install', { cookie })).headers.get('location'), '/setup');
+    assert.equal((await h.request(afterSignIn, { cookie })).status, 400);
+    assert.equal(h.calls.filter(key => key === 'GET api.github.com/app/installations/9').length, 1);
+    assert.deepEqual(readLaunchConfig(h.store), accepted);
 });
 
 test('a Finish whose browser disconnects while the wake URL registers still completes setup and closes the wizard', async () => {

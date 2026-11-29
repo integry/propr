@@ -194,25 +194,36 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     }
     type Route = (context: RouteContext) => Promise<void> | void;
 
+    const manifestStepChanged = 'The GitHub setup step changed. Continue from here.';
+    const canCreateManifest = (config: LaunchConfig): boolean =>
+        !config.completedAt && !config.env.PROPR_GH_RELAY_TOKEN && currentSetupStep(config, keyExists()) === 'github';
+
     const startManifest: Route = async ({ request, response }) => {
         const form = await readForm(request);
+        if (!canCreateManifest(readLaunchConfig(store))) throw new GithubSetupError(manifestStepChanged);
         const manifest = launchGithubAppManifest(publicUrl, form.get('name') ?? undefined);
         const action = githubAppRegistrationUrl(form.get('org') ?? undefined, issueState('manifest'));
         const nonce = randomBytes(16).toString('base64');
         send(response, 200, manifestRedirectPage(instance, action, manifest, nonce), nonce);
     };
 
-    const manifestCreated: Route = async ({ response, url }) => {
+    const manifestCreated: Route = async ({ response, url, config }) => {
         if (!takeState(url.searchParams.get('state'), 'manifest')) throw new GithubSetupError('This GitHub App link is not from this setup session. Start the step again.');
+        if (!canCreateManifest(config)) throw new GithubSetupError(manifestStepChanged);
         const credentials = await convertManifestCode(url.searchParams.get('code') ?? '', options.fetcher);
-        // The key file is written inside the queue too: it must not change once setup is complete.
-        await commitConfig(latest => storeManifestCredentials(store, latest, credentials));
+        await commitConfig(latest => {
+            if (!canCreateManifest(latest) || latest.github?.appId !== config.github?.appId
+                || latest.connect?.tokenId !== config.connect?.tokenId) {
+                throw new GithubSetupError(manifestStepChanged);
+            }
+            return storeManifestCredentials(store, latest, credentials);
+        });
         log(`fly-launch: created GitHub App ${credentials.slug} (id ${credentials.id}); credentials stored on the volume`);
         redirect(response, githubAppInstallUrl(credentials.slug, issueState('install')));
     };
 
-    const startInstall: Route = ({ response, config }) => {
-        if (!config.github) return redirect(response, '/setup');
+    const startInstall: Route = ({ response, config, step }) => {
+        if (step !== 'install' || !config.github) return redirect(response, '/setup');
         redirect(response, githubAppInstallUrl(config.github.slug, issueState('install')));
     };
 
@@ -220,13 +231,14 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         // GitHub sends no state after an install started from the App's own page; accept those only while installing.
         const state = url.searchParams.get('state');
         if (state ? !takeState(state, 'install') : step !== 'install') throw new GithubSetupError('This installation link is not from this setup session. Install again.');
-        if (!config.github) throw new GithubSetupError('Create the GitHub App first.');
+        if (step !== 'install' || !config.github) throw new GithubSetupError('The installation step changed. Continue from here.');
         const pem = readFileSync(store.path(GITHUB_APP_KEY_FILE), 'utf8');
         const installationId = url.searchParams.get('installation_id') ?? '';
         const { repositories } = await verifyInstallation(config.github.appId, pem, installationId, options.fetcher);
         const appId = config.github.appId;
         await commitConfig(latest => {
             if (latest.github?.appId !== appId) throw new GithubSetupError('The GitHub App changed while the installation was checked. Install again.');
+            if (currentSetupStep(latest, keyExists()) !== 'install') throw new GithubSetupError('The installation step changed. Continue from here.');
             const env: Record<string, string> = { ...latest.env, GH_INSTALLATION_ID: installationId };
             if (repositories.length) env.GITHUB_REPOS_TO_MONITOR = repositories.join(',');
             else delete env.GITHUB_REPOS_TO_MONITOR;
