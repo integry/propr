@@ -589,14 +589,11 @@ export async function ensureAuthenticated(
             // downstream route can use an access token invalidated by rotation.
             // Temporary proactive-refresh failures do not invalidate a token
             // whose recorded expiry is still in the future.
-            const refreshResult = await timeApiStage('auth.session-grant-sync', () => refreshGitHubTokenWithResult(req));
+            await timeApiStage('auth.session-grant-sync', () => refreshGitHubTokenWithResult(req));
             if (req.user?.githubAuthInvalid) {
                 if (req.user?.githubAuthInvalid) await clearSessionForReauth(req);
                 res.status(401).json({ error: 'GitHub authentication expired', code: 'GITHUB_REAUTH_REQUIRED', message: 'Your GitHub session has expired. Please log in again.' });
                 return;
-            }
-            if (refreshResult.status === 'temporarily-unavailable') {
-                console.warn('Proactive GitHub token refresh was temporarily unavailable; continuing with the unexpired session token');
             }
         }
         req.authenticationMethod = 'session';
