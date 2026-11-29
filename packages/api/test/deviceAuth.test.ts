@@ -226,7 +226,11 @@ test('device sign-in: a user without access to the relay installation gets no se
   }
 });
 
-test('device sign-in: the instance whitelist still applies', async () => {
+test('device sign-in: the instance whitelist still applies', async (t) => {
+  t.after(async () => {
+    await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+    await loadSettingsFromConfig();
+  });
   await setPersistedConfig(db, 'settings', { github_user_whitelist: ['someone-else'] });
   await loadSettingsFromConfig();
 
