@@ -100,12 +100,14 @@ describe('structured review finding extraction', () => {
         assert.strictEqual(parseStructuredReview(incomplete).status, 'invalid');
     });
 
-    test('rejects suggestion metadata outside the concise heading contract', () => {
+    test('shows suggestion metadata outside the concise heading contract verbatim', () => {
         const cluttered = STRUCTURED_REVIEW.replace(
             '### S1: Consider a durable publication outbox\n',
             '### S1: Consider a durable publication outbox\n- **autoFix:** false\n',
         );
-        assert.strictEqual(parseStructuredReview(cluttered).status, 'invalid');
+        const parsed = parseStructuredReview(cluttered);
+        assert.strictEqual(parsed.status, 'valid_with_blockers');
+        assert.match(parsed.suggestions[0].description, /shown verbatim:_\n\n {4}- \*\*autoFix:\*\* false\n/);
     });
 
     test('requires reasoning beneath each new suggestion heading', () => {
