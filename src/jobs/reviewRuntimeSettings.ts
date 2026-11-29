@@ -14,7 +14,7 @@ export interface ReviewRuntimeSettings {
 }
 
 export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promise<ReviewRuntimeSettings> {
-    const fastAnalysisModelDefault = process.env.ANALYSIS_MODEL_FAST || '';
+    const fastAnalysisModelDefault = '';
     const defaults: ReviewRuntimeSettings = {
         reviewPromptOverride: '',
         reviewContextEnabled: true,

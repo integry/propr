@@ -288,7 +288,7 @@ async function collectUnprocessedComments(
         if (filterResult.shouldFilter) continue;
 
         // Check trigger: PR must have a processing label OR comment must contain trigger keyword
-        const triggerResult = checkCommentTrigger(comment.body || '', correlationId);
+        const triggerResult = checkCommentTrigger(comment.body || '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (!hasProcessingLabel && !triggerResult.isTriggered) continue;
 
         const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${pr.number}:${comment.id}`;

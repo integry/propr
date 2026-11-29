@@ -4,8 +4,9 @@ import { withDefaultRepoOptions } from './configRepoValidation.js';
 type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loadGitHubAttachmentCapacity'>;
 
 export async function loadReposWithAttachmentCapacity(configStore: RepoConfigStore) {
-  const repos = (await configStore.loadMonitoredReposRaw()).map(withDefaultRepoOptions);
-  return Promise.all(repos.map(async repo => {
+  const stored = await configStore.loadMonitoredReposRaw();
+  const repos = stored.map(withDefaultRepoOptions);
+  const decorated = await Promise.all(repos.map(async repo => {
     const plan = repo.visualPreview?.githubAttachmentPlan ?? 'auto';
     return {
       ...repo,
@@ -16,4 +17,5 @@ export async function loadReposWithAttachmentCapacity(configStore: RepoConfigSto
       },
     };
   }));
+  return { stored, decorated };
 }

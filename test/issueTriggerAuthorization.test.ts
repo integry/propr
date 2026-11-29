@@ -1,52 +1,27 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert';
 import { isAuthorizedIssueTriggerActor } from '../packages/core/src/daemon/issueTriggerAuthorization.js';
+import { db, closeConnection } from '../packages/core/src/db/connection.js';
+import { loadSettingsFromConfig } from '../packages/core/src/daemon/configLoader.js';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
-function withEnv(
-    values: { GITHUB_USER_WHITELIST?: string; GITHUB_BOT_USERNAME?: string },
-    fn: () => void
-): void {
-    const previousWhitelist = process.env.GITHUB_USER_WHITELIST;
-    const previousBotUsername = process.env.GITHUB_BOT_USERNAME;
+after(closeConnection);
 
-    if (values.GITHUB_USER_WHITELIST === undefined) {
-        delete process.env.GITHUB_USER_WHITELIST;
-    } else {
-        process.env.GITHUB_USER_WHITELIST = values.GITHUB_USER_WHITELIST;
-    }
-
-    if (values.GITHUB_BOT_USERNAME === undefined) {
-        delete process.env.GITHUB_BOT_USERNAME;
-    } else {
-        process.env.GITHUB_BOT_USERNAME = values.GITHUB_BOT_USERNAME;
-    }
-
-    try {
-        fn();
-    } finally {
-        if (previousWhitelist === undefined) {
-            delete process.env.GITHUB_USER_WHITELIST;
-        } else {
-            process.env.GITHUB_USER_WHITELIST = previousWhitelist;
-        }
-
-        if (previousBotUsername === undefined) {
-            delete process.env.GITHUB_BOT_USERNAME;
-        } else {
-            process.env.GITHUB_BOT_USERNAME = previousBotUsername;
-        }
-    }
+async function withWhitelist(value: string | undefined, fn: () => void): Promise<void> {
+    await setPersistedConfig(db, 'settings', { github_user_whitelist: value?.split(',') ?? [] });
+    await loadSettingsFromConfig();
+    fn();
 }
 
-test('issue trigger authorization allows configured app bot even when whitelist is gated', () => {
-    withEnv({ GITHUB_USER_WHITELIST: 'integry,github-actions[bot]', GITHUB_BOT_USERNAME: 'propr-dev[bot]' }, () => {
+test('issue trigger authorization allows the ProPR app bot even when whitelist is gated', async () => {
+    await withWhitelist('integry,github-actions[bot]', () => {
         assert.equal(isAuthorizedIssueTriggerActor('propr-dev[bot]'), true);
         assert.equal(isAuthorizedIssueTriggerActor('PROPR-DEV[bot]'), true);
     });
 });
 
-test('issue trigger authorization still rejects other non-whitelisted actors', () => {
-    withEnv({ GITHUB_USER_WHITELIST: 'integry,github-actions[bot]', GITHUB_BOT_USERNAME: 'propr-dev[bot]' }, () => {
+test('issue trigger authorization still rejects other non-whitelisted actors', async () => {
+    await withWhitelist('integry,github-actions[bot]', () => {
         assert.equal(isAuthorizedIssueTriggerActor('mallory'), false);
         assert.equal(isAuthorizedIssueTriggerActor('propr-dev'), false);
         assert.equal(isAuthorizedIssueTriggerActor('other-app[bot]'), false);
@@ -54,15 +29,15 @@ test('issue trigger authorization still rejects other non-whitelisted actors', (
     });
 });
 
-test('issue trigger authorization preserves normal whitelist behavior', () => {
-    withEnv({ GITHUB_USER_WHITELIST: 'integry,github-actions[bot]', GITHUB_BOT_USERNAME: 'propr-dev[bot]' }, () => {
+test('issue trigger authorization preserves normal whitelist behavior', async () => {
+    await withWhitelist('integry,github-actions[bot]', () => {
         assert.equal(isAuthorizedIssueTriggerActor('integry'), true);
         assert.equal(isAuthorizedIssueTriggerActor('github-actions[bot]'), true);
     });
 });
 
-test('issue trigger authorization remains open when whitelist is unset', () => {
-    withEnv({ GITHUB_BOT_USERNAME: 'propr-dev[bot]' }, () => {
+test('issue trigger authorization remains open when whitelist is unset', async () => {
+    await withWhitelist(undefined, () => {
         assert.equal(isAuthorizedIssueTriggerActor('anyone'), true);
         assert.equal(isAuthorizedIssueTriggerActor(undefined), true);
     });

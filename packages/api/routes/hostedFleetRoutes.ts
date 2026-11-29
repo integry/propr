@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { db } from '@propr/core';
+import { db, getUserWhitelist } from '@propr/core';
 import { getBootstrapAdminUsernames } from '../authorization.js';
 
 interface HostedFleetRoutesDeps {
@@ -100,7 +100,7 @@ export function createHostedFleetRoutes({
     fleetSecret = process.env.PROPR_FLEET_CONTROL_SECRET,
     initialAdminGithubUserId = process.env.PROPR_HOSTED_INITIAL_ADMIN_GITHUB_USER_ID,
     initialAdminGithubLogin = process.env.PROPR_HOSTED_INITIAL_ADMIN_GITHUB_LOGIN,
-    githubUserWhitelist = process.env.GITHUB_USER_WHITELIST,
+    githubUserWhitelist,
     bootstrapAdminUsernames = getBootstrapAdminUsernames(),
     operationalStatus,
     queueStatus,
@@ -108,7 +108,6 @@ export function createHostedFleetRoutes({
     const canonicalInitialAdminGithubUserId = canonicalizeGithubUserId(initialAdminGithubUserId);
     const normalizedLogin = initialAdminGithubLogin?.trim().toLowerCase() ?? '';
     const normalizedBootstrapAdmins = normalizeUsernames(bootstrapAdminUsernames);
-    const normalizedWhitelist = normalizeUsernames((githubUserWhitelist ?? '').split(','));
 
     function isAuthorized(req: Request): boolean {
         const supplied = req.get('x-propr-fleet-secret') ?? '';
@@ -138,6 +137,7 @@ export function createHostedFleetRoutes({
             res.status(503).json({ error: 'Bootstrap status is unavailable' });
             return;
         }
+        const normalizedWhitelist = normalizeUsernames(githubUserWhitelist === undefined ? getUserWhitelist() : githubUserWhitelist.split(','));
         const environmentBootstrapActive = normalizedLogin.length > 0
             && normalizedBootstrapAdmins.has(normalizedLogin);
 

@@ -25,6 +25,8 @@ const processCommentEvent = mock.fn(async () => undefined);
 await mock.module('@propr/core', {
     namedExports: {
         getEpicExecutionQueue: mock.fn(async () => null),
+        getBotUsername: () => 'propr-dev[bot]',
+        getFollowupKeywords: () => [],
         findIssueSubmission,
         findPlanIssueByRepoAndNumber: mock.fn(async () => undefined),
         gateAutoMergeArming,

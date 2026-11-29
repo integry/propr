@@ -103,6 +103,7 @@ await mock.module('@propr/core', { namedExports: {
     db: database, AI_COMMIT_AUTHOR: { name: 'Test Worker', email: 'worker@example.test' },
     logger: { ...log, withCorrelation: () => log },
     getStateManager: () => stateManager,
+    getBotUsername: () => 'propr-dev[bot]',
     hashTaskAttemptToken: () => 'hash',
     retryConfigs: { githubApi: {} }, withRetry: async (fn: () => unknown) => fn(),
     runWithExecutionAbortSignal: async (_signal: unknown, fn: () => unknown) => fn(),

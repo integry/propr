@@ -446,7 +446,6 @@ export function resolveConfig(env = process.env, overrides = {}) {
         frontendUrl: get('FRONTEND_URL') || (uiTunnelEnabled ? DEFAULT_PROPR_UI_ORIGIN : undefined) || defaultFrontendUrl,
         profile, indexingMode,
         ghOauthCallbackUrl: get('GH_OAUTH_CALLBACK_URL') || (uiTunnelEnabled && uiPublicApiUrl ? `${uiPublicApiUrl}/api/auth/github/callback` : `http://localhost:${apiHostPort}/api/auth/github/callback`),
-        githubBotUsername: get('GITHUB_BOT_USERNAME') || 'propr.dev[bot]',
         indexingScanInterval: get('INDEXING_SCAN_INTERVAL_MS') || '300000',
         indexingReindexInterval: get('INDEXING_REINDEX_INTERVAL_MS') || '86400000',
         mistralApiKey,
@@ -1281,7 +1280,6 @@ export function buildServiceSpec(cfg, service) {
                 ] : []),
                 '-v', `${cfg.envFileHost}:/usr/src/app/.env:ro`,
                 '-v', '/tmp/pr-worktrees:/tmp/pr-worktrees',
-                '-e', `GITHUB_BOT_USERNAME=${cfg.githubBotUsername}`,
                 '-e', 'STAGING_ENV_FILE=/usr/src/app/.env',
             ]);
         case 'worker':
@@ -1330,7 +1328,6 @@ export function buildServiceSpec(cfg, service) {
                 '-v', `${cfg.hostRepos}:/usr/src/app/repos`,
                 '-v', '/tmp/claude-logs:/tmp/claude-logs',
                 '-v', '/tmp/propr-egress:/tmp/propr-egress',
-                '-e', `GITHUB_BOT_USERNAME=${cfg.githubBotUsername}`,
                 '-e', 'STAGING_ENV_FILE=/usr/src/app/.env',
                 '-e', `INDEXING_SCAN_INTERVAL_MS=${cfg.indexingScanInterval}`,
                 '-e', `INDEXING_REINDEX_INTERVAL_MS=${cfg.indexingReindexInterval}`,

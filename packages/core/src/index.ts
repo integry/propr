@@ -32,6 +32,7 @@ export { buildAnalysisSafetySuffix } from './agents/impl/utils/analysisPromptSaf
 export { sanitizeAgentReport } from './agents/agentReportSanitizer.js';
 export { resolveEffectiveContextRepositories } from './agents/agentGitAccess.js';
 export { formatResetTime, addModelSpecificDelay, parseResetTimeFromMessage, calculateNextRoundHourPlus2Minutes, formatRetryTime, hoursUntil } from './utils/scheduling.js';
+export { isGithubUserWhitelisted } from './utils/userWhitelist.js';
 export { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from './utils/commentFilters.js';
 export { ensureGitRepository } from './utils/git/gitValidation.js';
 export { safeRemoveLabel, safeAddLabel, safeUpdateLabels } from './utils/github/labelOperations.js';
@@ -91,7 +92,7 @@ export type { PlanIssueDefaultSelection } from './config/planIssueDefaultSelecti
 export { getPlanIssueDefaultSelection } from './config/planIssueDefaultSelection.js';
 export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection.js';
 export { resolveConfiguredModel } from './config/configuredModel.js';
-export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError } from './config/modelAliases.js';
+export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
 export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
@@ -471,16 +472,16 @@ export type {
 } from './agents/impl/utils/antigravityOutputParser.js';
 
 export {
-    getReposFromEnv,
     getRepos,
-    seedMonitoredReposFromEnvironment,
     isMonitoredRepository, monitoredRepositoryFilter, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,
     type RepositoryAutoAssignment,
-    resolveMonitoredRepositories,
     getAiPrimaryTag,
+    getFollowupKeywords,
+    bootstrapEnvironmentSettings,
+    warnAboutRemovedEnvironmentSettings,
     getPrimaryProcessingLabels,
     getUserWhitelist,
     getBotUsername,

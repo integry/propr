@@ -9,7 +9,7 @@ import { Redis } from 'ioredis';
 import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
 import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
 import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo } from '@propr/core';
-import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig } from '@propr/core';
+import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig, bootstrapEnvironmentSettings, detectBotUsername } from '@propr/core';
 import { setUltrafixDeps, startIdleShutdownListener, validateAttachmentBaseUrlConfig } from '@propr/core';
 import {
     AGENT_RUNTIME_BUILD_QUEUE_NAME,
@@ -59,18 +59,6 @@ const AI_DONE_TAG = process.env.AI_DONE_TAG || 'AI-done';
 
 // Redis channel for real-time config update notifications
 const CONFIG_EVENT_CHANNEL = 'system:config:events';
-
-async function getAiPrimaryTag(): Promise<string> {
-    try {
-        if (process.env.CONFIG_REPO) {
-            return await loadAiPrimaryTag();
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.warn({ error: err.message }, 'Failed to load AI primary tag from config, using fallback');
-    }
-    return process.env.AI_PRIMARY_TAG || 'AI';
-}
 
 async function resetWorkerQueues(): Promise<void> {
     logger.info('Resetting worker queue data...');
@@ -193,21 +181,20 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
     initializeSpritesRuntime();
 
+    await bootstrapEnvironmentSettings();
+    await loadSettingsFromConfig();
+    await detectBotUsername();
+
     try {
-        if (process.env.CONFIG_REPO) {
-            const settings = await loadSettings();
-            workerConcurrency = resolveWorkerConcurrency(settings?.worker_concurrency);
-            logger.info({ concurrency: workerConcurrency }, 'Resolved worker concurrency with config repo override');
-            await loadSettingsFromConfig();
-            logger.info('Successfully initialized runtime settings from config repo');
-        }
+        const settings = await loadSettings();
+        workerConcurrency = resolveWorkerConcurrency(settings?.worker_concurrency);
     } catch (error) {
         const err = error as Error;
         logger.warn({ error: err.message }, 'Failed to load settings from config, using environment fallbacks for worker runtime settings');
     }
 
     try {
-        aiPrimaryTag = await getAiPrimaryTag();
+        aiPrimaryTag = await loadAiPrimaryTag();
     } catch (error) {
         const err = error as Error;
         logger.warn({ error: err.message }, 'Failed to load AI primary tag, using default');
@@ -360,7 +347,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
                 }
 
-                if (event.subtype === 'settings_update') {
+                if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
                     logger.info('Reloading worker runtime settings due to settings_update event...');
                     try {
                         await loadSettingsFromConfig();

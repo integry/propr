@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import type { McpPrincipal } from '../mcp/policy.js';
 import type { ToolDeps } from '../mcp/tools.js';
 
-test('trigger access tools split bots, preserve revisions and reject unsafe or environment-owned writes', async () => {
+test('trigger access tools split bots, preserve revisions and reject unsafe writes and import the bootstrap allowlist', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'mcp-trigger-access-'));
   const previousEnvironment = {
     dataDir: process.env.DATA_DIR,
@@ -54,17 +54,14 @@ test('trigger access tools split bots, preserve revisions and reject unsafe or e
 
     process.env.GITHUB_USER_WHITELIST = 'environment-user,dependabot[bot]';
     process.env.GITHUB_USER_BLACKLIST = 'blocked-user';
+    await core.bootstrapEnvironmentSettings();
     const environmentRead = (await get.run({ principal, args: {} })).data as any; // eslint-disable-line @typescript-eslint/no-explicit-any
     assert.deepEqual(environmentRead.users.allowlist, ['environment-user']);
     assert.deepEqual(environmentRead.users.blocklist, ['blocked-user']);
     assert.deepEqual(environmentRead.bots.allowlist, ['dependabot[bot]']);
     assert.match(environmentRead.bots.allowlistDescription, /Explicit \[bot\]-suffixed entries.*unsuffixed entries also authorize/s);
-    assert.equal(environmentRead.users.source.allowlist, 'environment');
-    assert.equal(environmentRead.users.editable.allowlist, false);
-    await assert.rejects(
-      update.run({ principal, args: update.schema.parse({ expectedRevision: environmentRead.revision, addUsers: ['alice'], idempotencyKey: 'environment-write' }) }),
-      (error: unknown) => error instanceof McpError && error.code === 'SETTING_ENVIRONMENT_MANAGED' && error.status === 409 && error.message.includes('GITHUB_USER_WHITELIST'),
-    );
+    assert.equal(environmentRead.users.source.allowlist, 'settings');
+    assert.equal(environmentRead.users.editable.allowlist, true);
 
     delete process.env.GITHUB_USER_WHITELIST;
     delete process.env.GITHUB_USER_BLACKLIST;
@@ -75,7 +72,7 @@ test('trigger access tools split bots, preserve revisions and reject unsafe or e
     assert.deepEqual(added.bots.allowlist, []);
     assert.match(added.notes.join(' '), /bots\.allowlist reports only explicit.*not an exhaustive list.*unsuffixed entry also authorizes.*\[bot\] login/s);
     assert.deepEqual((await core.loadSettings()).github_user_whitelist, ['alice', 'renovate']);
-    process.env.GITHUB_USER_WHITELIST = 'alice,renovate';
+    await core.loadSettingsFromConfig();
     assert.equal(core.filterCommentByAuthor('renovate[bot]', 'Bot').shouldFilter, false);
     delete process.env.GITHUB_USER_WHITELIST;
 
@@ -89,7 +86,7 @@ test('trigger access tools split bots, preserve revisions and reject unsafe or e
     const caseDistinctAddition = (await update.run({ principal, args: update.schema.parse({ expectedRevision: beforeCaseDistinctAddition.revision, addUsers: ['bob'], idempotencyKey: 'preserve-case-distinct-users' }) })).data as any; // eslint-disable-line @typescript-eslint/no-explicit-any
     assert.deepEqual(caseDistinctAddition.users.allowlist, ['alice', 'Alice', 'bob']);
     assert.deepEqual((await core.loadSettings()).github_user_whitelist, ['alice', 'Alice', 'bob']);
-    process.env.GITHUB_USER_WHITELIST = 'alice,Alice,bob';
+    await core.loadSettingsFromConfig();
     assert.equal(core.filterCommentByAuthor('alice', 'User').shouldFilter, false);
     assert.equal(core.filterCommentByAuthor('Alice', 'User').shouldFilter, false);
     delete process.env.GITHUB_USER_WHITELIST;

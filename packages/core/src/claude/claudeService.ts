@@ -6,7 +6,6 @@ import { getDefaultModel, resolveModelAlias } from '../config/modelAliases.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentExecutionResult, AgentTerminationReason, AnalysisResult } from '../agents/types.js';
 import { generateTaskImportPrompt, IssueRef, IssueDetails } from './prompts/promptGenerator.js';
-import { buildClaudeDockerImage as buildDockerImageInternal } from './docker/dockerExecutor.js';
 import { runAgent } from '../agents/runtime/registry.js';
 import { buildClaudeServiceRunSpec } from './claudeServiceRunSpec.js';
 import {
@@ -26,6 +25,7 @@ import { recordLLMMetrics } from '../utils/llmMetrics.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../utils/llmLogger.js';
 import type { ExecutionType, ConversationStep } from '../utils/llmMetrics.types.js';
 import { executeWithUsageTracking, type UsageTrackingMetrics } from '../agents/impl/utils/index.js';
+import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import { DEFAULT_AGENT_DOCKER_IMAGES, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../agents/constants.js';
 import type { ReasoningLevel } from '@propr/shared';
 import { loadSummarizationSettings } from '../config/configManager.js';
@@ -35,7 +35,7 @@ import type { SyntheticRoutingSession } from '../services/syntheticRoutingServic
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 export { UsageLimitError, type IssueRef, type IssueDetails };
 
-const CLAUDE_DOCKER_IMAGE: string = process.env.AGENT_DOCKER_IMAGE || DEFAULT_AGENT_DOCKER_IMAGES.claude;
+const CLAUDE_DOCKER_IMAGE = readManagedAgentPin()?.image ?? DEFAULT_AGENT_DOCKER_IMAGES.claude;
 const CLAUDE_CONFIG_PATH: string = process.env.CLAUDE_CONFIG_PATH || path.join(os.homedir(), '.claude');
 const CLAUDE_MAX_TURNS: number = parseInt(process.env.CLAUDE_MAX_TURNS || '1000', 10);
 const CLAUDE_TIMEOUT_MS: number = parseInt(process.env.CLAUDE_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
@@ -269,7 +269,7 @@ export async function generateTaskSummary(options: GenerateTaskSummaryOptions): 
     }
 }
 
-export const buildClaudeDockerImage = buildDockerImageInternal;
+export { buildClaudeDockerImage } from './docker/dockerExecutor.js';
 
 export { generateTaskImportPrompt };
 

@@ -213,3 +213,7 @@ The command checks the cap before it creates anything: with a `--volume-size` ov
 - **Agent runs fail at once.** Check the agent runtime credential: `SPRITES_TOKEN` for Sprites, `PROPR_FLY_API_TOKEN` for Fly Machines.
 - **A container crash-loops after a redeploy that changed the layout.** `flyctl deploy` merges `propr-machine.json` into the Machine's live config and keeps keys the file leaves out. The file therefore sends Machine `volumes` and every container's `mounts` as `[]`, which clears them. After deploying, the command checks the Machine. If any of those keys are still there, it destroys the Machine, waits for the data volume to detach and deploys again, so the new Machine attaches the same volume with SQLite and Redis intact. A stale key that survives even that stops the deploy with an error. To inspect the live config, use `fly machine status <machine-id> --app <app> --display-config`.
 - **Sign-in redirects to the wrong host.** The URLs follow the deploy: `https://<app>.fly.dev` without a tunnel, or `https://t-<id>.propr.dev` with Connect. Redeploy after you add or remove the tunnel flags.
+
+### Register repositories after first boot
+
+Pass `--repo owner/repo` to `propr deploy fly` to add repositories through the running API with an instance administrator’s GitHub token. For a manual or headless deployment, point the CLI at the instance with `propr remote https://<app>.fly.dev` and use `propr repo add owner/repo`.
