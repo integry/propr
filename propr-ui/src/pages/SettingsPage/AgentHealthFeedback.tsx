@@ -6,6 +6,14 @@ import type { AgentHealthState } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
 import InlineCodeText from './InlineCodeText';
 
+/** An agent with no stored login was never signed in; anything else that needs auth has lapsed. */
+const NOT_SIGNED_IN = /No credentials are stored|\bnot (?:logged|signed) in\b/i;
+
+function authRequiredTitle(error: string | undefined): string {
+  if (/OS keyring/.test(error ?? '')) return 'Login not readable by agent containers';
+  return NOT_SIGNED_IN.test(error ?? '') ? 'Not signed in' : 'Authentication expired';
+}
+
 export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck, readOnly }: {
   agent: AgentConfig;
   health: AgentHealthState;
@@ -25,8 +33,7 @@ export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck,
   const rateLimited = health.errorCode === 'rate_limit';
   const title = health.errorCode === 'preparation_failed' ? 'Agent image preparation failed'
     : health.errorCode === 'runtime_unavailable' ? 'Agent runtime unavailable' : rateLimited ? 'Rate limit exceeded'
-    : health.errorCode === 'auth_required' ? (/OS keyring/.test(health.error ?? '') ? 'Login not readable by agent containers' : 'Authentication expired')
-      : 'Agent unavailable';
+    : health.errorCode === 'auth_required' ? authRequiredTitle(health.error) : 'Agent unavailable';
   return (
     <>
       <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">

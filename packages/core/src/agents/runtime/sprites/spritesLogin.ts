@@ -1,7 +1,8 @@
 import type { Sprite } from '@fly/sprites';
 import logger from '../../../utils/logger.js';
 import {
-    assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment,
+    assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
+    REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment,
     RemoteLoginCapacityError, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesProvisioning.js';
@@ -44,7 +45,7 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
         }
         const environment = remoteLoginEnvironment(request, SPRITE_LOGIN_PATH);
         const command = sprite.spawn('sudo', ['-n', SU_EXEC, 'node', 'env', '-i', ...environment, ...request.command],
-            { tty: true, cwd: REMOTE_LOGIN_HOME, cols: 120, rows: 40 });
+            { tty: true, cwd: REMOTE_LOGIN_HOME, cols: REMOTE_LOGIN_COLUMNS, rows: REMOTE_LOGIN_ROWS });
         const listeners: Array<(chunk: string) => void> = [];
         const buffered: string[] = [];
         const emit = (chunk: string) => {

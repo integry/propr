@@ -51,6 +51,14 @@ export class RemoteLoginCapacityError extends Error {
 /** How long a login waits for a Sprite or Machine slot before it fails with the cap in the message. */
 export const REMOTE_LOGIN_SLOT_WAIT_MS = 30_000;
 
+/**
+ * Terminal size of the login PTY. Wide enough that the CLIs' terminal UIs
+ * never wrap or truncate a sign-in URL (an OAuth authorize URL is ~600
+ * characters), so it reaches the session output on one line.
+ */
+export const REMOTE_LOGIN_COLUMNS = 1000;
+export const REMOTE_LOGIN_ROWS = 40;
+
 /** Only absolute paths under the agent home, without traversal, are read from or created on the runtime. */
 export function assertRemoteLoginPath(value: string): string {
     if (!value.startsWith(REMOTE_LOGIN_HOME + '/') || /[\0\r\n]/.test(value)

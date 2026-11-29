@@ -81,6 +81,8 @@ describe('Fly Machines interactive login', () => {
         const script = flyLoginRelayScript({ command: ['claude', 'auth', 'login'], environment: { A: "it's" }, directories: ['/home/node/.claude'] });
         assert.match(script, new RegExp(`mkfifo ${FLY_LOGIN_DIR}/in`));
         assert.match(script, /script -qfec '.*su-exec.*node.*env.*-i.*HOME=\/home\/node.*claude.*auth.*login.*'/);
+        // A 1000-column PTY so the CLIs never wrap a sign-in URL; `script` cannot size it from the FIFO.
+        assert.match(script, /script -qfec 'stty cols 1000 rows 40 2>\/dev\/null; exec /);
         assert.match(script, /exec 3> \/run\/propr-login\/in/);
         assert.match(script, /mv \/run\/propr-login\/exit.tmp \/run\/propr-login\/exit/);
         assert.match(script, /su-exec node mkdir -p -m 700 '\/home\/node\/.claude'/);
@@ -191,7 +193,7 @@ describe('Fly Machines interactive login', () => {
 });
 
 function fakeSprite(files: Record<string, string> = {}) {
-    const calls = { exec: [] as string[][], spawned: [] as string[][], stdin: [] as string[] };
+    const calls = { exec: [] as string[][], spawned: [] as string[][], spawnOptions: [] as unknown[], stdin: [] as string[] };
     const command = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill() {} });
     command.stdin.on('data', chunk => calls.stdin.push(chunk.toString()));
     const sprite = {
@@ -202,7 +204,7 @@ function fakeSprite(files: Record<string, string> = {}) {
             if (args.includes('/bin/sh')) return { stdout: target in files ? `F:${b64(files[target])}` : 'M', stderr: '', exitCode: 0 };
             return { stdout: '', stderr: '', exitCode: 0 };
         },
-        spawn(file: string, args: string[]) { calls.spawned.push([file, ...args]); return command; },
+        spawn(file: string, args: string[], options?: unknown) { calls.spawned.push([file, ...args]); calls.spawnOptions.push(options); return command; },
     };
     return { sprite, command, calls };
 }
@@ -227,6 +229,8 @@ describe('Sprites interactive login', () => {
         assert.deepEqual(spawned.slice(0, 6), ['sudo', '-n', '/usr/local/bin/su-exec', 'node', 'env', '-i']);
         assert.ok(spawned.includes('HOME=/home/node'));
         assert.deepEqual(spawned.slice(-3), ['codex', 'login', '--device-auth']);
+        // Wide enough that no CLI wraps or truncates a sign-in URL.
+        assert.deepEqual(calls.spawnOptions[0], { tty: true, cwd: '/home/node', cols: 1000, rows: 40 });
         const output: string[] = [];
         command.stdout.write('Enter code ABCD-1234\n');
         login.onOutput(chunk => output.push(chunk));

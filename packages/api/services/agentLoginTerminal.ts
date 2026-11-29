@@ -2,6 +2,11 @@
  * Terminal output sanitizer for agent login sessions: drops escape
  * sequences and unsafe control characters and normalises carriage returns,
  * so provider CLIs render as plain text in the browser.
+ *
+ * OSC 8 hyperlinks (`ESC ] 8 ; params ; URI ST label ESC ] 8 ; ; ST`) are the
+ * one escape whose payload matters: a CLI may show a shortened or wrapped
+ * label for a sign-in URL. When the label differs from the target, the target
+ * is written out as plain text after the label so a link never disappears.
  */
 
 export type TerminalEscapeState = 'text' | 'escape' | 'escape_intermediate' | 'csi'
@@ -10,15 +15,24 @@ export type TerminalEscapeState = 'text' | 'escape' | 'escape_intermediate' | 'c
 export interface TerminalSanitizerState {
   escapeState: TerminalEscapeState;
   outputEndedWithCarriageReturn?: boolean;
+  /** Body of the OSC being read; undefined for other control strings or once it is too long. */
+  controlString?: string;
+  /** The OSC 8 hyperlink whose label is being written. */
+  hyperlink?: { uri: string; label: string };
 }
 
 type EscapeSequenceState = Exclude<TerminalEscapeState, 'text'>;
 
 const CONTROL_STRING_STARTS = new Set([']', 'P', 'X', '^', '_']);
 const C1_CONTROL_STRING_STARTS = new Set(['\u0090', '\u0098', '\u009d', '\u009e', '\u009f']);
-const CSI_FINAL_CHARACTER = /[\u0040-\u007e]/u;
-const ESCAPE_INTERMEDIATE_CHARACTER = /[\u0020-\u002f]/u;
+const OSC_STARTS = new Set([']', '\u009d']);
+const CSI_FINAL_CHARACTER = /[@-~]/u;
+const ESCAPE_INTERMEDIATE_CHARACTER = /[ -/]/u;
 const UNSAFE_CONTROL_RANGES = [[0x00, 0x08], [0x0b, 0x0c], [0x0e, 0x1a], [0x1c, 0x1f], [0x7f, 0x9f]];
+/** Longer OSC bodies or labels are not tracked (an OAuth authorize URL is well under this). */
+const MAX_TRACKED_LENGTH = 8192;
+/** A printable URI with a scheme and no whitespace; anything else in an OSC 8 target is dropped. */
+const HYPERLINK_TARGET = /^[a-z][a-z0-9+.-]*:\S+$/iu;
 
 const ESCAPE_TRANSITIONS: Record<
   EscapeSequenceState,
@@ -55,21 +69,75 @@ function isUnsafeControlCharacter(value: string): boolean {
   return UNSAFE_CONTROL_RANGES.some(([start, end]) => code >= start && code <= end);
 }
 
+/** Plain-text form of a closed hyperlink: its target, unless the label already shows it. */
+function closeHyperlink(session: TerminalSanitizerState): string {
+  const link = session.hyperlink;
+  session.hyperlink = undefined;
+  if (!link) return '';
+  // A wrapped or redrawn label carries line breaks and spaces the target does not.
+  if (link.label.replace(/\s+/gu, '') === link.uri) return '';
+  return `${/\S$/u.test(link.label) ? ' ' : ''}${link.uri}`;
+}
+
+/** Applies a finished OSC body; returns text to emit. Only OSC 8 (hyperlinks) has any. */
+function finishOsc(session: TerminalSanitizerState, body: string): string {
+  if (!body.startsWith('8;')) return '';
+  const separator = body.indexOf(';', 2);
+  if (separator === -1) return '';
+  const uri = body.slice(separator + 1);
+  const closed = closeHyperlink(session);
+  if (HYPERLINK_TARGET.test(uri) && !Array.from(uri).some(isUnsafeControlCharacter)) session.hyperlink = { uri, label: '' };
+  return closed;
+}
+
+function appendToControlString(session: TerminalSanitizerState, value: string): void {
+  if (session.controlString === undefined) return;
+  session.controlString = session.controlString.length < MAX_TRACKED_LENGTH ? session.controlString + value : undefined;
+}
+
+/** Advances an escape sequence by one character; returns text to emit when it completes an OSC 8. */
+function advanceEscape(session: TerminalSanitizerState, state: EscapeSequenceState, value: string): string {
+  const next = ESCAPE_TRANSITIONS[state](value);
+  session.escapeState = next;
+  if (state === 'escape' && next === 'control_string') {
+    session.controlString = OSC_STARTS.has(value) ? '' : undefined;
+    return '';
+  }
+  if (state !== 'control_string' && state !== 'control_string_escape') return '';
+  if (next === 'text') {
+    const body = session.controlString;
+    session.controlString = undefined;
+    return body === undefined ? '' : finishOsc(session, body);
+  }
+  if (next === 'control_string') appendToControlString(session, value);
+  return '';
+}
+
+function writeVisible(session: TerminalSanitizerState, value: string): string {
+  const link = session.hyperlink;
+  if (link) {
+    if (link.label.length < MAX_TRACKED_LENGTH) link.label += value;
+    else session.hyperlink = undefined;
+  }
+  return value;
+}
+
 export function sanitizeTerminalChunk(session: TerminalSanitizerState, chunk: string): string {
   let sanitized = '';
   for (const value of chunk) {
     const state = session.escapeState;
     if (state !== 'text') {
-      session.escapeState = ESCAPE_TRANSITIONS[state](value);
+      sanitized += advanceEscape(session, state, value);
       continue;
     }
     const escapeState = startEscapeSequence(value);
     if (escapeState) {
       session.escapeState = escapeState;
+      session.controlString = value === '\u009d' ? '' : undefined;
       continue;
     }
     if (value === '\r') {
-      sanitized += '\n';
+      sanitized += writeVisible(session, '\n');
       session.outputEndedWithCarriageReturn = true;
       continue;
     }
@@ -78,7 +146,7 @@ export function sanitizeTerminalChunk(session: TerminalSanitizerState, chunk: st
       continue;
     }
     session.outputEndedWithCarriageReturn = false;
-    if (!isUnsafeControlCharacter(value)) sanitized += value;
+    if (!isUnsafeControlCharacter(value)) sanitized += writeVisible(session, value);
   }
   return sanitized;
 }

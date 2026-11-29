@@ -28,7 +28,7 @@ import {
   type RemoteLoginBackend,
   type RemoteLoginResolver,
 } from './agentLoginRemote.js';
-import { sanitizeTerminalChunk, type TerminalEscapeState } from './agentLoginTerminal.js';
+import { sanitizeTerminalChunk, type TerminalSanitizerState } from './agentLoginTerminal.js';
 
 export { AgentLoginInputError } from './agentLoginDocker.js';
 
@@ -64,7 +64,7 @@ export interface AgentLoginSessionSnapshot {
   error?: string;
 }
 
-interface AgentLoginSession extends AgentLoginSessionSnapshot {
+interface AgentLoginSession extends AgentLoginSessionSnapshot, TerminalSanitizerState {
   owner: string;
   credentialPath: string;
   containerName: string;
@@ -77,8 +77,6 @@ interface AgentLoginSession extends AgentLoginSessionSnapshot {
   timeout?: ReturnType<typeof setTimeout>;
   retentionTimeout?: ReturnType<typeof setTimeout>;
   cleanupStarted?: boolean;
-  escapeState: TerminalEscapeState;
-  outputEndedWithCarriageReturn?: boolean;
 }
 
 export type { DockerCommandResult } from './agentLoginDockerProcess.js';

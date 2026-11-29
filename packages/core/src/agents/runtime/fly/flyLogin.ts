@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import logger from '../../../utils/logger.js';
 import {
-    assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment,
+    assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
+    REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment,
     RemoteLoginCapacityError, shellQuote, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
@@ -40,8 +41,11 @@ export interface FlyLoginOptions {
  */
 export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories'>): string {
     const directories = request.directories.map(assertRemoteLoginPath);
-    const login = ['/usr/local/bin/su-exec', 'node', 'env', '-i', ...remoteLoginEnvironment(request, FLY_LOGIN_PATH), ...request.command]
+    const cli = ['/usr/local/bin/su-exec', 'node', 'env', '-i', ...remoteLoginEnvironment(request, FLY_LOGIN_PATH), ...request.command]
         .map(shellQuote).join(' ');
+    // `script` cannot copy a size from its FIFO stdin, so size the PTY before
+    // the CLI starts: a 0-column terminal makes the CLIs wrap sign-in URLs.
+    const login = `stty cols ${REMOTE_LOGIN_COLUMNS} rows ${REMOTE_LOGIN_ROWS} 2>/dev/null; exec ${cli}`;
     const d = FLY_LOGIN_DIR;
     return [
         'set -u',
