@@ -229,73 +229,24 @@ const AppContent: React.FC = () => {
                     <Route path="/login" element={<LoginPage />} />
                     <Route path="/desktop/pairing" element={<DesktopPairingPage />} />
                     <Route path="/revert" element={<RevertPage />} />
-                    <Route
-                      path="/"
-                      element={
-                        <Layout>
-                          <Dashboard />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/" element={<Layout><Dashboard /></Layout>} />
                     <Route path="/inbox" element={<Layout><InboxPage /></Layout>} />
                     <Route path="/analytics" element={<Layout><AnalyticsPage /></Layout>} />
                     {/* One route for the list and a selected repository
                         (`/repositories/<owner>/<repo>`), so selecting one keeps
                         the page mounted. */}
-                    <Route
-                      path="/repositories/*"
-                      element={
-                        <Layout>
-                          <RepositoriesPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/tasks"
-                      element={
-                        <Layout>
-                          <TasksPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/repositories/*" element={<Layout><RepositoriesPage /></Layout>} />
+                    <Route path="/tasks" element={<Layout><TasksPage /></Layout>} />
                     <Route path="/tasks/new" element={<Layout><TasksPage /><NewTaskPage /></Layout>} />
-                    <Route
-                      path="/tasks/:taskId"
-                      element={
-                        <Layout>
-                          <TasksPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/tasks/:taskId" element={<Layout><TasksPage /></Layout>} />
                     <Route path="/goals/:goalId?" element={<Layout><GoalsPage /></Layout>} />
                     <Route path="/automations/:definitionId?" element={<Layout><AgentsPage /></Layout>} />
                     <Route path="/automations/new" element={<Layout><AgentsPage isNew /></Layout>} />
                     <Route path="/automations/:definitionId/runs/:runId?" element={<Layout><AgentsPage section="runs" /></Layout>} />
                     <Route path="/agents/*" element={<LegacyAgentsRedirect />} />
-                    <Route
-                      path="/studio/new"
-                      element={
-                        <Layout>
-                          <PlanStudioPage isNew />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/studio/:draftId"
-                      element={
-                        <Layout>
-                          <PlanStudioPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/plans"
-                      element={
-                        <Layout>
-                          <PlansPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/studio/new" element={<Layout><PlanStudioPage isNew /></Layout>} />
+                    <Route path="/studio/:draftId" element={<Layout><PlanStudioPage /></Layout>} />
+                    <Route path="/plans" element={<Layout><PlansPage /></Layout>} />
                     <Route
                       path="/ai-agents"
                       element={
@@ -306,14 +257,7 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="/settings"
-                      element={
-                        <Layout>
-                          <SettingsPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/settings" element={<Layout><SettingsPage /></Layout>} />
                     <Route
                       path="/admin/members"
                       element={
@@ -324,22 +268,8 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="/summaries/:owner/:repo"
-                      element={
-                        <Layout>
-                          <SummaryBrowserPage />
-                        </Layout>
-                      }
-                    />
-                    <Route
-                      path="/llm-logs"
-                      element={
-                        <Layout>
-                          <LlmLogsPage />
-                        </Layout>
-                      }
-                    />
+                    <Route path="/summaries/:owner/:repo" element={<Layout><SummaryBrowserPage /></Layout>} />
+                    <Route path="/llm-logs" element={<Layout><LlmLogsPage /></Layout>} />
                     <Route
                       path="/mcp-logs"
                       element={
@@ -350,14 +280,7 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
-                    <Route
-                      path="*"
-                      element={
-                        <Layout>
-                          <NotFoundRouteContent />
-                        </Layout>
-                      }
-                    />
+                    <Route path="*" element={<Layout><NotFoundRouteContent /></Layout>} />
                       </Routes>
                     </Suspense>
                   </RouteChunkErrorBoundary>

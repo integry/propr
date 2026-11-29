@@ -4,8 +4,7 @@ import {
     updateVisualPreviewCredentialForCurrentOwner,
     visualPreviewOAuthCredentialService,
 } from './services/visualPreviewOAuth.js';
-import { githubUserGrantService } from './githubUserGrantService.js';
-import type { GitHubUserGrantService } from './githubUserGrantService.js';
+import { githubUserGrantService, type GitHubUserGrantService } from './githubUserGrantService.js';
 import { GitHubRefreshBackoff } from './githubRefreshBackoff.js';
 
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -22,12 +21,24 @@ interface GitHubTokenRefreshResponse {
 
 export type GitHubTokenRefreshStatus = 'refreshed' | 'not-needed' | 'reauth-required' | 'temporarily-unavailable';
 
-export interface GitHubTokenRefreshResult {
+type GitHubTokenFields = Pick<NonNullable<Request['user']>,
+    'accessToken' | 'refreshToken' | 'tokenExpiresAt' | 'refreshTokenExpiresAt'>;
+
+export interface GitHubTokenRefreshResult extends GitHubTokenFields {
     status: GitHubTokenRefreshStatus;
-    accessToken?: string;
-    refreshToken?: string;
-    tokenExpiresAt?: number;
-    refreshTokenExpiresAt?: number;
+}
+
+function tokenRefreshResult(
+    grant: GitHubTokenFields,
+    status: 'refreshed' | 'not-needed' = 'refreshed',
+): GitHubTokenRefreshResult {
+    return {
+        status,
+        accessToken: grant.accessToken,
+        refreshToken: grant.refreshToken,
+        tokenExpiresAt: grant.tokenExpiresAt,
+        refreshTokenExpiresAt: grant.refreshTokenExpiresAt,
+    };
 }
 
 const sessionRefreshes = new Map<string, { forced: boolean; promise: Promise<GitHubTokenRefreshResult> }>();
@@ -145,13 +156,7 @@ async function adoptStoredGrantAfterConflict(
         user.refreshTokenExpiresAt = stored.refreshTokenExpiresAt;
         delete user.githubAuthInvalid;
         await saveSession(req, `Adopted concurrently refreshed GitHub token for user ${user.username}`);
-        return {
-            status: 'refreshed',
-            accessToken: stored.accessToken,
-            refreshToken: stored.refreshToken,
-            tokenExpiresAt: stored.tokenExpiresAt,
-            refreshTokenExpiresAt: stored.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(stored);
     } catch (error) {
         console.warn('Could not verify a concurrent stored GitHub grant update:', (error as Error).message);
         return null;
@@ -188,13 +193,7 @@ async function synchronizeFromStoredGrant(
     if (changed) {
         await saveSession(req, `Synchronized refreshed GitHub token for user ${user.username}`);
     }
-    return {
-        status: changed || force ? 'refreshed' : 'not-needed',
-        accessToken: stored.accessToken,
-        refreshToken: stored.refreshToken,
-        tokenExpiresAt: stored.tokenExpiresAt,
-        refreshTokenExpiresAt: stored.refreshTokenExpiresAt,
-    };
+    return tokenRefreshResult(stored, changed || force ? 'refreshed' : 'not-needed');
 }
 
 async function adoptSharedGrantAfterRejectedRefresh(
@@ -212,13 +211,7 @@ async function adoptSharedGrantAfterRejectedRefresh(
         user.refreshTokenExpiresAt = sharedGrant.refreshTokenExpiresAt;
         delete user.githubAuthInvalid;
         await saveSession(req, `Adopted concurrently refreshed GitHub token for user ${user.username}`);
-        return {
-            status: 'refreshed',
-            accessToken: user.accessToken,
-            refreshToken: user.refreshToken,
-            tokenExpiresAt: user.tokenExpiresAt,
-            refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(user);
     } catch (error) {
         console.warn('Could not check the shared OAuth grant after a rejected session refresh:', (error as Error).message);
         return null;
@@ -277,7 +270,7 @@ export async function refreshStoredGitHubCredential(user: NonNullable<Request['u
             user.refreshToken = shared.refreshToken;
             user.tokenExpiresAt = shared.accessTokenExpiresAt;
             user.refreshTokenExpiresAt = shared.refreshTokenExpiresAt;
-            return { status: 'refreshed', accessToken: user.accessToken, refreshToken: user.refreshToken, tokenExpiresAt: user.tokenExpiresAt, refreshTokenExpiresAt: user.refreshTokenExpiresAt };
+            return tokenRefreshResult(user);
         }
     }
     const request = buildTokenRefreshRequest(user);
@@ -290,7 +283,7 @@ export async function refreshStoredGitHubCredential(user: NonNullable<Request['u
     if (data.refresh_token) user.refreshToken = data.refresh_token;
     if (data.expires_in) user.tokenExpiresAt = Date.now() + data.expires_in * 1000;
     if (data.refresh_token_expires_in) user.refreshTokenExpiresAt = Date.now() + data.refresh_token_expires_in * 1000;
-    return { status: 'refreshed', accessToken: user.accessToken, refreshToken: user.refreshToken, tokenExpiresAt: user.tokenExpiresAt, refreshTokenExpiresAt: user.refreshTokenExpiresAt };
+    return tokenRefreshResult(user);
 }
 
 async function performGitHubTokenRefresh(
@@ -349,13 +342,7 @@ async function refreshSessionCredential(
                     await saveSession(req, `Synchronized refreshed GitHub token for user ${user.username}`);
                     await updateStoredUserGrant(req, dependencies.userGrantService);
                 }
-                return {
-                    status: changed ? 'refreshed' : 'not-needed',
-                    accessToken: user.accessToken,
-                    refreshToken: user.refreshToken,
-                    tokenExpiresAt: user.tokenExpiresAt,
-                    refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-                };
+                return tokenRefreshResult(user, changed ? 'refreshed' : 'not-needed');
             }
         } catch (error) {
             console.error('Error refreshing shared GitHub OAuth credential:', error);
@@ -423,13 +410,7 @@ async function refreshSessionCredential(
             }
         }
 
-        return {
-            status: 'refreshed',
-            accessToken: user.accessToken,
-            refreshToken: user.refreshToken,
-            tokenExpiresAt: user.tokenExpiresAt,
-            refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(user);
     } catch (error) {
         console.error('Error refreshing GitHub token:', error);
         return { status: 'temporarily-unavailable' };

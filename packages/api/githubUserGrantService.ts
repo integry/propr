@@ -10,6 +10,8 @@ const REFRESH_BUFFER_MS = 5 * 60_000;
 const REFRESH_TIMEOUT_MS = 20_000;
 const USER_TOKEN_PATTERN = /^(?:gho_|ghu_|ghp_|github_pat_)/;
 
+type GrantCredentials = Pick<GitHubUser, 'accessToken' | 'refreshToken' | 'tokenExpiresAt' | 'refreshTokenExpiresAt'>;
+
 interface GrantRow extends RenewableGrantRow {
   github_user_id: string;
   github_username: string;
@@ -91,17 +93,11 @@ export class GitHubUserGrantService {
   async capture(user: GitHubUser, grantRevision = issueOAuthGrantRevision()): Promise<boolean> {
     if (!user.accessToken || !user.oauthSource) return false;
     if (!await this.database.schema.hasTable('github_user_grants')) return false;
-    const accessToken = assertUserToken(user.accessToken);
     const values = {
       github_user_id: user.id,
       github_username: user.username,
       source: user.oauthSource,
-      access_token_encrypted: encryptToken(accessToken, this.environment),
-      refresh_token_encrypted: user.refreshToken
-        ? encryptToken(user.refreshToken.trim(), this.environment)
-        : null,
-      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
-      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+      ...this.credentialColumns(user),
       status: 'active' as const,
       last_error_code: null,
       grant_revision: grantRevision,
@@ -131,10 +127,8 @@ export class GitHubUserGrantService {
         const currentRefreshToken = existing.refresh_token_encrypted
           ? decryptToken(existing.refresh_token_encrypted, this.environment)
           : undefined;
-        if (
-          currentAccessToken !== expected.accessToken
-          || currentRefreshToken !== expected.refreshToken
-        ) return false;
+        if (currentAccessToken !== expected.accessToken
+          || currentRefreshToken !== expected.refreshToken) return false;
       } catch {
         return false;
       }
@@ -229,12 +223,7 @@ export class GitHubUserGrantService {
       if (!response.access_token) return 'temporarily_unavailable';
       const now = Date.now();
       await this.storeIfCurrent(row, {
-        id: row.github_user_id,
-        login: row.github_username,
         username: row.github_username,
-        displayName: row.github_username,
-        email: null,
-        avatarUrl: null,
         oauthSource: row.source,
         accessToken: response.access_token,
         refreshToken: response.refresh_token || refreshToken,
@@ -251,34 +240,27 @@ export class GitHubUserGrantService {
   }
 
   private currentRowQuery(row: GrantRow) {
-    let query = this.database<GrantRow>('github_user_grants')
+    const query = this.database<GrantRow>('github_user_grants')
       .where({
         github_user_id: row.github_user_id,
         access_token_encrypted: row.access_token_encrypted,
         status: row.status,
       });
-    query = row.refresh_token_encrypted === null
+    return row.refresh_token_encrypted === null
       ? query.whereNull('refresh_token_encrypted')
       : query.andWhere({ refresh_token_encrypted: row.refresh_token_encrypted });
-    return query;
   }
 
   private async storeIfCurrent(
     row: GrantRow,
-    user: GitHubUser,
+    user: GrantCredentials & Pick<GitHubUser, 'username' | 'oauthSource'>,
     grantRevision = issueOAuthGrantRevision(row.grant_revision),
     loginRevision = Number(row.login_revision),
   ): Promise<boolean> {
-    const accessToken = assertUserToken(user.accessToken || '');
     const values = {
       github_username: user.username,
       source: user.oauthSource || row.source,
-      access_token_encrypted: encryptToken(accessToken, this.environment),
-      refresh_token_encrypted: user.refreshToken
-        ? encryptToken(user.refreshToken.trim(), this.environment)
-        : null,
-      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
-      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+      ...this.credentialColumns(user),
       status: 'active' as const,
       last_error_code: null,
       grant_revision: grantRevision,
@@ -286,6 +268,15 @@ export class GitHubUserGrantService {
       updated_at: this.database.fn.now(),
     };
     return Number(await this.currentRowQuery(row).update(values)) === 1;
+  }
+
+  private credentialColumns(user: GrantCredentials) {
+    return {
+      access_token_encrypted: encryptToken(assertUserToken(user.accessToken || ''), this.environment),
+      refresh_token_encrypted: user.refreshToken ? encryptToken(user.refreshToken.trim(), this.environment) : null,
+      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
+      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+    };
   }
 
   private async markReauthRequiredIfCurrent(row: GrantRow, errorCode: string): Promise<boolean> {
@@ -353,12 +344,7 @@ export class GitHubUserGrantService {
       const sharedRevision = Number(shared.grantRevision);
       if (!this.isSharedGrantNewer(row, shared)) return null;
       const stored = await this.storeIfCurrent(row, {
-        id: row.github_user_id,
-        login: row.github_username,
         username: row.github_username,
-        displayName: row.github_username,
-        email: null,
-        avatarUrl: null,
         oauthSource: row.source,
         accessToken: shared.accessToken,
         refreshToken: shared.refreshToken,

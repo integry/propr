@@ -246,16 +246,6 @@ export const isDemoModeReadOnlyError = (error: unknown): error is DemoModeReadOn
     && (error as { code?: unknown }).code === DEMO_MODE_READ_ONLY_CODE
   );
 
-const shouldRetryAfterTokenRefresh = async (response: Response): Promise<boolean> => {
-  if (response.status !== 401) return false;
-  try {
-    const data = await response.clone().json() as { code?: string };
-    return data.code === TOKEN_REFRESHED_CODE;
-  } catch {
-    return false;
-  }
-};
-
 const parseApiErrorBody = async (response: Response): Promise<ApiErrorBody | null> => {
   try {
     return await response.clone().json() as ApiErrorBody;
@@ -263,6 +253,9 @@ const parseApiErrorBody = async (response: Response): Promise<ApiErrorBody | nul
     return null;
   }
 };
+
+const shouldRetryAfterTokenRefresh = async (response: Response): Promise<boolean> =>
+  response.status === 401 && (await parseApiErrorBody(response))?.code === TOKEN_REFRESHED_CODE;
 
 const getApiErrorMessage = (data: ApiErrorBody | null): string | undefined =>
   data?.message || data?.error;
@@ -293,8 +286,7 @@ export const handleDesktopAccessCode = async (
     window.dispatchEvent(new Event(INSTANCE_AUTHORIZATION_CHANGED_EVENT));
     return 'authorization-changed';
   }
-  if (!scope) return 'retryable';
-  if (DEFINITIVE_INSTANCE_TOKEN_CODES.has(code)) {
+  if (scope && DEFINITIVE_INSTANCE_TOKEN_CODES.has(code)) {
     const result = await scope.bridge.connection.invalidate({
       profileId: scope.profileId,
       transportScope: scope.transportScope,
@@ -310,7 +302,6 @@ export const handleDesktopAccessCode = async (
       }));
       return 'invalidated';
     }
-    return 'retryable';
   }
   return 'retryable';
 };
