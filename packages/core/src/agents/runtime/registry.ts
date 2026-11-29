@@ -145,6 +145,21 @@ function assertMountsProvided(runtime: ProviderAgentRuntime, spec: AgentRunSpec)
     }
 }
 
+function assertMcpGrantSupported(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void {
+    const { capabilities, kind } = runtime;
+    const grant = spec.mcpGrant;
+    if (!grant) return;
+    if ((grant.network || grant.transport === 'private-network') && !capabilities.supportsMcpPrivateNetwork) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot join MCP network "${grant.network ?? 'unnamed'}" for ${spec.name}; set PROPR_AGENT_MCP_URL (without PROPR_AGENT_DOCKER_NETWORK) or API_PUBLIC_URL so the run reaches ProPR MCP at a reachable URL with its per-run token`, kind, 'mcp_private_network');
+    }
+    if (grant.transport === 'reachable-url' && !runtimeSupportsMcpReachableUrl(capabilities)) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot reach the ProPR MCP endpoint at a reachable URL for ${spec.name}`, kind, 'mcp_reachable_url');
+    }
+    if (grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over an SSH reverse forward for ${spec.name}`, kind, 'mcp_reverse_forward');
+    }
+}
+
 /** Refuse a spec the runtime cannot honour instead of running it with weaker isolation. */
 export function assertAgentRuntimeSupports(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void {
     const { capabilities, kind } = runtime;
@@ -153,16 +168,7 @@ export function assertAgentRuntimeSupports(runtime: ProviderAgentRuntime, spec: 
     if (transport && transport !== 'none' && !runtimeWorkspaceTransports(capabilities).includes(transport)) {
         throw new Error(`Agent runtime "${kind}" cannot run the "${transport}" workspace transport for ${spec.name}`);
     }
-    const grant = spec.mcpGrant;
-    if (grant && (grant.network || grant.transport === 'private-network') && !capabilities.supportsMcpPrivateNetwork) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot join MCP network "${grant.network ?? 'unnamed'}" for ${spec.name}; set PROPR_AGENT_MCP_URL (without PROPR_AGENT_DOCKER_NETWORK) or API_PUBLIC_URL so the run reaches ProPR MCP at a reachable URL with its per-run token`, kind, 'mcp_private_network');
-    }
-    if (grant && grant.transport === 'reachable-url' && !runtimeSupportsMcpReachableUrl(capabilities)) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot reach the ProPR MCP endpoint at a reachable URL for ${spec.name}`, kind, 'mcp_reachable_url');
-    }
-    if (grant && grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over an SSH reverse forward for ${spec.name}`, kind, 'mcp_reverse_forward');
-    }
+    assertMcpGrantSupported(runtime, spec);
     const restricted = spec.network.restriction ?? (spec.network.policy?.mode === 'restricted' ? spec.network.policy : undefined);
     const refusal = restricted ? restrictedNetworkRefusal(runtime, restricted.source) : undefined;
     if (refusal) throw new AgentRuntimeCapabilityError(`${refusal} (run ${spec.name})`, kind, 'restricted_network');

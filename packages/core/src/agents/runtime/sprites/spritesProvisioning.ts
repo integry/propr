@@ -23,8 +23,6 @@ export { readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
 
 export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
 
-const noPackages: SpritePackageSource = async () => [];
-
 async function complete(stream: AsyncIterable<StreamMessage>) {
     let finished = false;
     for await (const message of stream) {
@@ -51,7 +49,7 @@ export class SpritePool {
     private readonly replacements: Array<{ work: Promise<Slot>; packagesDigest: string; key: string }> = [];
     private get closed() { return this.shutdown.signal.aborted; }
     constructor(private readonly client: SpriteClient, private readonly inventory?: SpriteInventory,
-        private readonly loadPackages: SpritePackageSource = noPackages) {
+        private readonly loadPackages: SpritePackageSource = async () => []) {
         inventory?.start(async () => {
             // Another worker is waiting at the cap: yield the least recently used idle Sprite.
             const idle = this.idle.shift();

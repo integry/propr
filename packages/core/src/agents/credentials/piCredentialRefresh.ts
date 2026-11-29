@@ -31,20 +31,29 @@ function validToken(token: unknown): token is string {
     return typeof token === 'string' && token.length <= 16 * 1024 && !/[\s\p{C}]/u.test(token);
 }
 
+function isFiniteNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+
+function validRefreshExpiry(expires: unknown, seededExpiry: number, now: number): expires is number {
+    return isFiniteNumber(expires) && expires > Math.max(seededExpiry, now) && expires <= now + MAX_EXPIRY_AHEAD_MS;
+}
+
+function validJwtRefresh(seededAccess: string, access: string, expires: number): boolean {
+    if (!jwtPayload(seededAccess)) return true;
+    const payload = jwtPayload(access);
+    return !!payload && (!('exp' in payload) || (isFiniteNumber(payload.exp) &&
+        Math.abs(payload.exp * 1000 - expires) <= JWT_EXPIRY_TOLERANCE_MS));
+}
+
 /** The same refresh fields and plausibility checks used by the Pi entrypoint. */
 function piRefreshFields(seeded: JsonObject, returned: JsonObject, now: number): JsonObject | undefined {
     const { access, refresh, expires } = returned;
     if (seeded.type !== 'oauth' || returned.type !== 'oauth' ||
         typeof seeded.access !== 'string' || typeof seeded.refresh !== 'string' ||
-        typeof seeded.expires !== 'number' || !Number.isFinite(seeded.expires) ||
+        !isFiniteNumber(seeded.expires) ||
         !validToken(access) || !access || access === seeded.access || !validToken(refresh) || (!refresh && seeded.refresh) ||
-        typeof expires !== 'number' || !Number.isFinite(expires) ||
-        expires <= Math.max(seeded.expires, now) || expires > now + MAX_EXPIRY_AHEAD_MS) return;
-    if (jwtPayload(seeded.access)) {
-        const payload = jwtPayload(access);
-        if (!payload || ('exp' in payload && (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) ||
-            Math.abs(payload.exp * 1000 - expires) > JWT_EXPIRY_TOLERANCE_MS))) return;
-    }
+        !validRefreshExpiry(expires, seeded.expires, now) || !validJwtRefresh(seeded.access, access, expires)) return;
     const fields: JsonObject = { access, refresh, expires };
     for (const name of ['accountId', 'scope', 'scopes']) {
         if (!Object.hasOwn(seeded, name) || !Object.hasOwn(returned, name)) continue;

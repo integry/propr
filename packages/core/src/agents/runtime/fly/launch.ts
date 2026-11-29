@@ -112,6 +112,21 @@ function providerArgv(spec: AgentRunSpec, provider: RemoteAgentType) {
     return [spec.repoSetup?.providerEntrypoint ?? spec.entrypoint ?? `/home/node/${provider}-entrypoint.sh`, ...spec.args];
 }
 
+function prepareProviderCommand(spec: AgentRunSpec, clone: AgentRunSpec['workspace']['clone'], add: AddFile): string[] {
+    const setup = spec.repoSetup;
+    add(shim, '#!/bin/sh\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' agent\n', 0o755);
+    // Both trusted setup wrappers invoke su-exec for hook commands. Apply the
+    // resolved environment on its node side while keeping workflow reports trusted.
+    const hookBin = '/opt/propr/fly-hook';
+    if (setup) add(hookBin + '/su-exec', '#!/bin/sh\nshift\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' hook "$@"\n', 0o755);
+    if (!clone) {
+        return [...(spec.network.mode === 'none' ? ['/usr/bin/unshare', '--net'] : []), '/usr/local/bin/su-exec', 'node', ...helper, 'agent'];
+    }
+    const command = ['/bin/bash', '-c', clone.script];
+    if (!setup) return [...command, WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'];
+    return [...command, `export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args];
+}
+
 /** What the run's extension launch adds to the Machine: skill bundle files, package servers to install and secrets to redact. */
 export interface FlyExtensionLaunch { skillFiles?: readonly ExtensionSkillFile[]; secrets?: readonly string[]; packageInstall?: RemotePackageInstall }
 
@@ -188,13 +203,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     const setup = spec.repoSetup;
     add(AGENT, JSON.stringify({ env: environment, argv: providerArgv(spec, provider) }));
     add(WRAPPER, wrapper, 0o644);
-    add(shim, '#!/bin/sh\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' agent\n', 0o755);
-    // Both trusted setup wrappers invoke su-exec for hook commands. Apply the
-    // resolved environment on its node side while keeping workflow reports trusted.
-    const hookBin = '/opt/propr/fly-hook';
-    if (setup) add(hookBin + '/su-exec', '#!/bin/sh\nshift\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' hook "$@"\n', 0o755);
-    const command = clone ? ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])]
-        : [...(spec.network.mode === 'none' ? ['/usr/bin/unshare', '--net'] : []), '/usr/local/bin/su-exec', 'node', ...helper, 'agent'];
+    const command = prepareProviderCommand(spec, clone, add);
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
     add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');

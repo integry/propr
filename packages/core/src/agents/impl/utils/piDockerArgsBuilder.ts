@@ -175,32 +175,38 @@ function checkPiConfigMountOverlap(params: { configPath?: string; taskReadablePa
     }
 }
 
+function piRunWorkspace(params: PiDockerArgsParams, analysis: boolean, workspaceFree: boolean) {
+    const { worktreePath, configPath, repositoryInspection, goalSession } = params;
+    const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
+    if (!workspaceFree) checkPiConfigMountOverlap({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
+    const workspace: AgentRunSpec['workspace'] = {
+        hostPath: worktreePath,
+        containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : AGENT_WORKSPACE_PATH,
+        readOnly: analysis,
+        ...(analysis && { mode: workspaceFree ? 'none' : 'bind' }),
+    };
+    return { workspace, gitMountArgs };
+}
+
 /**
  * `docker run` arguments for one Pi run. The container starts as root only so
  * pi-entrypoint.sh can seed and chown the disposable Pi home; every Pi process
  * runs as node.
  */
 export function buildPiRunSpec(params: PiDockerArgsParams, githubToken: string, workspaceFree = false): PiRunInvocation {
-    const { config, worktreePath, configPath, modelName, thinkingLevel, issueNumber, taskId, executionType, mode = 'execute', repositoryInspection = false, goalSession } = params;
+    const { config, configPath, modelName, thinkingLevel, issueNumber, taskId, executionType, mode = 'execute', repositoryInspection = false, goalSession } = params;
     const analysis = mode === 'analysis';
     if (repositoryInspection && !analysis) throw new Error('Repository inspection requires analysis mode');
     if (goalSession && analysis) throw new Error('A Pi goal session requires execute mode');
     // Tool policies (MCP servers, extension items) only apply to task runs.
     const toolPolicy = analysis ? undefined : params.toolPolicy;
     const { secretEnv, configEnv, cliArgs: toolPolicyArgs } = buildPiContainerEnv({ config, githubToken, repositoryInspection, toolPolicy, environment: analysis ? undefined : params.environment });
-    const workspaceMode = analysis ? 'ro' : 'rw';
-    const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
-    if (!workspaceFree) checkPiConfigMountOverlap({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
+    const { workspace, gitMountArgs } = piRunWorkspace(params, analysis, workspaceFree);
     const containerName = buildPiContainerName(config.alias, executionType || (issueNumber === 0 ? 'analysis' : `issue-${issueNumber}`), taskId, modelName);
     const builder = new AgentRunSpecBuilder({
         agentType: 'pi', image: config.dockerImage, alias: config.alias, name: containerName, stdin: true, user: '0:0',
         network: agentRunNetwork(agentContainerNetwork(toolPolicy)), mcpGrant: agentRunMcpGrant(toolPolicy),
-        workspace: {
-            hostPath: worktreePath,
-            containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : AGENT_WORKSPACE_PATH,
-            readOnly: workspaceMode === 'ro',
-            ...(analysis && { mode: workspaceFree ? 'none' : 'bind' }),
-        },
+        workspace,
     });
     if (!workspaceFree) builder.workspaceMount().dockerOptions(gitMountArgs, 'git');
     addPiEnvironment(builder, configPath, false, goalSession);
