@@ -6,7 +6,7 @@ import {
   isValidAgentLoginProvider,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
-import { getModelDisplayName } from '../../utils/modelDisplay';
+import { getModelDisplayName, humanizeModelId } from '../../utils/modelDisplay';
 
 /** `pi-<provider>/<model>`, or undefined when either part is unusable. */
 export function buildPiModelId(provider: string, model: string): string | undefined {
@@ -113,4 +113,64 @@ export function describePiModel(modelId: string): string {
   const [, provider, model] = match;
   const providerLabel = getPiProviderInfo(provider)?.label ?? getModelDisplayName(provider);
   return `${getModelDisplayName(model)} via ${providerLabel}`;
+}
+
+/**
+ * Readable detail for a discovered model ref that its short name does not
+ * cover: the vendor path and variant of e.g. an OpenRouter ref
+ * (`qwen/qwen3-coder:free` → `Qwen / Qwen3 Coder Free`). Undefined for a bare
+ * model name, whose short name already says it all.
+ */
+export function describePiDiscoveredModelRef(model: string): string | undefined {
+  if (!/[/:]/.test(model)) return undefined;
+  return model.split('/').filter(Boolean).map(segment => humanizeModelId(segment)).join(' / ');
+}
+
+export interface PiDiscoveredProviderGroup<T extends { provider: string; id: string; model: string; name: string }> {
+  provider: string;
+  label: string;
+  models: T[];
+}
+
+/**
+ * Discovered models grouped by provider (catalog label first, then Pi's id),
+ * filtered by a case-insensitive search over the provider, model id and name.
+ */
+export function groupPiDiscoveredModels<T extends { provider: string; id: string; model: string; name: string }>(
+  models: readonly T[],
+  query: string,
+): PiDiscoveredProviderGroup<T>[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const groups = new Map<string, T[]>();
+  for (const model of models) {
+    const label = getPiProviderInfo(model.provider)?.label ?? model.provider;
+    const haystack = `${model.provider} ${label} ${model.model} ${model.name}`.toLowerCase();
+    if (!terms.every(term => haystack.includes(term))) continue;
+    groups.set(model.provider, [...(groups.get(model.provider) ?? []), model]);
+  }
+  return [...groups.entries()]
+    .map(([provider, entries]) => ({ provider, label: getPiProviderInfo(provider)?.label ?? provider, models: entries }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** Notices for configured or catalog Pi models whose provider the agent has no credentials for. */
+export function piNeedsLoginNotices(catalog: readonly { id: string; credentialed: boolean }[] | undefined): Record<string, string> {
+  return Object.fromEntries((catalog ?? []).filter(entry => !entry.credentialed).map(entry => [entry.id, 'needs login']));
+}
+
+export interface ModelDetail {
+  /** Context window badge for a model the static catalog does not list. */
+  contextWindow?: string;
+  /** A warning badge, e.g. `needs login`. */
+  notice?: string;
+}
+
+/** Per-model details from a discovery: Pi's context window and "needs login" for uncredentialed providers. */
+export function piModelDetails(
+  discovery: { models: readonly { id: string; contextWindowLabel: string }[]; catalog: readonly { id: string; credentialed: boolean }[] } | null | undefined,
+): Record<string, ModelDetail> {
+  const details: Record<string, ModelDetail> = {};
+  for (const model of discovery?.models ?? []) if (model.contextWindowLabel) details[model.id] = { contextWindow: model.contextWindowLabel };
+  for (const [id, notice] of Object.entries(piNeedsLoginNotices(discovery?.catalog))) details[id] = { ...details[id], notice };
+  return details;
 }

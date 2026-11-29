@@ -29,8 +29,19 @@ import AgentTypeSelector from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
 import ModelSelector from './ModelSelector';
 import PiAgentFields from './PiAgentFields';
+import { piModelDetails } from './piAgentFieldsUtils';
+import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import { envVarsAfterTypeChange, envVarsForCredentialSetup } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
+
+/** Discovery runs with a saved agent's credentials; a result belongs to the agent it was run for. */
+function piDiscoveryFieldProps(isEditing: boolean, agentId: string | undefined, discovery: PiModelDiscoveryResult | null) {
+  return { agentId: isEditing ? agentId : undefined, discovery: discovery && discovery.agentId === agentId ? discovery : null };
+}
+
+function piSelectorModelDetails(type: AgentType, agentId: string | undefined, discovery: PiModelDiscoveryResult | null) {
+  return type === 'pi' && discovery && discovery.agentId === agentId ? piModelDetails(discovery) : undefined;
+}
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
@@ -54,6 +65,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
+  const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
 
   const [showApiKey, setShowApiKey] = useState(false);
 
@@ -390,6 +402,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 supportedModels: [...prev.supportedModels, modelId],
                 defaultModel: prev.defaultModel || modelId,
               }))}
+              {...piDiscoveryFieldProps(isEditing, formData.id, piDiscovery)}
+              onDiscovery={setPiDiscovery}
             />
           )}
 
@@ -398,6 +412,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             supportedModels={formData.supportedModels}
             defaultModel={formData.defaultModel}
             availableModelIds={formData.type === 'opencode' ? discoveredOpenCodeModels : undefined}
+            modelDetails={piSelectorModelDetails(formData.type, formData.id, piDiscovery)}
             modelCustomLabels={formData.modelCustomLabels}
             modelReasoningLevels={formData.modelReasoningLevels}
             errors={errors}

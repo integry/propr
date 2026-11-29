@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, MODEL_INFO_MAP, type ModelInfo } from './modelDefinitions.js';
 import { currentOpenCodeModel } from './openCodeCompatibility.js';
+import { getDiscoveredModelInfo } from './piModelDiscovery.js';
 import { REASONING_LEVELS, getReasoningLevelsForAgentType, type ModelReasoningLevel, type ReasoningLevel } from './reasoningLevels.js';
 
 // Compatibility routes are deliberately absent from the selectable catalog.
@@ -76,5 +77,6 @@ export function currentAntigravityModel(id: string): string {
 /** Resolve metadata for current models and saved Antigravity execution routes. */
 export function getModelInfoWithAntigravityCompatibility(id: string): ModelInfo | undefined {
     const model = getAntigravityCompatibilityRoute(id)?.model ?? id;
-    return MODEL_INFO_MAP[model] ?? ANTIGRAVITY_RETAINED_MODELS.find(candidate => candidate.id === model);
+    // Discovered Pi models (context window and limits from Pi) only fill catalog gaps.
+    return MODEL_INFO_MAP[model] ?? ANTIGRAVITY_RETAINED_MODELS.find(candidate => candidate.id === model) ?? getDiscoveredModelInfo(model);
 }

@@ -455,6 +455,11 @@ export interface Agent {
      * and health checks fall back to a short analysis.
      */
     checkCredentials?(model: string): Promise<AgentCredentialCheckResult>;
+    /**
+     * Lists the models the agent's own credentials can use (Pi:
+     * `pi --list-models`), read-only. Absent for runtimes without discovery.
+     */
+    discoverModels?(): Promise<import('@propr/shared').PiDiscoveredModel[]>;
 }
 
 /** Outcome of Agent.checkCredentials. */
