@@ -584,10 +584,15 @@ stop_after_refresh() {
 }
 
 # The host stores are prepared and read back inside the image, as root, so the
-# node-owned files work whatever the runner's UID is.
-opencode_stop_source="$DATA_DIR/opencode-stop-source"
-mkdir -p "$opencode_stop_source"
-docker run --rm --user 0:0 -v "$opencode_stop_source:/source" --entrypoint python3 "$AGENT_TAG" -c '
+# files work whatever the runner's UID is. Each store is tried owned by node
+# (1000:1000) and as a private store of another UID (1001:1001, 0700 directory,
+# 0600 files) that node cannot traverse: the refresh must still reach the host
+# with the original owner and mode, and nothing root-owned may be left there.
+for stop_owner in 1000:1000 1001:1001; do
+  stop_suffix="${stop_owner//:/-}"
+  opencode_stop_source="$DATA_DIR/opencode-stop-source-$stop_suffix"
+  mkdir -p "$opencode_stop_source"
+  docker run --rm --user 0:0 -e "STORE_OWNER=$stop_owner" -v "$opencode_stop_source:/source" --entrypoint python3 "$AGENT_TAG" -c '
 import json, os, sqlite3
 db = sqlite3.connect("/source/opencode.db")
 db.executescript("""
@@ -601,17 +606,20 @@ value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-1"
 db.execute("INSERT INTO credential VALUES (?, ?, ?, ?, NULL, ?, 1, 1, 1)", ("cred-openai", "openai", "ChatGPT", value, "oauth"))
 db.commit()
 db.close()
-os.chown("/source", 1000, 1000)
-os.chown("/source/opencode.db", 1000, 1000)
+uid, gid = map(int, os.environ["STORE_OWNER"].split(":"))
+os.chown("/source", uid, gid)
+os.chown("/source/opencode.db", uid, gid)
+os.chmod("/source", 0o700)
+os.chmod("/source/opencode.db", 0o600)
 '
-# OpenCode rotates the ChatGPT token in the disposable database, then keeps working.
-stop_after_refresh "$STACK-opencode-stop" opencode \
-  -e XDG_DATA_HOME=/tmp/propr-opencode-data \
-  -e PROPR_EPHEMERAL_STATE=1 \
-  -e PROPR_OPENCODE_SOURCE_DATA=/home/node/.local/share/opencode-source \
-  -v "$opencode_stop_source:/home/node/.local/share/opencode-source:rw" \
-  --entrypoint /home/node/opencode-entrypoint.sh \
-  "$AGENT_TAG" python3 -c '
+  # OpenCode rotates the ChatGPT token in the disposable database, then keeps working.
+  stop_after_refresh "$STACK-opencode-stop" "opencode-$stop_suffix" \
+    -e XDG_DATA_HOME=/tmp/propr-opencode-data \
+    -e PROPR_EPHEMERAL_STATE=1 \
+    -e PROPR_OPENCODE_SOURCE_DATA=/home/node/.local/share/opencode-source \
+    -v "$opencode_stop_source:/home/node/.local/share/opencode-source:rw" \
+    --entrypoint /home/node/opencode-entrypoint.sh \
+    "$AGENT_TAG" python3 -c '
 import json, os, sqlite3, time
 db = sqlite3.connect("/tmp/propr-opencode-data/opencode/opencode.db")
 value = json.dumps({"type": "oauth", "methodID": "oauth", "refresh": "refresh-2", "access": "access-2", "expires": 2})
@@ -620,44 +628,57 @@ db.commit()
 open("/tmp/propr-refreshed", "w").close()
 time.sleep(120)
 '
-opencode_host_refresh="$(docker run --rm --user 0:0 -v "$opencode_stop_source:/source" --entrypoint python3 "$AGENT_TAG" -c '
-import json, sqlite3
-print(json.loads(sqlite3.connect("/source/opencode.db").execute("SELECT value FROM credential WHERE id=?", ("cred-openai",)).fetchone()[0])["refresh"])
+  opencode_host_refresh="$(docker run --rm --user 0:0 -v "$opencode_stop_source:/source" --entrypoint python3 "$AGENT_TAG" -c '
+import json, os, sqlite3
+db = sqlite3.connect("file:/source/opencode.db?mode=ro", uri=True)
+refresh = json.loads(db.execute("SELECT value FROM credential WHERE id=?", ("cred-openai",)).fetchone()[0])["refresh"]
+db.close()
+def owner(path):
+    info = os.stat(path)
+    return "%d:%d:%o" % (info.st_uid, info.st_gid, info.st_mode & 0o7777)
+print(refresh, owner("/source"), *("%s=%s" % (name, owner(os.path.join("/source", name))) for name in sorted(os.listdir("/source"))))
 ')"
-if [ "$opencode_host_refresh" != "refresh-2" ]; then
-  echo "✗ OpenCode did not write the refreshed token back to the host store after docker stop (host has $opencode_host_refresh)"
-  cat "$DATA_DIR/opencode-stop.log"
-  exit 1
-fi
-echo "✓ OpenCode entrypoint forwards docker stop and still writes the refreshed token back"
+  if [ "$opencode_host_refresh" != "refresh-2 $stop_owner:700 opencode.db=$stop_owner:600" ]; then
+    echo "✗ OpenCode did not write the refreshed token back to the $stop_owner host store after docker stop, keeping owner and mode (refresh, store, files: $opencode_host_refresh)"
+    cat "$DATA_DIR/opencode-$stop_suffix-stop.log"
+    exit 1
+  fi
+  echo "✓ OpenCode entrypoint forwards docker stop and still writes the refreshed token back to a $stop_owner 0700 store, keeping owner and mode"
 
-antigravity_stop_source="$DATA_DIR/antigravity-stop-source"
-mkdir -p "$antigravity_stop_source"
-docker run --rm --user 0:0 -v "$antigravity_stop_source:/source" --entrypoint sh "$AGENT_TAG" -c '
-  set -eu
-  mkdir -p /source/antigravity-cli
-  printf token-1 > /source/antigravity-cli/antigravity-oauth-token
-  chmod 600 /source/antigravity-cli/antigravity-oauth-token
-  chown -R node:node /source
-'
-# agy rotates its Google token in the disposable HOME, then keeps working.
-stop_after_refresh "$STACK-antigravity-stop" antigravity \
-  -e PROPR_EPHEMERAL_STATE=1 \
-  -e PROPR_ANTIGRAVITY_SOURCE_CONFIG=/home/node/.gemini-source \
-  -v "$antigravity_stop_source:/home/node/.gemini-source:rw" \
-  --entrypoint /home/node/antigravity-entrypoint.sh \
-  "$AGENT_TAG" /bin/bash -lc '
-    printf token-2 > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-    : > /tmp/propr-refreshed
-    exec sleep 120
-  ' propr-antigravity
-antigravity_host_token="$(docker run --rm --user 0:0 -v "$antigravity_stop_source:/source:ro" --entrypoint cat "$AGENT_TAG" /source/antigravity-cli/antigravity-oauth-token)"
-if [ "$antigravity_host_token" != "token-2" ]; then
-  echo "✗ Antigravity did not write the refreshed token back to the host store after docker stop (host has $antigravity_host_token)"
-  cat "$DATA_DIR/antigravity-stop.log"
-  exit 1
-fi
-echo "✓ Antigravity entrypoint forwards docker stop and still writes the refreshed token back"
+  antigravity_stop_source="$DATA_DIR/antigravity-stop-source-$stop_suffix"
+  mkdir -p "$antigravity_stop_source"
+  docker run --rm --user 0:0 -e "STORE_OWNER=$stop_owner" -v "$antigravity_stop_source:/source" --entrypoint sh "$AGENT_TAG" -c '
+    set -eu
+    mkdir -p /source/antigravity-cli
+    printf token-1 > /source/antigravity-cli/antigravity-oauth-token
+    chmod 600 /source/antigravity-cli/antigravity-oauth-token
+    chmod 700 /source /source/antigravity-cli
+    chown -R "$STORE_OWNER" /source
+  '
+  # agy rotates its Google token in the disposable HOME, then keeps working.
+  stop_after_refresh "$STACK-antigravity-stop" "antigravity-$stop_suffix" \
+    -e PROPR_EPHEMERAL_STATE=1 \
+    -e PROPR_ANTIGRAVITY_SOURCE_CONFIG=/home/node/.gemini-source \
+    -v "$antigravity_stop_source:/home/node/.gemini-source:rw" \
+    --entrypoint /home/node/antigravity-entrypoint.sh \
+    "$AGENT_TAG" /bin/bash -lc '
+      printf token-2 > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+      : > /tmp/propr-refreshed
+      exec sleep 120
+    ' propr-antigravity
+  antigravity_host_token="$(docker run --rm --user 0:0 -v "$antigravity_stop_source:/source:ro" --entrypoint sh "$AGENT_TAG" -c '
+    printf "%s %s %s %s" "$(cat /source/antigravity-cli/antigravity-oauth-token)" \
+      "$(stat -c %u:%g:%a /source/antigravity-cli/antigravity-oauth-token)" \
+      "$(stat -c %u:%g:%a /source/antigravity-cli)" \
+      "$(ls -A /source/antigravity-cli | tr "\n" " ")"
+  ')"
+  if [ "$antigravity_host_token" != "token-2 $stop_owner:600 $stop_owner:700 antigravity-oauth-token " ]; then
+    echo "✗ Antigravity did not write the refreshed token back to the $stop_owner host store after docker stop, keeping owner and mode (token, file, dir, entries: $antigravity_host_token)"
+    cat "$DATA_DIR/antigravity-$stop_suffix-stop.log"
+    exit 1
+  fi
+  echo "✓ Antigravity entrypoint forwards docker stop and still writes the refreshed token back to a $stop_owner 0700 store, keeping owner and mode"
+done
 
 # The root steps after the task (credential and transcript write-back) must not
 # run anything the task planted on PATH, and must treat task files as data.
