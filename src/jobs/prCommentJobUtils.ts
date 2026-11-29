@@ -54,7 +54,6 @@ export function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
     };
 }
 
-const DEFAULT_MODEL_NAME: string | null = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel() || null;
 const REQUEUE_BUFFER_MS = parseInt(process.env.REQUEUE_BUFFER_MS || String(5 * 60 * 1000), 10);
 const REQUEUE_JITTER_MS = parseInt(process.env.REQUEUE_JITTER_MS || String(2 * 60 * 1000), 10);
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
@@ -141,7 +140,7 @@ export function buildCommitMessage(options: CommitMessageOptions): string {
     const commentReferences = unprocessedComments.map(c => `Comment by: @${c.author} (ID: ${c.id})`).join('\n');
     const terminationReason = resolveAgentTerminationReason(claudeResult);
     const partialExecutionNote = terminationReason ? `\n\nPartial execution: ${describeAgentTermination(terminationReason)}` : '';
-    const modelId = claudeResult.model || llm || DEFAULT_MODEL_NAME;
+    const modelId = claudeResult.model || llm || getDefaultModel();
     const references = `PR: #${pullRequestNumber}\n${commentReferences}\nModel: ${modelId ? getModelName(modelId) : 'unconfigured'}${partialExecutionNote}`;
     const body = `${publishableSummary || `Implemented changes requested by ${authorsText}`}\n\n${references}`;
     // No published summary means nothing to describe: the subject is the PR title.

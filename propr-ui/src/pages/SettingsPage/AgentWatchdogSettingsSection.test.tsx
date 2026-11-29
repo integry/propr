@@ -5,7 +5,7 @@ import { parseLoadedData } from './parseLoadedData';
 
 const DEFAULTS = { agent_stall_timeout_ms: 600_000, agent_tool_stall_timeout_ms: 1_800_000, agent_degenerate_output_limit: 50 };
 
-it('shows environment defaults as placeholders and stored overrides in minutes', () => {
+it('shows built-in defaults as placeholders and stored overrides in minutes', () => {
   render(<AgentWatchdogSettingsSection
     values={{ agent_stall_timeout_ms: 300_000, agent_tool_stall_timeout_ms: null, agent_degenerate_output_limit: null }}
     defaults={DEFAULTS} onCommit={vi.fn()} />);
@@ -49,7 +49,7 @@ it('focusing and leaving a timeout field without editing keeps a value that does
   expect(onCommit).not.toHaveBeenCalled();
 });
 
-it('loads stored overrides and treats missing ones as the environment default', () => {
+it('loads stored overrides and treats missing ones as the built-in default', () => {
   const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
   expect(load({})).toMatchObject({ agent_stall_timeout_ms: null, agent_tool_stall_timeout_ms: null, agent_degenerate_output_limit: null });
   expect(load({ agent_stall_timeout_ms: 0, agent_degenerate_output_limit: 20, agent_watchdog_defaults: DEFAULTS }))

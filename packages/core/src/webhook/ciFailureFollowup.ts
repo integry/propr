@@ -403,7 +403,7 @@ async function scanExistingComments(
         per_page: 100,
     });
     const botUsernames = new Set(
-        [getBotUsername(), process.env.GITHUB_BOT_USERNAME, 'propr-dev[bot]'].filter((name): name is string => Boolean(name)),
+        [getBotUsername(), 'propr-dev[bot]'].filter((name): name is string => Boolean(name)),
     );
     return scanCiFailureComments(comments, { dedupeKey, sha: request.evidence.sha, botUsernames });
 }

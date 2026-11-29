@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
 process.env.PROPR_DEMO_MODE = 'true';
 process.env.MERGED_PR_CANCELLATION_WAIT_MS = '20';
 let cancellationError: Error | undefined;
@@ -46,7 +47,8 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
     } }),
 } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
-const { closeConnection } = await import('../packages/core/src/db/connection.js');
+const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
+const { loadSettingsFromConfig, loadPrimaryProcessingLabelsFromConfig } = await import('../packages/core/src/daemon/configLoader.js');
 after(closeConnection);
 const processed: any[] = [];
 await initializeWebhookHandler({
@@ -138,13 +140,9 @@ test('trigger payloads without stale status skip restoration and reach admission
 for (const actor of ['alice', 'mallory', undefined, 'propr-dev[bot]']) {
     for (const stale of ['AI-processing', 'AI-cancelled', 'build-cancelled']) {
         test(`restoration authorizes ${actor ?? 'missing actor'} before clearing ${stale}`, async () => {
-            const oldWhitelist = process.env.GITHUB_USER_WHITELIST;
-            const oldTriggers = process.env.PRIMARY_PROCESSING_LABELS;
-            process.env.GITHUB_USER_WHITELIST = 'alice';
-            process.env.PRIMARY_PROCESSING_LABELS = 'AI,build';
             currentLabels = ['AI', stale];
             timeline = [labeled(stale, 'propr-dev[bot]'), labeled('AI', 'alice')];
-            try {
+            await withTriggers(async () => {
                 const result = await processWebhookEvent({ repository, action: 'labeled', label: { name: 'AI' },
                     sender: actor ? { login: actor } : undefined,
                     issue: { number: 42, state: 'open', labels: ['AI', stale] },
@@ -153,26 +151,21 @@ for (const actor of ['alice', 'mallory', undefined, 'propr-dev[bot]']) {
                 assert.equal(restore.mock.callCount(), allowed ? 1 : 0);
                 assert.equal(processed.length, allowed ? 1 : 0);
                 if (!allowed) assert.deepEqual(result, { status: 'ignored', reason: 'user_not_allowed' });
-            } finally {
-                if (oldWhitelist === undefined) delete process.env.GITHUB_USER_WHITELIST;
-                else process.env.GITHUB_USER_WHITELIST = oldWhitelist;
-                if (oldTriggers === undefined) delete process.env.PRIMARY_PROCESSING_LABELS;
-                else process.env.PRIMARY_PROCESSING_LABELS = oldTriggers;
-            }
+            });
         });
     }
 }
 
 async function withTriggers<T>(run: () => Promise<T>): Promise<T> {
-    const oldWhitelist = process.env.GITHUB_USER_WHITELIST;
-    const oldTriggers = process.env.PRIMARY_PROCESSING_LABELS;
-    process.env.GITHUB_USER_WHITELIST = 'alice';
-    process.env.PRIMARY_PROCESSING_LABELS = 'AI,build';
+    await setPersistedConfig(db, 'settings', { github_user_whitelist: ['alice'] });
+    await setPersistedConfig(db, 'primary_processing_labels', ['AI', 'build']);
+    await loadSettingsFromConfig();
+    await loadPrimaryProcessingLabelsFromConfig();
     try { return await run(); } finally {
-        if (oldWhitelist === undefined) delete process.env.GITHUB_USER_WHITELIST;
-        else process.env.GITHUB_USER_WHITELIST = oldWhitelist;
-        if (oldTriggers === undefined) delete process.env.PRIMARY_PROCESSING_LABELS;
-        else process.env.PRIMARY_PROCESSING_LABELS = oldTriggers;
+        await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+        await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
+        await loadSettingsFromConfig();
+        await loadPrimaryProcessingLabelsFromConfig();
     }
 }
 

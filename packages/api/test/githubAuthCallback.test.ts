@@ -7,6 +7,7 @@ import session from 'express-session';
 import passport from 'passport';
 import type { Profile } from 'passport-github2';
 import { createCorsOriginValidator } from '../corsValidation.js';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
 import { configureApiProxyTrust } from '../requestRateLimits.js';
 
 // Replace infrastructure only: setupAuth installs the real GitHub strategy,
@@ -24,7 +25,7 @@ await mock.module('redis', {
   },
 });
 const { setupAuth } = await import('../auth.js');
-const { closeConnection } = await import('@propr/core');
+const { db, closeConnection, loadSettingsFromConfig } = await import('@propr/core');
 const { resetConfiguredDemoMode } = await import('../demoMode.js');
 
 const environment = {
@@ -38,7 +39,6 @@ const environment = {
   PROPR_UI_TUNNEL_ENABLED: 'false',
   PROPR_DEMO_MODE: 'false',
   PROPR_ADMIN_USERS: 'pairing-user',
-  GITHUB_USER_WHITELIST: '',
   AUTH_REDIRECT_ALLOWED_HOSTS: '',
   AUTH_ALLOW_HTTP_REDIRECT: 'false',
   PROPR_AUTH_RATE_LIMIT_MAX: '1000',
@@ -91,6 +91,8 @@ before(async () => {
 beforeEach(async () => {
   Object.assign(process.env, environment);
   tokenExchanges = 0;
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+  await loadSettingsFromConfig();
   await new Promise<void>((resolve, reject) => store.clear(error => error ? reject(error) : resolve()));
 });
 
@@ -290,7 +292,8 @@ test('GitHub denial does not authenticate or return to pairing', async () => {
 });
 
 test('a non-whitelisted GitHub account cannot complete the pairing return or keep a browser login', async () => {
-  process.env.GITHUB_USER_WHITELIST = 'someone-else';
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: ['someone-else'] });
+  await loadSettingsFromConfig();
   const start = await startLogin(pairingReturn);
   const callback = await request(callbackPath(start.state), start.cookie);
   assert.equal(callback.headers.get('location'), `${environment.FRONTEND_URL}/login?error=not_authorized`);

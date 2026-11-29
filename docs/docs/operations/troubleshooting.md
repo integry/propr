@@ -72,8 +72,8 @@ If Connect sign-in works but GitHub access keeps asking for a new browser sign-i
 Likely causes and what to check:
 
 - **A stack component is down.** `/api/status` (or `propr remote-status`) reports daemon heartbeat, active worker count, Redis connectivity, GitHub App configuration, and per-agent health checks. Then read `docker logs propr-daemon` and `docker logs propr-worker`.
-- **Repository or agent configuration.** Confirm the repository is monitored and enabled (`propr repo list`, `propr repo toggle owner/repo --enable`), the label you applied matches the configured processing labels (`PRIMARY_PROCESSING_LABELS`), and at least one agent is enabled with valid credentials.
-- **The user is not allowed.** `GITHUB_USER_WHITELIST` and `GITHUB_USER_BLACKLIST` control who can trigger work; bot comments are ignored.
+- **Repository or agent configuration.** Confirm the repository is monitored and enabled (`propr repo list`, `propr repo toggle owner/repo --enable`), the label you applied matches the configured processing labels in Settings → Workflow & PR rules, and at least one agent is enabled with valid credentials.
+- **The user is not allowed.** The Settings allowlist and `GITHUB_USER_BLACKLIST` control who can trigger work; bot comments are ignored.
 - **Intake latency or exhausted API budget (polling mode).** With `GITHUB_EVENT_INTAKE_MODE=polling`, detection waits up to one polling interval (`POLLING_INTERVAL_MS`, default 60 s). A large install can exhaust the GitHub App installation's hourly API budget, after which GitHub rejects requests until the window resets — ProPR retries with exponential backoff and logs a warning suggesting a longer interval. See [Polling And GitHub API Rate Limits](./deployment.md#polling-and-github-api-rate-limits).
 - **Webhook not reaching the API (`direct_webhook` mode).** GitHub must deliver to `POST /webhook` on the API service (port 4000) through your reverse proxy, with the same `GH_WEBHOOK_SECRET` configured on both sides. Webhook delivery has no periodic backstop, so a missed event relies on GitHub's redelivery.
 
@@ -83,8 +83,8 @@ Likely causes and what to check:
 
 Likely causes:
 
-- **Natural comments need a trigger.** The PR must carry a processing label (for example `AI` or `propr`), or the comment must contain a trigger keyword from `PR_FOLLOWUP_TRIGGER_KEYWORDS` (for example `!propr`). Slash commands like `/review` and `/fix` are different: from an allowed author they run directly, with no processing label required.
-- **The author is not allowed.** Bot comments are ignored, and `GITHUB_USER_WHITELIST` / `GITHUB_USER_BLACKLIST` control who can trigger work.
+- **Natural comments need a trigger.** The PR must carry a processing label (for example `AI` or `propr`), or the comment must contain a trigger keyword from Settings → Workflow & PR rules (for example `!propr`). Slash commands like `/review` and `/fix` are different: from an allowed author they run directly, with no processing label required.
+- **The author is not allowed.** Bot comments are ignored, and the Settings allowlist and `GITHUB_USER_BLACKLIST` control who can trigger work.
 - **A job for the same PR is already running.** Comments posted meanwhile are batched and handled together once the active job finishes — wait for it rather than reposting.
 
 See [PR Automation And Fine-Tuning](../features/pr-followup.md) for the full pickup rules.
@@ -116,7 +116,7 @@ Recovery runs through the PR conversation:
 ProPR replaces an issue task automatically in two cases (see [Reconciliation and automatic replacement runs](../architecture/worker.md#reconciliation-and-automatic-replacement-runs)):
 
 - **The run was lost with its worker** — no queue job and no running task container remained after a worker restart, host reboot or killed container. One replacement is dispatched; a second loss in the same lineage is final.
-- **The run ended with a transient provider error** (5xx, overloaded, connection reset, timeout) — up to `MAX_PROVIDER_REPLACEMENTS` replacements (default 2). Usage limits (429) are not replaced; they re-queue the same task until the limit resets. GitHub and git failures (for example a GitHub 503 while publishing) are never replaced, because the agent run itself succeeded.
+- **The run ended with a transient provider error** (5xx, overloaded, connection reset, timeout) — up to the configured provider failure replacement limit (default 2). Usage limits (429) are not replaced; they re-queue the same task until the limit resets. GitHub and git failures (for example a GitHub 503 while publishing) are never replaced, because the agent run itself succeeded.
 
 Where to look:
 
@@ -126,7 +126,7 @@ Where to look:
 
 Common reasons a task was **not** replaced: it was cancelled by a user or withdrawn (`cancelled_*`), stopped by the stall watchdog, run timeout or cost cap, the issue was closed, it is a goal task (goals use their own recovery) or a PR follow-up task, the cap was reached, or earlier attempts used the whole per-run cost cap.
 
-To turn replacement off, set `INFRA_LOST_REPLACEMENT=false` (lost runs) and `MAX_PROVIDER_REPLACEMENTS=0` (provider errors; the **Settings → Workflow & PR rules → Processing → Provider failure replacements** setting, `propr setting update max_provider_replacements 0`, or MCP `update_execution_settings` overrides the environment). Restart the worker after changing environment variables.
+To turn replacement off, set `INFRA_LOST_REPLACEMENT=false` (lost runs) for lost runs. For provider errors, set **Settings → Workflow & PR rules → Processing → Provider failure replacements** to 0, run `propr setting update max_provider_replacements 0`, or use MCP `update_execution_settings`.
 
 ## A Push Was Rejected
 

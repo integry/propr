@@ -5,7 +5,7 @@ import { AgentNetworkSettingsSection } from './AgentNetworkSettingsSection';
 const unset = { agent_network_mode: null, agent_network_mode_enforced: null, agent_network_allow: null, agent_network_ignore_repository_allow: null };
 
 describe('AgentNetworkSettingsSection', () => {
-  it('shows the environment defaults and saves a chosen mode', () => {
+  it('shows the built-in defaults and saves a chosen mode', () => {
     const onCommit = vi.fn();
     render(<AgentNetworkSettingsSection values={unset} defaults={{ agent_network_mode: 'restricted', agent_network_mode_enforced: false }} onCommit={onCommit} />);
     expect(screen.getByRole('option', { name: 'Default (restricted)' })).toBeInTheDocument();
@@ -34,13 +34,13 @@ describe('AgentNetworkSettingsSection', () => {
     expect(onCommit).not.toHaveBeenCalled();
   });
 
-  it('distinguishes the environment default from an explicit empty list', () => {
+  it('distinguishes the built-in default from an explicit empty list', () => {
     const onCommit = vi.fn();
     const defaults = { agent_network_mode: 'restricted' as const, agent_network_mode_enforced: false, agent_network_allow: ['env.example.com', 'cache.example.com'] };
     const { rerender } = render(<AgentNetworkSettingsSection values={unset} defaults={defaults} onCommit={onCommit} />);
     const source = screen.getByLabelText('Allowed hosts list');
     expect(source).toHaveValue('');
-    expect(screen.getByRole('option', { name: 'Environment default (2 hosts)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Built-in default (2 hosts)' })).toBeInTheDocument();
     fireEvent.change(source, { target: { value: 'custom' } });
     expect(onCommit).toHaveBeenLastCalledWith('agent_network_allow', []);
 

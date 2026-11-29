@@ -16,6 +16,7 @@ after(async () => {
 function createResponse() {
   return {
     statusCode: 200,
+    setHeader() {},
     body: undefined as Record<string, unknown> | undefined,
     status(code: number) {
       this.statusCode = code;
@@ -99,22 +100,14 @@ test('POST repository config persists an enabled option without enabling other r
 
 test('POST repository config synchronizes changed visual previews across branch entries', async () => {
   const saveMonitoredRepos = mock.fn(async () => true);
-  const routes = createRepoPostRoutes([
-    {
-      id: 'repo-main',
-      name: 'integry/propr',
-      enabled: true,
-      baseBranch: 'main',
-      visualPreview: { enabled: false, types: ['image'] }
-    },
-    {
-      id: 'repo-release',
-      name: 'integry/propr',
-      enabled: true,
-      baseBranch: 'release',
-      visualPreview: { enabled: false, types: ['image'] }
-    }
-  ], saveMonitoredRepos);
+  const previousRepos: RepoToMonitor[] = ['main', 'release'].map(baseBranch => ({
+    id: `repo-${baseBranch}`,
+    name: 'integry/propr',
+    enabled: true,
+    baseBranch,
+    visualPreview: { enabled: false, types: ['image'] }
+  }));
+  const routes = createRepoPostRoutes(previousRepos, saveMonitoredRepos);
   const response = createResponse();
   const visualPreview = {
     githubAttachmentPlan: 'paid' as const,
@@ -123,20 +116,8 @@ test('POST repository config synchronizes changed visual previews across branch 
     instructions: 'Show desktop and mobile.'
   };
 
-  await routes.postRepos({
-    body: {
-      repos_to_monitor: [
-        { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', visualPreview },
-        {
-          id: 'repo-release',
-          name: 'integry/propr',
-          enabled: true,
-          baseBranch: 'release',
-          visualPreview: { enabled: false, types: ['image'] }
-        }
-      ]
-    }
-  } as never, response as never);
+  const repos = [{ ...previousRepos[0], visualPreview }, previousRepos[1]];
+  await routes.postRepos({ body: { repos_to_monitor: repos } } as never, response as never);
 
   assert.equal(response.statusCode, 200);
   assert.deepEqual(
@@ -401,14 +382,15 @@ test('GET settings resolves auto capacity separately for repositories with diffe
 test('corrupt repository config stays readable for repair and intake while agent launches fail closed', async () => {
   const { runMigrations } = await import('@propr/core');
   const { loadMonitoredRepos, loadMonitoredReposRaw, loadMonitoredReposStrict } = await import('../../core/src/config/configManager.js');
-  const { resolveMonitoredRepositories } = await import('../../core/src/daemon/configLoader.js');
+  const { loadReposFromConfig, getRepos: getIntakeRepos } = await import('../../core/src/daemon/configLoader.js');
   const { prepareAgentGitAccess } = await import('../../core/src/agents/agentGitAccess.js');
   await runMigrations();
   await db('system_configs').insert({ key: 'repos_to_monitor', value: '{broken' }).onConflict('key').merge({ value: '{broken' });
   try {
     assert.deepEqual(await loadMonitoredRepos(), []);
     assert.deepEqual(await loadMonitoredReposRaw(), []);
-    assert.deepEqual(await resolveMonitoredRepositories({ CONFIG_REPO: 'owner/config' }), []);
+    await loadReposFromConfig();
+    assert.deepEqual(getIntakeRepos(), []);
     await assert.rejects(loadMonitoredReposStrict(), SyntaxError);
     await assert.rejects(prepareAgentGitAccess({
       worktreePath: '/unused', prompt: '', githubToken: 'must-not-be-used',
@@ -434,4 +416,23 @@ test('repository read failures retain tolerant defaults but strict launch policy
   assert.deepEqual(await loadMonitoredRepos(), []);
   assert.deepEqual(await loadMonitoredReposRaw(), []);
   await assert.rejects(loadMonitoredReposStrict(), /DB unavailable/);
+});
+
+test('add-only repository setup preserves existing disabled entries and their stored options', async () => {
+  const stored: RepoToMonitor[] = [{
+    id: 'kept', name: 'integry/propr', enabled: false, baseBranch: 'release', nonBlockingChecks: ['Preview'],
+  }];
+  const save = mock.fn(async () => true);
+  const routes = createRepoPostRoutes(stored, save);
+  const response = createResponse();
+  await routes.postRepos({ body: { addOnly: true, repos_to_monitor: [
+    { id: 'ignored', name: 'Integry/Propr', enabled: true },
+    { id: 'new', name: 'integry/fixture', enabled: true },
+  ] } } as never, response as never);
+
+  assert.equal(response.statusCode, 200);
+  const written = save.mock.calls[0]?.arguments[0] as RepoToMonitor[];
+  assert.deepEqual(written[0], stored[0]);
+  assert.equal(written[1].name, 'integry/fixture');
+  assert.equal(written[1].enabled, true);
 });

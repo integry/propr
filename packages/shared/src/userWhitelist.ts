@@ -1,16 +1,4 @@
-/**
- * GitHub user whitelist — single source of truth.
- *
- * Consumed by the API access gate, the daemon trigger-authorization gate,
- * and the PR-comment command gate. One allowlist (GITHUB_USER_WHITELIST)
- * governs every surface.
- *
- * An empty/unset whitelist means open access. Matching is case-insensitive.
- * Bot accounts (trailing "[bot]") require an explicit `name[bot]` entry —
- * a plain `name` entry does NOT match `name[bot]`, preventing a GitHub App
- * whose slug matches a whitelisted username from passing the gate.
- */
-
+/** Read the initial allowlist from the setup environment. */
 export function getGithubUserWhitelist(): string[] {
     return (process.env.GITHUB_USER_WHITELIST ?? '')
         .split(',')
@@ -18,8 +6,7 @@ export function getGithubUserWhitelist(): string[] {
         .filter((entry) => entry.length > 0);
 }
 
-export function isGithubUserWhitelisted(login: string | undefined | null): boolean {
-    const whitelist = getGithubUserWhitelist();
+export function isGithubUserWhitelisted(login: string | undefined | null, whitelist = getGithubUserWhitelist()): boolean {
     if (whitelist.length === 0) {
         return true;
     }

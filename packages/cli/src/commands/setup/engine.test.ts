@@ -1651,7 +1651,7 @@ test("whitelist is saved through the settings API when the backend is running", 
 
   assert.equal(statusOf(result.state, "whitelist"), "done");
   assert.deepEqual(settingsUsers, ["carol", "dave"], "saved through the settings API");
-  assert.equal(mirroredEnv, "carol,dave", "also mirrored into .env for durability");
+  assert.equal(mirroredEnv, undefined, "the saved setting is authoritative");
   assert.match(getStep(result.state, "whitelist")?.detail ?? "", /settings API/);
 });
 

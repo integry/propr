@@ -73,7 +73,6 @@ services:
       # Startup refuses a database outside this bind mount (e.g. a relative DB_FILENAME with a custom PROPR_DATA_DIR).
       - PROPR_DATA_MOUNT=${PROPR_DATA_DIR:-/usr/src/app/data}
       - API_PUBLIC_URL=${API_PUBLIC_URL:-http://localhost:${API_PORT:-4000}}
-      - GITHUB_BOT_USERNAME=${GITHUB_BOT_USERNAME:-propr-dev[bot]}
       - STAGING_ENV_FILE=/usr/src/app/.env
     depends_on:
       redis:

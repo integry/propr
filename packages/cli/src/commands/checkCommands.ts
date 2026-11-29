@@ -27,7 +27,7 @@ import {
   validateSessionSecret,
 } from "@propr/shared";
 import { createConfigManager } from "../config/index.js";
-import { createApiClient, getSystemStatus } from "../api/index.js";
+import { createApiClient, getSettings, getSystemStatus } from "../api/index.js";
 import type { SystemStatus } from "../api/index.js";
 import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
@@ -617,20 +617,21 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
   for (const r of await checkIdleShutdown(idleEnv, readStatus)) emit(r);
 
   // 8. User whitelist — warn when no whitelist is configured for non-demo stacks
-  const whitelistRaw = process.env.GITHUB_USER_WHITELIST ?? fileEnv.GITHUB_USER_WHITELIST;
-  const whitelistEntries = (whitelistRaw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const proprDemoMode = process.env.PROPR_DEMO_MODE ?? fileEnv.PROPR_DEMO_MODE;
   const authMode = (process.env.GH_AUTH_MODE ?? fileEnv.GH_AUTH_MODE ?? "").trim().toLowerCase();
   const isDemo = isTruthy(proprDemoMode) || authMode === "demo";
-  if (whitelistEntries.length === 0 && !isDemo) {
+  const persisted = isDemo ? undefined : await createApiClient({ defaultTimeout: 1000 })
+    .then(client => getSettings(client)).catch(() => undefined);
+  const whitelistEntries = persisted?.github_user_whitelist;
+  if (whitelistEntries?.length === 0) {
     emit({
       name: "User whitelist",
       status: "warn",
-      detail: "GITHUB_USER_WHITELIST is not set — any GitHub user who can authenticate to this instance may trigger processing and use the API (within the App's repository access)",
+      detail: "The saved allowlist is empty. Any GitHub user who can authenticate may use the API and trigger work within the installation’s repository access.",
       group: "GitHub",
-      fix: "Set GITHUB_USER_WHITELIST to a comma-separated list of allowed GitHub usernames in .env.",
+      fix: "Set the GitHub trigger whitelist in Settings → Workflow & PR rules.",
     });
-  } else if (whitelistEntries.length > 0) {
+  } else if (whitelistEntries?.length) {
     emit({ name: "User whitelist", status: "ok", detail: `${whitelistEntries.length} user(s) allowed`, group: "GitHub" });
   }
 

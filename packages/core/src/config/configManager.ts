@@ -156,7 +156,7 @@ export async function saveAutoFollowupScoreThreshold(threshold: number): Promise
 }
 
 export async function loadFollowupKeywords(): Promise<string[]> {
-    const keywords = await getConfig<string[]>('followup_keywords', []);
+    const keywords = await getConfig<string[]>('followup_keywords', ['!propr']);
     logger.info({ followup_keywords: keywords }, 'Successfully loaded followup keywords');
     return keywords;
 }
@@ -284,6 +284,13 @@ export async function saveMonitoredRepos(repos: RepoToMonitor[], client?: Knex |
     return true;
 }
 
+export function configuredGithubUserWhitelist(settings: Record<string, unknown>): string[] {
+    const value = settings.github_user_whitelist;
+    return Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === 'string').map(entry => entry.trim()).filter(Boolean)
+        : [];
+}
+
 export async function loadSettings(): Promise<ConfigSettings> {
     const settings = await getConfig<ConfigSettings>('settings', {});
     logger.info({ settings: redactSettingsForLog(settings) }, 'Successfully loaded settings');
@@ -306,8 +313,7 @@ export function handleSettingsSaveSideEffects(): void {
 }
 
 export async function loadPrLabel(): Promise<string> {
-    const defaultLabel = process.env.PR_LABEL || 'propr';
-    const label = await getConfig<string>('pr_label', defaultLabel);
+    const label = await getConfig<string>('pr_label', 'propr');
     logger.info({ pr_label: label }, 'Successfully loaded PR label');
     return label;
 }
@@ -319,8 +325,7 @@ export async function savePrLabel(prLabel: string): Promise<boolean> {
 }
 
 export async function loadAiPrimaryTag(): Promise<string> {
-    const defaultTag = process.env.AI_PRIMARY_TAG || 'AI';
-    const tag = await getConfig<string>('ai_primary_tag', defaultTag);
+    const tag = await getConfig<string>('ai_primary_tag', 'AI');
     logger.info({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
     return tag;
 }
@@ -332,11 +337,8 @@ export async function saveAiPrimaryTag(aiPrimaryTag: string): Promise<boolean> {
 }
 
 export async function loadPrimaryProcessingLabels(): Promise<string[]> {
-    const defaultLabels = process.env.PRIMARY_PROCESSING_LABELS
-        ? process.env.PRIMARY_PROCESSING_LABELS.split(',').map(l => l.trim()).filter(l => l)
-        : ['AI'];
-
-    const labels = await getConfig<string[]>('primary_processing_labels', defaultLabels);
+    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null);
+    const labels = configuredLabels ?? [await loadAiPrimaryTag()];
     logger.info({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
     return labels;
 }
@@ -439,7 +441,7 @@ export {
 } from './configManagerReasoning.js';
 
 export { validatePrReviewModelValue, type PrReviewModelValidationResult } from './prReviewModelValidator.js';
-export { getConfig, getConfigStrict, saveConfig } from './configStore.js';
+export { getConfig, getConfigStrict, getConfigWithClient, saveConfig } from './configStore.js';
 export {
     clearSummarizationCooldown,
     clearSummarizationPrimaryQuotaFailures,
