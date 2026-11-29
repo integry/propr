@@ -97,6 +97,11 @@ def parse_rfc3339(value):
     if match is None:
         return None
     year, month, day, hour, minute, second, fraction, utc, sign, offset_hours, offset_minutes = match.groups()
+    # RFC 3339 offsets are 00-23 hours and 00-59 minutes. timedelta would
+    # normalize an out-of-range minute (+00:99 as +01:39), letting an
+    # unreadable timestamp through as a valid expiry.
+    if not utc and (int(offset_hours) > 23 or int(offset_minutes) > 59):
+        return None
     try:
         offset = timezone.utc if utc else timezone((-1 if sign == "-" else 1) * timedelta(hours=int(offset_hours), minutes=int(offset_minutes)))
         moment = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), tzinfo=offset)

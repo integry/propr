@@ -166,6 +166,11 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
     // looks like a genuine OAuth refresh is written (scripts/oauth_refresh_policy.py).
     describe('--oauth-refresh=antigravity', () => {
         const cases = refreshCases(ANTIGRAVITY_FORMAT);
+        /** The same moment as the UTC timestamp `iso`, written as wall time at this offset ("+hh:mm", minutes up to 99). */
+        const withOffset = (iso: string, offset: string) => {
+            const minutes = (offset[0] === '-' ? -1 : 1) * (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(4, 6)));
+            return new Date(Date.parse(iso) + minutes * 60_000).toISOString().replace(/Z$/, offset);
+        };
         // A Go oauth2.Token as agy stores it: token_type is no token field.
         const seededToken = { ...cases.seeded, token_type: 'Bearer' };
         function withToken(body: (paths: { runtime: string; host: string; hostToken: string; copyRefresh: () => ReturnType<typeof copy> }) => void): void {
@@ -184,6 +189,15 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
             });
         }
 
+        test('accepts a genuine-looking refresh whose expiry has a valid non-UTC offset', () => {
+            withToken(({ runtime, hostToken, copyRefresh }) => {
+                const refreshed = { ...cases.genuine, expiry: withOffset(String(cases.genuine.expiry), '-23:59') };
+                fs.writeFileSync(path.join(runtime, 'token'), JSON.stringify(refreshed));
+                assert.deepEqual(copyRefresh(), { reader: 0, writer: 0, stderr: '' });
+                assert.deepEqual(JSON.parse(fs.readFileSync(hostToken, 'utf8')), { ...seededToken, ...refreshed });
+            });
+        });
+
         test('accepts a genuine-looking refresh, merging only the token fields into the host token', () => {
             withToken(({ runtime, host, hostToken, copyRefresh }) => {
                 fs.writeFileSync(path.join(runtime, 'token'), JSON.stringify({ ...cases.genuine, token_type: 'task-edit', extra: 'task' }));
@@ -198,6 +212,13 @@ describe('task-file-transfer.py', { skip: fs.existsSync('/usr/bin/python3') ? fa
             ...cases.refused.map(({ name, entry, rule }) => ({ name, content: JSON.stringify(entry), rule })),
             { name: 'the refreshed file is not JSON', content: 'token-2', rule: /the refreshed token is not a JSON object/ },
             { name: 'the refresh token was removed', content: JSON.stringify({ ...cases.genuine, refresh_token: undefined }), rule: /refresh_token was removed/ },
+            // Out-of-range offsets that timedelta would normalize into the genuine expiry
+            // (+00:99 as +01:39), but that Go cannot read back.
+            ...['+00:99', '-00:60', '+24:00'].map(offset => ({
+                name: `the expiry has the invalid RFC 3339 offset ${offset}`,
+                content: JSON.stringify({ ...cases.genuine, expiry: withOffset(String(cases.genuine.expiry), offset) }),
+                rule: /expiry is not a valid RFC 3339 timestamp/,
+            })),
         ];
         for (const { name, content, rule } of refused) {
             test(`refuses a change where ${name}, keeps the host token and warns once (status 5)`, () => {
