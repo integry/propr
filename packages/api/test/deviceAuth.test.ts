@@ -4,13 +4,21 @@
  * `NODE_ENV=test npx tsx --test packages/api/test/deviceAuth.test.ts`
  */
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
-import { closeConnection } from '@propr/core';
-import {
+
+const dataDir = await mkdtemp(join(tmpdir(), 'propr-device-auth-'));
+process.env.DATA_DIR = dataDir;
+process.env.DB_FILENAME = join(dataDir, 'propr.sqlite');
+
+const { closeConnection, loadSettingsFromConfig, runMigrations, saveSettings } = await import('@propr/core');
+const {
   DEVICE_SESSION_START_LIMIT,
   userCanAccessRelayInstallation,
-} from '../deviceAuth.js';
-import {
+} = await import('../deviceAuth.js');
+const {
   ACCESS_TOKEN,
   Browser,
   DEVICE_CODE,
@@ -19,11 +27,10 @@ import {
   fakeGitHub,
   startHarness,
   tokenCalls,
-} from './deviceAuthHarness.js';
+} = await import('./deviceAuthHarness.js');
 
 const logs: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
-const originalEnv = { ...process.env };
 
 beforeEach(() => {
   logs.length = 0;
@@ -32,17 +39,15 @@ beforeEach(() => {
       logs.push(args.map(arg => (arg instanceof Error ? `${arg.message} ${arg.stack}` : typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
     };
   }
-  delete process.env.GITHUB_USER_WHITELIST;
 });
 
 afterEach(() => {
   Object.assign(console, originalConsole);
-  for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
-  Object.assign(process.env, originalEnv);
 });
 
 after(async () => {
   await closeConnection();
+  await rm(dataDir, { recursive: true, force: true });
 });
 test('device sign-in: pending, slow_down and success create the normal session', async () => {
   const harness = await startHarness();
@@ -226,11 +231,18 @@ test('device sign-in: a user without access to the relay installation gets no se
   }
 });
 
-test('device sign-in: the instance whitelist still applies', async () => {
+test('device sign-in: the instance whitelist still applies', async t => {
+  await runMigrations();
+  t.after(async () => {
+    await saveSettings({ github_user_whitelist: [] });
+    await loadSettingsFromConfig();
+  });
+  await saveSettings({ github_user_whitelist: ['someone-else'] });
+  await loadSettingsFromConfig();
+
   const harness = await startHarness();
   const browser = new Browser(harness.origin);
   try {
-    process.env.GITHUB_USER_WHITELIST = 'someone-else';
     const start = await browser.post('/api/auth/device/start');
     harness.clock.now += 5_000;
     harness.github.tokenAnswers.push({ access_token: ACCESS_TOKEN });
