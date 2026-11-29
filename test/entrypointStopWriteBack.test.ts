@@ -473,6 +473,87 @@ describe('opencode-entrypoint.sh stop handling', () => {
         });
     });
 
+    // Fail closed: when the baseline or seed fails, an OpenCode 2 host's
+    // authoritative credential table has not replaced what `opencode auth
+    // list` imported from a leftover legacy auth.json (OpenCode 2 logout
+    // leaves it behind), so the task must not start with those credentials.
+    const staleAuth = { openai: { type: 'oauth', refresh: 'logged-out', access: 'access-logged-out', expires: 1 } };
+    function staleLegacyAuth(sandbox: Sandbox, source: string, runtimeData: string) {
+        const authJson = path.join(source, 'auth.json');
+        fs.writeFileSync(authJson, JSON.stringify(staleAuth), { mode: 0o600 });
+        const runtimeDb = path.join(runtimeData, 'opencode.db');
+        // What `opencode auth list --standalone` imports from the disposable auth.json copy.
+        const init = path.join(sandbox.dir, 'import-auth-json.py');
+        fs.writeFileSync(init, [
+            'import json, sqlite3, sys',
+            'entry = json.load(open(sys.argv[1]))["openai"]',
+            'with sqlite3.connect(sys.argv[2]) as db: db.execute("INSERT INTO credential (id, integration_id, label, value) VALUES (?, ?, ?, ?)", ("cred-stale", "openai", "imported", json.dumps(entry)))',
+        ].join('\n'));
+        const importAtInit = `python3 -I -B ${JSON.stringify(init)} ${JSON.stringify(path.join(runtimeData, 'auth.json'))} ${JSON.stringify(runtimeDb)}`;
+        // The task records the credentials it starts with, and whether the copy is still there.
+        const seen = path.join(sandbox.dir, 'task-credentials.json');
+        const recordAtTask = `python3 -I -B -c 'import json, os, sqlite3, sys\nrows = sqlite3.connect(sys.argv[1]).execute("SELECT id, value FROM credential").fetchall()\njson.dump({"rows": rows, "authJson": os.path.lexists(sys.argv[2])}, open(sys.argv[3], "w"))' ${JSON.stringify(runtimeDb)} ${JSON.stringify(path.join(runtimeData, 'auth.json'))} ${JSON.stringify(seen)}`;
+        return { authJson, runtimeDb, importAtInit, recordAtTask, seen };
+    }
+    /** The host opencode.db becomes a symlink to an OpenCode 2 database whose last credential was logged out. */
+    function symlinkLoggedOutDatabase(hostDb: string, sandbox: Sandbox): string {
+        const real = path.join(sandbox.dir, 'elsewhere', 'opencode.db');
+        fs.mkdirSync(path.dirname(real));
+        fs.renameSync(hostDb, real);
+        sql(real, 'DELETE FROM credential');
+        fs.symlinkSync(real, hostDb);
+        return real;
+    }
+    const credentialCount = (db: string) => Number(execFileSync('python3', ['-I', '-B', '-c', 'import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM credential").fetchone()[0])', db], { encoding: 'utf8' }).trim());
+
+    test('a symlinked OpenCode 2 database whose credentials were logged out does not let a leftover auth.json authenticate the task', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, plantedLog, runtimeData, source, sandbox }) => {
+            const real = symlinkLoggedOutDatabase(hostDb, sandbox);
+            const { authJson, importAtInit, recordAtTask, seen } = staleLegacyAuth(sandbox, source, runtimeData);
+            const authBefore = fs.readFileSync(authJson, 'utf8');
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: importAtInit, PROPR_TEST_TASK_EXTRA: recordAtTask }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { rows: [], authJson: false },
+                'the task starts without the credentials imported from the stale auth.json, nor the copy they came from');
+            assert.deepEqual(helperCalls(helperLog), ['baseline pinned', 'discard'], 'no seed, and nothing is written back');
+            assert.match(result.stderr, /not a regular file \(or is a symlink\)/);
+            assert.match(result.stderr, /could not record the OpenCode host credentials; the run starts without stored OpenCode credentials/);
+            assert.equal(fs.readFileSync(authJson, 'utf8'), authBefore, 'the host auth.json is untouched');
+            assert.equal(fs.readlinkSync(hostDb), real, 'the host symlink is untouched');
+            assert.equal(credentialCount(real), 0, 'the database behind it is untouched');
+            assert.deepEqual(plantedRuns(plantedLog), []);
+        });
+    });
+
+    test('a failed seed does not let a leftover auth.json authenticate the task', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, runtimeData, source, sandbox }) => {
+            const { importAtInit, recordAtTask, seen } = staleLegacyAuth(sandbox, source, runtimeData);
+            // A disposable credential table seed cannot insert the host rows into:
+            // its transaction rolls back, keeping the imported rows.
+            const narrowTable = `python3 -I -B -c 'import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db: db.executescript("DROP TABLE credential; CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT)")' ${JSON.stringify(path.join(runtimeData, 'opencode.db'))}`;
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: `${narrowTable}; ${importAtInit}`, PROPR_TEST_TASK_EXTRA: recordAtTask }, ready);
+            assert.equal(result.code, 0, result.stderr);
+            assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { rows: [], authJson: false });
+            assert.deepEqual(helperCalls(helperLog), ['baseline pinned', 'seed', 'discard']);
+            assert.match(result.stderr, /could not record the OpenCode host credentials/);
+            assert.equal(hostValue(hostDb), oauth('refresh-1'), 'the host row is untouched');
+        });
+    });
+
+    test('does not start the task when the imported credentials cannot be dropped', async () => {
+        await withOpenCode(async ({ entrypoint, env, hostDb, ready, helperLog, runtimeData, source, sandbox }) => {
+            symlinkLoggedOutDatabase(hostDb, sandbox);
+            const { recordAtTask, seen } = staleLegacyAuth(sandbox, source, runtimeData);
+            // A disposable database discard cannot open.
+            const corrupt = `printf 'not a database, but long enough to be read as a header..........' > ${JSON.stringify(path.join(runtimeData, 'opencode.db'))}`;
+            const result = await runEntrypoint(entrypoint, ['fake-agent'], { ...env, PROPR_TEST_INIT_EXTRA: corrupt, PROPR_TEST_TASK_EXTRA: recordAtTask }, ready);
+            assert.equal(result.code, 1, result.stderr);
+            assert.match(result.stderr, /could not drop the OpenCode credentials imported for this run .*; not starting the task/);
+            assert.equal(fs.existsSync(seen), false, 'the task never ran');
+            assert.deepEqual(helperCalls(helperLog), ['baseline pinned', 'discard']);
+        });
+    });
+
     // Startup interleavings: a host login lands between the steps that import
     // the credentials and take their write-back baseline. The baseline must be
     // what the run imported, whichever side of the login the import fell on.

@@ -20,6 +20,15 @@ the steps are split by who runs them:
                    record, which the entrypoint keeps with the baseline: for
                    a 1.x host they are the rows OpenCode imported from
                    auth.json, and only they can carry a refresh of it.
+  discard RUNTIME_DB
+                   node, before the task, instead of seed when the baseline
+                   or seed failed. The host store is then unclassified, and an
+                   OpenCode 2 host's authoritative (possibly empty) credential
+                   table did not replace what OpenCode imported from a
+                   leftover legacy auth.json. Deletes every disposable
+                   credential row and the disposable auth.json copy, so the
+                   run keeps only authentication supplied independently
+                   (environment, config).
   export RUNTIME_DB
                    node, after the task. Prints the disposable credential
                    rows as one JSON record.
@@ -251,6 +260,32 @@ def seed(runtime_path, base):
     return {"imported": [list(row) for row in rows]}
 
 
+def discard(runtime_path):
+    """Fail closed without a baseline: drop every credential the run imported.
+
+    OpenCode 2 logout leaves the legacy auth.json behind, and OpenCode imports
+    the disposable copy of it into the disposable database. Without a baseline
+    the host cannot be classified, so those rows may be credentials an
+    OpenCode 2 host logged out. Removing the copy too keeps a later OpenCode
+    start from importing it again.
+    """
+    try:
+        os.unlink(os.path.join(os.path.dirname(os.path.abspath(runtime_path)), HOST_AUTH_JSON))
+    except FileNotFoundError:
+        pass
+    if not os.path.lexists(runtime_path):
+        return
+    runtime = connect_runtime(runtime_path)
+    try:
+        with runtime:
+            # No credential table: OpenCode imported nothing yet, and the
+            # auth.json it would import from is gone.
+            if has_table(runtime, "credential"):
+                runtime.execute("DELETE FROM credential")
+    finally:
+        runtime.close()
+
+
 def connect_runtime(path):
     return sqlite3.connect(f"file:{os.path.abspath(path)}?mode=rw", uri=True)
 
@@ -466,6 +501,9 @@ def main(argv):
         if len(argv) == 2 and argv[0] == "seed":
             print(record(seed(argv[1], read_record(sys.stdin.buffer))))
             return 0
+        if len(argv) == 2 and argv[0] == "discard":
+            discard(argv[1])
+            return 0
         if len(argv) == 2 and argv[0] == "export":
             print(record(export(argv[1])))
             return 0
@@ -481,7 +519,7 @@ def main(argv):
         warn(f"OpenCode credential transfer failed: {error}")
         return 2
     print(__doc__[:__doc__.index("\n\n")], file=sys.stderr)
-    print("Usage: opencode-credentials.py baseline [IMPORTED_DIR] | seed RUNTIME_DB | export RUNTIME_DB | sync-from-stdin", file=sys.stderr)
+    print("Usage: opencode-credentials.py baseline [IMPORTED_DIR] | seed RUNTIME_DB | discard RUNTIME_DB | export RUNTIME_DB | sync-from-stdin", file=sys.stderr)
     return 64
 
 

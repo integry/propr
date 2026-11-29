@@ -383,7 +383,19 @@ if [ $# -gt 0 ]; then
             else
                 opencode_baseline=""
                 opencode_imported=""
-                echo "Warning: could not record the OpenCode host credentials; refreshed credentials will not be written back" >&2
+                # Fail closed. Without a baseline (say the host opencode.db is
+                # a symlink, which the helper refuses) or a seed, the host is
+                # unclassified: an OpenCode 2 host's authoritative, possibly
+                # empty credential table has not replaced what OpenCode just
+                # imported from a leftover legacy auth.json, which OpenCode 2
+                # logout leaves behind. Drop those credentials and their copy;
+                # the run keeps only independently supplied authentication.
+                # If they cannot be dropped, the task does not start.
+                if ! su-exec node python3 -I -B "$opencode_credentials_helper" discard "$runtime_db" 9<&-; then
+                    echo "Error: could not drop the OpenCode credentials imported for this run after the host credentials could not be recorded; not starting the task" >&2
+                    exit 1
+                fi
+                echo "Warning: could not record the OpenCode host credentials; the run starts without stored OpenCode credentials (only environment or config authentication applies) and refreshed credentials will not be written back" >&2
             fi
         fi
         run_supervised_task /home/node "$@"

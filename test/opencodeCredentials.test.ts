@@ -454,6 +454,36 @@ finally:
         });
     });
 
+    test('discard drops every disposable credential and the auth.json copy, and tolerates nothing to drop', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-opencode-discard-'));
+        try {
+            const runtimeDb = path.join(dir, 'opencode.db');
+            const runtimeAuth = path.join(dir, 'auth.json');
+            const discard = () => runPython([credentialsScript, 'discard', runtimeDb]);
+            // Nothing imported yet: no database, no copy.
+            discard();
+            assert.strictEqual(fs.existsSync(runtimeDb), false, 'discard creates no database');
+            // A database OpenCode has not given a credential table yet.
+            runSql(runtimeDb, 'CREATE TABLE session (id TEXT PRIMARY KEY)');
+            fs.writeFileSync(runtimeAuth, JSON.stringify({ openai: { type: 'oauth', refresh: 'stale', access: 'stale', expires: 1 } }));
+            discard();
+            assert.strictEqual(fs.existsSync(runtimeAuth), false);
+            // Rows OpenCode imported from the copy.
+            runSql(runtimeDb, `${createCredentialTable};
+                INSERT INTO credential VALUES ('stale', 'openai', 'Stale', 'stale-token', NULL, 'oauth', 1, 1, 1);`);
+            fs.writeFileSync(runtimeAuth, '{}');
+            discard();
+            assert.deepStrictEqual(querySql(runtimeDb, 'SELECT * FROM credential'), []);
+            assert.strictEqual(fs.existsSync(runtimeAuth), false);
+            // A database it cannot open is an error, so the entrypoint stops.
+            fs.writeFileSync(runtimeDb, 'not a database, but long enough to be read as a header..........');
+            const result = spawnSync('python3', ['-I', '-B', credentialsScript, 'discard', runtimeDb], { encoding: 'utf8' });
+            assert.strictEqual(result.status, 2, result.stderr);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('keeps the auth.json path for a 1.x-schema database with an empty credential table', () => {
         withAuthJsonHost('empty credential table', (dirs) => {
             const runtimeDb = containerRun(dirs, 1, (db) => {
