@@ -5,8 +5,9 @@
  *
  * OSC 8 hyperlinks (`ESC ] 8 ; params ; URI ST label ESC ] 8 ; ; ST`) are the
  * one escape whose payload matters: a CLI may show a shortened or wrapped
- * label for a sign-in URL. When the label differs from the target, the target
- * is written out as plain text after the label so a link never disappears.
+ * label for a sign-in URL. Unless the label already shows the whole target as
+ * one unbroken run of text, the target is written out as plain text after the
+ * label so a link never disappears or reaches the browser split in two.
  */
 
 export type TerminalEscapeState = 'text' | 'escape' | 'escape_intermediate' | 'csi'
@@ -69,13 +70,25 @@ function isUnsafeControlCharacter(value: string): boolean {
   return UNSAFE_CONTROL_RANGES.some(([start, end]) => code >= start && code <= end);
 }
 
+/**
+ * Whether the label shows the whole target contiguously and ending at a word
+ * boundary, so the browser's whitespace-delimited link detection finds it intact.
+ * A label wrapped across rows has line breaks inside the URL and does not count.
+ */
+function labelShowsTarget(label: string, uri: string): boolean {
+  for (let index = label.indexOf(uri); index !== -1; index = label.indexOf(uri, index + 1)) {
+    const following = label.charAt(index + uri.length);
+    if (following === '' || /\s/u.test(following)) return true;
+  }
+  return false;
+}
+
 /** Plain-text form of a closed hyperlink: its target, unless the label already shows it. */
 function closeHyperlink(session: TerminalSanitizerState): string {
   const link = session.hyperlink;
   session.hyperlink = undefined;
   if (!link) return '';
-  // A wrapped or redrawn label carries line breaks and spaces the target does not.
-  if (link.label.replace(/\s+/gu, '') === link.uri) return '';
+  if (labelShowsTarget(link.label, link.uri)) return '';
   return `${/\S$/u.test(link.label) ? ' ' : ''}${link.uri}`;
 }
 

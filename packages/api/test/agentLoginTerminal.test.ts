@@ -80,6 +80,31 @@ describe('agent login terminal sanitizer', () => {
     }
   });
 
+  test('a label wrapped across rows but otherwise identical to its target still yields the full URL contiguously', () => {
+    const recorded = transcript('claude-auth-login-120x40.transcript');
+    const opener = '\u001b]8;;';
+    const start = recorded.indexOf(opener);
+    const end = recorded.indexOf('\u0007', start);
+    const url = recorded.slice(start + opener.length, end);
+    assert.ok(url.length > 120);
+    const wrapped = (url.match(/.{1,120}/gu) ?? []).join('\r\n');
+    const text = `visit:\r\n\u001b]8;;${url}\u001b\\${wrapped}\u001b]8;;\u001b\\\r\nPaste code here if prompted > `;
+    for (const chunkSize of [1, 2, 7, 119, 120, 121, 4096]) {
+      const output = sanitize(text, chunkSize);
+      assert.ok(output.startsWith(`visit:\n${wrapped.replace(/\r\n/gu, '\n')}`), `chunk ${chunkSize}: the wrapped label is shown`);
+      const urls = output.match(AUTHORIZE_URL) ?? [];
+      assert.ok(urls.includes(url), `chunk ${chunkSize}: ${output}`);
+      assertFullClaudeAuthorizeUrl(urls.at(-1)!);
+    }
+  });
+
+  test('a label holding its target followed by more text on the same word still writes the target out', () => {
+    const state: TerminalSanitizerState = { escapeState: 'text' };
+    const output = sanitizeTerminalChunk(state, '\u001b]8;;https://example.test/a\u0007https://example.test/a.\u001b]8;;\u0007\n')
+      + sanitizeTerminalChunk(state, '\u001b]8;;https://example.test/b\u0007go https://example.test/b now\u001b]8;;\u0007\n');
+    assert.equal(output, 'https://example.test/a. https://example.test/a\ngo https://example.test/b now\n');
+  });
+
   test('a hyperlink whose label is not its target is written out as plain text', () => {
     const state: TerminalSanitizerState = { escapeState: 'text' };
     const output = sanitizeTerminalChunk(state, '\u001b]8;id=1;https://example.test/a?b=c\u0007Sign in\u001b]8;;\u0007\r\n')
