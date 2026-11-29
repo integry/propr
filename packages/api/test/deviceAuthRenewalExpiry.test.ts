@@ -127,17 +127,24 @@ const temporaryCases: Array<{ name: string; answer: RelayAnswer }> = [
 ];
 
 for (const { name, answer } of temporaryCases) {
-  test(`expired device session, ${name}: renewal stays temporarily unavailable`, async () => {
+  test(`expired device session, ${name}: renewal backs off and can recover`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
     const { harness, browser } = await expiredDeviceSession();
     relayAnswer = answer;
     try {
       const user = await browser.getWithStatus('/api/auth/user');
       assert.equal(user.status, 503);
       assert.equal(user.body.code, 'GITHUB_TOKEN_REFRESH_UNAVAILABLE');
-      // Still signed in, so a later retry can renew.
       assert.equal((await browser.get('/me')).authenticated, true);
-      await browser.getWithStatus('/api/auth/user');
-      assert.equal(relayBodies.length, 2, 'the next request retries the renewal');
+
+      relayAnswer = () => Response.json({ access_token: 'ghu_recovered_access', expires_in: EIGHT_HOURS_S });
+      assert.deepEqual(await browser.getWithStatus('/api/auth/user'), user);
+      assert.equal(relayBodies.length, 1, 'requests during backoff reuse the temporary failure');
+
+      now += 30_000;
+      assert.deepEqual(await browser.getWithStatus('/api/auth/user'), { status: 200, body: { login: 'octocat' } });
+      assert.equal(relayBodies.length, 2, 'the first request after backoff retries the renewal');
     } finally {
       await harness.close();
     }
