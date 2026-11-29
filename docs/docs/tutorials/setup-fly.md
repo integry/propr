@@ -37,6 +37,26 @@ On the **personal Free plan**, adding a card gives $5 monthly usage, up to three
 
 Exhausting the $5 automatically switches the organization to Pay As You Go and bills the **whole month from the first cent**. A manual upgrade has the same billing effect. Check Billing for other workloads sharing that allowance. [Fly Free plan](https://docs.fly.io/about/free-plan)
 
+### Worked example for a busy installation
+
+The ProPR maintainers use their own production instance to run ProPR’s development. Over the 30 days ending November 25, 2026, it handled about 175 agent runs a day (about 5,250 in the month) and used about 650 agent-hours. The median run lasted about 3 minutes, with about 90% under 20 minutes and 99% under 50 minutes.
+
+At least one run was active about 40% of the time. One run was active about 19% of the time, two about 11%, three about 5%, and four or more about 5%. The peak was about 10 concurrent runs. The control plane (API, worker, indexing, Redis and daemon) used about 2 GB of RAM. On disk, it held about 10 GB of data and about 16 GB of worktrees.
+
+**Monthly Fly budget** = always-on control-plane Machine cost + (provisioned volume GB × monthly rate per GB) + (agent-hours × runner hourly rate).
+
+Add about 7% to the runner hours for ephemeral Machine boot time. For this profile, start with a shared-CPU control-plane Machine with 2 GB of RAM, about 26 GB of volume capacity before headroom, and roughly 700 billable runner-hours if all runs use ephemeral Machines. The estimates below use Ashburn as a reference for Machine pricing. Use the rates for your Machine sizes and region. [Fly pricing](https://docs.fly.io/about/pricing)
+
+| Setup | What runs where | Estimated Fly cost per month at the time of writing |
+| --- | --- | ---: |
+| Lean | Fly control plane and shared-CPU Machines as runners, for example with 4 shared CPUs and 4 GB of RAM per Machine. | About $40–50 |
+| Comfortable | Fly control plane and Sprites or performance Machines, for example with 2 performance CPUs and 4 GB of RAM per Machine. | About $65–90 |
+| Hybrid (planned) | Control plane and up to five concurrent runners on your own host. Allow roughly 50–130 billable shared-CPU runner-hours for bursts beyond five. [Runner-pools proposal](https://github.com/integry/propr/issues/3806#issue-body) | About $2–5 for Fly runners only |
+
+This all-Fly profile requires **Pay As You Go**. The Free plan’s three Machines leave two runner slots after the control plane, and the separate three-Sprite limit is also below peak demand. The proposed volume exceeds the 5 GB per-volume limit. Peak concurrency determines how many runner slots you need, overlapping runs add to billed agent-hours, and worktrees account for most of the volume. Those figures tell you more about cost than the run count alone.
+
+Fly bills Sprites for actual CPU and memory usage. Agents spend much of their time waiting for the model, so the Sprite estimate is provisional until the maintainers can use measured `compute_*` usage from their production instance. All estimates exclude model subscriptions and usage billed through API keys. [Sprite pricing](https://fly.io/sprites/#pricing)
+
 ## Deploy the Machine
 
 Install the ProPR CLI and sign in with `fly auth login`. Choose an available app name and a private environment file (mode 0600) with one literal `NAME=value` per line.
