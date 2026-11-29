@@ -251,9 +251,11 @@ export class GitHubUserGrantService {
     row: GrantRow,
     failure: { status?: number; error?: string },
   ): Promise<'reauth_required' | 'refreshed'> {
+    const reason = [failure.status === undefined ? undefined : `HTTP ${failure.status}`, failure.error]
+      .filter(Boolean)
+      .join(' ');
     console.warn(`Device sign-in grant for ${row.github_username} cannot be renewed `
-      + `(${failure.status === undefined ? '' : `HTTP ${failure.status}`}${failure.error ? ` ${failure.error}` : ''}); `
-      + 'a new sign-in is required');
+      + `(${reason}); a new sign-in is required`);
     const marked = await this.markReauthRequiredIfCurrent(row, DEVICE_SIGN_IN_EXPIRED);
     // Not marked: a newer sign-in or renewal replaced this credential.
     return marked ? 'reauth_required' : 'refreshed';
