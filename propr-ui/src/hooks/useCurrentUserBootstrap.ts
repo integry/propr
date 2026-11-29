@@ -8,6 +8,7 @@ import {
 } from '../api/apiClient';
 import { currentUiPathname, isDesktopRuntime } from '../config/runtimeMode';
 import { reportPackagedAcceptanceCurrentUser } from '../desktop/packagedAcceptanceCurrentUserValidation';
+import { GITHUB_TOKEN_REFRESH_UNAVAILABLE_EVENT } from '../api/githubTokenRefresh';
 
 const AUTHORIZATION_REFRESH_INTERVAL_MS = 60_000;
 
@@ -21,6 +22,8 @@ interface CurrentUserBootstrapResult {
   currentUserAbsent: boolean;
   currentUserLoading: boolean;
   isInitialLoading: boolean;
+  githubRenewalUnavailable: boolean;
+  currentUserRefreshing: boolean;
   refreshCurrentUser: () => Promise<void>;
 }
 
@@ -63,6 +66,7 @@ export const useCurrentUserBootstrap = ({
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [validatedConfigurationKey, setValidatedConfigurationKey] = useState<string | null>(null);
   const [validatedScopeGeneration, setValidatedScopeGeneration] = useState<number | null>(null);
+  const [githubRenewalUnavailableGeneration, setGitHubRenewalUnavailableGeneration] = useState<number | null>(null);
   const [refreshingScope, setRefreshingScope] = useState<{
     configurationKey: string;
     scopeGeneration: number;
@@ -98,6 +102,7 @@ export const useCurrentUserBootstrap = ({
           return;
         }
         setCurrentUser(user);
+        setGitHubRenewalUnavailableGeneration(null);
         setValidatedConfigurationKey(configurationKey);
         setValidatedScopeGeneration(scopeGeneration);
         if (activeScopePresent) {
@@ -137,6 +142,12 @@ export const useCurrentUserBootstrap = ({
     refreshRequestRef.current = { configurationKey, scopeGeneration, promise: request };
     return request;
   }, [desktopRuntime]);
+
+  useEffect(() => {
+    const handleUnavailable = () => setGitHubRenewalUnavailableGeneration(scopeGenerationRef.current.generation);
+    window.addEventListener(GITHUB_TOKEN_REFRESH_UNAVAILABLE_EVENT, handleUnavailable);
+    return () => window.removeEventListener(GITHUB_TOKEN_REFRESH_UNAVAILABLE_EVENT, handleUnavailable);
+  }, []);
 
   useEffect(() => {
     // Demo status does not change how this validation is issued. Start both
@@ -200,15 +211,17 @@ export const useCurrentUserBootstrap = ({
   const currentScopeGeneration = scopeGenerationRef.current.generation;
   const validatedCurrentUser = validatedConfigurationKey === currentConfigurationKey
     && validatedScopeGeneration === currentScopeGeneration ? currentUser : null;
-  const currentUserLoading = validatedCurrentUser === null
-    && (isInitialLoading || (refreshingScope?.configurationKey === currentConfigurationKey
-      && refreshingScope.scopeGeneration === currentScopeGeneration));
+  const currentUserRefreshing = refreshingScope?.configurationKey === currentConfigurationKey
+    && refreshingScope.scopeGeneration === currentScopeGeneration;
+  const currentUserLoading = validatedCurrentUser === null && (isInitialLoading || currentUserRefreshing);
 
   return {
     currentUser: validatedCurrentUser,
     currentUserAbsent: validatedCurrentUser === null && !currentUserLoading,
     currentUserLoading,
     isInitialLoading,
+    githubRenewalUnavailable: githubRenewalUnavailableGeneration === currentScopeGeneration,
+    currentUserRefreshing,
     refreshCurrentUser,
   };
 };

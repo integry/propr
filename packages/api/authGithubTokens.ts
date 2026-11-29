@@ -4,8 +4,16 @@ import {
     updateVisualPreviewCredentialForCurrentOwner,
     visualPreviewOAuthCredentialService,
 } from './services/visualPreviewOAuth.js';
-import { githubUserGrantService } from './githubUserGrantService.js';
-import type { GitHubUserGrantService } from './githubUserGrantService.js';
+import {
+    DEVICE_SIGN_IN_EXPIRED,
+    deviceRefreshRequiresReauth,
+    isDeviceGrant,
+    readRefreshErrorCode,
+    type RelayRefreshFailure,
+} from './deviceGrantRenewal.js';
+import { buildTokenRefreshRequest } from './githubRefreshRequest.js';
+import { githubUserGrantService, type GitHubUserGrantService } from './githubUserGrantService.js';
+import { GitHubRefreshBackoff } from './githubRefreshBackoff.js';
 
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const TOKEN_REFRESH_TIMEOUT_MS = 20_000;
@@ -21,15 +29,28 @@ interface GitHubTokenRefreshResponse {
 
 export type GitHubTokenRefreshStatus = 'refreshed' | 'not-needed' | 'reauth-required' | 'temporarily-unavailable';
 
-export interface GitHubTokenRefreshResult {
+type GitHubTokenFields = Pick<NonNullable<Request['user']>,
+    'accessToken' | 'refreshToken' | 'tokenExpiresAt' | 'refreshTokenExpiresAt'>;
+
+export interface GitHubTokenRefreshResult extends GitHubTokenFields {
     status: GitHubTokenRefreshStatus;
-    accessToken?: string;
-    refreshToken?: string;
-    tokenExpiresAt?: number;
-    refreshTokenExpiresAt?: number;
 }
 
-const sessionRefreshes = new Map<string, Promise<GitHubTokenRefreshResult>>();
+function tokenRefreshResult(
+    grant: GitHubTokenFields,
+    status: 'refreshed' | 'not-needed' = 'refreshed',
+): GitHubTokenRefreshResult {
+    return {
+        status,
+        accessToken: grant.accessToken,
+        refreshToken: grant.refreshToken,
+        tokenExpiresAt: grant.tokenExpiresAt,
+        refreshTokenExpiresAt: grant.refreshTokenExpiresAt,
+    };
+}
+
+const sessionRefreshes = new Map<string, { forced: boolean; promise: Promise<GitHubTokenRefreshResult> }>();
+const sessionRefreshBackoff = new GitHubRefreshBackoff();
 
 export interface GitHubTokenRefreshDependencies {
     userGrantService?: Pick<GitHubUserGrantService, 'resolve' | 'updateIfOwner'>;
@@ -43,6 +64,12 @@ const defaultRefreshDependencies: Required<GitHubTokenRefreshDependencies> = {
 
 function isUnrecoverableRefreshError(error?: string): boolean {
     return error === 'bad_refresh_token' || error === 'invalid_grant';
+}
+
+/** Device sign-ins also give up on a relay without the refresh route (deviceGrantRenewal.ts). */
+function refreshRequiresReauth(user: NonNullable<Request['user']>, failure: RelayRefreshFailure): boolean {
+    if (isDeviceGrant(user)) return deviceRefreshRequiresReauth(failure);
+    return failure.status === undefined && isUnrecoverableRefreshError(failure.error);
 }
 
 export function isGitHubTokenExpired(req: Request): boolean {
@@ -143,13 +170,7 @@ async function adoptStoredGrantAfterConflict(
         user.refreshTokenExpiresAt = stored.refreshTokenExpiresAt;
         delete user.githubAuthInvalid;
         await saveSession(req, `Adopted concurrently refreshed GitHub token for user ${user.username}`);
-        return {
-            status: 'refreshed',
-            accessToken: stored.accessToken,
-            refreshToken: stored.refreshToken,
-            tokenExpiresAt: stored.tokenExpiresAt,
-            refreshTokenExpiresAt: stored.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(stored);
     } catch (error) {
         console.warn('Could not verify a concurrent stored GitHub grant update:', (error as Error).message);
         return null;
@@ -168,7 +189,14 @@ async function synchronizeFromStoredGrant(
         stored.accessToken !== user.accessToken
         || stored.refreshToken !== user.refreshToken
     );
-    if (force && !alreadyRotated) stored = await service.resolve(user.id, true);
+    if (force && !alreadyRotated && stored.status !== 'temporarily_unavailable') {
+        stored = await service.resolve(user.id, true);
+    }
+    // The stored device grant could not be renewed: neither can this session's copy.
+    if (stored.status === 'reauth_required' && stored.reason === DEVICE_SIGN_IN_EXPIRED && isDeviceGrant(user)) {
+        await markGitHubSessionReauthRequired(req, DEVICE_SIGN_IN_EXPIRED);
+        return { status: 'reauth-required' };
+    }
     if (stored.status === 'missing' || stored.status === 'reauth_required') return null;
     if (stored.status === 'temporarily_unavailable') return { status: 'temporarily-unavailable' };
 
@@ -184,13 +212,7 @@ async function synchronizeFromStoredGrant(
     if (changed) {
         await saveSession(req, `Synchronized refreshed GitHub token for user ${user.username}`);
     }
-    return {
-        status: changed || force ? 'refreshed' : 'not-needed',
-        accessToken: stored.accessToken,
-        refreshToken: stored.refreshToken,
-        tokenExpiresAt: stored.tokenExpiresAt,
-        refreshTokenExpiresAt: stored.refreshTokenExpiresAt,
-    };
+    return tokenRefreshResult(stored, changed || force ? 'refreshed' : 'not-needed');
 }
 
 async function adoptSharedGrantAfterRejectedRefresh(
@@ -208,54 +230,11 @@ async function adoptSharedGrantAfterRejectedRefresh(
         user.refreshTokenExpiresAt = sharedGrant.refreshTokenExpiresAt;
         delete user.githubAuthInvalid;
         await saveSession(req, `Adopted concurrently refreshed GitHub token for user ${user.username}`);
-        return {
-            status: 'refreshed',
-            accessToken: user.accessToken,
-            refreshToken: user.refreshToken,
-            tokenExpiresAt: user.tokenExpiresAt,
-            refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(user);
     } catch (error) {
         console.warn('Could not check the shared OAuth grant after a rejected session refresh:', (error as Error).message);
         return null;
     }
-}
-
-function buildTokenRefreshRequest(user: NonNullable<Request['user']>): { endpoint: string; init: RequestInit } {
-    if (user.oauthSource === 'connect') {
-        const relayUrl = process.env.PROPR_GH_RELAY_URL?.trim().replace(/\/+$/, '');
-        const relayToken = process.env.PROPR_GH_RELAY_TOKEN?.trim();
-        if (!relayUrl || !relayToken) throw new Error('ProPR Connect credentials are unavailable for token refresh');
-        const endpoint = new URL(`${relayUrl}/auth/instance-grants/refresh`);
-        if (endpoint.protocol !== 'https:' && endpoint.hostname !== 'localhost' && endpoint.hostname !== '127.0.0.1') {
-            throw new Error('PROPR_GH_RELAY_URL must use HTTPS');
-        }
-        return {
-            endpoint: endpoint.toString(),
-            init: {
-                method: 'POST',
-                headers: {
-                    'Accept': 'application/json',
-                    'Authorization': `Bearer ${relayToken}`,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ refresh_token: user.refreshToken }),
-            },
-        };
-    }
-    return {
-        endpoint: 'https://github.com/login/oauth/access_token',
-        init: {
-            method: 'POST',
-            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                client_id: process.env.GH_OAUTH_CLIENT_ID,
-                client_secret: process.env.GH_OAUTH_CLIENT_SECRET,
-                grant_type: 'refresh_token',
-                refresh_token: user.refreshToken,
-            }),
-        },
-    };
 }
 
 /** Refresh a durable server credential without constructing a browser session.
@@ -273,24 +252,25 @@ export async function refreshStoredGitHubCredential(user: NonNullable<Request['u
             user.refreshToken = shared.refreshToken;
             user.tokenExpiresAt = shared.accessTokenExpiresAt;
             user.refreshTokenExpiresAt = shared.refreshTokenExpiresAt;
-            return { status: 'refreshed', accessToken: user.accessToken, refreshToken: user.refreshToken, tokenExpiresAt: user.tokenExpiresAt, refreshTokenExpiresAt: user.refreshTokenExpiresAt };
+            return tokenRefreshResult(user);
         }
     }
     const request = buildTokenRefreshRequest(user);
     const response = await fetch(request.endpoint, { ...request.init, signal: AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS), redirect: 'error' });
-    if (!response.ok) return { status: 'temporarily-unavailable' };
+    if (!response.ok) {
+        const failure = { status: response.status, error: await readRefreshErrorCode(response) };
+        return { status: refreshRequiresReauth(user, failure) ? 'reauth-required' : 'temporarily-unavailable' };
+    }
     const data = await response.json() as GitHubTokenRefreshResponse;
-    if (data.error) return { status: isUnrecoverableRefreshError(data.error) ? 'reauth-required' : 'temporarily-unavailable' };
+    if (data.error) return { status: refreshRequiresReauth(user, { error: data.error }) ? 'reauth-required' : 'temporarily-unavailable' };
     if (!data.access_token) return { status: 'temporarily-unavailable' };
     user.accessToken = data.access_token;
     if (data.refresh_token) user.refreshToken = data.refresh_token;
     if (data.expires_in) user.tokenExpiresAt = Date.now() + data.expires_in * 1000;
     if (data.refresh_token_expires_in) user.refreshTokenExpiresAt = Date.now() + data.refresh_token_expires_in * 1000;
-    return { status: 'refreshed', accessToken: user.accessToken, refreshToken: user.refreshToken, tokenExpiresAt: user.tokenExpiresAt, refreshTokenExpiresAt: user.refreshTokenExpiresAt };
+    return tokenRefreshResult(user);
 }
 
-// Session fallback and the shared background credential deliberately converge here.
-// eslint-disable-next-line complexity
 async function performGitHubTokenRefresh(
     req: Request,
     force: boolean,
@@ -298,8 +278,6 @@ async function performGitHubTokenRefresh(
 ): Promise<GitHubTokenRefreshResult> {
     const user = req.user;
     if (!user || user.githubAuthInvalid) return { status: 'reauth-required' };
-    const refreshInput = { accessToken: user.accessToken, refreshToken: user.refreshToken };
-    const supportsVisualPreviewUploads = isSupportedVisualPreviewUploadToken(user.accessToken || '');
 
     try {
         const storedResult = await synchronizeFromStoredGrant(req, force, dependencies.userGrantService);
@@ -308,6 +286,27 @@ async function performGitHubTokenRefresh(
         console.warn('Could not coordinate refresh with the stored GitHub user grant:', (error as Error).message);
         return { status: 'temporarily-unavailable' };
     }
+
+    const key = getRefreshLockKey(req);
+    if (key && sessionRefreshBackoff.isWaiting(key)) return { status: 'temporarily-unavailable' };
+    const result = await refreshSessionCredential(req, user, force, dependencies);
+    if (key) {
+        if (result.status === 'temporarily-unavailable') sessionRefreshBackoff.recordFailure(key);
+        else sessionRefreshBackoff.clear(key);
+    }
+    return result;
+}
+
+// Session fallback and the shared background credential deliberately converge here.
+// eslint-disable-next-line complexity
+async function refreshSessionCredential(
+    req: Request,
+    user: NonNullable<Request['user']>,
+    force: boolean,
+    dependencies: Required<GitHubTokenRefreshDependencies>,
+): Promise<GitHubTokenRefreshResult> {
+    const refreshInput = { accessToken: user.accessToken, refreshToken: user.refreshToken };
+    const supportsVisualPreviewUploads = isSupportedVisualPreviewUploadToken(user.accessToken || '');
 
     if (supportsVisualPreviewUploads) {
         try {
@@ -328,13 +327,7 @@ async function performGitHubTokenRefresh(
                     await saveSession(req, `Synchronized refreshed GitHub token for user ${user.username}`);
                     await updateStoredUserGrant(req, dependencies.userGrantService);
                 }
-                return {
-                    status: changed ? 'refreshed' : 'not-needed',
-                    accessToken: user.accessToken,
-                    refreshToken: user.refreshToken,
-                    tokenExpiresAt: user.tokenExpiresAt,
-                    refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-                };
+                return tokenRefreshResult(user, changed ? 'refreshed' : 'not-needed');
             }
         } catch (error) {
             console.error('Error refreshing shared GitHub OAuth credential:', error);
@@ -360,20 +353,26 @@ async function performGitHubTokenRefresh(
         });
         if (!response.ok) {
             console.error(`GitHub token refresh failed with status ${response.status}`);
+            if (isDeviceGrant(user)
+                && deviceRefreshRequiresReauth({ status: response.status, error: await readRefreshErrorCode(response) })) {
+                await markGitHubSessionReauthRequired(req, DEVICE_SIGN_IN_EXPIRED);
+                return { status: 'reauth-required' };
+            }
             return { status: 'temporarily-unavailable' };
         }
 
         const data = await response.json() as GitHubTokenRefreshResponse;
         if (data.error) {
             console.error(`GitHub token refresh error: ${data.error} - ${data.error_description}`);
-            if (isUnrecoverableRefreshError(data.error)) {
+            if (refreshRequiresReauth(user, { error: data.error })) {
                 const adopted = await synchronizeFromStoredGrant(req, false, dependencies.userGrantService);
                 if (adopted?.accessToken) return { ...adopted, status: 'refreshed' };
                 const sharedAdoption = await adoptSharedGrantAfterRejectedRefresh(req, dependencies.visualPreviewService);
                 if (sharedAdoption) return sharedAdoption;
                 await markGitHubSessionReauthRequired(req, data.error);
+                return { status: 'reauth-required' };
             }
-            return { status: isUnrecoverableRefreshError(data.error) ? 'reauth-required' : 'temporarily-unavailable' };
+            return { status: 'temporarily-unavailable' };
         }
         if (!data.access_token) {
             console.error('GitHub token refresh response missing access_token');
@@ -402,13 +401,7 @@ async function performGitHubTokenRefresh(
             }
         }
 
-        return {
-            status: 'refreshed',
-            accessToken: user.accessToken,
-            refreshToken: user.refreshToken,
-            tokenExpiresAt: user.tokenExpiresAt,
-            refreshTokenExpiresAt: user.refreshTokenExpiresAt,
-        };
+        return tokenRefreshResult(user);
     } catch (error) {
         console.error('Error refreshing GitHub token:', error);
         return { status: 'temporarily-unavailable' };
@@ -424,7 +417,10 @@ export async function refreshGitHubTokenWithResult(
     const lockKey = getRefreshLockKey(req);
     const existingRefresh = lockKey ? sessionRefreshes.get(lockKey) : undefined;
     if (existingRefresh) {
-        const result = await existingRefresh;
+        const result = await existingRefresh.promise;
+        if (force && !existingRefresh.forced && result.status === 'not-needed') {
+            return refreshGitHubTokenWithResult(req, true, dependencyOverrides);
+        }
         applyRefreshResultToRequest(req, result);
         if (result.status === 'refreshed') {
             await saveSession(req, `Saved refreshed GitHub token for concurrent request by user ${req.user?.username}`);
@@ -433,7 +429,7 @@ export async function refreshGitHubTokenWithResult(
     }
 
     const refreshPromise = performGitHubTokenRefresh(req, force, dependencies);
-    if (lockKey) sessionRefreshes.set(lockKey, refreshPromise);
+    if (lockKey) sessionRefreshes.set(lockKey, { forced: force, promise: refreshPromise });
     try {
         return await refreshPromise;
     } finally {

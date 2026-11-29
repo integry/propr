@@ -37,6 +37,26 @@ On the **personal Free plan**, adding a card gives $5 monthly usage, up to three
 
 Exhausting the $5 automatically switches the organization to Pay As You Go and bills the **whole month from the first cent**. A manual upgrade has the same billing effect. Check Billing for other workloads sharing that allowance. [Fly Free plan](https://docs.fly.io/about/free-plan)
 
+### Worked example for a busy installation
+
+The ProPR maintainers use their own production instance to run ProPR’s development. Over the 30 days ending November 25, 2026, it handled about 175 agent runs a day (about 5,250 in the month) and used about 650 agent-hours. The median run lasted about 3 minutes, with about 90% under 20 minutes and 99% under 50 minutes.
+
+At least one run was active about 40% of the time. One run was active about 19% of the time, two about 11%, three about 5%, and four or more about 5%. The peak was about 10 concurrent runs. The control plane (API, worker, indexing, Redis and daemon) used about 2 GB of RAM. On disk, it held about 10 GB of data and about 16 GB of worktrees.
+
+**Monthly Fly budget** = always-on control-plane Machine cost + (provisioned volume GB × monthly rate per GB) + (agent-hours × runner hourly rate).
+
+Add about 7% to the runner hours for ephemeral Machine boot time. For this profile, start with a shared-CPU control-plane Machine with 2 GB of RAM, about 26 GB of volume capacity before headroom, and roughly 700 billable runner-hours if all runs use ephemeral Machines. The estimates below use Ashburn as a reference for Machine pricing. Use the rates for your Machine sizes and region. [Fly pricing](https://docs.fly.io/about/pricing)
+
+| Setup | What runs where | Estimated Fly cost per month at the time of writing |
+| --- | --- | ---: |
+| Lean | Fly control plane and shared-CPU Machines as runners, for example with 4 shared CPUs and 4 GB of RAM per Machine. | About $40–50 |
+| Comfortable | Fly control plane and Sprites or performance Machines, for example with 2 performance CPUs and 4 GB of RAM per Machine. | About $65–90 |
+| Hybrid (planned) | Control plane and up to five concurrent runners on your own host. Allow roughly 50–130 billable shared-CPU runner-hours for bursts beyond five. [Runner-pools proposal](https://github.com/integry/propr/issues/3806#issue-body) | About $2–5 for Fly runners only |
+
+This all-Fly profile requires **Pay As You Go**. The Free plan’s three Machines leave two runner slots after the control plane, and the separate three-Sprite limit is also below peak demand. The proposed volume exceeds the 5 GB per-volume limit. Peak concurrency determines how many runner slots you need, overlapping runs add to billed agent-hours, and worktrees account for most of the volume. Those figures tell you more about cost than the run count alone.
+
+Fly bills Sprites for actual CPU and memory usage. Agents spend much of their time waiting for the model, so the Sprite estimate is provisional until the maintainers can use measured `compute_*` usage from their production instance. All estimates exclude model subscriptions and usage billed through API keys. [Sprite pricing](https://fly.io/sprites/#pricing)
+
 ## Deploy the Machine
 
 Install the ProPR CLI and sign in with `fly auth login`. Choose an available app name and a private environment file (mode 0600) with one literal `NAME=value` per line.
@@ -49,6 +69,7 @@ export ENV_FILE=/absolute/private/path/fly.env
 Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins, and `GITHUB_REPOS_TO_MONITOR` to the target owner/repository. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys. On first start, the stored repository list is seeded once from `GITHUB_REPOS_TO_MONITOR`, so automations can use the repository straight away. Later changes in Settings, including removing every repository, are kept across restarts.
 
 - **Your own GitHub App.** Add `GH_APP_ID`, `GH_INSTALLATION_ID`, `PROPR_GH_PRIVATE_KEY_B64` (single-line base64 PEM) and `GH_WEBHOOK_SECRET` to the file. For browser sign-in add `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET`, with callback `https://<app>.fly.dev/api/auth/github/callback`. Install the App on the repository with [ProPR’s GitHub permissions](../operations/github-auth.md#create-your-own-app). Set its signed JSON webhook to `https://<app>.fly.dev/webhook` and subscribe to issue and pull request events. The CLI mounts the key at `/etc/propr/github-app.pem` and selects direct webhook intake.
+- **Shared ProPR App without a tunnel.** Install the shared ProPR App on the repository and sign in with `propr login`. The CLI enrolls a relay token, and browsers sign in at `https://<app>.fly.dev` with [GitHub device sign-in](../operations/github-auth.md#device-sign-in): no OAuth App is needed.
 - **ProPR Connect.** Install the shared ProPR App on the repository, sign in with `propr login` and pass the Connect tunnel flags when deploying. The CLI can enroll the relay token and configure browser sign-in and event delivery. [GitHub relay and Connect](../operations/deploy-fly.md#github-relay-and-connect)
 
 For **Sprites**, set `SPRITES_TOKEN` for your organization. For **Fly Machines**, set `RUNTIME=fly-machines` in your shell and add the separate agent app name (`PROPR_FLY_APP`), its deploy token (`PROPR_FLY_API_TOKEN`) and the unified agent image digest (`PROPR_FLY_IMAGE`) to the file. On the Free Plan, also add `PROPR_FLY_MACHINES_MAX=2` (3 Machines minus the control plane; subtract other apps' Machines too). [Fly Machines runtime requirements](../architecture/agent-runtime.md#fly-machines)
