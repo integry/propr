@@ -10,7 +10,7 @@ import type { AgentRunOptions } from '../dockerRuntime.js';
 import type { AgentRunMount, AgentRunSpec } from '../types.js';
 import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
-import { isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteCredentialStoreTarget, remoteRuntimeHome,
+import { PI_REMOTE_SOURCE_DIR, isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteCredentialStoreTarget, remoteRuntimeHome,
     unsupportedRemoteRunMount, writeReturnedRuntimeFile, type RemoteRuntimeHome } from '../remoteRunMounts.js';
 import type { AgentType } from '../../types.js';
 import type { CredentialStoreKind } from '../../credentials/providerManifests.js';
@@ -24,9 +24,9 @@ const runTmp = '/opt/propr/run/tmp';
 /** Where a provider's store lives while the agent runs: Antigravity's in its disposable HOME, the others at their bind targets. */
 function liveStorePath(provider: AgentType, store: CredentialStoreKind): string | undefined {
     if (provider === 'antigravity') return store === 'config' ? antigravityHome + '/.gemini' : undefined;
+    if (provider === 'pi') return store === 'config' ? PI_REMOTE_SOURCE_DIR : undefined;
     return remoteCredentialStoreTarget(provider, store);
 }
-const isSpriteProvider = (provider: AgentType) => provider === 'antigravity' || isRemoteAgentType(provider);
 export const spriteLauncher = '/opt/propr/launcher.py';
 export const spriteInbox = '/opt/propr/inbox';
 export function spriteRunWorkdir(taskId?: string) {
@@ -45,11 +45,10 @@ export function extensionSkillPath(relative: string): string {
 
 export function unsupportedMount(mount: Bind): string | undefined {
     const store = mount.credentialStore;
-    if (store?.perRun && liveStorePath(store.provider, store.store)) return;
+    if (store?.perRun && store.provider === 'antigravity' && liveStorePath(store.provider, store.store)) return;
     if (mount.target === SEED && mount.readOnly && mount.purpose === 'credential') return;
     if (['logs', 'scratch'].includes(mount.purpose) && mount.target.startsWith('/tmp/') && path.normalize(mount.target) === mount.target) return;
     // Vibe's prompt file and runtime home.
-    if (store) return `cannot provide the ${mount.purpose} mount at ${mount.target}`;
     return unsupportedRemoteRunMount(mount);
 }
 
@@ -115,7 +114,7 @@ export type SpriteLaunch = {
 };
 function writableClone(spec: AgentRunSpec) {
     const { clone, mode, readOnly, containerPath } = spec.workspace;
-    if (mode !== 'clone' || readOnly || containerPath !== '/home/node/workspace' ||
+    if (mode !== 'clone' || readOnly || containerPath !== AGENT_WORKSPACE_PATH ||
         !clone?.remote || !clone.baseRef || !clone.baseCommit || !clone.branch ||
         clone.resultDir !== WORKSPACE_TRANSPORT_RESULT_DIR || clone.script !== WORKSPACE_TRANSPORT_SCRIPT) {
         throw new Error('Sprites requires a prepared writable clone workspace');
@@ -126,19 +125,21 @@ function writableClone(spec: AgentRunSpec) {
 export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = []) {
     const { spec, options, token } = launch;
     const scratch = spec.workspace.mode === 'none' && spec.workspace.kind === 'scratch';
-    if (scratch && (spec.workspace.containerPath !== AGENT_WORKSPACE_PATH || spec.workdir !== AGENT_WORKSPACE_PATH || spec.repoSetup)) {
-        throw new Error('Sprites requires a prepared scratch workspace');
+    const offlineProbe = spec.workspace.mode === 'none' && !spec.workspace.kind && spec.network.mode === 'none';
+    if ((scratch || offlineProbe) && (spec.workspace.containerPath !== AGENT_WORKSPACE_PATH ||
+        spec.workdir !== AGENT_WORKSPACE_PATH || spec.repoSetup || spec.workspace.clone)) {
+        throw new Error('Sprites requires a prepared scratch workspace or offline probe');
     }
-    const clone = scratch ? undefined : writableClone(spec);
+    const clone = scratch || offlineProbe ? undefined : writableClone(spec);
     const provider = spec.profile.agentType;
-    if (!isSpriteProvider(provider)) throw new Error(`Unsupported Sprites provider: ${provider}`);
+    if (!isRemoteAgentType(provider)) throw new Error(`Unsupported Sprites provider: ${provider}`);
     const binds = supportedBinds(spec);
     const { env, transportToken } = runEnvironment(launch, defaults, true);
     // Each store of the agent configuration (OpenCode has a config and a data store), copied per run.
     const credentials = binds.filter(m => m.credentialStore).map(m => {
         const { store } = m.credentialStore!;
         if (m.credentialStore!.provider !== provider) throw new Error('Mismatched Sprite credential store');
-        return { id: store, provider, store, canonicalRoot: m.source };
+        return { id: store, provider, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly };
     });
     if (new Set(credentials.map(c => c.id)).size !== credentials.length) throw new Error('Mismatched Sprite credential store');
     const prompts = binds.filter(isRemotePromptMount);
@@ -154,7 +155,7 @@ export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = 
     const stdin = options.stdinData ?? '';
     const directories = binds.filter(m => ['logs', 'scratch', 'runtime-home'].includes(m.purpose)).map(m => m.target);
     checkPayload(JSON.stringify({ argv, directories, transportEnv, transportToken, stdin, env: Object.fromEntries(env) }), token);
-    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin, scratch };
+    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin, clone, scratch };
 }
 
 function checkPayload(payload: string, token: string) {
@@ -166,6 +167,7 @@ export function prepareSpriteRun(launch: SpriteLaunch,
     const { options, token, inputPath } = launch;
     const { provider, binds, credentials, argv } = validated;
     const { env, transportToken } = runEnvironment(launch, defaults);
+    if (provider === 'pi') env.set('PROPR_PI_SOURCE_DIR', PI_REMOTE_SOURCE_DIR);
     env.set('PROPR_EXECUTION_TIMEOUT_MS', String(options.timeout ?? 300_000));
     const home = provider === 'antigravity' ? antigravityHome : '/home/node';
     Object.entries({ PATH, HOME: home, USER: 'node', LOGNAME: 'node', LANG: 'C.UTF-8', DISABLE_AUTOUPDATER: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' })
@@ -194,11 +196,15 @@ export function prepareSpriteRun(launch: SpriteLaunch,
         if (file.content.includes(token)) throw new Error('Sprites org credential found in an extension skill bundle');
         return [extensionSkillPath(file.path), file.content.toString('base64')];
     });
-    const upload = JSON.stringify({
-        transport: validated.scratch
+    const offline = launch.spec.network.mode === 'none' ? ['/usr/bin/unshare', '--net'] : [];
+    const transport = validated.clone
+        ? ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent']
+        : [...offline, ...(validated.scratch
             ? ['/bin/bash', '-c', SCRATCH_WORKSPACE_SCRIPT, 'propr-scratch', AGENT_WORKSPACE_PATH, ...python, 'agent']
-            : ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent'],
-        transportEnv: { ...validated.transportEnv, ...(!validated.scratch && { [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken }) },
+            : ['/usr/local/bin/su-exec', 'node', ...python, 'agent'])];
+    const upload = JSON.stringify({
+        transport,
+        transportEnv: { ...validated.transportEnv, ...(validated.clone && { [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken }) },
         stdin: validated.stdin, files, extensions, prompts,
         agent: { env: environment, argv, directories, claudeSeed: claudeSeed(binds, token),
             stores: liveStores, outputs: outputs.map(output => output.live) },
@@ -206,7 +212,7 @@ export function prepareSpriteRun(launch: SpriteLaunch,
     checkPayload(upload, token);
     return {
         environment, secrets,
-        markerArgs: validated.scratch || env.get('PROPR_REPO_SETUP') === '0' ? [] : argv,
+        markerArgs: !validated.clone || env.get('PROPR_REPO_SETUP') === '0' ? [] : argv,
         upload: (sprite: Sprite) => sprite.filesystem().writeFile(inputPath, upload, { mode: 0o600 }),
         commit, collect,
     };

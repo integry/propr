@@ -593,6 +593,7 @@ export { buildPiModelDiscoveryDockerArgs, buildPiDiscoveredModelInfo, registerPi
 export { buildPiExecutionResult } from './agents/impl/utils/piExecutionResult.js';
 export { readablePiToolName } from './agents/impl/utils/piOutputParser.js';
 export { toPiCliModel, toProprPiModelId, isPiModelId } from './agents/impl/piModelIds.js';
+export { checkStoredPiCredentials } from './agents/impl/utils/piAuthCheck.js';
 export type {
     Agent,
     AgentConfig,

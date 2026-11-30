@@ -25,6 +25,8 @@ export interface AgentRunSpec {
     entrypoint?: string;
     /** Keep stdin open: the prompt (or a stream-json control channel) arrives on it. */
     stdin: boolean;
+    /** Docker image pull policy for a local probe. */
+    pull?: 'never';
     workdir: string;
     /** `uid:gid` the entry process starts as; the image user when omitted. */
     user?: string;
@@ -67,8 +69,8 @@ export interface AgentRunWorkspace {
     hostPath: string;
     containerPath: string;
     readOnly: boolean;
-    /** Resolved at dispatch when omitted: `PROPR_WORKSPACE_TRANSPORT`, else `bind` on runtimes that bind-mount. */
-    mode?: WorkspaceTransportMode;
+    /** Use `none` for commands without a checkout. Omit to let dispatch select the workspace transport. */
+    mode?: WorkspaceTransportMode | 'none';
     /** Set by the clone transport: what the run clones and where it returns the result. */
     clone?: AgentRunWorkspaceClone;
 }
@@ -154,8 +156,8 @@ export interface AgentRunResources {
 }
 
 export interface AgentRunNetwork {
-    /** `bridge`: the runtime's default outbound network; `named`: a specific network (e.g. a Compose network for an MCP grant). */
-    mode: 'bridge' | 'named';
+    /** The default network (`bridge`), a specific network (`named`), or an isolated command (`none`). */
+    mode: 'bridge' | 'named' | 'none';
     name: string;
     /**
      * Set at dispatch when the effective network policy (the run's, or the

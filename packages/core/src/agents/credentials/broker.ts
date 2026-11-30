@@ -5,6 +5,7 @@ import type { AgentType } from '../types.js';
 import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
+import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
 import { operatorMutatedSince, readOperatorMutations, type OperatorMutationState } from './operatorMutations.js';
 import {
@@ -29,6 +30,7 @@ export interface CredentialStoreRequest {
     store: CredentialStoreKind;
     /** Canonical host directory the files are read from and refreshed tokens written to. */
     canonicalRoot: string;
+    readOnly?: boolean;
 }
 
 export interface CredentialFile {
@@ -368,7 +370,7 @@ export class CredentialBroker {
             const refresh = entry.type === 'file' && entry.refresh === true;
             if (apiKeyRun && isLoginCredentialEntry(entry)) { reader.skip(entry.path, 'api-key-env'); continue; }
             reader.readEntry(entry.path, entry.type, refresh);
-            if (refresh) outputs.push(entry.path);
+            if (refresh && !request.readOnly) outputs.push(entry.path);
         }
         const { files, directories, skipped } = reader.result();
         const baseline: Record<string, string | null> = {};
@@ -424,6 +426,13 @@ export class CredentialBroker {
         if (currentHash === sha256(file.content)) return 'unchanged';
         const received = store.files.find(candidate => candidate.path === file.path);
         const mode = current ? current.stat.mode & 0o777 : received?.mode ?? 0o600;
+        if (store.provider === 'pi') {
+            if (operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
+            const merged = current && received && mergePiCredentialRefreshes(received.content, file.content, current.content);
+            if (!merged || merged.length > MAX_RETURNED_CREDENTIAL_BYTES) return 'kept-canonical';
+            writeCanonical(store.canonicalRoot, { ...file, content: merged }, mode, { lease, onBeforePublish: this.options.onBeforePublish });
+            return 'written';
+        }
         if (currentHash === store.baseline[file.path]) {
             writeCanonical(store.canonicalRoot, file, mode, { lease, onBeforePublish: this.options.onBeforePublish });
             return 'written';

@@ -84,6 +84,7 @@ export function renderDockerRunArgs(spec: AgentRunSpec): string[] {
     const { entrypoint, wrapperArgs } = renderEntrypoint(spec);
     return [
         'run',
+        ...(spec.pull ? [`--pull=${spec.pull}`] : []),
         ...(spec.resources ? renderDockerResourceArgs(spec.resources) : []),
         ...(repoSetup ? renderDockerEnvArgs(repoSetup.env) : []),
         // A clone-mode run is kept after it exits so its result files can be read; its handle removes it.
@@ -99,7 +100,7 @@ export function renderDockerRunArgs(spec: AgentRunSpec): string[] {
         ...(security.readOnlyRootFilesystem ? ['--read-only'] : []),
         ...security.capDrop.map(capability => `--cap-drop=${capability}`),
         ...renderOrderedContainerOptions(spec),
-        '-w', spec.workdir,
+        ...(spec.workspace.mode === 'none' ? [] : ['-w', spec.workdir]),
         ...(entrypoint ? ['--entrypoint', entrypoint] : []),
         spec.profile.image,
         ...wrapperArgs,

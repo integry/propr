@@ -17,7 +17,6 @@ import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spr
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { SPRITES_AGENT_TYPES } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.js';
-import { unsupportedFlyAgentType } from '../packages/core/src/agents/runtime/fly/launch.js';
 import { RemoteLoginCapacityError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
 import { checkRemoteRuntimeReadiness } from '../packages/core/src/agents/runtime/remoteRuntimeReadiness.js';
 import { FlyImageResolutionError, parseImageReference, resolveFlyImage } from '../packages/core/src/agents/runtime/fly/imageResolution.js';
@@ -164,8 +163,8 @@ describe('Fly Machines interactive login', () => {
         assert.equal(calls.created.length, 0);
     });
 
-    test('the runtime entry point runs every login-capable agent type Fly Machines runs, OpenCode included', async () => {
-        assert.deepEqual(['claude', 'codex', 'opencode', 'vibe', 'antigravity'].filter(type => flyLoginSupported(type as never)), ['claude', 'codex', 'opencode']);
+    test('the runtime entry point supports OpenCode, Antigravity and Pi logins on Fly Machines', async () => {
+        assert.deepEqual(['claude', 'codex', 'opencode', 'vibe', 'antigravity', 'pi'].filter(type => flyLoginSupported(type as never)), ['claude', 'codex', 'opencode', 'antigravity', 'pi']);
         const environment = { PROPR_FLY_API_TOKEN: 'fly-token-value', PROPR_FLY_APP: `opencode-${Date.now()}`, PROPR_FLY_IMAGE: 'registry.fly.io/agents:bundle' };
         const { api, calls } = fakeMachines({ files: { '/home/node/.local/share/opencode/auth.json': '{"anthropic":{"type":"oauth","refresh":"r"}}' } });
         const runtime = new FlyMachinesRuntime(api, environment);
@@ -181,10 +180,26 @@ describe('Fly Machines interactive login', () => {
         assert.equal((await login.readFile('/home/node/.local/share/opencode/auth.json'))?.toString(), '{"anthropic":{"type":"oauth","refresh":"r"}}');
         await login.close();
         assert.deepEqual(calls.destroyed, ['m-1']);
-        // Antigravity has a login but does not run on Fly Machines: refused before any Machine exists.
+        for (const type of ['antigravity', 'pi'] as const) {
+            const fixture = fakeMachines();
+            const descriptor = AGENT_LOGIN_DESCRIPTORS[type];
+            const loginRequest = request({
+                agentType: type,
+                command: [...descriptor.command, ...(type === 'pi' ? ['anthropic', '--no-browser'] : [])],
+                environment: descriptor.environment,
+                directories: [descriptor.containerConfigPath],
+            });
+            const login = await new FlyMachinesRuntime(fixture.api, environment).startLogin(loginRequest);
+            const relay = fixture.calls.created[0].config.processes[0].cmd![0];
+            assert.equal(relay, flyLoginRelayScript(loginRequest));
+            assert.match(relay, type === 'pi' ? /PI_CODING_AGENT_DIR=\/home\/node\/.pi\/agent/ : /agy/);
+            await login.close();
+            assert.deepEqual(fixture.calls.destroyed, ['m-1']);
+        }
+
         const refused = fakeMachines();
-        await assert.rejects(new FlyMachinesRuntime(refused.api, environment).startLogin(request({ agentType: 'antigravity', command: ['agy', 'login'] })),
-            /Claude Code, Codex and OpenCode logins/);
+        await assert.rejects(new FlyMachinesRuntime(refused.api, environment).startLogin(request({ agentType: 'vibe' })),
+            /cannot run the vibe login/);
         assert.equal(refused.calls.created.length, 0);
     });
 
@@ -453,9 +468,9 @@ describe('remote runtime readiness', () => {
         assert.match(pinned?.error ?? '', /runs only claude CLI/);
     });
 
-    test('Sprites: OpenCode and Vibe are ready on their pinned CLI versions', async () => {
+    test('Sprites: Antigravity, OpenCode, Pi and Vibe are ready on their pinned CLI versions', async () => {
         const pins = readSpritesCliPins();
-        for (const [type, version] of [['opencode', pins.OPENCODE_CLI_VERSION], ['vibe', pins.VIBE_CLI_VERSION]] as const) {
+        for (const [type, version] of [['antigravity', pins.ANTIGRAVITY_CLI_VERSION], ['opencode', pins.OPENCODE_CLI_VERSION], ['pi', pins.PI_CLI_VERSION], ['vibe', pins.VIBE_CLI_VERSION]] as const) {
             const ready = await checkRemoteRuntimeReadiness({ ...agent, id: type, alias: type, type }, 'sprites',
                 { PROPR_SPRITES_TOKEN: 't' }, { listSprites: async () => ({}) });
             assert.deepEqual(ready, { runtime: 'sprites', ready: true, detail: `Sprites, ${type} CLI ${version}` });
@@ -469,7 +484,7 @@ describe('remote runtime readiness', () => {
     });
 
     test('readiness accepts exactly the agent types each remote runtime runs', async () => {
-        const types = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'gemini'] as const;
+        const types = ['claude', 'codex', 'antigravity', 'opencode', 'pi', 'vibe', 'gemini'] as const;
         const env = { PROPR_SPRITES_TOKEN: 't', PROPR_FLY_API_TOKEN: 'tok', PROPR_FLY_APP: 'agents', PROPR_FLY_IMAGE: 'registry.fly.io/agents:1' };
         const deps = { listSprites: async () => ({}), machines: () => ({ list: async () => [] }), resolveFlyImage: async () => {} };
         for (const type of types) {
@@ -477,9 +492,9 @@ describe('remote runtime readiness', () => {
             const sprites = await checkRemoteRuntimeReadiness(config, 'sprites', env, deps);
             assert.equal(sprites?.ready, (SPRITES_AGENT_TYPES as readonly string[]).includes(type), `sprites ${type}: ${sprites?.error}`);
             const fly = await checkRemoteRuntimeReadiness(config, 'fly-machines', env, deps);
-            assert.equal(fly?.ready, unsupportedFlyAgentType(type) === undefined, `fly-machines ${type}: ${fly?.error}`);
+            assert.equal(fly?.ready, type !== 'gemini', `fly-machines ${type}: ${fly?.error}`);
         }
-        assert.deepEqual([...SPRITES_AGENT_TYPES].sort(), ['antigravity', 'claude', 'codex', 'opencode', 'vibe']);
+        assert.deepEqual([...SPRITES_AGENT_TYPES].sort(), ['antigravity', 'claude', 'codex', 'opencode', 'pi', 'vibe']);
     });
 
     test('Fly Machines: configuration resolves and the token lists Machines; Docker is not judged', async () => {

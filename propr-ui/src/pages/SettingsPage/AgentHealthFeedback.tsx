@@ -1,17 +1,37 @@
 import { useId, useState } from 'react';
 import { ChartNoAxesColumn, LogIn } from 'lucide-react';
 import { isAgentLoginSupported } from '@propr/shared';
+import type { AgentHealthResult } from '../../api/agentHealthApi';
 import type { AgentConfig } from '../../api/proprApi';
+import { getModelDisplayName } from '../../utils/modelDisplay';
 import type { AgentHealthState } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
 import InlineCodeText from './InlineCodeText';
+import { piProviderLabel } from './piAgentFieldsUtils';
 
-/** An agent with no stored login was never signed in; anything else that needs auth has lapsed. */
-const NOT_SIGNED_IN = /No credentials are stored|\bnot (?:logged|signed) in\b/i;
+const NOT_SIGNED_IN = /No (?:credentials are|login is) stored|\bnot (?:logged|signed) in\b/i;
 
-function authRequiredTitle(error: string | undefined): string {
+function authRequiredTitle({ credentials, error }: AgentHealthResult): string {
+  if (credentials?.status === 'not_ready') {
+    return credentials.reason === 'different_provider_configured' ? 'Default model needs login' : 'Not signed in';
+  }
+  if (credentials?.status === 'invalid' && !/expired/i.test(credentials.reason ?? '')) return 'Invalid credentials';
   if (/OS keyring/.test(error ?? '')) return 'Login not readable by agent containers';
   return NOT_SIGNED_IN.test(error ?? '') ? 'Not signed in' : 'Authentication expired';
+}
+
+function credentialMessage(health: AgentHealthResult): string {
+  const { credentials, model, error } = health;
+  if (credentials?.reason === 'different_provider_configured' && credentials.provider && model) {
+    const available = Object.entries(credentials.providerStatuses ?? {})
+      .filter(([, status]) => status === 'ready')
+      .map(([provider]) => piProviderLabel(provider));
+    if (available.length) {
+      const provider = piProviderLabel(credentials.provider);
+      return `Credentials are available for ${available.join(', ')}. To use the default model, ${getModelDisplayName(model)}, log in to ${provider}. You can also choose a model from a provider you’ve already set up.`;
+    }
+  }
+  return error || 'Agent check failed.';
 }
 
 export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck, readOnly }: {
@@ -33,13 +53,13 @@ export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck,
   const rateLimited = health.errorCode === 'rate_limit';
   const title = health.errorCode === 'preparation_failed' ? 'Agent image preparation failed'
     : health.errorCode === 'runtime_unavailable' ? 'Agent runtime unavailable' : rateLimited ? 'Rate limit exceeded'
-    : health.errorCode === 'auth_required' ? authRequiredTitle(health.error) : 'Agent unavailable';
+    : health.errorCode === 'auth_required' ? authRequiredTitle(health) : 'Agent unavailable';
   return (
     <>
       <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
         <div role="alert" className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
           <p className="font-medium">{title}</p>
-          <p className="mt-1"><InlineCodeText text={health.error || 'Agent check failed.'} /></p>
+          <p className="mt-1"><InlineCodeText text={credentialMessage(health)} /></p>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {rateLimited && (
