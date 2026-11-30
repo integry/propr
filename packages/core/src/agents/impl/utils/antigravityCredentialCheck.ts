@@ -26,7 +26,8 @@ const ABSENT_PATH_ERRORS = new Set(['ENOENT', 'ENOTDIR']);
  */
 function probeFile(filePath: string): 'present' | 'absent' | 'inaccessible' {
     try {
-        return fs.statSync(filePath).isFile() ? 'present' : 'absent';
+        const file = fs.statSync(filePath);
+        return file.isFile() && file.size > 0 ? 'present' : 'absent';
     } catch (error) {
         return ABSENT_PATH_ERRORS.has((error as NodeJS.ErrnoException).code ?? '') ? 'absent' : 'inaccessible';
     }
@@ -47,7 +48,7 @@ function visibleHostHome(configDir: string): string | undefined {
 
 /**
  * Agent environment variables that select an Antigravity sign-in other than
- * the `agy login` file token: a Gemini API key, Application Default
+ * the `agy` file token: a Gemini API key, Application Default
  * Credentials, or a service-account key file. With one of them configured the
  * file token is optional, so readiness is left to the provider probe.
  */
