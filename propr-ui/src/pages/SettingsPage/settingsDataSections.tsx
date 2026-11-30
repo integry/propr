@@ -83,7 +83,7 @@ export function agentRuntimeSections(user: CurrentUser | null): SettingsNavigati
   return [{
     id: 'agent-runtime',
     category: 'maintenance',
-    searchText: 'agent runtime sprites remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
+    searchText: 'agent runtime sprites task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
     content: <InstanceSpritesSection />
   }];
 }

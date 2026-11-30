@@ -22,6 +22,16 @@ export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, ty
 
 export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
 
+class SpriteCreateCapacityError extends Error {}
+
+function isSpriteCreateCapacityError(error: unknown) {
+    const response = error as { statusCode?: number; errorCode?: string; message?: string };
+    return response?.statusCode !== undefined && response.statusCode >= 400 && response.statusCode < 500
+        && (response.errorCode === 'concurrent_sprite_limit_exceeded'
+            || /max[ _-]sprites|sprite (?:capacity|limit) (?:reached|exceeded)/i.test(
+                [response.errorCode, response.message].join(' ')));
+}
+
 const noPackages: SpritePackageSource = async () => [];
 
 async function complete(stream: AsyncIterable<StreamMessage>) {
@@ -57,7 +67,7 @@ export class SpritePool {
         });
     }
 
-    listManagedSprites() { return this.inventory?.listManagedSprites(); }
+    listTaskSprites() { return this.inventory?.listTaskSprites(); }
 
     private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
@@ -81,7 +91,10 @@ export class SpritePool {
         try { sprite = await startupStep(signal, () => creating); }
         catch (error) {
             if (signal.aborted) void creating.then(late => this.discard(late), () => this.inventory?.stopRenewing(name)).catch(() => {});
-            else this.inventory?.stopRenewing(name);
+            else if (isSpriteCreateCapacityError(error)) {
+                await this.inventory?.finish(name, 'gone'); // The provider rejected creation.
+                throw new SpriteCreateCapacityError('The Sprites provider is at capacity', { cause: error });
+            } else this.inventory?.stopRenewing(name);
             throw error;
         }
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
@@ -166,7 +179,7 @@ export class SpritePool {
         else if (await this.transition(slot, 'idle')) {
             if (this.closed) await this.discard(slot.sprite);
             else this.idle.push(slot);
-        }
+        } else if (!slot.lease?.aborted) await this.discard(slot.sprite);
     }
 
     private async checkOut(slot: Slot) {
@@ -204,7 +217,7 @@ export class SpritePool {
      * A plain callback signals capacity waits. An observer receives a message for each kind of wait.
      */
     async acquire(signal: AbortSignal, observer?: SpriteQueueObserver, servers?: RemotePackageInstall,
-        { maxQueueMs }: { maxQueueMs?: number } = {}): Promise<Slot & { queueMs: number }> {
+        { maxQueueMs, login = false }: { maxQueueMs?: number; login?: boolean } = {}): Promise<Slot & { queueMs: number }> {
         signal.throwIfAborted();
         if (this.closed) throw new Error('Sprite pool is closed');
         const serversDigest = packageServersDigest(servers?.servers);
@@ -218,11 +231,11 @@ export class SpritePool {
         for (;;) {
             signal.throwIfAborted();
             queue.checkDeadline();
-            this.retireStaleIdle(packagesDigest);
+            if (!login) this.retireStaleIdle(packagesDigest);
             // Only a Sprite built for exactly these runtime packages and package servers is reused.
-            let slot = this.takeIdle(key);
+            let slot = login ? undefined : this.takeIdle(key);
             let queueMs = queue.elapsedMs();
-            const replacement = slot ? undefined : this.takeReplacement(packagesDigest, key);
+            const replacement = slot || login ? undefined : this.takeReplacement(packagesDigest, key);
             if (replacement) {
                 try { slot = await this.claim(replacement, signal); }
                 catch {
@@ -234,9 +247,9 @@ export class SpritePool {
                 // Only a new Sprite installs anything; warm and recycled ones keep their checkpoint's packages.
                 // Checked before the reservation, so a slow index download never eats into its create window.
                 await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
-                const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
+                const name = (this.inventory?.prefix ?? 'propr-') + (login ? 'aux-' : '') + randomUUID();
                 if (!await queue.reserve(name)) {
-                    if (!await this.evictForCap(key)) await queue.waitForCapacity();
+                    if (login || !await this.evictForCap(key)) await queue.waitForCapacity();
                     continue;
                 }
                 queueMs = queue.elapsedMs();
@@ -244,7 +257,12 @@ export class SpritePool {
                     await this.inventory?.finish(name, 'gone'); // No create request was sent.
                     signal.throwIfAborted();
                 }
-                slot = await this.claim(this.provisionForPool(name, packages, servers), signal);
+                try { slot = await this.claim(this.provisionForPool(name, packages, servers), signal); }
+                catch (error) {
+                    if (!login || !(error instanceof SpriteCreateCapacityError)) throw error;
+                    await queue.waitForCapacity();
+                    continue;
+                }
             }
             if (slotPoolKey(slot) !== key) {
                 // Not expected (stale idle and replacement Sprites are skipped above); never fail the run over it.
@@ -253,7 +271,8 @@ export class SpritePool {
             }
             if (!await this.checkOut(slot)) continue;
             if (signal.aborted) {
-                await this.recycleClean(slot);
+                if (login) await this.discard(slot.sprite);
+                else await this.recycleClean(slot);
                 signal.throwIfAborted();
             }
             return { ...slot, queueMs };

@@ -6,12 +6,17 @@ const PREFIX = 'propr-a21b1d274add47ba-';
 
 async function mockApi(page: Page) {
   const removals: unknown[] = [];
+  const capacity = { poolSize: 2, maxPoolSize: 2, workerConcurrency: 2 };
   let sprites = [
     { name: `${PREFIX}7f3c9e2a`, status: 'cold', createdAt: '2026-11-27T22:56:00.000Z' },
   ];
   await page.routeWebSocket('**/socket.io/**', socket => socket.close());
   await page.route('**/api/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/admin/sprites/capacity' && route.request().method() === 'PUT') {
+      capacity.poolSize = route.request().postDataJSON().poolSize;
+      return route.fulfill({ json: capacity });
+    }
     if (pathname === '/api/admin/sprites/remove' && route.request().method() === 'POST') {
       removals.push(route.request().postDataJSON());
       const deleted = sprites.length;
@@ -34,7 +39,7 @@ async function mockApi(page: Page) {
       '/api/instance/catalog': { agents: [], repositories: [] },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
       '/api/notifications/unread-count': { unreadCount: 0 },
-      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites },
+      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity },
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 503, json: { error: 'Unavailable in isolated UI fixture' } });
   });
@@ -65,4 +70,26 @@ test('Settings → Maintenance → Agent runtime removes this instance\'s Sprite
   await expect(section.getByRole('button', { name: 'Remove all Sprites of this instance' })).toHaveCount(0);
   expect(removals).toEqual([{ count: 1 }]);
   if (capture) await section.screenshot({ path: path.join(capture, 'agent-runtime-sprites-removed.png') });
+});
+
+test('Settings → Agent runtime shows capacity and saves a smaller task pool', async ({ page }) => {
+  await mockApi(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('task pool size');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  const poolSize = section.getByRole('spinbutton', { name: 'Task pool size' });
+  await expect(poolSize).toHaveValue('2');
+  await expect(section.getByText('Worker concurrency: 2 jobs per worker')).toBeVisible();
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    const capture = path.resolve('../.propr/previews');
+    await mkdir(capture, { recursive: true });
+    await section.screenshot({ path: path.join(capture, 'agent-runtime-capacity.png') });
+  }
+  await poolSize.fill('1');
+  await section.getByRole('button', { name: 'Save pool size' }).click();
+  await expect(section.getByText('Sprite pool size saved.')).toBeVisible();
+  await expect(poolSize).toHaveValue('1');
+  await section.getByRole('button', { name: 'Refresh' }).click();
+  await expect(poolSize).toHaveValue('1');
 });

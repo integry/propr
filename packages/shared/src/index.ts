@@ -678,3 +678,5 @@ export * from './idleShutdown.js';
 export * from './flyLaunch.js';
 // GitHub OAuth device flow (public client ID only): code request and token poll steps.
 export * from './githubDeviceFlow.js';
+export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';
+export { resolveWorkerConcurrency } from './workerConcurrency.js';

@@ -57,9 +57,9 @@ export function provisionedPackages(packages: readonly string[], packageInstallM
 export const spritePoolKey = (packagesDigest: string, serversDigest: string) => packagesDigest + '/' + serversDigest;
 export const slotPoolKey = (slot: Pick<Slot, 'packagesDigest' | 'packageServersDigest'>) => spritePoolKey(slot.packagesDigest, slot.packageServersDigest);
 
-/** Every Sprite slot (`PROPR_SPRITES_MAX`) stayed in use for the whole queue wait. */
+/** The requested Sprite slot stayed unavailable for the whole queue wait. */
 export class SpritePoolCapacityError extends Error {
-    constructor(message: string, readonly cap: number | undefined) {
+    constructor(message: string) {
         super(message);
         this.name = 'SpritePoolCapacityError';
     }
@@ -75,7 +75,7 @@ export function createSpriteQueue(inventory: SpriteInventory | undefined, signal
     let deadline = performance.now() + window.ms;
     let recoveryDeadline: number | undefined;
     const waiting = createSpriteQueueWait(observer);
-    const capacityError = () => new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${window.label}`, inventory?.cap);
+    const capacityError = () => new SpritePoolCapacityError(`No Sprite available after waiting ${window.label} for capacity`);
     const recoveryError = () => new Error('Sprite capacity is still recovering from a Redis reset. Try again shortly.');
 
     const tryReserve = async (name: string, recovering = false) => {

@@ -12,8 +12,8 @@ import { isRemoteAgentType } from './remoteRunMounts.js';
  * Readiness of a remote agent runtime for one agent, without launching a Sprite
  * or Machine: the runtime token is accepted by its API, and the CLI version
  * (Sprites) or agent image (Fly Machines) the run would use resolves. The
- * Settings health check reports this instead of preparing a local Docker
- * image the remote runtime never uses.
+ * Settings health check uses this read-only path even for a fresh check, so
+ * busy task and login Sprites cannot block it.
  */
 export interface RemoteRuntimeReadiness {
     runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME;
