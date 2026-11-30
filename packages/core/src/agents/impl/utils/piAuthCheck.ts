@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { describePiAuthStoreRefusal, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider,
+import { describePiAuthStoreRefusal, getPiLoginProviders, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider,
     parsePiAuthCheckResult, piAuthStoreRefusalReason, type PiAuthStoreRefusal } from '@propr/shared';
 import { AgentConfigPathUnavailableError, resolveConfigPath } from '../../../config/agentConfigPaths.js';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
@@ -37,7 +37,18 @@ function refusedPiAuthStore(provider: string, refusal: PiAuthStoreRefusal): Agen
     return { status: 'invalid', provider, reason: piAuthStoreRefusalReason(refusal), message: describePiAuthStoreRefusal(refusal, provider) };
 }
 
-function parseStoredPiAuth(content: Buffer | undefined, provider: string): AgentCredentialCheckResult {
+function storedAuthType(entry: unknown): 'api_key' | 'oauth' | undefined {
+    if (!isObject(entry)) return undefined;
+    if (entry.type === 'api_key' && nonEmpty(entry.key)) return 'api_key';
+    if (entry.type === 'oauth' && (nonEmpty(entry.access) || nonEmpty(entry.refresh))) return 'oauth';
+}
+
+function parseStoredPiAuth(
+    content: Buffer | undefined,
+    provider: string,
+    modelProviders: string[],
+    envHasKey: (id: string) => boolean,
+): AgentCredentialCheckResult {
     let store: unknown = {};
     try {
         if (content?.length) store = JSON.parse(content.toString('utf8'));
@@ -45,16 +56,28 @@ function parseStoredPiAuth(content: Buffer | undefined, provider: string): Agent
         return refusedPiAuthStore(provider, 'invalid');
     }
     if (!isObject(store)) return refusedPiAuthStore(provider, 'invalid');
-    if (!Object.hasOwn(store, provider)) {
-        return { status: 'not_ready', provider, reason: 'credentials_not_configured',
-            message: 'No login is stored for this agent. Log in from Edit agent, then check again.' };
+    const providers = new Set([provider, ...modelProviders, ...Object.keys(store).filter(isValidAgentLoginProvider)]);
+    const providerStatuses: NonNullable<AgentCredentialCheckResult['providerStatuses']> = Object.fromEntries(
+        [...providers].map(id => [id, envHasKey(id) || storedAuthType(store[id]) ? 'ready' : Object.hasOwn(store, id) ? 'invalid' : 'not_ready']),
+    );
+    const authType = envHasKey(provider) ? 'api_key' : storedAuthType(store[provider]);
+    if (authType) return { status: 'ready', provider, authType, providerStatuses };
+    if (providerStatuses[provider] === 'not_ready') {
+        const hasOtherCredentials = Object.values(providerStatuses).includes('ready');
+        return { status: 'not_ready', provider, providerStatuses,
+            reason: hasOtherCredentials ? 'different_provider_configured' : 'credentials_not_configured',
+            message: hasOtherCredentials
+                ? 'Credentials are available for another Pi provider. Log in to the default model’s provider or choose a model from a provider with credentials.'
+                : 'No login is stored for this agent. Log in from Edit agent, then check again.' };
     }
-    const entry = store[provider];
-    if (isObject(entry) && entry.type === 'api_key' && nonEmpty(entry.key)) return { status: 'ready', provider, authType: 'api_key' };
-    if (isObject(entry) && entry.type === 'oauth' && (nonEmpty(entry.access) || nonEmpty(entry.refresh))) {
-        return { status: 'ready', provider, authType: 'oauth' };
-    }
-    return { status: 'invalid', provider, reason: 'invalid_state', message: describe('invalid', provider) };
+    return { status: 'invalid', provider, providerStatuses, reason: 'invalid_state', message: describe('invalid', provider) };
+}
+
+/** Preserve the CLI verdict for its provider and use the local store for the rest. */
+export function withStoredPiProviderStatuses(checked: AgentCredentialCheckResult, stored: AgentCredentialCheckResult): AgentCredentialCheckResult {
+    if (!stored.providerStatuses || !stored.provider) return checked;
+    if (checked.status === 'not_ready' && checked.reason === 'credentials_not_configured' && stored.status === 'not_ready') return stored;
+    return { ...checked, providerStatuses: { ...stored.providerStatuses, [stored.provider]: checked.status } };
 }
 
 function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)) {
@@ -67,12 +90,20 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
     } catch {
         refusal = 'unreadable';
     }
-    const keyName = getPiProviderApiKeyEnv(provider);
-    const envKey = keyName && forwardablePiEnvVars(config.envVars)[keyName];
-    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, envKey, refusal]))
+    const env = forwardablePiEnvVars(config.envVars);
+    const envKey = (id: string) => {
+        const name = getPiProviderApiKeyEnv(id);
+        return name && env[name];
+    };
+    const modelProviders = getPiLoginProviders(config.supportedModels, config.defaultModel);
+    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal, envKey(provider),
+        modelProviders.map(id => [id, nonEmpty(envKey(id))])]))
         .update(content ?? '').digest('hex');
-    if (nonEmpty(envKey)) return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
-    return { fingerprint, result: refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider) };
+    const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, id => nonEmpty(envKey(id)));
+    if (!result.providerStatuses && nonEmpty(envKey(provider))) {
+        return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
+    }
+    return { fingerprint, result };
 }
 
 const remoteChecks = new Map<string, {
@@ -105,7 +136,7 @@ export function runRemotePiAuthCheck(config: AgentConfig, provider: string, conf
         if (controller.signal.aborted || latest.fingerprint !== fingerprint) return latest.result;
     };
     const probe = runPiAuthCheck(invocation, provider, { config, signal: controller.signal })
-        .then(checked => latestResult() ?? checked, error => {
+        .then(checked => latestResult() ?? withStoredPiProviderStatuses(checked, result), error => {
             const latest = latestResult();
             if (latest) return latest;
             throw error;

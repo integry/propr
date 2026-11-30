@@ -188,6 +188,31 @@ test('Pi status checks leave both Sprite slots free and can supersede a single q
 });
 
 describe('PiAgent.checkCredentials', () => {
+    test('combines the CLI verdict for the default provider with credentials stored for other providers', async t => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-auth-check-providers-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const model = 'pi-anthropic/claude-opus-5-5';
+        const agent = new PiAgent(piConfig({
+            runtime: 'docker', configPath: dir, defaultModel: model,
+            supportedModels: [model, 'pi-openai-codex/gpt-6.2-astra'],
+        }));
+        const authPath = path.join(dir, 'auth.json');
+        const codex = { type: 'oauth', access: 'a', refresh: 'r', expires: Date.now() + 60_000, accountId: 'test-account' };
+        fs.writeFileSync(authPath, JSON.stringify({ 'openai-codex': codex }));
+        const missing = await agent.checkCredentials(model, async () => ({
+            stdout: '{"status":"not_ready","provider":"anthropic","reason":"credentials_not_configured"}', stderr: '', exitCode: 1,
+        }));
+        assert.equal(missing.reason, 'different_provider_configured');
+        assert.deepEqual(missing.providerStatuses, { anthropic: 'not_ready', 'openai-codex': 'ready' });
+
+        fs.writeFileSync(authPath, JSON.stringify({ anthropic: { type: 'api_key', key: 'test-key' }, 'openai-codex': codex }));
+        const invalid = await agent.checkCredentials(model, async () => ({
+            stdout: '{"status":"invalid","provider":"anthropic","reason":"invalid_state"}', stderr: '', exitCode: 2,
+        }));
+        assert.equal(invalid.status, 'invalid');
+        assert.deepEqual(invalid.providerStatuses, { anthropic: 'invalid', 'openai-codex': 'ready' });
+    });
+
     test('checks the model provider and reports runner failures as errors', async () => {
         const agent = new PiAgent(piConfig());
         let seen: string[] = [];

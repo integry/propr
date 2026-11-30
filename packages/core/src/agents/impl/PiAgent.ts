@@ -16,7 +16,7 @@ import { analysisReasoningLevelField, buildAnalysisSafetySuffix, executeWithUsag
 import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } from './utils/vibeAgentHelpers.js';
 import { buildPiRunSpec, renderPiDockerInvocation, type PiDockerArgsParams, type PiRunInvocation } from './utils/piDockerArgsBuilder.js';
 import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
-import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
+import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, withStoredPiProviderStatuses, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
 import { buildPiModelDiscoveryRunSpec, runPiModelDiscovery } from './utils/piModelDiscovery.js';
 import type { PiDiscoveredModel } from '@propr/shared';
 import { resolvePiThinkingLevel } from './piModelIds.js';
@@ -284,7 +284,10 @@ export class PiAgent implements Agent {
         const configPath = resolvePiConfigPath(this.config);
         const result = !run && isRemoteRuntime(selectedAgentRuntimeName(this.config))
             ? await runRemotePiAuthCheck(this.config, provider, configPath)
-            : await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run });
+            : withStoredPiProviderStatuses(
+                await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run }),
+                checkStoredPiCredentials(this.config, model),
+            );
         logger.info({ agentAlias: this.config.alias, provider, status: result.status, reason: result.reason, authType: result.authType }, 'Pi credential check finished');
         return result;
     }

@@ -44,6 +44,7 @@ export interface AgentHealthCredentials {
   provider?: string;
   /** Provider-reported reason code, e.g. `credentials_not_configured`. */
   reason?: string;
+  providerStatuses?: AgentCredentialCheckResult['providerStatuses'];
 }
 
 function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealthCredentials {
@@ -51,6 +52,7 @@ function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealth
     status: credentials.status,
     ...(credentials.provider ? { provider: credentials.provider } : {}),
     ...(credentials.reason ? { reason: credentials.reason } : {}),
+    ...(credentials.providerStatuses ? { providerStatuses: credentials.providerStatuses } : {}),
   };
 }
 

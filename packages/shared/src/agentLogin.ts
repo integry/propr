@@ -121,13 +121,13 @@ export function isValidAgentLoginProvider(provider: string): boolean {
 }
 
 /**
- * Providers named by an agent's Pi models (`pi-<provider>/<model>`), default
- * model first, without duplicates.
+ * Providers named by an agent's Pi models, default model first, without
+ * duplicates. Accepts ProPR and native Pi model references.
  */
 export function getPiLoginProviders(models: readonly string[], defaultModel?: string): string[] {
   const providers: string[] = [];
   for (const model of [defaultModel, ...models]) {
-    const match = model ? /^(?:[^:/]+:)?pi-([^/]+)\//i.exec(model.trim()) : null;
+    const match = model ? /^([^/]+)\/.+/.exec(model.trim().replace(/^(?:[^:/]+:)?pi-/i, '')) : null;
     const provider = match?.[1].toLowerCase();
     if (provider && isValidAgentLoginProvider(provider) && !providers.includes(provider)) providers.push(provider);
   }

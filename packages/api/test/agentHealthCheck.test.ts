@@ -253,11 +253,12 @@ test('Pi rechecks readiness when the default provider changes during the credent
   assert.deepEqual(checkedModels, [anthropic, openrouter]);
 });
 
-test('remote Pi readiness checks the configured provider on disk and only an explicit recheck runs Pi', async t => {
+test('remote Pi readiness reports credentials by provider and only an explicit recheck runs Pi', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-remote-health-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const model = 'pi-anthropic/claude-sonnet-5-5';
-  let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', configPath: dir, defaultModel: model, supportedModels: [model] };
+  const model = 'pi-anthropic/claude-opus-5-5';
+  const astra = 'pi-openai-codex/gpt-6.2-astra';
+  let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', configPath: dir, defaultModel: model, supportedModels: [model, astra] };
   const auth = path.join(dir, 'auth.json');
   for (const runtime of ['sprites', 'fly-machines'] as const) {
     const checks: string[] = [];
@@ -273,16 +274,35 @@ test('remote Pi readiness checks the configured provider on disk and only an exp
     fs.rmSync(auth, { force: true });
     const missing = await check(pi.id);
     assert.match(missing?.error ?? '', /No login is stored/);
+    assert.deepEqual(missing?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'credentials_not_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'not_ready' },
+    });
+    fs.writeFileSync(auth, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 60_000, accountId: 'test-account' },
+    }));
+    const other = await check(pi.id);
+    assert.equal(other?.status, 'error');
+    assert.match(other?.error ?? '', /Credentials are available for another Pi provider/);
+    assert.deepEqual(other?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'different_provider_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'ready' },
+    });
     for (const [content, status] of [
       ['', 'not_ready'],
-      ['{"openrouter":{"type":"api_key","key":"other-provider"}}', 'not_ready'],
       ['{"anthropic":{}}', 'invalid'],
       ['{"anthropic":', 'invalid'],
-      ['{"anthropic":{"type":"oauth","access":"a","refresh":"r"}}', 'ready'],
     ]) {
       fs.writeFileSync(auth, content);
       assert.equal((await check(pi.id))?.credentials?.status, status);
     }
+    fs.writeFileSync(auth, '{"anthropic":{"type":"oauth","access":"a","refresh":"r"}}');
+    const ready = await check(pi.id);
+    assert.equal(ready?.status, 'ready');
+    assert.deepEqual(ready?.credentials, {
+      status: 'ready', provider: 'anthropic',
+      providerStatuses: { anthropic: 'ready', 'openai-codex': 'not_ready' },
+    });
     pi = { ...pi, envVars: { ANTHROPIC_API_KEY: 'configured-key' } };
     fs.rmSync(auth);
     assert.equal((await check(pi.id))?.status, 'ready');
