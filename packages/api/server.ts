@@ -718,6 +718,12 @@ export interface StartApiServerOptions {
   flySetupSession?: FlySetupSession;
 }
 
+function registerFlySetupSessionRoute(flySetupSession?: FlySetupSession): void {
+  if (!demoMode && flySetupSession) {
+    app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(flySetupSession));
+  }
+}
+
 async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
   try {
     console.log('SQLite persistence is enabled');
@@ -791,7 +797,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       connectMcpRegistration = startConnectMcpRegistration({ database: db });
       void connectMcpRegistration.trigger();
     }
-    if (!demoMode && options.flySetupSession) app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(options.flySetupSession));
+    registerFlySetupSessionRoute(options.flySetupSession);
     setupRoutes();
     // Configured Fleet transport is required for readiness. In a rolling overlap,
     // fail startup and let the supervisor restart after the old listener exits.
