@@ -22,7 +22,7 @@ export function claimPage(instance: InstanceInfo, error?: string): string {
         title: 'Enter the setup code',
         step: 'claim',
         error,
-        body: `<p>Enter the one-time code from this Machine's logs to prove the instance is yours.</p>
+        body: `<p>Enter the one-time code from this Machine's logs.</p>
 <form method="post" action="/setup/claim"><label for="code">Setup code</label>
 <input id="code" class="code" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="XXXX-XXXX-XXXX">
 <p class="hint">Find it in the dashboard's ${instance.app ? externalLink(`https://fly.io/apps/${encodeURIComponent(instance.app)}/monitoring`, 'Live Logs') : '<strong>Live Logs</strong>'} (or <code>fly logs</code>) after <code>ProPR setup code</code>.</p>
@@ -34,15 +34,18 @@ ${why('The first browser to enter the code claims the instance, and no other bro
 export function claimedElsewherePage(instance: InstanceInfo): string {
     return renderPage(instance, {
         title: 'Setup is in progress',
-        body: `<p>Someone already claimed this instance with its setup code and is setting it up from another browser.</p>
-<p class="hint">If that was you and you lost the browser session, run <code>fly ssh console -C "rm /usr/src/app/data/fly-launch/setup.json"</code>, restart the Machine and use the new code from the logs. Everything already saved is kept.</p>`,
+        body: `<p>This instance was claimed in another browser.</p>
+${why(`<p>If you lost that browser session, run:</p>
+<p><code>fly ssh console -C "rm /usr/src/app/data/fly-launch/setup.json"</code></p>
+<p>Restart the Machine and use the new code from the logs.</p>
+<p>Your saved settings are kept.</p>`, 'How do I recover access?')}`,
     });
 }
 
 /** The own-App manifest form. */
 function manifestForm(publicUrl: string): string {
-    return `<p>GitHub creates an App you own from a manifest with this instance's URLs filled in.</p>
-${why(`ProPR then reads issues and opens pull requests as that App, with no ProPR-hosted service in the path. Webhook: <code>${escapeHtml(publicUrl)}/webhook</code>; sign-in callback: <code>${escapeHtml(publicUrl)}/api/auth/github/callback</code>.`, 'What does it set up?')}
+    return `<p>GitHub creates an App you own.</p>
+${why(`The App manifest already includes this instance's URLs. ProPR reads issues and opens pull requests as that App, with no ProPR-hosted service in the path. Webhook: <code>${escapeHtml(publicUrl)}/webhook</code>; sign-in callback: <code>${escapeHtml(publicUrl)}/api/auth/github/callback</code>.`, 'What does it set up?')}
 <form method="post" action="/setup/github/start">
 <label for="org">Organization (optional)</label><input id="org" name="org" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty for your personal account">
 <p class="hint">An organization you administer, or empty for your personal account.</p>
@@ -55,7 +58,7 @@ function installationPicker(installations: RelayInstallation[], heldToken: boole
     if (!installations.length) return '';
     return `<fieldset class="runtimes"><legend>Installation</legend>${installations.map((entry, i) =>
         `<label class="choice"><input type="radio" name="installation" value="${escapeHtml(entry.installationId)}"${i === 0 ? ' checked' : ''}> ${escapeHtml(entry.accountLogin || `installation ${entry.installationId}`)}${entry.accountType ? ` <span class="hint">(${escapeHtml(entry.accountType)})</span>` : ''}</label>`).join('')}
-<p class="hint">The ProPR App is installed on more than one account you can use. ${heldToken ? 'Pick one to finish connecting.' : 'Pick one, then paste the token again: it was not kept.'}</p></fieldset>`;
+<p class="hint">${heldToken ? 'Pick one to finish connecting.' : 'Pick one and paste the token again.'}</p></fieldset>`;
 }
 
 /** How the ProPR App path gets the one-time GitHub user token for enrollment. */
@@ -88,18 +91,20 @@ ${why('ProPR Connect only reads who you are, to check that you can use the App\'
 <button type="submit" data-busy="Connecting…">Connect this instance</button></form>`;
 }
 
-const TOKEN_STEP = `<li><strong>Create a GitHub token</strong> with no permissions and the shortest expiry: ${externalLink(GITHUB_TOKEN_SETTINGS_URL, 'new fine-grained token')}.</li>`;
+const TOKEN_STEP = `<li><strong>Create a GitHub token</strong><br>${externalLink(GITHUB_TOKEN_SETTINGS_URL, 'New fine-grained token', 'secondary')}
+<p class="hint">Use no permissions and choose the shortest expiry.</p></li>`;
 
 /** The ProPR App section: install, then a device sign-in (or a pasted token) that enrolls this instance. */
 function connectSection(options: GithubPageOptions): string {
     const { connectError, installations = [], heldToken = false, device = 'off' } = options;
-    const install = `<li><strong>Install the ProPR App</strong> on the repositories ProPR should work on.<br>${externalLink(PROPR_APP_INSTALL_URL, 'Install the ProPR App on GitHub', 'secondary')}</li>`;
+    const install = `<li><strong>Install the ProPR App</strong> on your repositories<br>${externalLink(PROPR_APP_INSTALL_URL, 'Install the ProPR App on GitHub', 'secondary')}</li>`;
     let flow: string;
     if (heldToken && installations.length) {
         flow = `</ol><form method="post" action="/setup/connect/enroll">${installationPicker(installations, true)}
 <button type="submit" data-busy="Connecting…">Connect this instance</button></form>`;
     } else if (device === 'available' && !installations.length) {
-        flow = `<li><strong>Sign in with GitHub</strong> to connect this instance: GitHub shows a one-time code to confirm.</li></ol>
+        flow = `<li><strong>Sign in with GitHub</strong>
+<p class="hint">GitHub shows a one-time code to confirm.</p></li></ol>
 <form method="post" action="/setup/connect/device"><button type="submit" data-busy="Asking GitHub…">Sign in with GitHub</button></form>
 ${why('ProPR Connect only reads who you are, to check that you can use the App\'s installation and to issue this instance\'s relay token. The GitHub sign-in is used for this once and never stored or logged.')}
 <details class="advanced"><summary>Paste a GitHub token instead</summary><div><ol class="todo">${TOKEN_STEP}</ol>${pastedTokenForm([])}</div></details>`;
@@ -107,7 +112,7 @@ ${why('ProPR Connect only reads who you are, to check that you can use the App\'
         flow = `${TOKEN_STEP}</ol>${device === 'disabled' ? DEVICE_DISABLED_NOTE : ''}${pastedTokenForm(installations)}`;
     }
     return `<section class="path" aria-labelledby="connect-title"><h3 id="connect-title">Use the ProPR App <span class="badge">Recommended</span></h3>
-<p class="hint">GitHub events reach this instance through ProPR Connect, as with <code>propr deploy fly</code>.</p>
+<p class="hint">GitHub events reach this instance through ProPR Connect.</p>
 ${why('The shared ProPR App delivers events over Connect, so this instance needs no public webhook and no GitHub App of your own.')}
 ${connectError ? `<p class="error" role="alert">${escapeHtml(connectError)}</p>` : ''}<ol class="todo">
 ${install}
@@ -134,10 +139,12 @@ export function deviceCodePage(instance: InstanceInfo, waiting: { userCode: stri
         step,
         refreshSeconds: waiting.interval,
         refreshUrl: path,
-        body: `<p>Open GitHub, enter this code and authorize the ProPR App${step === 'admin' ? ' to sign in as the administrator' : ''}:</p>
+        body: `<p>Enter this code on GitHub and authorize the ProPR App.</p>
+${step === 'admin' ? '<p class="hint">This signs you in as the administrator.</p>' : ''}
 <div class="cmd"><pre class="usercode" aria-label="One-time code">${escapeHtml(waiting.userCode)}</pre></div>
 ${externalLink(waiting.verificationUri, `Open ${escapeHtml(waiting.verificationUri.replace(/^https:\/\//, ''))}`, 'button')}
-<p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Waiting for GitHub… this page checks again every few seconds and continues on its own.</p>
+<div role="status"><p class="waiting"><span class="spinner" aria-hidden="true"></span>Waiting for GitHub…</p>
+<p class="hint">This page continues automatically after you confirm.</p></div>
 ${step === 'admin' ? '' : why('The code proves to ProPR Connect that you can use the ProPR App\'s installation, so it can issue this instance\'s relay token. ProPR uses the GitHub sign-in for that once, then discards it; it is never stored or logged. The code works only in this browser and expires in about 15 minutes.')}
 <form method="post" action="${path}/cancel"><button type="submit" class="link" data-busy="Cancelling…">Cancel and go back</button></form>`,
     });
@@ -161,7 +168,8 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
         step: 'install',
         path: 'own-app',
         error,
-        notice: error ? undefined : `GitHub App ${slug} created · credentials stored on the volume`,
+        notice: error ? undefined : `GitHub App ${slug} created`,
+        noticeHint: 'Credentials stored on the volume.',
         body: `<p>Install it on the repositories ProPR should work on.</p>
 <p class="hint">Choose <strong>Only select repositories</strong> to limit what agents can reach.</p>
 <a class="button" href="/setup/github/install" data-busy="Opening GitHub…">Install on GitHub</a>`,
@@ -170,16 +178,16 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
 
 export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, path: GithubPath = 'own-app'): string {
     const app = path === 'connect' ? 'ProPR App' : 'App';
-    const found = repositories.length
-        ? `${app} installed on ${repositories.length} ${repositories.length === 1 ? 'repository' : 'repositories'}: ${repositories.slice(0, 8).join(', ')}${repositories.length > 8 ? ', …' : ''}`
-        : `${app} installed`;
+    const repositoryList = repositories.length
+        ? `<ul class="hint">${repositories.slice(0, 8).map(name => `<li>${escapeHtml(name)}</li>`).join('')}${repositories.length > 8 ? `<li>${repositories.length - 8} more</li>` : ''}</ul>`
+        : '';
     return renderPage(instance, {
         title: 'Sign in as the administrator',
         step: 'admin',
         path,
         error,
-        notice: error ? undefined : found,
-        body: `<p>Sign in with GitHub: your account becomes this instance's first administrator.</p>
+        body: `${error ? '' : `<div class="notice" role="status"><strong>✓ ${app} installed</strong>${repositoryList}</div>`}
+<p>Sign in with GitHub to become the first administrator.</p>
 <p class="hint">You can add others later in Settings → Access.</p>
 ${path === 'connect'
     ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'
@@ -193,11 +201,14 @@ const IDLE_WHY: Record<GithubPath, string> = {
 };
 
 function repositoryPicker(repositories: string[], selected: ReadonlySet<string>): string {
-    if (!repositories.length) return '<p>No repositories are available to monitor. You can add them on the Repositories page after setup.</p>';
+    if (!repositories.length) return `<p>No repositories are available to monitor.</p>
+<p class="hint">You can add repositories on the Repositories page after setup.</p>`;
     return `<fieldset class="runtimes" aria-describedby="repository-help repository-warning">
 <legend>Which repositories should this instance monitor?</legend>
-<p id="repository-help" class="hint">Leave all boxes unchecked to start without monitoring any repositories. You can change this on the Repositories page.</p>
-<p id="repository-warning" class="warn">If another ProPR instance already monitors a repository you select, both instances will process its events.</p>
+<div id="repository-help"><p class="hint">Leave all boxes unchecked to skip repository monitoring.</p>
+<p class="hint">You can change this on the Repositories page.</p></div>
+<div id="repository-warning" class="warn">Another ProPR instance may already monitor a selected repository.
+<p class="hint">If so, both instances will process its events.</p></div>
 <div class="repository-choices">${repositories.map(repository => {
         const name = escapeHtml(repository);
         return `<label class="choice"><input type="checkbox" name="repository" value="${name}"${selected.has(repository) ? ' checked' : ''}> <span>${name}</span></label>`;
@@ -205,24 +216,27 @@ function repositoryPicker(repositories: string[], selected: ReadonlySet<string>)
 }
 
 /** `checked`: what the runtime check found, shown as the step's notice. */
-export function finishPage(instance: InstanceInfo, runtime: string, error?: string, options: {
+export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?: string, options: {
     path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean;
 } = {}): string {
     const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
+    const check = checked?.split(' · ') ?? [];
     return renderPage(instance, {
         title: 'Start ProPR',
         step: 'finish',
         path,
         error,
-        notice: error ? undefined : checked,
-        body: `<p>Agent runtime: <strong>${escapeHtml(runtime)}</strong>. Everything is saved on the volume and survives restarts and idle stops.</p>
+        notice: error ? undefined : check.slice(0, 2).join(' · '),
+        noticeHint: check.slice(2).join(' · '),
+        body: `<p>Agent runtime: <strong>${escapeHtml(runtimeLabel)}</strong></p>
+<p class="hint">Settings saved on the volume survive restarts and idle stops.</p>
 <form method="post" action="/setup/finish">
 ${repositoryPicker(repositories, selected)}
 <label class="choice"><input type="checkbox" name="idleShutdown" value="on"${idle ? ' checked' : ''}> Stop the Machine when idle (after 15 minutes without work)</label>
 <p class="hint">Off by default; a request starts the Machine again.</p>
 ${why(IDLE_WHY[path])}
 <button type="submit" data-busy="Starting…">Finish setup and start ProPR</button></form>
-<p class="hint">Next, sign in and add a model provider in Settings → Agents, as on any ProPR instance.</p>`,
+<p class="hint">Next, sign in and add a model provider in Settings → Agents.</p>`,
     });
 }
 
@@ -230,8 +244,9 @@ export function startingPage(instance: InstanceInfo): string {
     return renderPage(instance, {
         title: 'ProPR is starting',
         refreshSeconds: 20,
-        body: `<p><span class="spinner" aria-hidden="true" style="display:inline-block;vertical-align:-2px;margin-right:8px;color:var(--primary)"></span>Setup is complete and this page closes for good. ProPR is starting; this page opens the dashboard in about 20 seconds.</p>
-<p>Then sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>. Label an issue <code>AI</code> to get a pull request.</p>`,
+        body: `<p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens in about 20 seconds.</p>
+<p>Sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>.</p>
+<p class="hint">Label an issue <code>AI</code> to get a pull request.</p>`,
     });
 }
 
@@ -240,7 +255,8 @@ export function setupCompletedPage(instance: InstanceInfo): string {
     return renderPage(instance, {
         title: 'Setup already completed',
         refreshSeconds: 20,
-        body: `<p>Setup was finished while this step was still running, so its result was not saved. The settings chosen before Finish are kept.</p>
-<p>To change a stored value now, set a Fly secret with the same name (or use the dashboard's Secrets page); it wins on the next boot.</p>`,
+        body: `<p>Setup finished before this step could save its result.</p>
+<p class="hint">The settings chosen before Finish are kept.</p>
+${why('Set a Fly secret with the same name, or use the dashboard’s Secrets page. The Fly secret takes effect on the next boot.', 'How do I change a saved setting?')}`,
     });
 }

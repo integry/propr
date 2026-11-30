@@ -39,10 +39,12 @@ function option(id: string, checked: boolean, text: { title: string; description
 
 function spritesPanel(prefix: string): string {
     return `<label for="spritesToken">Sprites token</label><input id="spritesToken" name="spritesToken" type="password" autocomplete="off">
-<p class="hint">${externalLink(SPRITES_TOKENS_URL, 'Create Token')} on Fly's Sprites tokens page (personal org; for another org, switch org there).</p>
+<p class="hint">Create a token on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprites tokens page")}.</p>
+<p class="hint">Switch org there to use an org other than personal.</p>
 <p class="hint">Recommended scope:</p>
-<ol class="scope"><li>Name prefix: <code>${escapeHtml(prefix)}</code></li><li>Max Sprites: 1 on the Free Plan.</li><li>Expiry: optional.</li></ol>
-${why(`ProPR names every Sprite of this instance <code>${escapeHtml(prefix)}&lt;id&gt;</code> and runs one at a time, so a token scoped this way can reach only this instance's Sprites. The check lists Sprites under that prefix.`)}
+<ol class="scope"><li>Name prefix: <code>${escapeHtml(prefix)}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li></ol>
+${why(`<p>The Free Plan allows 3 Sprites per org. Set a token cap of 2 or 3 to leave room for parallel agents if you raise the pool size (<code>PROPR_SPRITES_MAX</code>). Setup starts with one Sprite.</p>
+<p>The prefix limits access to this instance's Sprites, named <code>${escapeHtml(prefix)}&lt;id&gt;</code>. The token check lists Sprites under that prefix.</p>`)}
 ${why(`The Sprites belong to the Sprites organization, not to the Fly app, so deleting the app leaves them behind, using the organization's Sprite slots. Before you delete the app, open <strong>Settings → Maintenance → Agent runtime</strong> and select <strong>Remove all Sprites of this instance</strong>, or delete the Sprites named <code>${escapeHtml(prefix)}*</code> in the ${externalLink(SPRITES_DASHBOARD_URL, 'Sprites dashboard')}. ${externalLink(REMOVING_DOCS_URL, 'Removing ProPR')}`, 'Removing ProPR')}`;
 }
 
@@ -54,7 +56,8 @@ function flyMachinesPanel(agentApp: string, values: RuntimeFormValues, machinesD
     return `<label for="flyApp">Agent app</label><input id="flyApp" name="flyApp" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(agentApp)}"${value(app)}>
 <p class="hint">A separate app for agent Machines only; create it and its deploy token with:</p>
 <div class="cmd"><pre>fly apps create ${span} &amp;&amp; fly tokens create deploy --app ${span} --expiry 8760h</pre></div>
-<p class="hint">Or in the dashboard: ${externalLink(FLY_DASHBOARD_URL, 'Fly dashboard')} → new app, then the app's <strong>Tokens</strong> → <strong>Create deploy token</strong>.</p>
+<p class="hint">Or create an app in the ${externalLink(FLY_DASHBOARD_URL, 'Fly dashboard')}.</p>
+<p class="hint">In the app, go to <strong>Tokens → Create deploy token</strong>.</p>
 <label for="flyToken">Deploy token for the agent app</label><input id="flyToken" name="flyToken" type="password" autocomplete="off">
 <p class="hint">The token the command printed; never an organization or personal token.</p>
 <label for="flyImage">Agent image</label><input id="flyImage" name="flyImage" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(DEFAULT_AGENT_IMAGE)}"${value(values.flyImage || DEFAULT_AGENT_IMAGE)}>
@@ -63,8 +66,11 @@ function flyMachinesPanel(agentApp: string, values: RuntimeFormValues, machinesD
 <p class="hint">Free Plan: ${FREE_PLAN_MACHINES} Machines, minus this app's ${own}.</p>
 ${why(`The Free Plan allows ${FREE_PLAN_MACHINES} Machines per organization, stopped ones included. This app has ${own}${controlPlaneMachines === undefined ? ' (a dashboard launch creates one)' : ' running'}; lower the number if other apps in the organization have Machines too.`)}
 <details class="advanced"><summary>Advanced: build your own agent image</summary><div>
-<p>Build <code>Dockerfile.agent</code> into the agent app, for example with the fork's <strong>Build Fly agent image</strong> workflow (Actions tab), and paste the <code>registry.fly.io/${span}@sha256:…</code> digest it prints.</p>
-<p class="hint">An image in the agent app's own registry also lets ProPR preinstall agent runtime packages once; with a Docker Hub image they install at each Machine start.</p></div></details>`;
+<p>Build <code>Dockerfile.agent</code> into the agent app.</p>
+<p class="hint">In your fork's Actions tab, run <strong>Build Fly agent image</strong>.</p>
+<p class="hint">Paste the digest it prints:</p>
+<p class="hint"><code>registry.fly.io/${span}@sha256:…</code></p>
+${why('With an image in the agent app’s registry, ProPR preinstalls agent runtime packages once. With a Docker Hub image, it installs them at each Machine start.')}</div></details>`;
 }
 
 export function runtimePage(instance: InstanceInfo, context: RuntimePageContext, error?: string, values: RuntimeFormValues = {}): string {
@@ -76,7 +82,8 @@ export function runtimePage(instance: InstanceInfo, context: RuntimePageContext,
         step: 'runtime',
         path: values.path,
         error,
-        body: `<p>Signed in as <strong>${escapeHtml(context.admin)}</strong>. Agents run outside this Machine; pick where.</p>
+        body: `<p>Signed in as <strong>${escapeHtml(context.admin)}</strong>.</p>
+<p class="hint">Agents run outside this Machine.</p>
 <form method="post" action="/setup/runtime"><fieldset class="runtimes"><legend>Agent runtime</legend>
 ${option('sprites', selected === 'sprites', {
         title: 'Sprites <span class="badge">Recommended</span>', description: 'Fly\'s sandboxes: one token, nothing to build.', panel: spritesPanel(context.spritesPrefix) })}
@@ -84,7 +91,7 @@ ${option('fly-machines', selected === 'fly-machines', {
         title: 'Fly Machines', description: 'Agent Machines in a separate Fly app.', panel: flyMachinesPanel(agentApp, values, machinesDefault, context.controlPlaneMachines) })}
 ${option('none', selected === 'none', {
         title: 'Not yet', description: 'Start the control plane only; add a runtime later.',
-        panel: '<p class="hint">Agent runs fail with a clear error until you add <code>SPRITES_TOKEN</code> or the <code>PROPR_FLY_*</code> settings as Fly secrets.</p>' })}
+        panel: '<p class="hint">Agent runs require a runtime.</p><p class="hint">Add <code>SPRITES_TOKEN</code> or the <code>PROPR_FLY_*</code> settings as Fly secrets.</p>' })}
 </fieldset>
 <p class="hint">Each choice is checked before it is saved.</p>
 <button type="submit" data-busy="Checking…">Check and save</button></form>`,
