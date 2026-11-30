@@ -136,7 +136,7 @@ const ExecutionRuntimeCapability = z.object({
   mcpReachableUrl: z.boolean(),
   mcpReverseForward: z.boolean(),
   reattach: z.boolean(),
-  workspaceTransports: z.array(z.enum(['bind', 'clone'])),
+  workspaceTransports: z.array(z.enum(['bind', 'clone', 'none'])),
   extensions: z.object({
     skills: z.boolean(), remoteMcp: z.boolean(), packageMcp: z.boolean(), catalogMcp: z.boolean(),
   }),

@@ -22,7 +22,7 @@ export interface AgentExecutionCapabilitySummary {
     mcpReachableUrl: boolean;
     mcpReverseForward: boolean;
     reattach: boolean;
-    workspaceTransports: Array<"bind" | "clone">;
+    workspaceTransports: Array<"bind" | "clone" | "none">;
     extensions: {
       skills: boolean;
       remoteMcp: boolean;

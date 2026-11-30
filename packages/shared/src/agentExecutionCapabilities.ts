@@ -18,7 +18,7 @@ export interface AgentExecutionRuntimeCapability {
   mcpReachableUrl: boolean;
   mcpReverseForward: boolean;
   reattach: boolean;
-  workspaceTransports: readonly ('bind' | 'clone')[];
+  workspaceTransports: readonly ('bind' | 'clone' | 'none')[];
   extensions: { skills: boolean; remoteMcp: boolean; packageMcp: boolean; catalogMcp: boolean };
   agentTypes: readonly AgentType[];
   cliVersion: 'selectable' | 'pinned' | 'image';

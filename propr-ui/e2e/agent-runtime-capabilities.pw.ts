@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
-import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, runtimeLabel, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { mkdir } from 'node:fs/promises';
 import { capture, installSettingsFixture } from './settings-layout.fixture';
 import { attention, dashboardResponses, fixture as dashboardFixture, running } from './dashboard-sections.fixture';
 import { fixture as taskFixture } from './new-task.fixture';
@@ -12,9 +13,9 @@ const docker: AgentExecutionRuntimeCapability = {
   cliVersion: 'selectable',
 };
 const sprites: AgentExecutionRuntimeCapability = {
-  ...docker, runtime: 'sprites', bindMounts: false, goals: false, playgroundWithoutRepository: false,
+  ...docker, runtime: 'sprites', bindMounts: false, goals: false,
   restrictedNetwork: 'dns-allowlist', mcpPrivateNetwork: false, mcpReverseForward: true,
-  reattach: false, workspaceTransports: ['clone'], extensions: { ...docker.extensions, catalogMcp: false },
+  reattach: false, workspaceTransports: ['clone', 'none'], extensions: { ...docker.extensions, catalogMcp: false },
   agentTypes: ['claude', 'codex', 'antigravity', 'opencode', 'vibe'], cliVersion: 'pinned',
 };
 const fly: AgentExecutionRuntimeCapability = {
@@ -44,6 +45,33 @@ async function runtimeFixture(page: Page, runtime: AgentExecutionRuntimeCapabili
     id: 'test-user', login: 'fixture', username: 'fixture', displayName: 'Fixture Operator', email: null, avatarUrl: null,
     role: 'admin', permissions: ['instance.manage_agents', 'instance.manage_settings'], authorizationSource: 'local',
   } }));
+}
+
+for (const runtime of [sprites, fly]) {
+  test(`The repository-free playground is available on ${runtime.runtime}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await installSettingsFixture(page);
+    await runtimeFixture(page, runtime);
+    await page.route('**/api/config/agents', route => route.fulfill({ json: { agents: [agent] } }));
+    await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+    await page.route('**/api/agents/codex/health**', route => route.fulfill({ json: {
+      agentId: agent.id, status: 'ready', model: agent.defaultModel,
+    } }));
+    await page.goto('/ai-agents');
+    await expect(page.getByText(`${runtimeLabel(runtime.runtime)} Beta`, { exact: true })).toBeVisible();
+    await expect(page.getByText('Ready', { exact: true })).toBeVisible();
+
+    const playground = page.getByTestId('ai-agents-playground-panel').filter({ visible: true });
+    await playground.getByPlaceholder('Type a message to test...').fill('Explain how caching reduces latency.');
+    await expect(playground.getByText(/Unavailable on/)).toHaveCount(0);
+    await expect(playground.getByRole('button', { name: 'Send message' })).toBeEnabled();
+    if (process.env.PROPR_CAPTURE_PREVIEWS) {
+      await mkdir('../.propr/previews', { recursive: true });
+      await page.getByTestId('ai-agents-panel-group').screenshot({
+        animations: 'disabled', path: `../.propr/previews/playground-${runtime.runtime}.png`,
+      });
+    }
+  });
 }
 
 test('Fly beta notice is dismissible on the Dashboard and always visible in Settings', async ({ page }) => {

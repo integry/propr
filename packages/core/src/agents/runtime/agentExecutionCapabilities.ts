@@ -13,7 +13,7 @@ import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersio
 export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.ProcessEnv = process.env): AgentExecutionRuntimeCapability {
     const runtime = getAgentRuntime({ runtime: kind });
     const capabilities = runtime.capabilities;
-    const workspaceTransports = runtimeWorkspaceTransports(capabilities);
+    const workspaceTransports: AgentExecutionRuntimeCapability['workspaceTransports'] = runtimeWorkspaceTransports(capabilities);
     const bindMounts = capabilities.supportsBindMounts;
     const enforcement = capabilities.restrictedNetworkEnforcement?.method;
     const restrictedNetwork = restrictedNetworkRefusal(runtime) ? 'refused'
@@ -25,7 +25,7 @@ export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.
         runtime: kind,
         bindMounts,
         goals: !nativeGoalRuntimeRefusal(kind, environment),
-        playgroundWithoutRepository: bindMounts && workspaceTransports.includes('bind'),
+        playgroundWithoutRepository: workspaceTransports.includes('bind') || workspaceTransports.includes('none'),
         restrictedNetwork,
         runtimePackages: !runtimePackagesRefusal(runtime, ['runtime package']),
         mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,

@@ -10190,6 +10190,7 @@ components:
                   enum:
                     - bind
                     - clone
+                    - none
               extensions:
                 type: object
                 properties:
