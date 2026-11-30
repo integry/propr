@@ -38,6 +38,12 @@ export const flyLoginSupported = (type: AgentType): boolean => isRemoteAgentType
 // Operator catalog executables are not part of the Fly image contract: those servers stay refused (explicit) or dropped (auto-applied).
 const FLY_EXTENSION_CAPABILITIES = Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false });
 
+const LIVE_MACHINE_STATES = new Set([
+    'pending', 'creating', 'created', 'starting', 'started', 'stopping', 'restarting', 'migrating',
+    'suspending', 'suspended', 'replacing', 'updating', 'destroying',
+]);
+const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
+
 export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'fly-machines';
     // Skill bundles travel as Machine files and URL MCP servers through the extension gateway.
@@ -67,18 +73,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         if (!Array.isArray(machines)) return 'unavailable';
         let liveness: AgentRunLiveness = 'not_found';
         for (const machine of machines) {
-            switch (machine.state) {
-                case 'pending': case 'creating': case 'created': case 'starting': case 'started': case 'stopping':
-                case 'restarting': case 'migrating':
-                case 'suspending': case 'suspended': case 'replacing': case 'updating': case 'destroying':
-                    return 'running';
-                case 'stopped': case 'archived': case 'failed': case 'launch_failed':
-                    if (liveness === 'not_found') liveness = 'stopped';
-                    break;
-                case 'destroyed':
-                    break;
-                default:
-                    liveness = 'unavailable';
+            const state = machine.state ?? '';
+            if (LIVE_MACHINE_STATES.has(state)) return 'running';
+            if (STOPPED_MACHINE_STATES.has(state)) {
+                if (liveness === 'not_found') liveness = 'stopped';
+            } else if (state !== 'destroyed') {
+                liveness = 'unavailable';
             }
         }
         return liveness;

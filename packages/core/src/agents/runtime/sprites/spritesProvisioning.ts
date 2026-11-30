@@ -5,7 +5,7 @@ import { SpriteInventory, spriteGone } from './spritesInventory.js';
 import path from 'node:path';
 import logger from '../../../utils/logger.js';
 import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
-import { projectRoot, readSpritesCliPins } from './spritesCliPins.js';
+import { projectRoot, readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
 import {
@@ -18,8 +18,7 @@ import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIn
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 
-export { startupStep, SpritePoolCapacityError, type Slot };
-export { readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
+export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
 
 export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
 
