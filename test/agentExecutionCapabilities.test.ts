@@ -37,7 +37,9 @@ for (const runtime of ['docker', 'sprites', 'fly-machines']) {
     assert.equal(summary.mcpReachableUrl, runtimeSupportsMcpReachableUrl(capabilities));
     assert.equal(summary.mcpReverseForward, capabilities.supportsMcpReverseForward === true);
     assert.equal(summary.reattach, capabilities.reattach);
-    assert.equal(summary.playgroundWithoutRepository, summary.workspaceTransports.includes('bind'));
+    const supportsScratch = summary.workspaceTransports.includes('none');
+    const supportsBind = summary.bindMounts && summary.workspaceTransports.includes('bind');
+    assert.equal(summary.playgroundWithoutRepository, supportsScratch || supportsBind);
     if (summary.goals) assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime }, {}));
     else assert.throws(() => assertNativeGoalRuntime({ runtime }, {}), /support only/);
     for (const extensionClass of EXTENSION_CLASSES) {

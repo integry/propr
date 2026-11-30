@@ -25,7 +25,7 @@ export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.
         runtime: kind,
         bindMounts,
         goals: !nativeGoalRuntimeRefusal(kind, environment),
-        playgroundWithoutRepository: workspaceTransports.includes('bind') || workspaceTransports.includes('none'),
+        playgroundWithoutRepository: (bindMounts && workspaceTransports.includes('bind')) || workspaceTransports.includes('none'),
         restrictedNetwork,
         runtimePackages: !runtimePackagesRefusal(runtime, ['runtime package']),
         mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,
