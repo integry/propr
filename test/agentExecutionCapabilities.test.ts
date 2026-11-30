@@ -61,3 +61,19 @@ test('the instance workspace transport override also applies to goal availabilit
   assert.equal(describeAgentExecutionRuntime('docker', environment).goals, false);
   assert.throws(() => assertNativeGoalRuntime({ runtime: 'docker' }, environment), /bind.*workspace transport/);
 });
+
+test('MCP setup guidance follows the effective transport for Sprites and Fly Machines', () => {
+  const publicApi = { API_PUBLIC_URL: 'https://propr.example.com' };
+  const forwardOff = { PROPR_SPRITES_MCP_FORWARD: '0' };
+  const spriteGuidance = (environment: NodeJS.ProcessEnv) => describeAgentExecutionRuntime('sprites', environment).mcpUnavailable;
+  assert.equal(spriteGuidance({ FLY_APP_NAME: 'propr', ...publicApi }), undefined);
+  assert.equal(spriteGuidance({}), undefined);
+  assert.match(spriteGuidance(forwardOff) ?? '', /Set PROPR_SPRITES_MCP_FORWARD=1.*PROPR_SPRITES_MCP_URL/);
+  assert.equal(spriteGuidance({ ...publicApi, ...forwardOff }), undefined);
+  assert.match(spriteGuidance({ ...publicApi, ...forwardOff, PROPR_SPRITES_MCP_TRANSPORT: 'forward' }) ?? '', /Set PROPR_SPRITES_MCP_FORWARD=1/);
+
+  const flyGuidance = (environment: NodeJS.ProcessEnv) => describeAgentExecutionRuntime('fly-machines', environment).mcpUnavailable;
+  assert.match(flyGuidance({}) ?? '', /Set PROPR_FLY_MCP_URL/);
+  assert.equal(flyGuidance(publicApi), undefined);
+  assert.equal(flyGuidance({ FLY_APP_NAME: 'propr', FLY_PRIVATE_IP: 'fdaa::1' }), undefined);
+});

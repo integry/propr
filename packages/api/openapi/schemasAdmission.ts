@@ -135,6 +135,7 @@ const ExecutionRuntimeCapability = z.object({
   mcpPrivateNetwork: z.boolean(),
   mcpReachableUrl: z.boolean(),
   mcpReverseForward: z.boolean(),
+  mcpUnavailable: z.string().optional().describe('Configuration guidance when agent runs cannot reach ProPR MCP.'),
   reattach: z.boolean(),
   workspaceTransports: z.array(z.enum(['bind', 'clone', 'none'])),
   extensions: z.object({

@@ -3,15 +3,38 @@ import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
 import type { AgentConfig } from '../types.js';
+import { planAgentRunMcpTransport } from './agentRunMcpTransport.js';
 import { runtimeExtensionCapabilities } from './extensionCapabilities.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { getAgentRuntime, nativeGoalRuntimeRefusal, registeredAgentRuntimes, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
 import { REMOTE_AGENT_TYPES } from './remoteRunMounts.js';
 import { AGENT_RUNTIME_ENV, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName } from './runtimeSelection.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersion } from './sprites/spritesCliVersions.js';
+import { spritesMcpForwardEnabled, spritesMcpForwardTarget, spritesMcpTransportPreference } from './sprites/spritesMcpForwardConfig.js';
+
+function agentRunMcpSetup(runtime: ReturnType<typeof getAgentRuntime>, environment: NodeJS.ProcessEnv): string | undefined {
+    if (planAgentRunMcpTransport(runtime, environment).transport !== 'unavailable') return undefined;
+    if (runtime.kind === FLY_MACHINES_AGENT_RUNTIME) {
+        return 'Set PROPR_FLY_MCP_URL to an MCP URL the Machines can reach.';
+    }
+    if (runtime.kind !== SPRITES_AGENT_RUNTIME) return 'Configure an MCP URL the runtime can reach.';
+
+    const preference = spritesMcpTransportPreference(environment);
+    if (typeof preference !== 'string') return 'Set PROPR_SPRITES_MCP_TRANSPORT=auto.';
+    const forward = spritesMcpForwardEnabled(environment);
+    if (typeof forward !== 'boolean' || (!forward && preference === 'forward')) {
+        return 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access.';
+    }
+    const publicUrl = 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+    if (!forward) return 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access, or set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+    if (preference === 'forward') return 'Set PROPR_INTERNAL_API_URL to the worker’s internal HTTP API URL.';
+    return 'reason' in spritesMcpForwardTarget(environment)
+        ? `${publicUrl} For automatic access, set PROPR_INTERNAL_API_URL to the worker’s internal HTTP API URL.`
+        : publicUrl;
+}
 
 export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.ProcessEnv = process.env): AgentExecutionRuntimeCapability {
-    const runtime = getAgentRuntime({ runtime: kind });
+    const runtime = getAgentRuntime({ runtime: kind }, environment);
     const capabilities = runtime.capabilities;
     const workspaceTransports: AgentExecutionRuntimeCapability['workspaceTransports'] = runtimeWorkspaceTransports(capabilities);
     const bindMounts = capabilities.supportsBindMounts;
@@ -31,6 +54,7 @@ export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.
         mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,
         mcpReachableUrl: runtimeSupportsMcpReachableUrl(capabilities),
         mcpReverseForward: capabilities.supportsMcpReverseForward === true,
+        mcpUnavailable: agentRunMcpSetup(runtime, environment),
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
