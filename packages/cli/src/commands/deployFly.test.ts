@@ -4,6 +4,9 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   collectFlySecrets,
@@ -12,12 +15,14 @@ import {
   parseIdleShutdownAfter,
   prepareFlyDeploy,
   resolveFlyDeployPlan,
+  runDeployFly,
   type DeployFlyOptions,
 } from "./deployFly.js";
 import {
   buildAppEnv,
   buildMachineConfig,
   FLY_GH_PRIVATE_KEY_SECRET,
+  FLY_HOSTED_RELAY_URL_SECRET,
   FLY_MACHINE_STOP_TOKEN_SECRET,
   renderFlyMachineConfigJson,
   renderFlyToml,
@@ -25,6 +30,101 @@ import {
 } from "./deploy/flyMachineConfig.js";
 
 const IMAGES = { app: "propr/app:0.9.3", redis: "redis:7-alpine", cloudflared: "cloudflare/cloudflared:2024.12.2" };
+
+test("dry run uses existing Fly secret names for device sign-in and app container mappings", async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-dry-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => dir);
+  const envFile = join(dir, ".env");
+  writeFileSync(envFile, "PROPR_ADMIN_USERS=octocat\nPROPR_GH_DEVICE_CLIENT_ID=device-client\nSYSTEM_TASK_SECRET=\n");
+  const options = { app: "my-propr", backend: "api", token: "test-token", envFile, out: join(dir, "out"), spritesToken: "", dryRun: true };
+  const names = ["PROPR_GH_RELAY_TOKEN", "PROPR_GH_RELAY_URL", "PROPR_SPRITES_TOKEN", "SESSION_SECRET", "SYSTEM_TASK_SECRET"];
+  const requests: string[] = [];
+  let authorized = true;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    requests.push(`${init.method} ${path}`);
+    if (!authorized) return new Response(null, { status: 401 });
+    return path.endsWith("/secrets") ? Response.json({ secrets: names.map((name) => ({ name })) }) : Response.json({});
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+
+  await runDeployFly(options);
+
+  assert.deepEqual(requests, ["GET /v1/apps/my-propr", "GET /v1/apps/my-propr/secrets"]);
+  const output = lines.join("\n");
+  assert.match(output, /GitHub event intake: routing_websocket \(relay token\)/);
+  assert.match(output, /Secrets that would be set: GITHUB_EVENT_INTAKE_MODE, PROPR_ADMIN_USERS, PROPR_DEMO_MODE, PROPR_GH_DEVICE_CLIENT_ID$/m);
+  assert.doesNotMatch(output, /enrolls a GitHub relay token|For Sprites agent runs|could not be checked/);
+  const machine = JSON.parse(readFileSync(join(options.out, "propr-machine.json"), "utf8"));
+  const app = machine.containers.find((container: JsonObject) => container.name === "app");
+  assert.deepEqual(app.secrets.map(({ name }: { name: string }) => name).sort(), [
+    ...names, "GITHUB_EVENT_INTAKE_MODE", "PROPR_ADMIN_USERS", "PROPR_DEMO_MODE", "PROPR_GH_DEVICE_CLIENT_ID",
+  ].sort());
+  const redis = machine.containers.find((container: JsonObject) => container.name === "redis");
+  assert.equal(redis.secrets, undefined);
+
+  authorized = false;
+  lines.length = 0;
+  await assert.rejects(runDeployFly({ ...options, relay: false }), /would serve a UI nobody can sign in to/);
+  assert.match(lines.join("\n"), /existing Fly secret names could not be checked/);
+});
+
+test("dry run maps a retained hosted relay URL without a local device client ID", async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-hosted-dry-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => dir);
+  const envFile = join(dir, ".env");
+  writeFileSync(envFile, "PROPR_ADMIN_USERS=octocat\n");
+  const options = { app: "my-propr", backend: "api", token: "test-token", envFile, out: dir, dryRun: true };
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    return new URL(url).pathname.endsWith("/secrets")
+      ? Response.json({ secrets: ["PROPR_GH_RELAY_TOKEN", FLY_HOSTED_RELAY_URL_SECRET, "SPRITES_TOKEN"].map((name) => ({ name })) })
+      : Response.json({});
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+
+  await runDeployFly(options);
+
+  assert.match(lines.join("\n"), /Sign-in: +GitHub device sign-in/);
+  const machine = JSON.parse(readFileSync(join(dir, "propr-machine.json"), "utf8"));
+  const app = machine.containers.find((container: JsonObject) => container.name === "app");
+  assert.deepEqual(
+    app.secrets.find(({ env_var }: { env_var: string }) => env_var === "PROPR_GH_RELAY_URL"),
+    { name: FLY_HOSTED_RELAY_URL_SECRET, env_var: "PROPR_GH_RELAY_URL" },
+  );
+  assert.deepEqual(
+    app.secrets.find(({ env_var }: { env_var: string }) => env_var === "SPRITES_TOKEN"),
+    { name: "SPRITES_TOKEN", env_var: "SPRITES_TOKEN" },
+  );
+});
+
+test("dry run refuses device sign-in when an operator relay URL and own App are retained", async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-app-dry-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => dir);
+  const envFile = join(dir, ".env");
+  writeFileSync(envFile, "PROPR_ADMIN_USERS=octocat\nPROPR_GH_DEVICE_CLIENT_ID=Iv23custom\n");
+  const names = ["PROPR_GH_RELAY_TOKEN", "PROPR_GH_RELAY_URL", "GH_AUTH_MODE", "GH_APP_ID", "GH_INSTALLATION_ID", FLY_GH_PRIVATE_KEY_SECRET];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    return new URL(url).pathname.endsWith("/secrets")
+      ? Response.json({ secrets: names.map((name) => ({ name })) })
+      : Response.json({});
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+
+  await assert.rejects(
+    runDeployFly({ app: "my-propr", backend: "api", token: "test-token", envFile, out: dir, dryRun: true }),
+    /GH_INSTALLATION_ID may belong to your own GitHub App/,
+  );
+  assert.doesNotMatch(lines.join("\n"), /Sign-in:/);
+  assert.throws(() => readFileSync(join(dir, "propr-machine.json")), { code: "ENOENT" });
+});
 
 test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents, always on", () => {
   const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
@@ -193,15 +293,14 @@ test("a base64 GitHub App key already in the stack .env wires the key file witho
   assert.equal(bare.githubAppKey, false);
 });
 
-test("without a tunnel flag the local tunnel token is not copied and a missing Sprites token is noted", () => {
+test("without a tunnel flag the local tunnel token is not copied", () => {
   const saved = process.env.SPRITES_TOKEN;
   delete process.env.SPRITES_TOKEN;
   try {
     const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
-    const { secrets, notes } = collectFlySecrets(plan, { app: "my-propr" }, { PROPR_UI_TUNNEL_TOKEN: "local", TUNNEL_TOKEN: "x" });
+    const { secrets } = collectFlySecrets(plan, { app: "my-propr" }, { PROPR_UI_TUNNEL_TOKEN: "local", TUNNEL_TOKEN: "x" });
     assert.deepEqual(secrets, {});
     assert.equal(plan.tunnel, undefined);
-    assert.ok(notes.some((n) => n.includes("No Sprites token")));
   } finally {
     if (saved !== undefined) process.env.SPRITES_TOKEN = saved;
   }

@@ -133,7 +133,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         if (extensionRefusal) throw extensionRefusal;
         assertNativeLogAdmission(options.diagnostics);
         const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
-        if (!token) throw new Error('Set PROPR_SPRITES_TOKEN on the worker to run agents on Sprites');
+        if (!token) throw new Error('Set SPRITES_TOKEN or PROPR_SPRITES_TOKEN in the worker environment to run agents on Sprites. On Fly, the variable must reach the ProPR app container. Rerun propr deploy fly after adding it as an app secret.');
         // Named networks, private MCP endpoints and malformed policies stay refused.
         // URL MCP servers go through the extension gateway: a restricted Sprite allows its host too.
         const networkPolicy = spriteNetworkPolicy(spec, extension?.gatewayUrl ? [extension.gatewayUrl] : []);

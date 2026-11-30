@@ -26,13 +26,15 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
-import { planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
+import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
 import { flyDeployEnablesMcp, generateFlySecrets } from "./deploy/flyGeneratedSecrets.js";
 import { describeFlyBrowserAuth, flyOAuthCallbackUrl, flyWantsDeviceSignIn, planFlyBrowserAuth, type FlyBrowserAuth } from "./deploy/flyBrowserAuth.js";
 import {
   createFlyctlTarget,
   createMachinesApiTarget,
+  flyRuntimeCredentialNote,
+  readExistingFlySecretNames,
   runFlyDeploy,
   writeFlyFiles,
   type FlyDeployResult,
@@ -44,6 +46,7 @@ import {
   FLY_GH_PRIVATE_KEY_SECRET,
   FLY_MACHINE_STOP_TOKEN_SECRET,
   flyPublicUrl,
+  flyRelayUrlSecrets,
   selectEnvFileSecrets,
   validateFlyAppName,
   validateFlyVolumeName,
@@ -213,17 +216,11 @@ export function collectFlySecrets(
 
   const spritesToken = options.spritesToken ?? process.env.SPRITES_TOKEN;
   if (spritesToken) secrets.SPRITES_TOKEN = spritesToken;
-  else if (plan.agentRuntime === "sprites" && !secrets.SPRITES_TOKEN) {
-    notes.push("No Sprites token: agent runs fail until you set one (`fly secrets set SPRITES_TOKEN=... --app " + plan.app + "`, or rerun with --sprites-token).");
-  }
   if (options.machineStopToken) {
     if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token is only used with --idle-shutdown");
     secrets[FLY_MACHINE_STOP_TOKEN_SECRET] = options.machineStopToken.trim();
   }
   if (options.agentFlyToken) secrets.PROPR_FLY_API_TOKEN = options.agentFlyToken;
-  else if (plan.agentRuntime === "fly-machines" && !secrets.PROPR_FLY_API_TOKEN && !secrets.FLY_API_TOKEN) {
-    notes.push("No agent Fly token: create a deploy token for the agent app and pass --agent-fly-token.");
-  }
   return { secrets, notes };
 }
 
@@ -288,10 +285,11 @@ export interface PreparedFlyDeploy extends CollectedSecrets {
   plan: FlyDeployPlan;
   relayPlan: ReturnType<typeof planFlyRelay>;
   browserAuth: FlyBrowserAuth;
+  existingSecretNames?: ReadonlySet<string>;
 }
 
 /**
- * Everything the deploy decides before contacting Fly, dry run or not. Validates the
+ * Everything the deploy decides before enrollment or provisioning. Validates the
  * runtime, administrator, relay and sign-in configuration before provisioning.
  */
 export function prepareFlyDeploy(
@@ -300,6 +298,7 @@ export function prepareFlyDeploy(
   envFileValues: Record<string, string>,
   githubToken: string | undefined,
   readFile?: (path: string) => string,
+  existingSecretNames?: ReadonlySet<string>,
 ): PreparedFlyDeploy {
   for (const repo of options.repo ?? []) {
     if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo)) throw new Error(`Invalid --repo "${repo}"; expected owner/repo.`);
@@ -316,8 +315,9 @@ export function prepareFlyDeploy(
     connect: Boolean(plan.tunnel),
     deviceSignIn: flyWantsDeviceSignIn(plan, secrets),
     githubToken,
+    existingSecretNames,
   });
-  const browserAuth = planFlyBrowserAuth(plan, secrets, relayPlan);
+  const browserAuth = planFlyBrowserAuth(plan, secrets, relayPlan, existingSecretNames);
   if (browserAuth === "github") {
     notes.push(`Browser sign-in uses the stack's GitHub OAuth client; its callback URL must be ${flyOAuthCallbackUrl(plan)}.`);
   }
@@ -329,24 +329,39 @@ export function prepareFlyDeploy(
   // while this run reports GitHub or Connect sign-in, so switch it off explicitly.
   if (browserAuth !== "demo" && !secrets.PROPR_DEMO_MODE) secrets.PROPR_DEMO_MODE = "false";
   plan.mcp = flyDeployEnablesMcp(secrets, browserAuth);
-  return { plan, secrets, notes, relayPlan, browserAuth };
+  return { plan, secrets, notes, relayPlan, browserAuth, existingSecretNames };
 }
 
 /**
  * The secrets a dry run reports, and the intake it selects: the relay auth
- * mode and URL a real run adds (no enrollment, so no network call), then the
- * intake check on the result, as a real run sequences them. Fly is not asked
- * for the secrets an earlier deploy left, so only this run's count. An
- * enrollment's token is unknown here, so its intake is not checked.
+ * mode and URL a real run adds, then the intake check on the result. Existing
+ * secrets count by name only. An enrollment's token is unknown here, so its
+ * intake is not checked.
  */
 export function planFlyDryRunSecrets(
-  prepared: Pick<PreparedFlyDeploy, "secrets" | "relayPlan">,
+  prepared: Pick<PreparedFlyDeploy, "secrets" | "relayPlan" | "existingSecretNames">,
   generatedSecrets: Record<string, string>,
 ): { secrets: Record<string, string>; intake?: ReturnType<typeof selectFlyIntakeMode> } {
   const relay = plannedFlyRelaySecrets(prepared.relayPlan, prepared.secrets);
-  const secrets = { ...prepared.secrets, ...relay };
-  const intake = relay ? selectFlyIntakeMode(secrets, new Set()) : undefined;
-  return { secrets: { ...secrets, ...intake?.secrets, ...generatedSecrets }, intake };
+  const existing = prepared.existingSecretNames ?? new Set<string>();
+  let secrets = { ...prepared.secrets, ...relay };
+  if (relay?.PROPR_GH_RELAY_URL && !("PROPR_GH_RELAY_URL" in prepared.secrets)) {
+    secrets = flyRelayUrlSecrets(secrets, existing);
+  }
+  const intake = relay ? selectFlyIntakeMode(secrets, existing) : undefined;
+  Object.assign(secrets, intake?.secrets);
+  for (const [name, value] of Object.entries(generatedSecrets)) {
+    if (!existing.has(name) && !(name in secrets)) secrets[name] = value;
+  }
+  return { secrets, intake };
+}
+
+async function readFlyDryRunSecretNames(options: DeployFlyOptions, outDir: string): Promise<ReadonlySet<string> | undefined> {
+  try {
+    return (await readExistingFlySecretNames(selectTarget(options, outDir), options.app)) ?? new Set();
+  } catch {
+    console.log("Dry run: existing Fly secret names could not be checked. Using local configuration only.");
+  }
 }
 
 export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
@@ -356,27 +371,34 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
   const envFile = readEnvFile(options, rootDir);
   if (envFile.path) console.log(`Reading secrets from ${envFile.path}.`);
   const githubToken = process.env.GH_TOKEN || configManager.getGithubToken();
-  // Fails before any Fly call when the Machine could not work (see prepareFlyDeploy).
+  const outDir = resolve(options.out ?? "propr-fly");
+  const target = options.dryRun ? undefined : selectTarget(options, outDir);
+  const existingSecretNames = target
+    ? await readExistingFlySecretNames(target, options.app)
+    : await readFlyDryRunSecretNames(options, outDir);
   const prepared = prepareFlyDeploy(options, manifest.images, {
     PROPR_ADMIN_USERS: process.env.PROPR_ADMIN_USERS ?? "",
     // Uploaded instead of a generated one; the stack .env still wins.
     SYSTEM_TASK_SECRET: process.env.SYSTEM_TASK_SECRET ?? "",
     ...envFile.values,
-  }, githubToken);
+  }, githubToken, undefined, existingSecretNames);
   const { plan, notes, relayPlan, browserAuth } = prepared;
   console.log(`${FLY_BETA_MESSAGE}
 Fly setup: ${FLY_SETUP_DOCS}
 Runtime capabilities: ${RUNTIME_CAPABILITY_DOCS}
 Feedback: ${FLY_BETA_FEEDBACK}`);
-  const outDir = resolve(options.out ?? "propr-fly");
   const generatedSecrets = generateFlySecrets(plan);
 
-  if (options.dryRun) {
+  if (!target) {
     const { secrets: dryRunSecrets, intake } = planFlyDryRunSecrets(prepared, generatedSecrets);
     // A real run creates the Machine's stop token unless one is given or already set.
-    if (plan.idleShutdownAfter && !dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET]) dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] = "(created on deploy)";
-    const files = writeFlyFiles({ ...plan, secretNames: Object.keys(dryRunSecrets) }, outDir);
-    console.log(`Dry run: wrote ${files.flyToml} and ${files.machineConfig}; nothing was sent to Fly.`);
+    if (plan.idleShutdownAfter && !dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] && !existingSecretNames?.has(FLY_MACHINE_STOP_TOKEN_SECRET)) {
+      dryRunSecrets[FLY_MACHINE_STOP_TOKEN_SECRET] = "(created on deploy)";
+    }
+    const secretNames = new Set([...(existingSecretNames ?? []), ...Object.keys(dryRunSecrets)]);
+    const githubAppKey = plan.githubAppKey || secretNames.has(FLY_GH_PRIVATE_KEY_SECRET);
+    const files = writeFlyFiles({ ...plan, githubAppKey, secretNames: [...secretNames].sort() }, outDir);
+    console.log(`Dry run: wrote ${files.flyToml} and ${files.machineConfig}; no changes made on Fly.`);
     console.log(`Secrets that would be set: ${Object.keys(dryRunSecrets).sort().join(", ") || "(none)"}`);
     if (intake) console.log(intake.summary);
     if (relayPlan.kind === "enroll") console.log("Note: a real run enrolls a GitHub relay token for this Machine.");
@@ -384,12 +406,13 @@ Feedback: ${FLY_BETA_FEEDBACK}`);
       console.log(`Note: the Fly Free plan caps volumes at ${FLY_FREE_PLAN_MAX_VOLUME_GB} GB; a real run checks org ${plan.org}'s plan and stops before creating anything if this ${plan.volumeSizeGb} GB volume does not fit.`);
     }
     for (const note of notes) console.log(`Note: ${note}`);
+    const credentialNote = flyRuntimeCredentialNote(plan, secretNames);
+    if (credentialNote) console.log(`Note: ${existingSecretNames ? "" : "If the app has no runtime token yet, follow these steps. "}${credentialNote}`);
     if (options.repo?.length) console.log(`Repositories to add after first boot: ${options.repo.join(", ")}`);
     printSummary(plan, browserAuth);
     return;
   }
 
-  const target = selectTarget(options, outDir);
   const context = { githubToken, label: `fly:${plan.app}@${hostname()}`, generatedSecrets };
   const result = await deployPreparedFly(prepared, options, target, context, (line) => console.log(line));
   for (const note of notes) console.log(`Note: ${note}`);
@@ -433,20 +456,28 @@ export async function deployPreparedFly(
   log: (line: string) => void = () => {},
   relayDeps?: FlyRelayDeps,
 ): Promise<FlyDeployResult> {
-  const { plan } = prepared;
+  const { plan, existingSecretNames } = prepared;
   const secrets = { ...prepared.secrets };
   const relayContext = {
     connect: Boolean(plan.tunnel),
     deviceSignIn: prepared.browserAuth === "device",
     githubToken: context.githubToken,
     label: context.label,
+    existingSecretNames,
   };
   const relay = await resolveFlyRelaySecrets(options, secrets, relayContext, relayDeps);
   if (relay) {
     Object.assign(secrets, relay.secrets);
-    if (relay.enrolledInstallationId) log(`Enrolled a GitHub relay token for installation ${relay.enrolledInstallationId}.`);
+    if (relay.enrollment) log(`Enrolled GitHub relay token ${relay.enrollment.tokenId} for installation ${relay.enrollment.installationId}.`);
   }
-  return runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets }, target, log);
+  const relaySuppliedUrl = Boolean(relay?.secrets.PROPR_GH_RELAY_URL) && !("PROPR_GH_RELAY_URL" in prepared.secrets);
+  const result = await runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets, existingSecretNames, relaySuppliedUrl }, target, log);
+  if (relay?.enrollment && existingSecretNames?.has("PROPR_GH_RELAY_TOKEN")
+    && (options.relay === true || hasFlyRelay(existingSecretNames))) {
+    log(`After verifying sign-in, revoke the previous relay token for ${plan.app}. Deploy enrollments for this app have labels starting with "fly:${plan.app}@". Keep the new token ${relay.enrollment.tokenId}.`);
+    log("Find the previous token ID with `propr relay list --url <previous-relay-url> --installation <previous-installation-id>`, then pass the ID and the same options to `propr relay revoke`.");
+  }
+  return result;
 }
 
 export function createDeployCommand(): Command {
