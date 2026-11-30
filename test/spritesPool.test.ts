@@ -669,7 +669,7 @@ test('capacity deadline uses configured minutes and never sends a create', async
     await pool.close();
 });
 
-test('a Redis reset holds every slot and reports the recovery deadline when checkout times out', async t => {
+test('a Redis reset holds every slot and checkout fails if the fence persists after the wait', async t => {
     const { start, provider, redis } = fixture();
     const inventory = await start({ PROPR_SPRITES_MAX: '2', PROPR_SPRITES_QUEUE_TIMEOUT: '1' });
     await inventory.sweep();
@@ -683,14 +683,14 @@ test('a Redis reset holds every slot and reports the recovery deadline when chec
     const messages: string[] = [];
     await assert.rejects(pool.acquire(new AbortController().signal, { onWaiting(message) {
         messages.push(message);
-        t.mock.timers.tick(60_001);
-        performanceNow += 60_001;
-    } }), { message: 'ProPR is waiting up to 111 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.' });
+        // Simulate the local recovery wait elapsing while Redis still reports the same fence.
+        performanceNow += 171_000;
+    } }), { message: 'Sprite capacity is still recovering from a Redis reset. Try again shortly.' });
     assert.deepEqual(messages, [
-        'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.',
+        'Waiting for Sprite capacity (up to 171 s)…',
     ]);
     assert.deepEqual(provider.created, []);
-    t.mock.timers.tick(111_000);
+    t.mock.timers.tick(171_000);
     const slot = await pool.acquire(new AbortController().signal);
     assert.equal(provider.created.length, 1);
     await pool.discard(slot.sprite);

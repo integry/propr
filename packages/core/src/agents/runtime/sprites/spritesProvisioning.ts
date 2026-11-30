@@ -211,27 +211,44 @@ export class SpritePool {
         const inventory = this.inventory;
         const minutes = inventory?.queueMinutes ?? 10;
         const queue = queueWindow(minutes, maxQueueMs);
-        const deadline = performance.now() + queue.ms;
+        let deadline = performance.now() + queue.ms;
+        let recoveryDeadline: number | undefined;
         const waiting = createSpriteQueueWait(observer);
-        const queueError = () => waiting.recoveryError()
-            ?? new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
-        const reserveForRun = async (name: string) => {
+        const queueError = () => new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
+        const recoveryError = () => new Error('Sprite capacity is still recovering from a Redis reset. Try again shortly.');
+        const reserve = async (name: string, recovering = false) => {
             if (!inventory) return true;
             const reserving = inventory.reserve(name);
             const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
             const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
-            let reserved: Awaited<typeof reserving>;
-            try { reserved = await startupStep(admissionSignal, () => reserving); }
+            try { return await startupStep(admissionSignal, () => reserving); }
             catch (error) {
                 if (!admissionSignal.aborted) throw error;
                 void reserving.then(ok => ok === true ? inventory.finish(name, 'gone') : undefined).catch(() => {});
                 signal.throwIfAborted();
-                throw queueError();
+                throw recovering ? recoveryError() : queueError();
+            }
+        };
+        const reserveForRun = async (name: string) => {
+            let reserved = await reserve(name);
+            if (typeof reserved === 'object') {
+                const started = performance.now();
+                // Pause the capacity budget during recovery and use its remaining time for the final reservation check.
+                // Keep the first fence as the bound even if Redis reports a new deadline while we wait.
+                recoveryDeadline ??= started + Math.max(0, reserved.retryAt - Date.now());
+                const budget = Math.max(0, recoveryDeadline - started);
+                deadline += budget;
+                do {
+                    await waiting.wait('recovery', recoveryDeadline, signal);
+                    const checkingAt = performance.now();
+                    reserved = await reserve(name, true);
+                    if (typeof reserved === 'object' && checkingAt >= recoveryDeadline) throw recoveryError();
+                } while (typeof reserved === 'object');
+                deadline -= Math.max(0, budget - (performance.now() - started));
             }
             if (reserved === true) return true;
-            const retryAt = reserved && reserved.retryAt;
-            if (!retryAt && await this.evictForCap(key)) return false;
-            await waiting.wait(retryAt, deadline, signal);
+            if (await this.evictForCap(key)) return false;
+            await waiting.wait('capacity', deadline, signal);
             return false;
         };
 

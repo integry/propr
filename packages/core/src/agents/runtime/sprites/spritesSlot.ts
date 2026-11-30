@@ -4,32 +4,25 @@ import { packageServersDigest, type RemotePackageInstall } from '../../../extens
 import { calculateDelay } from '../../../utils/retryHandler.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 
-export type SpriteQueueObserver = (() => void) | { onWaiting(message: string): void };
-
-function recoveryWaitMessage(retryAt: number) {
-    const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-    const time = new Date(retryAt).toISOString().slice(11, 19);
-    return `ProPR is waiting up to ${seconds} s for Sprite creates that may still be in flight after its Redis state was reset. Try again after ${time} UTC.`;
-}
+export type SpriteQueueObserver = (() => void) | { onWaiting(message: string, reason: 'capacity' | 'recovery'): void };
 
 export function createSpriteQueueWait(observer?: SpriteQueueObserver) {
     const started = Date.now();
     let attempt = 0;
-    let lastWait: number | false | undefined;
+    let lastWait: 'capacity' | 'recovery' | undefined;
     return {
-        wait(retryAt: number | false, deadline: number, signal: AbortSignal) {
-            if (lastWait !== retryAt) {
-                lastWait = retryAt;
-                if (typeof observer !== 'function') observer?.onWaiting(retryAt ? recoveryWaitMessage(retryAt) : 'Waiting for a Sprite');
-                else if (!retryAt) observer();
+        wait(reason: 'capacity' | 'recovery', deadline: number, signal: AbortSignal) {
+            if (lastWait !== reason) {
+                lastWait = reason;
+                if (typeof observer !== 'function') {
+                    const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+                    observer?.onWaiting(reason === 'recovery' ? `Waiting for Sprite capacity (up to ${seconds} s)…` : 'Waiting for a Sprite', reason);
+                } else if (reason === 'capacity') observer();
             }
             const backoff = calculateDelay(attempt++, { baseDelay: 1000, maxDelay: 5000, exponentialBase: 2, jitter: true });
-            return delay(Math.min(backoff, deadline - performance.now()), undefined, { signal });
+            return delay(Math.max(0, Math.min(backoff, deadline - performance.now())), undefined, { signal });
         },
         elapsedMs: () => attempt ? Date.now() - started : 0,
-        recoveryError() {
-            if (lastWait && lastWait > Date.now()) return new Error(recoveryWaitMessage(lastWait));
-        },
     };
 }
 
