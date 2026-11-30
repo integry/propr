@@ -228,6 +228,29 @@ export class SpritePool {
         const packages = await startupStep(signal, () => this.loadPackages());
         const packagesDigest = agentRuntimePackagesDigest(packages);
         const key = spritePoolKey(packagesDigest, serversDigest);
+
+        const tryProvision = async () => {
+            // Only a new Sprite installs anything; warm and recycled ones keep their checkpoint's packages.
+            // Checked before the reservation, so a slow index download never eats into its create window.
+            await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
+            const name = (this.inventory?.prefix ?? 'propr-') + (login ? 'aux-' : '') + randomUUID();
+            if (!await queue.reserve(name)) {
+                if (login || !await this.evictForCap(key)) await queue.waitForCapacity();
+                return;
+            }
+            const queueMs = queue.elapsedMs();
+            if (signal.aborted) {
+                await this.inventory?.finish(name, 'gone'); // No create request was sent.
+                signal.throwIfAborted();
+            }
+            try {
+                return { slot: await this.claim(this.provisionForPool(name, packages, servers), signal), queueMs };
+            } catch (error) {
+                if (!login || !(error instanceof SpriteCreateCapacityError)) throw error;
+                await queue.waitForCapacity();
+            }
+        };
+
         for (;;) {
             signal.throwIfAborted();
             queue.checkDeadline();
@@ -244,25 +267,9 @@ export class SpritePool {
                 }
             }
             if (!slot) {
-                // Only a new Sprite installs anything; warm and recycled ones keep their checkpoint's packages.
-                // Checked before the reservation, so a slow index download never eats into its create window.
-                await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
-                const name = (this.inventory?.prefix ?? 'propr-') + (login ? 'aux-' : '') + randomUUID();
-                if (!await queue.reserve(name)) {
-                    if (login || !await this.evictForCap(key)) await queue.waitForCapacity();
-                    continue;
-                }
-                queueMs = queue.elapsedMs();
-                if (signal.aborted) {
-                    await this.inventory?.finish(name, 'gone'); // No create request was sent.
-                    signal.throwIfAborted();
-                }
-                try { slot = await this.claim(this.provisionForPool(name, packages, servers), signal); }
-                catch (error) {
-                    if (!login || !(error instanceof SpriteCreateCapacityError)) throw error;
-                    await queue.waitForCapacity();
-                    continue;
-                }
+                const provisioned = await tryProvision();
+                if (!provisioned) continue;
+                ({ slot, queueMs } = provisioned);
             }
             if (slotPoolKey(slot) !== key) {
                 // Not expected (stale idle and replacement Sprites are skipped above); never fail the run over it.
