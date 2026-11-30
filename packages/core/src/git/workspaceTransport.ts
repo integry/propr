@@ -70,8 +70,30 @@ export class BindWorkspaceTransport implements WorkspaceTransport {
     }
 }
 
+class ScratchWorkspaceTransport implements WorkspaceTransport {
+    readonly mode = 'none' as const;
+
+    async prepare(spec: AgentRunSpec): Promise<PreparedWorkspace> {
+        if (spec.workspace.kind !== 'scratch') {
+            throw new WorkspaceTransportError('The none workspace transport requires a scratch workspace');
+        }
+        return {
+            spec: {
+                ...spec,
+                workspace: { ...spec.workspace, mode: 'none', clone: undefined },
+                repoSetup: undefined,
+                mounts: spec.mounts.filter(mount => mount.purpose !== 'workspace' && mount.purpose !== 'git'),
+            },
+            launchEnvironment: {},
+            complete: async () => ({ applied: false, reason: 'scratch workspace' }),
+            cleanup: async handle => { await handle?.release?.(); },
+        };
+    }
+}
+
 export async function createWorkspaceTransport(mode: WorkspaceTransportMode): Promise<WorkspaceTransport> {
     if (mode === 'bind') return new BindWorkspaceTransport();
+    if (mode === 'none') return new ScratchWorkspaceTransport();
     // The clone transport brings git and GitHub auth; bind-mode launches never load them.
     const { CloneWorkspaceTransport } = await import('./workspaceCloneTransport.js');
     return new CloneWorkspaceTransport();

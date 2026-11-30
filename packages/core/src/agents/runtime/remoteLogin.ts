@@ -59,6 +59,11 @@ export const REMOTE_LOGIN_SLOT_WAIT_MS = 30_000;
 export const REMOTE_LOGIN_COLUMNS = 1000;
 export const REMOTE_LOGIN_ROWS = 40;
 
+/** Sets the size on the actual PTY before OpenCode reads it to lay out its menu. */
+export function sizeOpenCodeLoginPty(command: readonly string[]): string[] {
+    return ['/bin/sh', '-c', `stty cols ${REMOTE_LOGIN_COLUMNS} rows ${REMOTE_LOGIN_ROWS} 2>/dev/null; exec "$@"`, 'sh', ...command];
+}
+
 /** Only absolute paths under the agent home, without traversal, are read from or created on the runtime. */
 export function assertRemoteLoginPath(value: string): string {
     if (!value.startsWith(REMOTE_LOGIN_HOME + '/') || /[\0\r\n]/.test(value)

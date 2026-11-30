@@ -198,17 +198,20 @@ export class PiAgent implements Agent {
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
         logger.info({ agentAlias: this.config.alias, promptLength: prompt.length, hasContext: !!context, requestedModel: model, taskId, executionType }, 'Running lightweight analysis via Pi agent...');
 
-        let analysisWorkspace: string | undefined;
+        let temporaryWorkspace = '';
         try {
-            const workspaceFree = !readOnlyWorkspacePath && !getAgentRuntime(this.config).capabilities.supportsBindMounts;
-            if (!workspaceFree) analysisWorkspace = readOnlyWorkspacePath || this.createAnalysisWorkspace();
+            const { supportsBindMounts } = getAgentRuntime(this.config).capabilities;
+            if (!readOnlyWorkspacePath && supportsBindMounts) temporaryWorkspace = this.createAnalysisWorkspace();
+            const analysisWorkspace = readOnlyWorkspacePath || temporaryWorkspace;
             const thinkingLevel = await this.resolveThinkingLevel(reasoningLevel, effectiveModel, useConfiguredReasoningLevel);
-            const gitAccess = analysisWorkspace ? await prepareAnalysisGitAccess(options, analysisWorkspace) : { gitMountArgs: [], githubToken: '' };
+            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace, this.config);
             const invocation = this.buildRunSpec({
                 // The host daemon resolves bind mounts, so mount the host-visible path.
-                worktreePath: readOnlyWorkspacePath || (analysisWorkspace ? resolveHostBindPath(analysisWorkspace) : ''), gitMountArgs: gitAccess.gitMountArgs, modelName: effectiveModel, thinkingLevel,
+                worktreePath: temporaryWorkspace ? resolveHostBindPath(temporaryWorkspace) : analysisWorkspace, gitMountArgs: gitAccess.gitMountArgs, modelName: effectiveModel, thinkingLevel,
                 issueNumber: 0, taskId, executionType, mode: 'analysis', repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands,
-            }, gitAccess.githubToken, workspaceFree);
+            }, gitAccess.githubToken, !analysisWorkspace);
+            invocation.spec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
+            if (supportsBindMounts) invocation.spec.workspace.mode = 'bind';
             const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
                 agentAlias: this.config.alias, diagnostics: this.diagnosticContext(invocation),
                 timeout: timeoutMs ?? parseInt(process.env.PI_ANALYSIS_TIMEOUT_MS || String(DEFAULT_PI_ANALYSIS_TIMEOUT_MS), 10),
@@ -221,8 +224,8 @@ export class PiAgent implements Agent {
             logger.error({ agentAlias: this.config.alias, error: err.message, executionTimeMs }, 'Lightweight analysis failed');
             return { response: '', modelUsed: effectiveModel, executionTimeMs, success: false, error: err.message };
         } finally {
-            if (analysisWorkspace && !readOnlyWorkspacePath) {
-                try { fs.rmSync(analysisWorkspace, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+            if (temporaryWorkspace) {
+                try { fs.rmSync(temporaryWorkspace, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
             }
         }
     }

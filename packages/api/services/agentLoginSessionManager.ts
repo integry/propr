@@ -1,12 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import {
-  isManagedAgentConfigPath,
-  type AgentLoginDescriptor,
-  type AgentLoginOptions,
-  type AgentType,
-} from '@propr/shared';
+import { isManagedAgentConfigPath, type AgentLoginDescriptor, type AgentLoginOptions, type AgentType } from '@propr/shared';
 import { redactSecrets, type AgentConfig, type RemoteLoginProcess } from '@propr/core';
 import { clearPastedAuthenticationAfterLogin, pastedAuthenticationOverridesLogin } from './agentCredentialStore.js';
 import {
@@ -28,7 +23,7 @@ import {
   type RemoteLoginBackend,
   type RemoteLoginResolver,
 } from './agentLoginRemote.js';
-import { sanitizeTerminalChunk, type TerminalSanitizerState } from './agentLoginTerminal.js';
+import { AgentLoginTerminal, limitTerminalOutput, sanitizeTerminalChunk, type TerminalSanitizerState } from './agentLoginTerminal.js';
 
 export { AgentLoginInputError } from './agentLoginDocker.js';
 
@@ -77,6 +72,7 @@ interface AgentLoginSession extends AgentLoginSessionSnapshot, TerminalSanitizer
   timeout?: ReturnType<typeof setTimeout>;
   retentionTimeout?: ReturnType<typeof setTimeout>;
   cleanupStarted?: boolean;
+  terminal?: AgentLoginTerminal;
 }
 
 export type { DockerCommandResult } from './agentLoginDockerProcess.js';
@@ -250,8 +246,10 @@ export class AgentLoginSessionManager {
     if (!input || input.length > MAX_INPUT_LENGTH) {
       throw new AgentLoginInputError(`Input must contain between 1 and ${MAX_INPUT_LENGTH} characters`);
     }
-    if (remote) remote.write(input).catch(error => this.appendOutput(session, `${(error as Error).message}\n`));
-    else session.process?.stdin.write(input);
+    // OpenCode's raw-mode prompt expects the PTY Enter key (CR).
+    const terminalInput = session.agentType === 'opencode' ? input.replace(/(?<!\r)\n$/u, '\r') : input;
+    if (remote) remote.write(terminalInput).catch(error => this.appendOutput(session, `${(error as Error).message}\n`));
+    else session.process?.stdin.write(terminalInput);
     const timestamp = this.now();
     this.touch(session, timestamp);
     this.scheduleTimeout(session, timestamp);
@@ -289,8 +287,8 @@ export class AgentLoginSessionManager {
     session.process = child;
     session.status = 'running';
     this.touch(session);
-    child.stdout.on('data', chunk => this.appendOutput(session, chunk.toString()));
-    child.stderr.on('data', chunk => this.appendOutput(session, chunk.toString()));
+    child.stdout.setEncoding('utf8').on('data', chunk => this.appendOutput(session, chunk, 'pty'));
+    child.stderr.setEncoding('utf8').on('data', chunk => this.appendOutput(session, chunk));
     child.stdin.on('error', () => {
       // A provider can close stdin as it transitions to browser polling.
     });
@@ -369,11 +367,16 @@ export class AgentLoginSessionManager {
     }
   }
 
-  private appendOutput(session: AgentLoginSession, chunk: string): void {
-    const next = `${session.output}${sanitizeTerminalChunk(session, chunk)}`;
-    session.output = next.length > MAX_OUTPUT_LENGTH
-      ? `[Earlier output removed]\n${next.slice(next.length - MAX_OUTPUT_LENGTH)}`
-      : next;
+  private appendOutput(session: AgentLoginSession, chunk: string, source: 'status' | 'pty' = 'status'): void {
+    if (source === 'pty' && session.agentType === 'opencode') {
+      if (!session.terminal) {
+        session.terminal = new AgentLoginTerminal(MAX_OUTPUT_LENGTH, session.output);
+        session.output = '';
+      }
+      session.terminal.append(chunk);
+    } else {
+      session.output = limitTerminalOutput(session.output + sanitizeTerminalChunk(session, chunk), MAX_OUTPUT_LENGTH);
+    }
     this.touch(session);
   }
 
@@ -415,6 +418,7 @@ export class AgentLoginSessionManager {
     void runRemoteLoginSession({
       agent, descriptor, backend, signal: abort.signal,
       output: chunk => this.appendOutput(session, chunk),
+      processOutput: chunk => this.appendOutput(session, chunk, 'pty'),
       terminal: () => isTerminal(session.status),
       attach: remote => {
         session.remote = remote;
@@ -445,12 +449,12 @@ export class AgentLoginSessionManager {
   }
 
   private snapshot(session: AgentLoginSession): AgentLoginSessionSnapshot {
-    const { id, agentId, agentType, provider, apiKey, status, output, createdAt, updatedAt, expiresAt, exitCode, error } = session;
+    const { id, agentId, agentType, provider, apiKey, status, output, terminal, createdAt, updatedAt, expiresAt, exitCode, error } = session;
     return {
       id, agentId, agentType,
       ...(provider === undefined ? {} : { provider }),
       ...(apiKey === undefined ? {} : { apiKey }),
-      status, output,
+      status, output: terminal?.snapshot(output) ?? output,
       createdAt, updatedAt, expiresAt,
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(error === undefined ? {} : { error }),

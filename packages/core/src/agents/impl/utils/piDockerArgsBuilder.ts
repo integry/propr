@@ -183,7 +183,7 @@ function piRunWorkspace(params: PiDockerArgsParams, analysis: boolean, workspace
         hostPath: worktreePath,
         containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : AGENT_WORKSPACE_PATH,
         readOnly: analysis,
-        ...(analysis && { mode: workspaceFree ? 'none' : 'bind' }),
+        ...(workspaceFree && { mode: 'none' }),
     };
     return { workspace, gitMountArgs };
 }

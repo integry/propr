@@ -58,10 +58,13 @@ export interface AgentRunProfile {
  * - `clone`: the run clones the repository at the task base commit with a short-lived,
  *   repository-scoped token and returns its result through a temporary ref (or a bundle
  *   read back through the runtime file API). The worker applies it to its own worktree.
+ * - `none`: an empty sandbox directory with no workspace result to return.
  */
-export type WorkspaceTransportMode = 'bind' | 'clone';
+export type WorkspaceTransportMode = 'bind' | 'clone' | 'none';
 
 export interface AgentRunWorkspace {
+    /** Scratch analysis can use an empty sandbox directory on runtimes without bind mounts. */
+    kind?: 'scratch' | 'repository';
     /** Worker worktree. Bind-mounted in `bind` mode; the result lands here in `clone` mode. */
     hostPath: string;
     containerPath: string;
