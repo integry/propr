@@ -18,7 +18,7 @@ import { useCurrentUser } from '../contexts/AuthContext';
 import { useDemoMode } from '../contexts/DemoModeContext';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
-import { TaskExtensionsOptions } from '../components/Extensions/TaskExtensionsOptions';
+import { TaskExtensionsOptions, TaskNetworkCapabilityNote } from '../components/Extensions/TaskExtensionsOptions';
 import { useTaskExtensionChoices } from '../components/Extensions/useTaskExtensionsPreview';
 import { useDiscardConfirmation } from '../components/ui/useDiscardConfirmation';
 
@@ -366,6 +366,7 @@ function NewTaskLauncher({ scope }: { scope: string }) {
           </div>
         </div>
       </fieldset>
+      <TaskNetworkCapabilityNote hints={launcher.extensionsPreview?.runtimeHints} />
       <TaskRoutingOptions {...launcher} />
       <TaskSubmissionFeedback {...launcher} />
       </div>

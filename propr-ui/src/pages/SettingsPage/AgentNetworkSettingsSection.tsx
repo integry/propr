@@ -1,3 +1,4 @@
+import { ActiveRuntimeNotes } from '../../components/AgentExecutionRuntime';
 import { useEffect, useState } from 'react';
 import { SettingsField, SettingsSection } from './SettingsLayout';
 import { SETTINGS_CONTROL } from './settingsStyles';
@@ -129,6 +130,7 @@ export function AgentNetworkSettingsSection({ values, defaults, onCommit }: Agen
           <option value="restricted">Restricted</option>
         </select>
       </SettingsField>
+      <ActiveRuntimeNotes feature="network" />
       <SettingsField
         label="Enforce restricted mode"
         htmlFor="agent_network_mode_enforced"

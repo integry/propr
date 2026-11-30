@@ -49,7 +49,7 @@ export class OperatorCatalog {
     return Object.fromEntries(Object.entries(refs).map(([field, ref]) => [field, this.environment[ref] ?? '']));
   }
   async publicEntries(): Promise<ExtensionCatalogEntry[]> {
-    return (await this.entries()).map(e => ({ id: e.id, digest: operatorCatalogDigest(e), tools: e.tools, capability: e.capability, secrets: { count: Object.keys(this.secrets(e)).length, configured: Object.values(this.secrets(e)).every(Boolean) } }));
+    return (await this.entries()).map(e => ({ id: e.id, digest: operatorCatalogDigest(e), tools: e.tools, capability: e.capability, transport: e.kind, secrets: { count: Object.keys(this.secrets(e)).length, configured: Object.values(this.secrets(e)).every(Boolean) } }));
   }
   // eslint-disable-next-line max-params -- catalog identity, digest, tool selection, capability and launch validation are explicit inputs
   async resolve(id: string, digest: string, tools: string[], capability: 'read' | 'write', requireSecrets = true): Promise<OperatorCatalogEntry> {

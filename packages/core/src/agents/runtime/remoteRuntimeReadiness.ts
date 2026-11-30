@@ -1,6 +1,7 @@
 import type { AgentConfig } from '../types.js';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
+import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { flyConfig, type FlyConfig } from './fly/config.js';
 import { resolveFlyImage } from './fly/imageResolution.js';
 import { FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
@@ -77,9 +78,8 @@ async function flyReadiness(config: AgentConfig, environment: NodeJS.ProcessEnv,
     const runtime = FLY_MACHINES_AGENT_RUNTIME;
     // The same predicate FlyMachinesRuntime refuses unsupported providers with.
     if (!isRemoteAgentType(config.type)) return { runtime, ready: false, error: `Fly Machines does not run ${config.type} agents.` };
-    if (config.cliVersionType && config.cliVersionType !== 'default') {
-        return { runtime, ready: false, error: 'Fly Machines uses the CLI version in PROPR_FLY_IMAGE. Select the default CLI version for this agent.' };
-    }
+    const refusal = flyCliVersionRefusal(config);
+    if (refusal) return { runtime, ready: false, error: `${refusal}. Select the default CLI version for this agent.` };
     let fly: FlyConfig;
     try { fly = flyConfig(environment); }
     catch (error) { return { runtime, ready: false, error: (error as Error).message }; }

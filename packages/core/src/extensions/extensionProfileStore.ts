@@ -1,4 +1,3 @@
- 
 import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
@@ -339,11 +338,12 @@ export class ExtensionLibraryStore {
    * credentials or limits. Write servers are listed; they apply only with the
    * submission's write opt-in.
    */
-  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null }): Promise<TaskExtensionsPreview> {
+  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null; executionRuntime?: string; networkMode?: 'open' | 'restricted' }): Promise<TaskExtensionsPreview> {
     const { snapshot, set } = await this.resolveCurrent({ repository: context.repository, agentAlias: context.agentAlias, runtime: context.runtime, cliVersion: context.cliVersion });
     // A runtime without support names the agent on the form, when items would otherwise apply.
     if (!agentRuntimeSupportsExtensions(context.runtime, context.cliVersion)) return { qualified: false, revision: snapshot.revision, servers: [], skills: [], ...(set.skipped.some(item => item.reason === 'runtime') ? { unsupported: { agentAlias: context.agentAlias, runtime: context.runtime } } : {}) };
-    return { qualified: true, revision: snapshot.revision, servers: set.servers.map(s => ({ name: s.name, capability: s.capability })), skills: set.skills.map(s => ({ name: s.bundle.name })) };
+    const { previewRuntimeExtensions } = await import('../agents/runtime/agentExecutionCapabilities.js');
+    return previewRuntimeExtensions(set, snapshot.revision, context, this.catalog);
   }
   /**
    * The library set of a run whose runtime cannot receive extensions: every

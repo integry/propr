@@ -1,3 +1,5 @@
+import { runtimeLabel } from '@propr/shared';
+import { RuntimeBetaBadge } from '../AgentExecutionRuntime';
 import React from 'react';
 import type { HistoryItem } from './types';
 
@@ -14,6 +16,7 @@ export const AgentRuntimeDetail: React.FC<{ metadata?: HistoryItem['metadata']; 
       data-testid="agent-runtime-detail"
     >
       {runtime.agentAlias} · {version}
+      {runtime.executionRuntime && <> · {runtimeLabel(runtime.executionRuntime)}<RuntimeBetaBadge runtime={runtime.executionRuntime} /></>}
       {runtime.configuredCliVersion && ` (configured ${runtime.configuredCliVersion} was still being prepared)`}
     </Tag>
   );

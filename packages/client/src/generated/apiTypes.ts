@@ -7,6 +7,43 @@
  */
 /* eslint-disable */
 
+/** Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller. */
+export interface AgentExecutionCapabilitySummary {
+  defaultRuntime: string;
+  activeRuntimes: string[];
+  runtimes: Array<{
+    runtime: string;
+    bindMounts: boolean;
+    goals: boolean;
+    playgroundWithoutRepository: boolean;
+    restrictedNetwork: "proxy" | "dns-allowlist" | "supported" | "refused";
+    runtimePackages: boolean;
+    mcpPrivateNetwork: boolean;
+    mcpReachableUrl: boolean;
+    mcpReverseForward: boolean;
+    reattach: boolean;
+    workspaceTransports: Array<"bind" | "clone" | "none">;
+    extensions: {
+      skills: boolean;
+      remoteMcp: boolean;
+      packageMcp: boolean;
+      catalogMcp: boolean;
+    };
+    agentTypes: string[];
+    cliVersion: "selectable" | "pinned" | "image";
+  }>;
+  agents: {
+    id: string;
+    alias: string;
+    runtime: string;
+    typeSupported?: boolean;
+    cliVersionRefusal?: string;
+    pinnedCliVersion?: string;
+  }[];
+  flyBeta: boolean;
+  flyBetaDismissed: boolean;
+}
+
 /** Admission state of one direct agent. */
 export interface AgentRunAdmissionAgent {
   /** Direct agent alias (never a synthetic alias). */
@@ -1362,6 +1399,12 @@ export interface TaskSubmissionExtensions {
   skills: {
     name: string;
   }[];
+  runtimeHints?: {
+    runtime: string;
+    restrictedNetwork?: "refused" | "dns-allowlist";
+    droppedExtensions?: string[];
+    droppedCatalogStdio?: string[];
+  };
   /** Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent. */
   unsupported?: {
     agentAlias: string;

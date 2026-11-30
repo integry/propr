@@ -1,3 +1,4 @@
+import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
 import React, { useState, useEffect, useCallback } from 'react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
@@ -6,6 +7,7 @@ import {
   isAgentLoginSupported,
   isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
+  type AgentExecutionCapabilities,
   type ReasoningLevel,
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
@@ -25,7 +27,7 @@ import {
   type AgentFormData,
   type CredentialSetup,
 } from './agentCredentialSetupUtils';
-import AgentTypeSelector from './AgentTypeSelector';
+import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
 import ModelSelector from './ModelSelector';
 import PiAgentFields from './PiAgentFields';
@@ -52,10 +54,26 @@ interface AgentConfigModalProps {
   onStoredCredentialRemoved?: (agentId: string) => void;
 }
 
+function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
+  const runtimeName = formData.runtime || runtimeData?.defaultRuntime;
+  const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
+  const typeUnsupported = !!runtime && !runtime.agentTypes.includes(formData.type);
+  const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);
+  const pinnedVersion = agent?.type === formData.type ? savedRuntime?.pinnedCliVersion : undefined;
+  const cliRestriction = runtime?.cliVersion === 'pinned'
+    ? 'Sprites uses the pinned CLI version'
+    : runtime?.cliVersion === 'image' ? 'Fly Machines uses the CLI version in its agent image' : undefined;
+  const savedCliSelection = agent && agent.type === formData.type
+    && agent.cliVersionType === formData.cliVersionType && agent.cliVersion === formData.cliVersion;
+  const refusal = savedCliSelection ? savedRuntime?.cliVersionRefusal || undefined : undefined;
+  return { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal };
+}
+
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved,
 }) => {
   const isEditing = agent !== null;
+  const runtimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(createNewAgentFormData);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
@@ -65,6 +83,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
+  const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
@@ -81,8 +100,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, []);
 
   useEffect(() => {
-    loadVersionData(formData.type);
-  }, [formData.type, loadVersionData]);
+    if (!cliRestriction) void loadVersionData(formData.type);
+  }, [cliRestriction, formData.type, loadVersionData]);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,6 +133,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         alias: agent.alias,
         enabled: agent.enabled,
         dockerImage: agent.dockerImage,
+        ...(agent.runtime && { runtime: agent.runtime.trim().toLowerCase() }),
         configPath: agent.configPath,
         supportedModels: agent.supportedModels,
         defaultModel: agent.defaultModel || agent.supportedModels[0],
@@ -240,9 +260,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
+  const submitDisabled = saving || (!isEditing && typeUnsupported);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (submitDisabled) return;
 
     if (!validateForm()) {
       return;
@@ -285,10 +307,15 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
-          <AgentTypeSelector value={formData.type} onChange={handleTypeChange} />
+          <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+            onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+          <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
           <CliVersionSelector
             agentType={formData.type}
+            restriction={cliRestriction}
+            pinnedVersion={pinnedVersion}
+            refusal={refusal}
             cliVersionType={formData.cliVersionType || 'default'}
             cliVersion={formData.cliVersion}
             cliVersionResolved={formData.cliVersionResolved}
@@ -405,7 +432,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           <button
             type="submit"
             onClick={handleSubmit}
-            disabled={saving}
+            disabled={submitDisabled}
             className="px-3 py-1.5 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300 rounded-md transition-colors"
           >
             {getAgentSubmitLabel(

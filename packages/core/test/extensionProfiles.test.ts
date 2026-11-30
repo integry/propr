@@ -521,7 +521,14 @@ test('operator catalog projections exclude internals and customers cannot smuggl
   assert.deepEqual(library.secrets.local, { count: 1, configured: true });
   const projection = JSON.stringify({ library: await store.readLibrary('1'), history: await store.history('1'), catalog: await store.catalog.publicEntries() });
   for (const forbidden of [secret, entry.executable, '--version', 'CATALOG_ARGUMENT_SENTINEL', 'API_KEY', 'OPERATOR_DOCS_KEY', filename]) assert.ok(!projection.includes(forbidden), forbidden);
-  assert.deepEqual((await store.catalog.publicEntries())[0], { id: entry.id, digest: (descriptor as any).digest, tools: ['lookup'], capability: 'read', secrets: { count: 1, configured: true } });
+  assert.deepEqual((await store.catalog.publicEntries())[0], { id: entry.id, digest: (descriptor as any).digest, tools: ['lookup'], capability: 'read', transport: 'stdio', secrets: { count: 1, configured: true } });
+  const taskContext = { repository: 'team/repo', agentAlias: context.agentAlias, runtime: context.runtime };
+  assert.deepEqual((await store.taskPreview({ ...taskContext, executionRuntime: 'docker' })).servers.map(server => server.name), ['local']);
+  for (const executionRuntime of ['sprites', 'fly-machines']) {
+    const preview = await store.taskPreview({ ...taskContext, executionRuntime });
+    assert.deepEqual(preview.servers, []);
+    assert.deepEqual(preview.runtimeHints, { runtime: executionRuntime, droppedExtensions: ['local'], droppedCatalogStdio: ['local'] });
+  }
   // Previously saved revisions must also stop exposing child environment names.
   await database('extension_library_revisions').where({ revision: library.revision }).update({ snapshot: JSON.stringify({ ...library, secrets: { local: { fields: ['API_KEY'], configured: true } } }) });
   for (const view of [await store.readLibrary('1'), await store.history('1')]) assert.ok(!JSON.stringify(view).includes('API_KEY'));

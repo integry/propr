@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createApiClientWithConfig } from "../api/client.js";
 import { addRepo } from "../api/repos.js";
 import { Command } from "commander";
+import { AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS, isBetaAgentRuntime } from "@propr/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -260,7 +261,7 @@ function printSummary(plan: FlyDeployPlan, browserAuth: FlyBrowserAuth): void {
   console.log(`Sign-in:       ${describeFlyBrowserAuth(plan, browserAuth)}`);
   console.log(`Machine:       ${vmSizeLabel(plan)}, ${plan.memoryMb} MB, ${plan.region}; volume ${plan.volumeName} (${plan.volumeSizeGb} GB)`);
   for (const line of describeFlyRootfs(plan)) console.log(line);
-  console.log(`Agents:        ${plan.agentRuntime}`);
+  console.log(`Agents:        ${AGENT_EXECUTION_RUNTIME_LABELS[plan.agentRuntime]}${isBetaAgentRuntime(plan.agentRuntime) ? " (Beta)" : ""}`);
   if (plan.idleShutdownAfter) {
     console.log(`Idle shutdown: on after ${plan.idleShutdownAfter}; the Machine stops itself when idle, and HTTP starts it again.`);
     console.log(`Wake URL:      ${url}/wake  (register it as this instance's Connect wake target)`);
@@ -363,6 +364,10 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
     ...envFile.values,
   }, githubToken);
   const { plan, notes, relayPlan, browserAuth } = prepared;
+  console.log(`${FLY_BETA_MESSAGE}
+Fly setup: ${FLY_SETUP_DOCS}
+Runtime capabilities: ${RUNTIME_CAPABILITY_DOCS}
+Feedback: ${FLY_BETA_FEEDBACK}`);
   const outDir = resolve(options.out ?? "propr-fly");
   const generatedSecrets = generateFlySecrets(plan);
 
@@ -459,7 +464,7 @@ export function createDeployCommand(): Command {
     .option("--volume <name>", `Volume for SQLite and Redis (default: ${FLY_DEFAULTS.volumeName})`)
     .option("--volume-size <gb>", `Volume size in GB (default: ${FLY_DEFAULTS.volumeSizeGb}; the Fly Free plan allows at most ${FLY_FREE_PLAN_MAX_VOLUME_GB})`)
     .option("--image <ref>", "App image (default: the launcher manifest's propr/app tag)")
-    .option("--agent-runtime <runtime>", "Agent runtime: sprites (default), fly-machines, or docker with --legacy-docker")
+    .option("--agent-runtime <runtime>", "Agent runtime: sprites (default, beta), fly-machines (beta), or docker with --legacy-docker")
     .option("--sprites-token <token>", "Sprites token for agent runs (or SPRITES_TOKEN)")
     .option("--agent-fly-token <token>", "Fly token the fly-machines agent runtime uses")
     .option("--root <dir>", "Stack root whose .env supplies secrets")
