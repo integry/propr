@@ -220,6 +220,20 @@ async function captureLoginGrants(req: Request): Promise<void> {
     if (req.user) await rememberCreator(req.user);
 }
 
+function getDeviceRedirectPath(redirectTo: unknown): string | undefined {
+    if (typeof redirectTo !== 'string' || redirectTo.startsWith('//')) return undefined;
+    const frontend = getValidatedRedirectTo(process.env.FRONTEND_URL);
+    if (!frontend) return undefined;
+
+    const origin = new URL(frontend).origin;
+    const validated = getValidatedRedirectTo(redirectTo.startsWith('/') ? origin + redirectTo : redirectTo);
+    if (!validated) return undefined;
+    const target = new URL(validated);
+    // URL normalization can turn a path like /a/..//host into //host.
+    if (target.origin !== origin || target.pathname.startsWith('//')) return undefined;
+    return target.pathname + target.search + target.hash;
+}
+
 /**
  * Finish a device sign-in poll with the normal session: whitelist first, then
  * Passport login (which regenerates the session id), grant capture, and a
@@ -246,6 +260,7 @@ export function createDeviceFinishLogin(
                 clearReauthReason(req, res);
                 await captureGrants(req);
                 const authSession = req.session as AuthSession;
+                const redirectTo = getDeviceRedirectPath(authSession.redirectTo);
                 delete authSession.redirectTo;
                 delete authSession.connectOAuthState;
                 req.session.save((saveError) => {
@@ -254,7 +269,7 @@ export function createDeviceFinishLogin(
                         fail(503, 'session_unavailable', 'GitHub sign-in could not be saved because the instance session store is unavailable. Try again shortly.');
                         return;
                     }
-                    res.json({ status: 'complete' });
+                    res.json({ status: 'complete', redirectTo });
                 });
             })();
         });
@@ -300,16 +315,36 @@ export function createSessionCsrfProtection(
 /** Start browser OAuth; exported with the callback factory for cookie-jar route tests. */
 export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoModeAtStartup: boolean): RequestHandler {
     return (req: Request, res: Response, next: NextFunction) => {
-        const redirectTo = getValidatedRedirectTo(req.query.redirect_to as string | undefined);
+        const useDeviceSignIn = browserAuthMode === 'device' && !demoModeAtStartup;
+        const redirectTo = useDeviceSignIn
+            ? getDeviceRedirectPath(req.query.redirect_to)
+            : getValidatedRedirectTo(req.query.redirect_to as string | undefined);
 
         if (demoModeAtStartup) {
             res.redirect(redirectTo || getDefaultRedirectUrl());
             return;
         }
 
-        // Device sign-in has no redirect leg: the login page runs it in place.
-        if (browserAuthMode === 'device') {
-            res.redirect(`${process.env.FRONTEND_URL}/login`);
+        if (useDeviceSignIn) {
+            const authSession = req.session as AuthSession;
+            const loginUrl = `${process.env.FRONTEND_URL}/login`;
+            if (authSession.redirectTo === redirectTo) {
+                res.redirect(loginUrl);
+                return;
+            }
+            if (redirectTo) {
+                authSession.redirectTo = redirectTo;
+            } else {
+                delete authSession.redirectTo;
+            }
+            req.session.save((error) => {
+                if (error) {
+                    console.error('Could not save device sign-in redirect:', error);
+                    redirectAuthError(res, 'session_unavailable');
+                    return;
+                }
+                res.redirect(loginUrl);
+            });
             return;
         }
 
