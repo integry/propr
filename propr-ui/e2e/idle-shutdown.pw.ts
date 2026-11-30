@@ -55,8 +55,8 @@ test('idle shutdown is off by default and can be turned on from Settings → Mai
   await page.getByPlaceholder('Search settings...').fill('idle shutdown');
   const section = page.getByRole('region', { name: 'Idle shutdown', exact: true });
   await expect(section.getByText('1 open Web UI session')).toBeVisible();
-  await expect(section.getByLabel('Stop the instance when idle')).not.toBeChecked();
-  await section.getByLabel('Stop the instance when idle').check();
+  await expect(section.getByLabel('Sleep when idle')).not.toBeChecked();
+  await section.getByLabel('Sleep when idle').check();
   await section.getByRole('button', { name: 'Save' }).click();
   await expect(section.getByText(/applies it within 30 seconds/)).toBeVisible();
   expect(saved()).toEqual({ enabled: true, after: '15m' });
@@ -70,8 +70,8 @@ test('idle shutdown is off by default and can be turned on from Settings → Mai
     await expect(section.getByText('1 open Web UI session')).toBeVisible();
     await section.screenshot({ path: path.join(directory, 'idle-shutdown-mobile.png') });
     await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ previews: [
-      { path: '.propr/previews/idle-shutdown-desktop.png', title: 'Idle shutdown — desktop', description: 'Settings → Maintenance → Idle shutdown after turning it on: the switch, idle window, what keeps the instance awake, next scheduled work, last idle shutdown and last wake (sample data).' },
-      { path: '.propr/previews/idle-shutdown-mobile.png', title: 'Idle shutdown — mobile', description: 'The same section at 390 px after saving, with the blockers that keep the instance awake (sample data).' },
+      { path: '.propr/previews/idle-shutdown-desktop.png', title: 'Sleep when idle in Settings', description: 'The updated idle shutdown guidance and the enabled setting after saving, using sample data.' },
+      { path: '.propr/previews/idle-shutdown-mobile.png', title: 'Sleep when idle on mobile', description: 'The updated idle shutdown guidance at 390 px, using sample data.' },
     ], toolSuggestions: [] }, null, 2));
   }
 });

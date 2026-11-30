@@ -93,7 +93,7 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
    - **Not yet:** the control plane starts without a runtime, and agent runs fail with a clear error until you add `SPRITES_TOKEN` or the `PROPR_FLY_*` settings as Fly secrets.
 8. **Finish.** Use the repository picker to choose which repositories this instance should monitor. All boxes are unchecked by default. When you finish setup, ProPR starts monitoring only the repositories you selected. You can add or remove repositories later on the **Repositories** page. If another ProPR instance already monitors a repository you select, both instances will process its events.
 
-   Idle shutdown stays off unless you tick it; on the ProPR App path, ticking it also registers the instance's `/wake` URL with Connect (see [Idle shutdown and wake](#idle-shutdown-and-wake)). The wizard closes for good and ProPR starts in the same Machine. Sign in, add a model provider in **Settings → Agents**, and label an issue `AI` in a monitored repository.
+   Choose **Sleep when idle to save Fly compute** to stop the Machine after 15 minutes without work. Opening the dashboard or receiving a GitHub event wakes it in about 10–20 seconds. See [Idle shutdown and wake](#idle-shutdown-and-wake). The wizard closes for good and ProPR starts in the same Machine. Sign in, add a model provider in **Settings → Agents**, and label an issue `AI` in a monitored repository.
 
 ### Deploy your own changes
 
@@ -215,7 +215,11 @@ With `--repo`, the CLI waits for the API after deployment and adds the repositor
 
 The CLI uses its launcher manifest’s app image. When testing an unreleased checkout, pass `--image` with a published control-plane image built from that checkout.
 
-Idle shutdown is **off by default**. Add `--idle-shutdown 15m` to opt in. The flyctl backend creates an app-scoped stop token. With the Machines API backend, supply an app-scoped token using `--machine-stop-token`. Direct webhooks wake the Machine, and ProPR requests redelivery from the GitHub App’s delivery history after a cold start. Polling keeps the Machine awake. Connect idle shutdown requires a relay that acknowledges the wake hint and replays events after reconnect. [Idle shutdown and wake](../operations/idle-shutdown.md#how-it-wakes)
+### Sleep when idle with the CLI
+
+Add `--idle-shutdown 15m` to sleep when idle and save Fly compute. Idle shutdown is **off by default**. The flyctl backend creates an app-scoped stop token. With the Machines API backend, create one with `fly tokens create deploy --app "$APP"` and pass it using `--machine-stop-token`.
+
+Direct webhooks wake the Machine, and ProPR requests redelivery from the GitHub App’s delivery history after a cold start. Polling keeps the Machine awake. If you deploy with ProPR Connect, register `https://<app>.fly.dev/wake` as the instance’s Connect wake target so GitHub events can wake it. The relay must acknowledge the wake hint before the Machine stops and replay events after it reconnects. [Idle shutdown and wake](../operations/idle-shutdown.md#how-it-wakes)
 
 ### Add secrets after deployment
 

@@ -314,6 +314,7 @@ test("command registers `deploy fly` with tri-state relay and env-file flags", (
   for (const flag of ["--app", "--org", "--token", "--idle-shutdown", "--legacy-docker", "--rootfs-size", "--relay", "--no-relay", "--env-file", "--no-env-file", "--dry-run"]) {
     assert.ok(flags.includes(flag), `has ${flag}`);
   }
+  assert.match(fly.helpInformation(), /Sleep when idle to save Fly compute/);
   fly.parseOptions(["--app", "x"]);
   const parsed = fly.opts();
   assert.equal(parsed.relay, undefined);

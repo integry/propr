@@ -393,6 +393,12 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const finishPage = await (await h.request('/setup', { cookie })).text();
     assert.match(finishPage, /Agent runtime: <strong>Sprites/);
     assert.match(finishPage, /name="repository" value="octo\/repo">/);
+    assert.match(finishPage, /name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint"> Sleep when idle to save Fly compute/);
+    assert.match(finishPage, /Your settings are kept when ProPR sleeps or restarts/);
+    assert.match(finishPage, /After 15 minutes without work, the Machine stops and uses less of your Fly allowance/);
+    assert.match(finishPage, /A GitHub event or opening the dashboard wakes it in about 10–20 seconds/);
+    assert.match(finishPage, /GitHub webhooks wake the Machine directly/);
+    assert.match(finishPage, /A browser tab polling the dashboard keeps it awake/);
     assert.ok(!finishPage.includes('good-sprites'), 'tokens are never echoed');
 
     // 6. Finish: idle shutdown stays off unless chosen; the wizard completes and closes.
@@ -613,7 +619,9 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
 
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /registers the instance's <code>\/wake<\/code> URL with ProPR Connect/);
+    assert.match(finish, /ProPR Connect holds GitHub events and delivers them when the Machine wakes/);
+    assert.match(finish, /The free Connect tier keeps the newest 25 events for up to an hour/);
+    assert.doesNotMatch(finish, /\/wake\b|wake hint|acknowledge/);
     assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } })).status, 200);
     const final = await h.completed;
 

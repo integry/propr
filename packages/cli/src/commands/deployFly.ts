@@ -65,6 +65,8 @@ import {
 } from "./deploy/flyLegacyDocker.js";
 import { exceedsFreePlanVolumeCap, FLY_FREE_PLAN_MAX_VOLUME_GB } from "./deploy/flyOrgPlan.js";
 
+const FLY_IDLE_SHUTDOWN_DOCS = `${FLY_SETUP_DOCS}#sleep-when-idle-with-the-cli`;
+
 export interface DeployFlyOptions {
   app: string;
   repo?: string[];
@@ -260,8 +262,9 @@ function printSummary(plan: FlyDeployPlan, browserAuth: FlyBrowserAuth): void {
   for (const line of describeFlyRootfs(plan)) console.log(line);
   console.log(`Agents:        ${AGENT_EXECUTION_RUNTIME_LABELS[plan.agentRuntime]}${isBetaAgentRuntime(plan.agentRuntime) ? " (Beta)" : ""}`);
   if (plan.idleShutdownAfter) {
-    console.log(`Idle shutdown: on after ${plan.idleShutdownAfter}; the Machine stops itself when idle, and HTTP starts it again.`);
-    console.log(`Wake URL:      ${url}/wake  (register it as this instance's Connect wake target)`);
+    console.log(`Sleep when idle to save Fly compute: on after ${plan.idleShutdownAfter} without work.`);
+    console.log("Opening the dashboard or receiving a direct GitHub webhook wakes the Machine in about 10–20 seconds.");
+    console.log(`For GitHub events through ProPR Connect, see ${FLY_IDLE_SHUTDOWN_DOCS}`);
   }
   console.log("");
   console.log("Next steps:");
@@ -512,8 +515,8 @@ export function createDeployCommand(): Command {
     .option("--no-relay", "Do not enroll a GitHub relay token")
     .option("--relay-url <url>", "Relay base URL (default: the hosted relay)")
     .option("--installation <id>", "GitHub App installation id for relay enrollment")
-    .option("--idle-shutdown [after]", "Stop the Machine after it has been idle this long (1m to 24h, default 15m); HTTP starts it again")
-    .option("--machine-stop-token <token>", "App-scoped Fly token the Machine stops itself with (default: created with flyctl; required for --backend api)")
+    .option("--idle-shutdown [after]", "Sleep when idle to save Fly compute (1m to 24h, 15m if no duration is given)")
+    .option("--machine-stop-token <token>", "App-scoped Fly token for idle shutdown (created by flyctl by default, required for --backend api)")
     .option("--legacy-docker", "Run a Docker daemon in the Machine for Docker agents (default 2 GB, at least 1 GB; images on a persistent root filesystem)")
     .option("--rootfs-size <gb>", `With --legacy-docker: persistent root filesystem for Docker images, in GB (default: ${LEGACY_DOCKER_DEFAULT_ROOTFS_GB}, minimum ${LEGACY_DOCKER_MIN_ROOTFS_GB})`)
     .option("--dry-run", "Write fly.toml and the machine config, print the plan, change nothing")
@@ -522,11 +525,14 @@ The control plane and Redis run in one Machine; SQLite and Redis persist on a
 volume. Default size: shared-cpu-1x, 1 GB (about $6.70/month always on in
 iad, plus $0.15/GB-month of volume). --legacy-docker adds a persistent root
 filesystem for Docker images (20 GB: $3.00/month while stopped) and keeps
-the 1 GB volume, so it fits the Fly Free plan's 5 GB volume cap. Agents run on Sprites by default. The
-Machine runs always on unless --idle-shutdown is given: then it stops itself
-through the Machines API once idle, with an app-scoped token stored as the
-${FLY_MACHINE_STOP_TOKEN_SECRET} secret (flyctl creates it; with the API
-backend pass --machine-stop-token from \`fly tokens create deploy --app <app>\`).
+the 1 GB volume, so it fits the Fly Free plan's 5 GB volume cap. Agents run on Sprites by default.
+
+With --idle-shutdown, the Machine stops after 15 minutes without work by
+default. Opening the dashboard or receiving a direct GitHub webhook wakes
+it in about 10–20 seconds. Polling the dashboard keeps it awake.
+Idle shutdown is off unless you pass --idle-shutdown.
+For GitHub events through ProPR Connect, see
+${FLY_IDLE_SHUTDOWN_DOCS}
 
 Set PROPR_ADMIN_USERS to the GitHub logins of your instance administrators.
 Browsers sign in through ProPR Connect (--tunnel-token and --tunnel-url) or a
