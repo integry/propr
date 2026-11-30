@@ -6,6 +6,7 @@ import type { RouteEntry } from './routeRegistry.js';
 export function createInstanceSpritesRouteEntries(routes: ReturnType<typeof createInstanceSpritesRoutes>): RouteEntry[] {
   return [
     ['get', '/api/admin/sprites', requireManageRuntime, routes.getSprites],
+    ['put', '/api/admin/sprites/capacity', requireManageRuntime, routes.updateCapacity],
     ['post', '/api/admin/sprites/remove', requireManageRuntime, routes.removeSprites],
   ];
 }

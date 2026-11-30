@@ -1274,8 +1274,10 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     const prefix = spritesNamePrefix('propr-test', h.options.dataDir!);
     assert.ok(page.includes(`href="${SPRITES_TOKENS_URL}" target="_blank"`), 'links the Sprites tokens page in a new tab');
     assert.match(page, /Switch org there/);
-    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li>`));
-    assert.match(page, /The Free Plan allows 3 Sprites per org\..*<code>PROPR_SPRITES_MAX<\/code>.*Setup starts with one Sprite\./);
+    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 3 on the Free Plan.</li><li>Expiry: optional.</li>`));
+    assert.match(page, /<p>Setup starts with two Sprites for parallel tasks\.<\/p>/);
+    assert.match(page, /<p>The Free Plan allows 3 Sprites per org\.<\/p>/);
+    assert.match(page, /<p>Set a token cap of 3 to leave one Sprite available for agent logins\.<\/p>/);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
     // Removing ProPR: the Sprites outlive the Fly app; the Settings action or the Sprites dashboard removes them.
     assert.match(page, /<details class="why"><summary>Removing ProPR<\/summary><div>The Sprites belong to the Sprites organization, not to the Fly app/);
@@ -1324,6 +1326,8 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     // Sprites: listed under this instance's prefix; the summary replaces the earlier one.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'good-sprites' } })).status, 303);
     assert.deepEqual(seen, [spritesNamePrefix('propr-test', h.options.dataDir!)]);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_SPRITES_MAX, '2');
+    assert.equal(readLaunchConfig(h.store).env.WORKER_CONCURRENCY, '2');
     finish = await (await h.request('/setup', { cookie })).text();
     assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));

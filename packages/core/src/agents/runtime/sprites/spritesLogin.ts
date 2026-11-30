@@ -14,10 +14,8 @@ const SU_EXEC = '/usr/local/bin/su-exec';
 type LoginPool = Pick<SpritePool, 'acquire' | 'discard'>;
 
 /**
- * Runs the provider login CLI with a TTY on a pooled Sprite. The Sprite is
- * taken through the pool, so it counts against `PROPR_SPRITES_MAX` like a run
- * and gets the same provisioned CLIs, and it is always deleted afterwards:
- * a Sprite that held a login is never returned to the warm pool.
+ * Runs the provider login CLI with a TTY on the dedicated temporary Sprite.
+ * It gets the same provisioned CLIs and is always deleted afterwards.
  */
 export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequest,
     { slotWaitMs = REMOTE_LOGIN_SLOT_WAIT_MS }: { slotWaitMs?: number } = {}): Promise<RemoteLoginProcess> {
@@ -28,11 +26,11 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
             onWaiting(message, reason) {
                 request.onProgress?.(reason === 'recovery' ? message : `All Sprites are in use; waiting up to ${Math.round(slotWaitMs / 1000)}s for a free one…`);
             },
-        }, undefined, { maxQueueMs: slotWaitMs });
+        }, undefined, { maxQueueMs: slotWaitMs, login: true });
     } catch (error) {
         if (error instanceof SpritePoolCapacityError) {
-            throw new RemoteLoginCapacityError(`No Sprite is free for the login: all ${error.cap ?? ''} Sprite slots (PROPR_SPRITES_MAX) are in use. `
-                + 'Wait for a running task to finish and try again, or raise PROPR_SPRITES_MAX (the Sprites Free Plan allows 3).');
+            throw new RemoteLoginCapacityError('No Sprite is free for the login. Wait for the current login to finish, then try again. '
+                + 'Check that your token cap leaves one Sprite available for logins.');
         }
         throw error;
     }

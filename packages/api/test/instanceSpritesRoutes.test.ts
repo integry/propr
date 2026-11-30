@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import type { Request, Response } from 'express';
-import { spritePoolKey } from '@propr/shared';
+import { spritePoolKey, spriteTaskPoolSizeKey } from '@propr/shared';
 import { createInstanceSpritesRoutes, type InstanceSpritesRouteDeps } from '../routes/instanceSpritesRoutes.js';
 import { instanceSpritesPrefix, type SpritesProvider } from '../services/instanceSprites.js';
 import type { SpriteRemovalFence } from '../services/spriteRemovalFence.js';
@@ -48,14 +48,18 @@ function harness(options: { names?: string[]; failing?: string[]; busy?: number 
   const env: NodeJS.ProcessEnv = { DATA_DIR: mkdtempSync(path.join(tmpdir(), 'sprites-')), ...options.env };
   if (options.token !== null) env.SPRITES_TOKEN = options.token ?? 'tok';
   const marker = options.marker === undefined ? MARKER : options.marker;
+  const stored = new Map<string, string>();
   const deps: InstanceSpritesRouteDeps = {
     env,
-    redis: { get: async key => (key === spritePoolKey(env.PROPR_INSTANCE_ID) + ':deployment' ? marker : null) },
+    redis: {
+      get: async key => (key === spritePoolKey(env.PROPR_INSTANCE_ID) + ':deployment' ? marker : stored.get(key) ?? null),
+      set: async (key, value) => stored.set(key, value),
+    },
     createProvider: () => fake.provider,
     readBusy: typeof options.busy === 'function' ? options.busy : async () => (options.busy as number | undefined) ?? 0,
     fence: removal.fence,
   };
-  return { routes: createInstanceSpritesRoutes(deps), ...fake, env, removal: removal.calls };
+  return { routes: createInstanceSpritesRoutes(deps), ...fake, env, stored, removal: removal.calls };
 }
 
 async function call(handler: (req: Request, res: Response) => Promise<void>, body?: unknown) {
@@ -79,6 +83,18 @@ describe('instance Sprites admin routes', () => {
     assert.equal(json.count, 2);
     assert.deepEqual((json.sprites as Array<{ name: string }>).map(sprite => sprite.name), [`${PREFIX}aaa`, `${PREFIX}bbb`]);
     assert.deepEqual(h.calls.listed, [PREFIX]);
+  });
+
+  test('shows defaults, saves a live pool override, and keeps a slot for login', async () => {
+    const h = harness({ env: { WORKER_CONCURRENCY: '2' } });
+    assert.deepEqual((await call(h.routes.getSprites)).json.capacity, { poolSize: 2, maxPoolSize: 2, workerConcurrency: 2 });
+    for (const body of [{ poolSize: 3 }, { poolSize: 0 }, { poolSize: 1.5 }, { poolSize: '1' }, { poolSize: 1, other: true }]) {
+      assert.equal((await call(h.routes.updateCapacity, body)).status, 400);
+    }
+    const saved = await call(h.routes.updateCapacity, { poolSize: 1 });
+    assert.equal(saved.status, 200);
+    assert.equal(h.stored.get(spriteTaskPoolSizeKey(spritePoolKey())), '1');
+    assert.deepEqual((await call(h.routes.getSprites)).json.capacity, { poolSize: 1, maxPoolSize: 2, workerConcurrency: 2 });
   });
 
   test('reports not configured without a Sprites token and never calls the API', async () => {
@@ -191,6 +207,7 @@ describe('instance Sprites admin routes', () => {
     const env: NodeJS.ProcessEnv = { DATA_DIR: mkdtempSync(path.join(tmpdir(), 'sprites-')), SPRITES_TOKEN: 'tok' };
     const redis = {
       get: async (key: string) => (key === spritePoolKey(env.PROPR_INSTANCE_ID) + ':deployment' ? MARKER : null),
+      set: async () => { throw new Error('redis down'); },
       eval: async () => { throw new Error('redis down'); },
     };
     const routes = createInstanceSpritesRoutes({ env, redis, createProvider: () => fake.provider } as InstanceSpritesRouteDeps);

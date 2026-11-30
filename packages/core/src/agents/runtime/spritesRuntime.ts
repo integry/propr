@@ -95,7 +95,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         const cwd = spriteRunWorkdir(taskId);
         return startupStep(AbortSignal.timeout(30_000), async () => {
             const pool = await this.getPool(token);
-            const sprites = await pool.listManagedSprites();
+            const sprites = await pool.listTaskSprites();
             if (!sprites) return 'unavailable';
             const lists = await Promise.allSettled(sprites.map(sprite => sprite.listSessions()));
             let liveness: AgentRunLiveness = 'not_found';
@@ -135,7 +135,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     }
 
     /**
-     * An interactive provider login on a Sprite from this runtime's pool (it counts against PROPR_SPRITES_MAX).
+     * An interactive provider login on the temporary Sprite reserved for logins.
      * The Sprite is deleted when the returned process is closed.
      */
     async startLogin(request: RemoteLoginRequest): Promise<RemoteLoginProcess> {

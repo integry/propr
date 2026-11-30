@@ -948,6 +948,7 @@ export interface InstanceSprites {
   count: number;
   /** Pool Sprites running an agent or being provisioned; these block removal. */
   busy: number;
+  capacity?: SpriteCapacity;
   sprites: Array<{
     /** Starts with the instance prefix `propr-<marker>-`. */
     name: string;
@@ -1182,6 +1183,18 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+/** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
+export interface SpriteCapacity {
+  poolSize: number;
+  maxPoolSize: number;
+  workerConcurrency: number;
+}
+
+/** New maximum number of task Sprites. */
+export interface SpriteCapacityRequest {
+  poolSize: number;
 }
 
 /** The assignees of a task's GitHub issue or pull request. */

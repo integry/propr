@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 348
-    documented: 99
+    total: 349
+    documented: 100
     undocumented: 249
 servers:
   - url: "{origin}"
@@ -801,6 +801,56 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/capacity:
+    put:
+      operationId: updateSpriteCapacity
+      summary: Set the instance Sprite task pool size
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpriteCapacityRequest"
+      responses:
+        "200":
+          description: The saved task pool size and current worker concurrency.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpriteCapacity"
+        "400":
+          description: The pool size must leave one Sprite available for logins.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: No Sprites token is configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The pool size could not be saved.
           content:
             application/json:
               schema:
@@ -12981,6 +13031,8 @@ components:
         busy:
           type: integer
           description: Pool Sprites running an agent or being provisioned; these block removal.
+        capacity:
+          $ref: "#/components/schemas/SpriteCapacity"
         sprites:
           type: array
           items:
@@ -13783,6 +13835,34 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    SpriteCapacity:
+      type: object
+      properties:
+        poolSize:
+          type: integer
+          exclusiveMinimum: 0
+        maxPoolSize:
+          type: integer
+          exclusiveMinimum: 0
+        workerConcurrency:
+          type: integer
+          exclusiveMinimum: 0
+      required:
+        - poolSize
+        - maxPoolSize
+        - workerConcurrency
+      additionalProperties: false
+      description: Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login.
+    SpriteCapacityRequest:
+      type: object
+      properties:
+        poolSize:
+          type: integer
+          exclusiveMinimum: 0
+      required:
+        - poolSize
+      additionalProperties: false
+      description: New maximum number of task Sprites.
     TaskAssignees:
       type: object
       properties:

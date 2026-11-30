@@ -12,7 +12,7 @@ import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.j
 import { startSpriteLogin } from '../packages/core/src/agents/runtime/sprites/spritesLogin.js';
 import { FlyMachinesRuntime, flyLoginSupported } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
 import { AGENT_LOGIN_DESCRIPTORS } from '../packages/shared/src/agentLogin.js';
-import { SpritePoolCapacityError, readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.js';
+import { SpritePool, SpritePoolCapacityError, readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.js';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.js';
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
@@ -242,7 +242,7 @@ describe('Sprites interactive login', () => {
         };
         const login = await startSpriteLogin(pool, request({ agentType: 'codex', command: ['codex', 'login', '--device-auth'], directories: ['/home/node/.codex'] }),
             { slotWaitMs: 5000 });
-        assert.deepEqual(acquireOptions, { maxQueueMs: 5000 });
+        assert.deepEqual(acquireOptions, { maxQueueMs: 5000, login: true });
         assert.deepEqual(calls.exec[0], ['sudo', '-n', '/usr/local/bin/su-exec', 'node', 'mkdir', '-p', '-m', '700', '/home/node/.codex']);
         const spawned = calls.spawned[0];
         assert.deepEqual(spawned.slice(0, 6), ['sudo', '-n', '/usr/local/bin/su-exec', 'node', 'env', '-i']);
@@ -308,6 +308,68 @@ describe('Sprites interactive login', () => {
         assert.deepEqual(provider.deleted, [provider.created[0].name]);
     });
 
+    test('login succeeds across workers with both task Sprites busy and queues a second login', async t => {
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-sprite-login-'));
+        const provider = new FakeSpriteOrganization();
+        const redis = new Redis({ port: 9014 });
+        const environment = { DATA_DIR: dataDir, PROPR_SPRITES_TOKEN: 'test-org-token' };
+        const loginProcess = fakeSprite();
+        provider.setup = sprite => {
+            if (sprite.name.includes('-aux-')) Object.defineProperty(sprite, 'spawn', { value: loginProcess.sprite.spawn });
+        };
+        const tasks = new SpritePool(provider, await SpriteInventory.open(provider, environment, redis));
+        const loginPool = new SpritePool(provider, await SpriteInventory.open(provider, environment, redis));
+        t.after(async () => {
+            await Promise.all([tasks.close(), loginPool.close()]);
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        });
+        const { signal } = new AbortController();
+        const [first, second] = await Promise.all([tasks.acquire(signal), tasks.acquire(signal)]);
+        assert.notEqual(first.sprite.name, second.sprite.name);
+        const login = await startSpriteLogin(loginPool, request());
+        assert.equal(provider.created.length, 3);
+        const config: AgentConfig = { id: 'c', type: 'claude', alias: 'claude', enabled: true, configPath: '~/.claude', dockerImage: 'x', supportedModels: ['m'] };
+        const readiness = await checkRemoteRuntimeReadiness(config, 'sprites', environment, { listSprites: () => provider.listAllSprites() });
+        assert.equal(readiness?.ready, true, 'a fresh health check needs no Sprite slot');
+        const progress: string[] = [];
+        await assert.rejects(startSpriteLogin(tasks, request({ onProgress: message => progress.push(message) }), { slotWaitMs: 100 }),
+            RemoteLoginCapacityError);
+        assert.match(progress[0], /All Sprites are in use; waiting/);
+        assert.equal(provider.created.length, 3);
+        loginProcess.command.emit('exit', 0);
+        assert.equal(await login.exited, 0);
+        await login.close();
+        assert.deepEqual(provider.deleted, [provider.created[2].name]);
+        await Promise.all([tasks.release(first), tasks.release(second)]);
+    });
+
+    test('queues when Fly rejects creation at its cap and releases the rejected reservation', async t => {
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-sprite-login-'));
+        const provider = new FakeSpriteOrganization();
+        const inventory = await SpriteInventory.open(provider, { DATA_DIR: dataDir }, new Redis({ port: 9016 }));
+        await inventory.sweep();
+        const pool = new SpritePool(provider, inventory);
+        t.after(async () => {
+            await pool.close();
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        });
+        const create = provider.createSprite.bind(provider);
+        provider.createSprite = async () => {
+            throw Object.assign(new Error('max sprites per org exceeded'), { statusCode: 429, errorCode: 'concurrent_sprite_limit_exceeded' });
+        };
+        const progress: string[] = [];
+        await assert.rejects(startSpriteLogin(pool, request({ onProgress: message => progress.push(message) }), { slotWaitMs: 250 }),
+            RemoteLoginCapacityError);
+        assert.match(progress[0], /All Sprites are in use; waiting/);
+        const { sprite } = fakeSprite();
+        provider.setup = created => { Object.defineProperty(created, 'spawn', { value: sprite.spawn }); };
+        provider.createSprite = create;
+        const login = await startSpriteLogin(pool, request(), { slotWaitMs: 250 });
+        await login.close();
+        assert.equal(provider.created.length, 1);
+        assert.deepEqual(provider.deleted, [provider.created[0].name]);
+    });
+
     test('sets the OpenCode terminal size inside the Sprite PTY before launching the CLI', async () => {
         const { sprite, calls } = fakeSprite();
         const login = await startSpriteLogin({ acquire: async () => ({ sprite }) as never, discard: async () => {} },
@@ -318,13 +380,13 @@ describe('Sprites interactive login', () => {
         await login.close();
     });
 
-    test('a full pool fails with the cap and PROPR_SPRITES_MAX in the message', async () => {
+    test('a busy login slot fails with guidance about the token cap', async () => {
         const pool = {
-            acquire: async () => { throw new SpritePoolCapacityError('No Sprite available: cap 3 reached after 30s', 3); },
+            acquire: async () => { throw new SpritePoolCapacityError('No Sprite available after waiting 30s for capacity'); },
             discard: async () => {},
         };
         await assert.rejects(startSpriteLogin(pool, request()),
-            (error: Error) => error instanceof RemoteLoginCapacityError && /all 3 Sprite slots \(PROPR_SPRITES_MAX\)/.test(error.message));
+            (error: Error) => error instanceof RemoteLoginCapacityError && /your token cap leaves one Sprite available/.test(error.message));
     });
 });
 

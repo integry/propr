@@ -42,8 +42,10 @@ function spritesPanel(prefix: string): string {
 <p class="hint">Create a token on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprites tokens page")}.</p>
 <p class="hint">Switch org there to use an org other than personal.</p>
 <p class="hint">Recommended scope:</p>
-<ol class="scope"><li>Name prefix: <code>${escapeHtml(prefix)}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li></ol>
-${why(`<p>The Free Plan allows 3 Sprites per org. Set a token cap of 2 or 3 to leave room for parallel agents if you raise the pool size (<code>PROPR_SPRITES_MAX</code>). Setup starts with one Sprite.</p>
+<ol class="scope"><li>Name prefix: <code>${escapeHtml(prefix)}</code></li><li>Max Sprites: 3 on the Free Plan.</li><li>Expiry: optional.</li></ol>
+${why(`<p>Setup starts with two Sprites for parallel tasks.</p>
+<p>The Free Plan allows 3 Sprites per org.</p>
+<p>Set a token cap of 3 to leave one Sprite available for agent logins.</p>
 <p>The prefix limits access to this instance's Sprites, named <code>${escapeHtml(prefix)}&lt;id&gt;</code>. The token check lists Sprites under that prefix.</p>`)}
 ${why(`The Sprites belong to the Sprites organization, not to the Fly app, so deleting the app leaves them behind, using the organization's Sprite slots. Before you delete the app, open <strong>Settings → Maintenance → Agent runtime</strong> and select <strong>Remove all Sprites of this instance</strong>, or delete the Sprites named <code>${escapeHtml(prefix)}*</code> in the ${externalLink(SPRITES_DASHBOARD_URL, 'Sprites dashboard')}. ${externalLink(REMOVING_DOCS_URL, 'Removing ProPR')}`, 'Removing ProPR')}`;
 }
