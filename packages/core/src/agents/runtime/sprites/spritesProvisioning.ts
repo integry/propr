@@ -77,13 +77,11 @@ export class SpritePool {
             if (this.inventory && created.name !== name) throw new Error('Provider returned an unexpected Sprite name');
             return created;
         })();
-        let sprite: Sprite;
-        try { sprite = await startupStep(signal, () => creating); }
-        catch (error) {
+        const sprite = await startupStep(signal, () => creating).catch(async error => {
             if (signal.aborted) void creating.then(late => this.discard(late), () => this.inventory?.stopRenewing(name)).catch(() => {});
             else this.inventory?.stopRenewing(name);
             throw error;
-        }
+        });
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
         try {
             const step = <T>(operation: () => Promise<T>) => startupStep(signal, operation);
@@ -94,12 +92,11 @@ export class SpritePool {
                 await step(() => fs.writeFile(dir + '/' + file, readFileSync(path.join(projectRoot(), 'scripts', file))));
             }
             const pins = Object.entries(readSpritesCliPins()).map(([name, value]) => `${name}=${value}`);
-            const setup = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
+            const { stderr } = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
                 { signal, timeout: 20 * 60_000 }));
             const warningPrefix = 'ProPR Sprite setup: Warning: ';
-            for (const line of setup.stderr.toString().split('\n')) {
-                if (line.startsWith(warningPrefix)) logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length));
-            }
+            stderr.toString().split('\n').filter(line => line.startsWith(warningPrefix))
+                .forEach(line => logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length)));
             // Instance runtime packages go into the clean checkpoint, so every run on this Sprite has them.
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.
@@ -120,11 +117,9 @@ export class SpritePool {
             // Decide before the discard: deleting the Sprite releases its lease, which is part of
             // `signal`, so checking afterwards would report every failure as "Sprite lease expired".
             const cancelled = signal.aborted ? signal.reason : undefined;
-            try {
-                await this.discard(sprite);
-            } catch (cleanupError) {
+            await this.discard(sprite).catch(cleanupError => {
                 throw new AggregateError([failure, cleanupError], `${failure.message} (also failed to delete Sprite ${sprite.name})`);
-            }
+            });
             if (cancelled !== undefined) throw cancelled;
             throw failure;
         }
