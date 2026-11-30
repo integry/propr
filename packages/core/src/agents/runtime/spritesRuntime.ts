@@ -16,8 +16,8 @@ import { SpritePool, startupStep, type Slot, type SpriteClient } from './sprites
 import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
-import { prepareSpriteRun, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec, AgentRuntime } from './types.js';
+import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import logger from '../../utils/logger.js';
 import { LiveOutputLog } from '../impl/utils/liveOutputLog.js';
@@ -87,6 +87,30 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             logger.warn('Sprite pool initialization failed. Will retry in five minutes or at the next launch.');
             if (!this.closing) this.startupRetry = setTimeout(() => void this.initialize(), 5 * 60_000).unref();
         }
+    }
+
+    async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        if (!token || this.closing) return 'unavailable';
+        const cwd = spriteRunWorkdir(taskId);
+        return startupStep(AbortSignal.timeout(30_000), async () => {
+            const pool = await this.getPool(token);
+            const sprites = await pool.listManagedSprites();
+            if (!sprites) return 'unavailable';
+            const lists = await Promise.allSettled(sprites.map(sprite => sprite.listSessions()));
+            let liveness: AgentRunLiveness = 'not_found';
+            for (const list of lists) {
+                if (list.status === 'rejected') { liveness = 'unavailable'; continue; }
+                // A detached session can remain live without an active connection.
+                for (const session of list.value) {
+                    if (session.tty) continue;
+                    if (session.workdir === cwd) return 'running';
+                    // Older launches shared the inbox and cannot be attributed to a task.
+                    if (session.workdir === spriteInbox) liveness = 'unavailable';
+                }
+            }
+            return liveness;
+        });
     }
 
     private getPool(token: string) {
@@ -170,7 +194,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         const result = (async () => {
             const refusal = await startupStep(signal, () => admitCostExecution('sprites', [], { ...options, agentRun: { spec } }));
             if (refusal) return refuseCostExecution(refusal, options.preserveOutputOnTimeout ?? false);
-            const inputPath = `/opt/propr/inbox/${randomUUID()}.json`;
+            const inputPath = `${spriteRunWorkdir(options.taskId)}/${randomUUID()}.json`;
             const launch = { spec, options, token, inputPath, skillFiles: extension?.skillFiles };
             const validated = validateSpriteRun(launch, envDefaults);
             const ready = await startupStep(signal, () => pool);

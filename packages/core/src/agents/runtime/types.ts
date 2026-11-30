@@ -374,6 +374,8 @@ export interface AgentRuntime<Options = unknown, Result extends AgentRunResult =
     readonly kind: string;
     readonly capabilities: AgentRuntimeCapabilities;
     close?(): Promise<void>;
+    /** Check for an execution by task ID, including runs started by another worker. */
+    inspectTaskLiveness?(taskId: string): Promise<AgentRunLiveness>;
     start(spec: AgentRunSpec, options?: Options): AgentRunHandle<Result>;
     /**
      * For runtimes without bind mounts: why a bind cannot be provided another

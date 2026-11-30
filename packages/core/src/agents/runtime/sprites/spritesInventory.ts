@@ -212,6 +212,10 @@ export class SpriteInventory {
     get cap() { return this.config.cap; }
     get queueMinutes() { return this.config.queueMinutes; }
 
+    async listManagedSprites() {
+        return (await this.provider.listAllSprites(this.prefix)).filter(sprite => this.matches(sprite.name));
+    }
+
     static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis) {
         const cap = positive(env.PROPR_SPRITES_MAX, 2, 'PROPR_SPRITES_MAX');
         const queueMinutes = positive(env.PROPR_SPRITES_QUEUE_TIMEOUT, 10, 'PROPR_SPRITES_QUEUE_TIMEOUT');

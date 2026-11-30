@@ -83,10 +83,11 @@ function fixture() {
 test('only capture files feed the result, the Fly credential stays off the guest and out of both streams', async () => {
     const { runtime, api, builder } = fixture();
     builder.env('PROPR_FLY_API_TOKEN', token).env('ALIAS', token).env('GH_TOKEN', 'test-github-secret');
-    const run = runtime.start(builder.build());
+    const run = runtime.start(builder.build(), { taskId: 'follow-up-task' });
     const displayed = text(run.stdout);
     const result = await run.wait();
     assert.equal(result.exitCode, 0);
+    assert.equal(api.launch?.config.metadata.propr_task_id, 'follow-up-task');
     assert.equal(result.stdout, 'authoritative [REDACTED]\n');
     assert.equal(await displayed, 'display only [REDACTED]\n');
     assert.equal(result.stderr, '');
@@ -102,6 +103,28 @@ test('only capture files feed the result, the Fly credential stays off the guest
     await Promise.all([run.release!(), run.release!()]);
     assert.equal(await run.readFile!(RESULT + '/status'), null);
     assert.equal(api.destroyed, 1);
+});
+
+test('inspects live and stopped Machines by exact task metadata', async t => {
+    const runtime = new FlyMachinesRuntime(undefined, env);
+    let records: { state?: string }[] = [];
+    const list = t.mock.method(globalThis, 'fetch', async (url: string) => {
+        const request = new URL(url);
+        assert.equal(request.pathname, '/v1/apps/agents/machines');
+        assert.equal(request.searchParams.get('metadata.propr_task_id'), 'follow-up:task/1');
+        return Response.json(records);
+    });
+    assert.equal(await runtime.inspectTaskLiveness('follow-up:task/1'), 'not_found');
+    for (const state of ['stopped', 'failed', 'archived']) {
+        records = [{ state }];
+        assert.equal(await runtime.inspectTaskLiveness('follow-up:task/1'), 'stopped');
+    }
+    records.push({ state: 'created' });
+    assert.equal(await runtime.inspectTaskLiveness('follow-up:task/1'), 'running');
+    records = [{}];
+    assert.equal(await runtime.inspectTaskLiveness('follow-up:task/1'), 'unavailable');
+    list.mock.mockImplementation(async () => new Response('', { status: 503 }));
+    await assert.rejects(runtime.inspectTaskLiveness('follow-up:task/1'), /HTTP 503/);
 });
 
 test('returned provider JSON retains numeric usage and tuning values while masking credentials', async () => {

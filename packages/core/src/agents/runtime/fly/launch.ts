@@ -141,8 +141,11 @@ function stageExtension(extension: FlyExtensionLaunch | undefined, add: AddFile)
 
 const mib = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 
-/** A clear refusal, before any Machine is created, for a configuration Fly would reject with an opaque create error. */
-function assertMachineConfigSize(bytes: number, extension: FlyExtensionLaunch | undefined) {
+function validateMachineConfig(launch: MachineLaunch, token: string, extension: FlyExtensionLaunch | undefined) {
+    const serialized = JSON.stringify(launch);
+    if (serialized.includes(token)) throw new Error('Fly API credential found in Machine configuration');
+    // Give a clear refusal before sending a configuration Fly would reject with an opaque create error.
+    const bytes = Buffer.byteLength(serialized);
     if (bytes <= MAX_FLY_MACHINE_CONFIG_BYTES) return;
     const skillBytes = (extension?.skillFiles ?? []).reduce((sum, file) => sum + file.content.length, 0);
     const lockBytes = (extension?.packageInstall?.servers ?? []).reduce((sum, server) => sum + Buffer.byteLength(server.lock) + Buffer.byteLength(server.packageJson), 0);
@@ -210,12 +213,12 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     add(RUN + '/stdin', options.stdinData ?? '');
     const name = 'propr-' + randomUUID();
     const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {
-        image: config.image, guest: config.guest, metadata: { propr_run_id: name }, auto_destroy: true, restart: { policy: 'no' },
+        image: config.image, guest: config.guest,
+        metadata: { propr_run_id: name, ...(options.taskId && { propr_task_id: options.taskId }) },
+        auto_destroy: true, restart: { policy: 'no' },
         processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/usr/bin/setpriv', '--no-new-privs', ...helper], cmd: ['launch'] }], files,
     } };
-    const serialized = JSON.stringify(launch);
-    if (serialized.includes(config.token)) throw new Error('Fly API credential found in Machine configuration');
-    assertMachineConfigSize(Buffer.byteLength(serialized), extension);
+    validateMachineConfig(launch, config.token, extension);
     return { launch, credentialPath, secrets: [...new Set([config.token, ...secrets].filter(Boolean))], packageServers: extensionStaged.packageServers,
         markerArgs: transportEnv.PROPR_REPO_SETUP === '0' || !setup ? [] : [setup.script],
         /** Have the Machine install the instance runtime packages as root before the agent starts (none: no apt step at all). */
