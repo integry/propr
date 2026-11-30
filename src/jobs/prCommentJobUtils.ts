@@ -363,8 +363,8 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
 export interface CleanupOptions {
     /** False when the attempt failed before publishing its work. */
     success?: boolean;
-    /** Keep renewal active through slow deletion, then drain it before releasing. */
-    beforeReleaseLock?: () => Promise<void>;
+    /** Releases the lease after cleanup, including stopping any renewal. */
+    releaseLock?: () => Promise<boolean>;
     /** Capacity deferral keeps pending work on the same delayed job. */
     skipPendingCommentFollowup?: boolean;
     stateManager: WorkerStateManager; lockKey: string; lockToken: string;
@@ -401,8 +401,8 @@ export async function cleanupJob(options: CleanupOptions): Promise<void> {
         }
     }
 
-    await options.beforeReleaseLock?.();
-    if (await releasePRProcessingLock(redisClient, lockKey, lockToken)) {
+    const releaseLock = options.releaseLock ?? (() => releasePRProcessingLock(redisClient, lockKey, lockToken));
+    if (await releaseLock()) {
         correlatedLogger.debug('Released PR processing lock');
     }
 

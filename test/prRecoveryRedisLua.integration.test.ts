@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { Redis } from 'ioredis';
 import {
+    acquireCurrentPRProcessingLock,
     acquirePRProcessingLock,
-    ensurePRProcessingLockToken,
+    createPRProcessingLockToken,
     releasePRProcessingLock,
 } from '../src/jobs/prProcessingLock.js';
 
@@ -96,13 +97,21 @@ test('real Redis atomically claims/restores comments and fences a replacement le
         );
         assert.ok(await redis.ttl(pendingKey) > 0);
 
-        await redis.set(lockKey, 'lease-b', 'EX', 60);
-        const replacementData: { prProcessingLockToken?: string } = {};
-        const leaseC = await ensurePRProcessingLockToken(replacementData, 'correlation-c', async () => {});
-        assert.notEqual(leaseC, 'lease-b');
-        assert.equal(await acquirePRProcessingLock(redis, lockKey, leaseC, 60), false);
-        assert.equal(await releasePRProcessingLock(redis, lockKey, leaseC), false);
-        assert.equal(await redis.get(lockKey), 'lease-b');
+        const correlationId = 'correlation-c';
+        const earlierToken = createPRProcessingLockToken(correlationId);
+        const lockToken = createPRProcessingLockToken(correlationId);
+        const acquire = () => acquireCurrentPRProcessingLock(redis, {
+            lockKey, lockToken, correlationId, onContended: () => {},
+        }, async () => lockKey);
+        assert.equal(await acquirePRProcessingLock(redis, lockKey, earlierToken), true);
+        assert.equal(await acquire(), null);
+
+        await redis.expire(lockKey, 3420);
+        const otherToken = createPRProcessingLockToken('other-job');
+        assert.equal(await acquirePRProcessingLock(redis, lockKey, otherToken, { correlationId: 'other-job' }), false);
+        assert.equal(await acquire(), lockKey);
+        assert.equal(await releasePRProcessingLock(redis, lockKey, earlierToken), false);
+        assert.equal(await redis.get(lockKey), lockToken);
     } finally {
         await redis.del(pendingKey, lockKey).catch(() => 0);
         redis.disconnect();

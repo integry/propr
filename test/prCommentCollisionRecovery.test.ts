@@ -35,11 +35,6 @@ const {
     schedulePRCommentRecovery,
 } = await import('../src/jobs/prCommentCollisionRecovery.js');
 const { DelayedError } = await import('bullmq');
-const {
-    acquirePRProcessingLock,
-    ensurePRProcessingLockToken,
-    releasePRProcessingLock,
-} = await import('../src/jobs/prProcessingLock.js');
 
 describe('PR comment container collision recovery', () => {
     test('continues past stopped containers but defers live and unavailable inspection', async () => {
@@ -192,7 +187,7 @@ describe('PR comment container collision recovery', () => {
         assert.equal(replacementState.state, 'processing');
     });
 
-    test('retains A and live B for C while giving C fresh lease ownership', async () => {
+    test('records both collision ancestors on the replacement', async () => {
         queueAdd.mock.resetCalls();
         exactLiveness = 'not_found';
         exactLivenessByTask.clear();
@@ -206,15 +201,6 @@ describe('PR comment container collision recovery', () => {
                 return state;
             },
             async updateHistoryMetadata() {},
-        };
-        let liveLease = 'lease-b';
-        const lockRedis = {
-            async set() { return null; },
-            async eval(script: string, _keyCount: number, _key: string, token: string) {
-                if (token !== liveLease) return 0;
-                if (script.includes("redis.call('del'")) liveLease = '';
-                return 1;
-            },
         };
         const job = {
             id: 'attempt-b',
@@ -233,23 +219,15 @@ describe('PR comment container collision recovery', () => {
             job: job as never,
             taskId: 'attempt-b',
             stateManager: stateManager as never,
-            redisClient: lockRedis as never,
+            redisClient: {} as never,
             pickedUpComments: [],
             correlatedLogger: { info: mock.fn(), warn: mock.fn() } as never,
-            releaseLock: () => releasePRProcessingLock(lockRedis as never, 'lock:pr', 'lease-b'),
         });
 
         assert.equal(decision.result?.reason, 'agent_container_already_running');
         const queuedData = queueAdd.mock.calls[0].arguments[1];
         assert.deepStrictEqual(queuedData.containerCollisionTaskIds, ['attempt-a', 'attempt-b']);
         assert.equal(queuedData.prProcessingLockToken, undefined);
-        assert.equal(liveLease, 'lease-b', 'same-job recovery must not release its live predecessor lease');
-
-        const leaseC = await ensurePRProcessingLockToken(queuedData, 'correlation-1', async () => {});
-        assert.notEqual(leaseC, 'lease-b');
-        assert.equal(await acquirePRProcessingLock(lockRedis as never, 'lock:pr', leaseC), false);
-        assert.equal(await releasePRProcessingLock(lockRedis as never, 'lock:pr', leaseC), false);
-        assert.equal(liveLease, 'lease-b');
         exactLivenessByTask.clear();
     });
 

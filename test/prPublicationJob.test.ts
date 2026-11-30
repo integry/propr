@@ -30,6 +30,8 @@ let handledStartingComment: unknown;
 let handledTaskIds: string[] = [];
 let onPrepare: (() => void) | undefined;
 let onTaskStateRead: ((taskId: string) => void) | undefined;
+let collisionTaskId: string | undefined;
+let queueAddError: Error | undefined;
 const log = { info() {}, warn() {}, error() {}, debug() {} };
 const taskStates = new Map<string, string>();
 let resolvedWorkflow: ResolvedRepositoryWorkflow | undefined;
@@ -119,10 +121,16 @@ await mock.module('@propr/core', { namedExports: {
         reconciledLimits.push(limit);
         if (limit && otherRuns + 1 > limit) throw new RepositoryWorkflowCapacityError();
     },
-    // Used by the real recovery and pending-comment helpers: no agent container is running.
-    inspectTaskContainerLivenessForTask: async () => ({ liveness: 'not_found', container: null }),
+    // Used by the real recovery and pending-comment helpers.
+    inspectTaskContainerLivenessForTask: async (taskId: string) => taskId === collisionTaskId
+        ? { liveness: 'running', container: { id: 'earlier-container' } }
+        : { liveness: 'not_found', container: null },
     inspectLegacyDockerContainerLivenessForTask: async () => 'not_found',
-    issueQueue: {}, getPendingPrCommentsKey,
+    issueQueue: { add: async () => {
+        events.push('queue-replacement');
+        if (queueAddError) throw queueAddError;
+        return { id: 'replacement-task' };
+    } }, getPendingPrCommentsKey,
     // Open network: no egress proxy and no timeline event.
     executeWithNetworkPolicy, networkEgressReportFromError, resolveNetworkPolicy,
     loadInstanceNetworkPolicy: async () => ({ mode: 'open', enforced: false, allow: [], ignoreRepositoryAllow: false }),
@@ -183,11 +191,10 @@ const modules: Record<string, Record<string, unknown>> = {
             handledTaskIds.push(context.taskId);
             await stateManager.updateTaskState(context.taskId, 'failed');
         },
-        cleanupJob: async (options: { skipPendingCommentFollowup?: boolean; worktreeInfo?: unknown; beforeReleaseLock?: () => Promise<void> }) => {
+        cleanupJob: async (options: { skipPendingCommentFollowup?: boolean; worktreeInfo?: unknown; releaseLock: () => Promise<boolean> }) => {
             events.push(options.skipPendingCommentFollowup ? 'cleanup-capacity' : 'cleanup');
             if (options.worktreeInfo) events.push('cleanup-worktree');
-            await options.beforeReleaseLock?.();
-            events.push('release:lock:pr:upstream:project:42');
+            await options.releaseLock();
         }, toClaudeResult: noOp, buildStartingWorkCommentBody: () => 'Starting work',
     },
     prPendingComments: {
@@ -237,7 +244,7 @@ const modules: Record<string, Record<string, unknown>> = {
             }
         },
         adoptPRProcessingLock: async () => 'adopted',
-        ensurePRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { events.push(`release:${key}`); },
+        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { events.push(`release:${key}`); return true; },
         startPRProcessingLockHeartbeat: () => async () => { events.push('stop-heartbeat'); },
     },
     // Durable handoff recovery is covered by test/followupHandoffRecovery.test.ts.
@@ -309,6 +316,7 @@ beforeEach(() => {
     cancellations.length = 0; deferralHistory.length = 0;
     events = []; continuation = undefined; preparationError = undefined; handledStartingComment = undefined;
     handledTaskIds = []; onPrepare = undefined; onTaskStateRead = undefined; pullRequestState = {};
+    collisionTaskId = undefined; queueAddError = undefined;
     realReentryHelpers = false; pendingCommentLists.clear(); combinedComments.length = 0;
     githubRoutes.length = 0; autoAssignmentCalls.length = 0;
 });
@@ -449,6 +457,30 @@ test('failed mapping revalidation releases the acquired lock without processing'
     assert.deepEqual(events, ['lock:pr:upstream:project:100', 'release:lock:pr:upstream:project:100']);
 });
 
+for (const scheduleFails of [false, true]) {
+    test(`batch follow-up releases its lease on collision recovery (schedule failure: ${scheduleFails})`, async () => {
+        realReentryHelpers = true;
+        const batch = job();
+        const pendingKey = getPendingPrCommentsKey('upstream', 'project', 42);
+        const comment = { id: 5, body: 'Implement', author: 'contributor', type: 'issue' };
+        pendingCommentLists.set(pendingKey, [JSON.stringify(comment)]);
+        collisionTaskId = batch.id;
+        if (scheduleFails) queueAddError = new Error('Queue unavailable');
+
+        const attempt = processPullRequestCommentJob({
+            ...batch, name: 'processPullRequestComment', data: { ...batch.data, comments: [] },
+        } as never);
+        if (scheduleFails) await assert.rejects(attempt, /Queue unavailable/);
+        else assert.deepEqual(await attempt, {
+            status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId: 'replacement-task',
+        });
+
+        assert.deepEqual(pendingCommentLists.get(pendingKey), [JSON.stringify(comment)]);
+        assert.ok(events.indexOf('lock:pr:upstream:project:42') < events.indexOf('queue-replacement'));
+        assert.ok(events.indexOf('queue-replacement') < events.indexOf('release:lock:pr:upstream:project:42'));
+        assert.ok(!events.includes('agent'));
+    });
+}
 
 for (const persistenceFails of [false, true]) {
     test(`PR capacity refusal preserves claims before releasing its lock (persist failure: ${persistenceFails})`, async () => {

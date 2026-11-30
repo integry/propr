@@ -141,7 +141,6 @@ interface PreExecutionRecoveryParams {
     redisClient: Redis;
     pickedUpComments: UnprocessedComment[];
     correlatedLogger: Logger;
-    releaseLock: () => Promise<unknown>;
 }
 
 export interface PreExecutionRecoveryDecision {
@@ -149,13 +148,9 @@ export interface PreExecutionRecoveryDecision {
     result?: { status: string; reason: string; replacementTaskId?: string };
 }
 
-type CancellationRecoveryParams = Omit<PreExecutionRecoveryParams, 'releaseLock'> & {
-    releaseLock?: () => Promise<unknown>;
-};
-
 /** Preserve a latest explicit user cancellation before any replacement is queued. */
 export async function evaluatePRCommentCancellation(
-    params: CancellationRecoveryParams,
+    params: PreExecutionRecoveryParams,
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, stateManager, redisClient, pickedUpComments, correlatedLogger } = params;
     const preexistingState = await stateManager.getTaskState(taskId);
@@ -164,16 +159,12 @@ export async function evaluatePRCommentCancellation(
         return { preexistingState };
     }
 
-    try {
-        await restorePendingComments(pickedUpComments, {
-            repoOwner: job.data.repoOwner,
-            repoName: job.data.repoName,
-            pullRequestNumber: job.data.pullRequestNumber,
-            redisClient,
-        });
-    } finally {
-        await params.releaseLock?.();
-    }
+    await restorePendingComments(pickedUpComments, {
+        repoOwner: job.data.repoOwner,
+        repoName: job.data.repoName,
+        pullRequestNumber: job.data.pullRequestNumber,
+        redisClient,
+    });
     correlatedLogger.info({ taskId }, 'Task was already cancelled; preserving terminal state and not starting a recovery agent');
     return { preexistingState, result: { status: 'cancelled', reason: 'task_already_cancelled' } };
 }
@@ -235,7 +226,7 @@ export async function delayPRCommentJobInPlace(
  * leaving a cancelled task behind every retry.
  */
 export async function handlePRCommentLockContention(
-    params: CancellationRecoveryParams,
+    params: PreExecutionRecoveryParams,
 ): Promise<{ status: string; reason: string; replacementTaskId?: string }> {
     const cancellationDecision = await evaluatePRCommentCancellation(params);
     if (cancellationDecision.result) return cancellationDecision.result;
@@ -250,24 +241,6 @@ export async function handlePRCommentLockContention(
         reason: 'pr_locked_by_other_job',
     });
     return { status: 'rescheduled', reason: 'pr_locked_by_other_job', replacementTaskId };
-}
-
-async function scheduleRecoveryAndRelease(
-    params: PreExecutionRecoveryParams,
-    options: {
-        delay: number;
-        reason: string;
-        containerCollisionTaskId?: string;
-        containerCollisionTaskIds?: string[];
-        preserveLock?: boolean;
-    },
-): Promise<string | undefined> {
-    const { preserveLock, ...recoveryOptions } = options;
-    try {
-        return await schedulePRCommentRecovery({ ...params, ...recoveryOptions });
-    } finally {
-        if (!preserveLock) await params.releaseLock();
-    }
 }
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
@@ -294,18 +267,19 @@ export async function evaluatePRCommentPreExecutionRecovery(
             containerId: collision.inspection.container?.id,
             containerName: collision.inspection.container?.name,
         }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
-        const replacementTaskId = await scheduleRecoveryAndRelease(params, {
+        const replacementTaskId = await schedulePRCommentRecovery({
+            ...params,
             delay: 60000,
             reason: 'agent_container_already_running',
             containerCollisionTaskId: job.data.containerCollisionTaskId ?? collision.taskId,
             containerCollisionTaskIds: [...new Set([...collisionAncestorTaskIds, collision.taskId])],
-            preserveLock: collision.taskId === taskId,
         });
         return { preexistingState, result: { status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId } };
     }
 
     if (collisionCancellation) {
-        const replacementTaskId = await scheduleRecoveryAndRelease(params, {
+        const replacementTaskId = await schedulePRCommentRecovery({
+            ...params,
             delay: 3000,
             reason: 'cancelled_collision_attempt_recovery',
         });
