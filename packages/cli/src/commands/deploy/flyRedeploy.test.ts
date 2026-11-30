@@ -555,7 +555,7 @@ test("a dry run selects the GitHub auth and intake a real first deploy sets, own
     ["Connect", TUNNEL_FLAGS, ownAppWithRelay],
   ];
   for (const [label, flags, envFile] of cases) {
-    const options = { app: "my-propr", legacyDocker: true, ...flags };
+    const options = { app: "my-propr", legacyDocker: true, machineStopToken: "FlyV1 test-stop-token", ...flags };
     const prepared = prepareFlyDeploy(options, IMAGES, { PROPR_ADMIN_USERS: "owner", ...envFile }, "gh", () => "-----BEGIN KEY-----\n");
     assert.equal(prepared.relayPlan.kind === "enroll", false, label);
     const generatedSecrets = { SESSION_SECRET: "s" };

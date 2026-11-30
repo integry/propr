@@ -89,7 +89,7 @@ export interface FlyDeployPlan {
   volumeSizeGb: number;
   agentRuntime: FlyAgentRuntime;
   /**
-   * Opt-in idle shutdown (#3770); undefined keeps the Machine always on. When
+   * Idle shutdown delay (#3770). An undefined delay keeps the Machine always on. When
    * idle, the app stops the whole Machine with the FLY_MACHINE_STOP_TOKEN_SECRET
    * token.
    */
