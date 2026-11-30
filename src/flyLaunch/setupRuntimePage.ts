@@ -50,7 +50,7 @@ function spritesPanel(prefix: string): string {
 <li>Paste the token here.</li>
 </ol>
 ${secretField('spritesToken', 'Sprites token')}
-${why(`<p>Setup starts with a pool of ${DEFAULT_SPRITE_TASK_POOL_SIZE} Sprites for parallel tasks.</p>
+${why(`<p>Setup starts with a pool of ${DEFAULT_SPRITE_TASK_POOL_SIZE} Sprites for up to ${DEFAULT_SPRITE_TASK_POOL_SIZE} parallel tasks.</p>
 <p>The Free Plan allows ${DEFAULT_SPRITE_TOKEN_CAP} Sprites per organization.</p>
 <p>With a token cap of ${DEFAULT_SPRITE_TOKEN_CAP}, one Sprite is reserved for interactive logins.</p>
 <p>The prefix limits access to this instance's Sprites, named <code>${escapeHtml(prefix)}&lt;id&gt;</code>. The token check lists Sprites under that prefix.</p>`)}

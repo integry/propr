@@ -1282,7 +1282,7 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assert.match(scope[1], /Max sprites 3 \(or your plan's limit\)/);
     assert.match(scope[1], /Expiry if you want one/);
     assert.equal(scope[2], 'Paste the token here.');
-    assert.match(page, /<p>Setup starts with a pool of 2 Sprites for parallel tasks\.<\/p>/);
+    assert.match(page, /<p>Setup starts with a pool of 2 Sprites for up to 2 parallel tasks\.<\/p>/);
     assert.match(page, /<p>The Free Plan allows 3 Sprites per organization\.<\/p>/);
     assert.match(page, /<p>With a token cap of 3, one Sprite is reserved for interactive logins\.<\/p>/);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
