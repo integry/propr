@@ -9,10 +9,10 @@
  *      fly` takes it from `propr login`; the wizard gets it from GitHub's
  *      device flow against the shared App (deviceFlow.ts), or, while the App
  *      does not enable device flow, from a token the user pastes. It is used
- *      for this one enrollment (installation discovery and enrollment, plus a
- *      revoke if a later step fails) and never stored, logged or rendered
- *      back; a device sign-in's token is held in memory only while the user
- *      picks between installations.
+ *      for installation discovery and enrollment (including revocation on
+ *      failure) and for verifying the first administrator. It is never
+ *      written to disk, logged or rendered. A device token can be held in
+ *      memory while the user picks between installations.
  *   3. The relay enrolls a relay token for the installation, labelled
  *      `fly:<app>@<host>` as the CLI labels it (POST /v1/relay-tokens).
  *   4. The new relay token mints one installation token to list the
@@ -22,7 +22,8 @@
  *      `routing_websocket`, so the instance needs no public webhook and no
  *      App of its own.
  *
- * Administrator and browser sign-in use the GitHub App's device flow.
+ * Only the verified identity is needed for administrator confirmation and
+ * the first dashboard session.
  *
  * Errors never carry tokens, codes or response bodies.
  */

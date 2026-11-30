@@ -29,6 +29,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { FLY_SETUP_SESSION_PATH, type FlySetupSession } from '../../packages/api/flySetupSession.js';
 import { GITHUB_APP_KEY_FILE, readLaunchConfig, writeLaunchConfig, type LaunchConfig, type LaunchRuntime } from './launchConfig.js';
 import type { LaunchStore } from './launchStore.js';
 import { SETUP_CLAIM_COOKIE, type SetupAccess } from './setupAccess.js';
@@ -40,23 +41,17 @@ import { DEFAULT_PROPR_GH_RELAY_URL, registerWakeTarget } from './connectSetup.j
 import { createConnectRoutes } from './connectRoutes.js';
 import { countAppMachines, RUNTIME_ENV_KEYS, spritesNamePrefix, validateRuntimeChoice, type RuntimeValidators } from './runtimeValidation.js';
 import type { InstanceInfo } from './setupLayout.js';
-import { readCookie, readForm, sendSetupAsset } from './setupHttp.js';
+import { readCookie, readForm, REFERRER_POLICY, sendSetupAsset, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
     adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
     startingPage, type RuntimeFormValues, type SetupStep,
 } from './setupPages.js';
 
-export { currentSetupStep, githubPath };
+export { currentSetupStep, githubPath, REFERRER_POLICY };
 
 const STATE_TTL_MS = 60 * 60_000;
 export const FLY_LAUNCH_IDLE_SHUTDOWN_AFTER = '15m';
-/**
- * Nothing (no code, no state) is sent to GitHub, but same-origin form POSTs
- * keep their Origin header: under `no-referrer` Chromium sends `Origin: null`,
- * which the origin check below would refuse.
- */
-export const REFERRER_POLICY = 'same-origin';
 
 export interface SetupWizardOptions {
     store: LaunchStore;
@@ -84,6 +79,7 @@ export interface SetupWizardOptions {
     /** The clock of the device sign-in's polling interval and expiry (tests). */
     now?: () => number;
     validators?: RuntimeValidators;
+    dashboardSession?: FlySetupSession;
     log?: (message: string) => void;
 }
 
@@ -139,17 +135,6 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         return true;
     };
 
-    const send = (response: ServerResponse, status: number, html: string, nonce?: string): void => {
-        response.writeHead(status, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'Referrer-Policy': REFERRER_POLICY,
-            'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY',
-            'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''}; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'`,
-        });
-        response.end(html);
-    };
     const redirect = (response: ServerResponse, location: string, cookie?: string): void => {
         response.writeHead(303, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': REFERRER_POLICY, ...(cookie ? { 'Set-Cookie': cookie } : {}) });
         response.end();
@@ -175,6 +160,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
         finishPage(instance, RUNTIME_LABELS[config.runtime!], error, {
             path: githubPath(config), checked: config.runtimeCheck, repositories: config.repositories, selected, idle,
+            signInAtFinish: Boolean(options.dashboardSession && config.connect && config.admin),
         });
 
     /** `form`: which GitHub form an error came from, so the page shows it there. */
@@ -183,7 +169,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         switch (currentSetupStep(config, keyExists())) {
             case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn() });
             case 'install': return installPage(instance, config.github!.slug, error);
-            case 'admin': return adminPage(instance, config.repositories ?? [], error, path);
+            case 'admin': return adminPage(instance, config.repositories ?? [], error, { path, verifiedLogin: config.connect ? config.admin?.login : undefined });
             case 'runtime': return showRuntime(config, error);
             case 'finish': return showFinish(config, error);
         }
@@ -208,7 +194,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         const manifest = launchGithubAppManifest(publicUrl, form.get('name') ?? undefined);
         const action = githubAppRegistrationUrl(form.get('org') ?? undefined, issueState('manifest'));
         const nonce = randomBytes(16).toString('base64');
-        send(response, 200, manifestRedirectPage(instance, action, manifest, nonce), nonce);
+        send(response, 200, manifestRedirectPage(instance, action, manifest, nonce), { nonce });
     };
 
     const manifestCreated: Route = async ({ response, url, config }) => {
@@ -222,6 +208,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             }
             return storeManifestCredentials(store, latest, credentials);
         });
+        connectRoutes.cancelEnrollment();
         log(`fly-launch: created GitHub App ${credentials.slug} (id ${credentials.id}); credentials stored on the volume`);
         redirect(response, githubAppInstallUrl(credentials.slug, issueState('install')));
     };
@@ -352,6 +339,9 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         });
         access.close();
         done = true;
+        const dashboardCookie = final.connect && final.admin && options.dashboardSession?.issue(final.admin, secureCookie);
+        const signIn = dashboardCookie ? { url: FLY_SETUP_SESSION_PATH, nonce: randomBytes(16).toString('base64') } : undefined;
+        if (dashboardCookie) response.setHeader('Set-Cookie', dashboardCookie);
         log(`fly-launch: setup complete (idle shutdown ${idle ? 'on' : 'off'}); starting ProPR`);
         // Setup is complete once `completedAt` is stored, whatever happens to this answer:
         // settle when it is sent, when its connection closes, or now if the browser already
@@ -361,7 +351,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         response.once('close', settle);
         // The wizard server closes after this answer; the browser must not reuse the connection.
         response.shouldKeepAlive = false;
-        send(response, 200, startingPage(instance));
+        send(response, 200, startingPage(instance, signIn), { nonce: signIn?.nonce, connectToSelf: Boolean(signIn) });
         if (response.destroyed || response.closed) settle();
     };
 
@@ -375,6 +365,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         'POST /setup/connect/device': connectRoutes.startDeviceSignIn,
         'GET /setup/connect/device': connectRoutes.deviceSignInProgress,
         'POST /setup/connect/device/cancel': connectRoutes.cancelDeviceSignIn,
+        'POST /setup/admin/confirm': connectRoutes.confirmAdministrator,
         'POST /setup/admin/device': connectRoutes.startAdminDevice,
         'GET /setup/admin/device': connectRoutes.adminDeviceProgress,
         'POST /setup/admin/device/cancel': connectRoutes.cancelAdminDevice,
@@ -396,7 +387,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
                 return send(response, 409, setupCompletedPage(instance));
             }
             const message = error instanceof GithubSetupError ? error.message : 'Something went wrong. Try again.';
-            if (!(error instanceof GithubSetupError)) log(`fly-launch: setup step failed: ${(error as Error)?.message ?? 'unknown error'}`);
+            if (!(error instanceof GithubSetupError)) log(`fly-launch: setup step failed (${url.pathname})`);
             send(response, 400, await stepPage(readLaunchConfig(store), message, url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
         }
     }

@@ -28,7 +28,8 @@ import { createClient, RedisClientType } from 'redis';
 import { Queue } from 'bullmq';
 import 'dotenv/config';
 import { Redis, RedisOptions } from 'ioredis';
-import { authenticateSocketRequest, setupAuth } from './auth.js';
+import { authenticateSocketRequest, createFlySetupSessionHandler, setupAuth } from './auth.js';
+import { FLY_SETUP_SESSION_PATH, type FlySetupSession } from './flySetupSession.js';
 import { configureDemoMode, createDemoRedisClient, demoModeReadOnlyMiddleware } from './demoMode.js';
 import { resolveGithubAuthMode, resolveGithubEventIntakeMode, validateIntakeModePrerequisites } from '@propr/shared';
 import { initSocketService, closeSocketService } from './services/socketService.js';
@@ -714,6 +715,7 @@ export interface StartedApiServer {
 export interface StartApiServerOptions {
   /** Install the standalone SIGTERM handler that closes and exits (default true). */
   installSignalHandlers?: boolean;
+  flySetupSession?: FlySetupSession;
 }
 
 async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
@@ -789,6 +791,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       connectMcpRegistration = startConnectMcpRegistration({ database: db });
       void connectMcpRegistration.trigger();
     }
+    if (!demoMode && options.flySetupSession) app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(options.flySetupSession));
     setupRoutes();
     // Configured Fleet transport is required for readiness. In a rolling overlap,
     // fail startup and let the supervisor restart after the old listener exits.

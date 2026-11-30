@@ -22,6 +22,7 @@
  */
 import { existsSync } from 'node:fs';
 import { FLY_LAUNCH_ENV } from '@propr/shared';
+import { createFlySetupSession, type FlySetupSession } from '../packages/api/flySetupSession.js';
 import { ensureBootSecrets, flyLaunchEnablesMcp } from './flyLaunch/bootSecrets.js';
 import { applyLaunchEnv, launchPublicUrl, readLaunchConfig, setupRequired, writeLaunchConfig } from './flyLaunch/launchConfig.js';
 import { createLaunchStore, launchStoreDir } from './flyLaunch/launchStore.js';
@@ -30,7 +31,7 @@ import { runSetupWizard } from './flyLaunch/setupWizard.js';
 
 const log = (message: string): void => console.log(message);
 
-export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env): Promise<() => Promise<void>> {
+export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, dashboardSession?: FlySetupSession): Promise<() => Promise<void>> {
     const startEnv = { ...env };
     const store = createLaunchStore(launchStoreDir(env));
     // Decided before the MCP defaults are applied: an operator MCP setting turns them off.
@@ -52,7 +53,7 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env): Pr
             log(`fly-launch: setup at ${publicUrl}/setup was already claimed by a browser; continue there`);
         }
         config = await runSetupWizard({
-            store, access, publicUrl,
+            store, access, publicUrl, dashboardSession,
             controlPlaneApp: env.FLY_APP_NAME?.trim(),
             // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
             ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),
@@ -66,6 +67,9 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env): Pr
         });
     }
     const applied = applyLaunchEnv(env, store, config, { mcp, keyExists: existsSync });
+    // A Fly secret can replace the installation or relay the wizard verified.
+    if (['GH_INSTALLATION_ID', 'PROPR_GH_RELAY_TOKEN', 'PROPR_GH_RELAY_URL', 'GH_AUTH_MODE', 'PROPR_WEB_AUTH_MODE']
+        .some(key => applied.overridden.includes(key) && env[key] !== config.env[key])) dashboardSession?.clear();
     log(`fly-launch: setup values applied: [${applied.applied.join(', ')}]${applied.overridden.length ? `, overridden by Fly secrets: [${applied.overridden.join(', ')}]` : ''}`);
 
     // Finish is durable before startup. Retry this import after a failed boot,
@@ -94,8 +98,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         console.error(`fly-launch: ${FLY_LAUNCH_ENV}=1 is not set; this entry is for a Fly dashboard launch (fly.toml). Use node dist/src/allInOne.js otherwise.`);
         process.exit(1);
     }
-    prepareFlyLaunch()
-        .then(async afterMigrations => (await import('./allInOne.js')).startAllInOne({ afterMigrations }))
+    const flySetupSession = createFlySetupSession();
+    prepareFlyLaunch(process.env, flySetupSession)
+        .then(async afterMigrations => (await import('./allInOne.js')).startAllInOne({ afterMigrations, flySetupSession }))
         .catch(error => {
             console.error(`fly-launch: startup failed: ${(error as Error)?.message ?? error}`);
             process.exit(1);

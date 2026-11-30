@@ -176,20 +176,24 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
     });
 }
 
-export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, path: GithubPath = 'own-app'): string {
+export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string } = {}): string {
+    const { path = 'own-app', verifiedLogin } = options;
     const app = path === 'connect' ? 'ProPR App' : 'App';
     const repositoryList = repositories.length
         ? `<ul class="hint">${repositories.slice(0, 8).map(name => `<li>${escapeHtml(name)}</li>`).join('')}${repositories.length > 8 ? `<li>${repositories.length - 8} more</li>` : ''}</ul>`
         : '';
     return renderPage(instance, {
-        title: 'Sign in as the administrator',
+        title: verifiedLogin ? 'Confirm the administrator' : 'Sign in as the administrator',
         step: 'admin',
         path,
         error,
         body: `${error ? '' : `<div class="notice" role="status"><strong>✓ ${app} installed</strong>${repositoryList}</div>`}
-<p>Sign in with GitHub to become the first administrator.</p>
+<p>${verifiedLogin ? `You are <strong>@${escapeHtml(verifiedLogin)}</strong>. You will be the first administrator.` : 'Sign in with GitHub to become the first administrator.'}</p>
 <p class="hint">You can add others later in Settings → Access.</p>
-${path === 'connect'
+${verifiedLogin
+        ? `<form method="post" action="/setup/admin/confirm"><button type="submit" data-busy="Confirming…">Continue as administrator</button></form>
+<form method="post" action="/setup/admin/device"><button class="secondary" type="submit" data-busy="Starting sign-in…">Use a different GitHub account</button></form>`
+        : path === 'connect'
     ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'
     : '<a class="button" href="/setup/github/signin" data-busy="Opening GitHub…">Sign in with GitHub</a>'}`,
     });
@@ -217,7 +221,7 @@ function repositoryPicker(repositories: string[], selected: ReadonlySet<string>)
 
 /** `checked`: what the runtime check found, shown as the step's notice. */
 export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?: string, options: {
-    path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean;
+    path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean; signInAtFinish?: boolean;
 } = {}): string {
     const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
     const check = checked?.split(' · ') ?? [];
@@ -236,16 +240,30 @@ ${repositoryPicker(repositories, selected)}
 <p class="hint">Off by default; a request starts the Machine again.</p>
 ${why(IDLE_WHY[path])}
 <button type="submit" data-busy="Starting…">Finish setup and start ProPR</button></form>
-<p class="hint">Next, sign in and add a model provider in Settings → Agents.</p>`,
+<p class="hint">Next, ${options.signInAtFinish ? '' : 'sign in and '}add a model provider in Settings → Agents.</p>`,
     });
 }
 
-export function startingPage(instance: InstanceInfo): string {
+export function startingPage(instance: InstanceInfo, signIn?: { url: string; nonce: string }): string {
     return renderPage(instance, {
         title: 'ProPR is starting',
         refreshSeconds: 20,
-        body: `<p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens in about 20 seconds.</p>
-<p>Sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>.</p>
+        refreshUrl: signIn?.url,
+        refreshWithoutScript: Boolean(signIn),
+        nonce: signIn?.nonce,
+        script: signIn && `async function waitForDashboard() {
+    try {
+        const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (response.ok && !(await response.json()).setup) {
+            location.replace(document.querySelector('[data-dashboard]').dataset.dashboard);
+            return;
+        }
+    } catch { /* The API is still starting. */ }
+    setTimeout(waitForDashboard, 2000);
+}
+setTimeout(waitForDashboard, 2000);`,
+        body: `<p class="waiting" role="status"${signIn ? ` data-dashboard="${escapeHtml(signIn.url)}"` : ''}><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens ${signIn ? 'when ProPR is ready' : 'in about 20 seconds'}.</p>
+<p>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</p>
 <p class="hint">Label an issue <code>AI</code> to get a pull request.</p>`,
     });
 }
