@@ -185,6 +185,11 @@ function shouldShowLogin(agentType: AgentType, health?: AgentHealthState): boole
   return isAgentLoginSupported(agentType) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
 }
 
+function getPiProviderStatuses(agent: AgentConfig, health?: AgentHealthState) {
+  if (!agent.enabled || agent.type !== 'pi' || health?.status === 'checking') return undefined;
+  return health?.credentials?.providerStatuses;
+}
+
 const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
   if (!enabled || health?.status === 'disabled') return (
     <span role="status" className="inline-flex items-center gap-1 text-[11px] text-slate-400">
@@ -275,9 +280,7 @@ const AgentCard: React.FC<AgentCardProps> = ({
   const currentModels = agent.supportedModels.filter(modelId => !isLegacyModel(agent.type, modelId));
   const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
 
-  const providerStatuses = agent.enabled && agent.type === 'pi' && health?.status !== 'checking'
-    ? health?.credentials?.providerStatuses
-    : undefined;
+  const providerStatuses = getPiProviderStatuses(agent, health);
   const renderModelRow = (modelId: string) => {
     const provider = providerStatuses && getPiLoginProviders([modelId])[0];
     const status = provider ? providerStatuses?.[provider] : undefined;
