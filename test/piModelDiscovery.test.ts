@@ -73,6 +73,28 @@ describe('parsePiListModelsOutput', () => {
     });
 });
 
+describe('Pi model discovery on remote runtimes', () => {
+    for (const runtime of ['sprites', 'fly-machines']) {
+        test(`lists the pinned Pi catalogue from stored credentials on ${runtime}`, async () => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
+            try {
+                const config = piConfig({ runtime, configPath: dir, supportedModels: [], defaultModel: undefined,
+                    envVars: { GEMINI_API_KEY: 'test-key' } });
+                fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+                    'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh' },
+                }), { mode: 0o600 });
+
+                const models = await new PiAgent(config).discoverModels();
+                assert.deepEqual([...new Set(models.map(model => model.provider))], ['google', 'openai-codex']);
+                assert.ok(models.some(model => model.provider === 'openai-codex' && model.model === 'gpt-6.2-astra'));
+                assert.ok(models.every(model => model.contextWindow && model.maxOutput));
+            } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+    }
+});
+
 describe('buildPiModelDiscoveryDockerArgs', () => {
     test('lists models with no network, a read-only credential mount, no write-back and keys by name only', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-list-models-'));

@@ -1,5 +1,5 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
@@ -18,7 +18,6 @@ import MistralApiKeyField from './MistralApiKeyField';
 import {
   createNewAgentFormData,
   buildAgentConfig,
-  formDataForNewAgentCredentialSetup,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId,
@@ -29,21 +28,12 @@ import {
 } from './agentCredentialSetupUtils';
 import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
-import ModelSelector from './ModelSelector';
+import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import PiAgentFields from './PiAgentFields';
-import { piModelDetails } from './piAgentFieldsUtils';
+import PiModelDiscovery from './PiModelDiscovery';
 import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
-import { envVarsAfterTypeChange, envVarsForCredentialSetup } from './piAgentFieldsUtils';
+import { envVarsAfterTypeChange, piModelProvider } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
-
-/** Discovery runs with a saved agent's credentials; a result belongs to the agent it was run for. */
-function piDiscoveryFieldProps(isEditing: boolean, agentId: string | undefined, discovery: PiModelDiscoveryResult | null) {
-  return { agentId: isEditing ? agentId : undefined, discovery: discovery && discovery.agentId === agentId ? discovery : null };
-}
-
-function piSelectorModelDetails(type: AgentType, agentId: string | undefined, discovery: PiModelDiscoveryResult | null) {
-  return type === 'pi' && discovery && discovery.agentId === agentId ? piModelDetails(discovery) : undefined;
-}
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
@@ -51,6 +41,8 @@ interface AgentConfigModalProps {
   onClose: () => void;
   onSave: (agent: AgentConfig, options?: { loginAfterSave: boolean; credential?: PendingAgentCredential }) => void;
   saving?: boolean;
+  modelsOnly?: boolean;
+  refreshPiModels?: boolean;
   onStoredCredentialRemoved?: (agentId: string) => void;
 }
 
@@ -70,12 +62,15 @@ function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, f
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved,
+  agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved, modelsOnly = false, refreshPiModels = false,
 }) => {
   const isEditing = agent !== null;
+  const dialogTitleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { dialogRef.current?.focus(); }, []);
   const runtimeData = useAgentExecutionCapabilities();
 
-  const [formData, setFormData] = useState<AgentFormData>(createNewAgentFormData);
+  const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
@@ -85,6 +80,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
+  const pi = formData.type === 'pi';
+  const piAgentId = pi ? storedCredentialAgentId(agent, 'pi') : undefined;
+  const discovery = piDiscovery?.agentId === piAgentId && formData.configPath === agent?.configPath ? piDiscovery : null;
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -148,13 +146,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, [agent]);
 
   const handleTypeChange = (newType: AgentType) => {
+    if (newType === formData.type) return;
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
-    // Pasted credentials and API keys depend on the type; others fall back to a login.
-    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste' || credentialSetup === 'apiKey';
+    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste';
+    setPiDiscovery(null);
     if (credentialSetup === 'paste' && !supportsPastedAgentCredentials(newType)) setCredentialSetup('login');
-    if (credentialSetup === 'apiKey' && newType !== 'pi') setCredentialSetup('login');
     setFormData(prev => ({
       ...prev,
       type: newType,
@@ -169,8 +167,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         : (prev.configPath === prevDefaults.configPath || isManagedAgentConfigPath(prev.configPath))
           ? defaults.configPath
           : prev.configPath,
-      supportedModels: defaults.defaultModels,
-      defaultModel: defaults.defaultModels[0],
+      supportedModels: newType === 'pi' ? [] : defaults.defaultModels,
+      defaultModel: newType === 'pi' ? undefined : defaults.defaultModels[0],
       // The previous type's provider keys have no field in the new type.
       envVars: envVarsAfterTypeChange(prev.type, prev),
       // Reset version to default when changing agent type
@@ -182,11 +180,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleCredentialSetupChange = (next: CredentialSetup) => {
     setCredentialSetup(next);
-    setErrors(prev => ({ ...prev, configPath: '', apiKeys: '' }));
+    setErrors(prev => ({ ...prev, configPath: '' }));
     setFormData(prev => ({
       ...prev,
-      // Pasted credentials and API keys keep a managed (initially empty) dir, not the host one.
-      configPath: (next === 'login' || next === 'paste' || next === 'apiKey') && isAgentLoginSupported(prev.type)
+      configPath: (next === 'login' || next === 'paste') && isAgentLoginSupported(prev.type)
         ? getManagedAgentConfigPath(prev.id!, prev.type)
         : AGENT_DEFAULTS[prev.type].configPath,
     }));
@@ -211,25 +208,29 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     }));
   };
 
-  const handleModelToggle = (modelId: string) => {
+  const updateModelSelection = (modelId: string, selected: boolean) => {
     setFormData(prev => {
-      const isSelected = prev.supportedModels.includes(modelId);
-      const newModels = isSelected
-        ? prev.supportedModels.filter(m => m !== modelId)
-        : [...prev.supportedModels, modelId];
-
-      // If deselecting the current default model, pick the first remaining model
-      let newDefaultModel = prev.defaultModel;
-      if (isSelected && prev.defaultModel === modelId) {
-        newDefaultModel = newModels[0] || undefined;
-      }
-
-      return { ...prev, supportedModels: newModels, defaultModel: newDefaultModel };
+      const supportedModels = selected
+        ? [...new Set([...prev.supportedModels, modelId])]
+        : prev.supportedModels.filter(id => id !== modelId);
+      const readyModel = supportedModels.find(id => discovery?.providers.includes(piModelProvider(id) ?? ''));
+      const fallback = pi ? (discovery ? readyModel : supportedModels[0])
+        : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
+      const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
+        ? prev.defaultModel
+        : fallback;
+      return { ...prev, supportedModels, defaultModel };
     });
   };
 
   const handleDefaultModelChange = (modelId: string) => {
-    setFormData(prev => ({ ...prev, defaultModel: modelId }));
+    setFormData(prev => ({
+      ...prev,
+      defaultModel: modelId,
+      supportedModels: pi && !prev.supportedModels.includes(modelId)
+        ? [...prev.supportedModels, modelId]
+        : prev.supportedModels,
+    }));
   };
 
   const handleSelectAllModels = () => {
@@ -252,7 +253,15 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   const validateForm = (): boolean => {
-    const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isEditing ? undefined : credentialSetup);
+    const isPiSetup = pi && !modelsOnly && (agent?.type !== 'pi' || agent.supportedModels.length === 0);
+    const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
+    if (pi && discovery && formData.supportedModels.length > 0) {
+      const currentDefault = formData.defaultModel;
+      const defaultReady = discovery.providers.includes(piModelProvider(currentDefault ?? '') ?? '');
+      if (!currentDefault || (!defaultReady && currentDefault !== agent?.defaultModel)) {
+        newErrors.supportedModels = 'Select a default model from a provider with credentials.';
+      }
+    }
     if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
     }
@@ -270,11 +279,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       return;
     }
 
-    // A new agent saves only the credentials of the setup it selected; an
-    // edited agent shows (and keeps) its keys whatever the setup.
-    const agentToSave = buildAgentConfig(isEditing
-      ? formData
-      : formDataForNewAgentCredentialSetup(formData, credentialSetup, envVarsForCredentialSetup(formData, credentialSetup)));
+    const agentToSave = buildAgentConfig(formData);
 
     const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
       ? pendingCredential
@@ -289,12 +294,32 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     });
   };
 
+  const selector: ModelSelectorProps = {
+    agentType: formData.type,
+    agentAlias: formData.alias,
+    supportedModels: formData.supportedModels,
+    defaultModel: formData.defaultModel,
+    availableModelIds: formData.type === 'opencode' ? discoveredOpenCodeModels : undefined,
+    modelCustomLabels: formData.modelCustomLabels,
+    modelReasoningLevels: formData.modelReasoningLevels,
+    errors,
+    onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
+    onDefaultModelChange: handleDefaultModelChange,
+    onSelectAll: handleSelectAllModels,
+    onDeselectAll: handleDeselectAllModels,
+    onCustomLabelChange: (modelId, label) => setFormData(prev => ({
+      ...prev,
+      modelCustomLabels: { ...prev.modelCustomLabels, [modelId]: label },
+    })),
+    onReasoningLevelChange: handleReasoningLevelChange,
+  };
+
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-lg max-w-2xl w-full max-h-[90vh] flex flex-col border border-gray-300 shadow-lg">
+      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} className="bg-white rounded-lg max-w-2xl w-full max-h-[90vh] flex flex-col border border-gray-300 shadow-lg outline-none">
         <div className="flex justify-between items-center px-4 py-3 border-b border-gray-200">
-          <h3 className="text-base font-semibold text-gray-900">
-            {isEditing ? 'Edit agent' : 'Add new agent'}
+          <h3 id={dialogTitleId} className="text-base font-semibold text-gray-900">
+            {modelsOnly ? `Edit models for ${agent?.alias}` : isEditing ? 'Edit agent' : 'Add new agent'}
           </h3>
           <button
             className="text-gray-500 hover:text-gray-700 text-2xl leading-none"
@@ -307,117 +332,105 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
-          <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
-            onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
-          <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
+          {!modelsOnly && <>
+            <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+            <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-          <CliVersionSelector
-            agentType={formData.type}
-            restriction={cliRestriction}
-            pinnedVersion={pinnedVersion}
-            refusal={refusal}
-            cliVersionType={formData.cliVersionType || 'default'}
-            cliVersion={formData.cliVersion}
-            cliVersionResolved={formData.cliVersionResolved}
-            versionData={versionData}
-            versionLoading={versionLoading}
-            onVersionTypeChange={handleVersionTypeChange}
-            onVersionChange={handleVersionChange}
-          />
-
-          {formData.type === 'vibe' && (
-            <MistralApiKeyField
-              value={formData.envVars?.MISTRAL_API_KEY || ''}
-              onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
+            <CliVersionSelector
+              agentType={formData.type}
+              restriction={cliRestriction}
+              pinnedVersion={pinnedVersion}
+              refusal={refusal}
+              cliVersionType={formData.cliVersionType || 'default'}
+              cliVersion={formData.cliVersion}
+              cliVersionResolved={formData.cliVersionResolved}
+              versionData={versionData}
+              versionLoading={versionLoading}
+              onVersionTypeChange={handleVersionTypeChange}
+              onVersionChange={handleVersionChange}
             />
-          )}
 
-          {/* Alias */}
-          <div>
-            <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
-              ID / Alias
-            </label>
-            <input
-              type="text"
-              id="alias"
-              value={formData.alias}
-              onChange={(e) => setFormData(prev => ({ ...prev, alias: e.target.value.toLowerCase() }))}
-              placeholder="e.g., primary-claude, fast-antigravity"
-              className={`w-full px-3 py-1.5 bg-gray-50 text-gray-900 border rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 font-mono text-sm ${
-                errors.alias ? 'border-red-500' : 'border-gray-300'
-              }`}
-            />
-            {errors.alias && <p className="mt-1 text-xs text-red-600">{errors.alias}</p>}
-            <p className="mt-1 text-xs text-gray-500">
-              Unique identifier using lowercase letters, numbers, and hyphens only.
-            </p>
-          </div>
+            {formData.type === 'vibe' && (
+              <MistralApiKeyField
+                value={formData.envVars?.MISTRAL_API_KEY || ''}
+                onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
+              />
+            )}
 
-          <AgentCredentialSetup
-            isEditing={isEditing}
-            type={formData.type}
-            configPath={formData.configPath}
-            credentialSetup={credentialSetup}
-            configPathError={errors.configPath}
-            onCredentialSetupChange={handleCredentialSetupChange}
-            onConfigPathChange={configPath => {
-              setFormData(prev => ({ ...prev, configPath }));
-            }}
-          />
+            {/* Alias */}
+            <div>
+              <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
+                ID / Alias
+              </label>
+              <input
+                type="text"
+                id="alias"
+                value={formData.alias}
+                onChange={(e) => setFormData(prev => ({ ...prev, alias: e.target.value.toLowerCase() }))}
+                placeholder="e.g., primary-claude, fast-antigravity"
+                className={`w-full px-3 py-1.5 bg-gray-50 text-gray-900 border rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 font-mono text-sm ${
+                  errors.alias ? 'border-red-500' : 'border-gray-300'
+                }`}
+              />
+              {errors.alias && <p className="mt-1 text-xs text-red-600">{errors.alias}</p>}
+              <p className="mt-1 text-xs text-gray-500">
+                Unique identifier using lowercase letters, numbers, and hyphens only.
+              </p>
+            </div>
 
-          {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
-            <AgentPastedCredentials
+            <AgentCredentialSetup
+              isEditing={isEditing}
               type={formData.type}
-              agentId={storedCredentialAgentId(agent, formData.type)}
-              value={pendingCredential}
-              onChange={next => {
-                setPendingCredential(next);
-                setErrors(prev => ({ ...prev, pastedCredential: '' }));
+              configPath={formData.configPath}
+              credentialSetup={credentialSetup}
+              configPathError={errors.configPath}
+              onCredentialSetupChange={handleCredentialSetupChange}
+              onConfigPathChange={configPath => {
+                setFormData(prev => ({ ...prev, configPath }));
               }}
-              onStoredCredentialRemoved={onStoredCredentialRemoved}
-              error={errors.pastedCredential}
             />
+
+            {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
+              <AgentPastedCredentials
+                type={formData.type}
+                agentId={storedCredentialAgentId(agent, formData.type)}
+                value={pendingCredential}
+                onChange={next => {
+                  setPendingCredential(next);
+                  setErrors(prev => ({ ...prev, pastedCredential: '' }));
+                }}
+                onStoredCredentialRemoved={onStoredCredentialRemoved}
+                error={errors.pastedCredential}
+              />
+            )}
+          </>}
+
+          {pi && isEditing && (
+            <>
+              <PiModelDiscovery
+                agentId={formData.configPath === agent.configPath ? piAgentId : undefined}
+                refreshOnOpen={refreshPiModels}
+                result={discovery}
+                onResult={setPiDiscovery}
+                selector={selector}
+              />
+              <PiAgentFields
+                supportedModels={formData.supportedModels}
+                defaultModel={formData.defaultModel}
+                envVars={formData.envVars || {}}
+                showApiKeys={!modelsOnly}
+                onEnvVarChange={(name, value) => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, [name]: value } }))}
+                onAddModel={modelId => updateModelSelection(modelId, true)}
+                discovery={discovery}
+              />
+            </>
           )}
 
-          {formData.type === 'pi' && (
-            <PiAgentFields
-              supportedModels={formData.supportedModels}
-              defaultModel={formData.defaultModel}
-              envVars={formData.envVars || {}}
-              showApiKeys={isEditing || credentialSetup === 'apiKey'}
-              apiKeyError={errors.apiKeys}
-              onEnvVarChange={(name, value) => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, [name]: value } }))}
-              onAddModel={modelId => setFormData(prev => ({
-                ...prev,
-                supportedModels: [...prev.supportedModels, modelId],
-                defaultModel: prev.defaultModel || modelId,
-              }))}
-              {...piDiscoveryFieldProps(isEditing, formData.id, piDiscovery)}
-              onDiscovery={setPiDiscovery}
-            />
+          {!pi && !modelsOnly && <ModelSelector {...selector} />}
+          {!modelsOnly && (
+            <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />
           )}
-
-          <ModelSelector
-            agentType={formData.type} agentAlias={formData.alias}
-            supportedModels={formData.supportedModels}
-            defaultModel={formData.defaultModel}
-            availableModelIds={formData.type === 'opencode' ? discoveredOpenCodeModels : undefined}
-            modelDetails={piSelectorModelDetails(formData.type, formData.id, piDiscovery)}
-            modelCustomLabels={formData.modelCustomLabels}
-            modelReasoningLevels={formData.modelReasoningLevels}
-            errors={errors}
-            onModelToggle={handleModelToggle}
-            onDefaultModelChange={handleDefaultModelChange}
-            onSelectAll={handleSelectAllModels}
-            onDeselectAll={handleDeselectAllModels}
-            onCustomLabelChange={(modelId, label) => setFormData(prev => ({
-              ...prev,
-              modelCustomLabels: { ...prev.modelCustomLabels, [modelId]: label }
-            }))}
-            onReasoningLevelChange={handleReasoningLevelChange}
-          />
-
-          <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />
         </form>
 
         <div className="flex justify-end gap-2 px-4 py-3 border-t border-gray-200">

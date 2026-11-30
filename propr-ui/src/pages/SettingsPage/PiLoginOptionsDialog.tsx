@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   getPiLoginProviders,
+  PI_MODELS,
   getPiProviderInfo,
   isValidAgentLoginProvider,
   type AgentLoginOptions,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
+import { getAgentCredentials } from '../../api/agentCredentialApi';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import { piLoginProviderChoices, piProviderLabel } from './piAgentFieldsUtils';
@@ -19,15 +21,30 @@ interface PiLoginOptionsDialogProps {
 const OTHER_PROVIDER = '__other__';
 
 const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onStart, onClose }) => {
-  const choices = useMemo(() => piLoginProviderChoices(agent), [agent]);
-  const defaultModel = agent.defaultModel || agent.supportedModels[0];
-  const defaultProvider = getPiLoginProviders([], defaultModel)[0];
-  const [selected, setSelected] = useState(defaultProvider ?? choices[0] ?? OTHER_PROVIDER);
+  const [loggedIn, setLoggedIn] = useState<string[]>([]);
+  const [selectedProvider, setSelected] = useState<string>();
   const [customProvider, setCustomProvider] = useState('');
+  const [lastProvider] = useState(() => {
+    try {
+      const provider = localStorage.getItem(`pi-last-login:${agent.id}`);
+      return provider && isValidAgentLoginProvider(provider) ? provider : undefined;
+    } catch { return undefined; }
+  });
+  const choices = useMemo(() => [...new Set([
+    ...piLoginProviderChoices(agent), ...loggedIn, ...(lastProvider ? [lastProvider] : []),
+  ])], [agent, loggedIn, lastProvider]);
+  const defaultModel = agent.defaultModel || agent.supportedModels[0];
+  const modelProviders = getPiLoginProviders(agent.supportedModels, defaultModel);
+  const defaultProvider = modelProviders[0];
+  const suggestedProvider = lastProvider ?? modelProviders.find(id => !loggedIn.includes(id))
+    ?? loggedIn[0] ?? choices[0] ?? OTHER_PROVIDER;
+  const selected = selectedProvider ?? suggestedProvider;
   const provider = (selected === OTHER_PROVIDER ? customProvider : selected).trim().toLowerCase();
   const info = getPiProviderInfo(provider);
-  const unlockedModels = [...new Set([...(defaultModel ? [defaultModel] : []), ...agent.supportedModels])]
-    .filter(model => getPiLoginProviders([model])[0] === provider)
+  const configuredModels = [...new Set([...(defaultModel ? [defaultModel] : []), ...agent.supportedModels])]
+    .filter(model => getPiLoginProviders([model])[0] === provider);
+  const unlockedModels = (configuredModels.length ? configuredModels : PI_MODELS
+    .filter(model => getPiLoginProviders([model.id])[0] === provider).map(model => model.id))
     .map(model => getModelDisplayName(model));
   // The method follows the resolved provider (a listed one or a typed custom
   // id): a choice made for one provider never carries over to another.
@@ -38,6 +55,14 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
   const setApiKey = (value: boolean) => setMethodChoice({ provider, apiKey: value });
   const dialogRef = useRef<HTMLDivElement>(null);
   const valid = isValidAgentLoginProvider(provider);
+
+  useEffect(() => {
+    let active = true;
+    void getAgentCredentials(agent.id).then(result => {
+      if (active) setLoggedIn(result.piProviders ?? []);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [agent.id]);
 
   useEffect(() => {
     dialogRef.current?.focus();
@@ -100,7 +125,7 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
               >
                 {choices.map(id => (
                   <option key={id} value={id}>
-                    {piProviderLabel(id)}{id === defaultProvider && ' (default model provider)'}
+                    {piProviderLabel(id)}{loggedIn.includes(id) && ' · Logged in'}{id === defaultProvider && ' (default model provider)'}
                   </option>
                 ))}
                 <option value={OTHER_PROVIDER}>Other provider…</option>
@@ -118,8 +143,8 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
               )}
               {provider && (
                 <div id="pi-login-provider-models" className="mt-2 space-y-1 text-xs text-gray-600" aria-live="polite">
-                  <p>{unlockedModels.length ? `Unlocks ${unlockedModels.join(', ')}.` : 'No configured models use this provider.'}</p>
-                  {defaultModel && defaultProvider && provider !== defaultProvider && (
+                  <p>{unlockedModels.length ? `Unlocks ${unlockedModels.join(', ')}.` : `Discovers the models available through ${piProviderLabel(provider)}.`}</p>
+                  {defaultModel && defaultProvider && provider !== defaultProvider && !loggedIn.includes(defaultProvider) && (
                     <p>The default model, {getModelDisplayName(defaultModel)}, requires a login for {piProviderLabel(defaultProvider)}.</p>
                   )}
                 </div>

@@ -26,6 +26,7 @@ const FOCUSABLE_SELECTOR = [
 interface AgentLoginModalProps {
   agent: AgentConfig;
   onClose: () => void;
+  onPiLoginSucceeded?: () => void;
 }
 
 interface AgentLoginSessionModalProps extends AgentLoginModalProps {
@@ -104,7 +105,7 @@ function LinkifiedOutput({ output }: { output: string }) {
   );
 }
 
-const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions }) => {
+const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions, onPiLoginSucceeded }) => {
   const [session, setSession] = useState<AgentLoginSession>();
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
@@ -143,6 +144,17 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     }
     onClose();
   }, [agent.id, onClose]);
+
+  const lastReportedSuccess = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (agent.type !== 'pi' || sessionStatus !== 'succeeded' || !sessionId || lastReportedSuccess.current === sessionId) return;
+    lastReportedSuccess.current = sessionId;
+    const provider = session?.provider ?? loginOptions?.provider;
+    if (provider) {
+      try { localStorage.setItem(`pi-last-login:${agent.id}`, provider); } catch { /* Storage can be disabled. */ }
+    }
+    onPiLoginSucceeded?.();
+  }, [agent.id, agent.type, sessionId, sessionStatus, session?.provider, loginOptions?.provider, onPiLoginSucceeded]);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -424,7 +436,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
  * Pi signs in to one provider per login, so its provider and method are chosen
  * before the login container starts. Other agents start immediately.
  */
-const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => {
+const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose, onPiLoginSucceeded }) => {
   // Options belong to the agent they were chosen for.
   const [chosen, setChosen] = useState<{ agentId: string; options: AgentLoginOptions }>();
   const loginOptions = chosen?.agentId === agent.id ? chosen.options : undefined;
@@ -438,7 +450,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose }) => 
       />
     );
   }
-  return <AgentLoginSessionModal agent={agent} onClose={onClose} loginOptions={loginOptions} />;
+  return <AgentLoginSessionModal agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
 };
 
 export default AgentLoginModal;

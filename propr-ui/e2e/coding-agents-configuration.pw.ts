@@ -47,6 +47,100 @@ async function expectHeaderRails(configuration: Locator) {
   await expect(configuration.getByText('Inactive', { exact: true })).toBeVisible();
 }
 
+const piAstra = 'pi-openai-codex/gpt-6.2-astra';
+
+function piDiscoveryResponse(agent: AgentConfig) {
+  return {
+    agentId: agent.id,
+    providers: ['openai-codex'],
+    models: [
+      { id: piAstra, model: 'gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', contextWindowLabel: '1.05M', inCatalog: true },
+      { id: 'pi-openai-codex/gpt-6-luna', model: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', contextWindowLabel: '272K', inCatalog: false },
+    ].map(model => ({ ...model, provider: 'openai-codex', thinking: true, images: true })),
+    catalog: AGENT_MODELS.pi.map(model => ({
+      id: model.id, provider: model.id.slice(3).split('/')[0], credentialed: model.id === piAstra,
+    })),
+    discoveredAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    cached: false,
+  };
+}
+
+test('adding Pi logs in first, discovers models and saves a ready default', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  let pi: AgentConfig | undefined;
+  let signedIn = false;
+  const responses = configurationResponses([]);
+  await page.route('**/api/**', async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/config/agents' && route.request().method() === 'POST') {
+      [pi] = route.request().postDataJSON().agents;
+      return route.fulfill({ json: { agents: [pi] } });
+    }
+    const agentBase = `/api/agents/${pi?.id}`;
+    if (pi && pathname === `${agentBase}/credentials`) {
+      return route.fulfill({ json: { agentId: pi.id, credentials: [], loginPresent: signedIn, piProviders: signedIn ? ['openai-codex'] : [] } });
+    }
+    if (pi && pathname === `${agentBase}/login-sessions`) {
+      expect(pi.supportedModels).toEqual([]);
+      expect(pi.defaultModel).toBeUndefined();
+      expect(route.request().postDataJSON()).toEqual({ provider: 'openai-codex' });
+      signedIn = true;
+      return route.fulfill({ json: { id: 'setup-login', agentId: pi.id, agentAlias: pi.alias, agentType: pi.type,
+        provider: 'openai-codex', status: 'succeeded', output: '' } });
+    }
+    if (pi && pathname.startsWith(`${agentBase}/discovered-models`)) {
+      expect(signedIn).toBe(true);
+      return route.fulfill({ json: piDiscoveryResponse(pi) });
+    }
+    if (pi && pathname === `${agentBase}/health`) {
+      return route.fulfill({ json: { agentId: pi.id, status: pi.defaultModel ? 'ready' : 'error', model: pi.defaultModel } });
+    }
+    return route.fulfill(pathname in responses
+      ? { json: responses[pathname] }
+      : { status: 503, json: { error: 'Unavailable in configuration fixture' } });
+  });
+
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Add first agent' }).click();
+  const add = page.getByRole('dialog', { name: 'Add new agent' });
+  await add.getByRole('button', { name: 'pi', exact: true }).click();
+  await expect(add.getByRole('checkbox', { name: /Claude Opus/ })).toHaveCount(0);
+  await add.getByRole('button', { name: 'Add Agent & Log In' }).click();
+
+  const login = page.getByRole('dialog', { name: 'Log in to pi' });
+  await login.getByRole('combobox', { name: 'Provider' }).selectOption('openai-codex');
+  await expect(login.getByRole('button', { name: /Sign in with an account/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(login.getByRole('button', { name: /Save an API key/ })).toBeVisible();
+  await login.getByRole('button', { name: 'Start login' }).click();
+
+  const editor = page.getByRole('dialog', { name: 'Edit models for pi' });
+  const provider = editor.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+  const model = provider.getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' });
+  await expect(model).not.toBeChecked();
+  await model.check();
+  await expect(provider.getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+  await expect(editor.getByText('Available after login').locator('..')).not.toHaveAttribute('open');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await page.mouse.move(0, 0);
+    await editor.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-discovered-models.png' });
+  }
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(editor).toHaveCount(0);
+  expect(pi?.supportedModels).toEqual([piAstra]);
+  expect(pi?.defaultModel).toEqual(piAstra);
+
+  const card = page.locator('.coding-agent-card');
+  await card.getByRole('button', { name: 'More actions for pi' }).click();
+  await card.getByRole('menuitem', { name: 'Edit models' }).click();
+  await expect(model).toBeChecked();
+  await editor.getByRole('button', { name: 'Cancel' }).click();
+  const refreshing = page.waitForRequest(request => request.url().endsWith('/discovered-models/refresh'));
+  await card.getByRole('button', { name: 'Discover models', exact: true }).click();
+  expect((await refreshing).method()).toBe('POST');
+  await expect(model).toBeChecked();
+});
+
 test('Pi shows model readiness after logging in to a provider other than the default', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   const pi = {
@@ -55,10 +149,23 @@ test('Pi shows model readiness after logging in to a provider other than the def
     supportedModels: AGENT_DEFAULTS.pi.defaultModels, defaultModel: AGENT_DEFAULTS.pi.defaultModels[0],
   } satisfies AgentConfig;
   let signedIn = false;
+  let savedDefault = pi.defaultModel;
   const responses = configurationResponses([pi]);
   await page.route('**/api/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/config/agents' && route.request().method() === 'POST') {
+      const updated = route.request().postDataJSON().agents;
+      savedDefault = updated[0].defaultModel;
+      return route.fulfill({ json: { agents: updated } });
+    }
+    if (pathname === '/api/agents/pi-config/credentials') {
+      return route.fulfill({ json: { agentId: pi.id, credentials: [], loginPresent: signedIn, piProviders: signedIn ? ['openai-codex'] : [] } });
+    }
+    if (pathname.startsWith('/api/agents/pi-config/discovered-models')) {
+      return route.fulfill({ json: piDiscoveryResponse(pi) });
+    }
     if (pathname === '/api/agents/pi-config/health') {
+      if (savedDefault === piAstra) return route.fulfill({ json: { agentId: pi.id, status: 'ready', model: piAstra } });
       return route.fulfill({ json: {
         agentId: pi.id, status: 'error', model: pi.defaultModel, errorCode: 'auth_required',
         error: signedIn ? 'Credentials are available for another Pi provider.' : 'No login is stored for this agent.',
@@ -92,27 +199,40 @@ test('Pi shows model readiness after logging in to a provider other than the def
   const provider = dialog.getByRole('combobox', { name: 'Provider' });
   await expect(provider).toHaveValue('anthropic');
   await expect(dialog.getByText('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
-  if (process.env.PROPR_CAPTURE_PREVIEWS) {
-    await page.mouse.move(0, 0);
-    await dialog.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-login-provider.png' });
-  }
   await provider.selectOption('openai-codex');
   await expect(dialog.getByText('Unlocks Pi GPT-6.2 Astra.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Start login' }).click();
-  await expect(dialog.getByText('Authenticated', { exact: true })).toBeVisible();
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit models for pi' });
+  await expect(editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' })).toBeVisible();
+  await editor.getByRole('button', { name: 'Cancel' }).click();
 
   await expect(alert).toContainText('Default model needs login');
   await expect(alert).toContainText('Credentials are available for OpenAI (ChatGPT subscription).');
   await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
   await card.getByRole('button', { name: 'Expand pi models' }).click();
   await expect(card.getByRole('button', { name: /Select Pi GPT-6.2 Astra.*Ready/ })).toBeEnabled();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5.*Needs login/ })).toBeVisible();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Sonnet 5.5.*Needs login/ })).toBeVisible();
+  const disclosure = card.getByText('Available after login', { exact: false });
+  await expect(disclosure.locator('..')).not.toHaveAttribute('open');
   if (process.env.PROPR_CAPTURE_PREVIEWS) {
     await page.mouse.move(0, 0);
-    await card.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-model-readiness.png' });
+    await card.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-card-actions.png' });
   }
+  await disclosure.click();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5.*Needs login/ })).toBeDisabled();
+
+  await card.getByRole('button', { name: 'Log in', exact: true }).click();
+  await expect(provider).toHaveValue('openai-codex');
+  await expect(provider.locator('option[value="openai-codex"]')).toContainText('Logged in');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await page.mouse.move(0, 0);
+    await page.getByRole('dialog', { name: 'Log in to pi' }).screenshot({ animations: 'disabled', path: '../.propr/previews/pi-login-provider.png' });
+  }
+  await page.getByRole('dialog', { name: 'Log in to pi' }).getByRole('button', { name: 'Cancel' }).click();
+  await card.getByRole('button', { name: 'Edit models', exact: true }).click();
+  await editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' }).click();
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(editor).toHaveCount(0);
+  expect(savedDefault).toBe(piAstra);
 });
 
 /**

@@ -115,4 +115,6 @@ export interface AgentCredentialStatusResponse {
   credentials: PastedAgentCredentialStatus[];
   /** Whether a stored interactive login (for example Claude's .credentials.json) is present. */
   loginPresent: boolean;
+  /** Pi providers covered by saved credentials or configured API keys. */
+  piProviders?: string[];
 }

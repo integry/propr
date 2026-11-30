@@ -26,6 +26,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "1.6.1",
     "@fly/sprites": "0.2.5",
     "@octokit/auth-app": "^8.0.1",
     "@octokit/core": "^7.0.2",

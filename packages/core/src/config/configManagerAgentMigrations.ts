@@ -70,8 +70,9 @@ function applyDefaultAgentFields(agent: AgentConfig): boolean {
         logger.info({ agentAlias: agent.alias, dockerImage: agent.dockerImage }, 'Normalized agent Docker image');
     }
 
-    if (!agent.supportedModels || agent.supportedModels.length === 0) {
-        agent.supportedModels = [...defaults.defaultModels];
+    // Pi accounts start with no models and choose them after saving credentials.
+    if (!agent.supportedModels || (agent.type !== 'pi' && agent.supportedModels.length === 0)) {
+        agent.supportedModels = agent.type === 'pi' ? [] : [...defaults.defaultModels];
         migrated = true;
         logger.info({ agentAlias: agent.alias, supportedModels: agent.supportedModels }, 'Added default agent models');
     }

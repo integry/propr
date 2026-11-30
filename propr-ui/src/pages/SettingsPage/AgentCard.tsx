@@ -171,6 +171,8 @@ interface AgentCardProps {
   executionRuntime?: string;
   onLogin: () => void;
   onEdit: () => void;
+  onEditModels?: () => void;
+  onDiscoverModels?: () => void;
   onDelete: () => void;
   onToggle: () => void;
   onSelectModel?: (agentId: string, modelId: string) => void;
@@ -219,6 +221,8 @@ const AgentCard: React.FC<AgentCardProps> = ({
   executionRuntime,
   onLogin,
   onEdit,
+  onEditModels,
+  onDiscoverModels,
   onDelete,
   onToggle,
   onSelectModel,
@@ -281,6 +285,15 @@ const AgentCard: React.FC<AgentCardProps> = ({
   const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
 
   const providerStatuses = getPiProviderStatuses(agent, health);
+  const unavailableModels = currentModels.filter(modelId => {
+    const provider = getPiLoginProviders([modelId])[0];
+    const status = provider && providerStatuses?.[provider];
+    return status === 'not_ready' || status === 'invalid';
+  });
+  const modelActions = [
+    ...(onEditModels ? [{ label: 'Edit models', run: onEditModels }] : []),
+    ...(onDiscoverModels ? [{ label: 'Discover models', run: onDiscoverModels }] : []),
+  ];
   const renderModelRow = (modelId: string) => {
     const provider = providerStatuses && getPiLoginProviders([modelId])[0];
     const status = provider ? providerStatuses?.[provider] : undefined;
@@ -293,7 +306,7 @@ const AgentCard: React.FC<AgentCardProps> = ({
         customLabel={agent.modelCustomLabels?.[modelId]}
         agentAlias={agent.alias}
         onSelect={() => onSelectModel?.(agent.id, modelId)}
-        selectionDisabled={!agent.enabled || !onSelectModel}
+        selectionDisabled={!agent.enabled || !onSelectModel || status === 'not_ready' || status === 'invalid'}
         credentialStatus={status ? MODEL_CREDENTIAL_STATUS[status] : undefined}
       />
     );
@@ -365,6 +378,11 @@ const AgentCard: React.FC<AgentCardProps> = ({
                     <LogIn className="h-3.5 w-3.5" aria-hidden="true" />Log in
                   </button>
                 )}
+                {agent.type === 'pi' && modelActions.map(action => (
+                  <button key={action.label} type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(action.run)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />{action.label}
+                  </button>
+                ))}
                 <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onEdit)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
                   <Pencil className="h-3.5 w-3.5" aria-hidden="true" />Edit path
                 </button>
@@ -391,8 +409,27 @@ const AgentCard: React.FC<AgentCardProps> = ({
       <AgentRuntimeLabel runtime={executionRuntime} />
       {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
+      {agent.type === 'pi' && modelActions.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {agent.supportedModels.length === 0 && (
+            <button type="button" onClick={onLogin} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Log in</button>
+          )}
+          {modelActions.map(action => (
+            <button key={action.label} type="button" onClick={action.run} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">{action.label}</button>
+          ))}
+        </div>
+      )}
+
       <div id={modelsId} hidden={!expanded} className="mt-2">
-        {currentModels.map(renderModelRow)}
+        {currentModels.filter(id => !unavailableModels.includes(id)).map(renderModelRow)}
+        {unavailableModels.length > 0 && (
+          <details className="mt-2">
+            <summary className="cursor-pointer rounded bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
+              Available after login ({unavailableModels.length})
+            </summary>
+            {unavailableModels.map(renderModelRow)}
+          </details>
+        )}
         <LegacyModelsToggle
           count={legacyModels.length}
           expanded={showLegacyModels}

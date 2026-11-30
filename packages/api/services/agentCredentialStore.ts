@@ -13,6 +13,7 @@ import {
   CredentialBrokerError,
   describePastedCredentials,
   environmentCredentialPresent,
+  getStoredPiProviders,
   isLoginCredentialEntry,
   loadSettings,
   PastedCredentialError,
@@ -97,6 +98,10 @@ function prepareStore(agent: AgentConfig, root: string): void {
 }
 
 export function readAgentCredentialStatus(agent: AgentConfig): AgentCredentialStatusResponse {
+  if (agent.type === 'pi') {
+    const piProviders = getStoredPiProviders(agent);
+    return { agentId: agent.id, credentials: [], loginPresent: piProviders.length > 0, piProviders };
+  }
   if (!supportsPastedAgentCredentials(agent.type)) {
     return { agentId: agent.id, credentials: [], loginPresent: false };
   }

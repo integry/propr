@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { describePiAuthStoreRefusal, getPiLoginProviders, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider,
+import { describePiAuthStoreRefusal, getPiLoginProviders, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider, PI_PROVIDERS,
     parsePiAuthCheckResult, piAuthStoreRefusalReason, type PiAuthStoreRefusal } from '@propr/shared';
 import { AgentConfigPathUnavailableError, resolveConfigPath } from '../../../config/agentConfigPaths.js';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
@@ -80,7 +80,7 @@ export function withStoredPiProviderStatuses(checked: AgentCredentialCheckResult
     return { ...checked, providerStatuses: { ...stored.providerStatuses, [stored.provider]: checked.status } };
 }
 
-function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)) {
+function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)): { fingerprint: string; result: AgentCredentialCheckResult } {
     let content: Buffer | undefined;
     let refusal: PiAuthStoreRefusal | undefined;
     try {
@@ -95,7 +95,8 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
         const name = getPiProviderApiKeyEnv(id);
         return name && env[name];
     };
-    const modelProviders = getPiLoginProviders(config.supportedModels, config.defaultModel);
+    const modelProviders = [...new Set([...getPiLoginProviders(config.supportedModels, config.defaultModel),
+        ...PI_PROVIDERS.filter(({ id }) => nonEmpty(envKey(id))).map(({ id }) => id)])];
     const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal, envKey(provider),
         modelProviders.map(id => [id, nonEmpty(envKey(id))])]))
         .update(content ?? '').digest('hex');
@@ -104,6 +105,14 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
         return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
     }
     return { fingerprint, result };
+}
+
+/** Provider IDs with a stored login or configured API key. No CLI run is needed. */
+export function getStoredPiProviders(config: AgentConfig): string[] {
+    const { result } = storedPiAuth(config, PI_PROVIDERS[0].id);
+    return Object.entries(result.providerStatuses ?? (result.provider ? { [result.provider]: result.status } : {}))
+        .filter(([, status]) => status === 'ready')
+        .map(([provider]) => provider);
 }
 
 const remoteChecks = new Map<string, {

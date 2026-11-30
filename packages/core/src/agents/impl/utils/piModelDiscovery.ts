@@ -1,8 +1,10 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { buildDynamicLlmLabel, formatPiTokenCount, parsePiListModelsOutput, piDiscoveredModelId, registerDiscoveredModelInfo, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
 import type { AgentConfig } from '../../types.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
 import { buildPiProbeRunSpec, PI_NO_WRITE_BACK_ENV, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
-import { runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
+import { getStoredPiProviders, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
 
 export { PI_NO_WRITE_BACK_ENV } from './piDockerArgsBuilder.js';
 
@@ -14,6 +16,30 @@ export function buildPiModelDiscoveryRunSpec(params: { config: AgentConfig; conf
 export function buildPiModelDiscoveryDockerArgs(params: Parameters<typeof buildPiModelDiscoveryRunSpec>[0]): PiDockerInvocation & PiRunInvocation {
     const invocation = buildPiModelDiscoveryRunSpec(params);
     return { ...invocation, ...renderPiDockerInvocation(invocation) };
+}
+
+/**
+ * Remote agents can list built-in models from Pi's pinned catalogue and their
+ * local credential store. A custom catalogue or CLI version needs Pi itself.
+ */
+export async function discoverStoredPiModels(config: AgentConfig, configPath: string | undefined): Promise<PiDiscoveredModel[] | undefined> {
+    if (configPath && existsSync(join(configPath, 'models.json'))) return undefined;
+    const providers = getStoredPiProviders(config);
+    if (!providers.length && !Object.keys(config.envVars ?? {}).length) return [];
+    const { getBuiltinModels, getBuiltinProviders } = await import('@earendil-works/pi-ai/providers/all');
+    const { PI_AI_VERSION } = await import('@earendil-works/pi-ai');
+    const version = config.cliVersionResolved || config.cliVersion;
+    if (version && version !== PI_AI_VERSION) return undefined;
+    const available = getBuiltinProviders().filter(provider => providers.includes(provider));
+    if (available.length !== providers.length || (!providers.length && Object.keys(config.envVars ?? {}).length)) return undefined;
+    return available.flatMap(provider => getBuiltinModels(provider).map(model => ({
+        provider,
+        model: model.id,
+        contextWindow: model.contextWindow,
+        maxOutput: model.maxTokens,
+        thinking: Boolean(model.reasoning),
+        images: model.input.includes('image'),
+    }))).sort((a, b) => a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
 }
 
 /** The last lines of stderr, credential values redacted, for an error message. */
