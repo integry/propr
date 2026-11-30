@@ -3,10 +3,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { calculateDelay } from '../../../utils/retryHandler.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
+import { startupStep } from '../startupStep.js';
+import type { SpriteInventory } from './spritesInventory.js';
 
 export type SpriteQueueObserver = (() => void) | { onWaiting(message: string, reason: 'capacity' | 'recovery'): void };
 
-export function createSpriteQueueWait(observer?: SpriteQueueObserver) {
+function createSpriteQueueWait(observer?: SpriteQueueObserver) {
     const started = Date.now();
     let attempt = 0;
     let lastWait: 'capacity' | 'recovery' | undefined;
@@ -64,6 +66,56 @@ export class SpritePoolCapacityError extends Error {
 }
 
 /** How long `acquire` queues at the cap: `PROPR_SPRITES_QUEUE_TIMEOUT` minutes, or a caller's shorter wait (an interactive login). */
-export function queueWindow(minutes: number, maxQueueMs?: number) {
+function queueWindow(minutes: number, maxQueueMs?: number) {
     return maxQueueMs === undefined ? { ms: minutes * 60_000, label: `${minutes}m` } : { ms: maxQueueMs, label: `${Math.round(maxQueueMs / 1000)}s` };
+}
+
+export function createSpriteQueue(inventory: SpriteInventory | undefined, signal: AbortSignal, observer?: SpriteQueueObserver, maxQueueMs?: number) {
+    const window = queueWindow(inventory?.queueMinutes ?? 10, maxQueueMs);
+    let deadline = performance.now() + window.ms;
+    let recoveryDeadline: number | undefined;
+    const waiting = createSpriteQueueWait(observer);
+    const capacityError = () => new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${window.label}`, inventory?.cap);
+    const recoveryError = () => new Error('Sprite capacity is still recovering from a Redis reset. Try again shortly.');
+
+    const tryReserve = async (name: string, recovering = false) => {
+        if (!inventory) return true;
+        const reserving = inventory.reserve(name);
+        const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
+        const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
+        try { return await startupStep(admissionSignal, () => reserving); }
+        catch (error) {
+            if (!admissionSignal.aborted) throw error;
+            void reserving.then(ok => ok === true ? inventory.finish(name, 'gone') : undefined).catch(() => {});
+            signal.throwIfAborted();
+            throw recovering ? recoveryError() : capacityError();
+        }
+    };
+
+    return {
+        async reserve(name: string) {
+            let reserved = await tryReserve(name);
+            if (typeof reserved === 'object') {
+                const started = performance.now();
+                // Pause the capacity budget during recovery and use its remaining time for the final reservation check.
+                // Keep the first fence as the bound even if Redis reports a new deadline while we wait.
+                recoveryDeadline ??= started + Math.max(0, reserved.retryAt - Date.now());
+                const budget = Math.max(0, recoveryDeadline - started);
+                deadline += budget;
+                do {
+                    await waiting.wait('recovery', recoveryDeadline, signal);
+                    const checkingAt = performance.now();
+                    reserved = await tryReserve(name, true);
+                    if (typeof reserved === 'object' && checkingAt >= recoveryDeadline) throw recoveryError();
+                } while (typeof reserved === 'object');
+                deadline -= Math.max(0, budget - (performance.now() - started));
+            }
+            return reserved;
+        },
+        checkDeadline() {
+            if (performance.now() >= deadline) throw capacityError();
+        },
+        waitForCapacity: () => waiting.wait('capacity', deadline, signal),
+        elapsedMs: waiting.elapsedMs,
+    };
 }

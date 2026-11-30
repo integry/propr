@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SpriteInventory, spriteGone } from './spritesInventory.js';
+import { type SpriteInventory, spriteGone } from './spritesInventory.js';
 import path from 'node:path';
 import logger from '../../../utils/logger.js';
 import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
@@ -9,7 +9,7 @@ import { projectRoot, readSpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
 import {
-    createSpriteQueueWait, provisionedPackages, queueWindow, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
+    createSpriteQueue, provisionedPackages, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
     type Slot, type SpriteQueueObserver,
 } from './spritesSlot.js';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
@@ -208,49 +208,7 @@ export class SpritePool {
         if (this.closed) throw new Error('Sprite pool is closed');
         const serversDigest = packageServersDigest(servers?.servers);
         signal = AbortSignal.any([signal, this.shutdown.signal]);
-        const inventory = this.inventory;
-        const minutes = inventory?.queueMinutes ?? 10;
-        const queue = queueWindow(minutes, maxQueueMs);
-        let deadline = performance.now() + queue.ms;
-        let recoveryDeadline: number | undefined;
-        const waiting = createSpriteQueueWait(observer);
-        const queueError = () => new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
-        const recoveryError = () => new Error('Sprite capacity is still recovering from a Redis reset. Try again shortly.');
-        const reserve = async (name: string, recovering = false) => {
-            if (!inventory) return true;
-            const reserving = inventory.reserve(name);
-            const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
-            const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
-            try { return await startupStep(admissionSignal, () => reserving); }
-            catch (error) {
-                if (!admissionSignal.aborted) throw error;
-                void reserving.then(ok => ok === true ? inventory.finish(name, 'gone') : undefined).catch(() => {});
-                signal.throwIfAborted();
-                throw recovering ? recoveryError() : queueError();
-            }
-        };
-        const reserveForRun = async (name: string) => {
-            let reserved = await reserve(name);
-            if (typeof reserved === 'object') {
-                const started = performance.now();
-                // Pause the capacity budget during recovery and use its remaining time for the final reservation check.
-                // Keep the first fence as the bound even if Redis reports a new deadline while we wait.
-                recoveryDeadline ??= started + Math.max(0, reserved.retryAt - Date.now());
-                const budget = Math.max(0, recoveryDeadline - started);
-                deadline += budget;
-                do {
-                    await waiting.wait('recovery', recoveryDeadline, signal);
-                    const checkingAt = performance.now();
-                    reserved = await reserve(name, true);
-                    if (typeof reserved === 'object' && checkingAt >= recoveryDeadline) throw recoveryError();
-                } while (typeof reserved === 'object');
-                deadline -= Math.max(0, budget - (performance.now() - started));
-            }
-            if (reserved === true) return true;
-            if (await this.evictForCap(key)) return false;
-            await waiting.wait('capacity', deadline, signal);
-            return false;
-        };
+        const queue = createSpriteQueue(this.inventory, signal, observer, maxQueueMs);
 
         // Read once per run: a package change retires warm Sprites instead of reusing them.
         const packages = await startupStep(signal, () => this.loadPackages());
@@ -258,11 +216,11 @@ export class SpritePool {
         const key = spritePoolKey(packagesDigest, serversDigest);
         for (;;) {
             signal.throwIfAborted();
-            if (performance.now() >= deadline) throw queueError();
+            queue.checkDeadline();
             this.retireStaleIdle(packagesDigest);
             // Only a Sprite built for exactly these runtime packages and package servers is reused.
             let slot = this.takeIdle(key);
-            let queueMs = waiting.elapsedMs();
+            let queueMs = queue.elapsedMs();
             const replacement = slot ? undefined : this.takeReplacement(packagesDigest, key);
             if (replacement) {
                 try { slot = await this.claim(replacement, signal); }
@@ -276,8 +234,11 @@ export class SpritePool {
                 // Checked before the reservation, so a slow index download never eats into its create window.
                 await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
                 const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
-                if (!await reserveForRun(name)) continue;
-                queueMs = waiting.elapsedMs();
+                if (!await queue.reserve(name)) {
+                    if (!await this.evictForCap(key)) await queue.waitForCapacity();
+                    continue;
+                }
+                queueMs = queue.elapsedMs();
                 if (signal.aborted) {
                     await this.inventory?.finish(name, 'gone'); // No create request was sent.
                     signal.throwIfAborted();
