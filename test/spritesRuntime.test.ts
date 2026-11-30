@@ -104,7 +104,7 @@ test('a run at the shared cap reports its wait and excludes it from compute usag
     await idle.release!();
 });
 
-test('a task waiting after a Redis reset logs the Sprite recovery deadline', { timeout: 5000 }, async t => {
+test('a task waiting after a Redis reset reports the Sprite recovery wait and can be cancelled', { timeout: 5000 }, async t => {
     const { builder } = fixture();
     const provider = new FakeSpriteOrganization();
     const redis = new Redis({ port: 9002 });
@@ -117,7 +117,7 @@ test('a task waiting after a Redis reset logs the Sprite recovery deadline', { t
     const run = runtime.start(builder.build(), { signal: cancellation.signal });
     const stopped = assert.rejects(run.wait(), /cancelled/);
     const output = await new Promise<string>(resolve => run.stderr.once('data', chunk => resolve(String(chunk))));
-    const message = 'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.';
+    const message = 'Waiting for Sprite capacity (up to 171 s)…';
     assert.equal(output, message + '\n');
     assert.deepEqual((await run.inspect()).diagnostics, [message]);
     assert.deepEqual(provider.created, []);
