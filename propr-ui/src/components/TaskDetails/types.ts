@@ -272,6 +272,7 @@ export interface ComputeUsage {
 }
 
 export interface AgentRuntimeSummary {
+  executionRuntime?: string;
   agentAlias: string;
   agentType: string;
   cliVersion: string | null;

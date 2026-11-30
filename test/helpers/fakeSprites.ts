@@ -18,6 +18,7 @@ export class FakeSprite {
     hold = false;
     pendingSpawn = false;
     private sessionRunning = false;
+    private workdir?: string;
     exitBeforeOutputEnds = false;
     launched = Promise.withResolvers<void>();
     output = 'agent output';
@@ -72,15 +73,16 @@ export class FakeSprite {
         return completed();
     }
     async listSessions() {
-        return this.sessionRunning ? [{ id: 'test-session', workdir: '/opt/propr/inbox', tty: false }] : [];
+        return this.sessionRunning ? [{ id: 'test-session', workdir: this.workdir, tty: false, isActive: true }] : [];
     }
-    spawn(_cmd: string, args: string[], options?: { sessionId?: string }) {
+    spawn(_cmd: string, args: string[], options?: { sessionId?: string; cwd?: string }) {
         const cmd = Object.assign(new EventEmitter(), {
             stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
             kill: () => setImmediate(() => cmd.emit('exit', 143)), close: () => {},
         });
         if (options?.sessionId === 'test-session') this.events.push('attach');
         else {
+            this.workdir = options?.cwd;
             this.launches.push(this.files.get(args.at(-1)!)!.toString());
             this.events.push('launch');
         }

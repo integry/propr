@@ -44,8 +44,10 @@ import {
   FLY_GH_PRIVATE_KEY_SECRET,
   FLY_MACHINE_CONFIG_FILE,
   FLY_MACHINE_STOP_TOKEN_SECRET,
+  flyRelayUrlSecrets,
   renderFlyMachineConfigJson,
   renderFlyToml,
+  validateFlyAppName,
   type FlyDeployPlan,
 } from "./flyMachineConfig.js";
 
@@ -82,6 +84,10 @@ export interface FlyDeployInput {
   secrets: Record<string, string>;
   /** Uploaded only when the app does not already have a secret of that name. */
   generatedSecrets: Record<string, string>;
+  /** Existing app's secret names, when already read for relay planning. */
+  existingSecretNames?: ReadonlySet<string>;
+  /** The relay plan supplied the URL because it was absent from the stack .env. */
+  relaySuppliedUrl?: boolean;
 }
 
 export interface FlyDeployResult {
@@ -92,6 +98,21 @@ export interface FlyDeployResult {
   /** Confirmed capacity of the data volume the deployment was sized for. */
   volumeSizeGb: number;
   deployed: string;
+}
+
+export function flyRuntimeCredentialNote(plan: FlyDeployPlan, names: ReadonlySet<string>): string | undefined {
+  if (plan.agentRuntime === "sprites" && !names.has("SPRITES_TOKEN") && !names.has("PROPR_SPRITES_TOKEN")) {
+    return `For Sprites agent runs, set SPRITES_TOKEN or PROPR_SPRITES_TOKEN on ${plan.app}, then rerun propr deploy fly to pass it to the app container.`;
+  }
+  if (plan.agentRuntime === "fly-machines" && !names.has("PROPR_FLY_API_TOKEN") && !names.has("FLY_API_TOKEN")) {
+    return `Set the agent app's deploy token as PROPR_FLY_API_TOKEN or FLY_API_TOKEN on ${plan.app}, then rerun propr deploy fly to pass it to the app container.`;
+  }
+}
+
+export async function readExistingFlySecretNames(target: FlyDeployTarget, app: string): Promise<ReadonlySet<string> | undefined> {
+  const appError = validateFlyAppName(app);
+  if (appError) throw new Error(appError);
+  if ((await target.appOwner(app)).exists) return new Set(await target.secretNames(app));
 }
 
 /**
@@ -162,8 +183,9 @@ export async function runFlyDeploy(
     : `Reusing volume ${plan.volumeName} in ${plan.region}.`);
   const volumeSizeGb = await confirmVolumeCapacity(plan, volume, target, log);
 
-  const existing = new Set(await target.secretNames(plan.app));
-  const toSet: Record<string, string> = { ...input.secrets };
+  const existing = input.existingSecretNames ?? new Set(await target.secretNames(plan.app));
+  const secrets = { ...input.secrets };
+  const toSet = input.relaySuppliedUrl ? flyRelayUrlSecrets(secrets, existing) : secrets;
   // The container must write the GitHub App key file and point
   // GH_PRIVATE_KEY_PATH at it whenever the app has the key secret, or
   // GH_AUTH_MODE=app has no key to sign with: the key this run uploads (from a
@@ -195,10 +217,11 @@ export async function runFlyDeploy(
   }
   // Size everything carved out of the volume (the legacy Docker filesystem)
   // from its confirmed capacity. Containers in a multi-container Machine see
-  // only the secrets they list, so list every secret the app will have,
-  // including ones left by earlier deploys (Fly never removes them).
+  // only the secrets they list. Include all names returned by Fly, including
+  // secrets set outside ProPR, as well as the ones staged by this deploy.
+  const secretNames = new Set([...existing, ...Object.keys(toSet)]);
   const deployPlan: FlyDeployPlan = {
-    ...plan, volumeSizeGb, githubAppKey, secretNames: [...new Set([...existing, ...Object.keys(toSet)])].sort(),
+    ...plan, volumeSizeGb, githubAppKey, secretNames: [...secretNames].sort(),
   };
   await target.setSecrets(plan.app, toSet);
   const secretsSet = Object.keys(toSet).sort();
@@ -208,6 +231,8 @@ export async function runFlyDeploy(
 
   const deployed = await target.deploy(deployPlan, volume, log);
   log(deployed);
+  const credentialNote = flyRuntimeCredentialNote(plan, secretNames);
+  if (credentialNote) log(`Note: ${credentialNote}`);
   return { appCreated, volumeCreated: volume.created, secretsSet, secretsKept, volumeSizeGb, deployed };
 }
 

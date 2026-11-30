@@ -24,8 +24,10 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
     const directories = request.directories.map(assertRemoteLoginPath);
     let slot: Slot;
     try {
-        slot = await pool.acquire(request.signal, () => {
-            request.onProgress?.(`All Sprites are in use; waiting up to ${Math.round(slotWaitMs / 1000)}s for a free one…`);
+        slot = await pool.acquire(request.signal, {
+            onWaiting(message, reason) {
+                request.onProgress?.(reason === 'recovery' ? message : `All Sprites are in use; waiting up to ${Math.round(slotWaitMs / 1000)}s for a free one…`);
+            },
         }, undefined, { maxQueueMs: slotWaitMs });
     } catch (error) {
         if (error instanceof SpritePoolCapacityError) {

@@ -22,8 +22,9 @@
  * Anything else is refused before provisioning.
  */
 
-import { DEFAULT_PROPR_GH_RELAY_URL, parseTruthyEnvValue } from "@propr/shared";
-import { buildAppEnv, flyPublicUrl, type FlyDeployPlan } from "./flyMachineConfig.js";
+import { DEFAULT_PROPR_GH_RELAY_URL, canonicalProprHttpUrlOrigin, parseTruthyEnvValue } from "@propr/shared";
+import { buildAppEnv, FLY_HOSTED_RELAY_URL_SECRET, flyPublicUrl, flyRelayUrlSecretName, type FlyDeployPlan } from "./flyMachineConfig.js";
+import { hasFlyRelay } from "./flyRelay.js";
 
 export type FlyBrowserAuth = "connect" | "github" | "device" | "demo";
 
@@ -59,23 +60,13 @@ export function flyWantsDeviceSignIn(plan: FlyDeployPlan, secrets: Readonly<Reco
   return !parseTruthyEnvValue(secrets.PROPR_DEMO_MODE) && !plan.tunnel && !hasOAuthClient(secrets);
 }
 
-/**
- * Whether the Machine's GH_INSTALLATION_ID will be the own GitHub App's
- * installation (the API's device sign-in checks users against it). An
- * enrollment that hands API auth to the relay replaces it with the shared
- * App's; otherwise an ID next to GH_APP_ID is the own App's unless the stack
- * pins relay mode, the rule planFlyRelay applies (sharedAppInstallation).
- */
-function installationIsOwnApp(secrets: Readonly<Record<string, string>>, relay: FlyRelayOutcome): boolean {
-  if (relay.kind === "enroll") return relay.keepOwnApp === true;
-  return Boolean(secrets.GH_APP_ID?.trim() && secrets.GH_INSTALLATION_ID?.trim())
-    && (secrets.GH_AUTH_MODE ?? "").trim().toLowerCase() !== "relay";
-}
-
 /** Same normalization as the API's hosted-relay check (origin + path, no trailing slash). */
 function normalizedRelayUrl(value: string): string | undefined {
   try {
-    const url = new URL(value.trim());
+    const raw = value.trim();
+    const url = new URL(raw);
+    if (canonicalProprHttpUrlOrigin(raw) !== url.origin) return undefined;
+    if (url.username || url.password || url.search || url.hash) return undefined;
     return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
   } catch {
     return undefined;
@@ -84,41 +75,85 @@ function normalizedRelayUrl(value: string): string | undefined {
 
 /**
  * Decide how browsers sign in to the deployed control plane, or fail when they
- * could not. Synchronous and side-effect free, so it runs before any Fly call
- * (and on --dry-run). `secrets` are the ones this run uploads: Fly secret
+ * could not. Runs before enrollment or provisioning (and on --dry-run).
+ * `secrets` are the ones this run uploads: Fly secret
  * values cannot be read back, so a client left on the app by an earlier
  * deploy is not evidence, and the stack .env has to carry it. `relay` is the
- * relay plan: an enrollment this run makes counts as a relay token.
+ * relay plan: an enrollment this run makes counts as a relay token. Fly's
+ * secret names establish presence. The deploy-owned hosted URL secret also
+ * identifies the retained URL when there is no operator-managed URL.
  */
 export function planFlyBrowserAuth(
   plan: FlyDeployPlan,
   secrets: Readonly<Record<string, string>>,
   relay: FlyRelayOutcome = { kind: "none" },
+  existingSecretNames?: ReadonlySet<string>,
 ): FlyBrowserAuth {
   if (parseTruthyEnvValue(secrets.PROPR_DEMO_MODE)) return "demo";
   if (plan.tunnel) return "connect";
   if (hasOAuthClient(secrets)) return "github";
-  const relayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim()) || relay.kind === "enroll";
-  const relayUrl = relay.baseUrl ?? (secrets.PROPR_GH_RELAY_URL?.trim() || DEFAULT_PROPR_GH_RELAY_URL);
-  const hostedRelay = normalizedRelayUrl(relayUrl) === normalizedRelayUrl(DEFAULT_PROPR_GH_RELAY_URL);
-  if (relayToken && installationIsOwnApp(secrets, relay)) {
+  // Values uploaded by this run overwrite the retained credentials, even if blank.
+  const token = secrets.PROPR_GH_RELAY_TOKEN;
+  const relayToken = relay.kind === "enroll" || (token === undefined ? hasFlyRelay(existingSecretNames) : Boolean(token.trim()));
+  const retainedUrlSecret = flyRelayUrlSecretName(existingSecretNames);
+  const suppliedUrl = relay.baseUrl ?? secrets.PROPR_GH_RELAY_URL?.trim();
+  const retainedHostedUrl = suppliedUrl === undefined && retainedUrlSecret === FLY_HOSTED_RELAY_URL_SECRET;
+  const relayUrl = suppliedUrl ?? (retainedHostedUrl ? DEFAULT_PROPR_GH_RELAY_URL : undefined);
+  const hasRelayUrl = relayUrl === undefined ? retainedUrlSecret !== undefined : Boolean(relayUrl);
+  const knownHostedRelay = relayUrl !== undefined && normalizedRelayUrl(relayUrl) === normalizedRelayUrl(DEFAULT_PROPR_GH_RELAY_URL);
+  if (relayToken) validateDeviceInstallation(plan, secrets, relay, existingSecretNames);
+  let relayHint: string;
+  if (relayToken && hasRelayUrl) {
+    if (knownHostedRelay || isConfiguredValue(secrets.PROPR_GH_DEVICE_CLIENT_ID)) return "device";
+    relayHint = relayUrl
+      ? "For this relay, set PROPR_GH_DEVICE_CLIENT_ID (the client ID of its GitHub App, with Device Flow enabled) in the stack .env. "
+      : `The deploy cannot verify the relay URL stored on Fly. If the token belongs to the hosted ProPR relay, set PROPR_GH_RELAY_URL=${DEFAULT_PROPR_GH_RELAY_URL} in the stack .env. For a custom relay, set PROPR_GH_DEVICE_CLIENT_ID (the client ID of its GitHub App, with Device Flow enabled) in the stack .env. `;
+  } else {
+    relayHint = "Run `propr login` so the deploy enrolls a relay token, or add PROPR_GH_RELAY_TOKEN (`propr relay enroll`) and its relay URL to the stack .env. ";
+  }
+  throw new Error(
+    `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: the stack has no GitHub OAuth client (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET) and cannot use device sign-in. `
+      + relayHint
+      + "You can also pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
+      + `or add the client id and secret of a GitHub App or OAuth App whose callback URL is ${flyOAuthCallbackUrl(plan)} to the stack .env.`,
+  );
+}
+
+function validateDeviceInstallation(
+  plan: FlyDeployPlan,
+  secrets: Readonly<Record<string, string>>,
+  relay: FlyRelayOutcome,
+  existingSecretNames?: ReadonlySet<string>,
+): void {
+  // A successful relay enrollment that takes over API auth writes both the
+  // relay mode and its installation ID, even over explicitly supplied values.
+  if (relay.kind === "enroll" && !relay.keepOwnApp) return;
+
+  const authMode = secrets.GH_AUTH_MODE?.trim().toLowerCase();
+  const appId = secrets.GH_APP_ID?.trim();
+  const installationId = secrets.GH_INSTALLATION_ID?.trim();
+  if (relay.kind === "enroll" || (appId && installationId && authMode !== "relay")) {
     throw new Error(
-      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: browsers would sign in with GitHub device flow through the relay's GitHub App, but GH_INSTALLATION_ID (${secrets.GH_INSTALLATION_ID?.trim()}) is the installation of your own GitHub App (GH_APP_ID), so every user would be refused as having no access to the relay App's installation. `
+      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: browsers would sign in with GitHub device flow through the relay's GitHub App, but GH_INSTALLATION_ID (${installationId}) is the installation of your own GitHub App (GH_APP_ID), so every user would be refused as having no access to the relay App's installation. `
         + "Pass --relay to hand GitHub API calls to the relay App (the deploy enrolls a relay token and writes that App's installation id), "
         + "pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
         + `or add your own App's client id and secret (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET, callback URL ${flyOAuthCallbackUrl(plan)}) to the stack .env.`,
     );
   }
-  if (relayToken && (hostedRelay || isConfiguredValue(secrets.PROPR_GH_DEVICE_CLIENT_ID))) return "device";
-  const relayHint = relayToken
-    ? `The relay at ${relayUrl} is not the hosted ProPR relay, so device sign-in also needs PROPR_GH_DEVICE_CLIENT_ID (the client ID of that relay's GitHub App, with Device Flow enabled) in the stack .env. Or `
-    : "Run `propr login` so the deploy enrolls a relay token (browsers then sign in with GitHub device flow, no OAuth App needed), add PROPR_GH_RELAY_TOKEN (`propr relay enroll`) to the stack .env, ";
-  throw new Error(
-    `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: the stack has no ProPR relay token for device sign-in and no GitHub OAuth client (GH_OAUTH_CLIENT_ID and GH_OAUTH_CLIENT_SECRET). `
-      + relayHint
-      + "pass --tunnel-token and --tunnel-url from ProPR Connect to sign in through https://app.propr.dev, "
-      + `or add the client id and secret of a GitHub App or OAuth App whose callback URL is ${flyOAuthCallbackUrl(plan)} to the stack .env.`,
-  );
+
+  // The URL establishes the relay endpoint. Installation ownership needs its
+  // own evidence when App settings can carry over from an earlier deploy.
+  const mayHoldOwnAppInstallation = (appId || existingSecretNames?.has("GH_APP_ID"))
+    && (installationId || existingSecretNames?.has("GH_INSTALLATION_ID"));
+  if (authMode === "app" || (mayHoldOwnAppInstallation && !(authMode === "relay" && installationId))) {
+    const reason = authMode === "app"
+      ? "GH_AUTH_MODE=app disables GitHub device sign-in."
+      : "GH_INSTALLATION_ID may belong to your own GitHub App.";
+    throw new Error(
+      `${flyPublicUrl(plan.app)} would serve a UI nobody can sign in to: ${reason} `
+        + "Pass --relay to enroll a relay token and write its installation ID, or set GH_AUTH_MODE=relay and GH_INSTALLATION_ID to the relay App's installation in the stack .env. You can also use GitHub OAuth or ProPR Connect for browser sign-in.",
+    );
+  }
 }
 
 /** One summary line naming how browsers sign in. */

@@ -22,13 +22,14 @@
 
 import { posix } from "node:path";
 import { Buffer } from "node:buffer";
+import { DEFAULT_PROPR_GH_RELAY_URL } from "@propr/shared";
 import {
   buildLegacyDockerContainer,
   legacyDockerDiskSizeGb,
   LEGACY_DOCKER_DEFAULT_ROOTFS_GB,
   LEGACY_DOCKER_SHARED_ENV,
 } from "./flyLegacyDocker.js";
-import { flyMcpInstanceId } from "./flyGeneratedSecrets.js";
+import { flyMcpInstanceId, flyPublicUrl } from "@propr/shared";
 
 export const FLY_DATA_PATH = "/usr/src/app/data";
 export const FLY_DB_FILENAME = `${FLY_DATA_PATH}/propr.sqlite`;
@@ -39,6 +40,8 @@ export const FLY_REDIS_PORT = 6379;
 export const FLY_GH_PRIVATE_KEY_PATH = "/etc/propr/github-app.pem";
 /** Secret holding the base64 GitHub App private key, written to FLY_GH_PRIVATE_KEY_PATH. */
 export const FLY_GH_PRIVATE_KEY_SECRET = "PROPR_GH_PRIVATE_KEY_B64";
+/** Deploy-owned Fly secret that carries the built-in hosted relay URL. */
+export const FLY_HOSTED_RELAY_URL_SECRET = "PROPR_FLY_HOSTED_RELAY_URL";
 
 /**
  * Secret holding the app-scoped token the Machine stops itself with when idle
@@ -119,10 +122,7 @@ export interface FlyDeployPlan {
   secretNames?: readonly string[];
 }
 
-/** The Machine's public origin through the Fly proxy. */
-export function flyPublicUrl(app: string): string {
-  return `https://${app}.fly.dev`;
-}
+export { flyPublicUrl };
 
 /** Fly app names: lowercase letters, digits and dashes, 2–63 chars, not starting/ending with a dash. */
 export function validateFlyAppName(name: string): string | null {
@@ -232,6 +232,8 @@ export const FLY_MANAGED_ENV_KEYS: ReadonlySet<string> = new Set([
   "PROPR_STACK", "PROPR_CLOUDFLARED_IMAGE", "STAGING_ENV_FILE",
   // Created for this app by the deploy (or given with --machine-stop-token), never copied from a stack .env.
   FLY_MACHINE_STOP_TOKEN_SECRET,
+  // Only the deploy writes the built-in hosted URL under this name.
+  FLY_HOSTED_RELAY_URL_SECRET,
 ]);
 
 /**
@@ -257,6 +259,26 @@ export function containerSecrets(names: Iterable<string>): Array<{ env_var: stri
   return [...new Set(names)].sort().map((name) => ({ env_var: name, name }));
 }
 
+/** A relay URL explicitly stored under the runtime name takes precedence. */
+export function flyRelayUrlSecretName(names: ReadonlySet<string> | undefined): string | undefined {
+  if (names?.has("PROPR_GH_RELAY_URL")) return "PROPR_GH_RELAY_URL";
+  if (names?.has(FLY_HOSTED_RELAY_URL_SECRET)) return FLY_HOSTED_RELAY_URL_SECRET;
+}
+
+/** Store a deploy-supplied hosted URL under a name that identifies it on later runs. */
+export function flyRelayUrlSecrets(secrets: Record<string, string>, existing: ReadonlySet<string>): Record<string, string> {
+  if (secrets.PROPR_GH_RELAY_URL !== DEFAULT_PROPR_GH_RELAY_URL || existing.has("PROPR_GH_RELAY_URL")) return secrets;
+  const { PROPR_GH_RELAY_URL, ...rest } = secrets;
+  return { ...rest, [FLY_HOSTED_RELAY_URL_SECRET]: PROPR_GH_RELAY_URL };
+}
+
+/**
+ * redis-server persistence flags: append-only file on the volume, never evict
+ * BullMQ keys. The Fly dashboard launch runs Redis inside the app container
+ * with the same flags (scripts/fly-launch-entrypoint.sh, pinned by a test).
+ */
+export const FLY_REDIS_PERSISTENCE_FLAGS = "--appendonly yes --save 300 1 --maxmemory-policy noeviction";
+
 /** Redis: loopback only, append-only file on the volume, never evict BullMQ keys. */
 export function buildRedisContainer(redisImage: string): JsonObject {
   return {
@@ -265,7 +287,7 @@ export function buildRedisContainer(redisImage: string): JsonObject {
     cmd: [
       "sh", "-c",
       `mkdir -p ${FLY_REDIS_DIR} && exec redis-server --bind 127.0.0.1 --port ${FLY_REDIS_PORT} --dir ${FLY_REDIS_DIR} `
-        + "--appendonly yes --save 300 1 --maxmemory-policy noeviction",
+        + FLY_REDIS_PERSISTENCE_FLAGS,
     ],
     healthchecks: [{ name: "redis", exec: { command: ["redis-cli", "-h", "127.0.0.1", "ping"] }, interval: 10, timeout: 5, grace_period: 5 }],
     restart: { policy: "always" },
@@ -273,6 +295,12 @@ export function buildRedisContainer(redisImage: string): JsonObject {
 }
 
 function buildAppContainer(plan: FlyDeployPlan, image: string): JsonObject {
+  const names = new Set(plan.secretNames);
+  const relayUrlSecret = flyRelayUrlSecretName(names);
+  if (relayUrlSecret !== FLY_HOSTED_RELAY_URL_SECRET) names.delete(FLY_HOSTED_RELAY_URL_SECRET);
+  const secrets = containerSecrets(names).map((secret) => secret.name === FLY_HOSTED_RELAY_URL_SECRET
+    ? { ...secret, env_var: "PROPR_GH_RELAY_URL" }
+    : secret);
   const container: JsonObject = {
     name: "app",
     image,
@@ -283,7 +311,7 @@ function buildAppContainer(plan: FlyDeployPlan, image: string): JsonObject {
     // with 503 after ~45 s with nothing on port 4000. The API starts at once;
     // the worker waits for the Docker API itself (PROPR_DOCKER_STARTUP_WAIT_SECONDS).
     depends_on: [{ name: "redis", condition: "healthy" }],
-    secrets: containerSecrets(plan.secretNames ?? []),
+    secrets,
     healthchecks: [{
       name: "api", http: { port: FLY_API_PORT, method: "GET", path: "/health" },
       interval: 15, timeout: 5, grace_period: 60,

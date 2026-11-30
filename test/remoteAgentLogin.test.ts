@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
+import Redis from 'ioredis-mock';
 import { FLY_LOGIN_DIR, flyLoginRelayScript, parseFlyLoginPoll, startFlyLogin } from '../packages/core/src/agents/runtime/fly/flyLogin.js';
 import { MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
 import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.js';
@@ -12,6 +13,9 @@ import { startSpriteLogin } from '../packages/core/src/agents/runtime/sprites/sp
 import { FlyMachinesRuntime, flyLoginSupported } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
 import { AGENT_LOGIN_DESCRIPTORS } from '../packages/shared/src/agentLogin.js';
 import { SpritePoolCapacityError, readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.js';
+import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.js';
+import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
+import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { SPRITES_AGENT_TYPES } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.js';
 import { RemoteLoginCapacityError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
 import { checkRemoteRuntimeReadiness } from '../packages/core/src/agents/runtime/remoteRuntimeReadiness.js';
@@ -230,7 +234,7 @@ describe('Sprites interactive login', () => {
         const discarded: string[] = [];
         let acquireOptions: unknown;
         const pool = {
-            acquire: async (_signal: AbortSignal, _onWaiting?: () => void, _servers?: unknown, options?: unknown) => {
+            acquire: async (_signal: AbortSignal, _onWaiting?: unknown, _servers?: unknown, options?: unknown) => {
                 acquireOptions = options;
                 return { sprite } as never;
             },
@@ -261,6 +265,47 @@ describe('Sprites interactive login', () => {
         await assert.rejects(login.readFile('/etc/shadow'), /Invalid remote login path/);
         await login.close();
         assert.deepEqual(discarded, ['propr-abc-1']);
+    });
+
+    test('the first login after a Redis reset waits past the slot timeout and reaches the provider prompt', { timeout: 5000 }, async t => {
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-sprite-login-'));
+        const provider = new FakeSpriteOrganization();
+        const redis = new Redis({ port: 9004 });
+        const environment = { DATA_DIR: dataDir, PROPR_SPRITES_TOKEN: 'test-org-token' };
+        const previous = await SpriteInventory.open(provider, environment, redis);
+        await previous.close();
+        await redis.flushall();
+
+        const runtime = new SpritesRuntime(provider, environment, redis, async () => []);
+        t.after(async () => {
+            await runtime.close();
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        });
+        const { sprite, command } = fakeSprite();
+        provider.setup = created => {
+            Object.defineProperty(created, 'spawn', { value: sprite.spawn });
+        };
+        t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 29, 12) });
+        let now = performance.now();
+        t.mock.method(performance, 'now', () => now);
+        const progress: string[] = [];
+        const login = await runtime.startLogin(request({ onProgress(message) {
+            progress.push(message);
+            if (message === 'Waiting for Sprite capacity (up to 171 s)…') {
+                assert.deepEqual(provider.created, []);
+                t.mock.timers.tick(171_000);
+                now += 171_000;
+            }
+        } }));
+        assert.ok(progress.includes('Waiting for Sprite capacity (up to 171 s)…'));
+        const output: string[] = [];
+        login.onOutput(chunk => output.push(chunk));
+        command.stdout.write('Open https://claude.ai/oauth to continue\n');
+        assert.equal(output.join(''), 'Open https://claude.ai/oauth to continue\n');
+        command.emit('exit', 0);
+        assert.equal(await login.exited, 0);
+        await login.close();
+        assert.deepEqual(provider.deleted, [provider.created[0].name]);
     });
 
     test('sets the OpenCode terminal size inside the Sprite PTY before launching the CLI', async () => {

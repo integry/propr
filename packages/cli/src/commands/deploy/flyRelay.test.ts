@@ -24,7 +24,7 @@ function stubDeps(installations = ["9001"]) {
     },
     enrollRelayToken: async (client, body) => {
       calls.enrolled.push({ baseUrl: client.baseUrl, ...body });
-      return { token: "relay-token" };
+      return { token: "relay-token", token_id: "relay-id" };
     },
   };
   return { deps, calls };
@@ -61,7 +61,7 @@ test("own App + Connect tunnel and no relay token: enrolls for Connect and keeps
   const { deps, calls } = stubDeps();
   const relay = await resolveFlyRelaySecrets(options, secrets, { connect: true, githubToken: "gh", label: "fly:my-propr@h" }, deps);
   assert.ok(relay);
-  assert.equal(relay.enrolledInstallationId, "9001");
+  assert.deepEqual(relay.enrollment, { installationId: "9001", tokenId: "relay-id" });
   // The own App's installation id is not the shared-App installation the relay token is bound to.
   assert.equal(calls.discovered, 1);
   assert.deepEqual(calls.enrolled, [{ baseUrl: DEFAULT_PROPR_GH_RELAY_URL, installationId: "9001", label: "fly:my-propr@h" }]);

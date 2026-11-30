@@ -184,7 +184,7 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: () => {}, restorePendingComments: noOp,
     },
     prProcessingLock: {
-        acquirePRProcessingLock: async () => true, ensurePRProcessingLockToken: async () => 'lease-token',
+        acquirePRProcessingLock: async () => true, persistPRProcessingLockToken: async () => 'lease-token',
         acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey }: { lockKey: string }) => lockKey,
         releasePRProcessingLock: async () => true, startPRProcessingLockHeartbeat: () => noOp,
     },
@@ -220,6 +220,7 @@ const modules: Record<string, Record<string, unknown>> = {
     prCommentAgentUtils: {
         generateSummaryTitle: async () => 'Keep create dialog',
         resolvePRCommentModelName: async () => 'Claude Opus 5.5',
+        resolvePRCommentRuntime: async () => ({ kind: 'docker' }),
         resolveAndExecuteAgent: async ({ taskId, prompt }: { taskId: string; prompt: string }) => {
             agentRuns.push({ taskId, prompt });
             const outcome = agentOutcomes.shift();

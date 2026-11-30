@@ -1,3 +1,4 @@
+import { FlyBetaNotice } from './AgentExecutionRuntime';
 import { UsageTipsSection } from './Dashboard/UsageTipsSection';
 /**
  * Dashboard composition root.
@@ -185,6 +186,7 @@ const Dashboard: React.FC = () => {
           </div>
         )}
 
+        <FlyBetaNotice dashboard />
         <DashboardSummary repository={repository} activityToken={refreshTokens.summary} />
 
         <ConnectSoftPromoBanner />

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import type { Sprite } from '@fly/sprites';
 import { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_ENVIRONMENT as E, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
 import { CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
@@ -27,6 +28,10 @@ function liveStorePath(provider: AgentType, store: CredentialStoreKind): string 
     return remoteCredentialStoreTarget(provider, store);
 }
 export const spriteLauncher = '/opt/propr/launcher.py';
+export const spriteInbox = '/opt/propr/inbox';
+export function spriteRunWorkdir(taskId?: string) {
+    return `${spriteInbox}/${taskId ? createHash('sha256').update(taskId).digest('hex') : 'untracked'}`;
+}
 const python = ['/usr/bin/python3', '-I', spriteLauncher];
 type Bind = Extract<AgentRunMount, { type: 'bind' }>;
 

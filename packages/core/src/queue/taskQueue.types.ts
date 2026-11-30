@@ -149,7 +149,7 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     ultrafixMeta?: UltrafixCommandMeta;
     /** Reasoning level override resolved from PR or linked issue level-* labels. */
     reasoningLevel?: ReasoningLevel;
-    /** Internal lease token persisted across BullMQ redelivery of this same job. */
+    /** Internal PR lease token for the most recent execution of this job. */
     prProcessingLockToken?: string;
     /** Times this job has waited in place for another job's PR processing lock; drives the backoff. */
     prLockWaitAttempts?: number;
@@ -159,6 +159,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     containerCollisionTaskId?: string;
     /** Every preceding task whose live container a recovery job must wait for. */
     containerCollisionTaskIds?: string[];
+    /** Consecutive unavailable remote liveness checks that deferred this follow-up. */
+    remoteLivenessUnavailableAttempts?: number;
 }
 
 export interface UnprocessedComment {

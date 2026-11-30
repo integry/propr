@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SpriteInventory, spriteGone } from './spritesInventory.js';
+import { type SpriteInventory, spriteGone } from './spritesInventory.js';
 import path from 'node:path';
 import logger from '../../../utils/logger.js';
 import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
-import { projectRoot, readSpritesCliPins } from './spritesCliPins.js';
+import { projectRoot, readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
 import {
-    createSpriteQueueWait, provisionedPackages, queueWindow, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
+    createSpriteQueue, provisionedPackages, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
     type Slot, type SpriteQueueObserver,
 } from './spritesSlot.js';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
@@ -18,8 +18,7 @@ import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIn
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 
-export { startupStep, SpritePoolCapacityError, type Slot };
-export { readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
+export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
 
 export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
 
@@ -56,6 +55,8 @@ export class SpritePool {
             if (idle) await this.discard(idle.sprite);
         });
     }
+
+    listManagedSprites() { return this.inventory?.listManagedSprites(); }
 
     private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
@@ -207,32 +208,7 @@ export class SpritePool {
         if (this.closed) throw new Error('Sprite pool is closed');
         const serversDigest = packageServersDigest(servers?.servers);
         signal = AbortSignal.any([signal, this.shutdown.signal]);
-        const inventory = this.inventory;
-        const minutes = inventory?.queueMinutes ?? 10;
-        const queue = queueWindow(minutes, maxQueueMs);
-        const deadline = performance.now() + queue.ms;
-        const waiting = createSpriteQueueWait(observer);
-        const queueError = () => waiting.recoveryError()
-            ?? new SpritePoolCapacityError(`No Sprite available: cap ${inventory?.cap} reached after ${queue.label}`, inventory?.cap);
-        const reserveForRun = async (name: string) => {
-            if (!inventory) return true;
-            const reserving = inventory.reserve(name);
-            const remainingMs = Math.max(0, Math.ceil(deadline - performance.now()));
-            const admissionSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
-            let reserved: Awaited<typeof reserving>;
-            try { reserved = await startupStep(admissionSignal, () => reserving); }
-            catch (error) {
-                if (!admissionSignal.aborted) throw error;
-                void reserving.then(ok => ok === true ? inventory.finish(name, 'gone') : undefined).catch(() => {});
-                signal.throwIfAborted();
-                throw queueError();
-            }
-            if (reserved === true) return true;
-            const retryAt = reserved && reserved.retryAt;
-            if (!retryAt && await this.evictForCap(key)) return false;
-            await waiting.wait(retryAt, deadline, signal);
-            return false;
-        };
+        const queue = createSpriteQueue(this.inventory, signal, observer, maxQueueMs);
 
         // Read once per run: a package change retires warm Sprites instead of reusing them.
         const packages = await startupStep(signal, () => this.loadPackages());
@@ -240,11 +216,11 @@ export class SpritePool {
         const key = spritePoolKey(packagesDigest, serversDigest);
         for (;;) {
             signal.throwIfAborted();
-            if (performance.now() >= deadline) throw queueError();
+            queue.checkDeadline();
             this.retireStaleIdle(packagesDigest);
             // Only a Sprite built for exactly these runtime packages and package servers is reused.
             let slot = this.takeIdle(key);
-            let queueMs = waiting.elapsedMs();
+            let queueMs = queue.elapsedMs();
             const replacement = slot ? undefined : this.takeReplacement(packagesDigest, key);
             if (replacement) {
                 try { slot = await this.claim(replacement, signal); }
@@ -258,8 +234,11 @@ export class SpritePool {
                 // Checked before the reservation, so a slow index download never eats into its create window.
                 await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
                 const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
-                if (!await reserveForRun(name)) continue;
-                queueMs = waiting.elapsedMs();
+                if (!await queue.reserve(name)) {
+                    if (!await this.evictForCap(key)) await queue.waitForCapacity();
+                    continue;
+                }
+                queueMs = queue.elapsedMs();
                 if (signal.aborted) {
                     await this.inventory?.finish(name, 'gone'); // No create request was sent.
                     signal.throwIfAborted();

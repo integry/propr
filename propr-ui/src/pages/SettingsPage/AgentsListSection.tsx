@@ -1,3 +1,4 @@
+import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
 import React, { useState } from 'react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import Alert from './Alert';
@@ -59,6 +60,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   cliVersionStateFor,
   cliVersionBecameReady,
 }) => {
+  const runtimeData = useAgentExecutionCapabilities(!loading);
   const [showModal, setShowModal] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
   const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
@@ -154,6 +156,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
             <AgentCard
               key={agent.id}
               agent={agent}
+              executionRuntime={agent.runtime?.trim().toLowerCase() || runtimeData?.defaultRuntime}
               health={health(agent)}
               onRecheck={() => recheck(agent.id)}
               onLogin={() => setLoginAgent(agent)}

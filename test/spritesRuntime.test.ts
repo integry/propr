@@ -104,7 +104,7 @@ test('a run at the shared cap reports its wait and excludes it from compute usag
     await idle.release!();
 });
 
-test('a task waiting after a Redis reset logs the Sprite recovery deadline', { timeout: 5000 }, async t => {
+test('a task waiting after a Redis reset reports the Sprite recovery wait and can be cancelled', { timeout: 5000 }, async t => {
     const { builder } = fixture();
     const provider = new FakeSpriteOrganization();
     const redis = new Redis({ port: 9002 });
@@ -117,7 +117,7 @@ test('a task waiting after a Redis reset logs the Sprite recovery deadline', { t
     const run = runtime.start(builder.build(), { signal: cancellation.signal });
     const stopped = assert.rejects(run.wait(), /cancelled/);
     const output = await new Promise<string>(resolve => run.stderr.once('data', chunk => resolve(String(chunk))));
-    const message = 'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.';
+    const message = 'Waiting for Sprite capacity (up to 171 s)…';
     assert.equal(output, message + '\n');
     assert.deepEqual((await run.inspect()).diagnostics, [message]);
     assert.deepEqual(provider.created, []);
@@ -235,6 +235,34 @@ test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown
     for (const status of [0, 1]) assert.equal(check('User node is not allowed to run sudo on sprite.', status).status, 0);
     assert.match(check('User node may run the following commands on sprite:', 0).stderr, /node has sudo privileges/);
     assert.match(check('unable to read sudoers', 1).stderr, /could not verify sudo privileges/);
+});
+
+test('Sprite setup continues and warns when Chromium apt update or install fails', () => {
+    const warning = 'ProPR Sprite setup: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
+    for (const failure of ['update', 'install']) {
+        const result = spawnSync('bash', ['-c', `
+            source scripts/sprites-agent-setup.sh
+            apt-get() { echo "apt-get $1"; [ "$1" != "$APT_FAILURE" ]; }
+            install_chromium_dependencies
+            echo 'setup continued'
+        `], { env: { ...process.env, APT_FAILURE: failure }, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), 'setup continued');
+        const lines = result.stderr.trim().split('\n');
+        assert.deepEqual(lines.filter(line => line === warning), [warning]);
+        assert.deepEqual(lines.filter(line => line.startsWith('apt-get ')),
+            failure === 'update' ? ['apt-get update'] : ['apt-get update', 'apt-get install']);
+    }
+});
+
+test('Sprite setup skips Chromium installation when apt-get is missing', () => {
+    const result = spawnSync('bash', ['-c', `
+        source scripts/sprites-agent-setup.sh
+        PATH=/dev/null
+        install_chromium_dependencies
+    `], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /apt-get is unavailable; visual previews on this Sprite will be unavailable/);
 });
 
 test('setup failure reports the stderr tail and retains the SDK error', async () => {

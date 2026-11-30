@@ -27,7 +27,7 @@
 import { DEFAULT_PROPR_GH_RELAY_URL, parseTruthyEnvValue, validateRelayUrl } from "@propr/shared";
 import { enrollRelayToken, type RelayClientOptions } from "../../api/relay.js";
 import { discoverInstallationId } from "../relayCommands.js";
-import { FLY_GH_PRIVATE_KEY_SECRET } from "./flyMachineConfig.js";
+import { FLY_GH_PRIVATE_KEY_SECRET, FLY_HOSTED_RELAY_URL_SECRET, flyRelayUrlSecretName } from "./flyMachineConfig.js";
 
 export interface FlyRelayOptions {
   relay?: boolean;
@@ -42,18 +42,19 @@ export interface FlyRelayContext {
   deviceSignIn?: boolean;
   /** GitHub token from `propr login`, if any. */
   githubToken?: string;
+  /** Names listed by Fly before enrollment. */
+  existingSecretNames?: ReadonlySet<string>;
 }
 
 export interface FlyRelayDeps {
   discoverInstallationId: (client: RelayClientOptions) => Promise<string>;
-  enrollRelayToken: (client: RelayClientOptions, body: { installationId: string; label: string }) => Promise<{ token: string }>;
+  enrollRelayToken: (client: RelayClientOptions, body: { installationId: string; label: string }) => Promise<{ token: string; token_id: string }>;
 }
 
 export interface FlyRelayResult {
   /** Secrets to merge over the collected ones. */
   secrets: Record<string, string>;
-  /** Set when a new relay token was enrolled. */
-  enrolledInstallationId?: string;
+  enrollment?: { installationId: string; tokenId: string };
 }
 
 /** keepOwnApp: the own App keeps GitHub API auth next to any relay credentials in the Machine env. */
@@ -124,13 +125,17 @@ function relayBaseUrl(options: FlyRelayOptions, secrets: Record<string, string>)
   return baseUrl;
 }
 
+export function hasFlyRelay(names: ReadonlySet<string> | undefined): boolean {
+  return names?.has("PROPR_GH_RELAY_TOKEN") === true && flyRelayUrlSecretName(names) !== undefined;
+}
+
 /**
  * Decide what relay work the deploy needs, and fail on combinations that
- * cannot produce a working Machine. Synchronous and side-effect free, so it
- * runs before any Fly call (and on --dry-run).
+ * cannot produce a working Machine. Runs before enrollment or provisioning.
  */
 export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, string>, context: FlyRelayContext): RelayPlan {
-  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim());
+  const retainedRelay = hasFlyRelay(context.existingSecretNames);
+  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim()) || retainedRelay;
   const connectNeedsToken = context.connect && !hasRelayToken;
   const auto = options.relay === undefined;
 
@@ -142,14 +147,31 @@ export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, s
   // A read-only demo has no GitHub access and needs no relay token unless
   // Connect signs browsers in, so it is not enrolled by default.
   const demo = parseTruthyEnvValue(secrets.PROPR_DEMO_MODE);
-  const enroll = options.relay === true || connectNeedsToken || (auto && !hasRelayToken && !hasOwnApp(secrets) && !demo);
+  // A retained token can also be from Connect alongside an own App. When
+  // both installation credentials are retained, enroll to establish relay
+  // ownership explicitly before allowing device sign-in. Use a known endpoint
+  // so that recovery cannot silently move the app off an operator's relay.
+  const configuredRelayUrl = options.relayUrl ?? secrets.PROPR_GH_RELAY_URL;
+  const knownRelayUrl = configuredRelayUrl === undefined
+    ? flyRelayUrlSecretName(context.existingSecretNames) === FLY_HOSTED_RELAY_URL_SECRET
+    : Boolean(configuredRelayUrl.trim());
+  const authMode = explicitAuthMode(secrets);
+  const needsInstallation = retainedRelay && knownRelayUrl && context.deviceSignIn && context.githubToken
+    && secrets.PROPR_GH_RELAY_TOKEN === undefined
+    && context.existingSecretNames?.has("GH_APP_ID") && context.existingSecretNames.has("GH_INSTALLATION_ID")
+    && !secrets.GH_APP_ID?.trim() && !secrets.GH_INSTALLATION_ID?.trim()
+    && (authMode === "" || authMode === "relay");
+  const enroll = options.relay === true || connectNeedsToken
+    || (auto && !demo && ((!hasRelayToken && !hasOwnApp(secrets)) || needsInstallation));
   const keepOwnApp = keepsOwnApp(options, secrets);
   if (keepOwnApp) assertOwnAppInstallation(secrets);
   if (!enroll) {
     // Connect and device sign-in read PROPR_GH_RELAY_URL without the hosted
     // default the GitHub API path applies, so pin it next to an existing token.
     const signInNeedsUrl = context.connect || (context.deviceSignIn === true && hasRelayToken);
-    if (signInNeedsUrl && !secrets.PROPR_GH_RELAY_URL?.trim()) return { kind: "fill-url", baseUrl: relayBaseUrl(options, secrets), keepOwnApp };
+    if (signInNeedsUrl && !secrets.PROPR_GH_RELAY_URL?.trim() && !flyRelayUrlSecretName(context.existingSecretNames)) {
+      return { kind: "fill-url", baseUrl: relayBaseUrl(options, secrets), keepOwnApp };
+    }
     return { kind: "none", keepOwnApp };
   }
   if (!context.githubToken) {
@@ -194,9 +216,10 @@ export async function resolveFlyRelaySecrets(
   const installationId = options.installation ?? sharedAppInstallation(secrets) ?? (await deps.discoverInstallationId(client));
   const enrolled = await deps.enrollRelayToken(client, { installationId, label: context.label });
   const relay = { PROPR_GH_RELAY_URL: plan.baseUrl, PROPR_GH_RELAY_TOKEN: enrolled.token };
+  const enrollment = { installationId, tokenId: enrolled.token_id };
   if (plan.keepOwnApp) {
     // GH_INSTALLATION_ID stays the own App's; the token carries the shared one.
-    return { secrets: { ...relay, ...authMode }, enrolledInstallationId: installationId };
+    return { secrets: { ...relay, ...authMode }, enrollment };
   }
-  return { secrets: { ...relay, GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: installationId }, enrolledInstallationId: installationId };
+  return { secrets: { ...relay, GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: installationId }, enrollment };
 }

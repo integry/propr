@@ -1,4 +1,5 @@
 import type { Sprite, SpriteCommand } from '@fly/sprites';
+import path from 'node:path';
 import type { ExecutionResult } from '../../../claude/docker/dockerExecutor.js';
 import { settleCostCapStop } from '../../../claude/docker/dockerCostCap.js';
 import { settleTimeoutStop, settleWatchdogStop } from '../../../claude/docker/dockerExecutionSettlement.js';
@@ -92,9 +93,9 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
     let outputIncomplete: string | undefined;
     try {
         cancellation.throwIfAborted();
-        // Keep the non-TTY streams separate for workflow reports. Only this launch
-        // uses the inbox as its working directory on the exclusively leased Sprite.
-        const cwd = '/opt/propr/inbox';
+        // Keep the non-TTY streams separate for workflow reports. The workdir
+        // identifies the task in the provider's session list after a worker restart.
+        const cwd = path.posix.dirname(inputPath);
         const command = sprite.spawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'setpriv', '--no-new-privs', '/usr/bin/python3', '-I', spriteLauncher, 'launch', inputPath],
             { cwd, detachable: true, maxRunAfterDisconnect: '60s' });
         exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn);

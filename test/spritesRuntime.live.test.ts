@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 
 const token = process.env.PROPR_SPRITES_LIVE_TOKEN;
-test('real Sprite provisions all pinned CLIs, runs as node and restores between clone runs', {
+test('real Sprite provisions all pinned CLIs, captures a Chromium preview as node and restores between clone runs', {
     skip: !token && 'set PROPR_SPRITES_LIVE_TOKEN', timeout: 30 * 60_000,
 }, async t => {
     process.env.SPRITES_CLIENT_SIGNALS ??= '0';
@@ -65,6 +65,13 @@ test('real Sprite provisions all pinned CLIs, runs as node and restores between 
             test ! -e /tmp/previous-run
             test ! -e previous-run
             touch /tmp/previous-run previous-run
+            ${provider === 'claude' ? `
+            npx --yes playwright@1.62.1 install chromium
+            mkdir -p .propr/previews
+            npx --yes playwright@1.62.1 screenshot --browser chromium --viewport-size 1024,768 \\
+                'data:text/html,<h1>Sprite visual preview</h1>' .propr/previews/chromium.png
+            test -s .propr/previews/chromium.png
+            ` : ''}
             ${provider === 'antigravity' ? `test -z "$PROPR_ANTIGRAVITY_SOURCE_CONFIG"
             test ! -w "/opt/propr/run/source/0/${oauth}"
             test "$(cat "$HOME/.gemini/${oauth}")" = synthetic-before

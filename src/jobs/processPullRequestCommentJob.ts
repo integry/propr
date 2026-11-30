@@ -45,7 +45,7 @@ import {
 } from './prTaskTitleHelpers.js';
 import type { GitHubToken } from './githubTypes.js';
 import {
-    acquireCurrentPRProcessingLock, ensurePRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
+    acquireCurrentPRProcessingLock, persistPRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import { createPRCommentTaskStateIfMissing, evaluatePRCommentPreExecutionRecovery, handlePRCommentLockContention } from './prCommentCollisionRecovery.js';
 import { checkpointExecutionHandoffUsageLimitRetry, FollowupHandoffOwnershipLostError, gatePredecessorHandoff, markExecutionHandoffAgentExited, markExecutionHandoffCleanupPending, markExecutionHandoffContainer, recordExecutionHandoff, retireExecutionHandoffAfterCleanup, settleExecutionHandoffAfterError, stopAfterHandoffOwnershipLoss, writerOwnedWorktree } from './prCommentHandoffIntegration.js';
@@ -411,27 +411,74 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
         return `lock:pr:${repoOwner}:${repoName}:${continuation?.source_pr ?? pullRequestNumber}`;
     };
     const initialLockKey = await resolveLockKey();
-    const lockToken = await ensurePRProcessingLockToken(job.data, correlationId, () => job.updateData(job.data));
+    const lockToken = await persistPRProcessingLockToken(job.data, correlationId, () => job.updateData(job.data));
 
     const lockKey = await acquireCurrentPRProcessingLock(redisClient, {
-        lockKey: initialLockKey, lockToken,
+        lockKey: initialLockKey, lockToken, correlationId,
         onContended: contendedKey => correlatedLogger.info({ lockKey: contendedKey }, 'PR is currently being processed by another execution. Rescheduling...'),
     }, resolveLockKey);
     if (!lockKey) return handlePRCommentLockContention({ job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger });
 
+    const executionController = new AbortController();
+    let stopLockHeartbeat: (() => Promise<void>) | undefined;
+    // Cleanup and the closed-PR gate can release early. The outer finally
+    // covers all other exits and retries release if it threw.
+    let releaseFinished = false;
+    const releaseLock = async () => {
+        if (releaseFinished) return false;
+        let released: boolean;
+        try {
+            await stopLockHeartbeat?.();
+        } finally {
+            released = await releasePRProcessingLock(redisClient, lockKey, lockToken);
+            releaseFinished = true;
+        }
+        return released;
+    };
+    try {
+        stopLockHeartbeat = startPRProcessingLockHeartbeat({
+            redisClient, lockKey, lockToken,
+            onLockLost: () => { correlatedLogger.error({ lockKey }, 'Lost PR processing lock while execution is still running'); executionController.abort(new Error('PR processing lock was lost during execution')); },
+            onError: error => correlatedLogger.warn({ lockKey, error: (error as Error).message }, 'Failed to renew PR processing lock'),
+        });
+        return await processLockedPRCommentJob(job, context, {
+            taskId, stateManager, octokit, modelName, lockKey, lockToken, releaseLock, executionSignal: executionController.signal,
+        });
+    } finally {
+        await releaseLock();
+    }
+}
+
+async function processLockedPRCommentJob(
+    job: Job<CommentJobData>,
+    context: Awaited<ReturnType<typeof initializePRJobContext>>,
+    lease: {
+        taskId: string;
+        stateManager: ReturnType<typeof getStateManager>;
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        modelName: string | null;
+        lockKey: string;
+        lockToken: string;
+        releaseLock: () => Promise<boolean>;
+        executionSignal: AbortSignal;
+    },
+): Promise<JobResult> {
+    const { taskId, stateManager, octokit, modelName, lockKey, lockToken, releaseLock, executionSignal } = lease;
+    const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess, llm } = context;
     const recovery = await evaluatePRCommentPreExecutionRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger,
-        releaseLock: () => releasePRProcessingLock(redisClient, lockKey, lockToken),
+        getRuntime: async () => (await import('./prCommentAgentUtils.js')).resolvePRCommentRuntime(llm, correlatedLogger),
     });
     if (recovery.result) return recovery.result;
     const { preexistingState } = recovery;
+    executionSignal.throwIfAborted();
 
     // A recoverable predecessor's interrupted publication is finished under this
     // same PR lease before any new worktree is prepared; a still-live or
     // unverifiable predecessor reschedules this writer instead of racing it.
     const predecessorGate = await gatePredecessorHandoff({
         job, ref: { repoOwner, repoName, pullRequestNumber }, taskId, stateManager, redisClient,
-        pickedUpComments: context.pickedUpComments, commentsToProcess, lockKey, lockToken, correlatedLogger,
+        pickedUpComments: context.pickedUpComments, commentsToProcess, lockKey, lockToken, correlatedLogger, releaseLock, executionSignal,
         pullRequestClosure: () => readPullRequestClosure(octokit as unknown as HandoffOctokit, repoOwner, repoName, pullRequestNumber),
     });
     if (predecessorGate) {
@@ -441,26 +488,19 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
         }
         return predecessorGate;
     }
+    executionSignal.throwIfAborted();
 
     // Pending pickup can replace the command, and the awaited predecessor gate
     // can remove released claims. Validate only the surviving resource proof
     // before any capacity check or physical execution; cached scopes confer no authority.
     job.data.agentAdmissionParent = parentScopeFromCommentJob(job.data, commentsToProcess);
     return runWithAgentAdmissionParent(job.data.agentAdmissionParent, async () => {
-        const executionController = new AbortController();
-        const stopLockHeartbeat = startPRProcessingLockHeartbeat({
-            redisClient, lockKey, lockToken,
-            onLockLost: () => { correlatedLogger.error({ lockKey }, 'Lost PR processing lock while execution is still running'); executionController.abort(new Error('PR processing lock was lost during agent execution')); },
-            onError: error => correlatedLogger.warn({ lockKey, error: (error as Error).message }, 'Failed to renew PR processing lock'),
-        });
-
-        await createPRCommentTaskStateIfMissing({ job, taskId, stateManager, preexistingState, modelName, correlatedLogger });
-
         let capacityRefused = false;
         let executionFailed = false;
         const state: ProcessingState = { octokit: null, localRepoPath: undefined, worktreeInfo: undefined, claudeResult: null, authorsText: '', unprocessedComments: [], startingWorkComment: null };
 
         try {
+            await createPRCommentTaskStateIfMissing({ job, taskId, stateManager, preexistingState, modelName, correlatedLogger });
             const reason = await preventWithdrawnJob(job);
             if (reason) return { status: 'cancelled', reason };
             // Cancellation and withdrawn intent are settled above; only then may the queue's
@@ -468,7 +508,7 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
             await resumeAutomaticPRCommentRetry({ job, taskId, stateManager, correlatedLogger });
             // Re-read under the shared lease: implementation may have adopted while queued.
             state.octokit = octokit;
-            const recovered = await runWithExecutionAbortSignal(executionController.signal,
+            const recovered = await runWithExecutionAbortSignal(executionSignal,
                 () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, redisClient), hashTaskAttemptToken(lockToken));
             if (recovered) return recovered;
             const stopped = await stopOriginalPRReviewCycle({
@@ -481,9 +521,9 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
             }
             // Branch early for review mode — read-only analysis, no commits or pushes
             if (job.data.commandMode === 'review') {
-                return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionController.signal);
+                return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
             }
-            return await runWithExecutionAbortSignal(executionController.signal, () => executeProcessing({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }), hashTaskAttemptToken(lockToken));
+            return await runWithExecutionAbortSignal(executionSignal, () => executeProcessing({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }), hashTaskAttemptToken(lockToken));
         } catch (error) {
             executionFailed = true;
             // A recovery adopted this handoff: the successor now owns the starting
@@ -531,11 +571,7 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
-            try {
-                await cleanupJob({ beforeReleaseLock: stopLockHeartbeat, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
-            } finally {
-                await stopLockHeartbeat();
-            }
+            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
             // Only now is branch release provable; the handoff retires against that
             // evidence, or stays at cleanup_pending for recovery to release it.
             await retireExecutionHandoffAfterCleanup(state, correlatedLogger);

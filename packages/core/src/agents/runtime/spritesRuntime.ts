@@ -16,8 +16,8 @@ import { SpritePool, startupStep, type Slot, type SpriteClient } from './sprites
 import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
-import { prepareSpriteRun, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec, AgentRuntime } from './types.js';
+import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import logger from '../../utils/logger.js';
 import { LiveOutputLog } from '../impl/utils/liveOutputLog.js';
@@ -89,6 +89,30 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         }
     }
 
+    async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        if (!token || this.closing) return 'unavailable';
+        const cwd = spriteRunWorkdir(taskId);
+        return startupStep(AbortSignal.timeout(30_000), async () => {
+            const pool = await this.getPool(token);
+            const sprites = await pool.listManagedSprites();
+            if (!sprites) return 'unavailable';
+            const lists = await Promise.allSettled(sprites.map(sprite => sprite.listSessions()));
+            let liveness: AgentRunLiveness = 'not_found';
+            for (const list of lists) {
+                if (list.status === 'rejected') { liveness = 'unavailable'; continue; }
+                // A detached session can remain live without an active connection.
+                for (const session of list.value) {
+                    if (session.tty) continue;
+                    if (session.workdir === cwd) return 'running';
+                    // Older launches shared the inbox and cannot be attributed to a task.
+                    if (session.workdir === spriteInbox) liveness = 'unavailable';
+                }
+            }
+            return liveness;
+        });
+    }
+
     private getPool(token: string) {
         let pool = this.pools.get(token);
         if (!pool) {
@@ -133,7 +157,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         if (extensionRefusal) throw extensionRefusal;
         assertNativeLogAdmission(options.diagnostics);
         const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
-        if (!token) throw new Error('Set PROPR_SPRITES_TOKEN on the worker to run agents on Sprites');
+        if (!token) throw new Error('Set SPRITES_TOKEN or PROPR_SPRITES_TOKEN in the worker environment to run agents on Sprites. On Fly, the variable must reach the ProPR app container. Rerun propr deploy fly after adding it as an app secret.');
         // Named networks, private MCP endpoints and malformed policies stay refused.
         // URL MCP servers go through the extension gateway: a restricted Sprite allows its host too.
         const networkPolicy = spriteNetworkPolicy(spec, extension?.gatewayUrl ? [extension.gatewayUrl] : []);
@@ -170,7 +194,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         const result = (async () => {
             const refusal = await startupStep(signal, () => admitCostExecution('sprites', [], { ...options, agentRun: { spec } }));
             if (refusal) return refuseCostExecution(refusal, options.preserveOutputOnTimeout ?? false);
-            const inputPath = `/opt/propr/inbox/${randomUUID()}.json`;
+            const inputPath = `${spriteRunWorkdir(options.taskId)}/${randomUUID()}.json`;
             const launch = { spec, options, token, inputPath, skillFiles: extension?.skillFiles };
             const validated = validateSpriteRun(launch, envDefaults);
             const ready = await startupStep(signal, () => pool);

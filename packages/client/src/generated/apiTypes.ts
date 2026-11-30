@@ -7,6 +7,43 @@
  */
 /* eslint-disable */
 
+/** Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller. */
+export interface AgentExecutionCapabilitySummary {
+  defaultRuntime: string;
+  activeRuntimes: string[];
+  runtimes: Array<{
+    runtime: string;
+    bindMounts: boolean;
+    goals: boolean;
+    playgroundWithoutRepository: boolean;
+    restrictedNetwork: "proxy" | "dns-allowlist" | "supported" | "refused";
+    runtimePackages: boolean;
+    mcpPrivateNetwork: boolean;
+    mcpReachableUrl: boolean;
+    mcpReverseForward: boolean;
+    reattach: boolean;
+    workspaceTransports: Array<"bind" | "clone" | "none">;
+    extensions: {
+      skills: boolean;
+      remoteMcp: boolean;
+      packageMcp: boolean;
+      catalogMcp: boolean;
+    };
+    agentTypes: string[];
+    cliVersion: "selectable" | "pinned" | "image";
+  }>;
+  agents: {
+    id: string;
+    alias: string;
+    runtime: string;
+    typeSupported?: boolean;
+    cliVersionRefusal?: string;
+    pinnedCliVersion?: string;
+  }[];
+  flyBeta: boolean;
+  flyBetaDismissed: boolean;
+}
+
 /** Admission state of one direct agent. */
 export interface AgentRunAdmissionAgent {
   /** Direct agent alias (never a synthetic alias). */
@@ -902,6 +939,37 @@ export interface InstanceRepositoryInventory {
   }>;
 }
 
+/** The Sprites this instance created, from the Sprites organization of its token. */
+export interface InstanceSprites {
+  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  configured: boolean;
+  /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
+  prefix: string | null;
+  count: number;
+  /** Pool Sprites running an agent or being provisioned; these block removal. */
+  busy: number;
+  sprites: Array<{
+    /** Starts with the instance prefix `propr-<marker>-`. */
+    name: string;
+    status: string | null;
+    createdAt: string | null;
+  }>;
+}
+
+/** Remove every Sprite of this instance. */
+export interface InstanceSpritesRemoveRequest {
+  /** The number of Sprites the administrator confirmed. */
+  count: number;
+}
+
+/** Result of removing this instance's Sprites. */
+export interface InstanceSpritesRemoved {
+  deleted: number;
+  /** Names that could not be deleted. */
+  failed: string[];
+  [key: string]: unknown;
+}
+
 export interface InstanceStorageCapabilities {
   version: 1;
   instanceId: string;
@@ -1331,6 +1399,12 @@ export interface TaskSubmissionExtensions {
   skills: {
     name: string;
   }[];
+  runtimeHints?: {
+    runtime: string;
+    restrictedNetwork?: "refused" | "dns-allowlist";
+    droppedExtensions?: string[];
+    droppedCatalogStdio?: string[];
+  };
   /** Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent. */
   unsupported?: {
     agentAlias: string;

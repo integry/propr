@@ -203,19 +203,22 @@ test("Machines API target refuses two control-plane Machines on one SQLite volum
   await assert.rejects(createMachinesApiTarget(api).deploy(plan, {}), /2 control-plane Machines/);
 });
 
-test("flyctl target: argv, stdin secrets and generated files", async () => {
+test("flyctl target: argv, stdin secrets and generated files, including secrets added between deploys", async () => {
   const calls: Array<{ args: string[]; input?: string; inherit?: boolean; cwd?: string }> = [];
+  let appExists = false;
+  const listedSecrets: Array<{ name: string; digest: string; status: string }> = [];
   const runner: FlyctlRunner = (args, options = {}) => {
     calls.push({ args, input: options.input, inherit: options.inherit, cwd: options.cwd });
-    if (args[0] === "apps" && args[1] === "list") return { status: 0, stdout: JSON.stringify([{ Name: "someone-else" }]), stderr: "" };
+    if (args[0] === "apps" && args[1] === "list") return { status: 0, stdout: JSON.stringify(appExists ? [{ Name: plan.app }] : []), stderr: "" };
     if (args[0] === "volumes" && args[1] === "list") return { status: 0, stdout: JSON.stringify([{ id: "vol_1", name: "propr_data", region: "iad", size_gb: 1 }]), stderr: "" };
-    if (args[0] === "secrets" && args[1] === "list") return { status: 0, stdout: "[]", stderr: "" };
+    if (args[0] === "secrets" && args[1] === "list") return { status: 0, stdout: JSON.stringify(listedSecrets), stderr: "" };
     return { status: 0, stdout: "", stderr: "" };
   };
   const outDir = mkdtempSync(join(tmpdir(), "propr-fly-test-"));
   try {
     const target = createFlyctlTarget(new FlyctlBackend(runner), outDir);
-    const result = await runFlyDeploy({ plan, secrets: { A: "1", ...RELAY }, generatedSecrets: { SESSION_SECRET: "generated-session-value" } }, target);
+    const lines: string[] = [];
+    const result = await runFlyDeploy({ plan, secrets: { A: "1", ...RELAY }, generatedSecrets: { SESSION_SECRET: "generated-session-value" } }, target, (line) => lines.push(line));
     assert.equal(result.appCreated, true);
     assert.equal(result.volumeCreated, false);
     const argv = calls.map((c) => c.args.join(" "));
@@ -234,12 +237,36 @@ test("flyctl target: argv, stdin secrets and generated files", async () => {
     assert.equal(deploy?.cwd, outDir, "flyctl runs from the config directory");
     // flyctl resolves machine_config against its working directory, so the path is absolute.
     assert.ok(readFileSync(join(outDir, "fly.toml"), "utf-8").includes(`machine_config = ${JSON.stringify(join(outDir, "propr-machine.json"))}`));
-    const machineConfig = readFileSync(join(outDir, "propr-machine.json"), "utf-8");
+    const readMachineConfig = () => readFileSync(join(outDir, "propr-machine.json"), "utf-8");
+    const machineConfig = readMachineConfig();
     assert.equal(machineConfig.includes("generated-session-value") || machineConfig.includes('"rt"'), false, "secret values never reach the files");
     // Multi-container Machines pass app secrets only to containers that list them.
-    const app = (JSON.parse(machineConfig) as { containers: Array<{ name: string; secrets?: Array<{ env_var: string; name: string }> }> })
-      .containers.find((c) => c.name === "app");
-    assert.deepEqual(app?.secrets?.map((entry) => entry.name), ["A", "GITHUB_EVENT_INTAKE_MODE", "PROPR_GH_RELAY_TOKEN", "SESSION_SECRET"]);
+    type Config = { containers: Array<{ name: string; secrets?: Array<{ env_var: string; name: string }> }> };
+    const first = (JSON.parse(machineConfig) as Config).containers.find((c) => c.name === "app");
+    assert.deepEqual(first?.secrets?.map((entry) => entry.name), ["A", "GITHUB_EVENT_INTAKE_MODE", "PROPR_GH_RELAY_TOKEN", "SESSION_SECRET"]);
+    assert.ok(lines.some((line) => line.includes("SPRITES_TOKEN or PROPR_SPRITES_TOKEN") && line.includes("rerun propr deploy fly")));
+
+    // Simulate an operator adding a secret through Fly between ProPR deploys.
+    appExists = true;
+    for (const name of ["A", "GITHUB_EVENT_INTAKE_MODE", "PROPR_GH_RELAY_TOKEN", "SESSION_SECRET", "SPRITES_TOKEN"]) {
+      listedSecrets.push({ name, digest: "fly-secret-digest", status: "Deployed" });
+    }
+    calls.length = 0;
+    lines.length = 0;
+    const redeploy = await runFlyDeploy({ plan, secrets: {}, generatedSecrets: { SESSION_SECRET: "unused" } }, target, (line) => lines.push(line));
+    assert.equal(redeploy.appCreated, false);
+    assert.deepEqual(redeploy.secretsKept, ["SESSION_SECRET"]);
+    assert.deepEqual(calls.find((c) => c.args[1] === "list" && c.args[0] === "secrets")?.args, ["secrets", "list", "--app", plan.app, "--json"]);
+    assert.equal(calls.find((c) => c.args[1] === "import")?.input, "GITHUB_EVENT_INTAKE_MODE=routing_websocket");
+    const updatedConfig = readMachineConfig();
+    const { containers } = JSON.parse(updatedConfig) as Config;
+    assert.deepEqual(containers.find((c) => c.name === "app")?.secrets, [
+      ...(first?.secrets ?? []),
+      { env_var: "SPRITES_TOKEN", name: "SPRITES_TOKEN" },
+    ]);
+    assert.equal(containers.find((c) => c.name === "redis")?.secrets, undefined);
+    assert.ok(!updatedConfig.includes("fly-secret-digest"));
+    assert.ok(!lines.some((line) => line.includes("SPRITES_TOKEN")));
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

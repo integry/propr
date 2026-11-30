@@ -1,3 +1,5 @@
+import { isBetaAgentRuntime } from '@propr/shared';
+import { selectedAgentRuntimeName } from './runtime/runtimeSelection.js';
 import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
 import * as configManager from '../config/configManager.js';
@@ -12,6 +14,7 @@ export interface AgentRuntimeEvent {
     agentType: string;
     cliVersion: string | null;
     image: string;
+    executionRuntime?: string;
     /** The configured CLI version when it differs from the one this run used. */
     configuredCliVersion?: string;
 }
@@ -61,11 +64,13 @@ export async function recordAgentRuntimeEvent(
     try {
         const cliVersion = cliVersionOf(config);
         const configured = await configuredVersionFor(config, store.loadAgents);
+        const executionRuntime = selectedAgentRuntimeName(config);
         const runtime: AgentRuntimeEvent = {
             agentAlias: config.alias,
             agentType: config.type,
             cliVersion,
             image: config.dockerImage,
+            ...(isBetaAgentRuntime(executionRuntime) && { executionRuntime }),
             ...(configured && configured !== cliVersion ? { configuredCliVersion: configured } : {}),
         };
         if (!await database('tasks').where({ task_id: taskId }).first('task_id')) return;

@@ -4,14 +4,22 @@
  * `npm run test:server -- packages/api/test/deviceAuth.test.ts`
  */
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
-import { closeConnection, db, loadSettingsFromConfig } from '@propr/core';
 import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
-import {
+
+const dataDir = await mkdtemp(join(tmpdir(), 'propr-device-auth-'));
+process.env.DATA_DIR = dataDir;
+process.env.DB_FILENAME = join(dataDir, 'propr.sqlite');
+
+const { closeConnection, db, loadSettingsFromConfig } = await import('@propr/core');
+const {
   DEVICE_SESSION_START_LIMIT,
   userCanAccessRelayInstallation,
-} from '../deviceAuth.js';
-import {
+} = await import('../deviceAuth.js');
+const {
   ACCESS_TOKEN,
   Browser,
   DEVICE_CODE,
@@ -20,7 +28,7 @@ import {
   fakeGitHub,
   startHarness,
   tokenCalls,
-} from './deviceAuthHarness.js';
+} = await import('./deviceAuthHarness.js');
 
 const logs: string[] = [];
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
@@ -43,6 +51,7 @@ afterEach(() => {
 
 after(async () => {
   await closeConnection();
+  await rm(dataDir, { recursive: true, force: true });
 });
 test('device sign-in: pending, slow_down and success create the normal session', async () => {
   const harness = await startHarness();

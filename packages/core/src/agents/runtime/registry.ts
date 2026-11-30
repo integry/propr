@@ -299,16 +299,27 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
  * resolve the selection before every launch (unknown names fail here too) and
  * refuse any runtime other than Docker rather than silently using Docker.
  */
+export function nativeGoalRuntimeRefusal(
+    kind: string,
+    environment: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+    if (kind !== DEFAULT_AGENT_RUNTIME) {
+        return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
+    }
+    const { capabilities } = getAgentRuntime({ runtime: kind });
+    if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
+        return 'Native goal sessions need a runtime that can bind-mount the workspace';
+    }
+    const workspaceTransport = environment[WORKSPACE_TRANSPORT_ENV]?.trim();
+    if (workspaceTransport && workspaceTransport.toLowerCase() !== 'bind') {
+        return `Native goal sessions support only the "bind" workspace transport; ${WORKSPACE_TRANSPORT_ENV}=${environment[WORKSPACE_TRANSPORT_ENV]} is set`;
+    }
+}
+
 export function assertNativeGoalRuntime(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): void {
-    const kind = resolveAgentRuntimeKind(config, environment);
-    if (kind !== DEFAULT_AGENT_RUNTIME) {
-        throw new Error(`Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`);
-    }
-    // They bind-mount the worktree directly; refuse rather than silently ignore a clone transport.
-    if (environment[WORKSPACE_TRANSPORT_ENV]?.trim() && environment[WORKSPACE_TRANSPORT_ENV]!.trim().toLowerCase() !== 'bind') {
-        throw new Error(`Native goal sessions support only the "bind" workspace transport; ${WORKSPACE_TRANSPORT_ENV}=${environment[WORKSPACE_TRANSPORT_ENV]} is set`);
-    }
+    const refusal = nativeGoalRuntimeRefusal(resolveAgentRuntimeKind(config, environment), environment);
+    if (refusal) throw new Error(refusal);
 }

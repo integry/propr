@@ -20,13 +20,14 @@ import { FlyPackageImages } from './fly/derivedImage.js';
 import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
 import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './fly/launch.js';
+import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec, AgentRuntime } from './types.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
@@ -36,6 +37,12 @@ export const flyLoginSupported = (type: AgentType): boolean => isRemoteAgentType
 
 // Operator catalog executables are not part of the Fly image contract: those servers stay refused (explicit) or dropped (auto-applied).
 const FLY_EXTENSION_CAPABILITIES = Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false });
+
+const LIVE_MACHINE_STATES = new Set([
+    'pending', 'creating', 'created', 'starting', 'started', 'stopping', 'restarting', 'migrating',
+    'suspending', 'suspended', 'replacing', 'updating', 'destroying',
+]);
+const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
 
 export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'fly-machines';
@@ -57,7 +64,24 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
-        if (config?.cliVersionType && config.cliVersionType !== 'default') return 'Fly Machines uses the CLI version in PROPR_FLY_IMAGE';
+        return flyCliVersionRefusal(config);
+    }
+
+    async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        const api = this.client ?? new MachinesClient(flyConfig(this.environment));
+        const machines = await api.listTaskMachines?.(taskId);
+        if (!Array.isArray(machines)) return 'unavailable';
+        let liveness: AgentRunLiveness = 'not_found';
+        for (const machine of machines) {
+            const state = machine.state ?? '';
+            if (LIVE_MACHINE_STATES.has(state)) return 'running';
+            if (STOPPED_MACHINE_STATES.has(state)) {
+                if (liveness === 'not_found') liveness = 'stopped';
+            } else if (state !== 'destroyed') {
+                liveness = 'unavailable';
+            }
+        }
+        return liveness;
     }
 
     /**

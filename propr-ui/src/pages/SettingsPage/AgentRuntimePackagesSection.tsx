@@ -1,3 +1,4 @@
+import { ActiveRuntimeNotes, FlyBetaNotice } from '../../components/AgentExecutionRuntime';
 import { useSharedSystemStatus } from '../../contexts/SystemStatusContext';
 import type { SpritePoolStatus } from '@propr/shared';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -331,6 +332,8 @@ const AgentRuntimePackagesSection: React.FC = () => {
     >
       <RuntimeSpritePoolSummary />
       <div className="mb-6 max-w-2xl">
+      <FlyBetaNotice />
+      <ActiveRuntimeNotes feature="runtime-packages" />
       <p className={`${SETTINGS_LABEL} mb-1.5`} id="agent-runtime-package-label">Add a package</p>
       <PackageAutocomplete
         input={input}

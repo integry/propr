@@ -28,7 +28,9 @@ export function flyConfig(env: NodeJS.ProcessEnv) {
     const token = env.PROPR_FLY_API_TOKEN?.trim() || env.FLY_API_TOKEN?.trim();
     const app = env.PROPR_FLY_APP?.trim();
     const image = env.PROPR_FLY_IMAGE?.trim();
-    if (!token || !app || !image) throw new Error('Set PROPR_FLY_API_TOKEN, PROPR_FLY_APP and PROPR_FLY_IMAGE on the worker');
+    if (!token || !app || !image) {
+        throw new Error('Set PROPR_FLY_API_TOKEN or FLY_API_TOKEN, along with PROPR_FLY_APP and PROPR_FLY_IMAGE, in the worker environment. On Fly, the variables must reach the ProPR app container. Rerun propr deploy fly after adding them as app secrets.');
+    }
     if (!/^[a-z0-9][a-z0-9-]*$/.test(app)) throw new Error('Invalid PROPR_FLY_APP');
     const size = /^(shared-cpu|performance)-([1-9]\d?)x$/.exec(env.PROPR_FLY_MACHINE_SIZE || 'shared-cpu-2x');
     if (!size) throw new Error('PROPR_FLY_MACHINE_SIZE must be shared-cpu-<n>x or performance-<n>x');

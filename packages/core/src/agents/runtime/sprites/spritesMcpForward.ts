@@ -92,7 +92,7 @@ function publicKeyBlob(publicKey: string): Buffer {
  * 1 in 250) emits a private key its own parser rejects as malformed, which
  * would fail every connection attempt of the run; draw again in that case.
  */
-function generateKeyPair(): { private: string; public: string } {
+export function generateSpritesMcpKeyPair(): { private: string; public: string } {
     for (let attempt = 0; ; attempt++) {
         const pair = ssh2.utils.generateKeyPairSync('ed25519');
         if (!(ssh2.utils.parseKey(pair.private) instanceof Error) || attempt >= 20) return pair;
@@ -110,8 +110,8 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
  * the run ends and the Sprite is reset to its clean checkpoint.
  */
 export class SpritesMcpForward {
-    private readonly clientKey = generateKeyPair();
-    private readonly hostKey = generateKeyPair();
+    private readonly clientKey = generateSpritesMcpKeyPair();
+    private readonly hostKey = generateSpritesMcpKeyPair();
     private readonly hostKeyBlob = publicKeyBlob(this.hostKey.public);
     private readonly channels = new Set<{ destroy(): unknown }>();
     private readonly closer = new AbortController();
