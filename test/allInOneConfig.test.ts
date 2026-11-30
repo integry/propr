@@ -75,7 +75,7 @@ test('all-in-one closes intake before workers, the worker after indexing, and th
     assert.match(source, /startDaemon\(\{ installSignalHandlers: false, closeSharedQueue: false, idleShutdownStop \}\)/);
     assert.match(source, /startWorker\(\{ installSignalHandlers: false, signal \}\)/);
     assert.match(source, /installShutdownSignalHandlers\(/);
-    assert.match(source, /startApiServer\(\{ installSignalHandlers: false \}\)/);
+    assert.match(source, /startApiServer\(\{\s*installSignalHandlers:\s*false\s*[,}]/);
 });
 
 test('npm exposes the all-in-one entry', () => {
