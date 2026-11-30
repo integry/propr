@@ -22,14 +22,12 @@ export interface PRCommentContainerCollision {
     runtime?: string;
 }
 
-async function inspectRemoteTaskLiveness(runtime: ProviderAgentRuntime, taskId: string) {
+async function isRemoteTaskRunning(runtime: ProviderAgentRuntime, taskId: string): Promise<boolean> {
     try {
-        const liveness = await runtime.inspectTaskLiveness?.(taskId);
-        if (liveness === 'running' || liveness === 'stopped' || liveness === 'not_found') return liveness;
+        return (await runtime.inspectTaskLiveness?.(taskId)) === 'running';
     } catch {
-        return 'unavailable';
+        return false;
     }
-    return 'unavailable';
 }
 
 /** Only collision-owned cancellation may create a replacement automatically. */
@@ -44,7 +42,7 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
     return state.lastError?.message.includes('agent_container_already_running') === true;
 }
 
-/** Fail-closed collision check for the current task and any recovery ancestor. */
+/** Check the selected runtime for collisions with the current task and any recovery ancestor. */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
     getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
@@ -60,9 +58,9 @@ export async function inspectPRCommentContainerCollision(
     }
     for (const taskId of uniqueTaskIds) {
         if (runtime.kind !== 'docker') {
-            const liveness = await inspectRemoteTaskLiveness(runtime, taskId);
-            if (liveness === 'running' || liveness === 'unavailable') {
-                return { taskId, inspection: { liveness, container: null }, source: 'runtime', runtime: runtime.kind };
+            // An unavailable remote probe must not repeatedly defer the follow-up.
+            if (await isRemoteTaskRunning(runtime, taskId)) {
+                return { taskId, inspection: { liveness: 'running', container: null }, source: 'runtime', runtime: runtime.kind };
             }
             continue;
         }

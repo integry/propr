@@ -554,14 +554,18 @@ for (const session of ['absent', 'live', 'unavailable'] as const) {
                 const sprite = provider.created[0];
                 if (session === 'unavailable') {
                     t.mock.method(sprite, 'listSessions', async () => { throw new Error('Sprites API unavailable'); });
+                    agentError = new Error('agent finished in test');
+                    await assert.rejects(processPullRequestCommentJob(attempt as never), /agent finished in test/);
+                    assert.ok(events.includes('agent'));
+                    assert.ok(!events.includes('queue-replacement'));
                 } else {
                     const sessions = await sprite.listSessions();
                     t.mock.method(sprite, 'listSessions', async () => sessions.map(item => ({ ...item, isActive: false })));
+                    assert.deepEqual(await processPullRequestCommentJob(attempt as never), {
+                        status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId: 'replacement-task',
+                    });
+                    assert.ok(!events.includes('agent'));
                 }
-                assert.deepEqual(await processPullRequestCommentJob(attempt as never), {
-                    status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId: 'replacement-task',
-                });
-                assert.ok(!events.includes('agent'));
             } finally {
                 await previous.stop();
                 await previous.release?.();
