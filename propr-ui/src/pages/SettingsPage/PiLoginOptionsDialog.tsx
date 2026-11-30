@@ -20,6 +20,14 @@ interface PiLoginOptionsDialogProps {
 
 const OTHER_PROVIDER = '__other__';
 
+function getUnlockedModels(agent: AgentConfig, provider: string, defaultModel?: string): string[] {
+  const configured = [...new Set([...(defaultModel ? [defaultModel] : []), ...agent.supportedModels])]
+    .filter(model => getPiLoginProviders([model])[0] === provider);
+  const models = configured.length ? configured : PI_MODELS
+    .filter(model => getPiLoginProviders([model.id])[0] === provider).map(model => model.id);
+  return models.map(model => getModelDisplayName(model));
+}
+
 const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onStart, onClose }) => {
   const [loggedIn, setLoggedIn] = useState<string[]>([]);
   const [selectedProvider, setSelected] = useState<string>();
@@ -41,11 +49,7 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
   const selected = selectedProvider ?? suggestedProvider;
   const provider = (selected === OTHER_PROVIDER ? customProvider : selected).trim().toLowerCase();
   const info = getPiProviderInfo(provider);
-  const configuredModels = [...new Set([...(defaultModel ? [defaultModel] : []), ...agent.supportedModels])]
-    .filter(model => getPiLoginProviders([model])[0] === provider);
-  const unlockedModels = (configuredModels.length ? configuredModels : PI_MODELS
-    .filter(model => getPiLoginProviders([model.id])[0] === provider).map(model => model.id))
-    .map(model => getModelDisplayName(model));
+  const unlockedModels = getUnlockedModels(agent, provider, defaultModel);
   // The method follows the resolved provider (a listed one or a typed custom
   // id): a choice made for one provider never carries over to another.
   // Providers without an account sign-in only take an API key.

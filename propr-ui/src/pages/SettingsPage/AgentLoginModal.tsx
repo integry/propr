@@ -37,38 +37,16 @@ function isActive(session?: AgentLoginSession): boolean {
   return Boolean(session && ACTIVE_STATUSES.has(session.status));
 }
 
-function statusLabel(session?: AgentLoginSession): string {
-  switch (session?.status) {
-    case 'starting':
-      return 'Starting';
-    case 'running':
-      return 'Waiting for login';
-    case 'succeeded':
-      return 'Authenticated';
-    case 'failed':
-      return 'Failed';
-    case 'cancelled':
-      return 'Cancelled';
-    case 'timed_out':
-      return 'Timed out';
-    default:
-      return 'Starting';
-  }
-}
-
-function statusClasses(session?: AgentLoginSession): string {
-  switch (session?.status) {
-    case 'succeeded':
-      return 'border-green-200 bg-green-50 text-green-700';
-    case 'failed':
-    case 'timed_out':
-      return 'border-red-200 bg-red-50 text-red-700';
-    case 'cancelled':
-      return 'border-gray-200 bg-gray-50 text-gray-600';
-    default:
-      return 'border-amber-200 bg-amber-50 text-amber-700';
-  }
-}
+const STARTING_STATUS = { label: 'Starting', classes: 'border-amber-200 bg-amber-50 text-amber-700' };
+const FAILED_STATUS_CLASSES = 'border-red-200 bg-red-50 text-red-700';
+const LOGIN_STATUS: Record<AgentLoginSession['status'], typeof STARTING_STATUS> = {
+  starting: STARTING_STATUS,
+  running: { label: 'Waiting for login', classes: STARTING_STATUS.classes },
+  succeeded: { label: 'Authenticated', classes: 'border-green-200 bg-green-50 text-green-700' },
+  failed: { label: 'Failed', classes: FAILED_STATUS_CLASSES },
+  cancelled: { label: 'Cancelled', classes: 'border-gray-200 bg-gray-50 text-gray-600' },
+  timed_out: { label: 'Timed out', classes: FAILED_STATUS_CLASSES },
+};
 
 function loginSubtitle(agent: AgentConfig, session?: AgentLoginSession): string {
   const target = `Credentials are saved to ${agent.configPath}`;
@@ -107,6 +85,7 @@ function LinkifiedOutput({ output }: { output: string }) {
 
 const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions, onPiLoginSucceeded }) => {
   const [session, setSession] = useState<AgentLoginSession>();
+  const status = (session && LOGIN_STATUS[session.status]) || STARTING_STATUS;
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -342,8 +321,8 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
               </p>
             </div>
           </div>
-          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${statusClasses(session)}`}>
-            {statusLabel(session)}
+          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
+            {status.label}
           </span>
         </div>
 

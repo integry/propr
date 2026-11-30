@@ -4,6 +4,7 @@ import { PI_MODELS } from '@propr/shared';
 import { discoverPiModels, type PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import ModelSelector, { type ModelGroup, type ModelSelectorProps } from './ModelSelector';
+import PiAgentFields from './PiAgentFields';
 import { groupPiDiscoveredModels, piModelProvider } from './piAgentFieldsUtils';
 
 interface PiModelDiscoveryProps {
@@ -16,34 +17,14 @@ interface PiModelDiscoveryProps {
 
 const MAX_VISIBLE_MODELS = 200;
 
-const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnOpen, result, onResult, selector }) => {
-  const [query, setQuery] = useState('');
-  const [request, setRequest] = useState(0);
-  const [loading, setLoading] = useState(Boolean(agentId));
-  const [error, setError] = useState<string>();
-  const { supportedModels, defaultModel, onDefaultModelChange } = selector;
-
-  useEffect(() => {
-    if (!agentId) return;
-    let active = true;
-    setLoading(true);
-    setError(undefined);
-    void discoverPiModels(agentId, refreshOnOpen || request > 0).then(found => {
-      if (active) onResult(found);
-    }).catch(caught => {
-      if (active) setError(caught instanceof Error ? caught.message : 'Could not discover models');
-    }).finally(() => {
-      if (active) setLoading(false);
-    });
-    return () => { active = false; };
-  }, [agentId, refreshOnOpen, request, onResult]);
-
+function getDiscoveryGroups(
+  result: PiModelDiscoveryResult | null,
+  query: string,
+  selector: Pick<ModelSelectorProps, 'supportedModels' | 'defaultModel'>,
+) {
+  const { supportedModels, defaultModel } = selector;
   const selectedIds = [...new Set([...supportedModels, ...(defaultModel ? [defaultModel] : [])])];
   const readyProviders = new Set(result?.providers);
-  const isReady = (id: string) => readyProviders.has(piModelProvider(id) ?? '');
-  const readySelection = supportedModels.find(isReady) ?? result?.models[0]?.id;
-  const suggestSwitch = result && defaultModel && !isReady(defaultModel) && readySelection;
-
   const discovered = result?.models ?? [];
   const matches = groupPiDiscoveredModels(discovered, query).flatMap(group => group.models);
   const visible = new Map<string, { id: string; provider: string; model: string; name: string }>(
@@ -66,6 +47,43 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnO
   if (!result && selectedIds.length) groups.push({ label: 'Selected models', modelIds: selectedIds });
   if (unavailable.size) groups.push({ label: 'Available after login', modelIds: [...unavailable], unavailable: true });
 
+  return { groups, matchCount: matches.length };
+}
+
+function getDefaultSuggestion(result: PiModelDiscoveryResult | null, selector: ModelSelectorProps) {
+  const { supportedModels, defaultModel } = selector;
+  if (!result || !defaultModel) return;
+  const readyProviders = new Set(result.providers);
+  const isReady = (id: string) => readyProviders.has(piModelProvider(id) ?? '');
+  const readySelection = supportedModels.find(isReady) ?? result.models[0]?.id;
+  if (!isReady(defaultModel) && readySelection) return { defaultModel, readySelection };
+}
+
+const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnOpen, result, onResult, selector }) => {
+  const [query, setQuery] = useState('');
+  const [request, setRequest] = useState(0);
+  const [loading, setLoading] = useState(Boolean(agentId));
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    if (!agentId) return;
+    let active = true;
+    setLoading(true);
+    setError(undefined);
+    void discoverPiModels(agentId, refreshOnOpen || request > 0).then(found => {
+      if (active) onResult(found);
+    }).catch(caught => {
+      if (active) setError(caught instanceof Error ? caught.message : 'Could not discover models');
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [agentId, refreshOnOpen, request, onResult]);
+
+  const { groups, matchCount } = getDiscoveryGroups(result, query, selector);
+  const suggestion = getDefaultSuggestion(result, selector);
+  const discovered = result?.models ?? [];
+
   return (
     <div data-testid="pi-model-discovery" className="space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -87,11 +105,11 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnO
       {result && discovered.length === 0 && (
         <p className="text-sm text-gray-600">Log in to a provider to discover its models.</p>
       )}
-      {suggestSwitch && (
+      {suggestion && (
         <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-          <p>{getModelDisplayName(defaultModel)} needs a provider login.</p>
-          <button type="button" className="mt-1 font-medium underline" onClick={() => onDefaultModelChange(readySelection)}>
-            Make {getModelDisplayName(readySelection)} the default
+          <p>{getModelDisplayName(suggestion.defaultModel)} needs a provider login.</p>
+          <button type="button" className="mt-1 font-medium underline" onClick={() => selector.onDefaultModelChange(suggestion.readySelection)}>
+            Make {getModelDisplayName(suggestion.readySelection)} the default
           </button>
         </div>
       )}
@@ -107,8 +125,8 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnO
           />
         </label>
       )}
-      {query && !matches.length && <p className="text-xs text-gray-500">No discovered models match the filter.</p>}
-      {matches.length > MAX_VISIBLE_MODELS && <p className="text-xs text-gray-500">Showing the first {MAX_VISIBLE_MODELS} matches. Filter to narrow the list.</p>}
+      {query && !matchCount && <p className="text-xs text-gray-500">No discovered models match the filter.</p>}
+      {matchCount > MAX_VISIBLE_MODELS && <p className="text-xs text-gray-500">Showing the first {MAX_VISIBLE_MODELS} matches. Filter to narrow the list.</p>}
       <ModelSelector
         {...selector}
         groups={groups}
@@ -117,5 +135,29 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnO
     </div>
   );
 };
+
+interface PiModelEditorProps extends PiModelDiscoveryProps {
+  envVars?: Record<string, string>;
+  showApiKeys: boolean;
+  onEnvVarChange: (name: string, value: string) => void;
+  onAddModel: (id: string) => void;
+}
+
+export function PiModelEditor({ envVars, showApiKeys, onEnvVarChange, onAddModel, ...discovery }: PiModelEditorProps) {
+  return (
+    <>
+      <PiModelDiscovery {...discovery} />
+      <PiAgentFields
+        supportedModels={discovery.selector.supportedModels}
+        defaultModel={discovery.selector.defaultModel}
+        envVars={envVars || {}}
+        showApiKeys={showApiKeys}
+        onEnvVarChange={onEnvVarChange}
+        onAddModel={onAddModel}
+        discovery={discovery.result}
+      />
+    </>
+  );
+}
 
 export default PiModelDiscovery;

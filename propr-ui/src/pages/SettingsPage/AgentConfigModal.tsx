@@ -29,8 +29,7 @@ import {
 import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
 import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
-import PiAgentFields from './PiAgentFields';
-import PiModelDiscovery from './PiModelDiscovery';
+import { PiModelEditor } from './PiModelDiscovery';
 import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import { envVarsAfterTypeChange, piModelProvider } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
@@ -61,8 +60,36 @@ function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, f
   return { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal };
 }
 
+const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
+
+function editAgentFormData(agent: AgentConfig): AgentFormData {
+  const { runtime, ...config } = agent;
+  const cliVersionType = getCliVersionType(agent);
+  return {
+    ...config,
+    ...(runtime && { runtime: runtime.trim().toLowerCase() }),
+    defaultModel: agent.defaultModel || agent.supportedModels[0],
+    modelCustomLabels: agent.modelCustomLabels || {},
+    modelReasoningLevels: agent.modelReasoningLevels || {},
+    envVars: agent.envVars || {},
+    cliVersionType,
+    cliVersion: cliVersionType === 'default' ? undefined : agent.cliVersion,
+    cliVersionResolved: agent.cliVersionResolved || AGENT_DEFAULTS[agent.type].defaultCliVersion,
+  };
+}
+
+function getPiDiscoveryAgentId(formData: AgentFormData, agent: AgentConfig | null) {
+  return formData.type === 'pi' && formData.configPath === agent?.configPath
+    ? storedCredentialAgentId(agent, 'pi') : undefined;
+}
+
+function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
+  if (pi) return isEditing ? 'pi' : undefined;
+  if (!modelsOnly) return 'standard';
+}
+
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, onSave, saving = false, onStoredCredentialRemoved, modelsOnly = false, refreshPiModels = false,
+  agent, existingAliases, onClose, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
 }) => {
   const isEditing = agent !== null;
   const dialogTitleId = useId();
@@ -81,8 +108,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
   const pi = formData.type === 'pi';
-  const piAgentId = pi ? storedCredentialAgentId(agent, 'pi') : undefined;
-  const discovery = piDiscovery?.agentId === piAgentId && formData.configPath === agent?.configPath ? piDiscovery : null;
+  const modelFields = getModelFields(pi, isEditing, modelsOnly);
+  const piAgentId = getPiDiscoveryAgentId(formData, agent);
+  const discovery = piDiscovery?.agentId === piAgentId ? piDiscovery : null;
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -123,26 +151,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, [formData.type, formData.id]);
 
   useEffect(() => {
-    if (agent) {
-      setCredentialSetup('existing');
-      setFormData({
-        id: agent.id,
-        type: agent.type,
-        alias: agent.alias,
-        enabled: agent.enabled,
-        dockerImage: agent.dockerImage,
-        ...(agent.runtime && { runtime: agent.runtime.trim().toLowerCase() }),
-        configPath: agent.configPath,
-        supportedModels: agent.supportedModels,
-        defaultModel: agent.defaultModel || agent.supportedModels[0],
-        modelCustomLabels: agent.modelCustomLabels || {},
-        modelReasoningLevels: agent.modelReasoningLevels || {},
-        envVars: agent.envVars || {},
-        cliVersionType: agent.cliVersionType || 'default',
-        cliVersion: (agent.cliVersionType || 'default') === 'default' ? undefined : agent.cliVersion,
-        cliVersionResolved: agent.cliVersionResolved || AGENT_DEFAULTS[agent.type].defaultCliVersion
-      });
-    }
+    if (!agent) return;
+    setCredentialSetup('existing');
+    setFormData(editAgentFormData(agent));
   }, [agent]);
 
   const handleTypeChange = (newType: AgentType) => {
@@ -241,14 +252,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({ ...prev, supportedModels: allModels }));
   };
 
-  const handleDeselectAllModels = () => {
-    setFormData(prev => ({ ...prev, supportedModels: [] }));
-  };
-
-  const handleReasoningLevelChange = (
-    modelId: string,
-    level: ReasoningLevel | '',
-  ) => {
+  const handleReasoningLevelChange = (modelId: string, level: ReasoningLevel | '') => {
     setFormData(prev => updateModelReasoningLevel(prev, modelId, level));
   };
 
@@ -273,23 +277,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitDisabled) return;
-
-    if (!validateForm()) {
-      return;
-    }
-
-    const agentToSave = buildAgentConfig(formData);
+    if (submitDisabled || !validateForm()) return;
 
     const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
       ? pendingCredential
       : undefined;
-    onSave(agentToSave, {
-      loginAfterSave: shouldLoginAfterSave(
-        isEditing,
-        credentialSetup,
-        formData.type,
-      ),
+    onSave(buildAgentConfig(formData), {
+      loginAfterSave: shouldLoginAfterSave(isEditing, credentialSetup, formData.type),
       ...(credential ? { credential } : {}),
     });
   };
@@ -306,7 +300,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
     onDefaultModelChange: handleDefaultModelChange,
     onSelectAll: handleSelectAllModels,
-    onDeselectAll: handleDeselectAllModels,
+    onDeselectAll: () => setFormData(prev => ({ ...prev, supportedModels: [] })),
     onCustomLabelChange: (modelId, label) => setFormData(prev => ({
       ...prev,
       modelCustomLabels: { ...prev.modelCustomLabels, [modelId]: label },
@@ -342,7 +336,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}
               refusal={refusal}
-              cliVersionType={formData.cliVersionType || 'default'}
+              cliVersionType={getCliVersionType(formData)}
               cliVersion={formData.cliVersion}
               cliVersionResolved={formData.cliVersionResolved}
               versionData={versionData}
@@ -386,9 +380,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               credentialSetup={credentialSetup}
               configPathError={errors.configPath}
               onCredentialSetupChange={handleCredentialSetupChange}
-              onConfigPathChange={configPath => {
-                setFormData(prev => ({ ...prev, configPath }));
-              }}
+              onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
             />
 
             {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
@@ -406,31 +398,22 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             )}
           </>}
 
-          {pi && isEditing && (
-            <>
-              <PiModelDiscovery
-                agentId={formData.configPath === agent.configPath ? piAgentId : undefined}
-                refreshOnOpen={refreshPiModels}
-                result={discovery}
-                onResult={setPiDiscovery}
-                selector={selector}
-              />
-              <PiAgentFields
-                supportedModels={formData.supportedModels}
-                defaultModel={formData.defaultModel}
-                envVars={formData.envVars || {}}
-                showApiKeys={!modelsOnly}
-                onEnvVarChange={(name, value) => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, [name]: value } }))}
-                onAddModel={modelId => updateModelSelection(modelId, true)}
-                discovery={discovery}
-              />
-            </>
+          {modelFields === 'pi' && (
+            <PiModelEditor
+              agentId={piAgentId}
+              refreshOnOpen={Boolean(refreshPiModels)}
+              result={discovery}
+              onResult={setPiDiscovery}
+              selector={selector}
+              envVars={formData.envVars}
+              showApiKeys={!modelsOnly}
+              onEnvVarChange={(name, value) => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, [name]: value } }))}
+              onAddModel={modelId => updateModelSelection(modelId, true)}
+            />
           )}
 
-          {!pi && !modelsOnly && <ModelSelector {...selector} />}
-          {!modelsOnly && (
-            <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />
-          )}
+          {modelFields === 'standard' && <ModelSelector {...selector} />}
+          {!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
         </form>
 
         <div className="flex justify-end gap-2 px-4 py-3 border-t border-gray-200">
@@ -448,12 +431,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             disabled={submitDisabled}
             className="px-3 py-1.5 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300 rounded-md transition-colors"
           >
-            {getAgentSubmitLabel(
-              saving,
-              isEditing,
-              credentialSetup,
-              formData.type,
-            )}
+            {getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
           </button>
         </div>
       </div>

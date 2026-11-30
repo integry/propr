@@ -1,6 +1,6 @@
 import { RuntimeBetaBadge } from '../../components/AgentExecutionRuntime';
 import { getPiLoginProviders, isAgentLoginSupported, runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
-import { formatModelName } from '../../utils/modelDisplay';
+import { formatModelName, getModelDisplayName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
@@ -46,16 +46,6 @@ const AliasChip: React.FC<{ alias: string; modelId: string }> = ({ alias, modelI
     </div>
   );
 };
-
-function getModelDisplayName(modelId: string, modelInfo: typeof MODEL_INFO_MAP[string] | undefined): string {
-  if (modelInfo?.name) return modelInfo.name;
-  const gptMatch = modelId.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/i);
-  if (!gptMatch) return formatModelName(modelId);
-  const suffix = gptMatch[2]
-    ? ` ${gptMatch[2].split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ')}`
-    : '';
-  return `GPT-${gptMatch[1]}${suffix}`;
-}
 
 // The catalog is ordered for capability rather than release date, so unknown
 // and custom model IDs intentionally stay visible.
@@ -106,11 +96,11 @@ const ModelRow: React.FC<{
         type="button"
         onClick={onSelect}
         disabled={selectionDisabled || !onSelect}
-        aria-label={`Select ${getModelDisplayName(modelId, modelInfo)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
+        aria-label={`Select ${getModelDisplayName(modelId)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
         className="flex min-w-0 items-center gap-1.5 rounded-sm text-left enabled:cursor-pointer enabled:hover:text-teal-700 enabled:focus-visible:outline-none enabled:focus-visible:ring-2 enabled:focus-visible:ring-teal-500 disabled:cursor-default"
       >
-        <span title={getModelDisplayName(modelId, modelInfo)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
-          {getModelDisplayName(modelId, modelInfo)}
+        <span title={getModelDisplayName(modelId)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
+          {getModelDisplayName(modelId)}
         </span>
         {customLabel && (
           <span className="px-1 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 text-[9px] rounded font-medium flex-shrink-0">
@@ -183,8 +173,25 @@ interface AgentCardProps {
   cliVersionBecameReady?: boolean;
 }
 
-function shouldShowLogin(agentType: AgentType, health?: AgentHealthState): boolean {
-  return isAgentLoginSupported(agentType) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
+function getAgentActions({ agent, health, onLogin, onEdit, onEditModels, onDiscoverModels, onDelete }: AgentCardProps) {
+  const modelActions = [];
+  if (agent.type === 'pi' && onEditModels) modelActions.push({ label: 'Edit models', run: onEditModels, icon: Pencil });
+  if (agent.type === 'pi' && onDiscoverModels) modelActions.push({ label: 'Discover models', run: onDiscoverModels, icon: Pencil });
+
+  const login = { label: 'Log in', run: onLogin, icon: LogIn };
+  const showLogin = isAgentLoginSupported(agent.type) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
+  const menuActions = [
+    ...(showLogin ? [login] : []),
+    ...modelActions,
+    { label: 'Edit path', run: onEdit, icon: Pencil },
+    { label: 'Delete provider', run: onDelete, icon: Trash2, destructive: true },
+  ];
+  const quickActions = modelActions.length && !agent.supportedModels.length ? [login, ...modelActions] : modelActions;
+  return { menuActions, quickActions };
+}
+
+function showHealthFeedback(agent: AgentConfig, health?: AgentHealthState): health is AgentHealthState {
+  return agent.enabled && (health?.status === 'error' || health?.status === 'preparing');
 }
 
 function getPiProviderStatuses(agent: AgentConfig, health?: AgentHealthState) {
@@ -216,22 +223,12 @@ function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
   </p>;
 }
 
-const AgentCard: React.FC<AgentCardProps> = ({
-  agent,
-  executionRuntime,
-  onLogin,
-  onEdit,
-  onEditModels,
-  onDiscoverModels,
-  onDelete,
-  onToggle,
-  onSelectModel,
-  readOnly = false,
-  health,
-  onRecheck,
-  cliVersionState,
-  cliVersionBecameReady = false,
-}) => {
+const AgentCard: React.FC<AgentCardProps> = (props) => {
+  const {
+    agent, executionRuntime, onLogin, onToggle, onSelectModel, readOnly = false,
+    health, onRecheck, cliVersionState, cliVersionBecameReady = false,
+  } = props;
+  const { menuActions, quickActions } = getAgentActions(props);
   const [expanded, setExpanded] = useState(agent.type === 'claude' || agent.type === 'codex');
   const [showLegacyModels, setShowLegacyModels] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -290,10 +287,6 @@ const AgentCard: React.FC<AgentCardProps> = ({
     const status = provider && providerStatuses?.[provider];
     return status === 'not_ready' || status === 'invalid';
   });
-  const modelActions = [
-    ...(onEditModels ? [{ label: 'Edit models', run: onEditModels }] : []),
-    ...(onDiscoverModels ? [{ label: 'Discover models', run: onDiscoverModels }] : []),
-  ];
   const renderModelRow = (modelId: string) => {
     const provider = providerStatuses && getPiLoginProviders([modelId])[0];
     const status = provider ? providerStatuses?.[provider] : undefined;
@@ -373,22 +366,11 @@ const AgentCard: React.FC<AgentCardProps> = ({
                 onKeyDown={handleMenuKeyDown}
                 className="absolute right-0 top-full z-20 mt-1 w-44 rounded-md border border-slate-200 bg-white p-1 shadow-lg"
               >
-                {shouldShowLogin(agent.type, health) && (
-                  <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onLogin)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                    <LogIn className="h-3.5 w-3.5" aria-hidden="true" />Log in
-                  </button>
-                )}
-                {agent.type === 'pi' && modelActions.map(action => (
-                  <button key={action.label} type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(action.run)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />{action.label}
+                {menuActions.map(({ label, run, icon: Icon, destructive }) => (
+                  <button key={label} type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(run)} className={`flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300 ${destructive ? 'text-red-600 hover:bg-red-50' : 'text-slate-700 hover:bg-slate-50'}`}>
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />{label}
                   </button>
                 ))}
-                <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onEdit)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />Edit path
-                </button>
-                <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onDelete)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-red-600 hover:bg-red-50 focus:bg-red-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />Delete provider
-                </button>
               </div>
             )}
           </div>
@@ -402,19 +384,16 @@ const AgentCard: React.FC<AgentCardProps> = ({
         </div>
       </div>
 
-      {agent.enabled && (health?.status === 'error' || health?.status === 'preparing') && (
+      {showHealthFeedback(agent, health) && (
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
       )}
 
       <AgentRuntimeLabel runtime={executionRuntime} />
       {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
-      {agent.type === 'pi' && modelActions.length > 0 && (
+      {quickActions.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
-          {agent.supportedModels.length === 0 && (
-            <button type="button" onClick={onLogin} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">Log in</button>
-          )}
-          {modelActions.map(action => (
+          {quickActions.map(action => (
             <button key={action.label} type="button" onClick={action.run} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">{action.label}</button>
           ))}
         </div>

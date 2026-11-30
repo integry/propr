@@ -38,6 +38,11 @@ export interface ModelSelectorProps {
   onReasoningLevelChange: (modelId: string, level: ReasoningLevel | '') => void;
 }
 
+function defaultModelTitle(isSupported: boolean, unavailable: boolean): string {
+  if (unavailable) return 'Log in to this provider to set its model as default';
+  return isSupported ? 'Set as default model' : 'Enable this model to set as default';
+}
+
 const ModelSelector: React.FC<ModelSelectorProps> = ({
   agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], groups, modelDetails, modelCustomLabels, modelReasoningLevels,
   errors, onModelToggle, onDefaultModelChange, onSelectAll, onDeselectAll, onCustomLabelChange,
@@ -45,6 +50,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
 }) => {
   const renderModel = (model: ReturnType<typeof buildSelectableModels>[number], unavailable = false) => {
     const modelName = groups && !unavailable ? getModelDisplayName(model.id) : model.name;
+    const contextWindow = model.contextWindow || modelDetails?.[model.id]?.contextWindow;
     const isSupported = supportedModels.includes(model.id);
     const isDefault = defaultModel === model.id;
     const modelCustomLabel = modelCustomLabels?.[model.id] || '';
@@ -52,7 +58,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const modelReasoningLevel = modelReasoningLevels?.[model.id] || '';
     const reasoningLevelOptions = buildReasoningLevelSelectOptions(modelReasoningLevel, supportedReasoningLevels);
     const showRoutingLabels = agentType !== 'pi' || !model.githubLabel.startsWith('llm-pi~');
-    const githubLabel = showRoutingLabels ? getModelGithubLabel(agentType, agentAlias, model) : undefined;
+    const githubLabel = showRoutingLabels && getModelGithubLabel(agentType, agentAlias, model);
 
     return (
       <div key={model.id} className="py-2 px-2 hover:bg-gray-100 rounded">
@@ -72,14 +78,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             aria-label={`Set ${modelName} as default`}
             onChange={() => onDefaultModelChange(model.id)}
             className="h-4 w-4 text-primary-600 border-gray-300 focus:ring-primary-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title={unavailable ? 'Log in to this provider to set its model as default' : isSupported ? 'Set as default model' : 'Enable this model to set as default'}
+            title={defaultModelTitle(isSupported, unavailable)}
           />
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
               <span className="text-sm font-medium text-gray-900">{modelName}</span>
-              {(model.contextWindow || modelDetails?.[model.id]?.contextWindow) && (
+              {contextWindow && (
                 <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 text-[10px] rounded font-medium">
-                  {model.contextWindow || modelDetails?.[model.id]?.contextWindow}
+                  {contextWindow}
                 </span>
               )}
             </div>
