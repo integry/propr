@@ -8,7 +8,7 @@ import type { Agent, AgentConfig, AgentCredentialCheckResult, AgentTaskOptions, 
 import type { ExecutionResult as DockerCommandResult } from '../../claude/docker/dockerExecutor.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { resolveConfigPath, AgentConfigPathUnavailableError, loadModelReasoningLevel, resolveAgentModelReasoningLevel, resolvePiReasoningLevel, type PiThinkingLevel } from '../../config/configManager.js';
+import { loadModelReasoningLevel, resolveAgentModelReasoningLevel, resolvePiReasoningLevel, type PiThinkingLevel } from '../../config/configManager.js';
 import type { ModelReasoningLevel } from '../../config/configManagerReasoning.js';
 import { persistLlmLog, createLlmLogFromAnalysis, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
@@ -16,15 +16,17 @@ import { analysisReasoningLevelField, buildAnalysisSafetySuffix, executeWithUsag
 import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } from './utils/vibeAgentHelpers.js';
 import { buildPiRunSpec, renderPiDockerInvocation, type PiDockerArgsParams, type PiRunInvocation } from './utils/piDockerArgsBuilder.js';
 import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
-import { buildPiAuthCheckRunSpec, runPiAuthCheck, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
+import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
 import { buildPiModelDiscoveryRunSpec, runPiModelDiscovery } from './utils/piModelDiscovery.js';
 import type { PiDiscoveredModel } from '@propr/shared';
-import { resolvePiThinkingLevel, toPiCliModel } from './piModelIds.js';
+import { resolvePiThinkingLevel } from './piModelIds.js';
 import { buildPiExecutionResult, reportedPiReasoningLevel } from './utils/piExecutionResult.js';
 import { failedExecutionResult } from './utils/failedAgentExecution.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile.js';
+import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 
@@ -32,6 +34,7 @@ export { UsageLimitError };
 export { parsePiOutput, parsePiConversationLog, isSuccessfulPiResult } from './utils/piOutputParser.js';
 
 const DEFAULT_PI_ANALYSIS_TIMEOUT_MS = 1800000;
+const isRemoteRuntime = (runtime: string) => runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME;
 /**
  * Analysis workspaces live under the host-shared git-processor dir (as for
  * OpenCode): in a containerized deployment the host daemon resolves the bind
@@ -262,6 +265,8 @@ export class PiAgent implements Agent {
         const model = this.config.defaultModel || this.config.supportedModels[0];
         if (!model) return false;
         try {
+            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeName(this.config) : await effectiveAgentRuntimeName(this.config);
+            if (isRemoteRuntime(runtime)) return checkStoredPiCredentials(this.config, model).status === 'ready';
             return (await this.checkCredentials(model)).status === 'ready';
         } catch {
             logger.warn({ agentAlias: this.config.alias }, 'Pi credential check could not run');
@@ -275,9 +280,11 @@ export class PiAgent implements Agent {
      * token refresh.
      */
     async checkCredentials(model: string, run?: PiAuthCheckRunner): Promise<AgentCredentialCheckResult> {
-        const { provider } = toPiCliModel(model);
-        const invocation = buildPiAuthCheckRunSpec({ config: this.config, configPath: this.resolveOptionalConfigPath(), provider });
-        const result = await runPiAuthCheck(invocation, provider, { config: this.config, run });
+        const provider = piAuthProvider(model);
+        const configPath = resolvePiConfigPath(this.config);
+        const result = !run && isRemoteRuntime(selectedAgentRuntimeName(this.config))
+            ? await runRemotePiAuthCheck(this.config, provider, configPath)
+            : await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run });
         logger.info({ agentAlias: this.config.alias, provider, status: result.status, reason: result.reason, authType: result.authType }, 'Pi credential check finished');
         return result;
     }
@@ -287,7 +294,7 @@ export class PiAgent implements Agent {
      * read-only (no network, read-only credential mount, no write-back).
      */
     async discoverModels(run?: PiAuthCheckRunner): Promise<PiDiscoveredModel[]> {
-        const invocation = buildPiModelDiscoveryRunSpec({ config: this.config, configPath: this.resolveOptionalConfigPath() });
+        const invocation = buildPiModelDiscoveryRunSpec({ config: this.config, configPath: resolvePiConfigPath(this.config) });
         const models = await runPiModelDiscovery(invocation, { config: this.config, run });
         logger.info({ agentAlias: this.config.alias, models: models.length, providers: [...new Set(models.map(model => model.provider))] }, 'Pi model discovery finished');
         return models;
@@ -306,19 +313,6 @@ export class PiAgent implements Agent {
         return resolvePiThinkingLevel({ ...sources, globalDefault: resolvePiReasoningLevel(await loadModelReasoningLevel()) });
     }
 
-    /**
-     * The host Pi agent dir, or undefined when a containerized install has no
-     * mapping for it: provider API keys alone are enough to run Pi.
-     */
-    private resolveOptionalConfigPath(): string | undefined {
-        try {
-            return resolveConfigPath(this.config.configPath);
-        } catch (error) {
-            if (error instanceof AgentConfigPathUnavailableError) return undefined;
-            throw error;
-        }
-    }
-
     private createAnalysisWorkspace(): string {
         const root = piAnalysisRoot();
         fs.mkdirSync(root, { recursive: true, mode: 0o755 });
@@ -334,6 +328,6 @@ export class PiAgent implements Agent {
     }
 
     private buildRunSpec(params: Omit<PiDockerArgsParams, 'config' | 'configPath'>, githubToken: string, workspaceFree = false): PiRunInvocation {
-        return buildPiRunSpec({ ...params, config: this.config, configPath: this.resolveOptionalConfigPath() }, githubToken, workspaceFree);
+        return buildPiRunSpec({ ...params, config: this.config, configPath: resolvePiConfigPath(this.config) }, githubToken, workspaceFree);
     }
 }

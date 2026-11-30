@@ -4,11 +4,16 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Redis from 'ioredis-mock';
 import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
-import { interpretPiAuthCheckResult, parsePiAuthCheckResult } from '@propr/shared';
-import { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput, runPiAuthCheck, withPiAuthStoreRefusal } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
+import { interpretPiAuthCheckResult, parsePiAuthCheckResult, spritePoolKey } from '@propr/shared';
+import { buildPiAuthCheckDockerArgs, buildPiAuthCheckRunSpec, parsePiAuthCheckOutput, runPiAuthCheck, withPiAuthStoreRefusal } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
+import { registerAgentRuntime } from '../packages/core/src/agents/runtime/registry.js';
+import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
+import type { AgentRunHandle } from '../packages/core/src/agents/runtime/types.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
+import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 
 after(async () => {
     await closeConnection();
@@ -107,13 +112,79 @@ test('Pi status health checks credentials for the default model or the first sup
     const anthropic = 'pi-anthropic/claude-sonnet-5-5';
     const openrouter = 'pi-openrouter/mistralai/devstral-2512';
     for (const defaultModel of [openrouter, undefined]) {
-        const agent = new PiAgent(piConfig({ supportedModels: [anthropic, openrouter], defaultModel }));
+        const agent = new PiAgent(piConfig({ runtime: 'docker', supportedModels: [anthropic, openrouter], defaultModel }));
         const credentials = mock.method(agent, 'checkCredentials', async (model: string) => model === openrouter
             ? { status: 'ready', provider: 'openrouter' }
             : { status: 'not_ready', provider: 'anthropic' });
         assert.equal(await agent.healthCheck(), defaultModel === openrouter);
         assert.deepEqual(credentials.mock.calls.map(call => call.arguments), [[defaultModel ?? anthropic]]);
     }
+});
+
+test('Pi status checks leave both Sprite slots free and can supersede a single queued explicit check', { timeout: 15_000 }, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-sprite-auth-check-'));
+    const config = piConfig({ runtime: 'sprites', configPath: dir });
+    const model = config.defaultModel!;
+    const agent = new PiAgent(config);
+    const auth = path.join(dir, 'auth.json');
+    const redis = new Redis();
+    const provider = new FakeSpriteOrganization();
+    const bothCreated = Promise.withResolvers<void>();
+    provider.setup = sprite => {
+        sprite.hold = true;
+        sprite.output = '{"status":"ready","provider":"anthropic","authType":"oauth"}\n';
+        if (provider.created.length === 1) bothCreated.resolve();
+    };
+    const runtime = new SpritesRuntime(provider, { PROPR_SPRITES_TOKEN: 'fake-org-token', PROPR_SPRITES_MAX: '2', DATA_DIR: dir }, redis, async () => []);
+    registerAgentRuntime('sprites', () => runtime);
+    const handles: AgentRunHandle<unknown>[] = [];
+    t.after(async () => {
+        await Promise.allSettled(handles.map(handle => handle.stop()));
+        await Promise.allSettled(handles.map(handle => handle.release!()));
+        await runtime.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const waiting = Promise.withResolvers<void>();
+    const start = runtime.start.bind(runtime);
+    const started = t.mock.method(runtime, 'start', (...args: Parameters<typeof start>) => {
+        const handle = start(...args);
+        handle.stderr?.on('data', chunk => {
+            if (String(chunk).includes('Waiting for a Sprite')) waiting.resolve();
+        });
+        return handle;
+    });
+    await runtime.initialize();
+    assert.deepEqual(await Promise.all(Array.from({ length: 4 }, () => agent.healthCheck())), [false, false, false, false]);
+    assert.equal(started.mock.callCount(), 0);
+    assert.equal(provider.created.length, 0);
+
+    // Fill both slots as independent runs under the same worker.
+    for (const id of [1, 2]) {
+        const { spec } = buildPiAuthCheckRunSpec({ config, provider: 'anthropic', taskId: String(id) });
+        handles.push(runtime.start(spec));
+    }
+    const runnersKey = spritePoolKey() + ':runners';
+    const startedPhases = async () => Object.values(await redis.hgetall(runnersKey));
+    await bothCreated.promise;
+    await Promise.all(provider.created.map(sprite => sprite.launched.promise));
+    const leases = provider.created.map(sprite => spritePoolKey() + ':lease:' + sprite.name);
+    const owners = await Promise.all(leases.map(lease => redis.get(lease)));
+    assert.ok(owners[0]);
+    assert.equal(owners[0], owners[1], 'each checkout has its own lease key under the same worker');
+    const first = agent.checkCredentials(model);
+    const repeated = new PiAgent(config).checkCredentials(model);
+    await waiting.promise;
+    assert.equal(started.mock.callCount(), 3);
+    assert.deepEqual(await startedPhases(), ['inUse', 'inUse']);
+    assert.deepEqual(await redis.keys(spritePoolKey() + ':lease:*').then(keys => keys.sort()), leases.sort());
+
+    fs.writeFileSync(auth, JSON.stringify({ anthropic: { type: 'oauth', access: 'a', refresh: 'r' } }));
+    assert.equal(await agent.healthCheck(), true);
+    assert.deepEqual((await Promise.all([first, repeated])).map(result => result.status), ['ready', 'ready']);
+    assert.equal(provider.created.length, 2);
+    await Promise.all(handles.map(handle => handle.stop()));
+    await Promise.all(handles.map(handle => handle.release!()));
+    assert.deepEqual(await startedPhases(), ['idle', 'idle']);
 });
 
 describe('PiAgent.checkCredentials', () => {

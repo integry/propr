@@ -1,7 +1,118 @@
-import { describePiAuthStoreRefusal, interpretPiAuthCheckResult, parsePiAuthCheckResult } from '@propr/shared';
+import { createHash } from 'node:crypto';
+import { describePiAuthStoreRefusal, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider,
+    parsePiAuthCheckResult, piAuthStoreRefusalReason, type PiAuthStoreRefusal } from '@propr/shared';
+import { AgentConfigPathUnavailableError, resolveConfigPath } from '../../../config/agentConfigPaths.js';
+import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
 import type { AgentConfig, AgentCredentialCheckResult } from '../../types.js';
 import { runAgent } from '../../runtime/registry.js';
-import { buildPiProbeRunSpec, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
+import { toPiCliModel } from '../piModelIds.js';
+import { buildPiProbeRunSpec, forwardablePiEnvVars, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
+
+/** A host store can be unavailable on containerized installs that use an environment API key. */
+export function resolvePiConfigPath(config: AgentConfig): string | undefined {
+    try {
+        return resolveConfigPath(config.configPath);
+    } catch (error) {
+        if (error instanceof AgentConfigPathUnavailableError) return undefined;
+        throw error;
+    }
+}
+
+export function piAuthProvider(model: string): string {
+    let provider: string;
+    try {
+        ({ provider } = toPiCliModel(model));
+    } catch {
+        throw new Error('Choose a Pi model that includes a provider.');
+    }
+    if (!isValidAgentLoginProvider(provider)) throw new Error('Choose a Pi model with a valid provider.');
+    return provider;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+const nonEmpty = (value: unknown) => typeof value === 'string' && Boolean(value.trim());
+
+function refusedPiAuthStore(provider: string, refusal: PiAuthStoreRefusal): AgentCredentialCheckResult {
+    return { status: 'invalid', provider, reason: piAuthStoreRefusalReason(refusal), message: describePiAuthStoreRefusal(refusal, provider) };
+}
+
+function parseStoredPiAuth(content: Buffer | undefined, provider: string): AgentCredentialCheckResult {
+    let store: unknown = {};
+    try {
+        if (content?.length) store = JSON.parse(content.toString('utf8'));
+    } catch {
+        return refusedPiAuthStore(provider, 'invalid');
+    }
+    if (!isObject(store)) return refusedPiAuthStore(provider, 'invalid');
+    if (!Object.hasOwn(store, provider)) {
+        return { status: 'not_ready', provider, reason: 'credentials_not_configured',
+            message: 'No login is stored for this agent. Log in from Edit agent, then check again.' };
+    }
+    const entry = store[provider];
+    if (isObject(entry) && entry.type === 'api_key' && nonEmpty(entry.key)) return { status: 'ready', provider, authType: 'api_key' };
+    if (isObject(entry) && entry.type === 'oauth' && (nonEmpty(entry.access) || nonEmpty(entry.refresh))) {
+        return { status: 'ready', provider, authType: 'oauth' };
+    }
+    return { status: 'invalid', provider, reason: 'invalid_state', message: describe('invalid', provider) };
+}
+
+function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)) {
+    let content: Buffer | undefined;
+    let refusal: PiAuthStoreRefusal | undefined;
+    try {
+        const file = configPath ? readRegularFileInside(configPath, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES) : undefined;
+        if (file === 'oversized') refusal = 'oversized';
+        else content = file?.content;
+    } catch {
+        refusal = 'unreadable';
+    }
+    const keyName = getPiProviderApiKeyEnv(provider);
+    const envKey = keyName && forwardablePiEnvVars(config.envVars)[keyName];
+    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, envKey, refusal]))
+        .update(content ?? '').digest('hex');
+    if (nonEmpty(envKey)) return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
+    return { fingerprint, result: refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider) };
+}
+
+const remoteChecks = new Map<string, {
+    fingerprint: string;
+    controller: AbortController;
+    result: Promise<AgentCredentialCheckResult>;
+}>();
+
+/** Remote readiness reads the same store Pi runs receive, without acquiring compute. */
+export function checkStoredPiCredentials(config: AgentConfig, model: string): AgentCredentialCheckResult {
+    const stored = storedPiAuth(config, piAuthProvider(model));
+    const pending = remoteChecks.get(config.id);
+    if (pending && pending.fingerprint !== stored.fingerprint) pending.controller.abort();
+    return stored.result;
+}
+
+/** Coalesce repeated explicit requests, including while a check is waiting for capacity. */
+export function runRemotePiAuthCheck(config: AgentConfig, provider: string, configPath: string | undefined): Promise<AgentCredentialCheckResult> {
+    const { fingerprint, result } = storedPiAuth(config, provider, configPath);
+    const pending = remoteChecks.get(config.id);
+    if (pending) {
+        if (pending.fingerprint === fingerprint && !pending.controller.signal.aborted) return pending.result;
+        pending.controller.abort();
+        return Promise.resolve(result);
+    }
+    const controller = new AbortController();
+    const invocation = buildPiAuthCheckRunSpec({ config, configPath, provider });
+    const latestResult = () => {
+        const latest = storedPiAuth(config, provider, configPath);
+        if (controller.signal.aborted || latest.fingerprint !== fingerprint) return latest.result;
+    };
+    const probe = runPiAuthCheck(invocation, provider, { config, signal: controller.signal })
+        .then(checked => latestResult() ?? checked, error => {
+            const latest = latestResult();
+            if (latest) return latest;
+            throw error;
+        }).finally(() => remoteChecks.delete(config.id));
+    remoteChecks.set(config.id, { fingerprint, controller, result: probe });
+    return probe;
+}
 
 /**
  * `docker run` arguments for `pi auth check --provider <p> --json --no-refresh`.
@@ -11,7 +122,7 @@ import { buildPiProbeRunSpec, renderPiDockerInvocation, type PiDockerInvocation,
  */
 export function buildPiAuthCheckRunSpec(params: { config: AgentConfig; configPath?: string; provider: string; taskId?: string }): PiRunInvocation {
     const { provider } = params;
-    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) throw new Error(`Invalid Pi provider "${provider}"`);
+    if (!isValidAgentLoginProvider(provider)) throw new Error(`Invalid Pi provider "${provider}"`);
     return buildPiProbeRunSpec(params, 'auth-check', ['pi', 'auth', 'check', '--provider', provider, '--json', '--no-refresh']);
 }
 
@@ -46,9 +157,9 @@ export function parsePiAuthCheckOutput(stdout: string, exitCode: number | null, 
 export interface PiAuthCheckCommandResult { stdout: string; stderr: string; exitCode: number | null }
 export type PiAuthCheckRunner = (args: string[], env: Record<string, string>, timeoutMs: number) => Promise<PiAuthCheckCommandResult>;
 
-export type PiProbeOptions = { timeoutMs?: number; config?: AgentConfig; run?: PiAuthCheckRunner };
+export type PiProbeOptions = { timeoutMs?: number; config?: AgentConfig; run?: PiAuthCheckRunner; signal?: AbortSignal };
 
-export function runPiProbe(invocation: PiRunInvocation | PiDockerInvocation, { timeoutMs = 60_000, config, run }: PiProbeOptions): Promise<PiAuthCheckCommandResult> {
+export function runPiProbe(invocation: PiRunInvocation | PiDockerInvocation, { timeoutMs = 60_000, config, run, signal }: PiProbeOptions): Promise<PiAuthCheckCommandResult> {
     if (run) {
         const { args, secretEnv } = 'spec' in invocation ? renderPiDockerInvocation(invocation) : invocation;
         return run(args, secretEnv, timeoutMs);
@@ -56,6 +167,7 @@ export function runPiProbe(invocation: PiRunInvocation | PiDockerInvocation, { t
     if (!('spec' in invocation)) throw new Error('A Pi probe requires a run spec');
     return runAgent(config, invocation.spec, {
         timeout: timeoutMs,
+        signal,
         extraEnvVars: invocation.secretEnv,
         networkPolicyExempt: 'Pi local credential and model catalog probe (no network)',
     });
