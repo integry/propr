@@ -258,13 +258,16 @@ export async function runAgent(
             ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : options;
         const startedAt = Date.now();
-        if (mode !== 'clone') {
+        // Workspace-free probes are ready to launch. Scratch runs still need
+        // the transport to prepare their launch spec.
+        const workspaceFree = mode === 'none' && !runSpec.workspace.kind;
+        if (mode === 'bind' || workspaceFree) {
             assertAgentRuntimeSupports(runtime, runSpec);
             const handle = runtime.start(runSpec, runOptions);
             try {
                 return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
             } finally {
-                if (mode === 'none') await handle.release?.();
+                if (workspaceFree) await handle.release?.();
             }
         }
         return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
