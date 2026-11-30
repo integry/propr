@@ -393,10 +393,16 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const finishPage = await (await h.request('/setup', { cookie })).text();
     assert.match(finishPage, /Agent runtime: <strong>Sprites/);
     assert.match(finishPage, /name="repository" value="octo\/repo">/);
+    assert.match(finishPage, /name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint" checked> Sleep when idle to save Fly compute/);
+    assert.match(finishPage, /Your settings are kept when ProPR sleeps or restarts/);
+    assert.match(finishPage, /After 15 minutes without work, the Machine stops and uses less of your Fly allowance/);
+    assert.match(finishPage, /A GitHub event or opening the dashboard wakes it in about 10–20 seconds/);
+    assert.match(finishPage, /GitHub webhooks wake the Machine directly/);
+    assert.match(finishPage, /A browser tab polling the dashboard keeps it awake/);
     assert.ok(!finishPage.includes('good-sprites'), 'tokens are never echoed');
 
-    // 6. Finish: idle shutdown stays off unless chosen; the wizard completes and closes.
-    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    // 6. Finish with the default idle shutdown setting; the wizard completes and closes.
+    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(done.status, 200);
     const final = await h.completed;
     assert.ok(final.completedAt);
@@ -414,7 +420,8 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(config.env.PROPR_AGENT_RUNTIME, 'sprites');
     assert.equal(config.env.SPRITES_TOKEN, 'good-sprites');
     assert.equal(config.env.PROPR_FLY_API_TOKEN, undefined, 'the earlier runtime choice is cleared');
-    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, 'on');
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN_AFTER, '15m');
     assert.equal(statSync(h.store.path('config.json')).mode & 0o777, 0o600);
 
     const logged = h.logs.join('\n');
@@ -613,7 +620,10 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
 
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /registers the instance's <code>\/wake<\/code> URL with ProPR Connect/);
+    assert.equal(load(finish)('input[name="idleShutdown"]').is(':checked'), true);
+    assert.match(finish, /ProPR Connect holds GitHub events and delivers them when the Machine wakes/);
+    assert.match(finish, /The free Connect tier keeps the newest 25 events for up to an hour/);
+    assert.doesNotMatch(finish, /\/wake\b|wake hint|acknowledge/);
     assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } })).status, 200);
     const final = await h.completed;
 
@@ -684,7 +694,9 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
 
     const invalid = await h.request('/setup/finish', { method: 'POST', cookie, form: { repository: 'someone/else' } });
     assert.equal(invalid.status, 400);
-    assert.match(await invalid.text(), /Choose repositories from this GitHub App installation/);
+    const invalidPage = await invalid.text();
+    assert.match(invalidPage, /Choose repositories from this GitHub App installation/);
+    assert.equal(load(invalidPage)('input[name="idleShutdown"]').is(':checked'), false);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
 
     const selected = repository ? [repository] : [];
@@ -1024,7 +1036,9 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
 
     const refusedFinish = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(refusedFinish.status, 400);
-    assert.match(await refusedFinish.text(), /could not register this instance&#39;s wake URL/);
+    const refusedPage = await refusedFinish.text();
+    assert.match(refusedPage, /could not register this instance&#39;s wake URL/);
+    assert.equal(load(refusedPage)('input[name="idleShutdown"]').is(':checked'), true);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
     assert.ok(await isPending(h.completed));
 
@@ -1032,6 +1046,7 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
     assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: {} })).status, 200);
     const final = await h.completed;
     assert.equal(final.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(final.env.PROPR_IDLE_SHUTDOWN_AFTER, undefined);
     assert.equal(final.connect?.wakeTarget, undefined);
     assert.equal(relay.auth.filter(entry => entry.startsWith('wake ')).length, 1, 'only the failed attempt');
 });
@@ -1267,7 +1282,9 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assert.match(scope[1], /Max sprites 3 \(or your plan's limit\)/);
     assert.match(scope[1], /Expiry if you want one/);
     assert.equal(scope[2], 'Paste the token here.');
-    assert.match(page, /pool of 2 Sprites.*Logins share the pool.*<code>PROPR_SPRITES_MAX<\/code> to 3.*Free Plan allows 3 Sprites per organization/);
+    assert.match(page, /<p>Setup starts with a pool of 2 Sprites for parallel tasks\.<\/p>/);
+    assert.match(page, /<p>The Free Plan allows 3 Sprites per organization\.<\/p>/);
+    assert.match(page, /<p>With a token cap of 3, one Sprite is reserved for interactive logins\.<\/p>/);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
     // Removing ProPR: the Sprites outlive the Fly app; the Settings action or the Sprites dashboard removes them.
     assert.match(page, /<details class="why"><summary>Removing ProPR<\/summary><div>The Sprites belong to the Sprites organization, not to the Fly app/);
@@ -1342,6 +1359,7 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'good-sprites' } })).status, 303);
     assert.deepEqual(seen, [spritesNamePrefix('propr-test', h.options.dataDir!)]);
     assert.equal(readLaunchConfig(h.store).env.PROPR_SPRITES_MAX, '2');
+    assert.equal(readLaunchConfig(h.store).env.WORKER_CONCURRENCY, '2');
     finish = await (await h.request('/setup', { cookie })).text();
     assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));

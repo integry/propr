@@ -5,7 +5,8 @@
  * published agent image, Machines at once) and stays collapsed until chosen.
  * Without :has() support every option's fields are shown.
  */
-import { DEFAULT_AGENT_IMAGE, DEFAULT_SETUP_SPRITES_MAX, defaultAgentMachines, FREE_PLAN_MACHINES, SPRITES_TOKENS_URL } from './runtimeValidation.js';
+import { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP } from '@propr/shared';
+import { DEFAULT_AGENT_IMAGE, defaultAgentMachines, FREE_PLAN_MACHINES, SPRITES_TOKENS_URL } from './runtimeValidation.js';
 import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
 
 /** Non-secret values to keep after a failed check; tokens are never rendered back. */
@@ -38,19 +39,21 @@ function option(id: string, checked: boolean, text: { title: string; description
 }
 
 function spritesPanel(prefix: string): string {
-    return `<p class="hint">Choose your organization on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprite tokens page")}.</p>
+    return `<p class="hint">Choose your organization on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprites tokens page")}.</p>
 <ol class="scope">
 <li>Click <strong>Create Token</strong> and copy the token. Fly only shows it once.</li>
 <li>New tokens are unrestricted.<br>Open the token's settings dropdown to scope it (optional, recommended).<ul>
 <li><strong>Name prefix</strong> <code>${escapeHtml(prefix)}</code> for this instance's Sprites</li>
-<li><strong>Max sprites</strong> 3 (or your plan's limit)</li>
+<li><strong>Max sprites</strong> ${DEFAULT_SPRITE_TOKEN_CAP} (or your plan's limit)</li>
 <li><strong>Expiry</strong> if you want one</li>
 </ul></li>
 <li>Paste the token here.</li>
 </ol>
 ${secretField('spritesToken', 'Sprites token')}
-${why(`<p>ProPR sets up a pool of ${DEFAULT_SETUP_SPRITES_MAX} Sprites. Logins share the pool. If the pool is full, you can raise <code>PROPR_SPRITES_MAX</code> to 3 to make room for a login. The Free Plan allows 3 Sprites per organization.</p>
-<p>The token check lists Sprites under the instance's name prefix.</p>`)}
+${why(`<p>Setup starts with a pool of ${DEFAULT_SPRITE_TASK_POOL_SIZE} Sprites for parallel tasks.</p>
+<p>The Free Plan allows ${DEFAULT_SPRITE_TOKEN_CAP} Sprites per organization.</p>
+<p>With a token cap of ${DEFAULT_SPRITE_TOKEN_CAP}, one Sprite is reserved for interactive logins.</p>
+<p>The prefix limits access to this instance's Sprites, named <code>${escapeHtml(prefix)}&lt;id&gt;</code>. The token check lists Sprites under that prefix.</p>`)}
 ${why(`The Sprites belong to the Sprites organization, not to the Fly app, so deleting the app leaves them behind, using the organization's Sprite slots. Before you delete the app, open <strong>Settings → Maintenance → Agent runtime</strong> and select <strong>Remove all Sprites of this instance</strong>, or delete the Sprites named <code>${escapeHtml(prefix)}*</code> in the ${externalLink(SPRITES_DASHBOARD_URL, 'Sprites dashboard')}. ${externalLink(REMOVING_DOCS_URL, 'Removing ProPR')}`, 'Removing ProPR')}`;
 }
 

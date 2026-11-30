@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { getInstanceSprites, removeInstanceSprites, type InstanceSprites } from '../../api/instanceSpritesApi';
+import { getInstanceSprites, removeInstanceSprites, updateSpriteCapacity, type InstanceSprites, type SpriteCapacity } from '../../api/instanceSpritesApi';
 import { AgentConfirmDialog } from '../../components/Agents/AgentConfirmDialog';
 import { useCurrentUser } from '../../contexts/AuthContext';
 import { SettingsSection, SettingsStatus, type SettingsStatusTone } from './SettingsLayout';
@@ -55,6 +55,39 @@ function SpritesDetails({ sprites }: { sprites: InstanceSprites }) {
   );
 }
 
+function SpriteCapacityForm({ capacity, onSave }: { capacity: SpriteCapacity; onSave: (size: number) => Promise<void> }) {
+  const [poolSize, setPoolSize] = useState(String(capacity.poolSize));
+  const [saving, setSaving] = useState(false);
+  const size = Number(poolSize);
+  const canSave = !saving && Number.isSafeInteger(size) && size >= 1 && size <= capacity.maxPoolSize && size !== capacity.poolSize;
+
+  return (
+    <form className="space-y-2" onSubmit={async event => {
+      event.preventDefault();
+      if (!canSave) return;
+      setSaving(true);
+      try { await onSave(size); }
+      finally { setSaving(false); }
+    }}>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col gap-1 font-medium text-slate-900" htmlFor="sprite-task-pool-size">
+          Task pool size
+          <input id="sprite-task-pool-size" type="number" min={1} max={capacity.maxPoolSize} step={1} value={poolSize}
+            onChange={event => setPoolSize(event.target.value)} disabled={saving} required
+            aria-describedby="sprite-task-pool-note" className="w-24 rounded border border-slate-300 px-3 py-2" />
+        </label>
+        <button type="submit" className={`${button} border-slate-300 text-slate-700 hover:bg-slate-50`} disabled={!canSave}>
+          {saving ? 'Saving…' : 'Save pool size'}
+        </button>
+      </div>
+      <p className="text-slate-600">Worker concurrency: {capacity.workerConcurrency} jobs per worker</p>
+      <p id="sprite-task-pool-note" className="text-slate-600">
+        The Free Plan allows 3 Sprites per organization. Keep one Sprite available for logins in your token’s limit.
+      </p>
+    </form>
+  );
+}
+
 function InstanceSpritesControls() {
   const [sprites, setSprites] = useState<InstanceSprites | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -95,6 +128,18 @@ function InstanceSpritesControls() {
     }
   };
 
+  const saveCapacity = async (size: number) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const capacity = await updateSpriteCapacity(size);
+      setSprites(current => current && { ...current, capacity });
+      setMessage('Sprite pool size saved.');
+    } catch (reason) {
+      setError((reason as Error).message);
+    }
+  };
+
   const state = headerState(sprites, error);
   const canRemove = Boolean(sprites?.configured && sprites.count > 0 && sprites.busy === 0) && !removing && !loading;
 
@@ -105,6 +150,7 @@ function InstanceSpritesControls() {
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="instance-sprites">
+        {sprites?.capacity && <SpriteCapacityForm key={sprites.capacity.poolSize} capacity={sprites.capacity} onSave={saveCapacity} />}
         {sprites && <SpritesDetails sprites={sprites} />}
         {error && <p role="alert" className="text-red-700">{error}</p>}
         {message && <p role="status" className="text-emerald-700">{message}</p>}

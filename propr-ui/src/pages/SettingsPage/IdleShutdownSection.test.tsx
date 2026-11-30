@@ -36,7 +36,8 @@ describe('idle shutdown settings', () => {
     render(<IdleShutdownSection />);
     expect(await screen.findByText('1 open Web UI session')).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Off');
-    expect(screen.getByLabelText('Stop the instance when idle')).not.toBeChecked();
+    expect(screen.getByLabelText('Sleep when idle')).not.toBeChecked();
+    expect(screen.getByText(/Save compute.*about 10–20 seconds/)).toBeInTheDocument();
     expect(screen.getByText(/Connect wake ping · cold start 6\.2 s/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
   });
@@ -44,7 +45,7 @@ describe('idle shutdown settings', () => {
   it('saves the switch and window', async () => {
     vi.mocked(api.updateIdleShutdownSettings).mockResolvedValue({ ...base, enabled: true, after: '30m', afterMs: 1_800_000, source: 'settings' });
     render(<IdleShutdownSection />);
-    fireEvent.click(await screen.findByLabelText('Stop the instance when idle'));
+    fireEvent.click(await screen.findByLabelText('Sleep when idle'));
     fireEvent.change(screen.getByLabelText('Idle window'), { target: { value: '30m' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(api.updateIdleShutdownSettings).toHaveBeenCalledWith({ enabled: true, after: '30m' }));
@@ -58,7 +59,7 @@ describe('idle shutdown settings', () => {
     });
     render(<IdleShutdownSection />);
     expect(await screen.findByText(/PROPR_IDLE_SHUTDOWN=on/)).toBeInTheDocument();
-    expect(screen.getByLabelText('Stop the instance when idle')).toBeDisabled();
+    expect(screen.getByLabelText('Sleep when idle')).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
   });
 });

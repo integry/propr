@@ -217,7 +217,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
           key={loginAgent.id}
           agent={loginAgent}
           onClose={() => {
-            recheck(loginAgent.id);
+            recheck(loginAgent.id, loginAgent.type !== 'pi');
             setLoginAgent(null);
           }}
         />

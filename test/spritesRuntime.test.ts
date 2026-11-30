@@ -58,6 +58,31 @@ test('a lease lasts through result retrieval and release wipes the separate tmp 
     await Promise.all([next.release!(), concurrent.release!()]);
 });
 
+test('the default pool runs two active tasks on distinct Sprites', { timeout: 5000 }, async t => {
+    const { builder } = fixture();
+    const provider = new FakeSpriteOrganization();
+    provider.setup = sprite => { sprite.hold = true; };
+    const redis = new Redis({ port: 9015 });
+    const runtime = new SpritesRuntime(provider, { DATA_DIR: installationDir(), PROPR_SPRITES_TOKEN: token }, redis, noPackages);
+    const first = runtime.start({ ...builder.build(), name: 'first' });
+    const second = runtime.start({ ...builder.build(), name: 'second' });
+    t.after(async () => {
+        await Promise.all([first.stop(), second.stop()]);
+        await Promise.all([first.release!(), second.release!()]);
+        await runtime.close();
+    });
+    const runners = spritePoolKey() + ':runners';
+    while (Object.values(await redis.hgetall(runners)).filter(phase => phase === 'inUse').length < 2) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        t.signal.throwIfAborted();
+    }
+    assert.equal(provider.created.length, 2);
+    await Promise.all(provider.created.map(sprite => sprite.launched.promise));
+    assert.equal(new Set(provider.created.map(sprite => sprite.name)).size, 2);
+    assert.ok(await first.isAlive());
+    assert.ok(await second.isAlive());
+});
+
 test('a run at the shared cap reports its wait and excludes it from compute usage', { timeout: 5000 }, async t => {
     const { builder } = fixture();
     const provider = new FakeSpriteOrganization();
@@ -576,6 +601,26 @@ test('stdout and failing workflow markers arriving after exit are drained throug
     assert.match(result.error!, /before_run failed with exit code 7/);
     assert.match(result.repositoryValidation!, /passed/i);
     await runtime.close();
+});
+
+test('Sprites records Claude trace timestamps on the worker despite a skewed guest clock', async t => {
+    const { runtime, builder, client } = fixture();
+    t.after(() => runtime.close());
+    const spec = builder.build();
+    spec.profile = { ...spec.profile, agentType: 'claude' };
+    client.setup = sprite => {
+        sprite.output = JSON.stringify({
+            type: 'assistant', timestamp: '1970-01-01T00:00:02Z', message: { id: 'summary' },
+        });
+    };
+    const startedAt = Date.now();
+    const run = runtime.start(spec);
+    try {
+        const { messageTimestamps } = await run.wait();
+        assert.ok(Date.parse(messageTimestamps.get('summary')!) >= startedAt);
+    } finally {
+        await run.release!();
+    }
 });
 
 test('reattach drains replay without joining it to a partial provider record', async t => {

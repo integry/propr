@@ -286,6 +286,26 @@ describe('agent health checks', () => {
     expect(checkAgentHealth).toHaveBeenCalledTimes(2);
   });
 
+  it('refreshes Pi readiness after login and only requests a probe on Check again', async () => {
+    const pi = { ...agents[0], id: 'pi-1', type: 'pi' as const, alias: 'pi', supportedModels: ['pi-anthropic/claude-sonnet-5-5'] };
+    const missing = { agentId: pi.id, status: 'error', errorCode: 'auth_required', error: 'No login is stored for this agent.' } as const;
+    vi.mocked(checkAgentHealth).mockResolvedValueOnce(missing).mockResolvedValueOnce(missing);
+    const { rerender } = render(<AgentsListSection {...props} agents={[pi]} />);
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close login' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(missing.error);
+    expect(checkAgentHealth).toHaveBeenLastCalledWith(pi.id, expect.any(String), false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(await screen.findByText('Ready')).toBeVisible();
+    expect(checkAgentHealth).toHaveBeenLastCalledWith(pi.id, expect.any(String), true);
+
+    rerender(<AgentsListSection {...props} agents={[{ ...pi, alias: 'renamed-pi' }]} />);
+    expect(await screen.findByText('Ready')).toBeVisible();
+    expect(checkAgentHealth).toHaveBeenLastCalledWith(pi.id, expect.any(String), false);
+  });
+
   it('surfaces request failures and can retry agents without interactive login', async () => {
     vi.mocked(checkAgentHealth).mockRejectedValueOnce(new Error('Check timed out'));
     render(<AgentsListSection {...props} agents={[agents[1]]} />);

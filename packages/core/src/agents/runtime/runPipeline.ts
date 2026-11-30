@@ -6,7 +6,7 @@ import { captureWorkflowMarkers, repositoryWorkflowExecution } from '../../workf
 import { finishDiagnosticOutput, prepareCommandCapture, scheduleProviderCapture } from '../../diagnostics/managedLogRuntime.js';
 import { startExecutionWatchdog } from '../../claude/docker/dockerExecutionWatchdog.js';
 import { startLiveOutputStreaming } from '../../claude/docker/dockerLiveOutputStreaming.js';
-import { inspectSessionMessageLine, type SessionLineInspectionContext } from '../../claude/docker/dockerSessionOutput.js';
+import { inspectSessionMessageLine, stampOutputReceipt, type SessionLineInspectionContext } from '../../claude/docker/dockerSessionOutput.js';
 import type { DockerCommandOptions } from '../../claude/docker/dockerExecutor.js';
 import { BoundedDiagnosticTail, BoundedProviderRecordBuffer, boundedProviderOutput } from '../impl/utils/boundedProviderOutput.js';
 import logger from '../../utils/logger.js';
@@ -36,7 +36,8 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
     if ('refusal' in cost) return { refusal: refuseCostExecution(cost.refusal, options.preserveOutputOnTimeout ?? false) };
     const { execution } = cost;
     const watchdog = startExecutionWatchdog(options, launch.stopForWatchdog);
-    const stdout = new BoundedProviderRecordBuffer();
+    const pi = (options.agentRun?.spec.profile.agentType ?? options.diagnostics?.provider) === 'pi';
+    const stdout = new BoundedProviderRecordBuffer(undefined, pi && options.streamToRedis ? stampOutputReceipt : undefined);
     const stderr = new BoundedDiagnosticTail();
     const markers = captureWorkflowMarkers(launch.markerArgs);
     const secrets = [...(currentExtensionLaunch()?.secrets ?? []), ...(launch.secrets ?? [])];
@@ -103,6 +104,7 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
         watchdog,
         hasCaptureCost: !!captureCost,
         finishCost: () => execution?.finish(),
+        observeSession: (line: string) => inspectSessionMessageLine(line, new Date().toISOString(), session),
         write(stream: Stream, data: Buffer) {
             watchdog.recordActivity();
             const decoded = decoders[stream].write(data);
@@ -128,6 +130,7 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
                 publish(stream, redactors[stream].push(tail) + redactors[stream].finish());
             }
             if (pending && !disconnected) inspect(pending, new Date().toISOString());
+            stdout.finish();
             finishDiagnosticOutput(capture, '', '');
             watchdog.stop();
         },

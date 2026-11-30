@@ -86,6 +86,13 @@ const MANIFESTS: readonly ProviderCredentialManifest[] = Object.freeze([
         ],
     },
     {
+        provider: 'pi', store: 'config',
+        entries: [
+            file('auth.json', true),
+            ...['settings.json', 'models.json', 'AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md'].map(name => file(name)),
+        ],
+    },
+    {
         provider: 'opencode', store: 'config',
         entries: [
             file('opencode.json'),

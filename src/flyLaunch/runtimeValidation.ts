@@ -9,14 +9,13 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve as resolveDns } from 'node:dns/promises';
 import { join } from 'node:path';
-import { PROPR_VERSION, spritePoolKey } from '@propr/shared';
+import { DEFAULT_SPRITE_TASK_POOL_SIZE, PROPR_VERSION, spritePoolKey } from '@propr/shared';
 import type { LaunchRuntime } from './launchConfig.js';
 
 /** The published agent image of this ProPR version on Docker Hub (built by the release from Dockerfile.agent). */
 export const DEFAULT_AGENT_IMAGE = `propr/agent:${PROPR_VERSION}`;
 /** Machines the Fly Free Plan allows per organization, stopped ones included. */
 export const FREE_PLAN_MACHINES = 3;
-export const DEFAULT_SETUP_SPRITES_MAX = 2;
 /** The Sprites tokens page of the personal organization (other organizations switch org there). */
 export const SPRITES_TOKENS_URL = 'https://fly.io/dashboard/personal/sprites/tokens';
 
@@ -150,10 +149,10 @@ async function validateSprites(choice: RuntimeChoice, prefix: string | undefined
     } catch {
         return { ok: false, error: 'That Sprites token could not list Sprites. Check the token, its organization and its name prefix.' };
     }
-    // Keep worker concurrency low while leaving a pool slot for interactive logins.
+    const parallel = String(DEFAULT_SPRITE_TASK_POOL_SIZE);
     return {
         ok: true,
-        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: String(DEFAULT_SETUP_SPRITES_MAX), WORKER_CONCURRENCY: '1' },
+        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: parallel, WORKER_CONCURRENCY: parallel },
         summary: spritesSummary(check),
     };
 }

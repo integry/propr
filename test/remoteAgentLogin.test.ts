@@ -12,12 +12,11 @@ import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.j
 import { startSpriteLogin } from '../packages/core/src/agents/runtime/sprites/spritesLogin.js';
 import { FlyMachinesRuntime, flyLoginSupported } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
 import { AGENT_LOGIN_DESCRIPTORS } from '../packages/shared/src/agentLogin.js';
-import { SpritePoolCapacityError, readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.js';
+import { SpritePool, SpritePoolCapacityError, readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.js';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.js';
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { SPRITES_AGENT_TYPES } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.js';
-import { unsupportedFlyAgentType } from '../packages/core/src/agents/runtime/fly/launch.js';
 import { RemoteLoginCapacityError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
 import { checkRemoteRuntimeReadiness } from '../packages/core/src/agents/runtime/remoteRuntimeReadiness.js';
 import { FlyImageResolutionError, parseImageReference, resolveFlyImage } from '../packages/core/src/agents/runtime/fly/imageResolution.js';
@@ -164,8 +163,8 @@ describe('Fly Machines interactive login', () => {
         assert.equal(calls.created.length, 0);
     });
 
-    test('the runtime entry point runs every login-capable agent type Fly Machines runs, OpenCode included', async () => {
-        assert.deepEqual(['claude', 'codex', 'opencode', 'vibe', 'antigravity'].filter(type => flyLoginSupported(type as never)), ['claude', 'codex', 'opencode']);
+    test('the runtime entry point supports OpenCode, Antigravity and Pi logins on Fly Machines', async () => {
+        assert.deepEqual(['claude', 'codex', 'opencode', 'vibe', 'antigravity', 'pi'].filter(type => flyLoginSupported(type as never)), ['claude', 'codex', 'opencode', 'antigravity', 'pi']);
         const environment = { PROPR_FLY_API_TOKEN: 'fly-token-value', PROPR_FLY_APP: `opencode-${Date.now()}`, PROPR_FLY_IMAGE: 'registry.fly.io/agents:bundle' };
         const { api, calls } = fakeMachines({ files: { '/home/node/.local/share/opencode/auth.json': '{"anthropic":{"type":"oauth","refresh":"r"}}' } });
         const runtime = new FlyMachinesRuntime(api, environment);
@@ -181,10 +180,26 @@ describe('Fly Machines interactive login', () => {
         assert.equal((await login.readFile('/home/node/.local/share/opencode/auth.json'))?.toString(), '{"anthropic":{"type":"oauth","refresh":"r"}}');
         await login.close();
         assert.deepEqual(calls.destroyed, ['m-1']);
-        // Antigravity has a login but does not run on Fly Machines: refused before any Machine exists.
+        for (const type of ['antigravity', 'pi'] as const) {
+            const fixture = fakeMachines();
+            const descriptor = AGENT_LOGIN_DESCRIPTORS[type];
+            const loginRequest = request({
+                agentType: type,
+                command: [...descriptor.command, ...(type === 'pi' ? ['anthropic', '--no-browser'] : [])],
+                environment: descriptor.environment,
+                directories: [descriptor.containerConfigPath],
+            });
+            const login = await new FlyMachinesRuntime(fixture.api, environment).startLogin(loginRequest);
+            const relay = fixture.calls.created[0].config.processes[0].cmd![0];
+            assert.equal(relay, flyLoginRelayScript(loginRequest));
+            assert.match(relay, type === 'pi' ? /PI_CODING_AGENT_DIR=\/home\/node\/.pi\/agent/ : /agy/);
+            await login.close();
+            assert.deepEqual(fixture.calls.destroyed, ['m-1']);
+        }
+
         const refused = fakeMachines();
-        await assert.rejects(new FlyMachinesRuntime(refused.api, environment).startLogin(request({ agentType: 'antigravity', command: ['agy', 'login'] })),
-            /Claude Code, Codex and OpenCode logins/);
+        await assert.rejects(new FlyMachinesRuntime(refused.api, environment).startLogin(request({ agentType: 'vibe' })),
+            /cannot run the vibe login/);
         assert.equal(refused.calls.created.length, 0);
     });
 
@@ -227,7 +242,7 @@ describe('Sprites interactive login', () => {
         };
         const login = await startSpriteLogin(pool, request({ agentType: 'codex', command: ['codex', 'login', '--device-auth'], directories: ['/home/node/.codex'] }),
             { slotWaitMs: 5000 });
-        assert.deepEqual(acquireOptions, { maxQueueMs: 5000 });
+        assert.deepEqual(acquireOptions, { maxQueueMs: 5000, login: true });
         assert.deepEqual(calls.exec[0], ['sudo', '-n', '/usr/local/bin/su-exec', 'node', 'mkdir', '-p', '-m', '700', '/home/node/.codex']);
         const spawned = calls.spawned[0];
         assert.deepEqual(spawned.slice(0, 6), ['sudo', '-n', '/usr/local/bin/su-exec', 'node', 'env', '-i']);
@@ -293,6 +308,68 @@ describe('Sprites interactive login', () => {
         assert.deepEqual(provider.deleted, [provider.created[0].name]);
     });
 
+    test('login succeeds across workers with both task Sprites busy and queues a second login', async t => {
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-sprite-login-'));
+        const provider = new FakeSpriteOrganization();
+        const redis = new Redis({ port: 9014 });
+        const environment = { DATA_DIR: dataDir, PROPR_SPRITES_TOKEN: 'test-org-token' };
+        const loginProcess = fakeSprite();
+        provider.setup = sprite => {
+            if (sprite.name.includes('-aux-')) Object.defineProperty(sprite, 'spawn', { value: loginProcess.sprite.spawn });
+        };
+        const tasks = new SpritePool(provider, await SpriteInventory.open(provider, environment, redis));
+        const loginPool = new SpritePool(provider, await SpriteInventory.open(provider, environment, redis));
+        t.after(async () => {
+            await Promise.all([tasks.close(), loginPool.close()]);
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        });
+        const { signal } = new AbortController();
+        const [first, second] = await Promise.all([tasks.acquire(signal), tasks.acquire(signal)]);
+        assert.notEqual(first.sprite.name, second.sprite.name);
+        const login = await startSpriteLogin(loginPool, request());
+        assert.equal(provider.created.length, 3);
+        const config: AgentConfig = { id: 'c', type: 'claude', alias: 'claude', enabled: true, configPath: '~/.claude', dockerImage: 'x', supportedModels: ['m'] };
+        const readiness = await checkRemoteRuntimeReadiness(config, 'sprites', environment, { listSprites: () => provider.listAllSprites() });
+        assert.equal(readiness?.ready, true, 'a fresh health check needs no Sprite slot');
+        const progress: string[] = [];
+        await assert.rejects(startSpriteLogin(tasks, request({ onProgress: message => progress.push(message) }), { slotWaitMs: 100 }),
+            RemoteLoginCapacityError);
+        assert.match(progress[0], /All Sprites are in use; waiting/);
+        assert.equal(provider.created.length, 3);
+        loginProcess.command.emit('exit', 0);
+        assert.equal(await login.exited, 0);
+        await login.close();
+        assert.deepEqual(provider.deleted, [provider.created[2].name]);
+        await Promise.all([tasks.release(first), tasks.release(second)]);
+    });
+
+    test('queues when Fly rejects creation at its cap and releases the rejected reservation', async t => {
+        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-sprite-login-'));
+        const provider = new FakeSpriteOrganization();
+        const inventory = await SpriteInventory.open(provider, { DATA_DIR: dataDir }, new Redis({ port: 9016 }));
+        await inventory.sweep();
+        const pool = new SpritePool(provider, inventory);
+        t.after(async () => {
+            await pool.close();
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        });
+        const create = provider.createSprite.bind(provider);
+        provider.createSprite = async () => {
+            throw Object.assign(new Error('max sprites per org exceeded'), { statusCode: 429, errorCode: 'concurrent_sprite_limit_exceeded' });
+        };
+        const progress: string[] = [];
+        await assert.rejects(startSpriteLogin(pool, request({ onProgress: message => progress.push(message) }), { slotWaitMs: 250 }),
+            RemoteLoginCapacityError);
+        assert.match(progress[0], /All Sprites are in use; waiting/);
+        const { sprite } = fakeSprite();
+        provider.setup = created => { Object.defineProperty(created, 'spawn', { value: sprite.spawn }); };
+        provider.createSprite = create;
+        const login = await startSpriteLogin(pool, request(), { slotWaitMs: 250 });
+        await login.close();
+        assert.equal(provider.created.length, 1);
+        assert.deepEqual(provider.deleted, [provider.created[0].name]);
+    });
+
     test('sets the OpenCode terminal size inside the Sprite PTY before launching the CLI', async () => {
         const { sprite, calls } = fakeSprite();
         const login = await startSpriteLogin({ acquire: async () => ({ sprite }) as never, discard: async () => {} },
@@ -303,13 +380,13 @@ describe('Sprites interactive login', () => {
         await login.close();
     });
 
-    test('a full pool fails with the cap and PROPR_SPRITES_MAX in the message', async () => {
+    test('a busy login slot fails with guidance about the token cap', async () => {
         const pool = {
-            acquire: async () => { throw new SpritePoolCapacityError('No Sprite available: cap 3 reached after 30s', 3); },
+            acquire: async () => { throw new SpritePoolCapacityError('No Sprite available after waiting 30s for capacity'); },
             discard: async () => {},
         };
         await assert.rejects(startSpriteLogin(pool, request()),
-            (error: Error) => error instanceof RemoteLoginCapacityError && /all 3 Sprite slots \(PROPR_SPRITES_MAX\)/.test(error.message));
+            (error: Error) => error instanceof RemoteLoginCapacityError && /your token cap leaves one Sprite available/.test(error.message));
     });
 });
 
@@ -453,9 +530,9 @@ describe('remote runtime readiness', () => {
         assert.match(pinned?.error ?? '', /runs only claude CLI/);
     });
 
-    test('Sprites: OpenCode and Vibe are ready on their pinned CLI versions', async () => {
+    test('Sprites: Antigravity, OpenCode, Pi and Vibe are ready on their pinned CLI versions', async () => {
         const pins = readSpritesCliPins();
-        for (const [type, version] of [['opencode', pins.OPENCODE_CLI_VERSION], ['vibe', pins.VIBE_CLI_VERSION]] as const) {
+        for (const [type, version] of [['antigravity', pins.ANTIGRAVITY_CLI_VERSION], ['opencode', pins.OPENCODE_CLI_VERSION], ['pi', pins.PI_CLI_VERSION], ['vibe', pins.VIBE_CLI_VERSION]] as const) {
             const ready = await checkRemoteRuntimeReadiness({ ...agent, id: type, alias: type, type }, 'sprites',
                 { PROPR_SPRITES_TOKEN: 't' }, { listSprites: async () => ({}) });
             assert.deepEqual(ready, { runtime: 'sprites', ready: true, detail: `Sprites, ${type} CLI ${version}` });
@@ -469,7 +546,7 @@ describe('remote runtime readiness', () => {
     });
 
     test('readiness accepts exactly the agent types each remote runtime runs', async () => {
-        const types = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'gemini'] as const;
+        const types = ['claude', 'codex', 'antigravity', 'opencode', 'pi', 'vibe', 'gemini'] as const;
         const env = { PROPR_SPRITES_TOKEN: 't', PROPR_FLY_API_TOKEN: 'tok', PROPR_FLY_APP: 'agents', PROPR_FLY_IMAGE: 'registry.fly.io/agents:1' };
         const deps = { listSprites: async () => ({}), machines: () => ({ list: async () => [] }), resolveFlyImage: async () => {} };
         for (const type of types) {
@@ -477,9 +554,9 @@ describe('remote runtime readiness', () => {
             const sprites = await checkRemoteRuntimeReadiness(config, 'sprites', env, deps);
             assert.equal(sprites?.ready, (SPRITES_AGENT_TYPES as readonly string[]).includes(type), `sprites ${type}: ${sprites?.error}`);
             const fly = await checkRemoteRuntimeReadiness(config, 'fly-machines', env, deps);
-            assert.equal(fly?.ready, unsupportedFlyAgentType(type) === undefined, `fly-machines ${type}: ${fly?.error}`);
+            assert.equal(fly?.ready, type !== 'gemini', `fly-machines ${type}: ${fly?.error}`);
         }
-        assert.deepEqual([...SPRITES_AGENT_TYPES].sort(), ['antigravity', 'claude', 'codex', 'opencode', 'vibe']);
+        assert.deepEqual([...SPRITES_AGENT_TYPES].sort(), ['antigravity', 'claude', 'codex', 'opencode', 'pi', 'vibe']);
     });
 
     test('Fly Machines: configuration resolves and the token lists Machines; Docker is not judged', async () => {

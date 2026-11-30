@@ -11,10 +11,10 @@ on:
       agent:
         description: >-
           Agent the fixture issue runs on (its pinned CLI version is in the step summary). Its credentials come from
-          FLY_E2E_APP_ENV like Claude's (CLAUDE_SETTINGS_B64, CODEX_AUTH_B64, VIBE_ENV_B64 or OPENCODE_CONFIG_B64), or from the optional
+          FLY_E2E_APP_ENV like Claude's (CLAUDE_SETTINGS_B64, CODEX_AUTH_B64, VIBE_ENV_B64, OPENCODE_CONFIG_B64, ANTIGRAVITY_TOKEN_B64 or PI_AUTH_B64), or from the optional
           FLY_E2E_APP_ENV_EXTRA appended to it (same KEY=value lines); without them the run says so and skips
         type: choice
-        options: [claude, codex, vibe, opencode]
+        options: [claude, codex, vibe, opencode, antigravity, pi]
         default: claude
       extensions:
         description: >-
@@ -157,7 +157,7 @@ jobs:
         run: |
           : "${ORG:?Set FLY_E2E_ORG}" "${REPO:?Set FLY_E2E_REPO}"
           [[ $AGENT_RUNTIME == sprites || $AGENT_RUNTIME == fly-machines ]]
-          [[ $AGENT =~ ^(claude|codex|vibe|opencode)$ ]]
+          [[ $AGENT =~ ^(claude|codex|vibe|opencode|antigravity|pi)$ ]]
           source .github/fly-e2e/agent-credentials.sh
           # The CLI version both runtimes run: the Dockerfile.agent pin (the Fly image and the Sprite setup install it).
           cli_arg=$(tr '[:lower:]' '[:upper:]' <<< "$AGENT")_CLI_VERSION
@@ -389,7 +389,7 @@ jobs:
             # The store and the managed credential directory resolve as in the agent save above (vibe's
             # store has no managed login layout, so it gets an absolute path in the same directory).
             install=$(cat .github/fly-e2e/agent-credential-store.mjs .github/fly-e2e/install-agent-credential.mjs |
-              sed -e "s/__AGENT__/$AGENT/g" -e "s/__KEY__/$AGENT_CREDENTIAL_KEY/g" -e "s/__FILE__/$AGENT_CREDENTIAL_FILE/g" | base64 -w0)
+              sed -e "s/__AGENT__/$AGENT/g" -e "s/__KEY__/$AGENT_CREDENTIAL_KEY/g" -e "s|__FILE__|$AGENT_CREDENTIAL_FILE|g" | base64 -w0)
             flyctl ssh console --app "$APP" --container app -C "sh -c 'cd /usr/src/app && echo $install | base64 -d | node --input-type=module'"
           fi
 

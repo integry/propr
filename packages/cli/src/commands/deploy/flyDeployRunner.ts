@@ -436,8 +436,8 @@ export function createMachinesApiTarget(api: FlyMachinesApi): FlyDeployTarget {
     async createMachineStopToken(app) {
       // The Machines API has no token endpoint, and the deploy token given here may be org-wide: never store that one.
       throw new Error(
-        `--idle-shutdown needs an app-scoped token for the Machine to stop itself when idle. Create one with \`fly tokens create deploy --app ${app}\` `
-          + "and pass it with --machine-stop-token, or install flyctl so the deploy creates it. An app exit alone would leave Redis keeping the Machine started.",
+        `Idle shutdown needs an app-scoped token for the Machine to stop itself when idle. Create one with \`fly tokens create deploy --app ${app}\` `
+          + "and pass it with --machine-stop-token, install flyctl so the deploy creates it, or pass --no-idle-shutdown.",
       );
     },
   };
