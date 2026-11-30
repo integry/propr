@@ -121,19 +121,31 @@ verify_node_sudo() {
     esac
 }
 
+# Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base.
+# Keep the libraries and fonts in the clean checkpoint. Repositories select
+# their own Playwright version and download its matching browser as node.
+install_chromium_dependencies() {
+    log "installing system libraries and fonts for Playwright Chromium previews"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        fonts-liberation fonts-noto-color-emoji libasound2t64 libatk-bridge2.0-0t64 \
+        libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
+        libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
+        libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+        libxfixes3 libxkbcommon0 libxrandr2 >&2
+}
+
 # openssh-server for the per-run ProPR MCP reverse forward (scripts/sprites-mcp-forward.sh).
 # Package scripts must not start a system sshd (it would listen on every
 # address); the forward starts its own loopback-only sshd per run.
 install_forward_sshd() {
     local policy=/usr/sbin/policy-rc.d had_policy=0
     if [ -x /usr/sbin/sshd ]; then return 0; fi
-    command -v apt-get >/dev/null 2>&1 || { log "apt-get is unavailable; runs without a public ProPR MCP URL will be refused"; return 0; }
     log "installing openssh-server for the ProPR MCP reverse forward"
     if [ -e "$policy" ]; then had_policy=1; mv "$policy" "$policy.propr"; fi
     printf '#!/bin/sh\nexit 101\n' > "$policy"
     chmod 755 "$policy"
-    if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2 \
-        || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server >&2; then
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server >&2; then
         log "openssh-server could not be installed; runs without a public ProPR MCP URL will be refused"
     fi
     rm -f "$policy"
@@ -175,7 +187,7 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo -n)"
 link_sprite_node /.sprite/bin/node /usr/local/bin
-for tool in node npm git curl tar sha512sum mkfifo tee stat install useradd sed readlink unshare mount find; do
+for tool in node npm git curl tar sha512sum mkfifo tee stat install useradd sed readlink unshare mount find apt-get; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool $tool is missing on this Sprite"
 done
 
@@ -246,7 +258,8 @@ install -m 0755 "$source_dir/sprites-launcher.py" /opt/propr/launcher.py
 # Package and catalog stdio MCP servers run through the same bridge as in the Docker task image.
 install -m 0644 "$source_dir/extension-stdio-bridge.mjs" /opt/propr/extension-stdio-bridge.mjs
 
-# --- ProPR MCP reverse forward -------------------------------------------
+# Refresh apt once for both Chromium and the ProPR MCP reverse forward.
+install_chromium_dependencies
 install_forward_sshd
 disable_system_sshd
 ensure_forward_user
