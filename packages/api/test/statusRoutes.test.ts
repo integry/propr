@@ -495,7 +495,9 @@ test('/api/status surfaces unified agent image outages', async () => {
   }]);
 });
 
-test('/api/status uses stored remote credentials without inspecting Docker', async t => {
+test('/api/status uses stored remote credentials without inspecting Docker', {
+  skip: process.platform === 'win32' && 'The API credential store requires Linux paths',
+}, async t => {
   const configPath = await mkdtemp(join(tmpdir(), 'propr-remote-status-'));
   t.after(() => rm(configPath, { recursive: true, force: true }));
   const credentialPath = join(configPath, '.credentials.json');
