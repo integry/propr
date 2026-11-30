@@ -61,6 +61,7 @@ export class SpritePool {
     private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
         // incarnation of this worker, can still have a live run on one it created.
+        // A worker rollout provisions fresh checkpoints with the updated setup script.
         // Provisioning time (setup, package installs, checkpoint) is under the reservation's lease,
         // which the inventory renews every few seconds; only the create request has its own window.
         const started = Date.now();
@@ -93,7 +94,12 @@ export class SpritePool {
                 await step(() => fs.writeFile(dir + '/' + file, readFileSync(path.join(projectRoot(), 'scripts', file))));
             }
             const pins = Object.entries(readSpritesCliPins()).map(([name, value]) => `${name}=${value}`);
-            await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir], { signal, timeout: 20 * 60_000 }));
+            const setup = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
+                { signal, timeout: 20 * 60_000 }));
+            const warningPrefix = 'ProPR Sprite setup: Warning: ';
+            for (const line of setup.stderr.toString().split('\n')) {
+                if (line.startsWith(warningPrefix)) logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length));
+            }
             // Instance runtime packages go into the clean checkpoint, so every run on this Sprite has them.
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.

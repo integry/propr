@@ -255,6 +255,30 @@ test('Sprite setup continues and warns when Chromium apt update or install fails
     }
 });
 
+test('Sprite setup installs proportional fonts and warns when sans-serif does not resolve to one', () => {
+    for (const [fontMatch, warns] of [
+        [':DejaVu Sans', false],
+        ['0:Liberation Sans', false],
+        ['100:Liberation Mono', true],
+        ['', true],
+    ] as const) {
+        const result = spawnSync('bash', ['-c', `
+            source scripts/sprites-agent-setup.sh
+            apt-get() { if [ "$1" = install ]; then printf 'installed %s\\n' "$@"; fi; }
+            fc-match() {
+                [ "$*" = '-f %{spacing}:%{family} sans-serif' ] || return 1
+                printf '%s' "$FONT_MATCH"
+            }
+            install_chromium_dependencies
+        `], { env: { ...process.env, FONT_MATCH: fontMatch }, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+        for (const pkg of ['fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji']) {
+            assert.ok(result.stderr.split('\n').includes(`installed ${pkg}`), `expected to install ${pkg}`);
+        }
+        assert.equal(result.stderr.includes('Warning: could not verify a proportional sans-serif font'), warns, result.stderr);
+    }
+});
+
 test('Sprite setup skips Chromium installation when apt-get is missing', () => {
     const result = spawnSync('bash', ['-c', `
         source scripts/sprites-agent-setup.sh
