@@ -162,12 +162,6 @@ function getGenericStepPayload(step: GenericConversationStep): {
     return getFallbackPayload(step);
 }
 function calculateMessageCost(messageTokens: number, totalTokens: number, costUsd: number): number | null { return totalTokens > 0 && costUsd > 0 ? (messageTokens / totalTokens) * costUsd : null; }
-function calculateDurationMs(step: ConversationStep, index: number, conversationLog: ConversationStep[]): number | null {
-    const previous = conversationLog[index - 1]?.timestamp;
-    if (!step.timestamp || !previous) return null;
-    const elapsed = Date.parse(step.timestamp) - Date.parse(previous);
-    return Number.isFinite(elapsed) ? Math.max(0, elapsed) : null;
-}
 function getStepTokenUsage(step: ConversationStep, genericStep: GenericConversationStep) { return { inputTokens: step.message?.usage?.input_tokens ?? genericStep.usage?.input_tokens ?? null, outputTokens: step.message?.usage?.output_tokens ?? genericStep.usage?.output_tokens ?? null }; }
 function getStepContent(step: ConversationStep, hasClaudeMessage: boolean, genericPayload: ReturnType<typeof getGenericStepPayload> | null): string | null { return hasClaudeMessage ? JSON.stringify(step.message) : genericPayload?.content ?? null; }
 function getStepMetadata(step: ConversationStep, hasClaudeMessage: boolean): string | null { return hasClaudeMessage ? (step.metadata ? JSON.stringify(step.metadata) : null) : JSON.stringify(step); }
@@ -182,12 +176,14 @@ function buildConversationDetail(params: ConversationDetailParams): Conversation
     const { inputTokens, outputTokens } = getStepTokenUsage(step, genericStep);
     const messageTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
     const genericPayload = hasClaudeMessage ? null : getGenericStepPayload(genericStep);
+    const previousTimestamp = conversationLog[index - 1]?.timestamp;
+    const elapsed = Date.parse(step.timestamp || '') - Date.parse(previousTimestamp || '');
     return {
         execution_id: executionId, sequence_number: index,
         event_timestamp: step.timestamp ?? new Date().toISOString(),
         event_type: step.type ?? 'unknown',
         content: getStepContent(step, hasClaudeMessage, genericPayload),
-        duration_ms: calculateDurationMs(step, index, conversationLog),
+        duration_ms: Number.isFinite(elapsed) ? Math.max(0, elapsed) : null,
         token_count_input: inputTokens,
         token_count_output: outputTokens,
         cost_usd: calculateMessageCost(messageTokens, totalTokens, costUsd),

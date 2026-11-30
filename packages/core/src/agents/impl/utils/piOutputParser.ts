@@ -260,11 +260,7 @@ class PiOutputAccumulator {
                 this.addSession(event);
                 return;
             case 'message_start':
-                if (isRecord(event.message) && event.message.role === 'assistant') {
-                    // A message that never ended keeps the blocks it completed.
-                    this.flushStreamedBlocks();
-                    this.streamedTimestamp = this.receivedAt ?? timestampOf(event.message, this.lastTimestamp);
-                }
+                this.startMessage(event.message);
                 return;
             case 'message_update':
                 if (isRecord(event.assistantMessageEvent)) this.addStreamedBlock(event.assistantMessageEvent);
@@ -299,6 +295,13 @@ class PiOutputAccumulator {
     private addSession(event: PiEvent): void {
         if (!this.result.sessionId && typeof event.id === 'string') this.result.sessionId = event.id;
         if (!this.receivedAt && typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
+    }
+
+    private startMessage(message: PiMessage | undefined): void {
+        if (!isRecord(message) || message.role !== 'assistant') return;
+        // A message that never ended keeps the blocks it completed.
+        this.flushStreamedBlocks();
+        this.streamedTimestamp = this.receivedAt ?? timestampOf(message, this.lastTimestamp);
     }
 
     private addMessage(message: PiMessage): void {

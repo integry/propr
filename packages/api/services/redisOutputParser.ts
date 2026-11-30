@@ -802,16 +802,23 @@ function isAntigravityStreamEvent(
   return false;
 }
 
+function getEventTimestamp(
+  event: { proprReceivedAt?: string; created_at?: string | number; timestamp?: string | number; emittedAtMs?: number },
+  state: ParseState
+): string {
+  const timestamp = event.proprReceivedAt || event.created_at || event.timestamp || event.emittedAtMs;
+  return typeof timestamp === 'number'
+    ? normalizeOpenCodeTimestamp(timestamp)
+    : timestamp || getNextSyntheticTimestamp(state);
+}
+
 /**
  * Parse a single line of Redis output
  */
 function parseLine(line: string, state: ParseState): void {
   try {
     const event = JSON.parse(line);
-    const rawTimestamp = event.proprReceivedAt || event.created_at || event.timestamp || event.emittedAtMs;
-    const timestamp = typeof rawTimestamp === 'number'
-      ? normalizeOpenCodeTimestamp(rawTimestamp)
-      : rawTimestamp || getNextSyntheticTimestamp(state);
+    const timestamp = getEventTimestamp(event, state);
 
     // agy 1.1.12+ stream-json envelopes (task runs and native goals).
     if (isAntigravityStreamEnvelope(event)) {
