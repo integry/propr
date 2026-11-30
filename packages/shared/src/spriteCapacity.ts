@@ -4,7 +4,7 @@ export const DEFAULT_SPRITE_TOKEN_CAP = 3;
 /** The dashboard override survives worker restarts and inventory reconciliation. */
 export const spriteTaskPoolSizeKey = (inventoryKey: string) => inventoryKey + ':task-pool-size';
 
-export function spriteCapacityConfig(env: NodeJS.ProcessEnv) {
+export function spriteCapacityConfig(env: Record<string, string | undefined>) {
     const poolSize = Number(env.PROPR_SPRITES_MAX ?? DEFAULT_SPRITE_TASK_POOL_SIZE);
     // Preserve the previous total ceiling of installations configured above the Free Plan limit.
     const tokenCap = Number(env.PROPR_SPRITES_TOKEN_MAX ?? Math.max(DEFAULT_SPRITE_TOKEN_CAP, poolSize));
