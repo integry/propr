@@ -159,6 +159,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     containerCollisionTaskId?: string;
     /** Every preceding task whose live container a recovery job must wait for. */
     containerCollisionTaskIds?: string[];
+    /** Consecutive unavailable remote liveness checks that deferred this follow-up. */
+    remoteLivenessUnavailableAttempts?: number;
 }
 
 export interface UnprocessedComment {

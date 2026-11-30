@@ -6,6 +6,7 @@ import {
     inspectTaskContainerLivenessForTask,
     issueQueue,
     TaskStates,
+    type AgentRunLiveness,
     type CommentJobData,
     type ProviderAgentRuntime,
     type TaskContainerInspection,
@@ -22,12 +23,26 @@ export interface PRCommentContainerCollision {
     runtime?: string;
 }
 
-async function isRemoteTaskRunning(runtime: ProviderAgentRuntime, taskId: string): Promise<boolean> {
-    try {
-        return (await runtime.inspectTaskLiveness?.(taskId)) === 'running';
-    } catch {
-        return false;
+async function inspectRemoteTaskCollision(
+    runtime: ProviderAgentRuntime,
+    taskIds: string[],
+): Promise<PRCommentContainerCollision | null> {
+    if (!runtime.inspectTaskLiveness) return null;
+    let unavailable: PRCommentContainerCollision | null = null;
+    for (const taskId of taskIds) {
+        let liveness: AgentRunLiveness;
+        try {
+            liveness = await runtime.inspectTaskLiveness(taskId);
+        } catch {
+            liveness = 'unavailable';
+        }
+        if (liveness === 'running' || liveness === 'unavailable') {
+            const collision = { taskId, inspection: { liveness, container: null }, source: 'runtime', runtime: runtime.kind } as const;
+            if (liveness === 'running') return collision;
+            unavailable ??= collision;
+        }
     }
+    return unavailable;
 }
 
 /** Only collision-owned cancellation may create a replacement automatically. */
@@ -56,14 +71,8 @@ export async function inspectPRCommentContainerCollision(
     } catch {
         return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
     }
+    if (runtime.kind !== 'docker') return inspectRemoteTaskCollision(runtime, uniqueTaskIds);
     for (const taskId of uniqueTaskIds) {
-        if (runtime.kind !== 'docker') {
-            // An unavailable remote probe must not repeatedly defer the follow-up.
-            if (await isRemoteTaskRunning(runtime, taskId)) {
-                return { taskId, inspection: { liveness: 'running', container: null }, source: 'runtime', runtime: runtime.kind };
-            }
-            continue;
-        }
         const inspection = await inspectTaskContainerLivenessForTask(taskId);
         if (inspection.liveness === 'running' || inspection.liveness === 'unavailable') {
             return { taskId, inspection, source: 'exact-label' };
@@ -95,6 +104,7 @@ interface ScheduleRecoveryParams {
     correlatedLogger: Logger;
     containerCollisionTaskId?: string;
     containerCollisionTaskIds?: string[];
+    remoteLivenessUnavailableAttempts?: number;
 }
 
 async function recordRecoveryLink(
@@ -146,6 +156,9 @@ export async function schedulePRCommentRecovery(
     delete recoveryData.prProcessingLockToken;
     delete recoveryData.prLockWaitAttempts;
     delete recoveryData.predecessorWaitAttempts;
+    const remoteLivenessUnavailableAttempts = params.remoteLivenessUnavailableAttempts ?? job.data.remoteLivenessUnavailableAttempts;
+    if (remoteLivenessUnavailableAttempts) recoveryData.remoteLivenessUnavailableAttempts = remoteLivenessUnavailableAttempts;
+    else delete recoveryData.remoteLivenessUnavailableAttempts;
     const recoveryJob = await issueQueue.add(job.name, {
         ...recoveryData,
         ...(params.containerCollisionTaskId
@@ -270,6 +283,8 @@ export async function handlePRCommentLockContention(
     return { status: 'rescheduled', reason: 'pr_locked_by_other_job', replacementTaskId };
 }
 
+const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
+
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
     params: PreExecutionRecoveryParams & { getRuntime?: () => Promise<ProviderAgentRuntime> },
@@ -285,13 +300,24 @@ export async function evaluatePRCommentPreExecutionRecovery(
         ...(job.data.containerCollisionTaskId ? [job.data.containerCollisionTaskId] : []),
     ])];
     const collision = await inspectPRCommentContainerCollision([taskId, ...collisionAncestorTaskIds], params.getRuntime);
-    if (collision) {
+    const remoteLivenessUnavailable = collision?.runtime !== undefined && collision.inspection.liveness === 'unavailable';
+    const previousUnavailableAttempts = job.data.remoteLivenessUnavailableAttempts ?? 0;
+    if (collision && remoteLivenessUnavailable && previousUnavailableAttempts >= MAX_REMOTE_LIVENESS_DEFERRALS) {
+        correlatedLogger.warn({
+            taskId,
+            collisionTaskId: collision.taskId,
+            runtime: collision.runtime,
+            remoteLivenessUnavailableAttempts: previousUnavailableAttempts,
+        }, 'Remote agent liveness is still unavailable after three deferrals. Continuing follow-up recovery.');
+    } else if (collision) {
+        const remoteLivenessUnavailableAttempts = remoteLivenessUnavailable ? previousUnavailableAttempts + 1 : 0;
         correlatedLogger.warn({
             taskId,
             collisionTaskId: collision.taskId,
             liveness: collision.inspection.liveness,
             inspectionSource: collision.source,
             runtime: collision.runtime,
+            remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? remoteLivenessUnavailableAttempts : undefined,
             containerId: collision.inspection.container?.id,
             containerName: collision.inspection.container?.name,
         }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
@@ -301,8 +327,20 @@ export async function evaluatePRCommentPreExecutionRecovery(
             reason: 'agent_container_already_running',
             containerCollisionTaskId: job.data.containerCollisionTaskId ?? collision.taskId,
             containerCollisionTaskIds: [...new Set([...collisionAncestorTaskIds, collision.taskId])],
+            remoteLivenessUnavailableAttempts,
         });
         return { preexistingState, result: { status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId } };
+    }
+
+    if (!collision && previousUnavailableAttempts > 0) {
+        const updatedData = { ...job.data };
+        delete updatedData.remoteLivenessUnavailableAttempts;
+        try {
+            await job.updateData(updatedData);
+        } catch (error) {
+            await restorePendingComments(params.pickedUpComments, { ...job.data, redisClient: params.redisClient });
+            throw error;
+        }
     }
 
     if (collisionCancellation) {

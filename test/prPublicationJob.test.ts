@@ -16,6 +16,7 @@ import { resolveNetworkPolicy } from '../packages/core/src/network/networkPolicy
 import { forgetRepositoryWorkflowWaiter, releaseRepositoryWorkflowSlot, withRepositoryWorkflowSlot } from '../packages/core/src/workflow/workflowConcurrency.js';
 import { beforeEach, mock, test } from 'node:test';
 import { getPendingPrCommentsKey } from '../packages/core/src/utils/constants.js';
+import type { CommentJobData } from '@propr/core';
 
 let events: string[] = [];
 let refuseCapacity = false;
@@ -42,7 +43,13 @@ let collisionTaskId: string | undefined;
 let spriteRuntime: SpritesRuntime | undefined;
 let launchSprite: (() => Promise<void>) | undefined;
 let queueAddError: Error | undefined;
-const log = { info() {}, warn() {}, error() {}, debug() {} };
+const log = { info() {}, warn: mock.fn((..._args: unknown[]) => {}), error() {}, debug() {} };
+const queueReplacement = mock.fn(async (_name: string, _data: CommentJobData, _options: { delay: number }): Promise<{ id: string }> => {
+    events.push('queue-replacement');
+    if (queueAddError) throw queueAddError;
+    const count = queueReplacement.mock.callCount();
+    return { id: count === 0 ? 'replacement-task' : `replacement-task-${count + 1}` };
+});
 const taskStates = new Map<string, string>();
 let resolvedWorkflow: ResolvedRepositoryWorkflow | undefined;
 let policyLoads = 0;
@@ -143,11 +150,7 @@ await mock.module('@propr/core', { namedExports: {
         events.push('docker-legacy');
         return spriteRuntime ? 'unavailable' : 'not_found';
     },
-    issueQueue: { add: async () => {
-        events.push('queue-replacement');
-        if (queueAddError) throw queueAddError;
-        return { id: 'replacement-task' };
-    } }, getPendingPrCommentsKey,
+    issueQueue: { add: queueReplacement }, getPendingPrCommentsKey,
     // Open network: no egress proxy and no timeline event.
     executeWithNetworkPolicy, networkEgressReportFromError, resolveNetworkPolicy,
     loadInstanceNetworkPolicy: async () => ({ mode: 'open', enforced: false, allow: [], ignoreRepositoryAllow: false }),
@@ -344,6 +347,7 @@ beforeEach(() => {
     events = []; continuation = undefined; preparationError = undefined; handledStartingComment = undefined;
     handledTaskIds = []; onPrepare = undefined; onTaskStateRead = undefined; pullRequestState = {};
     collisionTaskId = undefined; queueAddError = undefined;
+    queueReplacement.mock.resetCalls(); log.warn.mock.resetCalls();
     spriteRuntime = undefined; launchSprite = undefined;
     realReentryHelpers = false; pendingCommentLists.clear(); combinedComments.length = 0;
     githubRoutes.length = 0; autoAssignmentCalls.length = 0;
@@ -554,10 +558,23 @@ for (const session of ['absent', 'live', 'unavailable'] as const) {
                 const sprite = provider.created[0];
                 if (session === 'unavailable') {
                     t.mock.method(sprite, 'listSessions', async () => { throw new Error('Sprites API unavailable'); });
+                    let retry = { ...attempt, name: 'processPullRequestComment', data: attempt.data as CommentJobData };
+                    for (let count = 1; count <= 3; count++) {
+                        const result = await processPullRequestCommentJob(retry as never);
+                        assert.equal(result.status, 'rescheduled');
+                        assert.equal(result.reason, 'agent_container_already_running');
+                        assert.ok(typeof result.replacementTaskId === 'string' && result.replacementTaskId);
+                        const [, data, options] = queueReplacement.mock.calls[count - 1].arguments;
+                        assert.equal(options.delay, 60_000);
+                        assert.equal(data.remoteLivenessUnavailableAttempts, count);
+                        assert.ok(!events.includes('agent'));
+                        retry = { ...retry, id: result.replacementTaskId, data };
+                    }
                     agentError = new Error('agent finished in test');
-                    await assert.rejects(processPullRequestCommentJob(attempt as never), /agent finished in test/);
+                    await assert.rejects(processPullRequestCommentJob(retry as never), /agent finished in test/);
                     assert.ok(events.includes('agent'));
-                    assert.ok(!events.includes('queue-replacement'));
+                    assert.equal(queueReplacement.mock.callCount(), 3);
+                    assert.ok(log.warn.mock.calls.some(call => String(call.arguments[1]).includes('unavailable after three deferrals')));
                 } else {
                     const sessions = await sprite.listSessions();
                     t.mock.method(sprite, 'listSessions', async () => sessions.map(item => ({ ...item, isActive: false })));
