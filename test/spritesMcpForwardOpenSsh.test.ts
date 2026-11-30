@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import ssh2 from 'ssh2';
-import { SpritesMcpForward } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
+import { generateSpritesMcpKeyPair, SpritesMcpForward } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
 import {
     SPRITES_MCP_FORWARD_PORT, SPRITES_MCP_FORWARD_SCRIPT, SPRITES_MCP_FORWARD_USER, SPRITES_MCP_SSHD_PORT, spritesMcpAuthorizedKey, spritesMcpSshdConfig,
 } from '../packages/core/src/agents/runtime/sprites/spritesMcpForwardConfig.ts';
@@ -88,8 +88,8 @@ function connect(key: string, options: Partial<ssh2.ConnectConfig> = {}): Promis
 
 test('real sshd: loopback only, key only, and nothing but the one remote listener', { skip }, async () => {
     const dir = runDir('security');
-    const host = ssh2.utils.generateKeyPairSync('ed25519');
-    const key = ssh2.utils.generateKeyPairSync('ed25519');
+    const host = generateSpritesMcpKeyPair();
+    const key = generateSpritesMcpKeyPair();
     fs.writeFileSync(path.join(dir, 'host_key'), host.private);
     fs.writeFileSync(path.join(dir, 'authorized_keys'), spritesMcpAuthorizedKey(key.public));
     fs.writeFileSync(path.join(dir, 'sshd_config'), spritesMcpSshdConfig(dir));
@@ -104,7 +104,7 @@ test('real sshd: loopback only, key only, and nothing but the one remote listene
             }), /ECONNREFUSED/);
         }
         // Another key, a password or keyboard-interactive login are all refused.
-        await assert.rejects(connect(ssh2.utils.generateKeyPairSync('ed25519').private), /authentication methods failed|Too many authentication failures/);
+        await assert.rejects(connect(generateSpritesMcpKeyPair().private), /authentication methods failed|Too many authentication failures/);
         await assert.rejects(connect(undefined as never, { password: 'x', tryKeyboard: true }), /authentication methods failed|Too many authentication failures/);
         const client = await connect(key.private);
         try {
