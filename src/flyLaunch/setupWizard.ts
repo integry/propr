@@ -339,9 +339,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         const idle = form.get('idleShutdown') === 'on';
         let final: LaunchConfig;
         try {
-            if ([...selected].some(repository => !available.has(repository))) {
-                throw new GithubSetupError('Choose repositories from this GitHub App installation.');
-            }
+            if (!selected.isSubsetOf(available)) throw new GithubSetupError('Choose repositories from this GitHub App installation.');
             const wakeTarget = idle ? await registerWake(config) : undefined;
             final = await commitConfig(latest => {
                 if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
