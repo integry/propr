@@ -175,6 +175,38 @@ test("an explicit hosted URL still works with the original Fly secret name", asy
   assert.equal(env.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
 });
 
+test("a Flyctl redeploy reuses a legacy device enrollment with no relay settings in the env file", async () => {
+  const app = flyApp("flyctl");
+  const retained = {
+    GH_AUTH_MODE: "relay",
+    GH_INSTALLATION_ID: "9001",
+    GITHUB_EVENT_INTAKE_MODE: "routing_websocket",
+    PROPR_ADMIN_USERS: "owner",
+    PROPR_DEMO_MODE: "false",
+    PROPR_GH_RELAY_TOKEN: "legacy-relay-token",
+    PROPR_GH_RELAY_URL: DEFAULT_PROPR_GH_RELAY_URL,
+    SESSION_SECRET: "legacy-session",
+    SYSTEM_TASK_SECRET: "legacy-task",
+    SPRITES_TOKEN: "legacy-sprites-token",
+  };
+  Object.assign(app.secrets, retained);
+  const setSecrets = app.target.setSecrets;
+  app.target.setSecrets = async (name, values) => {
+    assert.deepEqual(Object.keys(values).sort(), ["GITHUB_EVENT_INTAKE_MODE", "PROPR_ADMIN_USERS", "PROPR_DEMO_MODE"]);
+    await setSecrets(name, values);
+  };
+  const noEnrollment: FlyRelayDeps = {
+    discoverInstallationId: async () => assert.fail("redeploy discovered an installation"),
+    enrollRelayToken: async () => assert.fail("redeploy enrolled a token"),
+  };
+
+  const env = await deploy(app, { backend: "flyctl", legacyDocker: false }, {}, undefined, noEnrollment);
+
+  assert.deepEqual(app.secrets, retained);
+  for (const [name, value] of Object.entries(retained)) assert.equal(env[name], value, name);
+  assert.deepEqual(authModes(env), ["relay", "relay"]);
+});
+
 test("a failed Machine deploy leaves hosted enrollment reusable on retry", async () => {
   const app = flyApp();
   const deployMachine = app.target.deploy;

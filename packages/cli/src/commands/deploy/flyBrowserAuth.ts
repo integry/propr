@@ -23,7 +23,7 @@
  */
 
 import { DEFAULT_PROPR_GH_RELAY_URL, canonicalProprHttpUrlOrigin, parseTruthyEnvValue } from "@propr/shared";
-import { buildAppEnv, FLY_HOSTED_RELAY_URL_SECRET, flyPublicUrl, flyRelayUrlSecretName, type FlyDeployPlan } from "./flyMachineConfig.js";
+import { buildAppEnv, FLY_HOSTED_RELAY_URL_SECRET, FLY_TUNNEL_TOKEN_SECRET, flyPublicUrl, flyRelayUrlSecretName, type FlyDeployPlan } from "./flyMachineConfig.js";
 import { hasFlyRelay } from "./flyRelay.js";
 
 export type FlyBrowserAuth = "connect" | "github" | "device" | "demo";
@@ -105,6 +105,15 @@ export function planFlyBrowserAuth(
   let relayHint: string;
   if (relayToken && hasRelayUrl) {
     if (knownHostedRelay || isConfiguredValue(secrets.PROPR_GH_DEVICE_CLIENT_ID)) return "device";
+    // Earlier deploys stored the hosted URL under the runtime name. Reuse a
+    // complete legacy enrollment when this run carries its credentials forward.
+    // A retained tunnel token or a shadowed hosted URL calls for verification.
+    if (relayUrl === undefined && token === undefined && existingSecretNames
+      && existingSecretNames.has("GH_AUTH_MODE") && existingSecretNames.has("GH_INSTALLATION_ID")
+      && !existingSecretNames.has(FLY_TUNNEL_TOKEN_SECRET) && !existingSecretNames.has(FLY_HOSTED_RELAY_URL_SECRET)
+      && secrets.GH_AUTH_MODE === undefined && secrets.GH_INSTALLATION_ID === undefined) {
+      return "device";
+    }
     relayHint = relayUrl
       ? "For this relay, set PROPR_GH_DEVICE_CLIENT_ID (the client ID of its GitHub App, with Device Flow enabled) in the stack .env. "
       : `The deploy cannot verify the relay URL stored on Fly. If the token belongs to the hosted ProPR relay, set PROPR_GH_RELAY_URL=${DEFAULT_PROPR_GH_RELAY_URL} in the stack .env. For a custom relay, set PROPR_GH_DEVICE_CLIENT_ID (the client ID of its GitHub App, with Device Flow enabled) in the stack .env. `;
