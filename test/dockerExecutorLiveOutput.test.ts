@@ -60,6 +60,22 @@ test('a streamed execution drops a newline-free record past the bound instead of
     assert.deepEqual(writes.join('').split('\n'), ['before', 'after', '']);
 });
 
+test('the local executor stamps both the live and retained Pi records on receipt', async () => {
+    writes.length = 0;
+    const message = { role: 'assistant', timestamp: 1000, content: [{ type: 'text', text: 'Done.' }] };
+    const output = JSON.stringify({ type: 'message_end', message });
+    const start = Date.now();
+    const result = await executeDockerCommand(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(output)})`], {
+        taskId: 'docker-pi-receipt-time', streamToRedis: true,
+        diagnostics: { provider: 'pi', agent: 'pi' },
+    });
+    for (const json of [result.stdout, writes.join('')]) {
+        const record = JSON.parse(json);
+        assert.ok(Date.parse(record.proprReceivedAt) >= start);
+        assert.deepEqual(record.message, message);
+    }
+});
+
 test('a Redis backlog overflow leaves the running execution successful', async () => {
     failing = true;
     try {

@@ -52,8 +52,13 @@ test('flyErrorDetail keeps only Fly\'s error string, redacted and truncated', ()
 
 test('a rejected Machine create surfaces Fly\'s validation message without the echoed config or env secret', async t => {
     let posted: MachineLaunch | undefined;
+    const machinesUrl = `https://api.machines.dev/v1/apps/${env.PROPR_FLY_APP}/machines`;
+    const requests: string[] = [];
     t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-        assert.ok(url.endsWith('/machines') && init.method === 'POST', 'a 4xx create is never retried or adopted');
+        requests.push(`${init.method} ${url}`);
+        // Startup accounts for leftover image builders before creating the agent Machine.
+        if (url === machinesUrl && init.method === 'GET') return Response.json([]);
+        assert.ok(url === machinesUrl && init.method === 'POST' && posted === undefined, 'unexpected Machines API request');
         posted = JSON.parse(String(init.body));
         const raw = posted!.config.files.find(f => f.guest_path === '/opt/propr/fly-agent.json')!.raw_value;
         return Response.json({ error: `invalid machine config: env GH_TOKEN=${envSecret} in file raw_value ${raw}`, config: posted }, { status: 422 });
@@ -65,6 +70,7 @@ test('a rejected Machine create surfaces Fly\'s validation message without the e
         assert.ok(!error.message.includes(token));
         return true;
     });
+    assert.deepEqual(requests, [`GET ${machinesUrl}`, `POST ${machinesUrl}`], 'a 4xx create is never retried or adopted');
     assert.ok(posted?.config.files.some(f => f.guest_path === RUN + '/packages.json'), 'the rejected request carried the package install');
 });
 

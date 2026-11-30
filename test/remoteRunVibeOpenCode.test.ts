@@ -13,6 +13,10 @@ import { prepareLaunch } from '../packages/core/src/agents/runtime/fly/launch.ts
 import { flyConfig } from '../packages/core/src/agents/runtime/fly/config.ts';
 import type { MachineLaunch, MachinesApi } from '../packages/core/src/agents/runtime/fly/api.ts';
 import { RUN } from '../packages/core/src/agents/runtime/fly/wrapper.ts';
+import { buildPiRunSpec } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.js';
+import { buildPiAuthCheckRunSpec } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
+import { buildPiModelDiscoveryRunSpec } from '../packages/core/src/agents/impl/utils/piModelDiscovery.js';
+import { buildAntigravityRunSpec } from '../packages/core/src/agents/impl/utils/antigravityDockerArgsBuilder.js';
 import { assembleVibeRunSpec } from '../packages/core/src/agents/impl/utils/vibeRunSpec.ts';
 import { buildOpenCodeRunSpec } from '../packages/core/src/agents/impl/openCodeUtils.ts';
 import { readVibeExportTokenUsage, VIBE_CONTAINER_RUNTIME_HOME } from '../packages/core/src/agents/impl/utils/vibeExportUsage.ts';
@@ -48,7 +52,7 @@ function asCloneSpec(spec: AgentRunSpec): AgentRunSpec {
     return { ...spec, workspace: cloneWorkspace, mounts: spec.mounts.filter(m => m.purpose !== 'workspace' && m.purpose !== 'git') };
 }
 
-function agentConfig(type: 'vibe' | 'opencode', configPath: string): AgentConfig {
+function agentConfig(type: AgentConfig['type'], configPath: string): AgentConfig {
     return { type, id: type, enabled: true, alias: type, dockerImage: 'propr/agent', configPath, supportedModels: [] } as AgentConfig;
 }
 
@@ -96,16 +100,16 @@ function openCodeSpec(t: { after(fn: () => void): void }, model = 'openrouter/an
 const launchFile = (launch: MachineLaunch, guestPath: string) => launch.config.files.find(file => file.guest_path === guestPath);
 const decoded = (launch: MachineLaunch, guestPath: string) => Buffer.from(launchFile(launch, guestPath)!.raw_value, 'base64').toString();
 
-test('Fly Machines and Sprites accept Vibe and OpenCode and still refuse other agent types', () => {
+test('Fly Machines and Sprites accept all six agents and refuse unknown types', () => {
     const fly = new FlyMachinesRuntime({} as MachinesApi, flyEnv, noPackages);
     const sprites = new SpritesRuntime(new FakeSprites(), { PROPR_SPRITES_TOKEN: spritesToken }, undefined, noPackages);
     const spec = (agentType: AgentRunSpec['profile']['agentType']) => ({ profile: { agentType, image: 'propr/agent' } }) as AgentRunSpec;
-    for (const type of ['claude', 'codex', 'vibe', 'opencode'] as const) {
+    for (const type of ['claude', 'codex', 'vibe', 'opencode', 'antigravity', 'pi'] as const) {
         assert.equal(fly.unsupportedAgentConfig(null, spec(type)), undefined, type);
         assert.equal(sprites.unsupportedAgentConfig({ type }, spec(type)), undefined, type);
     }
-    assert.match(fly.unsupportedAgentConfig(null, spec('antigravity'))!, /Claude Code, Codex, Mistral Vibe and OpenCode/);
-    assert.equal(sprites.unsupportedAgentConfig({ type: 'antigravity' }, spec('antigravity')), undefined);
+    assert.match(fly.unsupportedAgentConfig(null, spec('unknown' as AgentConfig['type']))!, /Fly Machines supports/);
+    assert.match(sprites.unsupportedAgentConfig(null, spec('unknown' as AgentConfig['type']))!, /unsupported agent type/);
 });
 
 test('Sprites run the Dockerfile.agent pins of OpenCode and Vibe and refuse any other CLI version', () => {
@@ -136,7 +140,7 @@ test('Sprite setup installs and verifies the pinned OpenCode and Vibe CLIs and t
     assert.match(setup, /pin_uv "\$UV_VERSION"\npin_vibe "\$VIBE_CLI_VERSION" "\$VIBE_PYTHON_VERSION"/);
     assert.match(setup, /uv" tool install --force --python "\$python" "mistral-vibe==\$version"/);
     assert.match(setup, /installed_version su-exec node "\$bin_dir\/vibe" \| grep -qF "\$version"/);
-    assert.match(setup, /opencode-entrypoint\.sh vibe-entrypoint\.sh; do/);
+    assert.match(setup, /opencode-entrypoint\.sh vibe-entrypoint\.sh pi-entrypoint\.sh; do/);
     assert.match(setup, /install -m 0755 "\$source_dir\/opencode-run\.sh" \/usr\/local\/bin\/opencode-run/);
     const listed = spawnSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; declare -F pin_uv pin_vibe'], { encoding: 'utf8' });
     assert.equal(listed.status, 0, listed.stderr);
@@ -393,4 +397,107 @@ test('restricted networking: Vibe reaches Mistral; OpenCode reaches the provider
     assert.ok(hosts.some(host => host === 'api.deepseek.com'));
     assert.ok(hosts.some(host => host === 'opencode.ai'));
     assert.ok(!agentRunNetworkPolicy('opencode', restriction).allow.some(rule => rule.host === 'api.deepseek.com'));
+});
+
+test('Sprite provisioning installs Pi at the image pin and checks each required help flag', t => {
+    const setup = fs.readFileSync('scripts/sprites-agent-setup.sh', 'utf8');
+    const dockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
+    assert.match(setup, /pin_npm_cli @earendil-works\/pi-coding-agent "\$PI_CLI_VERSION" pi/);
+    assert.match(setup, /verify_pi_cli "\$bin_dir\/pi" "\$PI_CLI_VERSION"/);
+    assert.match(setup, /for helper in pi-credentials\.py oauth_refresh_policy\.py/);
+    const flags = dockerfile.match(/for flag in (--mode --print --model --thinking [^;]+); do/)![1].split(' ');
+    const pin = readSpritesCliPins().PI_CLI_VERSION;
+    assert.equal(spritesProvidedCliVersion('pi'), pin);
+    const cli = path.join(scratch(t, 'sprite-pi-verify-'), 'pi');
+    const verify = (version: string, helpFlags: string[]) => {
+        fs.writeFileSync(cli, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo '${version}'; else echo '${helpFlags.join(' ')}'; fi\n`, { mode: 0o755 });
+        return spawnSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; verify_pi_cli "$1" "$2"', 'test', cli, pin], { encoding: 'utf8' });
+    };
+    assert.equal(verify(pin, flags).status, 0);
+    assert.match(verify('0.0.0', flags).stderr, /not at the pinned version/);
+    assert.match(verify(pin, flags.filter(flag => flag !== '--no-approve')).stderr, /does not list --no-approve/);
+});
+
+test('Pi tasks stage only the manifest on both remote runtimes and merge refreshed OAuth credentials', async t => {
+    const configPath = scratch(t, 'remote-pi-');
+    const authPath = path.join(configPath, 'auth.json');
+    const config = agentConfig('pi', configPath);
+    const seeded = { type: 'oauth', access: 'synthetic-access-token', refresh: 'synthetic-refresh-token', expires: Date.now() - 1000 };
+    const refreshed = { ...seeded, access: 'synthetic-new-access-token', expires: Date.now() + 60_000 };
+    const api = { type: 'api', key: 'synthetic-api-key' };
+    const original = { openai: seeded, anthropic: api };
+    const returned = JSON.stringify({ openai: refreshed, anthropic: { ...api, key: 'task-edited-key' }, unknown: api });
+    fs.writeFileSync(authPath, JSON.stringify(original));
+    fs.writeFileSync(path.join(configPath, 'models.json'), '{}');
+    fs.writeFileSync(path.join(configPath, 'mcp.json'), 'excluded');
+    const spec = asCloneSpec(buildPiRunSpec({ config, configPath, worktreePath: '/unused', gitMountArgs: [],
+        modelName: 'pi-openai/gpt-5', issueNumber: 1 }, '').spec);
+    const prepared = prepareLaunch(spec, { stdinData: 'Fix the issue' }, flyConfig(flyEnv));
+    const source = '/home/node/.pi-source';
+    assert.equal(decoded(prepared.launch, source + '/auth.json'), JSON.stringify(original));
+    assert.equal(decoded(prepared.launch, source + '/models.json'), '{}');
+    assert.equal(launchFile(prepared.launch, source + '/mcp.json'), undefined);
+    assert.ok(prepared.secrets.includes(seeded.access));
+    assert.deepEqual(JSON.parse(decoded(prepared.launch, '/opt/propr/fly-agent.json')).argv.slice(0, 3), ['/opt/propr/pi-entrypoint.sh', 'pi', '-p']);
+    const machines = {
+        async exec(_id: string, args: string[]) {
+            assert.equal(args.at(-1), source + '/auth.json');
+            return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from(returned).toString('base64')]) };
+        },
+    } as unknown as MachinesApi;
+    // Keep a concurrent login for another provider while applying the refreshed entry.
+    const rotated = { ...api, key: 'new-operator-key' };
+    fs.writeFileSync(authPath, JSON.stringify({ ...original, anthropic: rotated }));
+    await prepared.commit(machines, 'machine');
+    assert.deepEqual(JSON.parse(fs.readFileSync(authPath, 'utf8')), { openai: refreshed, anthropic: rotated });
+
+    fs.writeFileSync(authPath, JSON.stringify(original));
+    const client = new FakeSprites();
+    client.setup = sprite => { sprite.credential = returned; };
+    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: spritesToken }, undefined, noPackages);
+    t.after(() => runtime.close());
+    const run = runtime.start(spec);
+    assert.equal((await run.wait()).exitCode, 0);
+    const launch = JSON.parse(client.created[0].launches[0]);
+    assert.equal(launch.agent.env.PROPR_PI_SOURCE_DIR, source);
+    assert.ok(launch.agent.argv.includes('/opt/propr/entrypoints/pi-entrypoint.sh'));
+    assert.deepEqual(launch.agent.outputs, [source + '/auth.json']);
+    await run.release!();
+    assert.deepEqual(JSON.parse(fs.readFileSync(authPath, 'utf8')), { openai: refreshed, anthropic: api });
+});
+
+test('remote Pi probes are offline, have no checkout, and never write credentials back', async t => {
+    const configPath = scratch(t, 'remote-pi-probe-');
+    fs.writeFileSync(path.join(configPath, 'auth.json'), '{}');
+    const config = agentConfig('pi', configPath);
+    const probes = [buildPiAuthCheckRunSpec({ config, configPath, provider: 'anthropic' }), buildPiModelDiscoveryRunSpec({ config, configPath })];
+    const client = new FakeSprites();
+    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: spritesToken }, undefined, noPackages);
+    t.after(() => runtime.close());
+    for (const { spec } of probes) {
+        const fly = prepareLaunch(spec, {}, flyConfig(flyEnv));
+        const input = JSON.parse(decoded(fly.launch, RUN + '/input'));
+        assert.deepEqual(input.command.slice(0, 4), ['/usr/bin/unshare', '--net', '/usr/local/bin/su-exec', 'node']);
+        assert.equal(fly.credentialPath, undefined);
+        const run = runtime.start(spec);
+        assert.equal((await run.wait()).exitCode, 0);
+        const uploaded = JSON.parse(client.created.flatMap(sprite => sprite.launches).at(-1)!);
+        assert.deepEqual(uploaded.transport.slice(0, 4), input.command.slice(0, 4));
+        assert.deepEqual(uploaded.agent.outputs, []);
+        await run.release!();
+    }
+});
+
+test('Fly prepares an Antigravity task with its executable and credential source', t => {
+    const configPath = scratch(t, 'remote-antigravity-');
+    fs.mkdirSync(path.join(configPath, 'antigravity-cli'));
+    fs.writeFileSync(path.join(configPath, 'antigravity-cli/antigravity-oauth-token'), '{"access_token":"synthetic-access-token"}');
+    const spec = asCloneSpec(buildAntigravityRunSpec({ configPath, worktreePath: '/unused', dockerImage: 'propr/agent',
+        issueNumber: 1, modelName: 'gemini', githubToken: 'synthetic-github-token', gitMountArgs: [], shellCommand: 'exec agy --print test' }));
+    const { launch, credentialPath } = prepareLaunch(spec, {}, flyConfig(flyEnv));
+    const agent = JSON.parse(decoded(launch, '/opt/propr/fly-agent.json'));
+    assert.equal(agent.argv[0], '/home/node/antigravity-entrypoint.sh');
+    assert.equal(agent.env.PROPR_ANTIGRAVITY_SOURCE_CONFIG, '/home/node/.gemini-source');
+    assert.equal(credentialPath, agent.env.PROPR_ANTIGRAVITY_SOURCE_CONFIG);
+    assert.ok(launchFile(launch, credentialPath + '/antigravity-cli/antigravity-oauth-token'));
 });

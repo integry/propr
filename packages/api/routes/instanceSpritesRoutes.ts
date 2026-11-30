@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { RedisClientType } from 'redis';
-import { createInstanceSprites, type InstanceSpritesDeps } from '../services/instanceSprites.js';
+import { resolveWorkerConcurrency, spriteCapacityConfig, spritePoolKey, spriteTaskPoolSizeKey } from '@propr/shared';
+import { createInstanceSprites, spritesToken, type InstanceSpritesDeps } from '../services/instanceSprites.js';
 import { readSpritePoolStatus } from '../services/spritePoolStatus.js';
 import { createRedisSpriteRemovalFence, type SpriteRemovalFence, type SpriteRemovalRedis } from '../services/spriteRemovalFence.js';
 
@@ -39,6 +40,7 @@ const LIST_FAILED = 'Could not list Sprites with the configured Sprites token';
 export interface InstanceSpritesRouteDeps extends InstanceSpritesDeps {
   /** Busy pool Sprites (in use or provisioning); defaults to the worker's Redis inventory. */
   readBusy?: () => Promise<number>;
+  redis: InstanceSpritesDeps['redis'] & { set(key: string, value: string): Promise<unknown> };
   /** Takes the Sprites out of the pool while they are deleted; defaults to the worker's Redis inventory. */
   fence?: SpriteRemovalFence;
 }
@@ -48,11 +50,14 @@ export interface InstanceSpritesResponse {
   prefix: string | null;
   count: number;
   busy: number;
+  capacity?: { poolSize: number; maxPoolSize: number; workerConcurrency: number };
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
 
 export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
   const sprites = createInstanceSprites(deps);
+  const env = deps.env ?? process.env;
+  const poolSizeKey = spriteTaskPoolSizeKey(spritePoolKey(env.PROPR_INSTANCE_ID));
   const readBusy = deps.readBusy ?? (async () => {
     const status = await readSpritePoolStatus(deps.redis as unknown as Pick<RedisClientType, 'eval'>);
     return status ? status.inUse + status.provisioning : 0;
@@ -71,11 +76,44 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
     return { configured: true, prefix: listed.prefix ?? null, count: listed.sprites.length, busy, sprites: listed.sprites };
   }
 
+  async function capacity(poolSize?: number): Promise<NonNullable<InstanceSpritesResponse['capacity']>> {
+    const defaults = spriteCapacityConfig(env);
+    const configured = poolSize ?? Number(await deps.redis.get(poolSizeKey));
+    const maxPoolSize = defaults.tokenCap - 1;
+    const settings = env.CONFIG_REPO ? await (await import('@propr/core')).loadSettings() : undefined;
+    return {
+      poolSize: Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, maxPoolSize) : defaults.poolSize,
+      maxPoolSize,
+      workerConcurrency: resolveWorkerConcurrency(settings?.worker_concurrency, env),
+    };
+  }
+
   async function getSprites(_req: Request, res: Response): Promise<void> {
     try {
-      res.json(await describe());
+      const current = await describe();
+      res.json(current.configured ? { ...current, capacity: await capacity() } : current);
     } catch (error) {
       sendFailure(res, error, LIST_FAILED);
+    }
+  }
+
+  async function updateCapacity(req: Request, res: Response): Promise<void> {
+    if (!spritesToken(env)) {
+      res.status(409).json({ error: 'No Sprites token is configured on this instance', code: 'SPRITES_NOT_CONFIGURED' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const poolSize = Number.isSafeInteger(body.poolSize) ? body.poolSize as number : 0;
+    try {
+      const updated = await capacity(poolSize);
+      if (Object.keys(body).length !== 1 || poolSize < 1 || poolSize > updated.maxPoolSize) {
+        res.status(400).json({ error: `Enter a task pool size from 1 to ${updated.maxPoolSize} to keep one Sprite available for logins.`, code: 'INVALID_INPUT' });
+        return;
+      }
+      await deps.redis.set(poolSizeKey, String(poolSize));
+      res.json(updated);
+    } catch {
+      res.status(503).json({ error: 'Could not save the Sprite pool size. Try again.', code: 'SPRITES_CAPACITY_UNAVAILABLE' });
     }
   }
 
@@ -134,5 +172,5 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
     await removeReserved(res, current.sprites.map(sprite => sprite.name));
   }
 
-  return { getSprites, removeSprites };
+  return { getSprites, removeSprites, updateCapacity };
 }

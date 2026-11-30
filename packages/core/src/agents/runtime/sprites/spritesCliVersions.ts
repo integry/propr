@@ -12,7 +12,7 @@ import { readSpritesCliPins, type SpritesCliPins } from './spritesProvisioning.j
  * Agents a Sprite is provisioned with (the pinned CLIs scripts/sprites-agent-setup.sh installs).
  * Runs, interactive logins and the Settings readiness check all accept this one list.
  */
-export const SPRITES_AGENT_TYPES: readonly AgentType[] = Object.freeze(['codex', 'claude', 'antigravity', 'vibe', 'opencode']);
+export const SPRITES_AGENT_TYPES: readonly AgentType[] = Object.freeze(['codex', 'claude', 'antigravity', 'vibe', 'opencode', 'pi']);
 
 export type SpritesCliVersionSelection = Pick<AgentConfig, 'type'>
     & Partial<Pick<AgentConfig, 'id' | 'alias' | 'enabled' | 'runtime' | 'cliVersionType' | 'cliVersion' | 'cliVersionResolved'>>;
@@ -23,6 +23,7 @@ export function spritesProvidedCliVersion(type: AgentType, pins: SpritesCliPins 
     if (type === 'codex') return pins.CODEX_CLI_VERSION;
     if (type === 'antigravity') return pins.ANTIGRAVITY_CLI_VERSION;
     if (type === 'opencode') return pins.OPENCODE_CLI_VERSION;
+    if (type === 'pi') return pins.PI_CLI_VERSION;
     if (type === 'vibe') return pins.VIBE_CLI_VERSION;
     return undefined;
 }

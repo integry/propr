@@ -107,7 +107,7 @@ export const SETTINGS_CATEGORY_GUIDES: Record<SettingsCategoryId, SettingsCatego
       'Database exports and repository cache cleanup recheck your administrator authority on every request. A cleanup confirmation expires after five minutes.',
       'Cache cleanup only removes eligible repository caches, which are refetched on next use. Worktrees are always protected.',
       'Held follow-ups that settle on their own, for example when the pull request closes, move to Show released.',
-      'Idle shutdown is off by default. When on, the control plane stops after the idle window and starts again on a request, a Connect wake ping or due scheduled work.',
+      'Sleep when idle to save compute, including on Fly. Idle shutdown is off by default.',
       'Sprites belong to the Sprites organization, not the Fly app. Remove this instance\'s Sprites under Agent runtime before you delete the app, or they keep using Sprite slots.',
     ],
     links: [

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import Redis from 'ioredis-mock';
-import { spritePoolKey, spritePoolStatus } from '@propr/shared';
+import { spritePoolKey, spritePoolStatus, spriteTaskPoolSizeKey } from '@propr/shared';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.ts';
 import { SpritePool } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.ts';
@@ -46,6 +46,24 @@ test('two workers share one slot and the second checkout waits until the remote 
     assert.deepEqual(provider.deleted, [original.sprite.name]);
     assert.equal((await status()).inUse, 1);
     await second.release(acquired);
+});
+
+test('a dashboard resize retires excess warm Sprites and limits live workers without restart', async t => {
+    const { provider, redis, start } = fixture();
+    const pool = new SpritePool(provider, await start({ PROPR_SPRITES_MAX: '2' }));
+    t.after(() => pool.close());
+    const { signal } = new AbortController();
+    const first = await pool.acquire(signal);
+    const second = await pool.acquire(signal);
+    await pool.release(second);
+    const setting = spriteTaskPoolSizeKey(spritePoolKey());
+    await redis.set(setting, '1');
+    await assert.rejects(pool.acquire(signal, undefined, undefined, { maxQueueMs: 100 }), /No Sprite available/);
+    assert.deepEqual(provider.deleted, [second.sprite.name]);
+    await redis.set(setting, '2');
+    const added = await pool.acquire(signal);
+    assert.notEqual(added.sprite.name, first.sprite.name);
+    await Promise.all([pool.release(added), pool.release(first)]);
 });
 
 test('expiry permits reconciliation, but only confirmed absence frees a tracked slot', async t => {
@@ -513,7 +531,7 @@ test('lost reservation and phase replies retry the same Sprite at a cap of one',
     t.mock.method(redis, 'eval', async (...args: Parameters<typeof evaluate>) => {
         const result = await evaluate(...args);
         if (args[1] === 2) return result; // Snapshot publication.
-        const operation = args[1] === 5 ? 'reserve' : String(args.at(-1));
+        const operation = args[1] === 6 ? 'reserve' : String(args.at(-1));
         if (result === 1 && !lost.has(operation)) {
             lost.add(operation);
             throw new Error('reply lost');
@@ -663,7 +681,7 @@ test('capacity deadline uses configured minutes and never sends a create', async
     let now = performance.now();
     t.mock.method(performance, 'now', () => now);
     await assert.rejects(pool.acquire(new AbortController().signal, () => { now += 60_001; }),
-        /No Sprite available: cap 1 reached after 1m/);
+        /No Sprite available after waiting 1m for capacity/);
     assert.deepEqual(provider.created, []);
     await inventory.finish(held, 'gone');
     await pool.close();

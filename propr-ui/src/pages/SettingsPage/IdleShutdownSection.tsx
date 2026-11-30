@@ -112,7 +112,7 @@ export default function IdleShutdownSection() {
   return (
     <SettingsSection
       title="Idle shutdown"
-      description="Stop the control plane when there is nothing to do, and start it again on demand. Suited to small or metered hosts such as a Fly Machine, a home server or a laptop. Off by default: the control plane runs continuously unless you turn this on. Waking takes about 5–10 seconds."
+      description="Save compute by stopping ProPR after the idle window. On Fly, opening the dashboard or receiving a GitHub event usually wakes the Machine in about 10–20 seconds."
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       {locked && (
@@ -122,8 +122,8 @@ export default function IdleShutdownSection() {
       )}
       <SettingsCheckboxField
         id="idle-shutdown-enabled"
-        label="Stop the instance when idle"
-        helperText="Only when no job is queued or running, no agent run, goal, follow-up handoff or Ultrafix loop is active, no Web UI session or MCP request is open, and no scheduled work is due within the idle window. The process exits with code 0, so use a restart policy that does not restart on success (Fly on-failure, systemd Restart=on-failure)."
+        label="Sleep when idle"
+        helperText="Off by default. Active or upcoming work keeps ProPR awake, as does a browser tab polling the dashboard."
         checked={enabled}
         disabled={locked || !settings}
         onChange={event => setEnabled(event.target.checked)}

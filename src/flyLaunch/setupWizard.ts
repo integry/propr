@@ -15,7 +15,7 @@
  *       sign in with GitHub's device flow (connectRoutes.ts; a pasted
  *       token while the App does not enable it) to enroll a relay token;
  *     - your own App (advanced): manifest flow → install;
- *   → administrator sign-in → agent runtime → finish (repository selection and idle shutdown opt-in;
+ *   → administrator sign-in → agent runtime → finish (repository selection and idle shutdown on by default;
  *   on the ProPR App path it registers the /wake URL with Connect).
  *
  * Writes: every step's handler awaits GitHub or a runtime check before it
@@ -163,6 +163,12 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             signInAtFinish: Boolean(options.dashboardSession && config.connect && config.admin),
         });
 
+    const setupErrorMessage = (error: unknown, pathname: string): string => {
+        if (error instanceof GithubSetupError) return error.message;
+        log(`fly-launch: setup step failed (${pathname})`);
+        return 'Something went wrong. Try again.';
+    };
+
     /** `form`: which GitHub form an error came from, so the page shows it there. */
     const stepPage = async (config: LaunchConfig, error?: string, form?: 'connect' | 'own-app'): Promise<string> => {
         const path = githubPath(config);
@@ -304,12 +310,12 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         try {
             await registerWakeTarget({ relayUrl: config.env.PROPR_GH_RELAY_URL || relayUrl, bearer: relayToken, fetcher: options.fetcher ?? fetch }, wakeUrl);
         } catch (error) {
-            throw new GithubSetupError(`ProPR Connect could not register this instance's wake URL (${(error as Error).message}) Leave idle shutdown off, or try again.`);
+            throw new GithubSetupError(`ProPR Connect could not register this instance's wake URL (${(error as Error).message}) Uncheck “Sleep when idle to save Fly compute” or try again.`);
         }
         return wakeUrl;
     };
 
-    const finishSetup: Route = async ({ request, response, config, step }) => {
+    const finishSetup: Route = async ({ request, response, url, config, step }) => {
         if (step !== 'finish') return redirect(response, '/setup');
         const repositories = config.repositories ?? [];
         // Allow submitting every offered checkbox while keeping the request size bounded.
@@ -318,25 +324,25 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         const available = new Set(repositories);
         const selected = new Set(form.getAll('repository'));
         const idle = form.get('idleShutdown') === 'on';
-        if ([...selected].some(repository => !available.has(repository))) {
-            throw new GithubSetupError('Choose repositories from this GitHub App installation.');
-        }
-        let wakeTarget: string | undefined;
+        let final: LaunchConfig;
         try {
-            if (idle) wakeTarget = await registerWake(config);
+            if (!selected.isSubsetOf(available)) throw new GithubSetupError('Choose repositories from this GitHub App installation.');
+            const wakeTarget = idle ? await registerWake(config) : undefined;
+            final = await commitConfig(latest => {
+                if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
+                const env = { ...latest.env };
+                delete env.PROPR_IDLE_SHUTDOWN;
+                delete env.PROPR_IDLE_SHUTDOWN_AFTER;
+                if (idle) Object.assign(env, { PROPR_IDLE_SHUTDOWN: 'on', PROPR_IDLE_SHUTDOWN_AFTER: FLY_LAUNCH_IDLE_SHUTDOWN_AFTER });
+                const connect = latest.connect && wakeTarget ? { ...latest.connect, wakeTarget } : latest.connect;
+                return { ...latest, env, ...(connect ? { connect } : {}), selectedRepositories: [...selected], completedAt: new Date().toISOString() };
+            });
         } catch (error) {
-            if (!(error instanceof GithubSetupError)) throw error;
-            return send(response, 400, showFinish(config, error.message, selected, idle));
+            if (error instanceof SetupCompletedError) throw error;
+            const latest = readLaunchConfig(store);
+            if (currentSetupStep(latest, keyExists()) !== 'finish') throw error;
+            return send(response, 400, showFinish(latest, setupErrorMessage(error, url.pathname), selected, idle));
         }
-        const final = await commitConfig(latest => {
-            if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
-            const env = { ...latest.env };
-            delete env.PROPR_IDLE_SHUTDOWN;
-            delete env.PROPR_IDLE_SHUTDOWN_AFTER;
-            if (idle) Object.assign(env, { PROPR_IDLE_SHUTDOWN: 'on', PROPR_IDLE_SHUTDOWN_AFTER: FLY_LAUNCH_IDLE_SHUTDOWN_AFTER });
-            const connect = latest.connect && wakeTarget ? { ...latest.connect, wakeTarget } : latest.connect;
-            return { ...latest, env, ...(connect ? { connect } : {}), selectedRepositories: [...selected], completedAt: new Date().toISOString() };
-        });
         access.close();
         done = true;
         const dashboardCookie = final.connect && final.admin && options.dashboardSession?.issue(final.admin, secureCookie);
@@ -386,9 +392,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
                 log('fly-launch: a setup step finished after setup was completed; its result was not saved');
                 return send(response, 409, setupCompletedPage(instance));
             }
-            const message = error instanceof GithubSetupError ? error.message : 'Something went wrong. Try again.';
-            if (!(error instanceof GithubSetupError)) log(`fly-launch: setup step failed (${url.pathname})`);
-            send(response, 400, await stepPage(readLaunchConfig(store), message, url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
+            send(response, 400, await stepPage(readLaunchConfig(store), setupErrorMessage(error, url.pathname), url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
         }
     }
 

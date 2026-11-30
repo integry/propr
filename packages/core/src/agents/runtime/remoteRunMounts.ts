@@ -16,21 +16,27 @@ import type { AgentRunMount } from './types.js';
 
 type Bind = Extract<AgentRunMount, { type: 'bind' }>;
 
-/** The agent types Fly Machines and Sprites both run (Sprites also runs Antigravity). */
-export const REMOTE_AGENT_TYPES = Object.freeze(['claude', 'codex', 'vibe', 'opencode'] as const);
+/** The agent types Fly Machines and Sprites run. */
+export const REMOTE_AGENT_TYPES = Object.freeze(['claude', 'codex', 'vibe', 'opencode', 'antigravity', 'pi'] as const);
 export type RemoteAgentType = typeof REMOTE_AGENT_TYPES[number];
 export const isRemoteAgentType = (type: string): type is RemoteAgentType => (REMOTE_AGENT_TYPES as readonly string[]).includes(type);
 
-/** Where each provider's run spec binds its credential stores: the paths its entrypoint reads them from. */
+/** Pi binds its Docker credential source under root, and stages a disposable copy on remote sandboxes. */
+export const PI_CONTAINER_SOURCE_DIR = '/root/propr-pi-source';
+export const PI_REMOTE_SOURCE_DIR = '/home/node/.pi-source';
+
+/** Where each provider's run spec binds its credential stores. */
 const STORE_TARGETS: Readonly<Record<RemoteAgentType, Partial<Record<CredentialStoreKind, string>>>> = Object.freeze({
     claude: { config: '/home/node/.claude' },
     codex: { config: '/home/node/.codex' },
+    antigravity: { config: '/home/node/.gemini-source' },
+    pi: { config: PI_CONTAINER_SOURCE_DIR },
     vibe: { config: '/home/node/.vibe' },
     // The entrypoint copies the data store's logins into the run's disposable XDG data directory and syncs them back.
     opencode: { config: '/home/node/.config/opencode', data: '/home/node/.local/share/opencode-source' },
 });
 
-/** The sandbox path of `provider`'s `store`, or undefined when its run spec has no such store. */
+/** The declared mount target of `provider`'s `store`, or undefined when its run spec has no such store. */
 export function remoteCredentialStoreTarget(provider: AgentType, store: CredentialStoreKind): string | undefined {
     return isRemoteAgentType(provider) ? STORE_TARGETS[provider][store] : undefined;
 }

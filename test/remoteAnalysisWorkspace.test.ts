@@ -55,7 +55,10 @@ const adapters = [
         JSON.stringify({ event: 'result', result: { conversation_id: 'analysis', status: 'SUCCESS', response: 'OK' } }),
     ].join('\n')],
     ['opencode', OpenCodeAgent, 'test-model', JSON.stringify({ type: 'text', text: 'OK' })],
-    ['pi', PiAgent, 'pi-openrouter/mistralai/devstral-2512', fs.readFileSync(new URL('./fixtures/pi/pi-1.6.1-json-scout-mcp.jsonl', import.meta.url), 'utf8')],
+    ['pi', PiAgent, 'pi-openrouter/mistralai/devstral-2512', [
+        JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }], stopReason: 'stop' } }),
+        JSON.stringify({ type: 'agent_settled', aborted: false }),
+    ].join('\n')],
     ['vibe', VibeAgent, 'test-model', JSON.stringify({ type: 'final', response: 'OK' })],
 ] as const;
 
@@ -91,13 +94,13 @@ for (const [type, Adapter, model, stdout] of adapters) {
         const config: AgentConfig = { type, id: type, alias: type, enabled: true, dockerImage: 'test', configPath, defaultModel: model, supportedModels: [model], runtime };
         const agent = new Adapter(config);
         const options = { suppressLlmLog: true, skipUsageTracking: true };
-        for (const repository of [undefined, 'owner/repo']) {
+        for (const [index, repository] of [undefined, 'owner/repo'].entries()) {
             const result = await agent.analyze('Reply with OK', { ...options, repository });
             assert.equal(result.success, true, result.error);
-            assert.equal(result.response, type === 'pi' ? 'FINAL ANSWER' : 'OK');
+            assert.equal(result.response, 'OK');
+            assert.equal(launches.length, index + 1);
+            assert.equal(released, index + 1);
         }
-        assert.equal(launches.length, 2);
-        assert.equal(released, 2);
         for (const spec of launches) {
             assert.equal(spec.workspace.kind, 'scratch');
             assert.equal(spec.workspace.mode, 'none');

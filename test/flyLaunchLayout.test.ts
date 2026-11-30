@@ -1,7 +1,6 @@
 /**
- * Fly dashboard launch (#3827): the committed fly.toml files build from source. They and the
- * container entry stay generated from the `propr deploy fly` builders, so
- * they cannot drift from the CLI or from each other.
+ * The Fly dashboard config pulls the release image and the source config
+ * builds from the checkout. Both use the `propr deploy fly` builders.
  * Run with: npx tsx --test test/flyLaunchLayout.test.ts
  * Regenerate fly.toml with: npx tsx packages/cli/scripts/render-fly-launch-toml.ts
  */
@@ -25,13 +24,22 @@ const root = new URL('..', import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), 'utf8');
 
 const configPaths = FLY_LAUNCH_CONFIG_PATHS;
+const { version } = JSON.parse(read('package.json'));
 
 test('the committed fly.toml files are the generated ones (npx tsx packages/cli/scripts/render-fly-launch-toml.ts)', () => {
     assert.deepEqual(configPaths, ['fly.toml', FLY_LAUNCH_SOURCE_CONFIG]);
-    for (const path of configPaths) assert.equal(read(path), renderFlyLaunchToml(path), path);
+    for (const path of configPaths) assert.equal(read(path), renderFlyLaunchToml(path, version), path);
 });
 
-for (const path of configPaths) test(`${path} builds the app Dockerfile from the checkout`, () => {
+test('the dashboard config pulls the image tagged with the root package version', () => {
+    const toml = read('fly.toml');
+    const image = /^\[build\]\n  image = "([^"]+)"$/m.exec(toml)?.[1];
+    assert.equal(image, `docker.io/propr/app:${version}`);
+    assert.doesNotMatch(toml, /^\s*dockerfile\s*=/m);
+});
+
+test('the source config builds the app Dockerfile from the checkout', () => {
+    const path = FLY_LAUNCH_SOURCE_CONFIG;
     const toml = read(path);
     const dockerfile = /^  dockerfile = "([^"]+)"$/m.exec(toml)?.[1];
     assert.ok(dockerfile, 'dockerfile is set');
@@ -51,9 +59,10 @@ test('propr deploy fly keeps its own 1 GB sizing', () => {
     assert.equal(FLY_DEFAULTS.memoryMb, 1024);
 });
 
-test('the two configs differ only in the relative Dockerfile path', () => {
+test('the two configs have the same settings after the build table', () => {
     const [primary, nested] = configPaths.map(read);
-    assert.equal(nested.replace('../../../docker/', 'docker/'), primary);
+    const runtimeSettings = (toml: string) => toml.slice(toml.indexOf('[processes]'));
+    assert.equal(runtimeSettings(nested), runtimeSettings(primary));
 });
 
 for (const path of configPaths) test(`${path} holds no secrets and no account-specific values`, () => {
@@ -65,6 +74,9 @@ for (const path of configPaths) test(`${path} holds no secrets and no account-sp
     assert.doesNotMatch(toml, /fly\.dev/);
     assert.match(toml, /auto_start_machines = true/);
     assert.match(toml, /auto_stop_machines = "off"/);
+    assert.match(toml, /min_machines_running = 0/);
+    assert.match(toml, /\[\[restart\]\][^[]*policy = "on-failure"\n  retries = 10/);
+    assert.doesNotMatch(toml, /^\s*PROPR_IDLE_SHUTDOWN(?:_AFTER)?\s*=/m);
 });
 
 test('env at boot matches what propr deploy fly sets for the same app', () => {

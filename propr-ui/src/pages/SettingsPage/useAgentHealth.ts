@@ -8,6 +8,7 @@ export function useAgentHealth(agents: AgentConfig[], paused: boolean) {
   const [revisions, setRevisions] = useState<Record<string, number>>({});
   const [results, setResults] = useState<Record<string, AgentHealthState>>({});
   const requests = useRef(new Map<string, Promise<AgentHealthResult>>());
+  const freshChecks = useRef(new Set<string>());
   const configs = JSON.stringify(paused ? [] : agents.filter(agent => agent.enabled));
   const revisionKey = JSON.stringify(revisions);
 
@@ -22,7 +23,7 @@ export function useAgentHealth(agents: AgentConfig[], paused: boolean) {
       activeKeys.add(key);
       let request = requests.current.get(key);
       if (!request) {
-        request = checkAgentHealth(agent.id, key, (currentRevisions[agent.id] ?? 0) > 0).catch((error: unknown): AgentHealthResult => ({
+        request = checkAgentHealth(agent.id, key, freshChecks.current.delete(agent.id)).catch((error: unknown): AgentHealthResult => ({
           agentId: agent.id,
           status: 'error',
           error: error instanceof Error ? error.message : 'Could not check agent health.',
@@ -58,6 +59,10 @@ export function useAgentHealth(agents: AgentConfig[], paused: boolean) {
       if (paused || !agent.enabled) return undefined;
       return results[JSON.stringify([agent, revisions[agent.id] ?? 0])] ?? { status: 'checking' };
     },
-    recheck: (agentId: string) => setRevisions(current => ({ ...current, [agentId]: (current[agentId] ?? 0) + 1 })),
+    recheck: (agentId: string, fresh = true) => {
+      if (fresh) freshChecks.current.add(agentId);
+      else freshChecks.current.delete(agentId);
+      setRevisions(current => ({ ...current, [agentId]: (current[agentId] ?? 0) + 1 }));
+    },
   };
 }

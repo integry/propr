@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve as resolveDns } from 'node:dns/promises';
 import { join } from 'node:path';
-import { PROPR_VERSION, spritePoolKey } from '@propr/shared';
+import { DEFAULT_SPRITE_TASK_POOL_SIZE, PROPR_VERSION, spritePoolKey } from '@propr/shared';
 import type { LaunchRuntime } from './launchConfig.js';
 
 /** The published agent image of this ProPR version on Docker Hub (built by the release from Dockerfile.agent). */
@@ -149,10 +149,10 @@ async function validateSprites(choice: RuntimeChoice, prefix: string | undefined
     } catch {
         return { ok: false, error: 'That Sprites token could not list Sprites. Check the token, its organization and its name prefix.' };
     }
-    // A small installation starts with one Sprite (the docs' recommendation for the Free Plan).
+    const parallel = String(DEFAULT_SPRITE_TASK_POOL_SIZE);
     return {
         ok: true,
-        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: '1', WORKER_CONCURRENCY: '1' },
+        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: parallel, WORKER_CONCURRENCY: parallel },
         summary: spritesSummary(check),
     };
 }

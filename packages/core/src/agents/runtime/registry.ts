@@ -145,24 +145,30 @@ function assertMountsProvided(runtime: ProviderAgentRuntime, spec: AgentRunSpec)
     }
 }
 
+function assertMcpGrantSupported(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void {
+    const { capabilities, kind } = runtime;
+    const grant = spec.mcpGrant;
+    if (!grant) return;
+    if ((grant.network || grant.transport === 'private-network') && !capabilities.supportsMcpPrivateNetwork) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot join MCP network "${grant.network ?? 'unnamed'}" for ${spec.name}; set PROPR_AGENT_MCP_URL (without PROPR_AGENT_DOCKER_NETWORK) or API_PUBLIC_URL so the run reaches ProPR MCP at a reachable URL with its per-run token`, kind, 'mcp_private_network');
+    }
+    if (grant.transport === 'reachable-url' && !runtimeSupportsMcpReachableUrl(capabilities)) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot reach the ProPR MCP endpoint at a reachable URL for ${spec.name}`, kind, 'mcp_reachable_url');
+    }
+    if (grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over an SSH reverse forward for ${spec.name}`, kind, 'mcp_reverse_forward');
+    }
+}
+
 /** Refuse a spec the runtime cannot honour instead of running it with weaker isolation. */
 export function assertAgentRuntimeSupports(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void {
     const { capabilities, kind } = runtime;
     if (!capabilities.supportsBindMounts) assertMountsProvided(runtime, spec);
     const transport = spec.workspace.mode;
-    if (transport && !runtimeWorkspaceTransports(capabilities).includes(transport)) {
+    if (transport && transport !== 'none' && !runtimeWorkspaceTransports(capabilities).includes(transport)) {
         throw new Error(`Agent runtime "${kind}" cannot run the "${transport}" workspace transport for ${spec.name}`);
     }
-    const grant = spec.mcpGrant;
-    if (grant && (grant.network || grant.transport === 'private-network') && !capabilities.supportsMcpPrivateNetwork) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot join MCP network "${grant.network ?? 'unnamed'}" for ${spec.name}; set PROPR_AGENT_MCP_URL (without PROPR_AGENT_DOCKER_NETWORK) or API_PUBLIC_URL so the run reaches ProPR MCP at a reachable URL with its per-run token`, kind, 'mcp_private_network');
-    }
-    if (grant && grant.transport === 'reachable-url' && !runtimeSupportsMcpReachableUrl(capabilities)) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot reach the ProPR MCP endpoint at a reachable URL for ${spec.name}`, kind, 'mcp_reachable_url');
-    }
-    if (grant && grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over an SSH reverse forward for ${spec.name}`, kind, 'mcp_reverse_forward');
-    }
+    assertMcpGrantSupported(runtime, spec);
     const restricted = spec.network.restriction ?? (spec.network.policy?.mode === 'restricted' ? spec.network.policy : undefined);
     const refusal = restricted ? restrictedNetworkRefusal(runtime, restricted.source) : undefined;
     if (refusal) throw new AgentRuntimeCapabilityError(`${refusal} (run ${spec.name})`, kind, 'restricted_network');
@@ -237,8 +243,8 @@ export async function runAgent(
     if (extensionRefusal) throw extensionRefusal;
     await assertRuntimePackagesSupported(runtime, spec);
     const resolved = await withAgentRunNetworkRequirement(spec, options);
-    const mode = resolveWorkspaceTransportMode(resolved, runtime.capabilities);
-    if (!runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
+    const mode = spec.workspace.mode === 'none' ? 'none' : resolveWorkspaceTransportMode(resolved, runtime.capabilities);
+    if (mode !== 'none' && !runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
         throw new Error(`Agent runtime "${runtime.kind}" cannot run the "${mode}" workspace transport for ${resolved.name}`);
     }
     // Workspace transport changes only the checkout and its git mounts. Runtimes
@@ -252,9 +258,17 @@ export async function runAgent(
             ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : options;
         const startedAt = Date.now();
-        if (mode === 'bind') {
+        // Workspace-free probes are ready to launch. Scratch runs still need
+        // the transport to prepare their launch spec.
+        const workspaceFree = mode === 'none' && !runSpec.workspace.kind;
+        if (mode === 'bind' || workspaceFree) {
             assertAgentRuntimeSupports(runtime, runSpec);
-            return finalizeRunResult(runtime.kind, startedAt, await runtime.start(runSpec, runOptions).wait());
+            const handle = runtime.start(runSpec, runOptions);
+            try {
+                return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
+            } finally {
+                if (workspaceFree) await handle.release?.();
+            }
         }
         return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
             transport: await createWorkspaceTransport(mode),

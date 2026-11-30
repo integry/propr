@@ -200,19 +200,19 @@ ${verifiedLogin
 }
 
 const IDLE_WHY: Record<GithubPath, string> = {
-    'own-app': 'The Machine stops itself after 15 minutes without work, and any request (the UI, a GitHub webhook) starts it again in 10–20 seconds. Polling keeps it awake.',
-    connect: 'This registers the instance\'s <code>/wake</code> URL with ProPR Connect. While the Machine is stopped, Connect keeps GitHub events for it (on the free tier the newest 25, for one hour), wakes it through <code>/wake</code> and replays them once it reconnects; a request to the UI also starts it. The Machine stops only after Connect has acknowledged the wake hint.',
+    'own-app': `<p class="hint">GitHub webhooks wake the Machine directly.</p>
+<p class="hint">A browser tab polling the dashboard keeps it awake.</p>`,
+    connect: `<p class="hint">ProPR Connect holds GitHub events and delivers them when the Machine wakes.</p>
+<p class="hint">The free Connect tier keeps the newest 25 events for up to an hour.</p>`,
 };
 
 function repositoryPicker(repositories: string[], selected: ReadonlySet<string>): string {
     if (!repositories.length) return `<p>No repositories are available to monitor.</p>
 <p class="hint">You can add repositories on the Repositories page after setup.</p>`;
-    return `<fieldset class="runtimes" aria-describedby="repository-help repository-warning">
+    return `<fieldset class="runtimes" aria-describedby="repository-help">
 <legend>Which repositories should this instance monitor?</legend>
 <div id="repository-help"><p class="hint">Leave all boxes unchecked to skip repository monitoring.</p>
 <p class="hint">You can change this on the Repositories page.</p></div>
-<div id="repository-warning" class="warn">Another ProPR instance may already monitor a selected repository.
-<p class="hint">If so, both instances will process its events.</p></div>
 <div class="repository-choices">${repositories.map(repository => {
         const name = escapeHtml(repository);
         return `<label class="choice"><input type="checkbox" name="repository" value="${name}"${selected.has(repository) ? ' checked' : ''}> <span>${name}</span></label>`;
@@ -223,7 +223,7 @@ function repositoryPicker(repositories: string[], selected: ReadonlySet<string>)
 export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?: string, options: {
     path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean; signInAtFinish?: boolean;
 } = {}): string {
-    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
+    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle = true } = options;
     const check = checked?.split(' · ') ?? [];
     return renderPage(instance, {
         title: 'Start ProPR',
@@ -233,11 +233,14 @@ export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?:
         notice: error ? undefined : check.slice(0, 2).join(' · '),
         noticeHint: check.slice(2).join(' · '),
         body: `<p>Agent runtime: <strong>${escapeHtml(runtimeLabel)}</strong></p>
-<p class="hint">Settings saved on the volume survive restarts and idle stops.</p>
+<p class="hint">Your settings are kept when ProPR sleeps or restarts.</p>
 <form method="post" action="/setup/finish">
 ${repositoryPicker(repositories, selected)}
-<label class="choice"><input type="checkbox" name="idleShutdown" value="on"${idle ? ' checked' : ''}> Stop the Machine when idle (after 15 minutes without work)</label>
-<p class="hint">Off by default; a request starts the Machine again.</p>
+<label class="choice"><input type="checkbox" name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint"${idle ? ' checked' : ''}> Sleep when idle to save Fly compute</label>
+<div id="idle-shutdown-hint">
+<p class="hint">After 15 minutes without work, the Machine stops and uses less of your Fly allowance.</p>
+<p class="hint">A GitHub event or opening the dashboard wakes it in about 10–20 seconds.</p>
+</div>
 ${why(IDLE_WHY[path])}
 <button type="submit" data-busy="Starting…">Finish setup and start ProPR</button></form>
 <p class="hint">Next, ${options.signInAtFinish ? '' : 'sign in and '}add a model provider in Settings → Agents.</p>`,

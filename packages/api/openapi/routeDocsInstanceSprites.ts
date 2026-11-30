@@ -8,11 +8,20 @@ const InstanceSprite = z.object({
   createdAt: z.string().meta({ format: 'date-time' }).nullable(),
 });
 
+const poolSize = z.number().int().positive();
+const SpriteCapacityRequest = component('SpriteCapacityRequest', z.object({ poolSize }).strict(), 'New maximum number of task Sprites.');
+const SpriteCapacity = component('SpriteCapacity', z.object({
+  poolSize,
+  maxPoolSize: poolSize,
+  workerConcurrency: z.number().int().positive(),
+}), 'Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login.');
+
 export const InstanceSprites = component('InstanceSprites', z.object({
   configured: z.boolean().describe('A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.'),
   prefix: z.string().nullable().describe('Name prefix of this instance\'s Sprites; null until the agent pool has a marker.'),
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
+  capacity: SpriteCapacity.optional(),
   sprites: z.array(InstanceSprite),
 }), 'The Sprites this instance created, from the Sprites organization of its token.');
 
@@ -36,6 +45,18 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The instance\'s Sprites; `configured: false` without a Sprites token.', schema: InstanceSprites },
       502: { description: 'The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.' },
       503: { description: 'The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.' },
+    },
+  },
+  'PUT /api/admin/sprites/capacity': {
+    operationId: 'updateSpriteCapacity',
+    summary: 'Set the instance Sprite task pool size',
+    tags: ['Administration'],
+    requestBody: { schema: SpriteCapacityRequest },
+    responses: {
+      200: { description: 'The saved task pool size and current worker concurrency.', schema: SpriteCapacity },
+      400: { description: 'The pool size must leave one Sprite available for logins.' },
+      409: { description: 'No Sprites token is configured.' },
+      503: { description: 'The pool size could not be saved.' },
     },
   },
   'POST /api/admin/sprites/remove': {

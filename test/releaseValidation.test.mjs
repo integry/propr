@@ -53,7 +53,7 @@ const validInput = () => ({
       ["app", "ui", "docs", "agent"].map((name) => [name, `propr/${name}:1.2.3`]),
     ),
   },
-  flyLaunchToml: '[build]\n  # comment\n  dockerfile = "docker/Dockerfile.app.prod"\n\n[processes]\n',
+  flyLaunchToml: '[build]\n  # comment\n  image = "docker.io/propr/app:1.2.3"\n\n[processes]\n',
   changelog: "# Changelog\n\n## [1.2.3] - 2026-08-02\n",
   releaseNotes: validReleaseNotes(),
 });
@@ -71,25 +71,27 @@ describe("release validation", () => {
     input.packages[2].internalDependencies["@propr/shared"] = "^1.2.2";
     input.launcherManifest.version = "1.2.2";
     input.launcherManifest.images.agent = "propr/agent:latest";
-    input.flyLaunchToml = '[build]\n  image = "propr/app:1.2.2"\n';
+    input.flyLaunchToml = '[build]\n  image = "docker.io/propr/app:1.2.2"\n';
     input.changelog = "# Changelog\n\n## [Unreleased]\n";
 
     const errors = validateRelease(input);
     assert.equal(errors.length, 8);
-    assert.ok(errors.some((error) => error.startsWith("fly.toml [build] must build")));
+    assert.ok(errors.some((error) => error.startsWith("fly.toml [build] must contain only image")));
     assert.ok(errors.some((error) => error.includes("@propr/api version")));
     assert.ok(errors.some((error) => error.includes("Release tag")));
     assert.ok(errors.some((error) => error.includes("CHANGELOG.md")));
   });
 
-  it("requires the default Fly dashboard config to build the production app from source", () => {
+  it("requires the Fly dashboard config to pin the released app image", () => {
     const dockerfile = 'dockerfile = "docker/Dockerfile.app.prod"';
-    const error = "fly.toml [build] must build docker/Dockerfile.app.prod from source (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)";
+    const image = 'image = "docker.io/propr/app:1.2.3"';
+    const error = `fly.toml [build] must contain only ${image} (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)`;
     for (const flyLaunchToml of [
+      '[build]\n  image = "docker.io/propr/app:1.2.2"\n',
       '[build]\n  image = "propr/app:1.2.3"\n',
-      `[build]\n  ${dockerfile}\n  image = "propr/app:1.2.3"\n`,
-      '[build]\n  dockerfile = "Dockerfile"\n',
-      `[env]\n  ${dockerfile}\n`,
+      `[build]\n  ${dockerfile}\n  ${image}\n`,
+      `[build]\n  ${dockerfile}\n`,
+      `[env]\n  ${image}\n`,
       undefined,
     ]) {
       const input = validInput();
