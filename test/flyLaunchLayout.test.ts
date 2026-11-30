@@ -65,6 +65,9 @@ for (const path of configPaths) test(`${path} holds no secrets and no account-sp
     assert.doesNotMatch(toml, /fly\.dev/);
     assert.match(toml, /auto_start_machines = true/);
     assert.match(toml, /auto_stop_machines = "off"/);
+    assert.match(toml, /min_machines_running = 0/);
+    assert.match(toml, /\[\[restart\]\][^[]*policy = "on-failure"\n  retries = 10/);
+    assert.doesNotMatch(toml, /^\s*PROPR_IDLE_SHUTDOWN(?:_AFTER)?\s*=/m);
 });
 
 test('env at boot matches what propr deploy fly sets for the same app', () => {

@@ -107,7 +107,7 @@ test("app env: a plan with MCP serves it at the public origin under a stable ins
   for (const key of ["MCP_ENABLED", "MCP_PUBLIC_ORIGIN", "MCP_INSTANCE_ID", "MCP_ENCRYPTION_KEY"]) assert.equal(FLY_MANAGED_ENV_KEYS.has(key), false, key);
 });
 
-test("idle shutdown is opt-in: on-failure restart, proxy autostop off, autostart on", () => {
+test("idle shutdown uses on-failure restart, proxy autostop off, and autostart on", () => {
   const plan = basePlan({ idleShutdownAfter: "20m" });
   const config = buildMachineConfig(plan);
   assert.equal((config.restart as JsonObject).policy, "on-failure");

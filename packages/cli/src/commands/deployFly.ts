@@ -108,8 +108,8 @@ function positiveInt(value: string | undefined, name: string, fallback: number):
 
 /** Same bounds as PROPR_IDLE_SHUTDOWN_AFTER (#3770): 1m to 24h. */
 export function parseIdleShutdownAfter(value: boolean | string | undefined): string | undefined {
-  if (value === undefined || value === false) return undefined;
-  if (value === true) return FLY_DEFAULTS.idleShutdownAfter;
+  if (value === false) return undefined;
+  if (value === undefined || value === true) return FLY_DEFAULTS.idleShutdownAfter;
   const match = /^(\d+)([smh])$/.exec(value.trim());
   const seconds = match ? Number(match[1]) * { s: 1, m: 60, h: 3600 }[match[2] as "s" | "m" | "h"] : NaN;
   if (!match || seconds < 60 || seconds > 86_400) {
@@ -219,7 +219,7 @@ export function collectFlySecrets(
   const spritesToken = options.spritesToken ?? process.env.SPRITES_TOKEN;
   if (spritesToken) secrets.SPRITES_TOKEN = spritesToken;
   if (options.machineStopToken) {
-    if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token is only used with --idle-shutdown");
+    if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token cannot be used with --no-idle-shutdown");
     secrets[FLY_MACHINE_STOP_TOKEN_SECRET] = options.machineStopToken.trim();
   }
   if (options.agentFlyToken) secrets.PROPR_FLY_API_TOKEN = options.agentFlyToken;
@@ -515,7 +515,8 @@ export function createDeployCommand(): Command {
     .option("--no-relay", "Do not enroll a GitHub relay token")
     .option("--relay-url <url>", "Relay base URL (default: the hosted relay)")
     .option("--installation <id>", "GitHub App installation id for relay enrollment")
-    .option("--idle-shutdown [after]", "Sleep when idle to save Fly compute (1m to 24h, 15m if no duration is given)")
+    .option("--idle-shutdown [after]", `Sleep when idle to save Fly compute (1m to 24h, default: ${FLY_DEFAULTS.idleShutdownAfter})`)
+    .option("--no-idle-shutdown", "Keep the Machine running when idle")
     .option("--machine-stop-token <token>", "App-scoped Fly token for idle shutdown (created by flyctl by default, required for --backend api)")
     .option("--legacy-docker", "Run a Docker daemon in the Machine for Docker agents (default 2 GB, at least 1 GB; images on a persistent root filesystem)")
     .option("--rootfs-size <gb>", `With --legacy-docker: persistent root filesystem for Docker images, in GB (default: ${LEGACY_DOCKER_DEFAULT_ROOTFS_GB}, minimum ${LEGACY_DOCKER_MIN_ROOTFS_GB})`)
@@ -527,10 +528,9 @@ iad, plus $0.15/GB-month of volume). --legacy-docker adds a persistent root
 filesystem for Docker images (20 GB: $3.00/month while stopped) and keeps
 the 1 GB volume, so it fits the Fly Free plan's 5 GB volume cap. Agents run on Sprites by default.
 
-With --idle-shutdown, the Machine stops after 15 minutes without work by
-default. Opening the dashboard or receiving a direct GitHub webhook wakes
-it in about 10–20 seconds. Polling the dashboard keeps it awake.
-Idle shutdown is off unless you pass --idle-shutdown.
+By default the Machine stops after 15 minutes without work. Opening the
+dashboard or receiving a direct GitHub webhook wakes it in about 10–20 seconds.
+Polling the dashboard keeps it awake. Pass --no-idle-shutdown to keep it running.
 For GitHub events through ProPR Connect, see
 ${FLY_IDLE_SHUTDOWN_DOCS}
 

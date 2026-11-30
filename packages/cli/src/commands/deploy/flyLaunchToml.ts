@@ -30,15 +30,16 @@
  *   ~380 MB boot peak, ~280 MB idle, ~300 MB under HTTP load capped at 512 MB.
  *   The swap absorbs clone and indexing spikes instead of an OOM kill;
  *   `fly scale memory 1024` raises it. `propr deploy fly` keeps FLY_DEFAULTS.
- * - Restart on failure only. With idle shutdown off (the default) nothing
- *   exits 0 except a stop Fly asked for; with it on, the exit 0 after an idle
- *   stop leaves the Machine stopped for the Fly proxy to start again.
+ * - Restart on failure only. Idle shutdown is on by default in the wizard.
+ *   The exit 0 after an idle stop leaves the Machine stopped for the Fly
+ *   proxy to start again.
  */
 
 import { FLY_EXIT_STOPS_MACHINE_ENV, FLY_LAUNCH_ENV } from "@propr/shared";
 import {
   buildAppEnv,
   buildHttpService,
+  restartPolicy,
   FLY_API_PORT,
   FLY_DATA_PATH,
   FLY_DEFAULTS,
@@ -101,8 +102,8 @@ export function flyLaunchEnv(): Record<string, string> {
 const toml = (value: unknown): string => JSON.stringify(value);
 
 export function renderFlyLaunchToml(configPath: string): string {
-  const plan = flyLaunchPlan();
-  const service = buildHttpService({ ...plan, idleShutdownAfter: FLY_DEFAULTS.idleShutdownAfter });
+  const plan = { ...flyLaunchPlan(), idleShutdownAfter: FLY_DEFAULTS.idleShutdownAfter };
+  const service = buildHttpService(plan);
   const [check] = service.checks as JsonObject[];
   const env = flyLaunchEnv();
   const lines = [
@@ -139,8 +140,8 @@ export function renderFlyLaunchToml(configPath: string): string {
     "  force_https = true",
     "  # Fly proxy autostop is traffic-based and would stop the Machine during an",
     "  # agent run that has no HTTP traffic, so it stays off. ProPR's own idle",
-    "  # shutdown (off unless chosen in the setup wizard) exits instead, and any",
-    "  # request (UI, API, MCP, webhook) starts the stopped Machine again.",
+    "  # shutdown (on by default in the setup wizard) exits the Machine when idle.",
+    "  # Any request (UI, API, MCP, webhook) starts the stopped Machine again.",
     `  auto_stop_machines = ${toml(service.autostop)}`,
     `  auto_start_machines = ${toml(service.autostart)}`,
     `  min_machines_running = ${service.min_machines_running}`,
@@ -155,7 +156,7 @@ export function renderFlyLaunchToml(configPath: string): string {
     "",
     "[[restart]]",
     "  # Only an idle stop exits 0; leave the Machine stopped then, restart anything else.",
-    "  policy = \"on-failure\"",
+    `  policy = ${toml(restartPolicy(plan))}`,
     "  retries = 10",
     "",
     "[[vm]]",

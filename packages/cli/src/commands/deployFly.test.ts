@@ -55,12 +55,12 @@ test("dry run uses existing Fly secret names for device sign-in and app containe
   assert.deepEqual(requests, ["GET /v1/apps/my-propr", "GET /v1/apps/my-propr/secrets"]);
   const output = lines.join("\n");
   assert.match(output, /GitHub event intake: routing_websocket \(relay token\)/);
-  assert.match(output, /Secrets that would be set: GITHUB_EVENT_INTAKE_MODE, PROPR_ADMIN_USERS, PROPR_DEMO_MODE, PROPR_GH_DEVICE_CLIENT_ID$/m);
+  assert.match(output, /Secrets that would be set: GITHUB_EVENT_INTAKE_MODE, PROPR_ADMIN_USERS, PROPR_DEMO_MODE, PROPR_FLY_MACHINE_STOP_TOKEN, PROPR_GH_DEVICE_CLIENT_ID$/m);
   assert.doesNotMatch(output, /enrolls a GitHub relay token|For Sprites agent runs|could not be checked/);
   const machine = JSON.parse(readFileSync(join(options.out, "propr-machine.json"), "utf8"));
   const app = machine.containers.find((container: JsonObject) => container.name === "app");
   assert.deepEqual(app.secrets.map(({ name }: { name: string }) => name).sort(), [
-    ...names, "GITHUB_EVENT_INTAKE_MODE", "PROPR_ADMIN_USERS", "PROPR_DEMO_MODE", "PROPR_GH_DEVICE_CLIENT_ID",
+    ...names, "GITHUB_EVENT_INTAKE_MODE", "PROPR_ADMIN_USERS", "PROPR_DEMO_MODE", FLY_MACHINE_STOP_TOKEN_SECRET, "PROPR_GH_DEVICE_CLIENT_ID",
   ].sort());
   const redis = machine.containers.find((container: JsonObject) => container.name === "redis");
   assert.equal(redis.secrets, undefined);
@@ -126,7 +126,7 @@ test("dry run refuses device sign-in when an operator relay URL and own App are 
   assert.throws(() => readFileSync(join(dir, "propr-machine.json")), { code: "ENOENT" });
 });
 
-test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents, always on", () => {
+test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents, 15m idle shutdown", () => {
   const plan = resolveFlyDeployPlan({ app: "my-propr" }, IMAGES);
   assert.equal(plan.org, "personal");
   assert.equal(plan.region, "iad");
@@ -137,7 +137,7 @@ test("defaults: 1 GB shared-cpu-1x, 1 GB volume, manifest images, Sprites agents
   assert.equal(plan.images.app, "propr/app:0.9.3");
   assert.equal(plan.images.redis, "redis:7-alpine");
   assert.equal(plan.agentRuntime, "sprites");
-  assert.equal(plan.idleShutdownAfter, undefined);
+  assert.equal(plan.idleShutdownAfter, "15m");
   assert.equal(plan.legacyDocker, false);
 });
 
@@ -158,12 +158,13 @@ test("legacy Docker forces the docker runtime, a persistent rootfs for images, a
   assert.throws(() => resolveFlyDeployPlan({ app: "a1", legacyDocker: true, agentRuntime: "sprites" }, IMAGES), /Docker runtime/);
 });
 
-test("prepares both remote runtimes and defaults to Sprites with idle shutdown off", () => {
+test("prepares both remote runtimes and defaults to Sprites with idle shutdown on", () => {
   const env = { PROPR_ADMIN_USERS: "owner", PROPR_DEMO_MODE: "true" };
   for (const agentRuntime of [undefined, "sprites", "fly-machines"]) {
     const { plan } = prepareFlyDeploy({ app: "my-propr", agentRuntime }, IMAGES, env, undefined);
     assert.equal(plan.agentRuntime, agentRuntime ?? "sprites");
-    assert.equal(plan.idleShutdownAfter, undefined);
+    assert.equal(plan.idleShutdownAfter, "15m");
+    assert.equal(buildAppEnv(plan).PROPR_IDLE_SHUTDOWN, "on");
     assert.equal(buildAppEnv(plan).PROPR_INSTANCE_ID, plan.app);
     assert.equal(buildAppEnv(plan).PROPR_MANAGED_CREDENTIALS_DIR, "/usr/src/app/data/agent-credentials");
   }
@@ -210,31 +211,37 @@ test("idle shutdown is accepted now that the app image stops the whole Machine w
   const prepared = prepareFlyDeploy(parsed, IMAGES, oauth, "gh");
   assert.equal(prepared.secrets[FLY_MACHINE_STOP_TOKEN_SECRET], "FlyV1 fm2_given");
   // A stop token without idle shutdown is a mistake, not silently uploaded.
-  assert.throws(() => prepareFlyDeploy({ app: "my-propr", legacyDocker: true, machineStopToken: "t" }, IMAGES, oauth, "gh"), /only used with --idle-shutdown/);
+  assert.throws(() => prepareFlyDeploy({ app: "my-propr", legacyDocker: true, idleShutdown: false, machineStopToken: "t" }, IMAGES, oauth, "gh"), /cannot be used with --no-idle-shutdown/);
   // A stack .env never supplies it: a token for another app would make every idle stop fail.
   assert.equal(FLY_MACHINE_STOP_TOKEN_SECRET in prepareFlyDeploy({ app: "my-propr", legacyDocker: true, idleShutdown: true }, IMAGES, { ...oauth, [FLY_MACHINE_STOP_TOKEN_SECRET]: "other" }, "gh").secrets, false);
   // A malformed duration still names the accepted range.
   assert.throws(() => prepareFlyDeploy({ app: "my-propr", legacyDocker: true, idleShutdown: "soon" }, IMAGES, oauth, "gh"), /1m to 24h/);
 
-  // Without the flag the Machine is always on in both generated forms: restart always, never scaled to zero, no idle env.
-  for (const idleShutdown of [undefined, false]) {
-    const { plan } = prepareFlyDeploy({ app: "my-propr", legacyDocker: true, idleShutdown }, IMAGES, oauth, "gh");
-    assert.equal(plan.idleShutdownAfter, undefined);
+  for (const { flags, after } of [
+    { flags: [], after: "15m" },
+    { flags: ["--no-idle-shutdown"], after: undefined },
+    { flags: ["--idle-shutdown", "2h"], after: "2h" },
+  ]) {
+    const command = createDeployCommand().commands.find((c) => c.name() === "fly")!;
+    command.parseOptions(["--app", "my-propr", "--legacy-docker", "--dry-run", ...flags]);
+    const { plan } = prepareFlyDeploy(command.opts<DeployFlyOptions>(), IMAGES, oauth, "gh");
+    const disabled = after === undefined;
+    assert.equal(plan.idleShutdownAfter, after);
     const config = buildMachineConfig(plan);
-    assert.deepEqual(config.restart, { policy: "always" });
-    assert.equal((config.services as JsonObject[])[0].min_machines_running, 1);
-    assert.equal(buildAppEnv(plan).PROPR_IDLE_SHUTDOWN, undefined);
-    assert.equal(buildAppEnv(plan).PROPR_IDLE_SHUTDOWN_AFTER, undefined);
+    assert.deepEqual(config.restart, disabled ? { policy: "always" } : { policy: "on-failure", max_retries: 10 });
+    assert.equal((config.services as JsonObject[])[0].min_machines_running, disabled ? 1 : 0);
+    assert.equal(buildAppEnv(plan).PROPR_IDLE_SHUTDOWN, disabled ? undefined : "on");
+    assert.equal(buildAppEnv(plan).PROPR_IDLE_SHUTDOWN_AFTER, plan.idleShutdownAfter);
+    if (disabled) assert.doesNotMatch(renderFlyMachineConfigJson(plan), /PROPR_IDLE_SHUTDOWN/);
     const toml = renderFlyToml(plan);
-    assert.match(toml, /policy = "always"/);
-    assert.match(toml, /min_machines_running = 1/);
-    assert.doesNotMatch(toml, /idle|decides when to stop/i);
-    assert.doesNotMatch(renderFlyMachineConfigJson(plan), /PROPR_IDLE_SHUTDOWN/);
+    assert.match(toml, disabled ? /policy = "always"/ : /policy = "on-failure"/);
+    assert.match(toml, disabled ? /min_machines_running = 1/ : /min_machines_running = 0/);
   }
 });
 
-test("idle shutdown is off unless given; bare flag means 15m", () => {
-  assert.equal(parseIdleShutdownAfter(undefined), undefined);
+test("idle shutdown defaults to 15m unless disabled", () => {
+  assert.equal(parseIdleShutdownAfter(undefined), "15m");
+  assert.equal(parseIdleShutdownAfter(false), undefined);
   assert.equal(parseIdleShutdownAfter(true), "15m");
   assert.equal(parseIdleShutdownAfter("2h"), "2h");
   assert.throws(() => parseIdleShutdownAfter("30s"), /1m to 24h/);
@@ -311,7 +318,7 @@ test("command registers `deploy fly` with tri-state relay and env-file flags", (
   const fly = deploy.commands.find((c) => c.name() === "fly");
   assert.ok(fly);
   const flags = fly.options.map((o) => o.long);
-  for (const flag of ["--app", "--org", "--token", "--idle-shutdown", "--legacy-docker", "--rootfs-size", "--relay", "--no-relay", "--env-file", "--no-env-file", "--dry-run"]) {
+  for (const flag of ["--app", "--org", "--token", "--idle-shutdown", "--no-idle-shutdown", "--legacy-docker", "--rootfs-size", "--relay", "--no-relay", "--env-file", "--no-env-file", "--dry-run"]) {
     assert.ok(flags.includes(flag), `has ${flag}`);
   }
   assert.match(fly.helpInformation(), /Sleep when idle to save Fly compute/);

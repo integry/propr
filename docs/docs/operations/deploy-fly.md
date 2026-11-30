@@ -112,9 +112,9 @@ This adds the `cloudflared` container, which reads `TUNNEL_TOKEN` so the token s
 
 ## Idle shutdown
 
-By default the Machine runs continuously. The restart policy is `always`, Fly proxy autostop is off (it is traffic-based and would stop the Machine during an agent run with no HTTP traffic), and `min_machines_running = 1`.
+[Idle shutdown](./idle-shutdown.md) defaults to 15 minutes. Use `--idle-shutdown [after]` to set a duration from 1m to 24h. The CLI sets `PROPR_IDLE_SHUTDOWN=on`, the restart policy `on-failure`, `min_machines_running = 0` and proxy autostart, and prints the `/wake` URL. When the instance has been idle for that long, the app stops the **whole Machine** through the Machines API. An app exit alone would not stop it: Redis and any other container of the Machine would keep it `started`, unreachable and billed. A request to the UI, API, MCP or webhook URL, or the Connect wake ping, starts the stopped Machine again. A live test woke a stopped Machine to a 200 in about 11 seconds.
 
-`--idle-shutdown [after]` (1m to 24h, default `15m`) turns on [idle shutdown](./idle-shutdown.md). It sets `PROPR_IDLE_SHUTDOWN=on`, the restart policy `on-failure`, `min_machines_running = 0` and proxy autostart, and prints the `/wake` URL. When the instance has been idle for that long, the app stops the **whole Machine** through the Machines API. An app exit alone would not stop it: Redis and any other container of the Machine would keep it `started`, unreachable and billed. A request to the UI, API, MCP or webhook URL, or the Connect wake ping, starts the stopped Machine again. A live test woke a stopped Machine to a 200 in about 11 seconds.
+Use `--no-idle-shutdown` to keep the Machine running. This sets the restart policy to `always` and `min_machines_running = 1`. Fly proxy autostop stays off in both modes because it is traffic-based and could stop the Machine during an agent run with no HTTP traffic.
 
 The Machine stops itself with an app-scoped deploy token, stored as the `PROPR_FLY_MACHINE_STOP_TOKEN` secret and never copied from the stack `.env`:
 
@@ -178,7 +178,7 @@ Fly rejects volumes over 5 GB on the Free plan (`Volumes larger than 5GB aren't 
 | Machine | shared-cpu-1x, 1 GB (the default) |
 | Volume | 1 GB (the default); anything up to 5 GB |
 | Agents | Sprites via the [Fly deployment tutorial](../tutorials/setup-fly.md#deploy-the-machine) |
-| Idle shutdown | opt-in with `--idle-shutdown` (see [Idle shutdown](#idle-shutdown)) |
+| Idle shutdown | on after 15 minutes (see [Idle shutdown](#idle-shutdown)) |
 | Docker agents | `--legacy-docker` with a volume up to 5 GB (1 GB by default; it also holds clones and worktrees). Docker images go on the persistent root filesystem (`--rootfs-size`, 20 GB or more, see [sizing](#legacy-mode-docker-in-the-machine)), which the volume cap does not limit. A 20 GB persistent root filesystem with `dockerd` on overlay2 ran on a Free-plan shared-cpu-1x, 1 GB Machine (`--memory 1024`; the legacy default is 2048 MB); 512 MB was not enough. |
 
 The command checks the cap before it creates anything: with a `--volume-size` over 5 GB on a Free-plan org, it stops and suggests the default.
@@ -199,8 +199,9 @@ The command checks the cap before it creates anything: with a `--volume-size` ov
 | `--github-app-key <path>` | `HOST_GH_PRIVATE_KEY` | Own GitHub App private key |
 | `--relay`, `--no-relay`, `--relay-url`, `--installation` | auto | GitHub relay enrollment |
 | `--tunnel-token`, `--tunnel-url`, `--instance-id` | — | ProPR Connect hosted UI tunnel |
-| `--idle-shutdown [after]` | off | Stop the whole Machine after it has been idle this long (`1m` to `24h`, `15m` when bare), see [Idle shutdown](#idle-shutdown) |
-| `--machine-stop-token <token>` | created with flyctl | App-scoped token the Machine stops itself with; required with `--backend api` |
+| `--idle-shutdown [after]` | `15m` | Stop the whole Machine after it has been idle this long (`1m` to `24h`), see [Idle shutdown](#idle-shutdown) |
+| `--no-idle-shutdown` | — | Keep the Machine running when idle |
+| `--machine-stop-token <token>` | created with flyctl | App-scoped stop token. Required with `--backend api` when idle shutdown is enabled and the app has no stop token. |
 | `--legacy-docker` | off | Docker daemon in the Machine |
 | `--rootfs-size <gb>` | `20` | With `--legacy-docker`: persistent root filesystem for Docker images (at least 10; use 20 or more, because 10 leaves less than the 12 GiB agent image build reserve) |
 | `--token <token>`, `--backend auto\|flyctl\|api` | `auto` | How to reach Fly |

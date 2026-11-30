@@ -393,7 +393,7 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const finishPage = await (await h.request('/setup', { cookie })).text();
     assert.match(finishPage, /Agent runtime: <strong>Sprites/);
     assert.match(finishPage, /name="repository" value="octo\/repo">/);
-    assert.match(finishPage, /name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint"> Sleep when idle to save Fly compute/);
+    assert.match(finishPage, /name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint" checked> Sleep when idle to save Fly compute/);
     assert.match(finishPage, /Your settings are kept when ProPR sleeps or restarts/);
     assert.match(finishPage, /After 15 minutes without work, the Machine stops and uses less of your Fly allowance/);
     assert.match(finishPage, /A GitHub event or opening the dashboard wakes it in about 10–20 seconds/);
@@ -401,8 +401,8 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.match(finishPage, /A browser tab polling the dashboard keeps it awake/);
     assert.ok(!finishPage.includes('good-sprites'), 'tokens are never echoed');
 
-    // 6. Finish: idle shutdown stays off unless chosen; the wizard completes and closes.
-    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    // 6. Finish with the default idle shutdown setting; the wizard completes and closes.
+    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(done.status, 200);
     const final = await h.completed;
     assert.ok(final.completedAt);
@@ -420,7 +420,8 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(config.env.PROPR_AGENT_RUNTIME, 'sprites');
     assert.equal(config.env.SPRITES_TOKEN, 'good-sprites');
     assert.equal(config.env.PROPR_FLY_API_TOKEN, undefined, 'the earlier runtime choice is cleared');
-    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, 'on');
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN_AFTER, '15m');
     assert.equal(statSync(h.store.path('config.json')).mode & 0o777, 0o600);
 
     const logged = h.logs.join('\n');
@@ -619,6 +620,7 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
 
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
+    assert.equal(load(finish)('input[name="idleShutdown"]').is(':checked'), true);
     assert.match(finish, /ProPR Connect holds GitHub events and delivers them when the Machine wakes/);
     assert.match(finish, /The free Connect tier keeps the newest 25 events for up to an hour/);
     assert.doesNotMatch(finish, /\/wake\b|wake hint|acknowledge/);
@@ -686,7 +688,9 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
 
     const invalid = await h.request('/setup/finish', { method: 'POST', cookie, form: { repository: 'someone/else' } });
     assert.equal(invalid.status, 400);
-    assert.match(await invalid.text(), /Choose repositories from this GitHub App installation/);
+    const invalidPage = await invalid.text();
+    assert.match(invalidPage, /Choose repositories from this GitHub App installation/);
+    assert.equal(load(invalidPage)('input[name="idleShutdown"]').is(':checked'), false);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
 
     const selected = repository ? [repository] : [];
@@ -1026,7 +1030,9 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
 
     const refusedFinish = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(refusedFinish.status, 400);
-    assert.match(await refusedFinish.text(), /could not register this instance&#39;s wake URL/);
+    const refusedPage = await refusedFinish.text();
+    assert.match(refusedPage, /could not register this instance&#39;s wake URL/);
+    assert.equal(load(refusedPage)('input[name="idleShutdown"]').is(':checked'), true);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
     assert.ok(await isPending(h.completed));
 
@@ -1034,6 +1040,7 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
     assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: {} })).status, 200);
     const final = await h.completed;
     assert.equal(final.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(final.env.PROPR_IDLE_SHUTDOWN_AFTER, undefined);
     assert.equal(final.connect?.wakeTarget, undefined);
     assert.equal(relay.auth.filter(entry => entry.startsWith('wake ')).length, 1, 'only the failed attempt');
 });

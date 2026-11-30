@@ -221,7 +221,7 @@ function repositoryPicker(repositories: string[], selected: ReadonlySet<string>)
 export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?: string, options: {
     path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean;
 } = {}): string {
-    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
+    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle = true } = options;
     const check = checked?.split(' · ') ?? [];
     return renderPage(instance, {
         title: 'Start ProPR',
