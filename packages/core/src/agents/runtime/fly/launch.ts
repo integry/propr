@@ -3,13 +3,14 @@ import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensi
 import path from 'node:path';
 import { credentialEnvNames, redactableSecrets, storeFileSecrets } from '../remoteRunSecrets.js';
 import { randomUUID } from 'node:crypto';
-import { CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
-import { WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_RESULT_DIR,
+import { claudeConfigSeedScript, CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
+import { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_RESULT_DIR,
     WORKSPACE_TRANSPORT_ENVIRONMENT as E, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
 import { CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside, type CredentialStoreBundle, type CredentialStoreRequest, type ReturnedCredentialFile } from '../../credentials/broker.js';
 import { credentialRunRoot } from '../../credentials/hostCredentialStaging.js';
 import type { AgentRunOptions } from '../dockerRuntime.js';
 import type { AgentRunMount, AgentRunSpec } from '../types.js';
+import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
 import type { FlyConfig } from './config.js';
 import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, wrapper } from './wrapper.js';
@@ -40,13 +41,19 @@ function validateLaunch(spec: AgentRunSpec, options: AgentRunOptions) {
         spec.security.securityOpts.some(opt => !['no-new-privileges', 'seccomp=unconfined', 'apparmor=unconfined'].includes(opt))) {
         throw new Error('Fly Machines cannot provide the requested mount or security restrictions');
     }
-    if (spec.workspace.mode !== 'clone' || spec.workspace.readOnly || containerPath !== '/home/node/workspace'
-        || clone?.script !== WORKSPACE_TRANSPORT_SCRIPT || clone.resultDir !== WORKSPACE_TRANSPORT_RESULT_DIR)
+    const scratch = spec.workspace.mode === 'none' && spec.workspace.kind === 'scratch';
+    if (scratch) {
+        if (containerPath !== AGENT_WORKSPACE_PATH || spec.workdir !== AGENT_WORKSPACE_PATH || spec.repoSetup) {
+            throw new Error('Fly Machines requires a prepared scratch workspace');
+        }
+    } else if (spec.workspace.mode !== 'clone' || spec.workspace.readOnly || containerPath !== AGENT_WORKSPACE_PATH
+        || clone?.script !== WORKSPACE_TRANSPORT_SCRIPT || clone.resultDir !== WORKSPACE_TRANSPORT_RESULT_DIR) {
         throw new Error('Fly Machines requires a prepared writable clone workspace');
+    }
     const provider = spec.profile.agentType;
     const refusal = unsupportedFlyAgentType(provider);
     if (refusal || !isRemoteAgentType(provider)) throw new Error(refusal);
-    return { clone, containerPath, provider } as const;
+    return { clone: scratch ? undefined : clone, containerPath, provider } as const;
 }
 
 type AddFile = (target: string, content: string | Buffer, mode?: number) => void;
@@ -144,6 +151,12 @@ function assertMachineConfigSize(bytes: number, extension: FlyExtensionLaunch | 
         + 'Remove large skill bundles or package MCP servers from the run, or run it on the sprites or docker runtime.');
 }
 
+function buildScratchCommand(provider: RemoteAgentType): string[] {
+    // The clone's setup wrapper normally seeds Claude's private config before dropping to node.
+    const script = provider === 'claude' ? claudeConfigSeedScript() + '\n' + SCRATCH_WORKSPACE_SCRIPT : SCRATCH_WORKSPACE_SCRIPT;
+    return ['/bin/bash', '-c', script, 'propr-scratch', AGENT_WORKSPACE_PATH, ...helper, 'agent'];
+}
+
 export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, config: FlyConfig, extension?: FlyExtensionLaunch) {
     const { clone, containerPath, provider } = validateLaunch(spec, options);
     const files: MachineLaunch['config']['files'] = [];
@@ -176,9 +189,11 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
         PROPR_REPO_SETUP_STRICT: env.get('PROPR_REPO_SETUP_STRICT') === '1' ? '1' : '0',
         PROPR_CLAUDE_JSON_SEED: provider === 'claude' ? SEED : '',
         PROPR_EXECUTION_TIMEOUT_MS: String(options.timeout ?? 300_000),
-        [E.path]: containerPath, [E.remote]: clone.remote, [E.branch]: clone.branch, [E.baseRef]: clone.baseRef,
-        [E.baseCommit]: clone.baseCommit, [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: RUN + '/workspace',
-        [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken };
+        ...(clone && {
+            [E.path]: containerPath, [E.remote]: clone.remote, [E.branch]: clone.branch, [E.baseRef]: clone.baseRef,
+            [E.baseCommit]: clone.baseCommit, [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: RUN + '/workspace',
+            [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken,
+        }) };
     const setup = spec.repoSetup;
     add(AGENT, JSON.stringify({ env: environment, argv: providerArgv(spec, provider) }));
     add(WRAPPER, wrapper, 0o644);
@@ -187,7 +202,9 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     // resolved environment on its node side while keeping workflow reports trusted.
     const hookBin = '/opt/propr/fly-hook';
     if (setup) add(hookBin + '/su-exec', '#!/bin/sh\nshift\nexec /usr/local/bin/su-exec node /usr/bin/python3 -I ' + WRAPPER + ' hook "$@"\n', 0o755);
-    const command = ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])];
+    const command = clone
+        ? ['/bin/bash', '-c', clone.script, ...(setup ? [`export PATH=${hookBin}:$PATH\n${setup.script}`, shim, ...spec.args] : [WORKSPACE_DIRECT_AGENT_LAUNCH, ...helper, 'agent'])]
+        : buildScratchCommand(provider);
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
     add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');

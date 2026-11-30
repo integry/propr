@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- marker, reservation and recovery logic share the inventory's Redis transactions */
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createInstanceId } from '../../../idle/idleParticipants.js';
@@ -12,6 +13,7 @@ import { logSpriteLeaseExpiry, readSpriteLeaseHolder, spriteLeaseExpiredError, S
 type Provider = Pick<SpritesClient, 'listAllSprites' | 'getSprite' | 'deleteSprite'>;
 export type SpritePoolRedis = Pick<Redis, 'eval' | 'set' | 'get' | 'hsetnx' | 'hget' | 'hset' | 'hgetall'>;
 type Phase = 'idle' | 'inUse' | 'provisioning';
+type SpriteCreateFence = { retryAt: number };
 // Longer than the SDK's two-minute create request. A crash during create must
 // not immediately turn a transient 404 into another worker's free slot.
 const leaseMs = 3 * 60_000;
@@ -24,43 +26,48 @@ const dispatchMs = localLeaseMs - createRequestMs;
 const recoverySeconds = Math.ceil(localLeaseMs / 1000) + 1;
 const redisSeconds = "tonumber(redis.call('TIME')[1])";
 const sizeMatches = "tonumber(redis.call('HGET', meta, 'size')) == redis.call('HLEN', runners)";
-const beginSnapshot = `
-local meta, runners = KEYS[1], KEYS[2]
-local marker = redis.call('GET', KEYS[3])
-if marker and marker ~= ARGV[3] then return redis.error_reply('Conflicting Sprite marker') end
-redis.call('SETNX', KEYS[3], ARGV[3])
+const restoreMarker = `local marker = redis.call('GET', deployment)
+if marker and marker ~= expectedMarker then return redis.error_reply('Conflicting Sprite marker') end
+if not marker then redis.call('SETNX', deployment, expectedMarker) end`;
+const beginSnapshot = `local meta, runners, deployment = KEYS[1], KEYS[2], KEYS[3]
+local expectedMarker = ARGV[3]
+${restoreMarker}
 local generation = redis.call('HGET', meta, 'generation')
 if generation and (redis.call('HEXISTS', meta, 'firstInstall') == 1 or ${sizeMatches}) then return {generation, ${redisSeconds}} end
 local now = ${redisSeconds}
 local untilTime = tonumber(redis.call('HGET', meta, 'recoverAfter'))
 if not untilTime or not generation then
-    redis.call('HSET', meta, 'generation', ARGV[1], 'recoverAfter', now + tonumber(ARGV[2]))
+    untilTime = now + tonumber(ARGV[2])
+    redis.call('HSET', meta, 'generation', ARGV[1], 'recoverAfter', untilTime)
     redis.call('HDEL', meta, 'size')
-    return false
 end
-if now < untilTime then return false end
+if now < untilTime then return untilTime end
 return {generation, now}`;
-const publish = `
-local meta, runners = KEYS[1], KEYS[2]
+// A busy healthy pool can still inspect individual machines under their leases.
+// Publishing preserves legacy phases and uses the create fields to recover
+// outstanding reservations even if the runners hash alone was evicted.
+const publish = `local meta, runners = KEYS[1], KEYS[2]
+local fence = tonumber(redis.call('HGET', meta, 'recoverAfter'))
 if redis.call('HGET', meta, 'generation') ~= ARGV[1] then
-    -- A busy healthy pool can still inspect individual machines under their leases.
     if ${sizeMatches} then return -1 end
+    if fence and fence > ${redisSeconds} then return fence end
     return 0
 end
 if redis.call('HDEL', meta, 'firstInstall') == 1 then
     if ARGV[4] == '1' then
-        redis.call('HSET', meta, 'recoverAfter', ${redisSeconds} + ${recoverySeconds})
-        return 0
+        local retryAt = ${redisSeconds} + ${recoverySeconds}
+        redis.call('HSET', meta, 'recoverAfter', retryAt)
+        return retryAt
     end
 else
-    local fence = tonumber(redis.call('HGET', meta, 'recoverAfter'))
     if fence then
-        if tonumber(ARGV[2]) < fence then return 0 end
+        if tonumber(ARGV[2]) < fence then
+            if fence > ${redisSeconds} then return fence end
+            return 0
+        end
     elseif not (${sizeMatches}) then return 0 end
 end
 for i = 5, #ARGV do redis.call('HSETNX', runners, ARGV[i], 'orphan') end
--- Preserve legacy phases. The create fields index outstanding reservations
--- even if the runners hash alone was evicted.
 for _, field in ipairs(redis.call('HKEYS', meta)) do
     if string.sub(field, 1, 6) == 'propr-' then
         redis.call('HSET', runners, field, redis.call('HGET', meta, field))
@@ -75,8 +82,9 @@ redis.call('HSETNX', meta, 'orphansDeleted', '0')
 redis.call('HSETNX', meta, 'cap', ARGV[3])
 return 1`;
 
-const reserve = `
-local meta, runners, lease, waiting = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+const reserve = `local meta, runners, lease, waiting, deployment = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local expectedMarker = ARGV[4]
+${restoreMarker}
 local size = tonumber(redis.call('HGET', meta, 'size'))
 local cap = tonumber(redis.call('HGET', meta, 'cap'))
 if not size or not cap then return -1 end
@@ -87,7 +95,7 @@ if redis.call('GET', lease) == ARGV[2] then
     redis.call('HSET', runners, ARGV[1], 'provisioning')
     return 1
 end
-local speculative = ARGV[4] == '1'
+local speculative = ARGV[5] == '1'
 if speculative and redis.call('EXISTS', waiting) == 1 then return 0 end
 if size >= cap then
     if not speculative then redis.call('SET', waiting, ARGV[2], 'PX', 10000) end
@@ -105,8 +113,7 @@ const removeRunner = `if redis.call('HDEL', KEYS[1], ARGV[1]) == 1 then
         if redis.call('HEXISTS', KEYS[3], 'size') == 1 then redis.call('HINCRBY', KEYS[3], 'size', -1) end
     end
     redis.call('HDEL', KEYS[3], 'create:' .. ARGV[1])`;
-const missing = `
-local phase = redis.call('HGET', KEYS[1], ARGV[1])
+const missing = `local phase = redis.call('HGET', KEYS[1], ARGV[1])
 if phase == 'idle' or phase == 'inUse' then
     ${removeRunner}
     redis.call('DEL', KEYS[2])
@@ -114,8 +121,7 @@ end
 return 1`;
 
 // Every mutation after reservation is fenced, including a cleaner's final acknowledgement.
-const update = `
-if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+const update = `if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
 local action = ARGV[4]
 if action == 'gone' or action == 'deleted' then
     ${removeRunner}
@@ -144,29 +150,43 @@ export function spriteGone(error: unknown) {
     return (error as { statusCode?: number })?.statusCode === 404;
 }
 
-async function deploymentMarker(redis: SpritePoolRedis, env: NodeJS.ProcessEnv, key: string) {
+function isDeploymentMarker(value: unknown): value is string {
+    return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+}
+
+async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env: NodeJS.ProcessEnv, key: string) {
     const digest = createHash('sha256').update(key).digest('hex').slice(0, 16);
-    const dir = env.DATA_DIR || path.join(process.cwd(), 'data');
-    const file = path.join(dir, 'sprites-deployment-' + digest);
+    const file = path.join(env.DATA_DIR || path.join(process.cwd(), 'data'), 'sprites-deployment-' + digest);
     // A delayed opener may initialize only the generation it observed before reading the file.
     await redis.hsetnx(key, 'generation', randomUUID());
     const observed = await redis.hget(key, 'generation');
     let saved: string | undefined;
     try { saved = readFileSync(file, 'utf8').trim(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const candidate = saved ?? (env.PROPR_INSTANCE_ID?.trim() ? digest : randomUUID().replaceAll('-', '').slice(0, 16));
-    if (!/^[0-9a-f]{16}$/.test(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     const markerKey = key + ':deployment';
-    const marker = await redis.eval(`
-        if redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
+    const existing = saved ?? (env.PROPR_INSTANCE_ID?.trim() ? digest : await redis.get(markerKey));
+    const randomInstall = existing === null;
+    const candidate = existing ?? randomUUID().replaceAll('-', '').slice(0, 16);
+    if (!isDeploymentMarker(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
+    // A worker without a durable marker must not claim an organization with an
+    // unrecognized deployment. A concurrent heartbeat may still restore its marker.
+    const unknownPrefixes = randomInstall ? (await provider.listAllSprites('propr-'))
+        .flatMap(sprite => sprite.name.match(/^propr-[0-9a-f]{16}-/) ?? []) : [];
+    const hasUnknownSprites = unknownPrefixes.length > 0;
+    // A stable marker may have in-flight creates even when the provider listing is empty.
+    const marker = await redis.eval(`if ARGV[3] == '0' and redis.call('SET', KEYS[2], ARGV[1], 'NX') and ARGV[2] == redis.call('HGET', KEYS[1], 'generation')
             and redis.call('HLEN', KEYS[1]) == 1 then
             redis.call('HSET', KEYS[1], 'firstInstall', 1)
         end
-        return redis.call('GET', KEYS[2])
-    `, 2, key, markerKey, candidate, saved ? '' : observed ?? '');
-    if (typeof marker !== 'string' || !/^[0-9a-f]{16}$/.test(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
-    if (saved) return saved;
-    if (createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
+        return redis.call('GET', KEYS[2])`, 2, key, markerKey, candidate, randomInstall ? observed ?? '' : '', hasUnknownSprites ? '1' : '0');
+    if (!marker && hasUnknownSprites) {
+        const examples = [...new Set(unknownPrefixes)].slice(0, 3).join(', ');
+        throw new Error('Cannot initialize a Sprite deployment marker. '
+            + `Found Sprites with an unknown deployment marker in this organization (${unknownPrefixes.length} total, example prefixes ${examples}). `
+            + 'Set a distinct PROPR_INSTANCE_ID for this installation, or delete those Sprites with sprite destroy <name> if they are orphans from a removed installation.');
+    }
+    if (!isDeploymentMarker(marker) || (saved && saved !== marker)) throw new Error('Invalid or conflicting Sprite deployment marker');
+    if (!saved && createInstanceId(file, marker, 0o600) !== marker) throw new Error('Could not persist Sprite deployment marker');
     return marker;
 }
 
@@ -207,7 +227,7 @@ export class SpriteInventory {
         try {
             // Stable across worker restarts and token rotation, unique even for two installs in one Fly org.
             const key = spritePoolKey(env.PROPR_INSTANCE_ID);
-            const marker = await deploymentMarker(redis, env, key);
+            const marker = await deploymentMarker(redis, provider, env, key);
             const config = { key, cap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
             await redis.hset(key, 'cap', cap);
@@ -229,6 +249,7 @@ export class SpriteInventory {
             }, ms).unref());
         };
         every(5000, async () => {
+            await this.redis.set(this.config.key + ':deployment', this.config.marker, 'NX');
             await Promise.all([...this.owned.keys()].map(name => this.change(name, 'renew')));
         });
         every(5000, async () => {
@@ -255,23 +276,26 @@ export class SpriteInventory {
     private get runners() { return this.config.key + ':runners'; }
 
     private admission(name: string, speculative: boolean) {
-        return this.redis.eval(reserve, 4, this.config.key, this.runners, this.lease(name), this.config.key + ':waiting',
-            name, this.owner, leaseMs, speculative ? '1' : '0');
+        const { key, marker } = this.config;
+        return this.redis.eval(reserve, 5, key, this.runners, this.lease(name), key + ':waiting', key + ':deployment',
+            name, this.owner, leaseMs, marker, speculative ? '1' : '0');
     }
 
     private async snapshot() {
         const { key, cap, marker } = this.config;
         const start = await this.redis.eval(beginSnapshot, 3, key, this.runners, key + ':deployment', randomUUID(), recoverySeconds, marker);
+        if (typeof start === 'number') return { retryAt: start * 1000 };
         if (!Array.isArray(start)) return;
         const [generation, listedAt] = start as [string, number];
         const listed = await this.provider.listAllSprites(this.prefix);
         const present = new Set(listed.map(sprite => sprite.name).filter(name => this.matches(name)));
         const hasPrefix = listed.some(sprite => sprite.name.startsWith(this.prefix));
         const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, ...present);
-        if (result !== 0) return { listedAt, present };
+        if (result === 1 || result === -1) return { listedAt, present };
+        if (typeof result === 'number' && result > 1) return { retryAt: result * 1000 };
     }
 
-    async reserve(name: string, speculative = false) {
+    async reserve(name: string, speculative = false): Promise<boolean | SpriteCreateFence> {
         try {
             return await withRetry(async () => {
                 let sent = performance.now();
@@ -279,6 +303,7 @@ export class SpriteInventory {
                 if (result === -1) {
                     const snapshot = await this.snapshot();
                     if (!snapshot) return false;
+                    if (snapshot.retryAt !== undefined) return snapshot;
                     sent = performance.now();
                     result = await this.admission(name, speculative);
                 }
@@ -399,7 +424,7 @@ export class SpriteInventory {
 
     private async reconcile() {
         const listing = await withRetry(() => this.snapshot(), retryOptions, 'list Sprite inventory');
-        if (!listing) return;
+        if (!listing?.present) return;
         const tracked = await this.redis.hgetall(this.runners);
         // Confirm absent slots first. A paginated listing can miss a concurrently created machine.
         for (const [name, phase] of Object.entries(tracked)) {
@@ -421,11 +446,9 @@ export class SpriteInventory {
     private async inspect(name: string, absentAt?: number) {
         const cleaner = randomUUID();
         // Only a listing begun after the outstanding create window can establish absence.
-        if (!await this.redis.eval(`
-            local untilTime = redis.call('HGET', KEYS[1], 'create:' .. ARGV[1])
+        if (!await this.redis.eval(`local untilTime = redis.call('HGET', KEYS[1], 'create:' .. ARGV[1])
             if ARGV[4] ~= '' and untilTime and tonumber(untilTime) > tonumber(ARGV[4]) then return false end
-            return redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3], 'NX')
-        `, 2, this.config.key, this.lease(name), name, cleaner, leaseMs, absentAt ?? '')) return;
+            return redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3], 'NX')`, 2, this.config.key, this.lease(name), name, cleaner, leaseMs, absentAt ?? '')) return;
         try {
             let sprite;
             try {

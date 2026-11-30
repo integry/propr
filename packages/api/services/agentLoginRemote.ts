@@ -121,6 +121,7 @@ export interface RemoteLoginSessionHooks {
   backend: RemoteLoginBackend;
   signal: AbortSignal;
   output(chunk: string): void;
+  processOutput(chunk: string): void;
   /** Whether the session already ended (cancelled, timed out). */
   terminal(): boolean;
   attach(process: RemoteLoginProcess): void;
@@ -165,8 +166,8 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
     return;
   }
   hooks.attach(remote);
-  remote.onOutput(chunk => hooks.output(chunk));
   hooks.output(`Connected to ${remote.location}.\n`);
+  remote.onOutput(chunk => hooks.processOutput(chunk));
   try {
     const code = await remote.exited;
     if (hooks.terminal()) return;

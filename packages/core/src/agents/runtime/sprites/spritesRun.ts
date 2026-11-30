@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Sprite } from '@fly/sprites';
-import { WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_ENVIRONMENT as E, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
+import { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_ENVIRONMENT as E, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
 import { CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
 import { credentialRunRoot, envFileValues } from '../../credentials/hostCredentialStaging.js';
 import { CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
 import type { AgentRunOptions } from '../dockerRuntime.js';
 import type { AgentRunMount, AgentRunSpec } from '../types.js';
+import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import { isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteCredentialStoreTarget, remoteRuntimeHome,
     unsupportedRemoteRunMount, writeReturnedRuntimeFile, type RemoteRuntimeHome } from '../remoteRunMounts.js';
@@ -119,7 +120,11 @@ function writableClone(spec: AgentRunSpec) {
 
 export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = []) {
     const { spec, options, token } = launch;
-    const clone = writableClone(spec);
+    const scratch = spec.workspace.mode === 'none' && spec.workspace.kind === 'scratch';
+    if (scratch && (spec.workspace.containerPath !== AGENT_WORKSPACE_PATH || spec.workdir !== AGENT_WORKSPACE_PATH || spec.repoSetup)) {
+        throw new Error('Sprites requires a prepared scratch workspace');
+    }
+    const clone = scratch ? undefined : writableClone(spec);
     const provider = spec.profile.agentType;
     if (!isSpriteProvider(provider)) throw new Error(`Unsupported Sprites provider: ${provider}`);
     const binds = supportedBinds(spec);
@@ -136,13 +141,15 @@ export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = 
     const argv = spec.repoSetup
         ? ['/bin/bash', '-c', spec.repoSetup.script, `/opt/propr/entrypoints/${provider}-entrypoint.sh`, ...spec.args]
         : [spec.entrypoint ?? `/opt/propr/entrypoints/${provider}-entrypoint.sh`, ...spec.args];
-    const transportEnv = { PATH, HOME: '/root', [E.path]: spec.workspace.containerPath, [E.remote]: clone.remote,
+    const transportEnv = { PATH, HOME: '/root', ...(clone && {
+        [E.path]: spec.workspace.containerPath, [E.remote]: clone.remote,
         [E.branch]: clone.branch, [E.baseRef]: clone.baseRef, [E.baseCommit]: clone.baseCommit,
-        [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: '/opt/propr/result' };
+        [E.resultRef]: clone.resultRef ?? '', [E.resultDir]: '/opt/propr/result',
+    }) };
     const stdin = options.stdinData ?? '';
     const directories = binds.filter(m => ['logs', 'scratch', 'runtime-home'].includes(m.purpose)).map(m => m.target);
     checkPayload(JSON.stringify({ argv, directories, transportEnv, transportToken, stdin, env: Object.fromEntries(env) }), token);
-    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin };
+    return { provider, binds, credentials, prompts, runtimeHomes, argv, directories, transportEnv, stdin, scratch };
 }
 
 function checkPayload(payload: string, token: string) {
@@ -183,8 +190,10 @@ export function prepareSpriteRun(launch: SpriteLaunch,
         return [extensionSkillPath(file.path), file.content.toString('base64')];
     });
     const upload = JSON.stringify({
-        transport: ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent'],
-        transportEnv: { ...validated.transportEnv, [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken },
+        transport: validated.scratch
+            ? ['/bin/bash', '-c', SCRATCH_WORKSPACE_SCRIPT, 'propr-scratch', AGENT_WORKSPACE_PATH, ...python, 'agent']
+            : ['/bin/bash', '-c', WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, ...python, 'agent'],
+        transportEnv: { ...validated.transportEnv, ...(!validated.scratch && { [WORKSPACE_TRANSPORT_TOKEN_ENV]: transportToken }) },
         stdin: validated.stdin, files, extensions, prompts,
         agent: { env: environment, argv, directories, claudeSeed: claudeSeed(binds, token),
             stores: liveStores, outputs: outputs.map(output => output.live) },
@@ -192,7 +201,7 @@ export function prepareSpriteRun(launch: SpriteLaunch,
     checkPayload(upload, token);
     return {
         environment, secrets,
-        markerArgs: env.get('PROPR_REPO_SETUP') === '0' ? [] : argv,
+        markerArgs: validated.scratch || env.get('PROPR_REPO_SETUP') === '0' ? [] : argv,
         upload: (sprite: Sprite) => sprite.filesystem().writeFile(inputPath, upload, { mode: 0o600 }),
         commit, collect,
     };

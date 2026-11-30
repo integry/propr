@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import type { Request, Response } from 'express';
+import knex from 'knex';
+import { buildAgentExecutionCapabilities, closeConnection, getConfigWithClient, saveConfig, type AgentConfig } from '@propr/core';
+import type { AgentExecutionCapabilities } from '@propr/shared';
+import { createAgentExecutionCapabilityRoutes } from '../routes/agentExecutionCapabilityRoutes.js';
+
+after(closeConnection);
+
+const codex: AgentConfig = {
+  id: 'codex', type: 'codex', alias: 'codex', enabled: true,
+  dockerImage: 'propr/agent:test', configPath: '/tmp/codex', supportedModels: [],
+};
+
+test('the beta condition uses the deployment or any configured remote runtime', () => {
+  assert.equal(buildAgentExecutionCapabilities([codex], 'docker', {}).flyBeta, false);
+  assert.equal(buildAgentExecutionCapabilities([codex], 'docker', { FLY_APP_NAME: 'fixture' }).flyBeta, true);
+  assert.equal(buildAgentExecutionCapabilities([], 'sprites', {}).flyBeta, true);
+  const summary = buildAgentExecutionCapabilities([codex, { ...codex, id: 'fly-agent', runtime: 'fly-machines', enabled: false }], 'docker', {});
+  assert.equal(summary.flyBeta, true);
+  assert.deepEqual(summary.activeRuntimes, ['docker']);
+  assert.equal(summary.agents[1]?.runtime, 'fly-machines');
+});
+
+test('Fly.io beta dismissal is persisted per authenticated caller', async () => {
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  try {
+    await database.schema.createTable('system_configs', t => {
+      t.string('key').primary();
+      t.text('value');
+      t.timestamps();
+    });
+    const routes = () => createAgentExecutionCapabilityRoutes({
+      load: async () => [codex],
+      defaultRuntime: async () => 'fly-machines',
+      readDismissal: key => getConfigWithClient(key, false, database, true),
+      saveDismissal: key => saveConfig(key, true, database),
+    });
+    let payload: AgentExecutionCapabilities;
+    let status = 200;
+    const response = {
+      setHeader() {},
+      json(value: AgentExecutionCapabilities) { payload = value; },
+      status(code: number) { status = code; return this; },
+    } as unknown as Response;
+    const request = (id: string) => ({ user: { id } }) as Request;
+    const get = async (id: string) => {
+      await routes().get(request(id), response);
+      return payload;
+    };
+    await routes().dismiss({} as Request, response);
+    assert.equal(status, 401);
+    assert.equal((await get('user-a')).flyBetaDismissed, false);
+    await routes().dismiss(request('user-a'), response);
+    await routes().dismiss(request('user-a'), response);
+    assert.equal((await get('user-a')).flyBetaDismissed, true);
+    assert.equal((await get('user-b')).flyBetaDismissed, false);
+  } finally {
+    await database.destroy();
+  }
+});

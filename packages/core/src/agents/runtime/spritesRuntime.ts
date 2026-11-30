@@ -53,7 +53,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     // Runtime packages and package servers are installed while the Sprite is provisioned, in its clean checkpoint.
     static readonly capabilities = { extensions: SPRITES_EXTENSION_CAPABILITIES, supportsRuntimePackages: true, supportsBindMounts: false, supportsRestrictedNetwork: true,
         restrictedNetworkEnforcement: SPRITES_RESTRICTED_NETWORK_ENFORCEMENT, supportsMcpPrivateNetwork: false,
-        supportsMcpReachableUrl: true, supportsMcpReverseForward: true, reattach: false, workspaceTransports: ['clone'] as const };
+        supportsMcpReachableUrl: true, supportsMcpReverseForward: true, reattach: false, workspaceTransports: ['clone', 'none'] as const };
     readonly capabilities = SpritesRuntime.capabilities;
     readonly unsupportedMount = unsupportedMount;
     private readonly pools = new Map<string, Promise<SpritePool>>();
@@ -175,14 +175,15 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             const validated = validateSpriteRun(launch, envDefaults);
             const ready = await startupStep(signal, () => pool);
             const { sprite, prepared, checkedOutAt, queueMs, provisioningMs, restoreMs, packageInstallMs, packageServerInstallMs } = await startupStep(signal, async () => {
-                const acquired = await ready.acquire(signal, () => {
-                    diagnostics.push('Waiting for a Sprite');
-                    announce('Waiting for a Sprite');
-                    logger.info({ taskId: options.taskId, run: spec.name }, 'Waiting for a Sprite');
-                }, extension?.packageInstall);
+                let waitIndex = -1;
+                const acquired = await ready.acquire(signal, { onWaiting(message) {
+                    if (waitIndex < 0) waitIndex = diagnostics.length;
+                    diagnostics[waitIndex] = message;
+                    announce(message);
+                    logger.info({ taskId: options.taskId, run: spec.name }, message);
+                } }, extension?.packageInstall);
                 const checkedOutAt = Date.now();
                 if (acquired.lease) signal = AbortSignal.any([signal, acquired.lease]);
-                const waitIndex = diagnostics.indexOf('Waiting for a Sprite');
                 if (waitIndex >= 0) diagnostics.splice(waitIndex, 1);
                 let prepared: ReturnType<typeof prepareSpriteRun> | undefined;
                 try {
@@ -259,14 +260,14 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         // A rejected run has no result for the caller to retrieve.
         void result.catch(() => release()).catch(() => {});
         return {
-            get recoveryLocation() { return slot && `Sprite ${slot.sprite.name} at /opt/propr/result`; },
+            get recoveryLocation() { return spec.workspace.mode === 'clone' && slot ? `Sprite ${slot.sprite.name} at /opt/propr/result` : undefined; },
             spec, get stdout() { return output.get('stdout'); }, get stderr() { return output.get('stderr'); },
             wait: () => result, stop: async () => { cancellation.abort(new AgentRunStoppedError(spec.name)); await result.catch(() => {}); },
             inspect: async () => ({ name: spec.name, id: slot?.sprite.name, liveness: settled ? 'stopped' : 'running',
                 ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
             isAlive: async () => !settled,
             readFile: async file => {
-                if (!slot || slot.lease?.aborted || released || !settled) return null;
+                if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !settled) return null;
                 const name = ['status', 'result.bundle'].find(n => file === WORKSPACE_TRANSPORT_RESULT_DIR + '/' + n);
                 if (!name) return null;
                 const read = slot.sprite.filesystem().readFile('/opt/propr/result/' + name, null);

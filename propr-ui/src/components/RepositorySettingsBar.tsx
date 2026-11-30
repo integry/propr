@@ -1,3 +1,4 @@
+import { ActiveRuntimeNotes } from './AgentExecutionRuntime';
 import { RelativeTime } from './ui/RelativeTime';
 import { formatWorkflowInput, parseWorkflowInput, toggleWorkflowSelection, workflowMatchesEntry } from './workflowSelectionInput';
 import { useRepoWorkflows, type RepoWorkflowsState } from '../hooks/useRepoWorkflows';
@@ -259,6 +260,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
         {!isDemoMode && <Link to="/tasks/new" state={{ initialRepository: repo.name }} className="mb-5 inline-flex rounded-md bg-teal-600 px-4 py-2 text-sm font-medium text-white">New task</Link>}
         <div>
           <h3 className="mb-2 text-[10px] uppercase font-bold tracking-widest text-slate-500">Repository</h3>
+          <ActiveRuntimeNotes feature="repository-network" />
           <label className="flex items-center justify-between gap-4 py-2 text-xs text-slate-600">
             <span className="min-w-0">
               <span className="block">Monitor repository</span>

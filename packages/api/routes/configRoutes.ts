@@ -15,7 +15,7 @@ import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
 import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
+import { appendMissingRepos, loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -196,15 +196,8 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       assertConfigRevision(expectedRevision, previousRepos);
       let processedRepos: RepoToMonitor[];
       if (addOnly) {
-        const names = new Set(previousRepos.map(repo => repo.name.toLowerCase()));
-        const additions = validatedRepos.filter(repo => {
-          const name = repo.name.toLowerCase();
-          if (names.has(name)) return false;
-          names.add(name);
-          return true;
-        });
-        if (additions.length === 0) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
-        processedRepos = [...previousRepos, ...additions];
+        processedRepos = appendMissingRepos(previousRepos, validatedRepos);
+        if (processedRepos === previousRepos) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
       } else {
         processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
       }

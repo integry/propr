@@ -31,9 +31,10 @@ export const catalogMcpSchema = z.strictObject({
 });
 export const extensionMcpSchema = z.discriminatedUnion('kind', [remoteMcpSchema, catalogMcpSchema]);
 export type ExtensionMcpDescriptor = z.infer<typeof extensionMcpSchema>;
-/** Immutable selection metadata only; excludes transport, addresses, commands, paths, environment names/values and secret references. */
+/** Immutable selection metadata only; excludes addresses, commands, paths, environment names/values and secret references. */
 export interface ExtensionCatalogEntry {
   id: string; digest: string; tools: string[]; capability: 'read' | 'write';
+  transport?: 'stdio' | 'https';
   secrets: { count: number; configured: boolean };
 }
 export interface ExtensionSkillBundle {

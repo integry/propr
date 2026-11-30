@@ -124,3 +124,34 @@ export const AgentRunAdmissionReport = component('AgentRunAdmissionReport', z.ob
   runtimeUnavailable: z.string().optional(),
   subscriptionUsage: z.string().describe('Subscription usage is reported elsewhere; this says where.'),
 }), 'What physical agent-run admission enforces, globally and per agent, with the other limits a scheduler must respect.');
+
+const ExecutionRuntimeCapability = z.object({
+  runtime: z.string(),
+  bindMounts: z.boolean(),
+  goals: z.boolean(),
+  playgroundWithoutRepository: z.boolean(),
+  restrictedNetwork: z.enum(['proxy', 'dns-allowlist', 'supported', 'refused']),
+  runtimePackages: z.boolean(),
+  mcpPrivateNetwork: z.boolean(),
+  mcpReachableUrl: z.boolean(),
+  mcpReverseForward: z.boolean(),
+  reattach: z.boolean(),
+  workspaceTransports: z.array(z.enum(['bind', 'clone', 'none'])),
+  extensions: z.object({
+    skills: z.boolean(), remoteMcp: z.boolean(), packageMcp: z.boolean(), catalogMcp: z.boolean(),
+  }),
+  agentTypes: z.array(z.string()),
+  cliVersion: z.enum(['selectable', 'pinned', 'image']),
+});
+
+export const AgentExecutionCapabilitySummary = component('AgentExecutionCapabilitySummary', z.object({
+  defaultRuntime: z.string(),
+  activeRuntimes: z.array(z.string()),
+  runtimes: z.array(ExecutionRuntimeCapability),
+  agents: z.array(z.object({
+    id: z.string(), alias: z.string(), runtime: z.string(), typeSupported: z.boolean().optional(),
+    cliVersionRefusal: z.string().optional(), pinnedCliVersion: z.string().optional(),
+  })),
+  flyBeta: z.boolean(),
+  flyBetaDismissed: z.boolean(),
+}), 'Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller.');

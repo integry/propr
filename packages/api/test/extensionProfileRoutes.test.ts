@@ -119,7 +119,14 @@ test('extension HTTP boundary requires fresh durable administration, preflight J
   const catalogSnapshot = await catalogSaved.json();
   assert.deepEqual(catalogSnapshot.library.secrets.operator, { count: 1, configured: true });
   const catalogList = await fetch(base + '/', { headers }).then(r => r.json());
-  assert.deepEqual(catalogList.catalog[0], { id: entry.id, digest: operatorCatalogDigest(entry), tools: entry.tools, capability: entry.capability, secrets: { count: 1, configured: true } });
+  assert.deepEqual(catalogList.catalog[0], {
+    id: entry.id,
+    digest: operatorCatalogDigest(entry),
+    tools: entry.tools,
+    capability: entry.capability,
+    transport: 'stdio',
+    secrets: { count: 1, configured: true },
+  });
   const catalogHistory = await fetch(base + '/history', { headers }).then(r => r.json());
   for (const projection of [catalogSnapshot, catalogList, catalogHistory]) {
     for (const sentinel of ['API_KEY', 'OPERATOR_DOCS_KEY', 'CATALOG_SECRET_VALUE_SENTINEL', entry.executable, 'CATALOG_ARGUMENT_SENTINEL', 'CATALOG_PATH_SENTINEL', catalogFile]) assert.ok(!JSON.stringify(projection).includes(sentinel), sentinel);

@@ -220,6 +220,24 @@ describe('agent login session manager', () => {
     assert.equal(manager.get(started.id, 'owner').status, 'succeeded');
   });
 
+  test('sizes the OpenCode container PTY and forwards raw-mode Enter', async () => {
+    const child = fakeChild();
+    const dockerCalls: string[][] = [];
+    const manager = managerWith(child, dockerCalls);
+    const started = await manager.start(agent({ type: 'opencode', configPath: '/tmp/propr-test-opencode' }), 'owner');
+    assert.deepEqual(dockerCalls[1].slice(-7), [
+      '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', 'opencode', 'auth', 'login',
+    ]);
+    const input: string[] = [];
+    child.stdin.on('data', chunk => input.push(chunk.toString()));
+    for (const byte of Buffer.from('┌  Connect an integration\r\n│  ● OpenCode\r\n└')) {
+      child.stdout.write(Buffer.from([byte]));
+    }
+    assert.equal(manager.write(started.id, 'owner', '\u001b[B').output, '┌  Connect an integration\n│  ● OpenCode\n└');
+    manager.write(started.id, 'owner', '\n');
+    assert.deepEqual(input, ['\u001b[B', '\r']);
+  });
+
   test('prevents concurrent logins that write the same credential directory', async () => {
     const manager = managerWith(fakeChild());
     await manager.start(agent(), 'owner');

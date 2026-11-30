@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -203,18 +203,44 @@ test('an acknowledged delete that leaves the machine visible keeps its cap slot'
     assert.equal((await status()).awaitingCleanup, 0);
 });
 
-test('different deployments in one provider organization and Redis database have separate inventories', async () => {
+test('different deployments in one provider organization and Redis database have separate inventories', async t => {
     const { redis, provider } = fixture();
     const first = await SpriteInventory.open(provider, { DATA_DIR: data, PROPR_INSTANCE_ID: 'one' }, redis);
     await first.sweep();
     const foreign = await provider.createSprite(first.prefix + randomUUID());
     foreign.createdAt = new Date(1);
     const second = await SpriteInventory.open(provider, { DATA_DIR: data, PROPR_INSTANCE_ID: 'two' }, redis);
+    await second.sweep();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
+    await second.sweep();
     assert.notEqual(first.prefix, second.prefix);
     assert.deepEqual(provider.deleted, []);
     assert.equal(await redis.hlen(spritePoolKey('two') + ':runners'), 0);
     await first.sweep();
     assert.deepEqual(provider.deleted, [foreign.name]);
+});
+
+test('a fresh installation in a shared Sprites organization can start with a distinct instance ID', async t => {
+    const { start, provider, redis } = fixture();
+    for (const name of [
+        'propr-1111111111111111-one', 'propr-1111111111111111-two',
+        'propr-2222222222222222-one', 'propr-3333333333333333-one', 'propr-4444444444444444-one',
+        'propr-unrelated',
+    ]) await provider.createSprite(name);
+
+    await assert.rejects(start(), {
+        message: 'Cannot initialize a Sprite deployment marker. '
+            + 'Found Sprites with an unknown deployment marker in this organization '
+            + '(5 total, example prefixes propr-1111111111111111-, propr-2222222222222222-, propr-3333333333333333-). '
+            + 'Set a distinct PROPR_INSTANCE_ID for this installation, or delete those Sprites with sprite destroy <name> if they are orphans from a removed installation.',
+    });
+    assert.equal(await redis.get(spritePoolKey() + ':deployment'), null);
+
+    const inventory = await start({ PROPR_INSTANCE_ID: 'second-installation' });
+    t.after(() => inventory.close());
+    await inventory.sweep();
+    assert.ok(provider.created.every(sprite => !sprite.name.startsWith(inventory.prefix)));
+    assert.deepEqual(provider.deleted, []);
 });
 
 test('an open inventory rebuilds lost Redis state before admitting another machine', async t => {
@@ -231,7 +257,7 @@ test('an open inventory rebuilds lost Redis state before admitting another machi
     assert.ok(await inventory.phase(name, 'inUse'));
     assert.equal((await status()).inUse, 1);
     await redis.flushdb();
-    assert.equal(await inventory.reserve(next), false);
+    assert.deepEqual(await inventory.reserve(next), { retryAt: Number(await redis.hget(key, 'recoverAfter')) * 1000 });
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
     assert.equal(await inventory.reserve(next), false);
     assert.equal((await status()).awaitingCleanup, 1);
@@ -246,10 +272,18 @@ test('an open inventory rebuilds lost Redis state before admitting another machi
     await inventory.finish(next, 'gone');
 });
 
-for (const loss of ['flush', 'runners and lease', 'lease'] as const) {
+for (const loss of ['flush', 'flush on re-install', 'runners and lease', 'lease'] as const) {
     test(`recovery after losing ${loss} fences competing creates until a fresh listing`, async t => {
-        const { open, redis, provider } = fixture();
-        const first = new SpritePool(provider, await open());
+        const { open, start, redis, provider } = fixture();
+        const reinstall = loss === 'flush on re-install';
+        const instanceId = reinstall ? 'pooled-workers' : undefined;
+        const firstInventory = reinstall ? await start({ PROPR_INSTANCE_ID: instanceId }) : await open();
+        if (reinstall) {
+            await firstInventory.sweep();
+            t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
+            await firstInventory.sweep();
+        }
+        const first = new SpritePool(provider, firstInventory);
         t.after(() => first.close());
         const started = Promise.withResolvers<string>();
         const resume = Promise.withResolvers<void>();
@@ -261,23 +295,31 @@ for (const loss of ['flush', 'runners and lease', 'lease'] as const) {
         };
         const checkout = first.acquire(new AbortController().signal);
         const name = await started.promise;
-        const key = spritePoolKey();
-        if (loss === 'flush') await redis.flushdb();
+        const key = spritePoolKey(instanceId);
+        if (loss === 'flush' || reinstall) await redis.flushall();
         else if (loss === 'lease') await redis.del(key + ':lease:' + name);
         else await redis.del(key + ':runners', key + ':lease:' + name);
-        const second = await open();
+        const second = reinstall
+            ? await start({ PROPR_INSTANCE_ID: instanceId, DATA_DIR: mkdtempSync(path.join(data, 'new-')) })
+            : await open();
+        t.after(() => second.close());
+        await second.sweep();
+        assert.equal(second.prefix, firstInventory.prefix);
         const next = second.prefix + randomUUID();
-        assert.equal(await second.reserve(next), false);
-        assert.equal(await second.reserve(next, true), false);
         const deadline = loss === 'lease' ? 'create:' + name : 'recoverAfter';
-        assert.ok(Number(await redis.hget(key, deadline)) * 1000 >= Date.now() + 120_000);
+        const retryAt = Number(await redis.hget(key, deadline)) * 1000;
+        const blocked = loss === 'lease' ? false : { retryAt };
+        assert.ok(retryAt >= Date.now() + 120_000);
+        assert.deepEqual(await second.reserve(next), blocked);
+        assert.deepEqual(await second.reserve(next, true), blocked);
         const failed = assert.rejects(checkout);
         // Cancel the original checkout before its uninterruptible request materializes.
         const closing = first.close();
         resume.resolve();
         await Promise.all([failed, closing]);
         assert.deepEqual(provider.created.map(sprite => sprite.name), [name]);
-        t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
+        if (reinstall) t.mock.timers.tick(175_000);
+        else t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
         await second.sweep();
         assert.equal(await second.reserve(next), false);
         assert.equal(await redis.hget(key + ':runners', name), 'orphan');
@@ -287,6 +329,63 @@ for (const loss of ['flush', 'runners and lease', 'lease'] as const) {
         await second.finish(next, 'gone');
     });
 }
+
+for (const activity of ['reserve', 'heartbeat'] as const) {
+    test(`a running worker restores its marker on ${activity} after FLUSHALL`, async t => {
+        const { open, start, redis, provider } = fixture();
+        const first = await open();
+        t.after(() => first.close());
+        const name = first.prefix + randomUUID();
+        await first.reserve(name);
+        await provider.createSprite(name);
+        const markerKey = spritePoolKey() + ':deployment';
+        const join = () => start({ DATA_DIR: mkdtempSync(path.join(data, 'new-')) });
+        await redis.flushall();
+        await assert.rejects(join(), /Sprites with an unknown deployment marker in this organization \(1 total,/);
+        assert.equal(await redis.get(markerKey), null);
+
+        if (activity === 'reserve') {
+            // Isolate restoration from the snapshot fallback.
+            const list = t.mock.method(provider, 'listAllSprites', async () => { throw new Error('Unexpected listing'); });
+            assert.deepEqual(await first.reserve(first.prefix + randomUUID()),
+                { retryAt: Number(await redis.hget(spritePoolKey(), 'recoverAfter')) * 1000 });
+            assert.equal(list.mock.callCount(), 0);
+            list.mock.restore();
+        } else {
+            const renewed = Promise.withResolvers<void>();
+            const evaluate = redis.eval.bind(redis);
+            t.mock.method(redis, 'eval', async (...args: Parameters<typeof evaluate>) => {
+                const result = await evaluate(...args);
+                if (args.at(-1) === 'renew') renewed.resolve();
+                return result;
+            });
+            t.mock.timers.enable({ apis: ['setInterval'] });
+            first.start(async () => {});
+            t.mock.timers.tick(5000);
+            await renewed.promise;
+        }
+        assert.equal(await redis.get(markerKey), first.prefix.slice(6, -1));
+        const second = await join();
+        t.after(() => second.close());
+        await second.sweep();
+        assert.equal(second.prefix, first.prefix);
+        assert.deepEqual(await second.reserve(second.prefix + randomUUID()),
+            { retryAt: Number(await redis.hget(spritePoolKey(), 'recoverAfter')) * 1000 });
+        await first.finish(name, 'abandon');
+    });
+}
+
+test('reserve restores the marker even when capacity metadata survives', async t => {
+    const { open, redis } = fixture();
+    const inventory = await open();
+    t.after(() => inventory.close());
+    const markerKey = spritePoolKey() + ':deployment';
+    await redis.del(markerKey);
+    const name = inventory.prefix + randomUUID();
+    assert.ok(await inventory.reserve(name));
+    assert.equal(await redis.get(markerKey), inventory.prefix.slice(6, -1));
+    await inventory.finish(name, 'gone');
+});
 
 test('a delayed holder cannot dispatch a create after its original send budget', async t => {
     const { open, provider, redis } = fixture();
@@ -308,10 +407,12 @@ test('a delayed holder cannot dispatch a create after its original send budget',
     assert.deepEqual(provider.created, []);
 });
 
-test('a listing started before Redis loss cannot publish stale capacity', async () => {
+test('a listing started before Redis loss cannot publish stale capacity', async t => {
     const { open, provider, redis } = fixture();
     const inventory = await open();
     await redis.hdel(spritePoolKey(), 'size'); // Force recovery to take a snapshot.
+    await inventory.sweep();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
     const list = provider.listAllSprites.bind(provider);
     let first = true;
     provider.listAllSprites = async () => {
@@ -324,6 +425,8 @@ test('a listing started before Redis loss cannot publish stale capacity', async 
         return listed;
     };
     assert.equal(await inventory.reserve(inventory.prefix + randomUUID()), false);
+    assert.equal(first, false);
+    assert.equal(await redis.hget(spritePoolKey(), 'size'), null);
 });
 
 test('a legacy deployment retains its marker and reservations across migration and Redis loss', async t => {
@@ -346,7 +449,8 @@ test('a legacy deployment retains its marker and reservations across migration a
     await redis.flushdb();
     const after = await open();
     assert.equal(after.prefix, before.prefix);
-    assert.equal(await after.reserve(after.prefix + randomUUID()), false);
+    assert.deepEqual(await after.reserve(after.prefix + randomUUID()),
+        { retryAt: Number(await redis.hget(key, 'recoverAfter')) * 1000 });
     sprite.createdAt = new Date(1);
     t.mock.timers.tick(175_000);
     await after.sweep();
@@ -409,7 +513,7 @@ test('lost reservation and phase replies retry the same Sprite at a cap of one',
     t.mock.method(redis, 'eval', async (...args: Parameters<typeof evaluate>) => {
         const result = await evaluate(...args);
         if (args[1] === 2) return result; // Snapshot publication.
-        const operation = args[1] === 4 ? 'reserve' : String(args.at(-1));
+        const operation = args[1] === 5 ? 'reserve' : String(args.at(-1));
         if (result === 1 && !lost.has(operation)) {
             lost.add(operation);
             throw new Error('reply lost');
@@ -565,6 +669,33 @@ test('capacity deadline uses configured minutes and never sends a create', async
     await pool.close();
 });
 
+test('a Redis reset holds every slot and reports the recovery deadline when checkout times out', async t => {
+    const { start, provider, redis } = fixture();
+    const inventory = await start({ PROPR_SPRITES_MAX: '2', PROPR_SPRITES_QUEUE_TIMEOUT: '1' });
+    await inventory.sweep();
+    const pool = new SpritePool(provider, inventory);
+    t.after(() => pool.close());
+    const now = Date.UTC(2026, 10, 29, 12);
+    t.mock.timers.enable({ apis: ['Date'], now });
+    await redis.flushall();
+    let performanceNow = performance.now();
+    t.mock.method(performance, 'now', () => performanceNow);
+    const messages: string[] = [];
+    await assert.rejects(pool.acquire(new AbortController().signal, { onWaiting(message) {
+        messages.push(message);
+        t.mock.timers.tick(60_001);
+        performanceNow += 60_001;
+    } }), { message: 'ProPR is waiting up to 111 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.' });
+    assert.deepEqual(messages, [
+        'ProPR is waiting up to 171 s for Sprite creates that may still be in flight after its Redis state was reset. Try again after 12:02:51 UTC.',
+    ]);
+    assert.deepEqual(provider.created, []);
+    t.mock.timers.tick(111_000);
+    const slot = await pool.acquire(new AbortController().signal);
+    assert.equal(provider.created.length, 1);
+    await pool.discard(slot.sprite);
+});
+
 test('a pre-dispatch failure immediately frees the reservation', async t => {
     const { open, provider, status } = fixture();
     const inventory = await open();
@@ -629,6 +760,8 @@ test('a new marker file cannot bypass the flush fence when the provider still ha
     const env = { PROPR_INSTANCE_ID: 'reinstalled' };
     const first = await start(env);
     await first.sweep();
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
+    await first.sweep();
     await provider.createSprite(first.prefix + randomUUID());
     await first.close();
     await redis.flushdb();
@@ -636,9 +769,10 @@ test('a new marker file cannot bypass the flush fence when the provider still ha
     await second.sweep();
     assert.equal(second.prefix, first.prefix);
     const key = spritePoolKey(env.PROPR_INSTANCE_ID);
-    assert.ok(Number(await redis.hget(key, 'recoverAfter')) * 1000 > Date.now() + 170_000);
-    assert.equal(await second.reserve(second.prefix + randomUUID()), false);
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 175_000 });
+    const retryAt = Number(await redis.hget(key, 'recoverAfter')) * 1000;
+    assert.ok(retryAt > Date.now() + 170_000);
+    assert.deepEqual(await second.reserve(second.prefix + randomUUID()), { retryAt });
+    t.mock.timers.tick(175_000);
     await second.sweep();
     assert.equal(await redis.hlen(key + ':runners'), 1);
     await second.close();
@@ -772,4 +906,26 @@ test('a warm Sprite is reused only when both its runtime packages and its packag
     assert.notEqual(fresh.packagesDigest, a.packagesDigest);
     await pool.close();
     assert.ok(provider.deleted.includes(a.sprite.name) && provider.deleted.includes(b.sprite.name));
+});
+
+test('the Fly launch wizard shows the Sprite name prefix the inventory uses, fresh and persisted', async () => {
+    const { spritesNamePrefix } = await import('../src/flyLaunch/runtimeValidation.ts');
+    const { redis, provider } = fixture();
+    const dir = mkdtempSync(path.join(data, 'wizard-prefix-'));
+    // Before the control plane ever ran: the wizard derives it from the instance id alone.
+    const shown = spritesNamePrefix('propr-dash', dir);
+    const inventory = await SpriteInventory.open(provider, { DATA_DIR: dir, PROPR_INSTANCE_ID: 'propr-dash' }, redis);
+    assert.equal(shown, inventory.prefix);
+    assert.match(shown, /^propr-[0-9a-f]{16}-$/);
+    // A marker persisted on the volume (here a different one) wins in both.
+    const other = mkdtempSync(path.join(data, 'wizard-prefix-'));
+    const first = await SpriteInventory.open(provider, { DATA_DIR: other }, new Redis({ port: port++ }));
+    const persisted = readdirSync(other).find(name => name.startsWith('sprites-deployment-'))!;
+    const marker = readFileSync(path.join(other, persisted), 'utf8').trim();
+    assert.equal(first.prefix, `propr-${marker}-`);
+    const instanceFile = path.join(other, `sprites-deployment-${shown.slice(6, -1)}`);
+    writeFileSync(instanceFile, marker);
+    assert.equal(spritesNamePrefix('propr-dash', other), `propr-${marker}-`);
+    const restored = await SpriteInventory.open(provider, { DATA_DIR: other, PROPR_INSTANCE_ID: 'propr-dash' }, new Redis({ port: port++ }));
+    assert.equal(restored.prefix, `propr-${marker}-`);
 });

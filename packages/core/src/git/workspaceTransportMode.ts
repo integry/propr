@@ -19,7 +19,8 @@ export function runtimeWorkspaceTransports(capabilities: AgentRuntimeCapabilitie
 }
 
 /**
- * The run's workspace transport: the spec's own mode, else
+ * Scratch workspaces on runtimes without bind mounts use no transport.
+ * For other runs, use the spec's own mode, else
  * `PROPR_WORKSPACE_TRANSPORT`, else `bind` on a runtime that bind-mounts and
  * `clone` on one that cannot. Unknown names fail loudly.
  */
@@ -28,6 +29,7 @@ export function resolveWorkspaceTransportMode(
     capabilities: AgentRuntimeCapabilities,
     environment: NodeJS.ProcessEnv = process.env,
 ): WorkspaceTransportMode {
+    if (spec.workspace.kind === 'scratch' && !capabilities.supportsBindMounts) return 'none';
     if (spec.workspace.mode) return parseMode(spec.workspace.mode, 'the agent run spec');
     const configured = environment[WORKSPACE_TRANSPORT_ENV]?.trim();
     if (configured) return parseMode(configured, WORKSPACE_TRANSPORT_ENV);

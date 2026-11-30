@@ -200,6 +200,7 @@ export interface AgentConfig {
   alias: string;
   enabled: boolean;
   dockerImage: string;
+  runtime?: string;
   configPath: string;
   supportedModels: string[];
   defaultModel?: string;

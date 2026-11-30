@@ -4,7 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { getAuthenticatedOctokit, type PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import { loadMonitoredReposStrict } from '../config/configManager.js';
 import { assertGitHubRepositoryIdentity } from '../git/repositoryPaths.js';
-import type { AgentTaskOptions, AnalyzeOptions } from './types.js';
+import type { AgentConfig, AgentTaskOptions, AnalyzeOptions } from './types.js';
+import { getAgentRuntime } from './runtime/registry.js';
 
 export const AGENT_READ_PERMISSIONS = {
     contents: 'read', issues: 'read', pull_requests: 'read', metadata: 'read',
@@ -210,8 +211,12 @@ export async function prepareAgentGitAccess(options: AgentTaskOptions, readOnlyW
 }
 
 /** Repository inspection stays credential-free; context-free analysis has no repository access. */
-export async function prepareAnalysisGitAccess(options: AnalyzeOptions | undefined, worktreePath: string): Promise<{ githubToken: string; gitMountArgs: string[] }> {
+export async function prepareAnalysisGitAccess(options: AnalyzeOptions | undefined, worktreePath: string, config?: Pick<AgentConfig, 'runtime'>): Promise<{ githubToken: string; gitMountArgs: string[] }> {
     if (!options?.repository || (options.readOnlyWorkspacePath && options.allowReadOnlyCommands)) {
+        return { githubToken: '', gitMountArgs: [] };
+    }
+    // A repository name can be supplied for attribution even when there is no checkout.
+    if (!options.readOnlyWorkspacePath && !getAgentRuntime(config).capabilities.supportsBindMounts) {
         return { githubToken: '', gitMountArgs: [] };
     }
     resolveContextRepositories(options.repository, 'none'); // Validate before interpreting the identity.

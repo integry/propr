@@ -6,6 +6,7 @@ import { protectStorageQueue } from '../core/src/storage/lifecycle.js';
 import { createDefaultStorageService, createInstanceStorageRoutes } from './routes/instanceStorageRoutes.js';
 import { startDashboardReadService, type DashboardReadService } from './services/dashboardReadService.js';
 import { createUsageTipsRoutes } from './routes/usageTipsRoutes.js';
+import { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import { dashboardNarrativeModel } from './routes/dashboardNarrativeModel.js';
 import { isDashboardSummaryEnabled } from './routes/dashboardSummarySetting.js';
 import { officialCachePrice } from './routes/analyticsPricing.js';
@@ -130,6 +131,8 @@ import {
 } from './routeRegistry.js';
 import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js';
 import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
+import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
+import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
@@ -477,6 +480,7 @@ export function setupRoutes(): void {
   const userRepoPreferencesRoutes = createUserRepoPreferencesRoutes();
   const agentRuntimeRoutes = createAgentRuntimeRoutes({ getRuntimeBuildQueue: () => runtimeBuildQueue });
   const usageTipsRoutes = createUsageTipsRoutes();
+  const agentExecutionCapabilityRoutes = createAgentExecutionCapabilityRoutes();
   const notificationRoutes = createNotificationRoutes({ webPushDispatcherConfigured, resolvedWebPushConfiguration });
   const voiceBriefingService = createVoiceBriefingService({
     database: db,
@@ -488,6 +492,7 @@ export function setupRoutes(): void {
   const followupHandoffRoutes = createFollowupHandoffRoutes(createDefaultFollowupHandoffDeps());
   const adminMcpRoutes = createAdminMcpRoutes({ database: db, redisClient });
   const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });
@@ -543,6 +548,7 @@ export function setupRoutes(): void {
     taskRoutes,
     taskSubmissionRoutes,
     usageTipsRoutes,
+    agentExecutionCapabilityRoutes,
     userRepoPreferencesRoutes,
     voiceRoutes,
     taskSubmissionUpload,
@@ -555,6 +561,7 @@ export function setupRoutes(): void {
     ...createStorageRouteEntries(storageRoutes),
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
+    ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,

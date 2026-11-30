@@ -7,6 +7,7 @@ import logger from '../../utils/logger.js';
 import type { Agent, AgentConfig, AgentCredentialCheckResult, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
 import { executeDockerCommand, type ExecutionResult as DockerCommandResult } from '../../claude/docker/dockerExecutor.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
+import { getAgentRuntime, runAgent } from '../runtime/registry.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
 import { resolveConfigPath, AgentConfigPathUnavailableError, loadModelReasoningLevel, resolveAgentModelReasoningLevel, resolvePiReasoningLevel, type PiThinkingLevel } from '../../config/configManager.js';
 import type { ModelReasoningLevel } from '../../config/configManagerReasoning.js';
@@ -199,17 +200,24 @@ export class PiAgent implements Agent {
         try {
             analysisWorkspace = readOnlyWorkspacePath || this.createAnalysisWorkspace();
             const thinkingLevel = await this.resolveThinkingLevel(reasoningLevel, effectiveModel, useConfiguredReasoningLevel);
-            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace);
+            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace, this.config);
             const invocation = this.buildDockerArgs({
                 // The host daemon resolves bind mounts, so mount the host-visible path.
                 worktreePath: readOnlyWorkspacePath ? analysisWorkspace : resolveHostBindPath(analysisWorkspace), gitMountArgs: gitAccess.gitMountArgs, modelName: effectiveModel, thinkingLevel,
                 issueNumber: 0, taskId, executionType, mode: 'analysis', repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands,
             }, gitAccess.githubToken);
-            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => executeDockerCommand('docker', invocation.args, {
+            const runSpec = invocation.spec!;
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
+            const runOptions = {
                 agentAlias: this.config.alias, diagnostics: this.diagnosticContext(invocation),
                 timeout: timeoutMs ?? parseInt(process.env.PI_ANALYSIS_TIMEOUT_MS || String(DEFAULT_PI_ANALYSIS_TIMEOUT_MS), 10),
                 stdinData: analysisPrompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv }, taskId, model: effectiveModel,
-            }), { alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking });
+            };
+            const { result, usageMetrics } = await executeWithUsageTracking('pi', () =>
+                getAgentRuntime(this.config).kind === 'docker'
+                    ? executeDockerCommand('docker', invocation.args, runOptions)
+                    : runAgent(this.config, runSpec, runOptions),
+            { alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking });
             return await this.finishAnalysis({ result, usageMetrics, effectiveModel, thinkingLevel, startTime, suppressLlmLog, executionType, taskId, taskNumber, prNumber, correlationId, repository, metadata });
         } catch (error) {
             const executionTimeMs = Date.now() - startTime;

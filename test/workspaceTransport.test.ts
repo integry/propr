@@ -10,7 +10,7 @@ const { AgentRunSpecBuilder, agentRunNetwork } = await import('../packages/core/
 const { BindWorkspaceTransport, runWithWorkspaceTransport, WorkspaceTransportError } = await import('../packages/core/src/git/workspaceTransport.ts');
 const { resolveWorkspaceTransportMode, runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } = await import('../packages/core/src/git/workspaceTransportMode.ts');
 const { CloneWorkspaceTransport, parseGitHubRepository } = await import('../packages/core/src/git/workspaceCloneTransport.ts');
-const { WORKSPACE_TRANSPORT_ENVIRONMENT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_TOKEN_ENV, WORKSPACE_BOOTSTRAP_FAILURE_EXIT } = await import('../packages/core/src/git/workspaceTransportScript.ts');
+const { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_TRANSPORT_ENVIRONMENT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_TOKEN_ENV, WORKSPACE_BOOTSTRAP_FAILURE_EXIT } = await import('../packages/core/src/git/workspaceTransportScript.ts');
 const { renderDockerRunArgs } = await import('../packages/core/src/agents/runtime/dockerRunArgs.ts');
 const { ExecutionAbortedError, runWithExecutionAbortSignal } = await import('../packages/core/src/claude/docker/dockerExecutionOwnership.ts');
 
@@ -209,6 +209,9 @@ function grepToken(directory: string): string {
 test('mode resolution: spec, then PROPR_WORKSPACE_TRANSPORT, then bind where the runtime bind-mounts', () => {
     const capabilities = { supportsBindMounts: true, supportsRestrictedNetwork: true, supportsMcpPrivateNetwork: true, reattach: false };
     const workspace = { hostPath: '/w', containerPath: '/home/node/workspace', readOnly: false };
+    const scratch = { workspace: { ...workspace, kind: 'scratch' as const } };
+    assert.equal(resolveWorkspaceTransportMode(scratch, capabilities, {}), 'bind');
+    assert.equal(resolveWorkspaceTransportMode(scratch, { ...capabilities, supportsBindMounts: false }, { [WORKSPACE_TRANSPORT_ENV]: 'clone' }), 'none');
     assert.equal(resolveWorkspaceTransportMode({ workspace }, capabilities, {}), 'bind');
     assert.equal(resolveWorkspaceTransportMode({ workspace }, { ...capabilities, supportsBindMounts: false }, {}), 'clone');
     assert.equal(resolveWorkspaceTransportMode({ workspace }, capabilities, { [WORKSPACE_TRANSPORT_ENV]: 'Clone' }), 'clone');
@@ -219,6 +222,24 @@ test('mode resolution: spec, then PROPR_WORKSPACE_TRANSPORT, then bind where the
     assert.deepEqual(parseGitHubRepository('https://x-access-token:abc@github.com/acme/widgets.git'), { owner: 'acme', repo: 'widgets' });
     assert.deepEqual(parseGitHubRepository('git@github.com:acme/widgets'), { owner: 'acme', repo: 'widgets' });
     assert.throws(() => parseGitHubRepository('/srv/repo.git'), WorkspaceTransportError);
+});
+
+test('the scratch launcher starts in an empty directory and switches to node', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-scratch-launch-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const workspace = path.join(root, 'scratch');
+    const bin = path.join(root, 'bin');
+    write(path.join(bin, 'chown'), '#!/bin/bash\nexit 0\n', 0o755);
+    write(path.join(bin, 'su-exec'), '#!/bin/bash\ntest "$1" = node || exit 1\nshift\nexec "$@"\n', 0o755);
+    const command = ['-c', SCRATCH_WORKSPACE_SCRIPT, 'propr-scratch', workspace, '/bin/bash', '-c', 'test -z "$(ls -A)" && pwd && cat'];
+    const env = { PATH: bin + ':/usr/bin:/bin' };
+    const result = spawnSync('/bin/bash', command, { env, input: 'prompt', encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, workspace + '\nprompt');
+    write(path.join(workspace, 'existing'), 'keep me');
+    const refused = spawnSync('/bin/bash', command, { env, encoding: 'utf8' });
+    assert.equal(refused.status, WORKSPACE_BOOTSTRAP_FAILURE_EXIT);
+    assert.equal(fs.readFileSync(path.join(workspace, 'existing'), 'utf8'), 'keep me');
 });
 
 test('bind mode passes the spec through and edits the worktree in place', async () => {

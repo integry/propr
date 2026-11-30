@@ -37,7 +37,7 @@ export interface StartedAllInOne {
  * closes it together with whatever already started. The whole stop is
  * bounded too and ends in process.exit (see `createBoundedExit`).
  */
-export async function startAllInOne(): Promise<StartedAllInOne> {
+export async function startAllInOne(options: { afterMigrations?: () => Promise<void> } = {}): Promise<StartedAllInOne> {
     const indexingMode = resolveIndexingMode(process.env.PROPR_INDEXING);
     const defaulted = prepareAllInOneEnvironment(process.env);
     logger.info({ indexingMode, defaulted }, 'Starting ProPR all-in-one control plane');
@@ -103,6 +103,7 @@ export async function startAllInOne(): Promise<StartedAllInOne> {
                 const core = await import('@propr/core');
                 await core.runMigrations();
                 process.env.PROPR_MIGRATIONS_PREAPPLIED = '1';
+                await options.afterMigrations?.();
             },
         },
         {

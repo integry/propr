@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 344
-    documented: 95
+    total: 346
+    documented: 97
     undocumented: 249
 servers:
   - url: "{origin}"
@@ -769,6 +769,106 @@ paths:
       x-propr-permission: instance.manage_members
       x-undocumented: true
       x-legacy-error: true
+  /api/admin/sprites:
+    get:
+      operationId: listInstanceSprites
+      summary: List the Sprites this instance created
+      description: |-
+        Sprites belong to the Sprites organization, not the Fly app, so they outlive a deleted app. Lists Sprites named `propr-<marker>-*` with the instance's Sprites token.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "The instance's Sprites; `configured: false` without a Sprites token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstanceSprites"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "502":
+          description: The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/remove:
+    post:
+      operationId: removeInstanceSprites
+      summary: Remove all Sprites of this instance
+      description: |-
+        Run before deleting the deployment. Deletes nothing when the current count differs from the confirmed one, while a Sprite runs an agent, or when that activity cannot be read.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InstanceSpritesRemoveRequest"
+      responses:
+        "200":
+          description: Every Sprite was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstanceSpritesRemoved"
+        "400":
+          description: The body is not `{ count }` with a positive integer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Code `COUNT_CHANGED` (with the current `count`), `SPRITES_BUSY` or `SPRITES_NOT_CONFIGURED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: Some Sprites could not be deleted (`PARTIAL_FAILURE`, with `failed`), or the Sprites API failed (`SPRITES_UNAVAILABLE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
   /api/agent-definitions:
     get:
       operationId: getApiAgentDefinitions
@@ -1199,6 +1299,50 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-undocumented: true
+      x-legacy-error: true
+  /api/agent-runtime-capabilities:
+    get:
+      operationId: getAgentRuntimeCapabilities
+      summary: Get agent execution runtime capabilities
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Runtime capabilities and Fly.io beta notice state for the caller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentExecutionCapabilitySummary"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/agent-runtime-capabilities/dismiss-fly-beta:
+    post:
+      operationId: dismissFlyBetaNotice
+      summary: Dismiss the Fly.io beta notice for the caller
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The dismissal was saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
       x-legacy-error: true
   /api/agent-runtime/packages:
     get:
@@ -10100,6 +10244,131 @@ paths:
       x-legacy-error: true
 components:
   schemas:
+    AgentExecutionCapabilitySummary:
+      type: object
+      properties:
+        defaultRuntime:
+          type: string
+        activeRuntimes:
+          type: array
+          items:
+            type: string
+        runtimes:
+          type: array
+          items:
+            type: object
+            properties:
+              runtime:
+                type: string
+              bindMounts:
+                type: boolean
+              goals:
+                type: boolean
+              playgroundWithoutRepository:
+                type: boolean
+              restrictedNetwork:
+                type: string
+                enum:
+                  - proxy
+                  - dns-allowlist
+                  - supported
+                  - refused
+              runtimePackages:
+                type: boolean
+              mcpPrivateNetwork:
+                type: boolean
+              mcpReachableUrl:
+                type: boolean
+              mcpReverseForward:
+                type: boolean
+              reattach:
+                type: boolean
+              workspaceTransports:
+                type: array
+                items:
+                  type: string
+                  enum:
+                    - bind
+                    - clone
+                    - none
+              extensions:
+                type: object
+                properties:
+                  skills:
+                    type: boolean
+                  remoteMcp:
+                    type: boolean
+                  packageMcp:
+                    type: boolean
+                  catalogMcp:
+                    type: boolean
+                required:
+                  - skills
+                  - remoteMcp
+                  - packageMcp
+                  - catalogMcp
+                additionalProperties: false
+              agentTypes:
+                type: array
+                items:
+                  type: string
+              cliVersion:
+                type: string
+                enum:
+                  - selectable
+                  - pinned
+                  - image
+            required:
+              - runtime
+              - bindMounts
+              - goals
+              - playgroundWithoutRepository
+              - restrictedNetwork
+              - runtimePackages
+              - mcpPrivateNetwork
+              - mcpReachableUrl
+              - mcpReverseForward
+              - reattach
+              - workspaceTransports
+              - extensions
+              - agentTypes
+              - cliVersion
+            additionalProperties: false
+        agents:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              alias:
+                type: string
+              runtime:
+                type: string
+              typeSupported:
+                type: boolean
+              cliVersionRefusal:
+                type: string
+              pinnedCliVersion:
+                type: string
+            required:
+              - id
+              - alias
+              - runtime
+            additionalProperties: false
+        flyBeta:
+          type: boolean
+        flyBetaDismissed:
+          type: boolean
+      required:
+        - defaultRuntime
+        - activeRuntimes
+        - runtimes
+        - agents
+        - flyBeta
+        - flyBetaDismissed
+      additionalProperties: false
+      description: Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller.
     AgentRunAdmissionAgent:
       type: object
       properties:
@@ -12696,6 +12965,78 @@ components:
         - lastUseAt
         - repositories
       additionalProperties: false
+    InstanceSprites:
+      type: object
+      properties:
+        configured:
+          type: boolean
+          description: A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.
+        prefix:
+          description: Name prefix of this instance's Sprites; null until the agent pool has a marker.
+          type:
+            - string
+            - "null"
+        count:
+          type: integer
+        busy:
+          type: integer
+          description: Pool Sprites running an agent or being provisioned; these block removal.
+        sprites:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+                description: Starts with the instance prefix `propr-<marker>-`.
+              status:
+                type:
+                  - string
+                  - "null"
+              createdAt:
+                anyOf:
+                  - type: string
+                    format: date-time
+                  - type: "null"
+            required:
+              - name
+              - status
+              - createdAt
+            additionalProperties: false
+      required:
+        - configured
+        - prefix
+        - count
+        - busy
+        - sprites
+      additionalProperties: false
+      description: The Sprites this instance created, from the Sprites organization of its token.
+    InstanceSpritesRemoveRequest:
+      type: object
+      properties:
+        count:
+          type: integer
+          minimum: 1
+          description: The number of Sprites the administrator confirmed.
+      required:
+        - count
+      additionalProperties: false
+      description: Remove every Sprite of this instance.
+    InstanceSpritesRemoved:
+      type: object
+      properties:
+        deleted:
+          type: integer
+        failed:
+          type: array
+          items:
+            type: string
+          description: Names that could not be deleted.
+      required:
+        - deleted
+        - failed
+      additionalProperties: {}
+      description: Result of removing this instance's Sprites.
     InstanceStorageCapabilities:
       type: object
       properties:
@@ -13966,6 +14307,27 @@ components:
             required:
               - name
             additionalProperties: false
+        runtimeHints:
+          type: object
+          properties:
+            runtime:
+              type: string
+            restrictedNetwork:
+              type: string
+              enum:
+                - refused
+                - dns-allowlist
+            droppedExtensions:
+              type: array
+              items:
+                type: string
+            droppedCatalogStdio:
+              type: array
+              items:
+                type: string
+          required:
+            - runtime
+          additionalProperties: false
         unsupported:
           description: Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent.
           type: object
