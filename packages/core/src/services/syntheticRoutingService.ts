@@ -371,13 +371,16 @@ export class SyntheticRoutingService {
    * Members are checked in priority order so health probes reflect the same
    * failover tiers as workload routing, while remaining side-effect free.
    */
-  async healthCheck(session: SyntheticRoutingSession): Promise<boolean> {
+  async healthCheck(
+    session: SyntheticRoutingSession,
+    probe: (agent: Agent) => Promise<boolean> = agent => agent.healthCheck(),
+  ): Promise<boolean> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
     if (!synthetic) {
       const agent = this.getDirectAgent(session.requestedAgentAlias);
       if (!agent?.config.enabled || !session.isPhysicalAgentEligible(agent)) return false;
       try {
-        return await agent.healthCheck();
+        return await probe(agent);
       } catch {
         return false;
       }
@@ -399,7 +402,7 @@ export class SyntheticRoutingService {
 
     for (const candidate of candidates) {
       try {
-        if (await candidate.agent.healthCheck()) return true;
+        if (await probe(candidate.agent)) return true;
       } catch {
         // A failed probe makes only this member unavailable; keep checking the
         // remaining members and lower-priority failover tiers.

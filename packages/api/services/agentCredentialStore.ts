@@ -25,6 +25,7 @@ import {
   withoutPastedClaudeAuthentication,
   writeCredentialStoreFiles,
   type AgentConfig,
+  type CredentialFileReader,
   type CredentialStoreKind,
   type CredentialStoreWrite,
 } from '@propr/core';
@@ -73,12 +74,15 @@ function storeRoot(stores: AgentCredentialStores, store: CredentialStoreKind): s
  * absent. Mutations must use {@link strictRead}, or a failed read would be
  * merged as an empty document and overwrite the existing file.
  */
-function reader(stores: AgentCredentialStores) {
+function reader(stores: AgentCredentialStores, onError?: () => void) {
   return (store: CredentialStoreKind, relative: string): Buffer | undefined => {
     const root = store === 'data' ? stores.data : stores.config;
     if (!root) return undefined;
     try { return readCredentialStoreFile(root, relative); }
-    catch { return undefined; }
+    catch {
+      onError?.();
+      return undefined;
+    }
   };
 }
 
@@ -251,6 +255,32 @@ export interface RemoteCredentialProblemOptions {
   loadSettings?: () => Promise<Record<string, unknown>>;
 }
 
+type StoredAgentAuth = { status: 'ready' } | { status: 'not_signed_in' | 'expired' | 'unknown'; problem: string };
+const AUTH_READY = { status: 'ready' } as const;
+const CLAUDE_LOGIN_EXPIRED = 'The stored Claude login has expired. Sign in again from Edit agent.';
+
+function claudeLoginExpired(content: Buffer | undefined, now: number): boolean {
+  if (!content) return false;
+  try {
+    const oauth = JSON.parse(content.toString('utf8'))?.claudeAiOauth;
+    // The CLI can refresh an expired access token when it still has a refresh token.
+    return typeof oauth?.accessToken === 'string' && oauth.accessToken.length > 0
+      && typeof oauth.expiresAt === 'number' && oauth.expiresAt > 0 && oauth.expiresAt <= now
+      && !(typeof oauth.refreshToken === 'string' && oauth.refreshToken.trim());
+  } catch {
+    return false;
+  }
+}
+
+function storedLoginStatus(type: AgentConfig['type'], read: CredentialFileReader, now: number) {
+  if (type !== 'claude') {
+    return storedLoginPresent(type, read) || storedConfigCredentialPresent(type, read) ? 'ready' : undefined;
+  }
+  const login = read('config', '.credentials.json');
+  if (!login?.length) return undefined;
+  return claudeLoginExpired(login, now) ? 'expired' : 'ready';
+}
+
 /**
  * Why a remote run of the agent would have nothing to authenticate with, or
  * undefined when it has a credential execution supplies to the run: a pasted
@@ -265,23 +295,36 @@ export interface RemoteCredentialProblemOptions {
 export async function remoteCredentialProblem(
   agent: AgentConfig, options: RemoteCredentialProblemOptions = {},
 ): Promise<string | undefined> {
+  const auth = await readStoredAgentAuth(agent, options);
+  return auth.status === 'ready' ? undefined : auth.problem;
+}
+
+export async function readStoredAgentAuth(
+  agent: AgentConfig, options: RemoteCredentialProblemOptions = {}, now = Date.now(),
+): Promise<StoredAgentAuth> {
   const pasted = supportsPastedAgentCredentials(agent.type);
-  if (!pasted && loginCredentialPaths(agent).length === 0) return undefined;
-  if (agent.type === 'opencode' && offersCredentialFreeModel(agent)) return undefined;
-  if (environmentCredentialPresent(agent)) return undefined;
+  if (!pasted && loginCredentialPaths(agent).length === 0) return AUTH_READY;
+  if (agent.type === 'opencode' && offersCredentialFreeModel(agent)) return AUTH_READY;
+  if (environmentCredentialPresent(agent)) return AUTH_READY;
   let storeProblem: string | undefined;
   try {
     // Vibe resolves its config directory as its run does (VIBE_CONFIG_PATH, no managed login path).
     const stores = agent.type === 'vibe' ? vibeExecutionStores(agent) : resolveAgentCredentialStores(agent);
-    const read = reader(stores);
-    if (storedLoginPresent(agent.type, read) || storedConfigCredentialPresent(agent.type, read)) return undefined;
-    if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return undefined;
+    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; });
+    if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
+    const login = storedLoginStatus(agent.type, read, now);
+    if (login === 'ready') return AUTH_READY;
+    if (login === 'expired' && !storeProblem) return { status: 'expired', problem: CLAUDE_LOGIN_EXPIRED };
   } catch (error) {
     storeProblem = (error as Error).message;
   }
-  if (agent.type === 'vibe' && await settingsMistralKeyPresent(agent, options)) return undefined;
-  if (storeProblem) return storeProblem;
-  if (agent.type === 'vibe') {
+  if (agent.type === 'vibe' && await settingsMistralKeyPresent(agent, options)) return AUTH_READY;
+  if (storeProblem) return { status: 'unknown', problem: storeProblem };
+  return { status: 'not_signed_in', problem: missingCredentialMessage(agent.type, pasted) };
+}
+
+function missingCredentialMessage(type: AgentConfig['type'], pasted: boolean): string {
+  if (type === 'vibe') {
     return 'No Mistral API key or Vibe login is available to this agent. Set MISTRAL_API_KEY or add a .env or credentials.json to its config directory, then check again.';
   }
   return pasted

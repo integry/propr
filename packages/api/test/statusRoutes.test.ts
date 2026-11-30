@@ -1,5 +1,8 @@
 /* eslint-disable max-lines */
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, afterEach, test } from 'node:test';
 import type { Request, Response as ExpressResponse } from 'express';
 import type { Agent, AgentConfig } from '@propr/core';
@@ -77,6 +80,7 @@ const MANAGED_ENV_VARS = [
   'API_PUBLIC_URL',
   'AGENT_DOCKER_IMAGE',
   'CLAUDE_CONFIG_PATH',
+  'PROPR_AGENT_RUNTIME',
 ] as const;
 
 const originalEnv: Record<string, string | undefined> = Object.fromEntries(
@@ -178,6 +182,7 @@ function configureStatusEnv(): void {
   for (const key of MANAGED_ENV_VARS) delete process.env[key];
   process.env.NODE_ENV = 'test';
   process.env.PROPR_DEMO_MODE = 'false';
+  process.env.PROPR_AGENT_RUNTIME = 'docker';
 }
 
 async function createRoutes(deps: StatusRoutesDeps) {
@@ -316,9 +321,13 @@ test('/api/status reports Claude auth not applicable when no agents are configur
   });
   const body = await readStatus({
     agentRegistry: createRegistry([createAgent(implicitDefault, async () => false)]),
+  }, () => {
+    process.env.AGENT_DOCKER_IMAGE = 'propr/agent:bundle-test';
+    process.env.PROPR_AGENT_RUNTIME = 'sprites';
   });
 
   assert.deepEqual(body.agents, []);
+  assert.deepEqual(body.agentAuth, []);
   assert.equal(body.claudeAuth, 'not_applicable');
 });
 
@@ -349,6 +358,7 @@ test('/api/status derives Claude applicability and health from enabled configure
   const codex = createAgentConfig();
   const healthyClaude = createAgentConfig({
     id: 'claude-healthy', type: 'claude', alias: 'claude-healthy',
+    envVars: { ANTHROPIC_API_KEY: 'test-key' },
   });
   const unhealthyClaude = createAgentConfig({
     id: 'claude-unhealthy', type: 'claude', alias: 'claude-unhealthy',
@@ -453,6 +463,7 @@ test('/api/status isolates system notification projection failures', async () =>
 
 test('/api/status surfaces unified agent image outages', async () => {
   const body = await readStatus({
+    loadAgents: async () => [createAgentConfig()],
     agentRegistry: createRegistry([], {
       getOperationalStatus: () => ({
         unifiedAgentImage: {
@@ -482,6 +493,48 @@ test('/api/status surfaces unified agent image outages', async () => {
     type: 'agent_runtime_unified_image_unavailable',
     message: 'Unified agent image is unavailable (propr/agent:bundle-test): pull failed',
   }]);
+});
+
+test('/api/status uses stored remote credentials without inspecting Docker', async t => {
+  const configPath = await mkdtemp(join(tmpdir(), 'propr-remote-status-'));
+  t.after(() => rm(configPath, { recursive: true, force: true }));
+  const credentialPath = join(configPath, '.credentials.json');
+  const now = Date.now();
+  for (const runtime of ['sprites', 'fly-machines']) {
+    await rm(credentialPath, { force: true });
+    const config = createAgentConfig({
+      id: 'claude-prod', alias: 'claude-prod', type: 'claude', configPath,
+      runtime: runtime === 'sprites' ? undefined : runtime,
+    });
+    let dockerProbes = 0;
+    const overrides = {
+      now: () => now,
+      loadAgents: async () => [config],
+      agentRegistry: createRegistry([createAgent(config, async () => { dockerProbes += 1; return false; })], {
+        getOperationalStatus: () => ({ unifiedAgentImage: { status: 'unavailable', error: 'Docker is unavailable' } }),
+      }),
+    };
+    const assertAuth = async (auth: string, health: string) => {
+      const body = await readStatus(overrides, () => {
+        if (runtime === 'sprites') process.env.PROPR_AGENT_RUNTIME = runtime;
+      });
+      assert.deepEqual(body.agents, [{ id: config.id, alias: config.alias, type: 'claude', status: health }]);
+      assert.deepEqual(body.agentAuth, [{ id: config.id, alias: config.alias, type: 'claude', status: auth }]);
+      assert.deepEqual(body.warnings, []);
+    };
+    const writeLogin = (expiresAt: number, refreshToken?: string) => writeFile(credentialPath, JSON.stringify({
+      claudeAiOauth: { accessToken: 'test-token', expiresAt, refreshToken },
+    }));
+
+    await assertAuth('not_signed_in', 'disconnected');
+    await writeLogin(now + 1_000);
+    await assertAuth('ready', 'connected');
+    await writeLogin(now - 1_000, 'test-refresh-token');
+    await assertAuth('ready', 'connected');
+    await writeLogin(now - 1_000);
+    await assertAuth('expired', 'disconnected');
+    assert.equal(dockerProbes, 0);
+  }
 });
 
 test('/api/status includes warnings field in demo mode', async () => {

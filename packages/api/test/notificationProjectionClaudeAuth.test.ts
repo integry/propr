@@ -34,43 +34,54 @@ after(async () => {
   await closeEventPublisher();
 });
 
-describe('Claude auth health projection', { concurrency: false }, () => {
-  test('preserves an unknown applicable auth state as a failure', async () => {
-    await projection.projectSystemSnapshot({ timestamp: iso(), claudeAuth: 'unknown' });
+const claude = { id: 'claude-1', type: 'claude', alias: 'claude-production' };
 
-    const event = await database('notification_events').first();
-    assert.equal(event.kind, 'system_failure');
-    assert.deepEqual(JSON.parse(event.target_json), {
-      type: 'system_failure', component: 'claudeAuth',
-    });
-    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+describe('Agent auth health projection', { concurrency: false }, () => {
+  test('a fresh instance or unavailable configuration raises no auth failure', async () => {
+    await projection.projectSystemSnapshot({ timestamp: iso(), claudeAuth: 'disconnected', agentAuth: [] });
+    await projection.projectSystemSnapshot({ timestamp: iso(), claudeAuth: 'unknown' });
+    assert.equal(await countNotificationEvents(database), 0);
   });
 
-  test('treats not-applicable as healthy and warns again when re-enabled unhealthy', async () => {
-    const snapshot = {
-      timestamp: iso(), api: 'healthy', redis: 'connected', daemon: 'running',
-      worker: 'running', githubAuth: 'connected', githubEventIntakeStatus: 'active',
-      claudeAuth: 'disconnected', indexing: 'idle',
+  test('agents still being set up do not create system failures', async () => {
+    const types = ['claude', 'codex', 'pi', 'opencode', 'vibe', 'antigravity'];
+    await projection.projectSystemSnapshot({
+      timestamp: iso(), claudeAuth: 'disconnected',
+      agentAuth: types.map(type => ({ id: type, alias: type, type, status: 'not_signed_in' })),
+    });
+    assert.equal(await countNotificationEvents(database), 0);
+  });
+
+  test('names the agent with the expired login and dismisses its alert on recovery or disable', async () => {
+    const project = async (agentAuth: Array<Record<string, string>>) => {
+      clock += 1_000;
+      await projection.projectSystemSnapshot({ timestamp: iso(), agentAuth });
     };
-    await projection.projectSystemSnapshot(snapshot);
+    const expired = { ...claude, status: 'expired' };
+    const ready = { ...claude, status: 'ready' };
+    const anotherClaude = { ...ready, id: 'claude-2', alias: 'claude-backup' };
+    await project([ready, anotherClaude]);
+    await project([expired, anotherClaude]);
+    await project([expired, anotherClaude]);
+    const event = await database('notification_events').first();
+    assert.equal(event.title, 'Claude agent “claude-production” needs sign-in');
+    assert.match(event.body, /login.+has expired/);
+    assert.equal(JSON.parse(event.metadata_json).componentLabel, 'Agent sign-in');
     assert.equal(await countNotificationEvents(database), 1);
     assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
 
-    clock += 1_000;
-    await projection.projectSystemSnapshot({
-      ...snapshot, timestamp: iso(), claudeAuth: 'not_applicable',
-    });
-    assert.equal(
-      await countNotificationEvents(database),
-      1,
-      'disabling Claude must not create a recovery notification',
-    );
+    await projection.projectSystemSnapshot({ timestamp: iso(), claudeAuth: 'unknown' });
+    await project([{ ...claude, status: 'unknown' }, anotherClaude]);
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+    await project([ready, anotherClaude]);
     assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
 
-    clock += 1_000;
-    await projection.projectSystemSnapshot({ ...snapshot, timestamp: iso() });
+    await project([expired, anotherClaude]);
     assert.equal(await countNotificationEvents(database), 2);
     assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+    await project([anotherClaude]);
+    assert.equal(await countNotificationEvents(database), 2);
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
   });
 
   test('reconciles a legacy stale card without changing unrelated inbox history', async () => {
