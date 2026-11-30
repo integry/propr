@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { readdirSync } from 'node:fs';
+import { load } from 'cheerio';
 import { PROPR_APP_INSTALL_URL, storeConnectEnrollment, type ConnectEnrollment } from '../src/flyLaunch/connectSetup.ts';
 import { storeManifestCredentials, type ManifestCredentials } from '../src/flyLaunch/githubSetup.ts';
 import { applyLaunchEnv, GITHUB_APP_KEY_FILE, readLaunchConfig, setupRequired, writeLaunchConfig, type LaunchConfig } from '../src/flyLaunch/launchConfig.ts';
@@ -1228,8 +1229,13 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assert.match(page, /<details class="advanced"><summary>Advanced: build your own agent image<\/summary>[^]*Dockerfile.agent/);
     assert.match(page, /\.option:not\(:has\(input\[name=runtime\]:checked\)\) \.panel\{display:none\}/, 'unchosen options are collapsed');
     // Hints are one sentence; longer explanations sit behind "Why?".
-    for (const [, hint] of page.matchAll(/<p class="hint">(.*?)<\/p>/g)) {
-        assert.ok(hint.replace(/<[^>]+>/g, '').split(/[.!?](?:\s|$)/).filter(part => part.trim()).length <= 1, `one sentence: ${hint}`);
+    const $ = load(page);
+    const hints = $('p.hint');
+    assert.ok(hints.length > 0, 'the runtime page has hints');
+    for (const hint of hints.toArray()) {
+        const text = $(hint).text();
+        const sentences = text.split(/[.!?](?:\s|$)/).filter(part => part.trim());
+        assert.ok(sentences.length <= 1, `expected at most one sentence in "${text}"`);
     }
     assert.ok((page.match(/<details class="why">/g) ?? []).length >= 2);
 });
