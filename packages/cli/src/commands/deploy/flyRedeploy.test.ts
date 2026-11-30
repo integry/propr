@@ -165,46 +165,17 @@ test("a hosted-relay redeploy needs only PROPR_ADMIN_USERS and maps a newly adde
   }
 });
 
-test("an explicit hosted URL still works with the original Fly secret name", async () => {
+test("a retained operator-supplied URL alone does not establish hosted device sign-in", async () => {
   const app = flyApp();
   const envFile = { PROPR_GH_RELAY_URL: DEFAULT_PROPR_GH_RELAY_URL };
   await deploy(app, {}, envFile, "gh");
   assert.equal(app.secrets.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
+  const before = { ...app.secrets };
+  await assert.rejects(deploy(app, {}, {}), /nobody can sign in.*cannot verify the relay URL stored on Fly/);
+  assert.deepEqual(app.secrets, before);
   const env = await deploy(app, {}, envFile);
   assert.equal(env.PROPR_GH_RELAY_TOKEN, "shared-relay-token");
   assert.equal(env.PROPR_GH_RELAY_URL, DEFAULT_PROPR_GH_RELAY_URL);
-});
-
-test("a Flyctl redeploy reuses a legacy device enrollment with no relay settings in the env file", async () => {
-  const app = flyApp("flyctl");
-  const retained = {
-    GH_AUTH_MODE: "relay",
-    GH_INSTALLATION_ID: "9001",
-    GITHUB_EVENT_INTAKE_MODE: "routing_websocket",
-    PROPR_ADMIN_USERS: "owner",
-    PROPR_DEMO_MODE: "false",
-    PROPR_GH_RELAY_TOKEN: "legacy-relay-token",
-    PROPR_GH_RELAY_URL: DEFAULT_PROPR_GH_RELAY_URL,
-    SESSION_SECRET: "legacy-session",
-    SYSTEM_TASK_SECRET: "legacy-task",
-    SPRITES_TOKEN: "legacy-sprites-token",
-  };
-  Object.assign(app.secrets, retained);
-  const setSecrets = app.target.setSecrets;
-  app.target.setSecrets = async (name, values) => {
-    assert.deepEqual(Object.keys(values).sort(), ["GITHUB_EVENT_INTAKE_MODE", "PROPR_ADMIN_USERS", "PROPR_DEMO_MODE"]);
-    await setSecrets(name, values);
-  };
-  const noEnrollment: FlyRelayDeps = {
-    discoverInstallationId: async () => assert.fail("redeploy discovered an installation"),
-    enrollRelayToken: async () => assert.fail("redeploy enrolled a token"),
-  };
-
-  const env = await deploy(app, { backend: "flyctl", legacyDocker: false }, {}, undefined, noEnrollment);
-
-  assert.deepEqual(app.secrets, retained);
-  for (const [name, value] of Object.entries(retained)) assert.equal(env[name], value, name);
-  assert.deepEqual(authModes(env), ["relay", "relay"]);
 });
 
 test("a failed Machine deploy leaves hosted enrollment reusable on retry", async () => {
