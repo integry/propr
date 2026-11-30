@@ -32,7 +32,7 @@ import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
 
-/** Whether Fly Machines runs the agent type and it has an interactive login: Claude Code, Codex and OpenCode (Vibe has none). */
+/** Whether the agent has an interactive login on Fly Machines. */
 export const flyLoginSupported = (type: AgentType): boolean => isRemoteAgentType(type) && isAgentLoginSupported(type);
 
 // Operator catalog executables are not part of the Fly image contract: those servers stay refused (explicit) or dropped (auto-applied).
@@ -89,7 +89,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
      * PROPR_FLY_MACHINES_MAX slot and is destroyed when the returned process is closed.
      */
     async startLogin(request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
-        if (!flyLoginSupported(request.agentType)) throw new Error('Fly Machines supports the Claude Code, Codex and OpenCode logins');
+        if (!flyLoginSupported(request.agentType)) throw new Error(`Fly Machines cannot run the ${request.agentType} login`);
         const config = flyConfig(this.environment);
         const { startFlyLogin } = await import('./fly/flyLogin.js');
         return startFlyLogin(this.client ?? new MachinesClient(config), config, request);
@@ -100,7 +100,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const extension = extensionLaunchForRun(this.kind, [], { ...options, agentRun: { spec } });
         const extensionRefusal = extension && extensionLaunchRefusal(this, extension.requires);
         if (extensionRefusal) throw extensionRefusal;
-        if (spec.network.mode !== 'bridge' || spec.network.restriction || spec.network.policy?.mode === 'restricted' ||
+        if ((spec.network.mode !== 'bridge' && !(spec.workspace.mode === 'none' && spec.network.mode === 'none')) || spec.network.restriction || spec.network.policy?.mode === 'restricted' ||
             spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') throw new Error('Fly Machines requires open networking and a reachable MCP URL');
         assertNativeLogAdmission(options.diagnostics);
         const config = flyConfig(this.environment);

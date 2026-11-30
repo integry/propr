@@ -97,6 +97,22 @@ describe('Pi model discovery service', () => {
     assert.equal(h.runs(), 4);
   });
 
+  test('discovery uses the effective runtime and refreshes the catalog when it changes', async () => {
+    let runtime = 'sprites';
+    const launched: Array<string | undefined> = [];
+    const discover = createPiModelDiscovery({
+      loadAgents: async () => [pi],
+      resolveRuntime: async () => runtime,
+      createAgent: config => ({ discoverModels: async () => { launched.push(config.runtime); return listed; } }),
+    });
+
+    assert.deepEqual((await discover(pi.id))?.providers, ['openai-codex', 'openrouter']);
+    assert.equal((await discover(pi.id))?.cached, true);
+    runtime = 'fly-machines';
+    assert.equal((await discover(pi.id))?.cached, false);
+    assert.deepEqual(launched, ['sprites', 'fly-machines']);
+  });
+
   test('a cached listing serves labels and catalog notices for the current alias and models', async () => {
     const agents: AgentConfig[] = [{ ...pi }];
     const h = harness({ agents });

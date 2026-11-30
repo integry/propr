@@ -74,7 +74,7 @@ export function isLoopbackMcpUrl(url: string): boolean {
  * from an allowed domain, and never reaches private addresses).
  */
 export function spriteNetworkPolicy(spec: AgentRunSpec, gatewayUrls: readonly string[] = []): NetworkPolicy | undefined {
-    if (spec.network.mode === 'named') throw new Error(`Sprites cannot join network "${spec.network.name}"`);
+    if (spec.network.mode === 'named' || (spec.network.mode === 'none' && spec.workspace.mode !== 'none')) throw new Error(`Sprites cannot join network "${spec.network.name}"`);
     const mcpHost = spriteMcpGrantHost(spec.mcpGrant);
     const { restriction, policy } = spec.network;
     if (!restriction && policy?.mode !== 'restricted') return undefined;

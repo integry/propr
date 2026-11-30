@@ -8,7 +8,7 @@ The worker selects the agent’s configured runtime, then the instance default (
 
 | Capability | Docker (`docker`) | Sprites (`sprites`) | Fly Machines (`fly-machines`) |
 | --- | --- | --- | --- |
-| Coding agents | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, Pi | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe | Claude Code, Codex, OpenCode, Mistral Vibe |
+| Coding agents | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, Pi | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, Pi | Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, Pi |
 | Workspace | Host worktree or clone | Clone with scoped token | Clone with scoped token |
 | Isolation and lifetime | Container per run on the operator’s daemon | One run per leased Sprite, restored to a clean checkpoint before reuse | Fresh Machine per run, destroyed after result retrieval |
 | Restricted network | Worker allowlist proxy | Sprite DNS allowlist | Restricted runs refused |
@@ -87,9 +87,9 @@ A runtime declares support with the `supportsRuntimePackages` capability. A cust
 
 ## Fly Machines
 
-Set `PROPR_AGENT_RUNTIME=fly-machines` on the worker or `runtime: fly-machines` on a Claude Code, Codex, OpenCode or Mistral Vibe agent. Each task gets a new Machine in `PROPR_FLY_APP`. Set `PROPR_FLY_API_TOKEN` to a deploy token scoped to that app, or supply it in `FLY_API_TOKEN`. Use a dedicated agent app in the control plane’s Fly organization.
+Set `PROPR_AGENT_RUNTIME=fly-machines` on the worker or `runtime: fly-machines` on an individual agent. Each task gets a new Machine in `PROPR_FLY_APP`. Set `PROPR_FLY_API_TOKEN` to a deploy token scoped to that app, or supply it in `FLY_API_TOKEN`. Use a dedicated agent app in the control plane’s Fly organization.
 
-Build the unified agent image from the repository root with `fly deploy --remote-only --build-only --push --dockerfile Dockerfile.agent -a <agent-app>`. On an app with no releases, a remote build can push only by digest. Copy the manifest digest from the build output’s `pushing manifest … @sha256:` line and set `PROPR_FLY_IMAGE=registry.fly.io/<agent-app>@sha256:<digest>` on the worker. The selected image supplies every provider CLI version (the `Dockerfile.agent` pins).
+Build the unified agent image from the repository root with `fly deploy --remote-only --build-only --push --dockerfile Dockerfile.agent -a <agent-app>`. On an app with no releases, a remote build can push only by digest. Copy the manifest digest from the build output’s `pushing manifest … @sha256:` line and set `PROPR_FLY_IMAGE=registry.fly.io/<agent-app>@sha256:<digest>` on the worker. The selected image supplies the pinned CLIs and entrypoints for all six agents.
 
 `PROPR_FLY_REGION` selects a region. Fly chooses the placement when it is unset. `PROPR_FLY_MACHINE_SIZE` accepts `shared-cpu-<n>x` or `performance-<n>x` and defaults to `shared-cpu-2x`. `PROPR_FLY_MACHINE_MEMORY_MB` defaults to 2048. `PROPR_FLY_BOOT_TIMEOUT` sets the time allowed for creation, image pull and guest readiness in seconds (default 300).
 
@@ -109,7 +109,7 @@ To verify a deployment, set `PROPR_FLY_LIVE_TOKEN`, `PROPR_FLY_LIVE_APP` and `PR
 
 The worker runs on Node 24, the range `@fly/sprites` 0.2.5 declares (`>=24.0.0`), and pins the SDK to that version. CI smoke-tests the pinned SDK on the `.nvmrc` Node version, and the live runtime suite checks service compatibility before merge. For Extension Library items see [Extensions by runtime](#extensions-by-runtime).
 
-Set `PROPR_AGENT_RUNTIME=sprites` on the worker, or set `runtime: sprites` on an individual Claude Code, Codex, Antigravity, OpenCode or Mistral Vibe agent. Supply an organization token in the worker’s `PROPR_SPRITES_TOKEN` environment variable (`SPRITES_TOKEN` is also accepted). The worker defaults `SPRITES_CLIENT_SIGNALS` to `0` unless the operator sets it. Runs use the clone workspace transport. Restricted runs use the Sprite's DNS allowlist, which the worker applies before the run and clears after restoring the checkpoint. Runs reach ProPR MCP as described in [ProPR MCP from Sprites](#propr-mcp-from-sprites). See [Restricted mode on Fly Sprites](../features/execution-safety.md#restricted-mode-on-fly-sprites).
+Set `PROPR_AGENT_RUNTIME=sprites` on the worker, or set `runtime: sprites` on an individual agent. Supply an organization token in the worker’s `PROPR_SPRITES_TOKEN` environment variable (`SPRITES_TOKEN` is also accepted). The worker defaults `SPRITES_CLIENT_SIGNALS` to `0` unless the operator sets it. Runs use the clone workspace transport. Restricted runs use the Sprite's DNS allowlist, which the worker applies before the run and clears after restoring the checkpoint. Runs reach ProPR MCP as described in [ProPR MCP from Sprites](#propr-mcp-from-sprites). See [Restricted mode on Fly Sprites](../features/execution-safety.md#restricted-mode-on-fly-sprites).
 
 ### OpenCode and Mistral Vibe on remote runtimes
 
@@ -123,6 +123,8 @@ Credentials come from the agent configuration, as for the other agents: the per-
 | OpenCode | `config` at `/home/node/.config/opencode` and, when configured, `data` at `/home/node/.local/share/opencode-source` (`auth.json`, `account.json`) | Refreshed `auth.json` and `account.json` of either store, written back through the credential broker |
 
 Vibe's prompt file is uploaded root-owned and read-only to the path Docker binds it at (`/home/node/propr-prompt.txt`). Its runtime home (`/tmp/propr-vibe-home`, a host bind on Docker) is a directory created in the Machine or Sprite for the run. After the run the worker copies `propr-export/export.json` from it, read by the `node` user without following links, into the worker's runtime home, where Vibe's cost parsing reads it. OpenCode's output and costs come from its JSON stdout, which both runtimes capture like every agent's. Stored provider keys in the credential files (`apiKey`, `key`, `access`, `refresh` and token fields) and provider key variables (`*_API_KEY`, `*_TOKEN`) are redacted from Fly Machines output.
+
+Pi runs on both remote runtimes. Sprites provision `@earendil-works/pi-coding-agent` at the `PI_CLI_VERSION` pin with Node.js 22.19 or later and verify the same CLI flags as the agent image. Pi imports the files it needs into a disposable agent directory, and the worker collects refreshed credentials before restoring the Sprite or destroying the Fly Machine. Pi’s credential check and model discovery run without a repository checkout or network access.
 
 ### ProPR MCP from Sprites
 

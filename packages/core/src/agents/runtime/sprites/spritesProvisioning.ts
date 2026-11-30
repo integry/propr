@@ -32,8 +32,6 @@ function isSpriteCreateCapacityError(error: unknown) {
                 [response.errorCode, response.message].join(' ')));
 }
 
-const noPackages: SpritePackageSource = async () => [];
-
 async function complete(stream: AsyncIterable<StreamMessage>) {
     let finished = false;
     for await (const message of stream) {
@@ -45,6 +43,7 @@ async function complete(stream: AsyncIterable<StreamMessage>) {
 
 const setupFiles = ['sprites-agent-setup.sh', 'sprites-launcher.py', 'sprites-mcp-forward.sh', 'gh-wrapper.sh', 'extension-stdio-bridge.mjs',
     'claude-entrypoint.sh', 'codex-entrypoint.sh', 'antigravity-entrypoint.sh', 'opencode-entrypoint.sh', 'vibe-entrypoint.sh',
+    'pi-entrypoint.sh', 'pi-credentials.py', 'oauth_refresh_policy.py', 'privileged-post-task.sh', 'task-file-transfer.py', 'opencode-credentials.py',
     'opencode-run.sh', 'vibe-prompt-file-runner.py'];
 
 export class SpritePool {
@@ -59,7 +58,7 @@ export class SpritePool {
     private readonly replacements: Array<{ work: Promise<Slot>; packagesDigest: string; key: string }> = [];
     private get closed() { return this.shutdown.signal.aborted; }
     constructor(private readonly client: SpriteClient, private readonly inventory?: SpriteInventory,
-        private readonly loadPackages: SpritePackageSource = noPackages) {
+        private readonly loadPackages: SpritePackageSource = async () => []) {
         inventory?.start(async () => {
             // Another worker is waiting at the cap: yield the least recently used idle Sprite.
             const idle = this.idle.shift();

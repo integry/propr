@@ -473,6 +473,8 @@ export interface AgentCredentialCheckResult {
     authType?: string;
     /** Human-readable explanation for not_ready and invalid. */
     message?: string;
+    /** Pi credential readiness by provider, with no credential values. */
+    providerStatuses?: Record<string, AgentCredentialCheckResult['status']>;
 }
 
 // Re-export types that are commonly needed with agent types

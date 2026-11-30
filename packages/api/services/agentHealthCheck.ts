@@ -1,5 +1,5 @@
 import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
-import { effectiveAgentBaseImage, redactSecrets } from '@propr/core';
+import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
@@ -31,8 +31,8 @@ export interface AgentHealthResult {
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
   detail?: string;
   /**
-   * The provider credential status from an agent's own credential check (Pi:
-   * `pi auth check --no-refresh`), kept typed so callers can tell a missing
+   * Pi's provider credential status from its store or CLI check,
+   * kept typed so callers can tell a missing
    * login (`not_ready`) from an unusable one (`invalid`) without parsing
    * `error`. Absent for agents checked with a prompt.
    */
@@ -44,6 +44,7 @@ export interface AgentHealthCredentials {
   provider?: string;
   /** Provider-reported reason code, e.g. `credentials_not_configured`. */
   reason?: string;
+  providerStatuses?: AgentCredentialCheckResult['providerStatuses'];
 }
 
 function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealthCredentials {
@@ -51,6 +52,7 @@ function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealth
     status: credentials.status,
     ...(credentials.provider ? { provider: credentials.provider } : {}),
     ...(credentials.reason ? { reason: credentials.reason } : {}),
+    ...(credentials.providerStatuses ? { providerStatuses: credentials.providerStatuses } : {}),
   };
 }
 
@@ -114,18 +116,31 @@ export function createAgentHealthCheck(dependencies: {
       return { agentId: config.id, status: 'error', errorCode: 'runtime_unavailable',
         error: redactSecrets(error instanceof Error ? error.message : 'Could not check the agent runtime.').slice(0, 2000) };
     }
-    return readiness && await remoteResult(config, readiness);
+    return readiness && await remoteResult(config, readiness, fresh);
   }
 
-  async function remoteResult(config: AgentConfig, readiness: RemoteRuntimeReadiness): Promise<AgentHealthResult> {
+  async function remoteResult(config: AgentConfig, readiness: RemoteRuntimeReadiness, fresh: boolean): Promise<AgentHealthResult> {
     const base = { agentId: config.id, runtime: readiness.runtime };
     if (!readiness.ready) {
       return { ...base, status: 'error', errorCode: 'runtime_unavailable', error: redactSecrets(readiness.error || 'The agent runtime is unavailable.').slice(0, 2000) };
     }
-    const credentialProblem = await dependencies.remoteCredentialProblem?.(config);
-    if (credentialProblem) return { ...base, status: 'error', errorCode: 'auth_required', error: credentialProblem, ...(readiness.detail ? { detail: readiness.detail } : {}) };
+    const detail = readiness.detail ? { detail: readiness.detail } : {};
     const model = agentHealthModel(config);
-    return { ...base, status: 'ready', ...(model ? { model } : {}), ...(readiness.detail ? { detail: readiness.detail } : {}) };
+    if (config.type === 'pi') {
+      if (!model) return { ...base, ...detail, status: 'error', errorCode: 'unknown', error: 'No models configured. Edit this agent to add a model.' };
+      try {
+        const credentials = fresh
+          ? await dependencies.createAgent({ ...config, runtime: readiness.runtime }).checkCredentials!(model)
+          : checkStoredPiCredentials(config, model);
+        return { ...base, ...detail, ...credentialCheckResult(config.id, model, credentials) };
+      } catch (error) {
+        return { ...base, ...detail, model, status: 'error', errorCode: healthErrorCode(error),
+          error: redactSecrets(error instanceof Error ? error.message : 'Agent check failed.').slice(0, 2000) };
+      }
+    }
+    const credentialProblem = await dependencies.remoteCredentialProblem?.(config);
+    if (credentialProblem) return { ...base, ...detail, status: 'error', errorCode: 'auth_required', error: credentialProblem };
+    return { ...base, ...detail, status: 'ready', ...(model ? { model } : {}) };
   }
 
   // Share worker requests across providers using the same exact image.
@@ -147,14 +162,22 @@ export function createAgentHealthCheck(dependencies: {
     }
   }
 
-  return async function check(agentId: string, fresh = false): Promise<AgentHealthResult | undefined> {
+  async function currentRemoteResult(config: AgentConfig, fresh: boolean, result: AgentHealthResult) {
+    if (config.type === 'pi' && fresh) {
+      const current = (await loadEffectiveAgents()).find(agent => agent.id === config.id);
+      if (JSON.stringify(current) !== JSON.stringify(config)) return check(config.id);
+    }
+    return result;
+  }
+
+  async function check(agentId: string, fresh = false): Promise<AgentHealthResult | undefined> {
     const agents = await loadEffectiveAgents();
     pruneUnusedPreparations(agents);
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
     if (!config.enabled) return { agentId, status: 'disabled' };
     const remote = await remoteCheck(config, fresh);
-    if (remote) return remote;
+    if (remote) return currentRemoteResult(config, fresh, remote);
     const key = JSON.stringify(config);
     let preparationResult: AgentHealthResult | undefined;
     if (dependencies.imageExists && dependencies.prepareImage) {
@@ -247,5 +270,7 @@ export function createAgentHealthCheck(dependencies: {
     const result = await promise;
     const current = (await loadEffectiveAgents()).find(agent => agent.id === agentId);
     return JSON.stringify(current) === key ? result : check(agentId);
-  };
+  }
+
+  return check;
 }

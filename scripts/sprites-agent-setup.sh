@@ -39,6 +39,19 @@ pin_npm_cli() {
     installed_version "$bin_dir/$bin_name" | grep -qF "$version" || die "$bin_name is not at the pinned version $version"
 }
 
+# Verify the same CLI contract as Dockerfile.agent with an isolated Pi home.
+verify_pi_cli() (
+    local cli="$1" version="$2" work flag
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    export PI_CODING_AGENT_DIR="$work/agent" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 PI_OFFLINE=1
+    [ "$("$cli" --version)" = "$version" ] || die "pi is not at the pinned version $version"
+    "$cli" --help > "$work/help" 2>&1
+    for flag in --mode --print --model --thinking --tools --no-builtin-tools --session-dir --no-approve; do
+        grep -qE "(^|[[:space:],])${flag}([=[:space:],]|\$)" "$work/help" || die "pi --help does not list ${flag}"
+    done
+)
+
 # Installs uv <version> (Dockerfile.agent's uv image pin) into $bin_dir from its
 # release archive, checked against the release's published SHA-256.
 pin_uv() {
@@ -184,6 +197,7 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 : "${CLAUDE_CLI_VERSION:?CLAUDE_CLI_VERSION is required}"
 : "${CODEX_CLI_VERSION:?CODEX_CLI_VERSION is required}"
 : "${OPENCODE_CLI_VERSION:?OPENCODE_CLI_VERSION is required}"
+: "${PI_CLI_VERSION:?PI_CLI_VERSION is required}"
 : "${VIBE_CLI_VERSION:?VIBE_CLI_VERSION is required}"
 : "${VIBE_PYTHON_VERSION:?VIBE_PYTHON_VERSION is required}"
 : "${UV_VERSION:?UV_VERSION is required}"
@@ -194,6 +208,14 @@ link_sprite_node /.sprite/bin/node /usr/local/bin
 for tool in node npm git curl tar sha512sum mkfifo tee stat install useradd sed readlink unshare mount find; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool $tool is missing on this Sprite"
 done
+
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1)' \
+    || die "Pi requires Node.js 22.19 or later"
+if [ ! -x /usr/bin/python3 ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >&2
+fi
+[ -x /usr/bin/python3 ] || die "/usr/bin/python3 is required"
 
 prefix=/opt/propr
 bin_dir="$prefix/bin"
@@ -227,6 +249,8 @@ command -v gosu >/dev/null 2>&1 || ln -sf "$(command -v su-exec)" /usr/local/bin
 # --- pinned CLIs ---------------------------------------------------------
 pin_npm_cli @anthropic-ai/claude-code "$CLAUDE_CLI_VERSION" claude
 pin_npm_cli @openai/codex "$CODEX_CLI_VERSION" codex
+pin_npm_cli @earendil-works/pi-coding-agent "$PI_CLI_VERSION" pi
+verify_pi_cli "$bin_dir/pi" "$PI_CLI_VERSION"
 # Dockerfile.agent's package choice: series 1 pins are opencode-ai, later ones @opencode/cli.
 case "$OPENCODE_CLI_VERSION" in 1.*) opencode_package=opencode-ai ;; *) opencode_package=@opencode/cli ;; esac
 pin_npm_cli "$opencode_package" "$OPENCODE_CLI_VERSION" opencode
@@ -251,8 +275,11 @@ ln -sf "$bin_dir/agy" /usr/local/bin/agy
 
 # These entrypoints and the repository hook are invoked only after the privilege drop.
 install -d -m 0755 /opt/propr/entrypoints
-for script in claude-entrypoint.sh codex-entrypoint.sh antigravity-entrypoint.sh opencode-entrypoint.sh vibe-entrypoint.sh; do
+for script in claude-entrypoint.sh codex-entrypoint.sh antigravity-entrypoint.sh opencode-entrypoint.sh vibe-entrypoint.sh pi-entrypoint.sh; do
     install -m 0755 "$source_dir/$script" "/opt/propr/entrypoints/$script"
+done
+for helper in pi-credentials.py oauth_refresh_policy.py privileged-post-task.sh task-file-transfer.py opencode-credentials.py; do
+    install -m 0644 "$source_dir/$helper" "/opt/propr/$helper"
 done
 # The OpenCode stdin prompt runner and the Vibe prompt-file adapter, at the image's paths.
 install -m 0755 "$source_dir/opencode-run.sh" /usr/local/bin/opencode-run

@@ -10,11 +10,13 @@ export interface AgentHealthResult {
   runtime?: string;
   /** What a remote run uses, e.g. "Sprites, claude CLI 2.1.330". */
   detail?: string;
-  /** Provider credential status from the agent's no-refresh credential check (Pi). */
+  /** Provider credential status from Pi's store or no-refresh CLI check. */
   credentials?: {
     status: 'ready' | 'not_ready' | 'invalid';
     provider?: string;
     reason?: string;
+    /** Pi credential readiness by provider. */
+    providerStatuses?: Record<string, 'ready' | 'not_ready' | 'invalid'>;
   };
 }
 

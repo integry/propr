@@ -80,7 +80,8 @@ export interface StagedAgentRunCredentials {
 type CredentialBindMount = Extract<AgentRunMount, { type: 'bind' }> & { credentialStore: NonNullable<Extract<AgentRunMount, { type: 'bind' }>['credentialStore']> };
 
 function perRunCredentialMounts(spec: AgentRunSpec): CredentialBindMount[] {
-    return spec.mounts.filter((mount): mount is CredentialBindMount => mount.type === 'bind' && !!mount.credentialStore?.perRun);
+    // Pi's Docker entrypoint stages and syncs entries through a root-only canonical bind.
+    return spec.mounts.filter((mount): mount is CredentialBindMount => mount.type === 'bind' && !!mount.credentialStore?.perRun && mount.credentialStore.provider !== 'pi');
 }
 
 /**
