@@ -5,8 +5,8 @@
  * published agent image, Machines at once) and stays collapsed until chosen.
  * Without :has() support every option's fields are shown.
  */
-import { DEFAULT_AGENT_IMAGE, defaultAgentMachines, FREE_PLAN_MACHINES, SPRITES_TOKENS_URL } from './runtimeValidation.js';
-import { escapeHtml, externalLink, renderPage, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
+import { DEFAULT_AGENT_IMAGE, DEFAULT_SETUP_SPRITES_MAX, defaultAgentMachines, FREE_PLAN_MACHINES, SPRITES_TOKENS_URL } from './runtimeValidation.js';
+import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
 
 /** Non-secret values to keep after a failed check; tokens are never rendered back. */
 export interface RuntimeFormValues {
@@ -38,13 +38,19 @@ function option(id: string, checked: boolean, text: { title: string; description
 }
 
 function spritesPanel(prefix: string): string {
-    return `<label for="spritesToken">Sprites token</label><input id="spritesToken" name="spritesToken" type="password" autocomplete="off">
-<p class="hint">Create a token on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprites tokens page")}.</p>
-<p class="hint">Switch org there to use an org other than personal.</p>
-<p class="hint">Recommended scope:</p>
-<ol class="scope"><li>Name prefix: <code>${escapeHtml(prefix)}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li></ol>
-${why(`<p>The Free Plan allows 3 Sprites per org. Set a token cap of 2 or 3 to leave room for parallel agents if you raise the pool size (<code>PROPR_SPRITES_MAX</code>). Setup starts with one Sprite.</p>
-<p>The prefix limits access to this instance's Sprites, named <code>${escapeHtml(prefix)}&lt;id&gt;</code>. The token check lists Sprites under that prefix.</p>`)}
+    return `<p class="hint">Choose your organization on ${externalLink(SPRITES_TOKENS_URL, "Fly's Sprite tokens page")}.</p>
+<ol class="scope">
+<li>Click <strong>Create Token</strong> and copy the token. Fly only shows it once.</li>
+<li>New tokens are unrestricted.<br>Open the token's settings dropdown to scope it (optional, recommended).<ul>
+<li><strong>Name prefix</strong> <code>${escapeHtml(prefix)}</code> for this instance's Sprites</li>
+<li><strong>Max sprites</strong> 3 (or your plan's limit)</li>
+<li><strong>Expiry</strong> if you want one</li>
+</ul></li>
+<li>Paste the token here.</li>
+</ol>
+${secretField('spritesToken', 'Sprites token')}
+${why(`<p>ProPR sets up a pool of ${DEFAULT_SETUP_SPRITES_MAX} Sprites. Logins share the pool. If the pool is full, you can raise <code>PROPR_SPRITES_MAX</code> to 3 to make room for a login. The Free Plan allows 3 Sprites per organization.</p>
+<p>The token check lists Sprites under the instance's name prefix.</p>`)}
 ${why(`The Sprites belong to the Sprites organization, not to the Fly app, so deleting the app leaves them behind, using the organization's Sprite slots. Before you delete the app, open <strong>Settings → Maintenance → Agent runtime</strong> and select <strong>Remove all Sprites of this instance</strong>, or delete the Sprites named <code>${escapeHtml(prefix)}*</code> in the ${externalLink(SPRITES_DASHBOARD_URL, 'Sprites dashboard')}. ${externalLink(REMOVING_DOCS_URL, 'Removing ProPR')}`, 'Removing ProPR')}`;
 }
 
@@ -58,7 +64,7 @@ function flyMachinesPanel(agentApp: string, values: RuntimeFormValues, machinesD
 <div class="cmd"><pre>fly apps create ${span} &amp;&amp; fly tokens create deploy --app ${span} --expiry 8760h</pre></div>
 <p class="hint">Or create an app in the ${externalLink(FLY_DASHBOARD_URL, 'Fly dashboard')}.</p>
 <p class="hint">In the app, go to <strong>Tokens → Create deploy token</strong>.</p>
-<label for="flyToken">Deploy token for the agent app</label><input id="flyToken" name="flyToken" type="password" autocomplete="off">
+${secretField('flyToken', 'Deploy token for the agent app')}
 <p class="hint">The token the command printed; never an organization or personal token.</p>
 <label for="flyImage">Agent image</label><input id="flyImage" name="flyImage" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(DEFAULT_AGENT_IMAGE)}"${value(values.flyImage || DEFAULT_AGENT_IMAGE)}>
 <p class="hint">The published agent image for this ProPR version, pulled from Docker Hub.</p>

@@ -16,6 +16,7 @@ import type { LaunchRuntime } from './launchConfig.js';
 export const DEFAULT_AGENT_IMAGE = `propr/agent:${PROPR_VERSION}`;
 /** Machines the Fly Free Plan allows per organization, stopped ones included. */
 export const FREE_PLAN_MACHINES = 3;
+export const DEFAULT_SETUP_SPRITES_MAX = 2;
 /** The Sprites tokens page of the personal organization (other organizations switch org there). */
 export const SPRITES_TOKENS_URL = 'https://fly.io/dashboard/personal/sprites/tokens';
 
@@ -149,10 +150,10 @@ async function validateSprites(choice: RuntimeChoice, prefix: string | undefined
     } catch {
         return { ok: false, error: 'That Sprites token could not list Sprites. Check the token, its organization and its name prefix.' };
     }
-    // A small installation starts with one Sprite (the docs' recommendation for the Free Plan).
+    // Keep worker concurrency low while leaving a pool slot for interactive logins.
     return {
         ok: true,
-        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: '1', WORKER_CONCURRENCY: '1' },
+        env: { PROPR_AGENT_RUNTIME: 'sprites', SPRITES_TOKEN: token, PROPR_SPRITES_MAX: String(DEFAULT_SETUP_SPRITES_MAX), WORKER_CONCURRENCY: '1' },
         summary: spritesSummary(check),
     };
 }

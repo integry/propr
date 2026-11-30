@@ -1214,7 +1214,7 @@ test('setup wizard keeps primary paragraphs and list rows short', () => {
         $('.hint, details.why, .sr').remove();
         $('br').replaceWith('\u2028');
         $('.card p, .card li').each((_, row) => {
-            for (const line of $(row).text().split('\u2028')) {
+            for (const line of $(row).clone().find('ul, ol').remove().end().text().split('\u2028')) {
                 const text = line.trim().replace(/\s+/g, ' ');
                 assert.ok(text.length <= 90, `${name}: ${text.length} characters in "${text}"`);
             }
@@ -1258,9 +1258,16 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assertPageConventions(page, 'runtime');
     const prefix = spritesNamePrefix('propr-test', h.options.dataDir!);
     assert.ok(page.includes(`href="${SPRITES_TOKENS_URL}" target="_blank"`), 'links the Sprites tokens page in a new tab');
-    assert.match(page, /Switch org there/);
-    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li>`));
-    assert.match(page, /The Free Plan allows 3 Sprites per org\..*<code>PROPR_SPRITES_MAX<\/code>.*Setup starts with one Sprite\./);
+    const $ = load(page);
+    const scope = $('ol.scope > li').toArray().map(item => $(item).text());
+    assert.match(scope[0], /Click Create Token and copy the token\. Fly only shows it once\./);
+    assert.match(scope[1], /New tokens are unrestricted\./);
+    assert.match(scope[1], /Open the token's settings dropdown to scope it \(optional, recommended\)/);
+    assert.equal($('ol.scope code').text(), prefix);
+    assert.match(scope[1], /Max sprites 3 \(or your plan's limit\)/);
+    assert.match(scope[1], /Expiry if you want one/);
+    assert.equal(scope[2], 'Paste the token here.');
+    assert.match(page, /pool of 2 Sprites.*Logins share the pool.*<code>PROPR_SPRITES_MAX<\/code> to 3.*Free Plan allows 3 Sprites per organization/);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
     // Removing ProPR: the Sprites outlive the Fly app; the Settings action or the Sprites dashboard removes them.
     assert.match(page, /<details class="why"><summary>Removing ProPR<\/summary><div>The Sprites belong to the Sprites organization, not to the Fly app/);
@@ -1277,7 +1284,6 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assert.match(page, /<details class="advanced"><summary>Advanced: build your own agent image<\/summary>[^]*Dockerfile.agent/);
     assert.match(page, /\.option:not\(:has\(input\[name=runtime\]:checked\)\) \.panel\{display:none\}/, 'unchosen options are collapsed');
     // Hints are one sentence; longer explanations sit behind "Why?".
-    const $ = load(page);
     const hints = $('p.hint');
     assert.ok(hints.length > 0, 'the runtime page has hints');
     for (const hint of hints.toArray()) {
@@ -1286,6 +1292,32 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
         assert.ok(sentences.length <= 1, `expected at most one sentence in "${text}"`);
     }
     assert.ok((page.match(/<details class="why">/g) ?? []).length >= 2);
+});
+
+test('pasted wizard secrets render empty with masking and password manager opt-outs', async () => {
+    const h = await startWizard();
+    const claimPage = await (await h.request('/setup')).text();
+    const cookie = await claim(h);
+    const github = await (await h.request('/setup', { cookie })).text();
+    const runtime = runtimePage({ host: 'propr-test.fly.dev' }, {
+        admin: 'demo', controlPlaneApp: 'propr-test', spritesPrefix: 'propr-example-',
+    });
+
+    for (const [page, ids] of [[claimPage, ['code']], [github, ['githubToken']], [runtime, ['spritesToken', 'flyToken']]] as const) {
+        const $ = load(page);
+        assert.equal($('input[type="password"]').length, 0);
+        for (const id of ids) {
+            const input = $(`input#${id}.secret-masked`);
+            assert.equal(input.attr('type'), 'text');
+            assert.equal(input.attr('value'), undefined);
+            assert.equal(input.attr('autocomplete'), 'off');
+            assert.equal(input.attr('autocapitalize'), 'off');
+            assert.equal(input.attr('spellcheck'), 'false');
+            assert.equal(input.attr('data-lpignore'), 'true');
+            assert.ok(input.is('[data-1p-ignore][data-bwignore]'));
+            assert.equal($(`button[type="button"][aria-controls="${id}"]`).text(), 'Show');
+        }
+    }
 });
 
 test('agent runtime: the defaults save as shown, and the next step shows what the check found', async () => {
@@ -1309,6 +1341,7 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     // Sprites: listed under this instance's prefix; the summary replaces the earlier one.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'good-sprites' } })).status, 303);
     assert.deepEqual(seen, [spritesNamePrefix('propr-test', h.options.dataDir!)]);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_SPRITES_MAX, '2');
     finish = await (await h.request('/setup', { cookie })).text();
     assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));
@@ -1321,12 +1354,14 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
 test('a failed check re-renders the step with an inline error and a fresh button', async () => {
     const h = await startWizard();
     const cookie = await throughAdministrator(h);
-    const failed = await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'bad' } });
+    const secret = 'unrecognized-sprites-token';
+    const failed = await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: secret } });
     assert.equal(failed.status, 400);
     const page = await failed.text();
     assert.match(page, /<p class="error" role="alert">That Sprites token could not list Sprites/);
     assert.match(page, /<button type="submit" data-busy="Checking…">Check and save<\/button>/);
     assert.doesNotMatch(page, /class="notice"/);
+    assert.ok(!page.includes(secret));
 });
 
 /** Start a device sign-in from the GitHub step; returns the code page's path. */
