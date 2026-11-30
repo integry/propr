@@ -199,7 +199,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             });
             if (started.refusal) return started.refusal;
             const { pipeline } = started;
-            const live = startLiveOutputStreaming({ ...options, streamExtraOutput: undefined, onOverflow: () => {} }, () => '', () => '');
+            const live = startLiveOutputStreaming({ ...runOptions, streamExtraOutput: undefined, onOverflow: () => {} }, () => '', () => '');
             const scrub = new ExtensionStreamRedactor(prepared.secrets);
             const display = (message: string) => {
                 const match = /^propr-(stdout|stderr) (.*)$/.exec(message);
@@ -209,6 +209,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 if (typeof line !== 'string') return;
                 const clean = scrub.push(line) + scrub.finish() + '\n';
                 const stream = match[1] as 'stdout' | 'stderr';
+                // Capture Claude's session and message receipt times before the authoritative files are fetched.
+                if (stream === 'stdout' && spec.profile.agentType === 'claude') pipeline.observeSession(clean);
                 output.write(stream, clean);
                 live?.[stream](clean);
             };

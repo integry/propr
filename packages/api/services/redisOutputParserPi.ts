@@ -325,32 +325,31 @@ function processToolExecution(event: JsonRecord, timestamp: string, state: PiPar
  * own `message_end` was trimmed by retention. A message without an identity
  * cannot be told apart from one already projected, so it is left alone.
  */
-function recoverAssistantMessage(message: unknown, fallbackTimestamp: string, state: PiParseState): void {
+function recoverAssistantMessage(message: unknown, fallbackTimestamp: string, state: PiParseState, receivedAt?: string): void {
   if (!isRecord(message) || message.role !== 'assistant') return;
   const id = messageIdentity(message);
   if (!id || state.pi.endedMessageIds.has(id)) return;
-  const own = messageTimestamp(message);
+  const own = receivedAt ?? messageTimestamp(message);
   if (own) state.pi.lastTimestamp = own;
   processAssistantMessageEnd(message, own ?? fallbackTimestamp, state);
 }
 
-function processTurnEnd(event: JsonRecord, timestamp: string, state: PiParseState): void {
+function processTurnEnd(event: JsonRecord, timestamp: string, state: PiParseState, receivedAt?: string): void {
   // The turn's assistant message first, so its tool calls are announced with their arguments.
-  recoverAssistantMessage(event.message, timestamp, state);
+  recoverAssistantMessage(event.message, timestamp, state, receivedAt);
   if (!Array.isArray(event.toolResults)) return;
   for (const result of event.toolResults) {
     if (!isRecord(result) || typeof result.toolCallId !== 'string') continue;
     rememberToolCall(state, result.toolCallId, result.toolName, undefined);
-    // Each result's own time, as the stored parser reads it.
-    emitToolResult(state, result.toolCallId, { content: result.content, isError: result.isError === true }, messageTimestamp(result) ?? timestamp);
+    emitToolResult(state, result.toolCallId, { content: result.content, isError: result.isError === true }, receivedAt ?? messageTimestamp(result) ?? timestamp);
   }
 }
 
 /** `agent_end` lists the run's messages; its last assistant message is the final answer. */
-function processAgentEnd(event: JsonRecord, timestamp: string, state: PiParseState): void {
+function processAgentEnd(event: JsonRecord, timestamp: string, state: PiParseState, receivedAt?: string): void {
   if (!Array.isArray(event.messages)) return;
   const final = event.messages.findLast(message => isRecord(message) && message.role === 'assistant');
-  recoverAssistantMessage(final, timestamp, state);
+  recoverAssistantMessage(final, timestamp, state, receivedAt);
 }
 
 /**
@@ -374,13 +373,15 @@ export function processPiRecord(event: unknown, fallbackTimestamp: string, state
   if (!isPiRecord(event)) return false;
   const record = event as JsonRecord;
   const type = record.type as string;
+  const receivedAt = typeof record.proprReceivedAt === 'string' ? record.proprReceivedAt : undefined;
+  if (receivedAt) state.pi.lastTimestamp = receivedAt;
   if (type === 'session') {
-    if (typeof record.timestamp === 'string') state.pi.lastTimestamp = record.timestamp;
+    if (!receivedAt && typeof record.timestamp === 'string') state.pi.lastTimestamp = record.timestamp;
     return true;
   }
   if (type === 'message_start' || type === 'message_end') {
     const message = record.message as JsonRecord;
-    const own = messageTimestamp(message);
+    const own = receivedAt ?? messageTimestamp(message);
     if (own) state.pi.lastTimestamp = own;
     processMessage(type, message, own ?? timestampFor(state, fallbackTimestamp), state);
     return true;
@@ -388,8 +389,8 @@ export function processPiRecord(event: unknown, fallbackTimestamp: string, state
   const timestamp = timestampFor(state, fallbackTimestamp);
   if (type === 'message_update') processMessageUpdate(record.assistantMessageEvent as JsonRecord, timestamp, state);
   else if (PI_TOOL_EVENT_TYPES.has(type)) processToolExecution(record, timestamp, state);
-  else if (type === 'turn_end') processTurnEnd(record, timestamp, state);
-  else if (type === 'agent_end') processAgentEnd(record, timestamp, state);
+  else if (type === 'turn_end') processTurnEnd(record, timestamp, state, receivedAt);
+  else if (type === 'agent_end') processAgentEnd(record, timestamp, state, receivedAt);
   return true;
 }
 

@@ -8,6 +8,17 @@ after(async () => {
   await db.destroy();
 });
 
+test('Pi projects worker receipt time when the remote message clock is skewed', () => {
+  const message = { role: 'assistant', timestamp: Date.parse('2026-11-30T16:48:30Z'), content: [{ type: 'text', text: 'Checks passed.' }] };
+  const records = [
+    { type: 'message_end', message, proprReceivedAt: '2026-11-30T16:49:04.000Z' },
+    { type: 'agent_end', messages: [message], proprReceivedAt: '2026-11-30T16:49:05.000Z' },
+  ];
+  const events = new LiveOutputProjector({ taskId: 'pi-skew', epoch: '1', offset: 0 })
+    .feed(records.map(record => JSON.stringify(record)).join('\n') + '\n', 0);
+  assert.deepEqual(events.map(event => [event.content, event.timestamp]), [['Checks passed.', records[0].proprReceivedAt]]);
+});
+
 test('Pi JSON records are projected live, one record at a time, with the IDs of a full read', () => {
   const fixture = readFileSync(new URL('../../../test/fixtures/pi/pi-1.6.1-json-tool-task.jsonl', import.meta.url), 'utf8');
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
