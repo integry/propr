@@ -106,6 +106,22 @@ test('the digest lists the issue acceptance criteria with the agent statement fo
     });
 });
 
+test('publishes file citations at the implementation head in the summary, template and digest', async () => {
+    await withRepository(async ({ directory, base }) => {
+        const octokit = pullRequestOctokit({
+            '.propr/pr-template.md': '## summary\n{{summary}}\n\n## digest\n{{digest}}',
+        });
+        const citation = '[implementation](/home/node/workspace/app.js:1)';
+        const body = await publish(octokit, directory, {
+            diffBase: base, issueBody: '## Acceptance criteria\n\n- Pads the value',
+        }, `Updated ${citation}.\n\nAcceptance criteria:\n- AC1: met — [worktree file](${directory}/app.js:1)\n`);
+        assert.ok(body.includes('Updated [implementation](https://github.com/acme/app/blob/abcdef1234567/app.js#L1).'), body);
+        assert.ok(body.includes('— [worktree file](https://github.com/acme/app/blob/abcdef1234567/app.js#L1)'), body);
+        assert.ok(!body.includes('/home/node/workspace'), body);
+        assert.ok(!body.includes(directory), body);
+    });
+});
+
 test('without a pinned starting commit or a diff the description has no digest', async () => {
     await withRepository(async ({ directory, commit }) => {
         assert.ok(!(await publish(pullRequestOctokit(), directory, {})).includes('Review digest'));
