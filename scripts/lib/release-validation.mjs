@@ -21,6 +21,7 @@ export function validateRelease({
   packages,
   externalInternalDependencies = [],
   launcherManifest,
+  flyLaunchToml,
   changelog,
   releaseNotes,
 }) {
@@ -79,6 +80,16 @@ export function validateRelease({
     } else if (image !== `${repository}:${version}`) {
       errors.push(`Launcher ${name} image must use the ${repository} image repository`);
     }
+  }
+
+  // The generated dashboard config builds the checkout so startup includes the launch entry.
+  const buildTable = (flyLaunchToml ?? "").split(/^[ \t]*(?=\[)/m)
+    .find((table) => /^\[build\][ \t]*(?:#[^\r\n]*)?\r?\n/.test(table));
+  const buildSettings = (buildTable ?? "").split(/\r?\n/).slice(1)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (buildSettings.length !== 1 || !/^dockerfile[ \t]*=[ \t]*"docker\/Dockerfile\.app\.prod"(?:[ \t]*#.*)?$/.test(buildSettings[0])) {
+    errors.push("fly.toml [build] must build docker/Dockerfile.app.prod from source (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)");
   }
 
   if (tag && tag !== `v${version}`) {

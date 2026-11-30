@@ -674,5 +674,6 @@ export * from './ultrafixCycle.js';
 export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.
 export * from './idleShutdown.js';
+export * from './flyLaunch.js';
 // GitHub OAuth device flow (public client ID only): code request and token poll steps.
 export * from './githubDeviceFlow.js';
