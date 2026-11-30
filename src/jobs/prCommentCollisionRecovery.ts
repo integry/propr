@@ -7,6 +7,7 @@ import {
     issueQueue,
     TaskStates,
     type CommentJobData,
+    type ProviderAgentRuntime,
     type TaskContainerInspection,
     type TaskStateData,
     type UnprocessedComment,
@@ -17,7 +18,18 @@ import { restorePendingComments } from './prPendingComments.js';
 export interface PRCommentContainerCollision {
     taskId: string;
     inspection: TaskContainerInspection;
-    source: 'exact-label' | 'legacy-name';
+    source: 'exact-label' | 'legacy-name' | 'runtime';
+    runtime?: string;
+}
+
+async function inspectRemoteTaskLiveness(runtime: ProviderAgentRuntime, taskId: string) {
+    try {
+        const liveness = await runtime.inspectTaskLiveness?.(taskId);
+        if (liveness === 'running' || liveness === 'stopped' || liveness === 'not_found') return liveness;
+    } catch {
+        return 'unavailable';
+    }
+    return 'unavailable';
 }
 
 /** Only collision-owned cancellation may create a replacement automatically. */
@@ -35,8 +47,25 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
 /** Fail-closed collision check for the current task and any recovery ancestor. */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
+    getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
 ): Promise<PRCommentContainerCollision | null> {
-    for (const taskId of [...new Set(taskIds)]) {
+    const uniqueTaskIds = [...new Set(taskIds)];
+    const firstTaskId = uniqueTaskIds[0];
+    if (!firstTaskId) return null;
+    let runtime: ProviderAgentRuntime;
+    try {
+        runtime = await getRuntime();
+    } catch {
+        return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+    }
+    for (const taskId of uniqueTaskIds) {
+        if (runtime.kind !== 'docker') {
+            const liveness = await inspectRemoteTaskLiveness(runtime, taskId);
+            if (liveness === 'running' || liveness === 'unavailable') {
+                return { taskId, inspection: { liveness, container: null }, source: 'runtime', runtime: runtime.kind };
+            }
+            continue;
+        }
         const inspection = await inspectTaskContainerLivenessForTask(taskId);
         if (inspection.liveness === 'running' || inspection.liveness === 'unavailable') {
             return { taskId, inspection, source: 'exact-label' };
@@ -245,7 +274,7 @@ export async function handlePRCommentLockContention(
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
-    params: PreExecutionRecoveryParams,
+    params: PreExecutionRecoveryParams & { getRuntime?: () => Promise<ProviderAgentRuntime> },
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, correlatedLogger } = params;
     const cancellationDecision = await evaluatePRCommentCancellation(params);
@@ -257,13 +286,14 @@ export async function evaluatePRCommentPreExecutionRecovery(
         ...(job.data.containerCollisionTaskIds ?? []),
         ...(job.data.containerCollisionTaskId ? [job.data.containerCollisionTaskId] : []),
     ])];
-    const collision = await inspectPRCommentContainerCollision([taskId, ...collisionAncestorTaskIds]);
+    const collision = await inspectPRCommentContainerCollision([taskId, ...collisionAncestorTaskIds], params.getRuntime);
     if (collision) {
         correlatedLogger.warn({
             taskId,
             collisionTaskId: collision.taskId,
             liveness: collision.inspection.liveness,
             inspectionSource: collision.source,
+            runtime: collision.runtime,
             containerId: collision.inspection.container?.id,
             containerName: collision.inspection.container?.name,
         }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');

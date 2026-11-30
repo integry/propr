@@ -210,7 +210,9 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     add(RUN + '/stdin', options.stdinData ?? '');
     const name = 'propr-' + randomUUID();
     const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {
-        image: config.image, guest: config.guest, metadata: { propr_run_id: name }, auto_destroy: true, restart: { policy: 'no' },
+        image: config.image, guest: config.guest,
+        metadata: { propr_run_id: name, ...(options.taskId && { propr_task_id: options.taskId }) },
+        auto_destroy: true, restart: { policy: 'no' },
         processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/usr/bin/setpriv', '--no-new-privs', ...helper], cmd: ['launch'] }], files,
     } };
     const serialized = JSON.stringify(launch);

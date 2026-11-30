@@ -220,6 +220,7 @@ const modules: Record<string, Record<string, unknown>> = {
     prCommentAgentUtils: {
         generateSummaryTitle: async () => 'Keep create dialog',
         resolvePRCommentModelName: async () => 'Claude Opus 5.5',
+        resolvePRCommentRuntime: async () => ({ kind: 'docker' }),
         resolveAndExecuteAgent: async ({ taskId, prompt }: { taskId: string; prompt: string }) => {
             agentRuns.push({ taskId, prompt });
             const outcome = agentOutcomes.shift();

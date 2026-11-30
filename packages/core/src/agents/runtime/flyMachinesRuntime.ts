@@ -27,7 +27,7 @@ import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec, AgentRuntime } from './types.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
@@ -59,6 +59,29 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
         return flyCliVersionRefusal(config);
+    }
+
+    async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        const api = this.client ?? new MachinesClient(flyConfig(this.environment));
+        const machines = await api.listTaskMachines?.(taskId);
+        if (!Array.isArray(machines)) return 'unavailable';
+        let liveness: AgentRunLiveness = 'not_found';
+        for (const machine of machines) {
+            switch (machine.state) {
+                case 'pending': case 'creating': case 'created': case 'starting': case 'started': case 'stopping':
+                case 'restarting': case 'migrating':
+                case 'suspending': case 'suspended': case 'replacing': case 'updating': case 'destroying':
+                    return 'running';
+                case 'stopped': case 'archived': case 'failed': case 'launch_failed':
+                    if (liveness === 'not_found') liveness = 'stopped';
+                    break;
+                case 'destroyed':
+                    break;
+                default:
+                    liveness = 'unavailable';
+            }
+        }
+        return liveness;
     }
 
     /**

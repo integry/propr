@@ -13,7 +13,7 @@ export interface MachineLaunch {
     config: {
         image: string;
         guest: FlyConfig['guest'];
-        metadata: { propr_run_id: string };
+        metadata: { propr_run_id: string; propr_task_id?: string };
         auto_destroy: true;
         restart: { policy: 'no' };
         processes: { user: string; entrypoint: string[]; cmd: string[]; ignore_app_secrets: boolean }[];
@@ -42,6 +42,7 @@ export interface MachinesApi {
     gone(id: string): Promise<boolean>;
     /** The ID of the Machine created with this unique launch name, or undefined when Fly lists none. Throws when the lookup fails. */
     find(name: string): Promise<string | undefined>;
+    listTaskMachines?(taskId: string): Promise<{ state?: string }[]>;
     /**
      * Every Machine of the app whose name starts with `prefix`, with its state and creation time.
      * Optional for test doubles; without it Machines an earlier worker process left are not found.
@@ -181,6 +182,11 @@ export class MachinesClient implements MachinesApi {
         const response = await this.request('GET', this.url + '?metadata.propr_run_id=' + encodeURIComponent(name));
         const machines = await response.json() as MachineRecord[];
         return machines.find(m => m.name === name && /^[a-zA-Z0-9-]+$/.test(m.id));
+    }
+
+    async listTaskMachines(taskId: string) {
+        const response = await this.request('GET', this.url + '?summary=true&metadata.propr_task_id=' + encodeURIComponent(taskId));
+        return await response.json() as { state?: string }[];
     }
 
     async list(prefix: string, { includeDeleted = false }: { includeDeleted?: boolean } = {}) {

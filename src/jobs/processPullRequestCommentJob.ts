@@ -467,6 +467,7 @@ async function processLockedPRCommentJob(
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess, llm } = context;
     const recovery = await evaluatePRCommentPreExecutionRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger,
+        getRuntime: async () => (await import('./prCommentAgentUtils.js')).resolvePRCommentRuntime(llm, correlatedLogger),
     });
     if (recovery.result) return recovery.result;
     const { preexistingState } = recovery;

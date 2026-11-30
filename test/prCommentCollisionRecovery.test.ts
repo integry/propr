@@ -6,9 +6,11 @@ let exactLiveness: 'running' | 'stopped' | 'not_found' | 'unavailable' = 'not_fo
 let legacyLiveness: 'running' | 'not_found' | 'unavailable' = 'not_found';
 const exactLivenessByTask = new Map<string, typeof exactLiveness>();
 const queueAdd = mock.fn(async () => ({ id: 'replacement-task-2' }));
+const inspectLegacy = mock.fn(async () => legacyLiveness);
 
 await mock.module('@propr/core', {
     namedExports: {
+        getAgentRuntime: () => ({ kind: 'docker' }),
         inspectTaskContainerLivenessForTask: mock.fn(async (taskId: string) => {
             const liveness = exactLivenessByTask.get(taskId) ?? exactLiveness;
             return {
@@ -18,7 +20,7 @@ await mock.module('@propr/core', {
                 : null,
             };
         }),
-        inspectLegacyDockerContainerLivenessForTask: mock.fn(async () => legacyLiveness),
+        inspectLegacyDockerContainerLivenessForTask: inspectLegacy,
         issueQueue: { add: queueAdd },
         TaskStates: { PENDING: 'pending', PROCESSING: 'processing', CANCELLED: 'cancelled' },
         getPendingPrCommentsKey: (owner: string, repo: string, pr: number) => `pending-pr-comments:${owner}:${repo}:${pr}`,
@@ -38,9 +40,11 @@ const { DelayedError } = await import('bullmq');
 
 describe('PR comment container collision recovery', () => {
     test('continues past stopped containers but defers live and unavailable inspection', async () => {
+        inspectLegacy.mock.resetCalls();
         exactLiveness = 'stopped';
         legacyLiveness = 'not_found';
         assert.equal(await inspectPRCommentContainerCollision(['attempt-1']), null);
+        assert.equal(inspectLegacy.mock.callCount(), 1);
 
         exactLiveness = 'running';
         const running = await inspectPRCommentContainerCollision(['attempt-1']);
@@ -50,6 +54,21 @@ describe('PR comment container collision recovery', () => {
         exactLiveness = 'unavailable';
         const unavailable = await inspectPRCommentContainerCollision(['attempt-1']);
         assert.equal(unavailable?.inspection.liveness, 'unavailable');
+        assert.equal(inspectLegacy.mock.callCount(), 1);
+    });
+
+    test('still checks legacy Docker names when the exact label is missing', async () => {
+        exactLiveness = 'not_found';
+        try {
+            for (const liveness of ['running', 'unavailable'] as const) {
+                legacyLiveness = liveness;
+                const collision = await inspectPRCommentContainerCollision(['attempt-1']);
+                assert.equal(collision?.source, 'legacy-name');
+                assert.equal(collision?.inspection.liveness, liveness);
+            }
+        } finally {
+            legacyLiveness = 'not_found';
+        }
     });
 
     test('distinguishes collision cancellation from user cancellation', () => {

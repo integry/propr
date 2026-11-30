@@ -58,6 +58,8 @@ export class SpritePool {
         });
     }
 
+    listManagedSprites() { return this.inventory?.listManagedSprites(); }
+
     private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
         // incarnation of this worker, can still have a live run on one it created.
