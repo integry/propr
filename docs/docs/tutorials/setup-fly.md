@@ -59,10 +59,10 @@ Fly bills Sprites for actual CPU and memory usage. Agents spend much of their ti
 
 ## Deploy from the Fly dashboard
 
-You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **Launch an App → From GitHub**, without installing `flyctl` or the ProPR CLI. Fly builds the production app image from the branch or tag you select, then ProPR's first-visit setup wizard runs in the browser.
+You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **Launch an App → From GitHub**, without installing `flyctl` or the ProPR CLI. Fly pulls the released image from Docker Hub, then ProPR's first-visit setup wizard runs in the browser. The dashboard deploys the version pinned in `fly.toml` on the branch or tag you select. An up-to-date `main` gets the latest release once its image is published.
 
 1. **Fork** `integry/propr` into your GitHub account or organization.
-2. In the Fly dashboard, choose **Launch an App → From GitHub**, pick the fork and the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. The fork's root `fly.toml` builds `docker/Dockerfile.app.prod` from the checkout and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The first build may take more than 15 minutes. Later builds can reuse Fly’s build cache. Do not add secrets; the instance generates them.
+2. In the Fly dashboard, choose **Launch an App → From GitHub**, pick the fork and the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. The fork's root `fly.toml` pins the `docker.io/propr/app:<version>` image and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The instance generates its secrets on first boot.
 3. When the deploy finishes, open the app's **Live Logs** (or run `fly logs`) and find the line `ProPR setup code: XXXX-XXXX-XXXX`. The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
 4. Open `https://<app>.fly.dev/setup` and enter the code. The first browser to enter it claims the instance; anyone else, even with the code, is shut out. A restart before the claim prints a new code.
 5. **Connect GitHub.** Choose one of two paths:
@@ -97,7 +97,13 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
 
 ### Deploy your own changes
 
-Select the branch or fork with your changes in the app’s GitHub deployment settings and leave **Config path** at its default. Existing deployments using `deploy/fly/source/fly.toml` can keep that path. Both configurations build the selected checkout.
+To build a fork or an unreleased branch, select it in the app’s GitHub deployment settings and set **Config path** to `deploy/fly/source/fly.toml`. Fly builds `docker/Dockerfile.app.prod` from the selected checkout.
+
+With `flyctl`, you can deploy the same source configuration to an existing Fly app. Run this from the root of your checkout. [Fly deploy reference](https://docs.fly.io/flyctl/cmd/fly_deploy)
+
+```bash
+fly deploy --app <app> --config deploy/fly/source/fly.toml
+```
 
 The wizard uses ProPR's own look, with a small **on Fly.io** badge naming the instance's `<app>.fly.dev` host. The badge links to the app's Fly dashboard page. Like the ProPR Web UI, the wizard has a single light theme. The step bar shows done, current and upcoming steps. Every link that leaves the wizard opens in a new tab, and progress is kept on the volume. Each submit button is disabled at once and shows a spinner with what it is doing (**Checking…**, **Connecting…**, **Saving…**, **Starting…**), so a slow check cannot be sent twice. A failed check shows the same step again with the error. The wizard screens, in order:
 
@@ -155,7 +161,7 @@ Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change re
 
 ### Updates
 
-Fly redeploys the app from the fork. Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync deploys the new version; otherwise use **Deploy** in the dashboard. Fly builds the app image from the updated checkout. Database migrations run on boot, as on every other deploy. The wizard does not reappear and the volume keeps every secret and setting.
+Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`. If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
 
 ### Removing ProPR
 
@@ -171,7 +177,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | | Dashboard launch | `propr deploy fly` |
 | --- | --- | --- |
 | Needs | A browser, a GitHub fork | `flyctl`, the ProPR CLI, an environment file |
-| Image | Built by Fly from the selected checkout | Released `propr/app` image, or `--image` |
+| Image | Released `propr/app` image pinned in `fly.toml` | Released `propr/app` image, or `--image` |
 | Machine layout | One container: ProPR plus Redis (Valkey) with the same persistence flags | Separate app and Redis containers in one Machine (plus optional tunnel or Docker) |
 | Generated secrets | On first boot, stored on the volume | By the CLI, stored as Fly secrets |
 | GitHub App | The shared ProPR App through ProPR Connect (default; relay token enrolled in the wizard), or your own App created with the manifest flow | ProPR Connect (relay token enrolled with your `propr login` token), or your own App from the env file |
@@ -181,7 +187,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | Machine memory | 512 MB plus 512 MB swap; `fly scale memory 1024` for more | 1 GB |
 | Updates | Sync the fork; Fly redeploys | Rerun `propr deploy fly` |
 
-Both use the same env, health check, volume, CPU and stop settings (the dashboard launch defaults to 512 MB plus swap, the CLI to 1 GB): the committed `fly.toml` and `deploy/fly/source/fly.toml` are generated from the CLI's builders (`npx tsx packages/cli/scripts/render-fly-launch-toml.ts`), and a test keeps them from drifting from the CLI and from each other (the Dockerfile path is relative to each config).
+Both use the same env, health check, volume, CPU and stop settings. The dashboard launch defaults to 512 MB plus swap, and the CLI defaults to 1 GB. The released-image config and the build-from-source config are generated from the CLI's builders with `npx tsx packages/cli/scripts/render-fly-launch-toml.ts`.
 
 ## Deploy the Machine
 
