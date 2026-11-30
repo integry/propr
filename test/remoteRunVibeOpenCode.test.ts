@@ -20,7 +20,7 @@ import { readSpritesCliPins } from '../packages/core/src/agents/runtime/sprites/
 import { spritesCliVersionRefusal, spritesProvidedCliVersion } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.ts';
 import { agentRunNetworkPolicy, agentRunSpecNetworkPolicy } from '../packages/core/src/agents/runtime/agentRunNetworkPolicy.ts';
 import { agentCommandModel, agentModelEgressHosts, baseEgressAllowlist } from '../packages/core/src/network/egressAllowlist.ts';
-import { WORKSPACE_TRANSPORT_RESULT_DIR as RESULT, WORKSPACE_TRANSPORT_SCRIPT } from '../packages/core/src/git/workspaceTransportScript.ts';
+import { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR as RESULT, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../packages/core/src/git/workspaceTransportScript.ts';
 import type { AgentConfig } from '../packages/core/src/agents/types.ts';
 import { storeFileSecrets } from '../packages/core/src/agents/runtime/remoteRunSecrets.ts';
 import { FakeSprites } from './helpers/fakeSprites.ts';
@@ -204,6 +204,7 @@ test('Fly: an OpenCode run gets both configured stores, redacts the provider key
 async function assertFullFlyRunRedacts(spec: AgentRunSpec, key: string, { keyInEnv = false } = {}) {
     let launch: MachineLaunch | undefined;
     let started = false;
+    const filesRead: string[] = [];
     const api: MachinesApi = {
         async create(value: MachineLaunch) { launch = value; return 'machine'; },
         async logs() { throw new Error('no live logs'); },
@@ -217,6 +218,7 @@ async function assertFullFlyRunRedacts(spec: AgentRunSpec, key: string, { keyInE
                 [RUN + '/stdout']: Buffer.from(`{"type":"text","part":{"text":"used ${key}"}}\n`), [RUN + '/stderr']: Buffer.alloc(0),
                 [RUN + '/workspace/status']: Buffer.from('bundle test'), [RUN + '/workspace/result.bundle']: Buffer.from([1]),
             };
+            filesRead.push(file);
             const data = files[file];
             if (op === 'size') return { stdout: String(data?.length), exit_code: data ? 0 : 44 };
             return { stdout: data!.subarray(+offset, +offset + +length).toString('base64'), exit_code: 0 };
@@ -229,6 +231,13 @@ async function assertFullFlyRunRedacts(spec: AgentRunSpec, key: string, { keyInE
     assert.ok(!result.stdout.includes(key));
     assert.match(result.stdout, /\[REDACTED\]/);
     if (!keyInEnv) assert.ok(!JSON.stringify(launch!.config.env ?? {}).includes(key), 'the key travels only as a credential file, not in the Machine env');
+    if (spec.workspace.mode === 'none') {
+        const input = JSON.parse(decoded(launch!, RUN + '/input'));
+        assert.equal(input.command[2], SCRATCH_WORKSPACE_SCRIPT);
+        assert.equal(input.command[4], spec.workdir);
+        assert.ok(!(WORKSPACE_TRANSPORT_TOKEN_ENV in input.transportEnv));
+        assert.ok(filesRead.every(file => !file.startsWith(RUN + '/workspace/')));
+    }
     await run.release!();
 }
 
@@ -264,6 +273,27 @@ test('Sprites: a Mistral key only in the store\'s .vibe/.env is redacted from th
     assert.ok(!result.stdout.includes(mistralKey), result.stdout);
     assert.match(result.stdout, /\[REDACTED\]/);
     await run.release!();
+});
+
+test('Fly Machines and Sprites launch scratch runs without a clone command or token', async t => {
+    const { spec } = openCodeSpec(t);
+    spec.workspace = { hostPath: '/unused', containerPath: spec.workdir, readOnly: true, kind: 'scratch', mode: 'none' };
+    spec.repoSetup = undefined;
+    await assertFullFlyRunRedacts(spec, openRouterKey);
+
+    const client = new FakeSprites();
+    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: spritesToken }, undefined, noPackages);
+    t.after(() => runtime.close());
+    const run = runtime.start(spec, { stdinData: 'Reply with OK' });
+    assert.equal((await run.wait()).exitCode, 0);
+    const upload = JSON.parse(client.created[0].launches[0]);
+    assert.equal(upload.transport[2], SCRATCH_WORKSPACE_SCRIPT);
+    assert.equal(upload.transport[4], spec.workdir);
+    assert.ok(!(WORKSPACE_TRANSPORT_TOKEN_ENV in upload.transportEnv));
+    assert.equal(upload.stdin, 'Reply with OK');
+    assert.equal(upload.agent.argv[0], '/opt/propr/entrypoints/opencode-entrypoint.sh');
+    assert.equal(await run.readFile?.(RESULT + '/status'), null);
+    await run.release?.();
 });
 
 test('Fly: a full OpenCode run keeps the stored provider key out of the captured output', async t => {

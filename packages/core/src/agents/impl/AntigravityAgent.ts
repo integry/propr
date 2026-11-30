@@ -385,7 +385,7 @@ export class AntigravityAgent implements Agent {
     }
 
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
-        const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false } = options || {};
+        const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false, reasoningLevel: requestedReasoningLevel, useConfiguredReasoningLevel } = options || {};
         const startTime = Date.now();
         logger.info({ agentAlias: this.config.alias, promptLength: prompt.length, hasContext: !!context, requestedModel: model, taskId, executionType }, 'Running lightweight analysis via Antigravity agent...');
         const effectiveModel = model || 'antigravity-gemini-3.8-flash';
@@ -393,12 +393,13 @@ export class AntigravityAgent implements Agent {
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands, readOnlyWorkspacePath);
         const fullPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
         try {
-            const reasoningLevel = options?.useConfiguredReasoningLevel
-                ? await this.resolveReasoningLevel(options.reasoningLevel, effectiveModel)
-                : options?.reasoningLevel;
+            const reasoningLevel = useConfiguredReasoningLevel
+                ? await this.resolveReasoningLevel(requestedReasoningLevel, effectiveModel)
+                : requestedReasoningLevel;
             const requestedCliModel = toAntigravityCliModelId(effectiveModel, reasoningLevel);
-            const runSpec = this.buildRunSpec({ worktreePath: readOnlyWorkspacePath || '/tmp/antigravity-analysis', ...await prepareAnalysisGitAccess(options, readOnlyWorkspacePath || '/tmp/antigravity-analysis'), modelName: effectiveModel, reasoningLevel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: !!readOnlyWorkspacePath, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands, printTimeoutMs: effectiveTimeoutMs });
+            const runSpec = this.buildRunSpec({ worktreePath: readOnlyWorkspacePath || '/tmp/antigravity-analysis', ...await prepareAnalysisGitAccess(options, readOnlyWorkspacePath || '/tmp/antigravity-analysis', this.config), modelName: effectiveModel, reasoningLevel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: !!readOnlyWorkspacePath, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands, printTimeoutMs: effectiveTimeoutMs });
 
+            runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'antigravity',
                 async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, authenticationRoot: this.getHostConfigPath(), credentials: this.config.envVars }, timeout: effectiveTimeoutMs, stdinData: fullPrompt, taskId, model: effectiveModel }),
@@ -479,7 +480,6 @@ export class AntigravityAgent implements Agent {
     private buildRunSpec(params: AntigravityRunParams): AgentRunSpec {
         const { worktreePath, githubToken, modelName, issueNumber, environment, taskId, executionType, transcriptPath, readOnlyWorkspace = false, repositoryInspection = false, executionMode = 'task', resumeConversationId, nativeGoalLaunch = false, printTimeoutMs = this.timeoutMs } = params;
         const configPath = this.getHostConfigPath();
-        const runtimeName = 'antigravity' as const;
         const spec = buildAntigravityRunSpec({
             worktreePath, githubToken, gitMountArgs: params.gitMountArgs, modelName, issueNumber, environment,
             configEnvironment: this.config.envVars, taskId, executionType, transcriptPath,
@@ -514,7 +514,7 @@ export class AntigravityAgent implements Agent {
         } else { logger.debug({ issueNumber, agentAlias: this.config.alias }, 'No model specified, Antigravity agent will use default'); }
         if (executionMode === 'goal' && resumeConversationId) cliArgs.push('--conversation', resumeConversationId);
         logger.info({ issueNumber, agentAlias: this.config.alias }, 'Docker args built for Antigravity agent');
-        return applyAgentRunLaunchWrapper(spec, runtimeName);
+        return applyAgentRunLaunchWrapper(spec, 'antigravity');
     }
 
 }

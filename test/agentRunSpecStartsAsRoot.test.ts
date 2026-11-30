@@ -116,14 +116,14 @@ test('Vibe: the task spec runs on Fly Machines and Sprites, which only offer the
     const fly = new FlyMachinesRuntime({} as MachinesApi, { PROPR_FLY_APP: 'agents', PROPR_FLY_API_TOKEN: 'FlyV1 synthetic', PROPR_FLY_IMAGE: 'registry.fly.io/agents@sha256:test' }, async () => []);
     const sprites = new SpritesRuntime(new FakeSprites(), { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
     for (const runtime of [fly, sprites]) {
-        assert.deepEqual(runtime.capabilities.workspaceTransports, ['clone']);
+        assert.deepEqual(runtime.capabilities.workspaceTransports, ['clone', 'none']);
         assert.equal(runtime.unsupportedAgentConfig({ type: 'vibe' }, spec), undefined);
     }
     assert.equal(spec.user, '0:0');
     assert.ok(spec.repoSetup, 'the task spec carries the setup wrapper that drops the hook to node');
 });
 
-test('pi: the task argv starts as root with CHOWN kept, and the clone-only remote runtimes refuse Pi', () => {
+test('pi: the task argv starts as root with CHOWN kept, and the remote runtimes refuse Pi task runs', () => {
     const { args } = buildPiDockerArgs({ config: config('pi'), worktreePath: base.worktreePath, modelName: 'anthropic/claude-sonnet-5-5', issueNumber: base.issueNumber, taskId: base.taskId }, base.githubToken);
     const image = args.indexOf('propr/agent');
     const user = args.indexOf('--user');
@@ -137,7 +137,7 @@ test('pi: the task argv starts as root with CHOWN kept, and the clone-only remot
     }).command('pi').build();
     const fly = new FlyMachinesRuntime({} as MachinesApi, { PROPR_FLY_APP: 'agents', PROPR_FLY_API_TOKEN: 'FlyV1 synthetic', PROPR_FLY_IMAGE: 'registry.fly.io/agents@sha256:test' }, async () => []);
     const sprites = new SpritesRuntime(new FakeSprites(), { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
-    for (const runtime of [fly, sprites]) assert.ok(runtime.unsupportedAgentConfig({ type: 'pi' }, spec), `${runtime.kind} must refuse Pi until it builds an AgentRunSpec`);
+    for (const runtime of [fly, sprites]) assert.ok(runtime.unsupportedAgentConfig({ type: 'pi' }, spec), `${runtime.kind} must refuse Pi tasks until they build an AgentRunSpec`);
 });
 
 test('Vibe analysis keeps the image user in its capability-free, read-only sandbox', () => {

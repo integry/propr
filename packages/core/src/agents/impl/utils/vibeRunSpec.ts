@@ -15,6 +15,8 @@ export interface VibeRunSpecInput {
     worktreePath: string;
     repositoryInspection: boolean;
     gitMountArgs?: string[];
+    /** The remote runtime provides a disposable sandbox and starts the entrypoint as node. */
+    remoteScratch?: boolean;
     configMountArgs: string[];
     promptMountArgs: string[];
     runtimeHomeMountArgs: string[];
@@ -28,13 +30,13 @@ export interface VibeRunSpecInput {
 /** The Vibe run: stdin closed (the prompt is a mounted file), a read-only sandbox for analysis. */
 export function assembleVibeRunSpec(input: VibeRunSpecInput): AgentRunSpec {
     const { config, mode, worktreePath, repositoryInspection } = input;
-    const sandbox = vibeAnalysisSandbox(mode);
+    const sandbox = vibeAnalysisSandbox(input.remoteScratch ? undefined : mode);
     const builder = new AgentRunSpecBuilder({
         agentType: 'vibe', image: config.dockerImage, alias: config.alias, name: input.name, stdin: false,
         // Execute runs start as root like every other agent: the setup wrapper and the clone
         // workspace transport need root to keep the agent (dropped to node by the entrypoint)
         // under a different user ID from their credentials. Analysis keeps the image user in
-        // its read-only, capability-free sandbox; it always uses the read-only bind transport.
+        // its read-only, capability-free sandbox on Docker.
         ...(mode === 'execute' ? { user: '0:0' } : {}),
         network: agentRunNetwork(agentContainerNetwork(input.toolPolicy)),
         mcpGrant: agentRunMcpGrant(input.toolPolicy),

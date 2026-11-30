@@ -42,7 +42,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     // Skill bundles travel as Machine files and URL MCP servers through the extension gateway.
     // Runtime packages run from a derived image (or are installed at Machine start); package servers are installed by root at Machine start, before the agent.
     static readonly capabilities = { extensions: FLY_EXTENSION_CAPABILITIES, supportsRuntimePackages: true, supportsBindMounts: false, supportsRestrictedNetwork: false,
-        supportsMcpPrivateNetwork: false, supportsMcpReachableUrl: true, reattach: false, workspaceTransports: ['clone'] as const };
+        supportsMcpPrivateNetwork: false, supportsMcpReachableUrl: true, reattach: false, workspaceTransports: ['clone', 'none'] as const };
     readonly capabilities = FlyMachinesRuntime.capabilities;
     readonly unsupportedMount = unsupportedFlyMount;
 
@@ -97,7 +97,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         let timedOut = false;
         let costMessage: string | undefined;
         let callbackError: unknown;
-        let workspaceSafeToDestroy = false;
+        const hasWorkspaceResult = spec.workspace.mode === 'clone';
+        let workspaceSafeToDestroy = !hasWorkspaceResult;
         let credentialsPending = !!prepared.credentialPath;
         let keepLocalBundle = false;
         const slot = new FlyMachineSlot(api, config, prepared.launch.name, spec.name);
@@ -220,7 +221,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 // Runtime home results (Vibe's usage export) that the provider's parsers read on the worker.
                 await prepared.collectRuntimeFiles(api, machine);
                 try {
-                    await workspace.collect(api, machine);
+                    if (hasWorkspaceResult) await workspace.collect(api, machine);
                     workspaceSafeToDestroy = true;
                 } catch {
                     const recovery = 'Fly workspace result retrieval failed. Recover from ' + machineLocation();
@@ -255,7 +256,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     const last = await probe(api, machine, AbortSignal.timeout(1500));
                     if (last && last[2] !== undefined) return Number(last[2]);
                     if (credentialsPending) failures.push(credentialRecovery());
-                    failures.push('Check for a workspace result at ' + machineLocation());
+                    if (hasWorkspaceResult) failures.push('Check for a workspace result at ' + machineLocation());
                 }
                 missing.push('status');
             };
