@@ -24,6 +24,7 @@ import { resolveBrowserAuthMode } from '../packages/api/connectAuth.ts';
 import { createSetupWizard, runSetupWizard, SETUP_WIZARD_CLOSE_GRACE_MS, type SetupWizardOptions } from '../src/flyLaunch/setupWizard.ts';
 import { DEFAULT_AGENT_IMAGE, spritesNamePrefix, SPRITES_TOKENS_URL, type RuntimeValidators } from '../src/flyLaunch/runtimeValidation.ts';
 import { WIZARD_SCRIPT } from '../src/flyLaunch/setupLayout.ts';
+import { adminPage, claimPage, claimedElsewherePage, deviceCodePage, finishPage, githubPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage, startingPage } from '../src/flyLaunch/setupPages.ts';
 import { PROPR_VERSION } from '@propr/shared';
 
 const PUBLIC_URL = 'https://propr-test.fly.dev';
@@ -360,7 +361,9 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const installed = await h.request(`/setup/github/installed?installation_id=7&setup_action=install&state=${stateIn(again.headers.get('location')!)}`, { cookie });
     assert.equal(installed.status, 303);
     const summary = await (await h.request('/setup', { cookie })).text();
-    assert.match(summary, /App installed on 2 repositories: octo\/repo, octo\/other/);
+    const $summary = load(summary);
+    assert.equal($summary('.notice strong').text(), '✓ App installed');
+    assert.deepEqual($summary('.notice .hint li').map((_, item) => $summary(item).text()).get(), DEFAULT_REPOSITORIES);
     assert.doesNotMatch(summary, /ProPR will monitor every repository/);
 
     // 4. The administrator signs in with the App's OAuth client.
@@ -660,7 +663,9 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
     const cookie = await claim(h);
     assert.equal((await enroll(h, cookie)).status, 303);
     const summary = await (await h.request('/setup', { cookie })).text();
-    assert.match(summary, /ProPR App installed on 2 repositories: octo\/repo, octo\/other/);
+    const $summary = load(summary);
+    assert.equal($summary('.notice strong').text(), '✓ ProPR App installed');
+    assert.deepEqual($summary('.notice .hint li').map((_, item) => $summary(item).text()).get(), DEFAULT_REPOSITORIES);
     await startAdminDevice(h, cookie);
     h.device.polls.push('token');
     h.advance(5_000);
@@ -1092,7 +1097,7 @@ test('administrator device sign-in requires the claimant and access to the enrol
     assert.equal((await h.request('/setup/admin/device')).status, 403);
     const codePage = await (await h.request('/setup/admin/device', { cookie })).text();
     assert.match(codePage, /<meta http-equiv="refresh" content="5;url=\/setup\/admin\/device">/);
-    assert.match(codePage, /authorize the ProPR App to sign in as the administrator/);
+    assert.match(codePage, /authorize the ProPR App\.<\/p>\s*<p class="hint">This signs you in as the administrator\./);
     assert.ok(codePage.includes(USER_CODE));
     assert.ok(!codePage.includes(DEVICE_CODE));
     assertPageConventions(codePage, 'administrator device sign-in');
@@ -1170,17 +1175,53 @@ test('the two paths never mix: storing one clears the other, including the App k
 function assertPageConventions(page: string, name: string): void {
     for (const [tag, href] of page.matchAll(/<a\b[^>]*href="(https?:[^"]+)"[^>]*>/g)) {
         assert.match(tag, /target="_blank" rel="noopener noreferrer"/, `${name}: ${href} opens in a new tab`);
+        assert.match(tag, /class="external(?: |")/, `${name}: ${href} keeps its label and arrow together`);
     }
     for (const [button] of page.matchAll(/<button type="submit"[^>]*>/g)) assert.match(button, /data-busy="[^"]+…"/, `${name}: ${button} has a busy label`);
     assert.match(page, /<script src="\/setup\/assets\/wizard.js" defer><\/script>/, `${name}: loads the busy-state script`);
 }
+
+test('setup wizard keeps primary paragraphs and list rows short', () => {
+    const instance = { host: 'propr-test.fly.dev', app: 'propr-test' };
+    const waiting = { userCode: 'ABCD-EFGH', verificationUri: 'https://github.com/login/device', interval: 5 };
+    const runtime = { admin: 'octo', controlPlaneApp: instance.app, spritesPrefix: 'propr-0123456789abcdef-' };
+    const pages = {
+        claim: claimPage(instance),
+        claimed: claimedElsewherePage(instance),
+        github: githubPage(instance, PUBLIC_URL, { device: 'available' }),
+        token: githubPage(instance, PUBLIC_URL),
+        'github code': deviceCodePage(instance, waiting),
+        'admin code': deviceCodePage(instance, waiting, 'admin'),
+        manifest: manifestRedirectPage(instance, 'https://github.com/settings/apps/new', {}, 'test'),
+        install: installPage(instance, 'propr-test'),
+        admin: adminPage(instance, DEFAULT_REPOSITORIES, undefined, 'connect'),
+        runtime: runtimePage(instance, runtime),
+        finish: finishPage(instance, 'Sprites', undefined, { repositories: DEFAULT_REPOSITORIES }),
+        starting: startingPage(instance),
+        completed: setupCompletedPage(instance),
+    };
+
+    for (const [name, page] of Object.entries(pages)) {
+        assertPageConventions(page, name);
+        const $ = load(page);
+        assert.match($('style').text(), /code,\.badge,a\.external\{white-space:nowrap\}/);
+        $('.hint, details.why, .sr').remove();
+        $('br').replaceWith('\u2028');
+        $('.card p, .card li').each((_, row) => {
+            for (const line of $(row).text().split('\u2028')) {
+                const text = line.trim().replace(/\s+/g, ' ');
+                assert.ok(text.length <= 90, `${name}: ${text.length} characters in "${text}"`);
+            }
+        });
+    }
+});
 
 test('branding: ProPR logo and favicon served by the wizard itself, "on Fly.io" linking the app, progress steps', async () => {
     const h = await startWizard();
     const claimPage = await (await h.request('/setup')).text();
     assert.match(claimPage, /<img src="\/setup\/assets\/logo.png" alt="ProPR"/);
     assert.match(claimPage, /<link rel="icon" type="image\/png" href="\/setup\/assets\/favicon.png">/);
-    assert.match(claimPage, /class="on-fly">on <a href="https:\/\/fly.io\/apps\/propr-test" target="_blank"[^>]*>Fly.io<.*<span class="host">propr-test.fly.dev<\/span>/);
+    assert.match(claimPage, /class="on-fly">on <a class="external" href="https:\/\/fly.io\/apps\/propr-test" target="_blank"[^>]*>Fly.io<.*<span class="host">propr-test.fly.dev<\/span>/);
     assert.match(claimPage, /<li class="current" aria-current="step">.*1\. <\/span>Setup code<span class="sr"> \(current\)/);
     assertPageConventions(claimPage, 'claim');
 
@@ -1211,8 +1252,9 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assertPageConventions(page, 'runtime');
     const prefix = spritesNamePrefix('propr-test', h.options.dataDir!);
     assert.ok(page.includes(`href="${SPRITES_TOKENS_URL}" target="_blank"`), 'links the Sprites tokens page in a new tab');
-    assert.match(page, /switch org there/);
-    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 1 on the Free Plan.</li><li>Expiry: optional.</li>`));
+    assert.match(page, /Switch org there/);
+    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li>`));
+    assert.match(page, /The Free Plan allows 3 Sprites per org\..*<code>PROPR_SPRITES_MAX<\/code>.*Setup starts with one Sprite\./);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
     // Removing ProPR: the Sprites outlive the Fly app; the Settings action or the Sprites dashboard removes them.
     assert.match(page, /<details class="why"><summary>Removing ProPR<\/summary><div>The Sprites belong to the Sprites organization, not to the Fly app/);
@@ -1255,14 +1297,14 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     const fly = await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'fly-machines', flyApp: 'propr-agents', flyToken: 'FlyV1 agent', flyImage: DEFAULT_AGENT_IMAGE, flyMachinesMax: '1' } });
     assert.equal(fly.status, 303);
     let finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /<p class="notice" role="status"><strong>✓ Checked:<\/strong> Token works · agent app propr-agents · 0 Machines in it now · up to 1 agent Machine at once<\/p>/);
+    assert.match(finish, /<div class="notice" role="status"><strong>✓ Checked:<\/strong> Token works · agent app propr-agents<p class="hint">0 Machines in it now · up to 1 agent Machine at once<\/p><\/div>/);
     assert.equal(readLaunchConfig(h.store).env.PROPR_FLY_IMAGE, DEFAULT_AGENT_IMAGE);
     assertPageConventions(finish, 'finish');
     // Sprites: listed under this instance's prefix; the summary replaces the earlier one.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'good-sprites' } })).status, 303);
     assert.deepEqual(seen, [spritesNamePrefix('propr-test', h.options.dataDir!)]);
     finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal · 2 of 3 Sprites free<\/p>/);
+    assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));
     // "Not yet" checks nothing, so it claims nothing.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);

@@ -44,7 +44,7 @@ export const escapeHtml = (value: string): string =>
 /** Attributes of every link that leaves the wizard: a new tab, so the wizard keeps its place. */
 export const EXTERNAL = 'target="_blank" rel="noopener noreferrer"';
 export const externalLink = (href: string, text: string, className = ''): string =>
-    `<a${className ? ` class="${className}"` : ''} href="${escapeHtml(href)}" ${EXTERNAL}>${text}<span class="ext" aria-hidden="true">↗</span><span class="sr"> (opens in a new tab)</span></a>`;
+    `<a class="external${className ? ` ${className}` : ''}" href="${escapeHtml(href)}" ${EXTERNAL}>${text}<span class="ext" aria-hidden="true">↗</span><span class="sr"> (opens in a new tab)</span></a>`;
 
 /** A "Why?" disclosure for anything longer than the one-sentence hint. */
 export const why = (body: string, summary = 'Why?'): string => `<details class="why"><summary>${summary}</summary><div>${body}</div></details>`;
@@ -103,13 +103,17 @@ button.copy{margin:0;padding:4px 10px;font-size:12px;background:#fff;color:var(-
 .error{background:var(--error-bg);color:var(--error);border-radius:6px;padding:10px 12px;margin:0 0 16px;font-size:14px}
 .notice{background:var(--ok-bg);color:var(--ok);border-radius:6px;padding:10px 12px;margin:0 0 16px;font-size:14px}.notice strong{color:var(--ok)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:#F3F4F6;border-radius:4px;padding:1px 4px}ul{padding-left:20px}
+code,.badge,a.external{white-space:nowrap}
+@media (max-width:680px){code{display:inline-block;max-width:100%;overflow-x:auto;vertical-align:middle}}
+.notice .hint{overflow-wrap:anywhere}
+.notice ul.hint{margin-bottom:0}
 .path,.option{border:1px solid var(--line);border-radius:8px;padding:16px;margin:0 0 16px}.path h3{font-size:15px;color:var(--strong);margin:0 0 4px}
 .badge{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:var(--primary-soft);color:var(--primary-hover);font-size:12px;font-weight:600;vertical-align:1px}
 ol.todo{padding-left:20px;margin:8px 0 0}ol.todo li{margin:0 0 8px}a.secondary{display:inline-block;margin-top:4px;font-weight:600}
 details.path summary,details.why summary,details.advanced summary{cursor:pointer;font-weight:600;color:var(--muted)}details.path[open] summary{margin-bottom:8px}
 details.why{margin:6px 0 0;font-size:13px;color:var(--faint)}details.why summary{font-weight:500;font-size:13px;color:var(--primary);display:inline}details.why div{margin:4px 0 0}
 details.advanced{margin:16px 0 0;font-size:14px}details.advanced>div{margin-top:8px;color:var(--muted)}
-fieldset.runtimes{border:0;padding:0;margin:8px 0 0}fieldset.runtimes legend{font-weight:500;font-size:14px;color:var(--strong);padding:0;margin:0 0 8px}
+fieldset.runtimes{border:0;padding:0;margin:8px 0 0;min-width:0}fieldset.runtimes legend{font-weight:500;font-size:14px;color:var(--strong);padding:0;margin:0 0 8px}
 .option{padding:12px 14px;margin:0 0 8px}.option:has(input:checked){border-color:var(--primary);box-shadow:0 0 0 1px var(--primary)}
 .option>label.choice{margin:0;display:flex;gap:10px;align-items:baseline;font-weight:600;cursor:pointer}.option .desc{font-weight:400;color:var(--faint);font-size:13px}
 label.choice{display:flex;gap:8px;align-items:baseline;font-weight:500;margin:12px 0 0}label.choice input{margin:0;flex:none;transform:translateY(2px)}
@@ -164,6 +168,7 @@ export interface PageOptions {
     error?: string;
     /** What the previous step verified, shown above this step (plain text). */
     notice?: string;
+    noticeHint?: string;
     body: string;
     nonce?: string;
     script?: string;
@@ -190,11 +195,12 @@ function brandHeader(instance: InstanceInfo): string {
 }
 
 export function renderPage(instance: InstanceInfo, options: PageOptions): string {
+    const notice = options.notice ? `<div class="notice" role="status"><strong>✓ Checked:</strong> ${escapeHtml(options.notice)}${options.noticeHint ? `<p class="hint">${escapeHtml(options.noticeHint)}</p>` : ''}</div>` : '';
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">${options.refreshSeconds ? `<meta http-equiv="refresh" content="${options.refreshSeconds};url=${escapeHtml(options.refreshUrl ?? '/')}">` : ''}
 <title>${escapeHtml(options.title)} · ProPR setup</title><link rel="icon" type="image/png" href="${ASSET_PATHS.favicon}"><style>${STYLE}</style>
 <script src="${ASSET_PATHS.script}" defer></script></head>
 <body><main>${brandHeader(instance)}<h1>Set up ProPR</h1><p class="sub">First-visit setup for this Fly instance.</p>${progress(options.step, options.path)}
-<section class="card"><h2>${escapeHtml(options.title)}</h2>${options.notice ? `<p class="notice" role="status"><strong>✓ Checked:</strong> ${escapeHtml(options.notice)}</p>` : ''}${options.error ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>` : ''}${options.body}</section>
+<section class="card"><h2>${escapeHtml(options.title)}</h2>${notice}${options.error ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>` : ''}${options.body}</section>
 </main>${options.script && options.nonce ? `<script nonce="${options.nonce}">${options.script}</script>` : ''}</body></html>`;
 }
