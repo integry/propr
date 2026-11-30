@@ -808,7 +808,7 @@ function isAntigravityStreamEvent(
 function parseLine(line: string, state: ParseState): void {
   try {
     const event = JSON.parse(line);
-    const rawTimestamp = event.created_at || event.timestamp || event.emittedAtMs;
+    const rawTimestamp = event.proprReceivedAt || event.created_at || event.timestamp || event.emittedAtMs;
     const timestamp = typeof rawTimestamp === 'number'
       ? normalizeOpenCodeTimestamp(rawTimestamp)
       : rawTimestamp || getNextSyntheticTimestamp(state);

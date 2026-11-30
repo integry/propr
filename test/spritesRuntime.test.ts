@@ -578,6 +578,26 @@ test('stdout and failing workflow markers arriving after exit are drained throug
     await runtime.close();
 });
 
+test('Sprites records Claude trace timestamps on the worker despite a skewed guest clock', async t => {
+    const { runtime, builder, client } = fixture();
+    t.after(() => runtime.close());
+    const spec = builder.build();
+    spec.profile = { ...spec.profile, agentType: 'claude' };
+    client.setup = sprite => {
+        sprite.output = JSON.stringify({
+            type: 'assistant', timestamp: '1970-01-01T00:00:02Z', message: { id: 'summary' },
+        });
+    };
+    const startedAt = Date.now();
+    const run = runtime.start(spec);
+    try {
+        const { messageTimestamps } = await run.wait();
+        assert.ok(Date.parse(messageTimestamps.get('summary')!) >= startedAt);
+    } finally {
+        await run.release!();
+    }
+});
+
 test('reattach drains replay without joining it to a partial provider record', async t => {
     const { runtime, builder, client } = fixture();
     t.after(() => runtime.close());

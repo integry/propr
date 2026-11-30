@@ -105,6 +105,31 @@ test('only capture files feed the result, the Fly credential stays off the guest
     assert.equal(api.destroyed, 1);
 });
 
+test('Fly reports the Claude session and records message receipt before retrieving the result', async () => {
+    const { api, builder, runtime } = fixture();
+    const records = [
+        { type: 'system', subtype: 'init', session_id: 'claude-session' },
+        { type: 'assistant', timestamp: '1970-01-01T00:00:02Z', message: { id: 'summary' } },
+    ].map(record => JSON.stringify(record));
+    api.files.set(RUN + '/stdout', Buffer.from(records.join('\n') + '\n'));
+    api.logs = async (_id, publish) => {
+        for (const record of records) publish('propr-stdout ' + JSON.stringify(record));
+    };
+    const sessions: string[] = [];
+    const startedAt = Date.now();
+    const run = runtime.start(builder.build(), { onSessionId(session) {
+        assert.equal(api.started, false, 'the fake live log is delivered before capture is read');
+        sessions.push(session);
+    } });
+    try {
+        const { messageTimestamps } = await run.wait();
+        assert.deepEqual(sessions, ['claude-session']);
+        assert.ok(Date.parse(messageTimestamps.get('summary')!) >= startedAt);
+    } finally {
+        await run.release!();
+    }
+});
+
 test('inspects live and stopped Machines by exact task metadata', async t => {
     const runtime = new FlyMachinesRuntime(undefined, env);
     let records: { state?: string }[] = [];

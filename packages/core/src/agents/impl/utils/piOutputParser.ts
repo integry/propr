@@ -47,6 +47,7 @@ interface PiEvent {
     type?: string;
     id?: string;
     timestamp?: string;
+    proprReceivedAt?: string;
     message?: PiMessage;
     aborted?: boolean;
     toolCallId?: string;
@@ -248,9 +249,12 @@ class PiOutputAccumulator {
     private readonly streamedBlocks = new Map<number, PiConversationContentItem>();
     private streamedTimestamp?: string;
     private lastTimestamp = new Date(0).toISOString();
+    private receivedAt?: string;
     private retryError?: string;
 
     add(event: PiEvent): void {
+        this.receivedAt = event.proprReceivedAt;
+        if (this.receivedAt) this.lastTimestamp = this.receivedAt;
         switch (event.type) {
             case 'session':
                 this.addSession(event);
@@ -259,7 +263,7 @@ class PiOutputAccumulator {
                 if (isRecord(event.message) && event.message.role === 'assistant') {
                     // A message that never ended keeps the blocks it completed.
                     this.flushStreamedBlocks();
-                    this.streamedTimestamp = timestampOf(event.message, this.lastTimestamp);
+                    this.streamedTimestamp = this.receivedAt ?? timestampOf(event.message, this.lastTimestamp);
                 }
                 return;
             case 'message_update':
@@ -294,11 +298,11 @@ class PiOutputAccumulator {
 
     private addSession(event: PiEvent): void {
         if (!this.result.sessionId && typeof event.id === 'string') this.result.sessionId = event.id;
-        if (typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
+        if (!this.receivedAt && typeof event.timestamp === 'string') this.lastTimestamp = event.timestamp;
     }
 
     private addMessage(message: PiMessage): void {
-        const timestamp = timestampOf(message, this.lastTimestamp);
+        const timestamp = this.receivedAt ?? timestampOf(message, this.lastTimestamp);
         this.lastTimestamp = timestamp;
         if (message.role === 'user') {
             const text = blockText(message.content);
@@ -400,7 +404,7 @@ class PiOutputAccumulator {
             if (!isRecord(result) || typeof result.toolCallId !== 'string') continue;
             const message = result as PiMessage;
             this.rememberCall(result.toolCallId, message.toolName, undefined);
-            this.addToolResult(result.toolCallId, blockText(message.content), message.isError === true, timestampOf(message, this.lastTimestamp));
+            this.addToolResult(result.toolCallId, blockText(message.content), message.isError === true, this.receivedAt ?? timestampOf(message, this.lastTimestamp));
         }
     }
 

@@ -162,7 +162,12 @@ function getGenericStepPayload(step: GenericConversationStep): {
     return getFallbackPayload(step);
 }
 function calculateMessageCost(messageTokens: number, totalTokens: number, costUsd: number): number | null { return totalTokens > 0 && costUsd > 0 ? (messageTokens / totalTokens) * costUsd : null; }
-function calculateDurationMs(step: ConversationStep, index: number, conversationLog: ConversationStep[]): number | null { return index <= 0 || !step.timestamp || !conversationLog[index - 1].timestamp ? null : new Date(step.timestamp).getTime() - new Date(conversationLog[index - 1].timestamp!).getTime(); }
+function calculateDurationMs(step: ConversationStep, index: number, conversationLog: ConversationStep[]): number | null {
+    const previous = conversationLog[index - 1]?.timestamp;
+    if (!step.timestamp || !previous) return null;
+    const elapsed = Date.parse(step.timestamp) - Date.parse(previous);
+    return Number.isFinite(elapsed) ? Math.max(0, elapsed) : null;
+}
 function getStepTokenUsage(step: ConversationStep, genericStep: GenericConversationStep) { return { inputTokens: step.message?.usage?.input_tokens ?? genericStep.usage?.input_tokens ?? null, outputTokens: step.message?.usage?.output_tokens ?? genericStep.usage?.output_tokens ?? null }; }
 function getStepContent(step: ConversationStep, hasClaudeMessage: boolean, genericPayload: ReturnType<typeof getGenericStepPayload> | null): string | null { return hasClaudeMessage ? JSON.stringify(step.message) : genericPayload?.content ?? null; }
 function getStepMetadata(step: ConversationStep, hasClaudeMessage: boolean): string | null { return hasClaudeMessage ? (step.metadata ? JSON.stringify(step.metadata) : null) : JSON.stringify(step); }
