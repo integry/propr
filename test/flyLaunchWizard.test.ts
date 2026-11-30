@@ -672,7 +672,13 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
     assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /both instances will process its events/);
+    const $finish = load(finish);
+    assert.equal($finish('.repository-choices').closest('fieldset').attr('aria-describedby'), 'repository-help');
+    assert.deepEqual($finish('#repository-help .hint').map((_, hint) => $finish(hint).text()).get(), [
+        'Leave all boxes unchecked to skip repository monitoring.',
+        'You can change this on the Repositories page.',
+    ]);
+    assert.doesNotMatch(finish, /repository-warning|Another ProPR instance may already monitor/);
     for (const name of DEFAULT_REPOSITORIES) assert.ok(finish.includes(`name="repository" value="${name}">`));
     assert.doesNotMatch(finish, /name="repository"[^>]* checked/);
 

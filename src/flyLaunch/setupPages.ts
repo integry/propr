@@ -203,12 +203,10 @@ const IDLE_WHY: Record<GithubPath, string> = {
 function repositoryPicker(repositories: string[], selected: ReadonlySet<string>): string {
     if (!repositories.length) return `<p>No repositories are available to monitor.</p>
 <p class="hint">You can add repositories on the Repositories page after setup.</p>`;
-    return `<fieldset class="runtimes" aria-describedby="repository-help repository-warning">
+    return `<fieldset class="runtimes" aria-describedby="repository-help">
 <legend>Which repositories should this instance monitor?</legend>
 <div id="repository-help"><p class="hint">Leave all boxes unchecked to skip repository monitoring.</p>
 <p class="hint">You can change this on the Repositories page.</p></div>
-<div id="repository-warning" class="warn">Another ProPR instance may already monitor a selected repository.
-<p class="hint">If so, both instances will process its events.</p></div>
 <div class="repository-choices">${repositories.map(repository => {
         const name = escapeHtml(repository);
         return `<label class="choice"><input type="checkbox" name="repository" value="${name}"${selected.has(repository) ? ' checked' : ''}> <span>${name}</span></label>`;
