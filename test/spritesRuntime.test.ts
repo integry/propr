@@ -237,6 +237,34 @@ test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown
     assert.match(check('unable to read sudoers', 1).stderr, /could not verify sudo privileges/);
 });
 
+test('Sprite setup continues and warns when Chromium apt update or install fails', () => {
+    const warning = 'ProPR Sprite setup: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
+    for (const failure of ['update', 'install']) {
+        const result = spawnSync('bash', ['-c', `
+            source scripts/sprites-agent-setup.sh
+            apt-get() { echo "apt-get $1"; [ "$1" != "$APT_FAILURE" ]; }
+            install_chromium_dependencies
+            echo 'setup continued'
+        `], { env: { ...process.env, APT_FAILURE: failure }, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), 'setup continued');
+        const lines = result.stderr.trim().split('\n');
+        assert.deepEqual(lines.filter(line => line === warning), [warning]);
+        assert.deepEqual(lines.filter(line => line.startsWith('apt-get ')),
+            failure === 'update' ? ['apt-get update'] : ['apt-get update', 'apt-get install']);
+    }
+});
+
+test('Sprite setup skips Chromium installation when apt-get is missing', () => {
+    const result = spawnSync('bash', ['-c', `
+        source scripts/sprites-agent-setup.sh
+        PATH=/dev/null
+        install_chromium_dependencies
+    `], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /apt-get is unavailable; visual previews on this Sprite will be unavailable/);
+});
+
 test('setup failure reports the stderr tail and retains the SDK error', async () => {
     const { runtime, client, builder } = fixture();
     const cause = Object.assign(new Error('Command failed with exit code 1'), {
