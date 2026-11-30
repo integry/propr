@@ -25,7 +25,7 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
-import { planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
+import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
 import { flyDeployEnablesMcp, generateFlySecrets } from "./deploy/flyGeneratedSecrets.js";
 import { describeFlyBrowserAuth, flyOAuthCallbackUrl, flyWantsDeviceSignIn, planFlyBrowserAuth, type FlyBrowserAuth } from "./deploy/flyBrowserAuth.js";
@@ -467,7 +467,8 @@ export async function deployPreparedFly(
   }
   const relaySuppliedUrl = Boolean(relay?.secrets.PROPR_GH_RELAY_URL) && !("PROPR_GH_RELAY_URL" in prepared.secrets);
   const result = await runFlyDeploy({ plan, secrets, generatedSecrets: context.generatedSecrets, existingSecretNames, relaySuppliedUrl }, target, log);
-  if (options.relay === true && relay?.enrollment && existingSecretNames?.has("PROPR_GH_RELAY_TOKEN")) {
+  if (relay?.enrollment && existingSecretNames?.has("PROPR_GH_RELAY_TOKEN")
+    && (options.relay === true || hasFlyRelay(existingSecretNames))) {
     log(`After verifying sign-in, revoke the previous relay token for ${plan.app}. Deploy enrollments for this app have labels starting with "fly:${plan.app}@". Keep the new token ${relay.enrollment.tokenId}.`);
     log("Find the previous token ID with `propr relay list --url <previous-relay-url> --installation <previous-installation-id>`, then pass the ID and the same options to `propr relay revoke`.");
   }

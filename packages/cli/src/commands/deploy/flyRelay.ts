@@ -27,7 +27,7 @@
 import { DEFAULT_PROPR_GH_RELAY_URL, parseTruthyEnvValue, validateRelayUrl } from "@propr/shared";
 import { enrollRelayToken, type RelayClientOptions } from "../../api/relay.js";
 import { discoverInstallationId } from "../relayCommands.js";
-import { FLY_GH_PRIVATE_KEY_SECRET, flyRelayUrlSecretName } from "./flyMachineConfig.js";
+import { FLY_GH_PRIVATE_KEY_SECRET, FLY_HOSTED_RELAY_URL_SECRET, flyRelayUrlSecretName } from "./flyMachineConfig.js";
 
 export interface FlyRelayOptions {
   relay?: boolean;
@@ -134,7 +134,8 @@ export function hasFlyRelay(names: ReadonlySet<string> | undefined): boolean {
  * cannot produce a working Machine. Runs before enrollment or provisioning.
  */
 export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, string>, context: FlyRelayContext): RelayPlan {
-  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim()) || hasFlyRelay(context.existingSecretNames);
+  const retainedRelay = hasFlyRelay(context.existingSecretNames);
+  const hasRelayToken = Boolean(secrets.PROPR_GH_RELAY_TOKEN?.trim()) || retainedRelay;
   const connectNeedsToken = context.connect && !hasRelayToken;
   const auto = options.relay === undefined;
 
@@ -146,7 +147,22 @@ export function planFlyRelay(options: FlyRelayOptions, secrets: Record<string, s
   // A read-only demo has no GitHub access and needs no relay token unless
   // Connect signs browsers in, so it is not enrolled by default.
   const demo = parseTruthyEnvValue(secrets.PROPR_DEMO_MODE);
-  const enroll = options.relay === true || connectNeedsToken || (auto && !hasRelayToken && !hasOwnApp(secrets) && !demo);
+  // A retained token can also be from Connect alongside an own App. When
+  // both installation credentials are retained, enroll to establish relay
+  // ownership explicitly before allowing device sign-in. Use a known endpoint
+  // so that recovery cannot silently move the app off an operator's relay.
+  const configuredRelayUrl = options.relayUrl ?? secrets.PROPR_GH_RELAY_URL;
+  const knownRelayUrl = configuredRelayUrl === undefined
+    ? flyRelayUrlSecretName(context.existingSecretNames) === FLY_HOSTED_RELAY_URL_SECRET
+    : Boolean(configuredRelayUrl.trim());
+  const authMode = explicitAuthMode(secrets);
+  const needsInstallation = retainedRelay && knownRelayUrl && context.deviceSignIn && context.githubToken
+    && secrets.PROPR_GH_RELAY_TOKEN === undefined
+    && context.existingSecretNames?.has("GH_APP_ID") && context.existingSecretNames.has("GH_INSTALLATION_ID")
+    && !secrets.GH_APP_ID?.trim() && !secrets.GH_INSTALLATION_ID?.trim()
+    && (authMode === "" || authMode === "relay");
+  const enroll = options.relay === true || connectNeedsToken
+    || (auto && !demo && ((!hasRelayToken && !hasOwnApp(secrets)) || needsInstallation));
   const keepOwnApp = keepsOwnApp(options, secrets);
   if (keepOwnApp) assertOwnAppInstallation(secrets);
   if (!enroll) {

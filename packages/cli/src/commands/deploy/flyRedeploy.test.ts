@@ -260,6 +260,75 @@ test("relay enrollment replaces the retained own App mode and installation for d
   assert.equal(switched.GH_INSTALLATION_ID, "9001");
 });
 
+test("a migrated relay app can redeploy automatically with only administrator settings", async () => {
+  const ownApp = { GH_APP_ID: "42", GH_INSTALLATION_ID: "777", HOST_GH_PRIVATE_KEY: "/keys/app.pem" };
+  for (const kind of ["machines-api", "flyctl"] as const) {
+    const app = flyApp(kind);
+    const first = await deploy(app, TUNNEL_FLAGS, ownApp, "gh");
+    assert.equal(first.GH_AUTH_MODE, "app");
+
+    const migrated = await deploy(app, { relay: true }, {}, "gh");
+    assert.equal(migrated.GH_APP_ID, first.GH_APP_ID);
+    assert.equal(migrated.GH_AUTH_MODE, "relay");
+    assert.equal(migrated.GH_INSTALLATION_ID, "9001");
+
+    const before = { ...app.secrets };
+    await assert.rejects(deploy(app, { relay: false }, {}, "gh"), /GH_INSTALLATION_ID may belong to your own GitHub App/);
+    assert.deepEqual(app.secrets, before);
+
+    const prepared = prepareFlyDeploy({ app: "my-propr", dryRun: true }, IMAGES, { PROPR_ADMIN_USERS: "owner" }, "gh", undefined, new Set(Object.keys(before)));
+    assert.equal(prepared.browserAuth, "device");
+    assert.equal(prepared.relayPlan.kind, "enroll");
+
+    const lines: string[] = [];
+    await assert.rejects(deploy(app, {}, {}, "gh", {
+      ...relayDeps,
+      async enrollRelayToken() { throw new Error("enrollment denied"); },
+    }, (line) => lines.push(line)), /enrollment denied/);
+    assert.deepEqual(app.secrets, before);
+    assert.equal(lines.length, 0);
+
+    const redeployed = await deploy(app, {}, {}, "gh", {
+      ...relayDeps,
+      async enrollRelayToken(client, { installationId }) {
+        assert.equal(client.baseUrl, DEFAULT_PROPR_GH_RELAY_URL);
+        assert.equal(installationId, migrated.GH_INSTALLATION_ID);
+        return { token: "redeploy-relay-token", token_id: "redeploy-token-id" };
+      },
+    }, (line) => lines.push(line));
+    assert.equal(redeployed.PROPR_GH_RELAY_TOKEN, "redeploy-relay-token");
+    assert.equal(redeployed.GH_INSTALLATION_ID, migrated.GH_INSTALLATION_ID);
+    assert.deepEqual(authModes(redeployed), ["relay", "relay"]);
+    assert.match(lines.join("\n"), /After verifying sign-in, revoke the previous relay token/);
+
+    const pinned = await deploy(app, {}, { GH_AUTH_MODE: "relay", GH_INSTALLATION_ID: migrated.GH_INSTALLATION_ID }, "gh");
+    assert.equal(pinned.PROPR_GH_RELAY_TOKEN, redeployed.PROPR_GH_RELAY_TOKEN);
+  }
+});
+
+test("automatic enrollment on a migrated operator relay uses its supplied URL", async () => {
+  const app = flyApp();
+  const relayUrl = "https://relay.example.com/v1";
+  await deploy(app, { ...TUNNEL_FLAGS, relayUrl }, OWN_APP_ENV, "gh");
+  const envFile = { PROPR_GH_RELAY_URL: relayUrl, PROPR_GH_DEVICE_CLIENT_ID: "Iv23custom" };
+  const migrated = await deploy(app, { relay: true }, envFile, "gh");
+  assert.equal(migrated.GH_AUTH_MODE, "relay");
+
+  const { PROPR_GH_DEVICE_CLIENT_ID } = envFile;
+  await assert.rejects(deploy(app, {}, { PROPR_GH_DEVICE_CLIENT_ID }, "gh"), /GH_INSTALLATION_ID may belong to your own GitHub App/);
+  const redeployed = await deploy(app, {}, envFile, "gh", {
+    ...relayDeps,
+    async enrollRelayToken(client, { installationId }) {
+      assert.equal(client.baseUrl, relayUrl);
+      assert.equal(installationId, migrated.GH_INSTALLATION_ID);
+      return { token: "operator-relay-token", token_id: "operator-token-id" };
+    },
+  });
+  assert.equal(redeployed.PROPR_GH_RELAY_URL, relayUrl);
+  assert.equal(redeployed.PROPR_GH_RELAY_TOKEN, "operator-relay-token");
+  assert.deepEqual(authModes(redeployed), ["relay", "relay"]);
+});
+
 test("an operator relay URL takes precedence over the retained hosted URL", async () => {
   for (const uploadedDirectly of [true, false]) {
     const app = flyApp();
