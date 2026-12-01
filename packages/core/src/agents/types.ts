@@ -295,6 +295,8 @@ export interface AnalysisResult {
     success: boolean;
     /** Optional token usage metrics */
     tokenUsage?: TokenUsage;
+    /** Actual cost in USD reported by the agent's provider, when reported. */
+    providerCostUsd?: number;
     /** Optional session ID */
     sessionId?: string;
     /** Effective reasoning level passed to the agent runtime, when configured. */
@@ -359,7 +361,11 @@ export interface AgentExecutionResult {
     summary?: string;       // Extracted summary of work
     modifiedFiles: string[];
     cost?: number;          // Estimated cost in USD
-    /** Run cost the provider reported as authoritative (Pi `totalFromProvider`); recorded instead of ProPR pricing. */
+    /**
+     * Actual cost in USD reported by the agent's provider. Unlike `cost` it is
+     * absent when none was reported, and a reported 0 is kept: metrics prefer it
+     * to a pricing-catalog estimate.
+     */
     providerCostUsd?: number;
 
     // Metadata
