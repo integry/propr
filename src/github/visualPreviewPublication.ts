@@ -18,7 +18,7 @@ export function publicPreviewText(text: string, evidence: VisualPreviewEvidence)
 }
 
 
-/** Check finalized ownership and retention before creating any public derivative. */
+/** Check finalized ownership and retention before publishing any Connect links. */
 export function publishedOriginal(
   result: ManagedVisualPreviewAssetResult | undefined,
   asset: VisualPreviewEvidence['assets'][number],

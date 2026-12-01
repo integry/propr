@@ -84,11 +84,9 @@ Supported image formats are PNG, JPEG, GIF, SVG, and WebP. Supported video forma
 
 ## Publication And Upload Failures
 
-ProPR first tries a GitHub attachment when an upload credential is available. If GitHub cannot publish the attachment, ProPR Connect Plus can serve a capped WebP inline for an eligible image with a stored original. GitHub's image proxy can load it without signing in. The PR displays **Shown from ProPR Connect** next to the image and keeps the separate authenticated **Full-size original** link. If neither inline path succeeds, ProPR links the original when available and explains the fallback.
+ProPR first tries a GitHub attachment when an upload credential is available. If GitHub cannot publish the attachment, ProPR Connect Plus can serve an eligible image inline when the relay returns an inline URL during finalization. GitHub's image proxy can load it without signing in. The PR displays **Shown from ProPR Connect** next to the image and keeps the separate authenticated **Full-size original** link. If neither inline path succeeds, ProPR links the original when available and explains the fallback.
 
 On **Repositories → Settings → Visual previews**, **Connect Plus inline images** defaults to **Public repositories only**. Private and internal repositories get authenticated originals unless you explicitly select **Allow public image links**. Select **Authenticated originals only** to keep Connect derivatives disabled on any repository. Anyone with the image URL can load the derivative, even without repository access. This setting applies to future publication. Deleting a published preview through the Connect API revokes its image URL. GitHub or another viewer may retain a cached copy.
-
-Connect derivatives support PNG, JPEG, GIF, and WebP originals. Each WebP derivative uses a single frame, fits within 1280 × 1280 pixels, and is capped at 256 KiB. SVG and video can use GitHub attachments or authenticated originals. Connect counts the derivative against the same storage quota and revokes its capability when the original expires or the preview or installation is deleted.
 
 For follow-ups, ProPR uploads media and then updates the existing progress comment. Preview staging files are removed once publication has settled.
 
@@ -120,14 +118,14 @@ This policy does not change staging: `.propr/previews` and `.propr/preview-src` 
 ## Managed Original Storage (Plus)
 
 **Settings → Integrations & MCP → Visual preview uploads** also shows managed preview
-storage availability and shows when Connect Plus is configured for inline images without an upload token. ProPR uses the existing Connect `account_status` Plus
+storage availability and explains when Connect Plus can publish inline images without an upload token. ProPR uses the existing Connect `account_status` Plus
 entitlement, a live routing connection, and Connect's storage-enabled status.
 Community installations, offline Connect connections, and relays without the
 storage endpoints continue to publish GitHub attachments.
 
-When available, the worker stores the exact accepted evidence bytes before
-GitHub inline selection and publication, so originals can be stored even
-when they exceed GitHub attachment limits. A finalized artifact contributes its stable, authenticated Connect viewer URL. The inline WebP uses a separate capability URL on Connect. Presigned object URLs and object keys stay server-side. Storage failures do not interrupt eligible GitHub uploads. The
+When available, the worker stores the exact accepted evidence bytes after
+attempting GitHub attachments. Originals can be stored even when they exceed
+GitHub attachment limits. A finalized artifact contributes its stable, authenticated Connect viewer URL. An inline image uses a separate URL on Connect. Presigned object URLs and object keys stay server-side. Storage failures do not interrupt eligible GitHub uploads. The
 standard installation quota is 25 GiB, maximum original object size is 500 MiB,
 and retention is 90 days. Settings display the server's effective values when
 available; otherwise these standard values are explicitly labeled as defaults.
@@ -151,7 +149,7 @@ The relay API and client contract are documented in
 | Situation | What reviewers see |
 | --- | --- |
 | Plus, original finalized, GitHub upload succeeds | Inline GitHub media and an authenticated original link with retention expiry. |
-| Plus, original finalized, GitHub attachment unavailable, public image links allowed | Inline WebP from Connect when an eligible derivative is available, plus the authenticated original link. |
+| Plus, original finalized, GitHub attachment unavailable, public image links allowed | Inline image from Connect when finalize returns an inline URL, plus the authenticated original link. |
 | Plus, original finalized, neither inline path available | Authenticated original link and the reason inline publication was unavailable. |
 | Quota exceeded, upload/object expired, or Connect unavailable | Eligible GitHub media remains available; managed evidence gets fallback text. No expired grant or expired original is linked. |
 | Community or older relay without storage endpoints | Existing GitHub-only behavior and size limits; upload failure produces text with no local links. |

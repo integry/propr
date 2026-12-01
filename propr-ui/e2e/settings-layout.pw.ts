@@ -10,7 +10,7 @@ import { capture, installSettingsFixture } from './settings-layout.fixture';
  * one screenshot per tab.
  */
 
-test('shows Connect Plus inline uploads as configured without a GitHub token', async ({ page }) => {
+test('shows Connect Plus managed storage without a GitHub token', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installSettingsFixture(page);
   await page.route('**/api/config/visual-preview-auth', route => route.fulfill({ json: {
@@ -21,13 +21,13 @@ test('shows Connect Plus inline uploads as configured without a GitHub token', a
     effective: {
       version: 1, installationId: 1, enabled: true, quotaBytes: 25 * 1024 ** 3, usedBytes: 0, reservedBytes: 0,
       maxObjectBytes: 500 * 1024 ** 2, retentionDays: 90, allowedContentTypes: ['image/png'],
-      deleteSupported: true, inlineDerivativeSupported: true,
+      deleteSupported: true,
     },
   } }));
   await page.goto('/settings?tab=integrations');
   const uploads = page.getByRole('region', { name: 'Visual preview uploads', exact: true });
   await expect(uploads.getByRole('status')).toHaveText('Connect Plus configured');
-  await expect(uploads.getByText(/No upload token is needed for this path/)).toBeVisible();
+  await expect(uploads.getByText(/without a GitHub upload token when the relay supports inline images/)).toBeVisible();
   if (process.env.PROPR_CAPTURE_PREVIEWS) {
     const directory = path.resolve('../.propr/previews');
     await mkdir(directory, { recursive: true });

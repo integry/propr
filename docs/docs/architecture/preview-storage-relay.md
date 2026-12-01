@@ -18,8 +18,6 @@ provided separately by `integry/propr-routing` and must implement this contract:
 - `GET /v1/preview-storage/status` returns `PreviewStorageStatusV1`: `version: 1`,
   `installationId`, `enabled`, `quotaBytes`, `usedBytes`, `reservedBytes`,
   `maxObjectBytes`, `retentionDays`, `allowedContentTypes`, and `deleteSupported`.
-  Optional `inlineDerivativeSupported: true` advertises the inline endpoint for
-  an enabled Plus installation.
   Byte counts are nonnegative safe integers; object size and retention are positive.
 - `POST /v1/preview-artifacts/uploads` accepts `PreviewUploadRequestV1`: version,
   `taskId`, `repository` (owner/repository full name), optional positive integer
@@ -46,7 +44,9 @@ provided separately by `integry/propr-routing` and must implement this contract:
   Redirects are rejected, and the relay bearer
   credential is never forwarded to the object store.
 - `POST /v1/preview-artifacts/:id/finalize` accepts version, object key,
-  size/type/hash. The relay verifies the stored object before returning a
+  size/type/hash, and an optional boolean `inline`. The client sends `inline: true`
+  for images without a GitHub attachment when the repository allows public image
+  links. The relay verifies the stored object before returning a
   `PreviewArtifactV1`: `version: 1`, `artifactId`, `state: 'ready'`, verified
   size/type/hash, all persisted task/repository/PR/filename metadata,
   `viewerUrl`, and `retentionExpiresAt`. The client checks these against the grant
@@ -56,26 +56,10 @@ provided separately by `integry/propr-routing` and must implement this contract:
   trusted Connect origin, with no credentials, query string, or fragment. Connect
   must require viewer authentication and authorize repository access on every
   request; the URL itself grants no access.
-- `POST /v1/preview-artifacts/:id/inline` accepts a raw, static `image/webp`
-  derivative of a finalized raster original. The worker calls the endpoint only
-  after GitHub inline publication was unavailable and the repository policy
-  permits public capabilities. The relay authenticates the installation,
-  verifies current Plus entitlement and artifact ownership, reserves quota
-  before storing the private R2 object, and uses the existing retention and
-  cleanup lifecycle. Accepted derivatives fit within 1280 × 1280 pixels and
-  256 KiB. A successful response is
-  `{ version: 1, artifactId, url }`. Repeated successful requests return the
-  existing capability for the artifact.
-- The URL is `https://<trusted Connect origin>/v1/preview-inline/:id/:capability`
-  with a 32-byte random capability encoded as an unpadded base64url path
-  segment. The worker checks the exact origin, path, and artifact ID before
-  using it in Markdown. Anonymous GET and HEAD return `image/webp` and
-  `Content-Length` for GitHub's image proxy. Responses use
-  `Cache-Control: public, max-age=0, must-revalidate`. Invalid or revoked
-  capabilities return a 404 with `Cache-Control: no-store`. The endpoint
-  verifies that both objects are ready, in retention, and associated with a
-  live installation on every read. No authentication or storage redirects are
-  issued.
+  Inline images require a Connect relay that returns `inlineUrl` from finalize.
+  The client accepts HTTPS inline URLs on the configured Connect origin. If
+  finalize does not return a usable `inlineUrl`, the publisher links the
+  authenticated original when available.
 - `DELETE /v1/preview-artifacts/:id` is used only when `deleteSupported` is true.
   It returns a successful HTTP status. No automatic mutation retries are made;
   the relay must expire abandoned upload reservations.
@@ -92,13 +76,13 @@ malformed statuses fail closed. Future v2 support can be added alongside v1.
 
 ## Publication outcomes
 
-`storeManagedVisualPreviewOriginals(evidence, { taskId, repository, pullRequestNumber? })`
+`storeManagedVisualPreviewOriginals(evidence, { taskId, repository, pullRequestNumber?, inlineAssetIndexes? })`
 returns one versioned result per input asset, in input order. Each result includes
 `version: 1`, `assetIndex`, and `relativePath` (the index disambiguates duplicate
 paths), plus either `{ stored: true, artifact: PreviewArtifactV1 }` or
-`{ stored: false, code }`. Successful artifacts carry the trusted `viewerUrl` and
-retention metadata, so the publisher can render links without uploading
-again. Staged evidence retains its task ID for existing publication callers.
+`{ stored: false, code }`. Successful artifacts carry the trusted `viewerUrl`,
+retention metadata, and the optional `inlineUrl` for assets requested inline.
+Staged evidence retains its task ID for existing publication callers.
 
 Failures are isolated per asset, including local file errors and unavailable or
 disabled storage. Codes are a bounded union (`PreviewStorageErrorCodeV1`,
@@ -106,10 +90,3 @@ disabled storage. Codes are a bounded union (`PreviewStorageErrorCodeV1`,
 does not discard successful results or stop later uploads or GitHub publication.
 Only these codes may be used for fallback text. Never log or publish upload grants,
 object keys, relay tokens, or raw remote response/error bodies.
-
-The [companion patch](/patches/propr-routing-inline-previews.patch) targets
-`integry/propr-routing`. The patch uses zero context and includes base blob
-hashes for verification against that repository's source. Apply its database
-migration and deploy the routing Worker with its Connect-origin image route
-before enabling inline publication. An older relay continues to serve
-authenticated originals.

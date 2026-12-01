@@ -1,7 +1,6 @@
 import {
   trustedGitHubAttachmentUrl,
   parsePreviewArtifactV1,
-  parsePreviewInlineDerivativeV1,
   sanitizePreviewDisplayFilename,
   VISUAL_PREVIEW_CONTENT_TYPES,
   type PreviewArtifactV1,
@@ -22,7 +21,7 @@ export interface PublishedVisualPreviewAssetInput {
   relativePath: string;
   githubAttachmentUrl?: string;
   managedOriginal?: PreviewArtifactV1;
-  connectInlineUrl?: string;
+  connectInline?: boolean;
   unavailableReason?: 'github-inline-failed' | 'github-authentication-failed' | 'github-inline-limit' | 'connect-original-only' | 'connect-inline-failed';
 }
 
@@ -85,9 +84,8 @@ export function createPublishedVisualPreviewMetadata(
     const trustedManagedOriginal = input.managedOriginal
       ? validateManagedVisualPreviewOriginal(input.managedOriginal, asset, options)
       : undefined;
-    const connectInlineUrl = !githubAttachmentUrl && asset.type === 'image' && trustedManagedOriginal
-      ? parsePreviewInlineDerivativeV1({ version: 1, artifactId: trustedManagedOriginal.artifactId, url: input.connectInlineUrl },
-        trustedManagedOriginal.artifactId, options.trustedConnectOrigin)
+    const connectInlineUrl = input.connectInline && !githubAttachmentUrl && asset.type === 'image'
+      ? trustedManagedOriginal?.inlineUrl
       : undefined;
 
     return [{
@@ -146,7 +144,7 @@ function appendPublishedAsset(
     parts.push(`![${asset.type === 'image' ? markdownText(asset.title) : ''}](${item.githubAttachmentUrl})`);
   }
   if (item.connectInlineUrl) {
-    parts.push(`![${markdownText(asset.title)}](${item.connectInlineUrl})`);
+    parts.push(`![${markdownText(asset.title)}](${markdownTarget(item.connectInlineUrl)})`);
     parts.push('Shown from ProPR Connect');
   }
   if (asset.description) parts.push(markdownText(asset.description));

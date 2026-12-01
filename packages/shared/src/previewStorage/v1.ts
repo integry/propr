@@ -5,8 +5,6 @@ export const PREVIEW_STORAGE_V1_DEFAULTS = {
   retentionDays: 90,
 } as const;
 
-export const PREVIEW_INLINE_MAX_BYTES = 256 * 1024;
-export const PREVIEW_INLINE_CONTENT_TYPE = 'image/webp';
 export const CONNECT_INLINE_PREVIEW_POLICIES = ['auto', 'public', 'originals-only'] as const;
 export type ConnectInlinePreviewPolicy = typeof CONNECT_INLINE_PREVIEW_POLICIES[number];
 
@@ -29,7 +27,6 @@ export interface PreviewStorageStatusV1 {
   retentionDays: number;
   allowedContentTypes: string[];
   deleteSupported: boolean;
-  inlineDerivativeSupported?: boolean;
 }
 
 export type ManagedPreviewStorageState = 'enabled' | 'plus_required' | 'disabled' | 'unavailable';
@@ -65,12 +62,14 @@ export interface PreviewUploadV1 extends PreviewUploadRequestV1 {
 export interface PreviewFinalizeRequestV1 extends PreviewObjectV1 {
   version: 1;
   objectKey: string;
+  inline?: boolean;
 }
 /** Safe finalized projection for publishers/APIs; contains no object-store credentials or keys. */
 export interface PreviewArtifactV1 extends PreviewUploadRequestV1 {
   artifactId: string;
   state: 'ready';
   viewerUrl: string;
+  inlineUrl?: string;
   retentionExpiresAt: string;
 }
 export type PreviewStorageErrorCodeV1 =
@@ -100,7 +99,6 @@ export function parsePreviewStorageStatusV1(value: unknown): PreviewStorageStatu
     quotaBytes: value.quotaBytes, usedBytes: value.usedBytes, reservedBytes: value.reservedBytes,
     maxObjectBytes: value.maxObjectBytes, retentionDays: value.retentionDays,
     allowedContentTypes: [...value.allowedContentTypes], deleteSupported: value.deleteSupported,
-    ...(value.inlineDerivativeSupported === true ? { inlineDerivativeSupported: true } : {}),
   };
 }
 function object(value: Record<string, unknown>): PreviewObjectV1 | undefined {
@@ -176,6 +174,7 @@ export function parsePreviewArtifactV1(value: unknown, trustedConnectOrigin: str
   if (!record(value) || !artifactIdentity(value) || value.state !== 'ready'
     || typeof value.viewerUrl !== 'string' || value.viewerUrl.length > 2048
     || typeof value.retentionExpiresAt !== 'string' || !Number.isFinite(Date.parse(value.retentionExpiresAt))) return undefined;
+  let inlineUrl: string | undefined;
   try {
     const trusted = new URL(trustedConnectOrigin);
     const viewer = new URL(value.viewerUrl);
@@ -185,26 +184,20 @@ export function parsePreviewArtifactV1(value: unknown, trustedConnectOrigin: str
       || viewer.protocol !== 'https:' || viewer.origin !== trusted.origin
       || viewer.username || viewer.password || viewer.search || viewer.hash
       || /[\s\\]/.test(value.viewerUrl)) return undefined;
+    inlineUrl = parsePreviewInlineUrl(value.inlineUrl, trusted.origin);
   } catch { return undefined; }
   const original = parsePreviewUploadRequestV1(value);
   return original ? {
     ...original, artifactId: value.artifactId as string, state: 'ready',
     viewerUrl: value.viewerUrl, retentionExpiresAt: value.retentionExpiresAt,
+    ...(inlineUrl ? { inlineUrl } : {}),
   } : undefined;
 }
-/** Validate the capability origin and bind its path to the exact finalized artifact. */
-export function parsePreviewInlineDerivativeV1(value: unknown, artifactId: string, trustedConnectOrigin: string): string | undefined {
-  if (!record(value) || !artifactIdentity(value) || value.artifactId !== artifactId
-    || typeof value.url !== 'string' || value.url.length > 2048) return undefined;
+function parsePreviewInlineUrl(value: unknown, trustedConnectOrigin: string): string | undefined {
+  if (typeof value !== 'string' || value.length > 2048) return undefined;
   try {
-    const trusted = new URL(trustedConnectOrigin);
-    const url = new URL(value.url);
-    if (trusted.protocol !== 'https:' || trusted.username || trusted.password
-      || trusted.pathname !== '/' || trusted.search || trusted.hash
-      || url.origin !== trusted.origin || url.username || url.password
-      || url.href !== value.url || url.search || url.hash) return undefined;
-    const prefix = `/v1/preview-inline/${artifactId}/`;
-    if (url.pathname.startsWith(prefix) && /^[A-Za-z0-9_-]{43}$/.test(url.pathname.slice(prefix.length))) {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && url.origin === trustedConnectOrigin && !url.username && !url.password) {
       return url.href;
     }
   } catch { return undefined; }

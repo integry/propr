@@ -163,7 +163,7 @@ const VisualPreviewAuthControls: React.FC<VisualPreviewAuthControlsProps> = ({
   );
 };
 
-const VisualPreviewAuthSection: React.FC<{ connectInlineConfigured?: boolean }> = ({ connectInlineConfigured = false }) => {
+const VisualPreviewAuthSection: React.FC<{ connectStorageEnabled?: boolean }> = ({ connectStorageEnabled = false }) => {
   const [status, setStatus] = useState<VisualPreviewAuthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -234,8 +234,8 @@ const VisualPreviewAuthSection: React.FC<{ connectInlineConfigured?: boolean }> 
 
   const active = status?.status === 'active';
   const environmentManaged = status?.source === 'environment';
-  const connectDescription = 'ProPR Connect Plus is configured for eligible inline images. No upload token is needed for this path.';
-  const description = connectInlineConfigured
+  const connectDescription = 'ProPR Connect Plus can publish eligible inline images without a GitHub upload token when the relay supports inline images and repository settings allow public image links.';
+  const description = connectStorageEnabled
     ? [connectDescription, active || environmentManaged ? statusDescription(status) : ''].filter(Boolean).join(' ')
     : statusDescription(status);
 
@@ -245,8 +245,8 @@ const VisualPreviewAuthSection: React.FC<{ connectInlineConfigured?: boolean }> 
       title="Visual preview uploads"
       description={description}
       status={
-        <SettingsStatus tone={active || connectInlineConfigured ? 'ok' : 'warn'} role="status">
-          {active ? 'Connected' : connectInlineConfigured ? 'Connect Plus configured' : status?.status === 'reauth_required' ? 'Reconnect required' : 'Not connected'}
+        <SettingsStatus tone={active || connectStorageEnabled ? 'ok' : 'warn'} role="status">
+          {active ? 'Connected' : connectStorageEnabled ? 'Connect Plus configured' : status?.status === 'reauth_required' ? 'Reconnect required' : 'Not connected'}
         </SettingsStatus>
       }
     >
@@ -267,11 +267,11 @@ const VisualPreviewAuthSection: React.FC<{ connectInlineConfigured?: boolean }> 
 };
 
 export function VisualPreviewUploadSettings() {
-  const [connectInlineConfigured, setConnectInlineConfigured] = useState(false);
+  const [connectStorageEnabled, setConnectStorageEnabled] = useState(false);
   return (
     <div className="space-y-10">
-      <VisualPreviewAuthSection connectInlineConfigured={connectInlineConfigured} />
-      <ManagedPreviewStorageSection onInlineAvailabilityChange={setConnectInlineConfigured} />
+      <VisualPreviewAuthSection connectStorageEnabled={connectStorageEnabled} />
+      <ManagedPreviewStorageSection onStorageAvailabilityChange={setConnectStorageEnabled} />
     </div>
   );
 }

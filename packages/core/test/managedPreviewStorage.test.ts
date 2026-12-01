@@ -6,9 +6,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { inspect } from 'node:util';
 import { pino } from 'pino';
-import sharp from 'sharp';
 import {
-  PREVIEW_INLINE_MAX_BYTES, PREVIEW_STORAGE_V1_DEFAULTS, parsePreviewStorageStatusV1, parsePreviewUploadV1,
+  PREVIEW_STORAGE_V1_DEFAULTS, parsePreviewStorageStatusV1, parsePreviewUploadV1,
   parsePreviewArtifactV1, parsePreviewUploadRequestV1, sanitizePreviewDisplayFilename,
   type PreviewStorageStatusV1,
 } from '@propr/shared';
@@ -40,7 +39,6 @@ function fixture(options: {
   status?: unknown;
   upload?: unknown;
   finalize?: unknown;
-  inline?: unknown;
   failAt?: number;
   failure?: Response | Error;
   beforePut?: () => Promise<void>;
@@ -56,7 +54,6 @@ function fixture(options: {
         return options.failure ?? new Response('Unavailable', { status: 503 });
       }
       if (String(url).endsWith('/status')) return Response.json(options.status ?? status);
-      if (String(url).endsWith('/inline')) return Response.json(options.inline);
       if (String(url).endsWith('/uploads')) return Response.json(options.upload ?? upload);
       if (init?.method === 'PUT') {
         await options.beforePut?.();
@@ -119,45 +116,25 @@ test('Plus uploads the exact original and finalizes the bound object without for
   assert.ok(calls.every(call => call.init?.redirect === 'error'));
 });
 
-test('Connect receives a capped WebP derivative only when its relay advertises support', async () => {
-  const source = path.join(directory, 'inline-source.png');
-  await sharp({ create: { width: 2200, height: 1100, channels: 3, background: '#007872' } }).png().toFile(source);
-
-  const legacy = fixture();
-  const ready = { ...artifact, version: 1 as const, state: 'ready' as const };
-  assert.equal(await legacy.client.uploadInlineDerivative(ready, source), undefined);
-  assert.equal(legacy.calls.length, 1);
-
-  const url = `https://connect.example.test/v1/preview-inline/artifact-1/${'x'.repeat(43)}`;
-  const capable = { ...status, inlineDerivativeSupported: true };
-  const supported = fixture({ status: capable, inline: { version: 1, artifactId: 'artifact-1', url } });
-  assert.equal(await supported.client.uploadInlineDerivative(ready, source), url);
-  assert.equal(supported.calls.length, 2);
-  const post = supported.calls[1];
-  assert.equal(post.url, 'https://connect.example.test/v1/preview-artifacts/artifact-1/inline');
-  const request = new Request(post.url, post.init);
-  assert.equal(request.method, 'POST');
-  assert.equal(request.headers.get('authorization'), `Bearer ${secrets[0]}`);
-  assert.equal(request.headers.get('content-type'), 'image/webp');
-  assert.equal(request.redirect, 'error');
-  const bytes = Buffer.from(await request.arrayBuffer());
-  assert.ok(bytes.length <= PREVIEW_INLINE_MAX_BYTES);
-  const image = await sharp(bytes).metadata();
-  assert.equal(image.format, 'webp');
-  assert.equal(image.width, 1280);
-  assert.equal(image.height, 640);
-
-  for (const badUrl of [url.replace('connect.example.test', 'wrong.example.test'),
-    url.replace('/artifact-1/', '/wrong-artifact/'), url + '?signature=token', url + '#token', url.slice(0, -1)]) {
-    const invalid = fixture({ status: capable, inline: { version: 1, artifactId: 'artifact-1', url: badUrl } });
-    assert.equal(await invalid.client.uploadInlineDerivative(ready, source), undefined);
+test('finalize returns an optional HTTPS inline URL on the Connect origin', async () => {
+  const inlineUrl = `https://connect.example.test/previews/inline/artifact-1.${'a'.repeat(64)}`;
+  for (const [requested, returnedUrl, expectedUrl] of [
+    [true, inlineUrl, inlineUrl],
+    [true, undefined, undefined],
+    [true, inlineUrl.replace('connect.example.test', 'wrong.example.test'), undefined],
+    [true, inlineUrl.replace('https:', 'http:'), undefined],
+    [undefined, inlineUrl, undefined],
+  ] as const) {
+    const { client, calls } = fixture({ finalize: { ...artifact, inlineUrl: returnedUrl } });
+    assert.deepEqual(await client.uploadOriginal({ ...input, inline: requested }), {
+      stored: true, artifact: { ...artifact, ...(expectedUrl ? { inlineUrl: expectedUrl } : {}) },
+    });
+    assert.deepEqual(calls.map(call => call.init?.method), ['GET', 'POST', 'PUT', 'POST']);
+    assert.equal(new URL(calls[3].url).pathname, '/v1/preview-artifacts/artifact-1/finalize');
+    assert.deepEqual(JSON.parse(calls[3].init?.body as string), {
+      version: 1, objectKey: upload.objectKey, ...metadata, ...(requested ? { inline: true } : {}),
+    });
   }
-  const wrongFormat = path.join(directory, 'svg-with-png-extension.png');
-  await writeFile(wrongFormat, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>');
-  const spoofed = fixture({ status: capable, inline: { version: 1, artifactId: 'artifact-1', url } });
-  assert.equal(await spoofed.client.uploadInlineDerivative(ready, wrongFormat), undefined);
-  assert.equal(spoofed.calls.length, 1);
-  assert.equal((await sharp(source).metadata()).width, 2200);
 });
 
 test('entitlement is rechecked on every upload', async () => {
@@ -352,7 +329,6 @@ test('runtime consumes the existing validated account_status and configured inst
       ...env, PROPR_CONNECT_URL: trustedOrigin,
     }, async (url, init) => {
       if (String(url).endsWith('/status')) return Response.json(status);
-      if (String(url).endsWith('/inline')) return Response.json(options.inline);
       if (String(url).endsWith('/uploads')) return Response.json(upload);
       if (init?.method === 'PUT') {
         await new Request(url, init).arrayBuffer();
@@ -446,7 +422,6 @@ test('500 MiB staged original hashes and uploads in bounded chunks without a ful
     getConnectContext: async () => ({ connected: true, connectAccount: { installationId: 42, hasPlusAccess: true } }),
     fetchImpl: async (url, init) => {
       if (String(url).endsWith('/status')) return Response.json(status);
-      if (String(url).endsWith('/inline')) return Response.json(options.inline);
       if (String(url).endsWith('/uploads')) {
         requestMetadata = JSON.parse(init!.body as string);
         assert.equal(requestMetadata.sizeBytes, sizeBytes);
