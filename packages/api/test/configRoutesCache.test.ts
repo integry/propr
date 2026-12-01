@@ -50,6 +50,56 @@ async function updateFromAnotherProcess(key: string, value: unknown): Promise<vo
     await core.db('system_configs').where({ key }).update({ value: JSON.stringify(value) });
 }
 
+test('a transactional config write invalidates only its cached key after commit', async () => {
+    const key = 'config_cache_commit_test';
+    const unrelatedKey = 'config_cache_unrelated_test';
+    await core.saveConfig(key, 'original');
+    await core.saveConfig(unrelatedKey, 'cached');
+    assert.equal(await core.getConfig(key, ''), 'original');
+    assert.equal(await core.getConfig(unrelatedKey, ''), 'cached');
+    await updateFromAnotherProcess(unrelatedKey, 'persisted');
+
+    await core.db.transaction(async trx => {
+        await core.saveConfig(key, 'committed', trx);
+        assert.equal(await core.getConfig(key, ''), 'original');
+    });
+
+    assert.equal(await core.getConfig(key, ''), 'committed');
+    assert.equal(await core.getConfig(unrelatedKey, ''), 'cached');
+});
+
+test('a config write in a released savepoint waits for the outer commit', async () => {
+    const key = 'config_cache_savepoint_test';
+    await core.saveConfig(key, 'original');
+    assert.equal(await core.getConfig(key, ''), 'original');
+
+    await core.db.transaction(async outer => {
+        await outer.savepoint(async inner => {
+            await core.saveConfig(key, 'committed', inner);
+        });
+        assert.equal(await core.getConfig(key, ''), 'original');
+    });
+
+    assert.equal(await core.getConfig(key, ''), 'committed');
+});
+
+test('rolling back a transactional config write leaves the cached key intact', async () => {
+    const key = 'config_cache_rollback_test';
+    await core.saveConfig(key, 'cached');
+    assert.equal(await core.getConfig(key, ''), 'cached');
+    await updateFromAnotherProcess(key, 'persisted');
+
+    const trx = await core.db.transaction();
+    try {
+        await core.saveConfig(key, 'discarded', trx);
+    } finally {
+        await trx.rollback();
+    }
+
+    assert.equal(await core.getConfig(key, '', { fresh: true }), 'persisted');
+    assert.equal(await core.getConfig(key, ''), 'cached');
+});
+
 test('repository writes check the persisted revision and preserve persisted options', async () => {
     const repo = { id: 'one', name: 'acme/one', enabled: true };
     const original = [{ ...repo, prTitleStatus: true }];
@@ -89,6 +139,31 @@ test('settings writes check the normalized persisted whitelist under the lock an
     const saved = await post(routes.postSettings, { settings, expectedRevision: configRevision(['bob']) });
     assert.equal(saved.statusCode, 200);
     assert.deepEqual(await core.loadSettings({ fresh: true }), { ...latest, ...settings });
+});
+
+test('settings side effects read committed general and specialized settings from the cache loaders', async () => {
+    const original = { worker_concurrency: 2 };
+    const updated = { worker_concurrency: 5 };
+    await core.saveConfig('settings', original);
+    await core.saveConfig('usage_tips_enabled', false);
+    assert.deepEqual(await core.loadSettings(), original);
+    assert.equal(await core.getConfig('usage_tips_enabled', true), false);
+
+    let settingsDuringApply: Awaited<ReturnType<typeof core.loadSettings>> | undefined;
+    let usageTipsDuringApply: boolean | undefined;
+    const settingsRoutes = createConfigRoutes({
+        redisClient,
+        configStore: {
+            handleSettingsSaveSideEffects: async () => {
+                settingsDuringApply = await core.loadSettings();
+                usageTipsDuringApply = await core.getConfig('usage_tips_enabled', false);
+            },
+        },
+    });
+    const saved = await post(settingsRoutes.postSettings, { settings: { ...updated, usage_tips_enabled: true } });
+    assert.equal(saved.statusCode, 200, JSON.stringify(saved.body));
+    assert.deepEqual(settingsDuringApply, updated);
+    assert.equal(usageTipsDuringApply, true);
 });
 
 test('synthetic agent writes reject a stale revision even before cache invalidation', async t => {
@@ -205,17 +280,20 @@ test('rolling back an agent save refreshes the restored agents and settings', as
     t.mock.method(registry as unknown as { ensureUnifiedAgentImage(): Promise<string> },
         'ensureUnifiedAgentImage', async () => original.dockerImage);
     await core.saveAgents([original]);
-    await core.saveConfig('settings', { default_agent_alias: original.alias });
+    const originalSettings = { default_agent_alias: original.alias };
+    await core.saveConfig('settings', originalSettings);
 
     const refresh = registry.refresh.bind(registry);
     const defaultsDuringRefresh: Array<string | null> = [];
+    let agentAliasBeforeRollback: string | undefined;
+    let defaultAliasBeforeRollback: string | undefined;
     t.mock.method(registry, 'refresh', async (options?: Parameters<typeof refresh>[0]) => {
         await refresh(options);
         defaultsDuringRefresh.push(registry.getDefaultAgentAlias());
         if (defaultsDuringRefresh.length === 1) {
             // A concurrent read can cache the first commit before the rollback commits.
-            assert.equal((await core.loadAgents())[0].alias, updated.alias);
-            assert.equal((await core.loadSettings()).default_agent_alias, updated.alias);
+            agentAliasBeforeRollback = (await core.loadAgents())[0]?.alias;
+            defaultAliasBeforeRollback = (await core.loadSettings()).default_agent_alias;
             throw new Error('Simulated live apply failure');
         }
     });
@@ -224,7 +302,11 @@ test('rolling back an agent save refreshes the restored agents and settings', as
     assert.equal(saved.statusCode, 500);
     assert.equal(saved.body.error, 'Failed to apply agent configuration to the live registry');
     assert.deepEqual(defaultsDuringRefresh, [updated.alias, original.alias]);
+    assert.equal(agentAliasBeforeRollback, updated.alias);
+    assert.equal(defaultAliasBeforeRollback, updated.alias);
     assert.equal(registry.getAgentById(original.id)?.config.alias, original.alias);
+    assert.deepEqual(await core.loadAgents(), [original]);
+    assert.deepEqual(await core.loadSettings(), originalSettings);
 });
 
 test('CLI version inspection initializes the registry from committed configuration before notification', async t => {

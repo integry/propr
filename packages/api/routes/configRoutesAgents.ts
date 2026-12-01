@@ -13,7 +13,7 @@ import {
   restoreRedactedAgentEnvVars,
   type SyntheticAgentConfig,
 } from '@propr/shared';
-import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, upsertConfigValue, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext } from './configHelpers.js';
+import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext } from './configHelpers.js';
 import type { AgentConfigStore, AgentRegistrySync, AgentsRoutesDeps, ApplyAgentsUpdateParams, ApplyAgentsUpdateResult, PersistAgentConfigurationResult, PublishAgentUpdatesParams, RollbackAgentConfigStateParams } from './configRoutesAgentsTypes.js';
 import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, resolveDefaultAgentAlias } from './configRoutesAgentsPreparation.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
@@ -106,9 +106,9 @@ async function persistAgentConfigurationAtomically({
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
-    await upsertConfigValue(transaction, 'agents', agents);
+    await configManager.saveConfig('agents', agents, transaction);
     if (settingsWereUpdated) {
-      await upsertConfigValue(transaction, 'settings', mergedSettings);
+      await configManager.saveConfig('settings', mergedSettings, transaction);
     }
     await lock?.assertLockHeld();
     await transaction.commit();

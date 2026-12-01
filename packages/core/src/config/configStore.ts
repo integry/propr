@@ -7,6 +7,7 @@ type ConfigDbClient = Knex | Knex.Transaction;
 const CONFIG_CACHE_TTL_MS = 30_000;
 const MISSING_CONFIG = Symbol('missing config');
 const cachedConfigs = new Map<string, { expiresAt: number; read: Promise<unknown> }>();
+const transactionConfigKeys = new WeakMap<Knex.Transaction, Set<string>>();
 let cacheEnabled = false;
 
 export function enableConfigReadCache(): void {
@@ -68,6 +69,34 @@ export async function getConfigWithClient<T>(key: string, defaultValue: T, clien
     }
 }
 
+function invalidateConfigAfterCommit(transaction: Knex.Transaction, key: string): void {
+    let keys = transactionConfigKeys.get(transaction);
+    if (!keys) {
+        const pendingKeys = new Set<string>();
+        transactionConfigKeys.set(transaction, pendingKeys);
+        const commit = transaction.commit.bind(transaction);
+        transaction.commit = value => {
+            if (!transaction.isCompleted()) {
+                // Knex can fulfill executionPromise on a plain rollback and
+                // can report a failed COMMIT only through executionPromise.
+                void transaction.executionPromise.then(() => {
+                    for (const pendingKey of pendingKeys) {
+                        if (transaction.parentTransaction) {
+                            // Releasing a savepoint leaves the write subject to the outer transaction.
+                            invalidateConfigAfterCommit(transaction.parentTransaction, pendingKey);
+                        } else {
+                            cachedConfigs.delete(pendingKey);
+                        }
+                    }
+                }, () => {});
+            }
+            return commit(value);
+        };
+        keys = pendingKeys;
+    }
+    keys.add(key);
+}
+
 /**
  * Helper to save a config value to DB.
  * Exported for reuse by sibling config modules.
@@ -75,19 +104,24 @@ export async function getConfigWithClient<T>(key: string, defaultValue: T, clien
 export async function saveConfig<T>(key: string, value: T, client: ConfigDbClient = db): Promise<boolean> {
     try {
         const jsonValue = JSON.stringify(value);
+        const now = () => client.fn?.now?.() ?? new Date();
         await client('system_configs')
             .insert({
                 key,
                 value: jsonValue,
-                updated_at: client.fn.now(),
-                created_at: client.fn.now()
+                updated_at: now(),
+                created_at: now()
             })
             .onConflict('key')
             .merge({
                 value: jsonValue,
-                updated_at: client.fn.now()
+                updated_at: now()
             });
-        if (client === db) cachedConfigs.delete(key);
+        if (client.isTransaction) {
+            invalidateConfigAfterCommit(client as Knex.Transaction, key);
+        } else if (client === db) {
+            cachedConfigs.delete(key);
+        }
         return true;
     } catch (error) {
         const err = error as Error;

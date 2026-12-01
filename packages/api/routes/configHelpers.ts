@@ -1,6 +1,5 @@
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
-import type { Knex } from 'knex';
 import { TOKEN_OUTLIER_SETTING_NAMES } from '@propr/shared';
 export { validateAgentsConfig, normalizeAgentsConfig } from './configAgentValidation.js';
 export { extractSettingSaves, type LabeledSaveDescriptor, type SettingSaveName } from './configSettings.js';
@@ -147,23 +146,6 @@ async function releaseLock(redisClient: RedisClientType, lockKey: string, lockVa
     return;
   }
   console.warn(`Atomic config lock release is unavailable for ${lockKey}; Redis client should support eval or watch/multi, otherwise the TTL will expire naturally`);
-}
-export async function upsertConfigValue(trx: Knex.Transaction, key: string, value: unknown): Promise<void> {
-  const jsonValue = JSON.stringify(value);
-  const transactionFunctions = (trx as Knex.Transaction & { fn?: { now?: () => unknown } }).fn;
-  const now = (): unknown => transactionFunctions?.now?.() ?? new Date();
-  await trx('system_configs')
-    .insert({
-      key,
-      value: jsonValue,
-      updated_at: now(),
-      created_at: now()
-    })
-    .onConflict('key')
-    .merge({
-      value: jsonValue,
-      updated_at: now()
-    });
 }
 export function buildMergedSettings(previousSettings: Record<string, unknown>, settingsPatch: Record<string, unknown> | null): Record<string, unknown> | null {
   if (!settingsPatch) {
