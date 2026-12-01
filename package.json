@@ -11,17 +11,20 @@
   ],
   "overrides": {
     "@electron/asar@4": {
-      "glob": "14.0.3",
-      "minimatch": "11.0.3"
+      "glob": "14.0.7",
+      "minimatch": "11.0.10"
     },
     "@electron/packager": "20.3.0",
     "@electron/rebuild": "4.2.0",
     "braces": "$braces",
+    "engine.io-client": {
+      "ws": "^8.23.0"
+    },
     "hono": "4.13.18",
     "postcss-selector-parser": "7.1.6",
     "react": "19.2.7",
     "repomix": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     }
   },
   "scripts": {
