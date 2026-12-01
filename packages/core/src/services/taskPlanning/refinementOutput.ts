@@ -58,14 +58,17 @@ function record(value: unknown): TaskRecord | undefined {
     : undefined;
 }
 
-function missingFields(value: unknown): string[] {
-  const item = record(value);
-  return requiredFields.filter(field => typeof item?.[field] !== 'string' || !(item[field] as string).trim());
-}
-
-function incompleteTasks(plan: unknown[]): IncompleteRefinedTask[] {
-  return plan.flatMap((item, index) => {
-    const missing = missingFields(item);
+function incompleteTasks(plan: unknown[], currentPlan: Plan): IncompleteRefinedTask[] {
+  const currentById = new Map(currentPlan.filter(item => item.id).map(item => [item.id, item]));
+  return plan.flatMap((value, index) => {
+    const item = record(value);
+    const previous = currentById.get(itemId(item));
+    // Imported items can already have an empty description or implementation.
+    // Preserve those fields when explicitly returned, while requiring content for new tasks.
+    const missing = requiredFields.filter(field =>
+      typeof item?.[field] !== 'string'
+      || (!(item[field] as string).trim() && (field === 'title' || previous?.[field] !== item[field])),
+    );
     return missing.length ? [{ index, missing }] : [];
   });
 }
@@ -201,10 +204,14 @@ export function normalizeRefinedPlan(currentPlan: Plan, refined: unknown): Norma
   const hasDiscriminator = records.map(item => !!item && (Object.hasOwn(item, 'action') || Object.hasOwn(item, 'op')));
   const operationCount = hasDiscriminator.filter(Boolean).length;
   if (operationCount === 0) {
-    const incomplete = incompleteTasks(refined);
+    const duplicate = duplicateIdFailure(refined);
+    if (duplicate) return duplicate;
+    const identified = records.every(item => item !== undefined)
+      ? restoreOmittedIdentity(currentPlan, records as TaskRecord[])
+      : refined;
+    const incomplete = incompleteTasks(identified, currentPlan);
     if (incomplete.length) return failure('incomplete_tasks', 'The refinement returned incomplete plan tasks.', { incomplete });
-    return duplicateIdFailure(refined)
-      ?? { ok: true, plan: restoreOmittedIdentity(currentPlan, refined as TaskRecord[]) as unknown as Plan, merged: false };
+    return { ok: true, plan: identified as unknown as Plan, merged: false };
   }
   if (operationCount !== refined.length || records.some(item => !item)) {
     return failure('mixed_shape', 'The refinement mixed complete tasks with edit operations.', { operations: operationCount });
@@ -280,7 +287,7 @@ export function normalizeRefinedPlan(currentPlan: Plan, refined: unknown): Norma
   if (merged.length === 0) {
     return failure('empty_plan', 'The refinement edits removed every task from the plan.', { operations: edits.length });
   }
-  const incomplete = incompleteTasks(merged);
+  const incomplete = incompleteTasks(merged, currentPlan);
   if (incomplete.length) {
     return failure('incomplete_tasks', 'The merged refinement contains incomplete plan tasks.', {
       operations: edits.length,

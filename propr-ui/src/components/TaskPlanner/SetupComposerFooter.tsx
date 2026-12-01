@@ -13,6 +13,7 @@ interface GenerateActionProps {
 interface SetupComposerFooterProps extends GenerateActionProps {
   /** Phone layout: one edge-to-edge settings list with a row per control; Generate lives in MobileGenerateDock. */
   stacked: boolean;
+  importing?: boolean;
   /** Extra stacked-group rows (scope, context repos, cost) that the desktop shows in the context pane instead. */
   extraSettingsRows?: React.ReactNode[];
   granularity: Granularity;
@@ -62,14 +63,14 @@ export const MobileGenerateDock: React.FC<GenerateActionProps> = (props) => (
  * prompt, and Generate moves to MobileGenerateDock.
  */
 export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
-  stacked, extraSettingsRows = [], granularity, onGranularityChange, modelSelector, onExport, isExporting, exportDisabled, ...generate
+  stacked, importing, extraSettingsRows = [], granularity, onGranularityChange, modelSelector, onExport, isExporting, exportDisabled, ...generate
 }) => {
   if (stacked) {
     return (
       <div data-testid="setup-settings-group" className="divide-y divide-slate-100 border-b border-slate-100 bg-white">
-        <SettingsRow label="Break into">
+        {!importing && <SettingsRow label="Break into">
           <GranularityPills value={granularity} onChange={onGranularityChange} hideEstimate compact />
-        </SettingsRow>
+        </SettingsRow>}
         <SettingsRow label="Model">
           <div className="flex w-56 min-w-0 max-w-full">{modelSelector}</div>
         </SettingsRow>
@@ -84,13 +85,13 @@ export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
   // wrap onto further lines rather than squeezing the model name to nothing or running Generate past the pane.
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
-      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+      {!importing && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         <span className="text-xs text-gray-500 whitespace-nowrap">Break plan:</span>
         <GranularityPills value={granularity} onChange={onGranularityChange} hideEstimate compact />
-      </div>
+      </div>}
       {modelSelector}
       <div className="ml-auto flex min-w-0 max-w-full items-center gap-1 sm:gap-2">
-        <button
+        {!importing && <button
           onClick={onExport}
           disabled={exportDisabled}
           className="hidden md:flex items-center p-1.5 text-gray-500 hover:text-gray-700 hover:bg-white rounded-md disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
@@ -98,7 +99,7 @@ export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
           aria-label="Export Context"
         >
           {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-        </button>
+        </button>}
         <GenerateAction {...generate} />
       </div>
     </div>

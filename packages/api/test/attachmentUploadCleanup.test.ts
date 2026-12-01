@@ -140,3 +140,26 @@ test('attachment processing rejects path-like draft IDs and still cleans its tem
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('plan import preserves text attachments and rejects files that would be truncated', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'propr-plan-upload-'));
+  const tempPath = join(root, 'upload');
+  const storageRoot = join(root, 'storage');
+  const source = '# Export\n\n1. Add command\n2. Write docs (after #1)\n';
+  const file = { ...uploadedFile(tempPath), originalname: 'epic.md', mimetype: 'text/markdown' };
+  let saved = 0;
+  const options = { storageRoot, tempRoot: root, planImport: true, persistAttachment: async () => { saved++; } };
+  try {
+    writeFileSync(tempPath, source);
+    const attachment = await AttachmentService.processUpload(file, DRAFT_ID, options);
+    assert.equal(attachment.type, 'text');
+    assert.equal((await AttachmentService.getAttachmentContent(attachment.storedPath)).toString('utf8'), source);
+
+    writeFileSync(tempPath, 'x'.repeat(100_001));
+    await assert.rejects(AttachmentService.processUpload(file, DRAFT_ID, options), /not supported for plan import/);
+    assert.equal(saved, 1);
+    assert.equal(existsSync(tempPath), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
