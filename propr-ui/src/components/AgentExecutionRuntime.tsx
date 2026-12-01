@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { Info, X } from 'lucide-react';
 import {
   FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS,
-  isBetaAgentRuntime, runtimeNames,
+  isBetaAgentRuntime, runtimeLabel, runtimeNames,
 } from '@propr/shared';
 import { dismissFlyBeta, useAgentExecutionCapabilities } from '../hooks/useAgentExecutionCapabilities';
 
@@ -31,9 +31,11 @@ export function ActiveRuntimeNotes({ feature, className }: { feature: 'network' 
     return unsupported.length ? <RuntimeCapabilityNote>{runtimeNames(unsupported)} cannot install instance runtime packages.</RuntimeCapabilityNote> : null;
   }
   if (feature === 'mcp') {
-    const unavailable = active.filter(runtime => !runtime.mcpPrivateNetwork);
-    if (!unavailable.length) return null;
-    return <RuntimeCapabilityNote>{runtimeNames(unavailable.map(runtime => runtime.runtime))} cannot join the private Docker network for ProPR MCP. Configure a reachable MCP URL{unavailable.some(runtime => runtime.mcpReverseForward) && ' or use the SSH reverse forward on Sprites'}.</RuntimeCapabilityNote>;
+    return <>{active.filter(runtime => runtime.mcpUnavailable).map(runtime => (
+      <RuntimeCapabilityNote key={runtime.runtime} className={className}>
+        Agent runs on {runtimeLabel(runtime.runtime)} can’t reach ProPR MCP. {runtime.mcpUnavailable}
+      </RuntimeCapabilityNote>
+    ))}</>;
   }
   const refused = active.filter(runtime => runtime.restrictedNetwork === 'refused').map(runtime => runtime.runtime);
   const dnsAllowlist = active.filter(runtime => runtime.restrictedNetwork === 'dns-allowlist').map(runtime => runtime.runtime);

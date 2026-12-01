@@ -10353,6 +10353,9 @@ components:
                 type: boolean
               mcpReverseForward:
                 type: boolean
+              mcpUnavailable:
+                description: Configuration guidance when agent runs cannot reach ProPR MCP.
+                type: string
               reattach:
                 type: boolean
               workspaceTransports:

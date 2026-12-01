@@ -12,7 +12,6 @@ import {
     type IdleParticipant,
     type IdleSignalSource,
     type IdleSignals,
-    type IdleWakeSupport,
 } from '@propr/core';
 import type { ScheduledItem } from '@propr/shared';
 import { listIndexedUltrafixResumeCandidates, type UltrafixPrRef } from '../jobs/ultrafixResumeIndex.js';
@@ -66,7 +65,7 @@ export interface DaemonIdleSourceDeps {
     composed: boolean;
     connectInFlight: () => number;
     /** Null without Connect intake. */
-    connectIdleWakeSupport?: () => IdleWakeSupport | null;
+    connectIdleWakeProblem?: () => string | null;
     /** Why nothing would wake the stopped instance for scheduled work; null when Connect or an external wake would. */
     scheduledWakeMissing?: () => string | null;
     /** Why this process could not stop its host (a Fly Machine without a stop token); null when it can. */
@@ -137,10 +136,10 @@ export function createDaemonIdleSources(deps: DaemonIdleSourceDeps): Record<stri
         'database work': work['database work'],
         'Ultrafix loops': work['Ultrafix loops'],
         'Connect deliveries': async () => ({ connectDeliveries: deps.connectInFlight() }),
-        // Retried after a reconnect: the relay may have gained idle wake support.
-        'Connect idle wake': async () => (deps.connectIdleWakeSupport?.() === 'rejected'
-            ? { unavailable: ['Connect idle wake support (the relay did not acknowledge the wake hint)'] }
-            : {}),
+        'Connect idle wake': async () => {
+            const problem = deps.connectIdleWakeProblem?.();
+            return problem ? { unavailable: [`Connect idle wake (${problem})`] } : {};
+        },
         // A due time written to the wake hint file wakes nothing by itself: without Connect intake (or an external
         // scheduler the operator configured), scheduled work keeps the instance up however far off it is.
         'scheduled wake': async () => ({ scheduledWakeMissing: deps.scheduledWakeMissing?.() ?? null }),

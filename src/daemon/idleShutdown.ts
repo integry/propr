@@ -65,8 +65,8 @@ export { hasExternalScheduledWake, scheduledWakeMissing };
  * step 5 restores intake and the daemon's sweeps and keeps the instance
  * running; steps 1 to 5 share one deadline, `drainTimeoutMs`, and a
  * restoration that cannot finish within the close's allowance exits 1):
- *   1. Connect intake: the relay must acknowledge the wake hint (it will wake
- *      the instance and replay cached deliveries). No acknowledgement, no stop.
+ *   1. Connect intake: the relay must accept the HTTP wake hint before the
+ *      drain proceeds.
  *   2. Quiesce the producers: pause the daemon's own sweeps (schedules,
  *      retries, recovery; a run in progress finishes first), record in the
  *      wake hint file the Connect replay owed from now on (before
@@ -149,7 +149,7 @@ export const DEFAULT_IDLE_DRAIN_TIMINGS: IdleDrainTimings = {
 };
 
 
-export type IdleRoutingIntake = Pick<RoutingWebSocketIntakeService, 'sendWakeHint' | 'stop' | 'start' | 'requestReplay'>;
+export type IdleRoutingIntake = Pick<RoutingWebSocketIntakeService, 'sendWakeHint' | 'stop' | 'start' | 'waitForWakeStatus'>;
 
 export interface IdleDrainContext {
     redis: IntentRedis;
@@ -472,7 +472,7 @@ function earliest(...times: Array<number | null>): number | null {
  * stopped keeps running), the hint no longer reads as a stop to wake from
  * (its Connect replay stays owed) and the daemon exits 1, so the on-failure
  * supervisor idle shutdown requires starts the control plane again at once.
- * That start runs what is due (missed slots coalesce) and asks for the replay.
+ * That start runs what is due (missed slots coalesce) and Connect replays on reconnect.
  */
 async function callOffStop(ctx: IdleDrainContext, stop: StopUnderWay & { closeDeadlineMs: number }, message: string, details: object): Promise<true> {
     logger.error({ ...details, intentId: stop.intent.id }, `Idle shutdown called off: ${message}; exiting with code 1 so the supervisor starts the control plane again`);
@@ -504,7 +504,7 @@ export function startDaemonIdleShutdown(deps: DaemonIdleShutdownDeps): DaemonIdl
         intakeMode: deps.intakeMode,
         composed: deps.stopProcess !== undefined,
         connectInFlight: () => deps.getRoutingService()?.getInFlightCount() ?? 0,
-        connectIdleWakeSupport: () => deps.getRoutingService()?.getIdleWakeSupport() ?? null,
+        connectIdleWakeProblem: () => deps.getRoutingService()?.getIdleWakeProblem() ?? null,
         hostStopProblem: () => flyMachineStopProblem(process.env),
         scheduledWakeMissing: () => scheduledWakeMissing(deps.getRoutingService() !== null, externalScheduledWake),
     });
@@ -559,16 +559,14 @@ async function waitForWakeSignal(redis: Redis, waitMs: number): Promise<IdleWake
 
 /**
  * On start after an idle stop: name the wake source, record the cold start
- * and mark the hint consumed; when the stop was made with Connect intake, get
- * the relay to accept the replay of deliveries cached while stopped. The
- * replay obligation stays in the hint file until the relay acknowledges it,
- * so a start where it does not (or without Connect intake) asks again on the
- * next start. Scheduled work that became due while stopped needs nothing
+ * and mark the hint consumed. For Connect intake, keep the replay obligation
+ * until its first hello response confirms automatic replay. Scheduled work
+ * that became due while stopped needs nothing
  * extra: the schedule sweeps run at startup and coalesce missed slots.
  */
 export async function recoverFromIdleWake(deps: {
     redis: Redis;
-    routingService: Pick<RoutingWebSocketIntakeService, 'requestReplay'> | null;
+    routingService: Pick<RoutingWebSocketIntakeService, 'waitForWakeStatus'> | null;
     intakeMode?: string;
     recoverWebhooks?: typeof recoverDirectWebhooks;
     processStartedAt: number;
@@ -578,7 +576,7 @@ export async function recoverFromIdleWake(deps: {
     let hint = await readIdleWakeHint(file);
     if (!hint) return;
     const since = needsConnectReplay(hint) ? connectReplaySince(hint) : null;
-    const replay = since !== null && deps.routingService ? deps.routingService.requestReplay(since) : null;
+    const replay = since !== null && deps.routingService ? deps.routingService.waitForWakeStatus() : null;
     if (isPendingIdleWake(hint)) {
         const readyAt = Date.now();
         const apiSignal = await waitForWakeSignal(deps.redis, deps.waitMs ?? WAKE_SIGNAL_WAIT_MS);
@@ -607,11 +605,10 @@ export async function recoverFromIdleWake(deps: {
         return;
     }
     if (!(await replay)) {
-        logger.warn({ since }, 'Connect did not accept the replay of deliveries cached while stopped; it stays pending and is requested again on the next start');
+        logger.warn({ since }, 'Connect closed before confirming automatic replay; it stays pending');
         return;
     }
-    logger.info({ since }, 'Connect accepted the replay of deliveries cached while stopped');
     await recordAcceptedReplay(hintFileIo(file), hint, connectReplaySince(hint)).catch((error: Error) => {
-        logger.warn({ error: error.message, file }, 'Could not record the accepted replay in the idle wake hint');
+        logger.warn({ error: error.message, file }, 'Could not record replay confirmation in the idle wake hint');
     });
 }

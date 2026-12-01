@@ -745,14 +745,16 @@ export interface RoutingWebSocketIntakeServiceOptions extends DeliveryInterestSe
      * SIGINT/SIGTERM handler forever.
      */
     shutdownDrainTimeoutMs?: number;
-    /** How long a `wake_hint`/`replay` frame waits for the relay's acknowledgement (default 10 s). */
-    idleFrameAckTimeoutMs?: number;
+    /** Timeout for the HTTP wake hint and any missing-target repair (default 10 s). */
+    wakeHintTimeoutMs?: number;
+    /** Wake URL to re-register if Connect reports the target missing. */
+    wakeTarget?: string;
     /**
      * WebSocket constructor to use. Defaults to a lazy import of the `ws`
      * package; primarily a seam for tests to inject a fake transport.
      */
     webSocketFactory?: WebSocketCtor;
-    /** `fetch` implementation for payload pulls; defaults to the global `fetch`. */
+    /** `fetch` implementation for relay HTTP requests; defaults to the global `fetch`. */
     fetchImpl?: FetchLike;
     /**
      * Clock used to stamp the last-ACK time exposed via `getStatus`.

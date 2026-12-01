@@ -7,6 +7,7 @@ import {
     GOAL_LAUNCH_STRATEGIES,
     MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
     MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES,
+    REPOSITORY_RELATIVE_SUMMARY_PATHS,
     parseGoalCheckpointDeclaration,
 } from '@propr/shared';
 import type { GoalCheckpointDeclaration, GoalLaunchStrategy, RejectedGoalCheckpointDeclaration } from '@propr/shared';
@@ -164,6 +165,7 @@ export function buildNativeGoalContext(options: NativeGoalPromptOptions): string
         ultrafixPolicy,
         'Delivery requirements:',
         ...deliveryRequirements,
+        `- ${REPOSITORY_RELATIVE_SUMMARY_PATHS}`,
     ].join('\n');
     const visualPreviewPrompt = options.visualPreviewSettings
         ? buildVisualPreviewPrompt(options.visualPreviewSettings)

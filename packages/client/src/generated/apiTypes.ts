@@ -21,6 +21,8 @@ export interface AgentExecutionCapabilitySummary {
     mcpPrivateNetwork: boolean;
     mcpReachableUrl: boolean;
     mcpReverseForward: boolean;
+    /** Configuration guidance when agent runs cannot reach ProPR MCP. */
+    mcpUnavailable?: string;
     reattach: boolean;
     workspaceTransports: Array<"bind" | "clone" | "none">;
     extensions: {

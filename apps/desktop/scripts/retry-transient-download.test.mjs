@@ -20,6 +20,8 @@ import {
 const execFileAsync = promisify(execFile);
 const retryScript = fileURLToPath(new URL('./retry-transient-download.mjs', import.meta.url));
 const shasumsUrl = 'https://github.com/electron/electron/releases/download/v44.0.0/SHASUMS256.txt';
+const expiredReleaseAsset = 'HTTPError: Response code 618 (jwt:expired) for '
+  + 'https://release-assets.githubusercontent.com/github-production-release-asset/9384267/example?jwt=redacted';
 const interruptedFetch = 'TypeError: terminated\n'
   + 'at Fetch.onAborted (node:internal/deps/undici/undici:11473:53)\n'
   + '    at TLSSocket.onHttpSocketClose (/node_modules/undici/lib/dispatcher/client-h1.js:1004:10)\n';
@@ -108,6 +110,16 @@ describe('transient download retries', () => {
     assert.equal(mirrored[2], interruptedFetch);
   });
 
+  test('retries packaging when an Electron checksum download receives an expired GitHub release asset redirect', async () => {
+    const { exitCode, invocations, delays } = await run([
+      { exitCode: 1, stderr: expiredReleaseAsset },
+      { exitCode: 0 },
+    ], { attempts: 5, backoffMs: 30_000 });
+    assert.equal(exitCode, 0);
+    assert.equal(invocations.length, 2);
+    assert.deepEqual(delays, [30_000]);
+  });
+
   test('persistent interrupted downloads still fail after the configured budget', async () => {
     const { exitCode, invocations } = await run(
       Array.from({ length: 5 }, () => ({ exitCode: 1, stderr: interruptedFetch })),
@@ -175,6 +187,8 @@ describe('transient download retries', () => {
       '✖ 1 test failed',
       'Received status code 404 from the server',
       `HTTPError: Response code 404 (Not Found) for ${shasumsUrl}`,
+      expiredReleaseAsset.replace('jwt:expired', 'jwt:invalid'),
+      expiredReleaseAsset.replace('release-assets.githubusercontent.com', 'release-assets.githubusercontent.com.example.org'),
       'npm error `npm ci` can only install packages when your package.json and package-lock.json are in sync.',
       'Packaged darwin desktop icon failed native metadata verification',
     ]) assert.ok(!isTransientDownloadFailure(output), `expected permanent: ${output}`);

@@ -1,6 +1,5 @@
-import { Link } from 'react-router-dom';
-import { ActiveRuntimeNotes } from '../../components/AgentExecutionRuntime';
 import { useCallback, useEffect, useState } from 'react';
+import { Link, useInRouterContext } from 'react-router-dom';
 import {
   getMcpAdminSettings,
   updateMcpAdminSettings,
@@ -42,7 +41,7 @@ function statusDescriptionSuffix(data: McpAdminResponse | null): string {
   if (status.tunnelMode) return tunnelStatusDescription(status);
   if (status.operatorForced === 'off') return ' MCP is disabled by operator configuration.';
   if (status.operatorForced === 'on') return ' MCP is enabled and managed through environment variables.';
-  if (status.missingHttpsOrigin) return ' An HTTPS public URL is required (set API_PUBLIC_URL or GH_OAUTH_CALLBACK_URL).';
+  if (status.missingHttpsOrigin) return ' External clients can’t connect because this instance has no public HTTPS URL. Set API_PUBLIC_URL or GH_OAUTH_CALLBACK_URL.';
   if (status.missingSecretChain) return ' A secret is required (set PROPR_CREDENTIAL_ENCRYPTION_KEY, SYSTEM_TASK_SECRET, or SESSION_SECRET).';
   if (status.keyChanged) return ' The encryption key has changed — existing connections need to reconnect.';
   return '';
@@ -143,6 +142,11 @@ function McpDetails({ data, saving, revoking, isOperatorManaged, onUpdateScopes,
               Copy
             </button>
           </div>
+          {(!status.tunnelMode || status.connectMcp === 'registered') && (
+            <p className="mt-1.5 break-words text-[12px] leading-5 text-slate-500">
+              Reachable from the internet at {connectionUrl}. Clients sign in with OAuth.
+            </p>
+          )}
         </div>
       )}
       {settings.scopeCeiling && !isOperatorManaged && (
@@ -224,6 +228,7 @@ interface McpServerSectionProps {
 }
 
 export default function McpServerSection({ onError }: McpServerSectionProps) {
+  const inRouter = useInRouterContext();
   const { isDemoMode } = useDemoMode();
   const [data, setData] = useState<McpAdminResponse | null>(null);
   const [saving, setSaving] = useState(false);
@@ -336,8 +341,9 @@ export default function McpServerSection({ onError }: McpServerSectionProps) {
       </>}
       status={<SettingsStatus tone={statusTone(data)} role="status">{statusLabel(data)}</SettingsStatus>}
     >
-      <ActiveRuntimeNotes feature="mcp" />
-      <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect an agent →</Link>
+      {inRouter && (
+        <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect an agent →</Link>
+      )}
       {successMessage && (
         <p className="mb-4 max-w-2xl text-[12px] leading-5 text-slate-500" role="status">{successMessage}</p>
       )}
