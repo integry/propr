@@ -184,13 +184,16 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0), resume: z.boolean().default(false) }).strict(), run: async ({ principal, args, operationId }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId, mcp_revision: args.expectedRevision }).first();
       if (!draft) throw new McpError('STALE_REVISION', 'Plan revision changed.', 409);
-      const publicationPlan = z.array(planTask.extend({ issue_number: z.number().int().positive().optional(), issue_url: z.string().url().optional() })).min(1).max(50);
+      const initialContext = parseContextConfig(draft.context_config);
+      const publicationTask = initialContext.mode === 'import'
+        ? planTask.extend({ body: textSchema.or(z.literal('')), implementation: textSchema.or(z.literal('')) })
+        : planTask;
+      const publicationPlan = z.array(publicationTask.extend({ issue_number: z.number().int().positive().optional(), issue_url: z.string().url().optional() })).min(1).max(50);
       // Older drafts get item ids here. The claim below stores them before any
       // issue records one, so an interrupted attempt's resume reads the same ids.
       const storedTasks = validatePublicationPlan(draft.plan_json, publicationPlan);
       const tasks = publicationPlanItems(storedTasks);
       const assignedItemIds = tasks.some((task, index) => task.id !== storedTasks[index]?.id);
-      const initialContext = parseContextConfig(draft.context_config);
       const partial = args.resume ? partialPublication(initialContext.publication) : undefined;
       const active = args.resume ? parseActivePublication(initialContext.publication) : undefined;
       // A persisted callback result, an OS-verified dead process or a lapsed
@@ -379,7 +382,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         if (!issue) {
           try {
             const response = await withinPublicationLease(leaseDeadline, signal => principal.github.request('POST /repos/{owner}/{repo}/issues', { owner, repo, title: String(task.title),
-              body: `${task.body}\n\n## Implementation\n${task.implementation}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
+              body: `${task.body}${task.implementation ? `\n\n## Implementation\n${task.implementation}` : ''}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
               request: { signal } }));
             issue = { number: response.data.number, url: response.data.html_url, title: response.data.title, ...(typeof response.data.id === 'number' ? { id: response.data.id } : {}) };
           } catch (error) {

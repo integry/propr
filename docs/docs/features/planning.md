@@ -30,6 +30,14 @@ A draft can be reset back to setup if the inputs were wrong, which makes plannin
 
 A generated plan is saved only when every issue has a title, a body and an implementation section. If the planning model's JSON is malformed, the default coding agent repairs it in a scratch workspace, fixing syntax only, and a validator rejects any repair that drops, rewords or adds content. A response that holds only part of a plan, for example because the model stopped mid-plan, fails the generation with an error instead of being saved as a partial or empty plan; regenerate it, or choose a lower granularity for a shorter plan.
 
+## Import an Existing Plan
+
+Select **Import existing plan** when starting a draft in Planner Studio. Choose the repository, its configured base branch, and the planning model. Paste the plan, attach text files such as Markdown, plain text, CSV, JSON, or logs, or do both. The existing text attachment size limits apply.
+
+The model converts the source in one pass without reading repository code. It keeps each recognizable item in source order, preserving titles and wording as closely as possible. It uses dependencies or ordering constraints stated in the source and keeps file paths as written. Acceptance criteria and file references are included where the author supplied them.
+
+The draft opens in **Review**. From there you can refine it by chat, restore a previous version, publish the issues, or run the plan as an epic. If the source contains no recognizable work items, the draft shows an error and saves no plan items.
+
 ## Revision history and refinement
 
 Open **Plan history** in the plan editor to inspect the plan saved before each generation, refinement, edit or rename. Each version is labeled with how it was created (**Generated**, **Refined**, **Manual edit**, **Restored** or **Renamed**; older versions show **Legacy**), and edits made within a few minutes of each other share one version. History keeps the latest 50 versions. Select a version to preview its tasks, then choose **Restore this version**. Restoring also saves the current plan in history. This persistent history is separate from the editor's immediate undo/redo controls and does not undo already-created GitHub issues or code changes.
@@ -52,7 +60,7 @@ The goal is not to flood the model with every file. The goal is to make the prop
 
 ## How The Plan Is Written
 
-The planning agent writes the plan to files instead of returning it in its reply: one file per issue, checked by a validator it runs itself and fixes until the plan is complete. ProPR validates the files again before saving the plan. A plan too long for one model message therefore arrives whole, and a plan with an incomplete issue fails with a clear error instead of being saved. Set `PROPR_PLAN_GENERATION_MODE=response` to parse the plan from the reply instead (see the [configuration reference](../operations/configuration-reference.md)).
+The planning agent writes the plan to files instead of returning it in its reply: one file per issue, checked by a validator it runs itself and fixes until the plan is complete. ProPR validates the files again before saving the plan. A plan too long for one model message therefore arrives whole, and a plan with an incomplete issue fails with a clear error instead of being saved. For generated plans, set `PROPR_PLAN_GENERATION_MODE=response` to parse the plan from the reply instead (see the [configuration reference](../operations/configuration-reference.md)).
 
 ## Task Dependencies
 

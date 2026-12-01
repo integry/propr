@@ -145,6 +145,7 @@ export interface ListPlansOptions {
  * Options for creating a plan.
  */
 export interface CreatePlanOptions {
+  mode?: "generate" | "import";
   /**
    * Initial context configuration.
    */
@@ -276,6 +277,14 @@ export async function createPlan(
   });
 
   return response.data;
+}
+
+/** Attach a text document to the plan through the same endpoint as Planner Studio. */
+export async function uploadPlanAttachment(planId: string, file: Blob, filename: string): Promise<void> {
+  const apiClient = await createApiClient();
+  const body = new FormData();
+  body.append("file", file, filename);
+  await apiClient.post(`/api/planner/drafts/${encodeURIComponent(planId)}/attachments`, { body });
 }
 
 /**

@@ -6,6 +6,8 @@
  */
 
 import { Command } from "commander";
+import { openAsBlob } from "node:fs";
+import { basename, extname } from "node:path";
 import {
   createPlan,
   getPlan,
@@ -20,7 +22,7 @@ import {
 } from "../api/index.js";
 import { createConfigManager } from "../config/index.js";
 import { resolveProject, ProjectResolutionError, printOutput, parsePositiveInteger } from "../utils/index.js";
-import { listPlansWindow, PLAN_LIST_MAX_LIMIT } from "../api/plans.js";
+import { listPlansWindow, PLAN_LIST_MAX_LIMIT, uploadPlanAttachment } from "../api/plans.js";
 import { classifyApiError, presentApiError } from "../utils/apiErrorPresentation.js";
 
 /**
@@ -154,6 +156,101 @@ async function confirm(message: string): Promise<boolean> {
   });
 }
 
+interface StartPlanOptions {
+  project?: string;
+  branch?: string;
+  model?: string;
+  wait?: boolean;
+  json?: boolean;
+}
+
+interface PlanImportOptions extends StartPlanOptions {
+  file?: string;
+  stdin?: boolean;
+}
+
+function addStartPlanOptions(command: Command): Command {
+  return command
+    .option("-p, --project <project>", "Target project (owner/repo)")
+    .option("-b, --branch <branch>", "Target branch")
+    .option("-m, --model <model>", "Planning model (agent:model)")
+    .option("-w, --wait", "Wait for the plan to reach Review")
+    .option("-j, --json", "Output as JSON");
+}
+
+async function startPlan(
+  prompt: string,
+  options: StartPlanOptions,
+  source?: { file: Blob; filename: string } | "stdin",
+): Promise<void> {
+  const project = resolveProject(options, await createConfigManager());
+  const log = (message: string) => { if (!options.json) console.log(message); };
+  log(`${source ? "Importing" : "Creating"} plan for ${project}...`);
+  let draft = await createPlan(project, prompt, source ? { mode: "import" } : {});
+  log(`Plan created with ID: ${draft.draft_id}`);
+  log(`Status: ${formatStatus(draft.status)}`);
+
+  if (source && source !== "stdin") await uploadPlanAttachment(draft.draft_id, source.file, source.filename);
+  const started = await generatePlan(draft.draft_id, { baseBranch: options.branch, generationModel: options.model });
+
+  if (!options.wait) {
+    if (options.json) console.log(JSON.stringify({ ...draft, ...started, status: "generating" }, null, 2));
+    else log(`Generation started. Use 'propr plan get ${draft.draft_id}' to check status.`);
+    return;
+  }
+
+  log("Waiting for plan to reach Review...");
+  const deadline = Date.now() + 600_000;
+  const terminalStatuses: PlanStatus[] = ["review", "approved", "failed", "executed", "merged", "pr_created"];
+  let sawActivity = false;
+  let done = false;
+  do {
+    const previousStatus = draft.status;
+    draft = await getPlan(draft.draft_id);
+    if (draft.status !== previousStatus && !terminalStatuses.includes(draft.status)) log(`Status: ${formatStatus(draft.status)}`);
+    sawActivity ||= draft.status === "generating" || draft.status === "refining";
+    done = terminalStatuses.includes(draft.status) || (sawActivity && draft.status === "draft");
+    if (done) break;
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+  } while (Date.now() < deadline);
+
+  if (options.json) console.log(JSON.stringify(draft, null, 2));
+  if (draft.status === "failed") {
+    const detail = draft.generation_trace?.error;
+    throw new Error(typeof detail === "string" ? detail : "Plan generation failed.");
+  }
+  if (!done) {
+    log(`Timeout. Use 'propr plan get ${draft.draft_id}' to check status.`);
+    return;
+  }
+  log(`Final status: ${formatStatus(draft.status)}`);
+  if (draft.name) log(`Name: ${draft.name}`);
+}
+
+async function readPlanImportStdin(): Promise<string> {
+  if (process.stdin.isTTY) throw new Error("Pipe plan text into --stdin, or use --file.");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    size += bytes.length;
+    if (size > 1024 * 1024) throw new Error("Plan text from stdin exceeds the 1 MiB request limit. Use a smaller source.");
+    chunks.push(bytes);
+  }
+  const input = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  if (!input.trim() || input.includes("\0")) throw new Error("Provide a non-empty text plan via --stdin.");
+  return input;
+}
+
+function reportStartPlanError(error: unknown, action: "create" | "import"): never {
+  if (error instanceof ProjectResolutionError) console.error(`Error: ${error.message}`);
+  else presentApiError(error, {
+    forbiddenMessage: `Error: Access denied. You do not have permission to ${action} plans.`,
+    fallbackMessage: message => `Error trying to ${action} plan: ${message}`,
+  });
+  process.exit(1);
+}
+
 /**
  * Creates the `plan` command group.
  */
@@ -164,6 +261,7 @@ export function createPlanCommand(): Command {
 Examples:
   $ propr plan list                          # List all plans
   $ propr plan create "Add dark mode" -w     # Create and wait for generation
+  $ propr plan import --file epic.md --wait  # Import an existing plan
   $ propr plan get abc123                    # View plan details
   $ propr plan generate abc123 --wait        # Trigger generation for existing draft
   $ propr plan finalize abc123               # Create GitHub issues from plan
@@ -256,111 +354,34 @@ Examples:
       }
     });
 
-  // plan create
-  plan
-    .command("create <prompt>")
-    .description("Create a new implementation plan from a natural language prompt")
-    .option("-p, --project <project>", "Target project (owner/repo)")
-    .option("-b, --branch <branch>", "Target branch", "main")
-    .option("-w, --wait", "Wait for plan generation to complete")
-    .addHelpText("after", `
-Argument:
-  prompt    Natural language description of what to implement
-
-Examples:
-  $ propr plan create "Add user authentication with JWT"
-  $ propr plan create "Fix the login page styling" --wait
-  $ propr plan create "Add dark mode" -b develop -p myorg/myrepo --wait
-`)
-    .action(async (prompt: string, options: { project?: string; branch: string; wait?: boolean }) => {
+  addStartPlanOptions(plan.command("create <prompt>")
+    .description("Create a new implementation plan from a natural language prompt"))
+    .action(async (prompt: string, options: StartPlanOptions) => {
       try {
-        const configManager = await createConfigManager();
-        const project = resolveProject(options, configManager);
+        await startPlan(prompt, options);
+      } catch (error) {
+        reportStartPlanError(error, "create");
+      }
+    });
 
-        console.log(`Creating plan for ${project}...`);
-
-        const planResult = await createPlan(project, prompt, {
-          contextConfig: {
-            branch: options.branch,
-          },
-        });
-
-        console.log(`Plan created with ID: ${planResult.draft_id}`);
-        console.log(`Status: ${planResult.status}`);
-
-        // Trigger generation
-        console.log("Triggering plan generation...");
-        await generatePlan(planResult.draft_id);
-
-        if (!options.wait) {
-          console.log("");
-          console.log(`Generation started. Use 'propr plan get ${planResult.draft_id}' to check status.`);
-          return;
-        }
-
-        console.log("");
-        console.log("Waiting for plan generation to complete...");
-
-        // "review" is the terminal success state after generation completes.
-        // "draft" is only terminal if we already saw generation activity.
-        const doneStatuses: PlanStatus[] = ["review", "approved", "failed", "executed", "merged", "pr_created"];
-        const pollIntervalMs = 3000;
-        const maxWaitMs = 600000;
-        const startTime = Date.now();
-
-        let currentPlan: Plan = planResult;
-        let lastStatus = planResult.status;
-        let sawGenerating = false;
-
-        while (Date.now() - startTime < maxWaitMs) {
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-
-          currentPlan = await getPlan(planResult.draft_id);
-
-          if (currentPlan.status !== lastStatus) {
-            console.log(`Status: ${formatStatus(currentPlan.status)}`);
-            lastStatus = currentPlan.status;
-          }
-
-          if (currentPlan.status === "generating" || currentPlan.status === "refining") {
-            sawGenerating = true;
-          }
-
-          if (doneStatuses.includes(currentPlan.status)) {
-            break;
-          }
-          // "draft" after generation means it returned to draft (generation done)
-          if (currentPlan.status === "draft" && sawGenerating) {
-            break;
-          }
-        }
-
-        console.log("");
-        const isDone = doneStatuses.includes(currentPlan.status) || (currentPlan.status === "draft" && sawGenerating);
-        if (currentPlan.status === "failed") {
-          console.error("Plan generation failed.");
-          process.exit(1);
-        } else if (isDone) {
-          console.log(`Plan generation completed.`);
-          console.log(`Final status: ${formatStatus(currentPlan.status)}`);
-          if (currentPlan.name) {
-            console.log(`Name: ${currentPlan.name}`);
-          }
+  addStartPlanOptions(plan.command("import")
+    .description("Import an existing plan from text")
+    .option("--file <path>", "Upload the plan from a text file")
+    .option("--stdin", "Read the plan from standard input"))
+    .action(async (options: PlanImportOptions) => {
+      try {
+        if (Boolean(options.file) === Boolean(options.stdin)) throw new Error("Provide exactly one of --file or --stdin.");
+        if (options.file) {
+          const filename = basename(options.file);
+          const extension = extname(filename).toLowerCase();
+          const type = extension === ".md" ? "text/markdown" : "text/plain";
+          const file = await openAsBlob(options.file, { type });
+          await startPlan("", options, { file, filename });
         } else {
-          console.log(`Timeout: Plan is still ${formatStatus(currentPlan.status)} after ${Math.round((Date.now() - startTime) / 1000)} seconds.`);
-          console.log(`Plan ID: ${currentPlan.draft_id}`);
-          console.log(`Use 'propr plan get ${currentPlan.draft_id}' to check status.`);
+          await startPlan(await readPlanImportStdin(), options, "stdin");
         }
       } catch (error) {
-        if (error instanceof ProjectResolutionError) {
-          console.error(`Error: ${error.message}`);
-          process.exit(1);
-        }
-        presentApiError(error, {
-          forbiddenMessage: "Error: Access denied. You do not have permission to create plans.",
-          fallbackMessage: (message) => `Error creating plan: ${message}`,
-        });
-        process.exit(1);
+        reportStartPlanError(error, "import");
       }
     });
 
