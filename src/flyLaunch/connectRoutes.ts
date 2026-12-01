@@ -1,7 +1,7 @@
 /**
  * The Fly wizard's ProPR App routes (#3827). Enrollment exchanges a GitHub
- * user token for a relay token. A separate device sign-in verifies the
- * administrator's identity and access to the enrolled installation.
+ * user token for a relay token and verifies the proposed administrator.
+ * A separate device sign-in can verify a different administrator.
  *
  *   POST /setup/connect/device         start a device sign-in
  *   GET  /setup/connect/device         the code page; checks GitHub on each refresh
@@ -62,6 +62,27 @@ export function createConnectRoutes(deps: ConnectRouteDeps) {
     const adminDevice = createDeviceEnrollment({ clientId, fetcher: deps.fetcher, now: deps.now });
     let deviceAttempt: LaunchConfig | undefined;
     const deviceSignIn = (): DeviceSignIn => (!clientId ? 'off' : device.available() ? 'available' : 'disabled');
+    const cancelEnrollment = (): void => device.cancel();
+    const clearAdminAttempt = (): void => {
+        deviceAttempt = undefined;
+        adminDevice.cancel();
+    };
+
+    const verifyAdministrator = async (accessToken: string, installationId: string | undefined): Promise<NonNullable<LaunchConfig['admin']>> => {
+        const fetchImpl = deps.fetcher ?? fetch;
+        try {
+            const { login, id } = await fetchDeviceUserProfile(fetchImpl, accessToken);
+            const allowed = await userCanAccessRelayInstallation({
+                accessToken, installationId, fetchImpl,
+                relayInstallationToken: async () => { throw new Error('Missing enrolled installation'); },
+            });
+            if (!allowed) throw new GithubSetupError('This GitHub account cannot access the enrolled ProPR App installation.');
+            return { login, id };
+        } catch (error) {
+            if (error instanceof GithubSetupError) throw error;
+            throw new GithubSetupError('GitHub could not verify this administrator. Sign in again.');
+        }
+    };
 
     const onGithubStep = (config: LaunchConfig): boolean => !config.completedAt && currentSetupStep(config, deps.keyExists()) === 'github';
     const latestOnGithubStep = (): boolean => onGithubStep(readLaunchConfig(deps.store));
@@ -84,16 +105,22 @@ export function createConnectRoutes(deps: ConnectRouteDeps) {
         }
         const { enrollment } = result;
         try {
+            checkEnrollment();
+            // A pasted token may enroll through Connect without access to the
+            // App's /user/installations API. Keep the separate sign-in available.
+            const admin = await verifyAdministrator(userToken, enrollment.installationId).catch(() => undefined);
             await deps.commitConfig(latest => {
                 if (!sameSignIn()) throw new GithubSetupError('The GitHub sign-in changed. Start again to connect this instance.');
                 if (!onGithubStep(latest)) throw new GithubSetupError('Another setup step finished while this instance was being connected. Continue from here.');
-                return storeConnectEnrollment(deps.store, latest, enrollment);
+                const connected = storeConnectEnrollment(deps.store, latest, enrollment);
+                return { ...connected, ...(admin ? { admin } : {}) };
             });
         } catch (error) {
             // The relay token was issued for a result that is not kept; it must not stay valid.
             await result.revoke();
             throw error;
         }
+        cancelEnrollment();
         log(`fly-launch: connected to the ProPR App (installation ${enrollment.installationId}, ${enrollment.repositories.length} repositories${generation !== undefined ? ', GitHub device sign-in' : ''}); relay token ${enrollment.tokenPrefix || enrollment.tokenId} labelled ${enrollment.label} stored on the volume`);
         redirect(response, '/setup');
     };
@@ -141,6 +168,24 @@ export function createConnectRoutes(deps: ConnectRouteDeps) {
     const onAdminStep = (config: LaunchConfig): boolean =>
         !config.completedAt && Boolean(config.connect) && currentSetupStep(config, deps.keyExists()) === 'admin';
 
+    const saveAdministrator = (config: LaunchConfig, admin: NonNullable<LaunchConfig['admin']>): LaunchConfig =>
+        ({ ...config, admin, env: { ...config.env, PROPR_ADMIN_USERS: admin.login } });
+
+    const confirmAdministrator: ConnectRoute = async ({ response, config }) => {
+        if (!onAdminStep(config) || !config.admin) return redirect(response, '/setup');
+        const { admin } = config;
+        await deps.commitConfig(latest => {
+            if (!onAdminStep(latest) || latest.admin?.id !== admin.id
+                || latest.connect?.tokenId !== config.connect?.tokenId) {
+                throw new GithubSetupError('The sign-in step changed. Continue from here.');
+            }
+            return saveAdministrator(latest, admin);
+        });
+        clearAdminAttempt();
+        log(`fly-launch: first administrator is ${admin.login}`);
+        redirect(response, '/setup');
+    };
+
     const ownsDeviceAttempt = (attempt: LaunchConfig, latest: LaunchConfig): boolean =>
         deviceAttempt === attempt && onAdminStep(latest)
         && latest.env.GH_INSTALLATION_ID === attempt.env.GH_INSTALLATION_ID
@@ -163,42 +208,30 @@ export function createConnectRoutes(deps: ConnectRouteDeps) {
         if (!stillCurrent() || progress.kind === 'none') return redirect(response, '/setup');
         if (progress.kind === 'waiting') return send(response, 200, deviceCodePage(instance, progress, 'admin'));
 
-        const fetchImpl = deps.fetcher ?? fetch;
         let admin: NonNullable<LaunchConfig['admin']>;
         try {
-            const { login, id } = await fetchDeviceUserProfile(fetchImpl, progress.token);
-            admin = { login, id };
-            if (!stillCurrent()) return redirect(response, '/setup');
-            const allowed = await userCanAccessRelayInstallation({
-                accessToken: progress.token,
-                installationId: attempt.env.GH_INSTALLATION_ID,
-                fetchImpl,
-                // Enrollment always saves the exact installation ID.
-                relayInstallationToken: async () => { throw new Error('Missing enrolled installation'); },
-            });
-            if (!stillCurrent()) return redirect(response, '/setup');
-            if (!allowed) throw new GithubSetupError('This GitHub account cannot access the enrolled ProPR App installation.');
+            admin = await verifyAdministrator(progress.token, attempt.env.GH_INSTALLATION_ID);
         } catch (error) {
             if (!stillCurrent()) return redirect(response, '/setup');
-            if (error instanceof GithubSetupError) throw error;
-            throw new GithubSetupError('GitHub could not verify this administrator. Sign in again.');
+            throw error;
         }
+        if (!stillCurrent()) return redirect(response, '/setup');
         await deps.commitConfig(latest => {
             if (!ownsDeviceAttempt(attempt, latest)) throw new GithubSetupError('The sign-in step changed. Continue from here.');
-            return { ...latest, admin, env: { ...latest.env, PROPR_ADMIN_USERS: admin.login } };
+            return saveAdministrator(latest, admin);
         });
+        clearAdminAttempt();
         log(`fly-launch: first administrator is ${admin.login}`);
         redirect(response, '/setup');
     };
 
     const cancelAdminDevice: ConnectRoute = ({ response }) => {
-        deviceAttempt = undefined;
-        adminDevice.cancel();
+        clearAdminAttempt();
         redirect(response, '/setup');
     };
 
     return {
-        deviceSignIn, enrollInstance, startDeviceSignIn, deviceSignInProgress, cancelDeviceSignIn,
-        startAdminDevice, adminDeviceProgress, cancelAdminDevice,
+        deviceSignIn, cancelEnrollment, enrollInstance, startDeviceSignIn, deviceSignInProgress, cancelDeviceSignIn,
+        confirmAdministrator, startAdminDevice, adminDeviceProgress, cancelAdminDevice,
     };
 }

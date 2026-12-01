@@ -97,6 +97,8 @@ input[type=radio],input[type=checkbox]{accent-color:var(--primary);width:16px;he
 button,.button{display:inline-flex;align-items:center;justify-content:center;gap:8px;margin-top:20px;padding:9px 16px;border:0;border-radius:6px;background:var(--primary);color:#fff;font:500 15px/1.25 inherit;font-family:inherit;text-decoration:none;cursor:pointer;transition:background-color .15s}
 button:hover,.button:hover{background:var(--primary-hover);color:#fff}button:focus-visible,.button:focus-visible{outline:2px solid var(--primary-ring);outline-offset:2px}
 button:disabled,.button[aria-disabled=true]{background:#9CA3AF;cursor:progress}
+button.secondary{margin-top:10px;background:var(--card);color:var(--strong);border:1px solid var(--input)}
+button.secondary:hover{background:var(--bg)}button.secondary:disabled{color:var(--muted)}
 button.copy{margin:0;padding:4px 10px;font-size:12px;background:#fff;color:var(--muted);border:1px solid var(--input)}button.copy:hover{background:var(--bg);color:var(--strong)}
 .spinner{width:15px;height:15px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation-duration:2s}}
@@ -175,6 +177,7 @@ export interface PageOptions {
     refreshSeconds?: number;
     /** Where the refresh goes; the wizard's start by default. */
     refreshUrl?: string;
+    refreshWithoutScript?: boolean;
 }
 
 function progress(current: SetupStep | undefined, path: GithubPath | undefined): string {
@@ -196,8 +199,9 @@ function brandHeader(instance: InstanceInfo): string {
 
 export function renderPage(instance: InstanceInfo, options: PageOptions): string {
     const notice = options.notice ? `<div class="notice" role="status"><strong>✓ Checked:</strong> ${escapeHtml(options.notice)}${options.noticeHint ? `<p class="hint">${escapeHtml(options.noticeHint)}</p>` : ''}</div>` : '';
+    const refresh = options.refreshSeconds ? `<meta http-equiv="refresh" content="${options.refreshSeconds};url=${escapeHtml(options.refreshUrl ?? '/')}">` : '';
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex">${options.refreshSeconds ? `<meta http-equiv="refresh" content="${options.refreshSeconds};url=${escapeHtml(options.refreshUrl ?? '/')}">` : ''}
+<meta name="robots" content="noindex">${options.refreshWithoutScript ? `<noscript>${refresh}</noscript>` : refresh}
 <title>${escapeHtml(options.title)} · ProPR setup</title><link rel="icon" type="image/png" href="${ASSET_PATHS.favicon}"><style>${STYLE}</style>
 <script src="${ASSET_PATHS.script}" defer></script></head>
 <body><main>${brandHeader(instance)}<h1>Set up ProPR</h1><p class="sub">First-visit setup for this Fly instance.</p>${progress(options.step, options.path)}

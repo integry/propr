@@ -60,6 +60,7 @@ export interface LaunchConfig {
     selectedRepositories?: string[];
     /** The control plane imported the selection into SQLite. */
     repositoriesRegistered?: boolean;
+    /** Verified identity. On the Connect path, PROPR_ADMIN_USERS records its confirmation. */
     admin?: { login: string; id: number };
     runtime?: LaunchRuntime;
     /** What the runtime check found ("Token works · …"), shown on the finish step; never a token. */
