@@ -25,6 +25,15 @@ async function open(page: Page, width: number) {
     const request = route.request(); const url = new URL(request.url());
     if (request.method() === 'POST') {
       const body = request.postDataJSON(); requests.push({ path: url.pathname, body });
+      if (url.pathname.endsWith('/packages/resolve') && body.ecosystem === 'pypi') {
+        return route.fulfill({ json: { package: {
+          ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27', bin: 'mcp-server-time', bins: ['mcp-server-time'],
+          integrity: 'sha256-2166a84f10d0f0be374f1dd7346a022f68e6229332487a2040aafd9aa2616080',
+        } } });
+      }
+      if (url.pathname.endsWith('/library') && body.input?.servers?.some((server: { ecosystem?: string }) => server.ecosystem === 'pypi')) {
+        return route.fulfill({ json: { library: { ...library, ...body.input, revision: 1 } } });
+      }
       if (url.pathname.endsWith('/skills/github-source')) {
         if (!body.ref) return route.fulfill({ json: { refs: [{ name: 'main', ref: 'refs/heads/main', kind: 'branch' }] } });
         return body.ref === commit || body.ref === 'refs/heads/main' ? route.fulfill({ json: { commit } }) : route.fulfill({ status: 404, json: { error: 'Git source commit unavailable' } });
@@ -51,6 +60,47 @@ async function capture(page: Page, testInfo: TestInfo, name: string, target = pa
   if (previews) { await mkdir(previews, { recursive: true }); await target.screenshot({ path: path.join(previews, `${name}.png`), animations: 'disabled' }); }
   if (tall) await page.setViewportSize(viewport);
 }
+
+test('PyPI checks and displays a pinned console script and SHA-256', async ({ page }, testInfo) => {
+  const { section, requests } = await open(page, 1440);
+  await section.getByRole('button', { name: 'Add server' }).click();
+  const form = section.getByTestId('extension-server-form');
+  await form.getByLabel('Server type').selectOption({ label: 'Local package (PyPI)' });
+  await form.getByLabel(/^Server name/).fill('world-clock');
+  const packageName = form.getByLabel('Package', { exact: true });
+  const version = form.getByLabel('Exact version', { exact: true });
+  const check = form.getByRole('button', { name: 'Check package' });
+  const save = form.getByRole('button', { name: 'Add server' });
+  await packageName.fill('mcp-server-time');
+  for (const invalid of ['>=2026.11', 'latest']) {
+    await version.fill(invalid);
+    await expect(check).toBeDisabled();
+    await expect(save).toBeDisabled();
+  }
+  await version.fill('2026.11.27');
+  for (const invalid of ['https://example.test/a.whl', 'git+https://example.test/source']) {
+    await packageName.fill(invalid);
+    await expect(check).toBeDisabled();
+    await expect(save).toBeDisabled();
+  }
+  await packageName.fill('mcp-server-time');
+  await form.getByLabel('Tool name').fill('get_current_time');
+  await form.getByLabel('Tool name').press('Enter');
+  await check.click();
+  const resolved = form.getByTestId('extension-package-check');
+  await expect(resolved).toContainText('mcp-server-time@2026.11.27');
+  await expect(resolved).toContainText('sha256-2166a84f10d0f0be374f1dd7346a022f68e6229332487a2040aafd9aa2616080');
+  await expect(form.getByLabel('Console script (optional)')).toBeVisible();
+  expect(requests.map(request => request.body)).toEqual([{ ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27' }]);
+  await expect(save).toBeEnabled();
+  await capture(page, testInfo, 'pypi-package-form', form);
+  await save.click();
+  await expect(form).toHaveCount(0);
+  expect(requests[1].body).toMatchObject({
+    expectedRevision: 0,
+    input: { servers: [{ name: 'world-clock', kind: 'package', ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27', tools: ['get_current_time'] }] },
+  });
+});
 
 for (const width of [1440, 390]) {
   test(`Add server validates each field and stays usable at ${width}px`, async ({ page }, testInfo) => {

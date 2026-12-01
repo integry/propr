@@ -14,9 +14,10 @@ import {
   bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses,
 } from './extensionCredentials.js';
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements } from './extensionPackageLibrary.js';
+import { ExtensionError } from './extensionErrors.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
-export class ExtensionError extends Error { constructor(readonly status: number, message: string) { super(message); } }
+export { ExtensionError } from './extensionErrors.js';
 export const extensionTokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
 /** Authenticated binding of sealed library credentials: they open only for that instance and the revision that sealed them. */
 export const libraryIdentity = (instanceId: string, revision: number) => `library/${instanceId}/${revision}`;
@@ -231,7 +232,7 @@ export class ExtensionLibraryStore {
     if (!replacements || typeof replacements !== 'object' || Array.isArray(replacements) || Object.entries(replacements).some(([name, token]) => !isCredentialKey(parsed.servers, name) || (token !== null && (typeof token !== 'string' || !tokenPattern.test(token))))) throw new ExtensionError(400, 'Invalid secret replacement');
     const acknowledged = parseAcknowledgements(acknowledgedInput, parsed.servers);
     await this.authorize(actor);
-    // Package versions resolve to the registry's integrity value; nothing is installed or run here.
+    // Package versions and PyPI dependencies are pinned from the registry before writing the revision.
     parsed = { ...parsed, servers: await pinPackageServers(parsed.servers, (await this.head()).snapshot.servers, this.environment) };
     const catalogSecrets = await this.validateServers(parsed.servers);
     return this.database.transaction(async trx => {

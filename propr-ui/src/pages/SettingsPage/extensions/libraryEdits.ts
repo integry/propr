@@ -1,4 +1,4 @@
-import type { ExtensionLibraryServer, ExtensionLibrarySkill } from '@propr/shared';
+import type { ExtensionLibraryServer, ExtensionLibrarySkill, ExtensionPackageEcosystem } from '@propr/shared';
 import { NEW_ITEM_LIMITS, nextServerName, type ItemLimitFields } from './extensionUi';
 
 /** A new HTTPS server with the next free default name; only the limit fields are taken from `limits`. */
@@ -7,9 +7,9 @@ export const newHttpsServer = (servers: { name: string }[], limits: ItemLimitFie
   repositories: limits.repositories, agents: limits.agents, autoApply: limits.autoApply,
 });
 
-/** A new local npm package server with the next free default name; only the limit fields are taken from `limits`. */
-export const newPackageServer = (servers: { name: string }[], limits: ItemLimitFields = NEW_ITEM_LIMITS): ExtensionLibraryServer => ({
-  kind: 'package', name: nextServerName(servers), ecosystem: 'npm', package: '', version: '', enabled: true, tools: [], capability: 'read',
+/** A new local package server with the next free default name; only the limit fields are taken from `limits`. */
+export const newPackageServer = (servers: { name: string }[], limits: ItemLimitFields = NEW_ITEM_LIMITS, ecosystem: ExtensionPackageEcosystem = 'npm'): ExtensionLibraryServer => ({
+  kind: 'package', name: nextServerName(servers), ecosystem, package: '', version: '', enabled: true, tools: [], capability: 'read',
   args: [], env: [], secretEnv: [], repositories: limits.repositories, agents: limits.agents, autoApply: limits.autoApply,
 });
 

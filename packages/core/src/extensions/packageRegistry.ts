@@ -7,7 +7,7 @@ import {
   type ExtensionPackageResolution,
 } from '@propr/shared';
 import { pinnedLookup, resolveExtensionEndpoint } from './endpointPolicy.js';
-import { ExtensionError } from './extensionProfileStore.js';
+import { ExtensionError } from './extensionErrors.js';
 
 /** The public npm registry. Private registries and registry credentials are out of scope. */
 export const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org';
@@ -27,6 +27,9 @@ export function npmRegistryUrl(environment: NodeJS.ProcessEnv = process.env): { 
   return { url: url.toString().replace(/\/+$/, ''), operator: true };
 }
 
+export const PUBLIC_PYPI_REGISTRY = 'https://pypi.org';
+export const PYPI_FILE_HOST = 'files.pythonhosted.org';
+
 type RegistryVetting = (endpoint: string) => Promise<{ address: string; family: number }>;
 
 /**
@@ -35,7 +38,7 @@ type RegistryVetting = (endpoint: string) => Promise<{ address: string; family: 
  * check; it is replaceable only so tests can point the pinned dial at a local
  * server.
  */
-export async function registryGet(target: string, operator: boolean, vet: RegistryVetting = endpoint => resolveExtensionEndpoint(endpoint)): Promise<{ status: number; body: Buffer }> {
+export async function registryGet(target: string, operator: boolean, vet: RegistryVetting = endpoint => resolveExtensionEndpoint(endpoint), range?: string): Promise<{ status: number; body: Buffer }> {
   const url = new URL(target);
   let options: https.RequestOptions = {};
   if (!operator) {
@@ -47,7 +50,7 @@ export async function registryGet(target: string, operator: boolean, vet: Regist
   const transport = url.protocol === 'http:' ? http : https;
   return new Promise((resolve, reject) => {
     const unavailable = () => reject(new ExtensionError(502, 'Package registry unavailable'));
-    const request = transport.request(url, { ...options, method: 'GET', agent: false, headers: { Accept: 'application/json' } }, response => {
+    const request = transport.request(url, { ...options, method: 'GET', agent: false, headers: range ? { Range: range } : { Accept: 'application/json' } }, response => {
       const chunks: Buffer[] = []; let bytes = 0;
       response.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > MANIFEST_BYTES) { response.destroy(); unavailable(); } else chunks.push(chunk); });
       response.on('error', unavailable);

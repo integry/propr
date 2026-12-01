@@ -2,7 +2,7 @@ import { useId, useRef, useState, type FormEvent } from 'react';
 import type { ExtensionCatalogEntry, ExtensionLibraryServer, ExtensionSecretAcknowledgement, ExtensionSecretStatus } from '@propr/shared';
 import { ExtensionItemLimits } from './ExtensionItemLimits';
 import { PackageServerFields } from './ExtensionPackageFields';
-import { PACKAGE_TYPE, acknowledgedNames, acknowledgementCovers, acknowledgementScope, packageProblem, packageSecretsDropped, serverTypeValue, writeOnlyValues } from './packageServerUi';
+import { PACKAGE_TYPE, PYPI_PACKAGE_TYPE, acknowledgedNames, acknowledgementCovers, acknowledgementScope, packageProblem, packageSecretsDropped, serverTypeValue, writeOnlyValues } from './packageServerUi';
 import { CatalogServerDetails, ServerAccessFields, ServerEndpointField, ServerNameField, ServerToolsField } from './ExtensionServerFields';
 import { buttonClass, inputClass, labelClass, ownEntry, primaryButtonClass, type ExtensionChoices } from './extensionUi';
 import { serverDraftDirty, useServerFieldChecks } from './extensionValidation';
@@ -31,7 +31,7 @@ const httpsSecretConfigured = (saved: ExtensionLibraryServer | undefined, secret
 const credentialDropped = (saved: ExtensionLibraryServer | undefined, draft: ExtensionLibraryServer) => saved?.kind === 'https' && draft.kind === 'https'
   && (draft.name !== saved.name || draft.url !== saved.url || draft.authentication !== saved.authentication || draft.clientId !== saved.clientId);
 
-/** The kind of a new server: an HTTPS endpoint, a local npm package or a preinstalled catalog entry. Its name and limits carry over. */
+/** The kind of a new server: an HTTPS endpoint, a local package or a preinstalled catalog entry. Its name and limits carry over. */
 function ServerTypeSelect({ draft, servers, catalog, onSelect }: {
   draft: ExtensionLibraryServer; servers: ExtensionLibraryServer[]; catalog: ExtensionCatalogEntry[]; onSelect: (server: ExtensionLibraryServer) => void;
 }) {
@@ -39,13 +39,15 @@ function ServerTypeSelect({ draft, servers, catalog, onSelect }: {
     <label className={labelClass}>
       Server type
       <select className={inputClass} value={serverTypeValue(draft)} onChange={event => {
-        const entry = catalog.find(item => item.id === event.target.value);
+        const type = event.target.value;
+        const entry = catalog.find(item => item.id === type);
         onSelect(entry ? fromCatalog(entry, draft)
-          : event.target.value === PACKAGE_TYPE ? { ...newPackageServer(servers, draft), name: draft.name }
+          : type === PACKAGE_TYPE || type === PYPI_PACKAGE_TYPE ? { ...newPackageServer(servers, draft, type === PYPI_PACKAGE_TYPE ? 'pypi' : 'npm'), name: draft.name }
             : { ...newHttpsServer(servers, draft), name: draft.name });
       }}>
         <option value="">HTTPS endpoint</option>
         <option value={PACKAGE_TYPE}>Local package (npm)</option>
+        <option value={PYPI_PACKAGE_TYPE}>Local package (PyPI)</option>
         {catalog.map(entry => <option key={entry.id} value={entry.id}>Preinstalled: {entry.id}</option>)}
       </select>
     </label>
@@ -141,7 +143,7 @@ export function ExtensionServerForm({ initial, servers, catalog, secrets, acknow
             <CatalogServerDetails server={draft} catalog={catalog} secrets={secrets} />
           </div>
           {draft.kind === 'package' && (
-            <PackageServerFields server={draft} status={ownEntry(secrets, initial?.name ?? '')} secretsDropped={packageSecretsDropped(initial, draft)} acknowledgement={draft.name === initial?.name ? savedAcknowledgement : undefined}
+            <PackageServerFields key={draft.ecosystem} server={draft} status={ownEntry(secrets, initial?.name ?? '')} secretsDropped={packageSecretsDropped(initial, draft)} acknowledgement={draft.name === initial?.name ? savedAcknowledgement : undefined}
               secretValues={secretValues} onSecretValues={setSecretValues} acknowledged={acknowledged} onAcknowledged={setAcknowledged}
               problems={{ package: shownProblem('package'), version: shownProblem('version') }} onBlur={touch}
               onChange={patch => change(patch as Partial<ExtensionLibraryServer>)} />

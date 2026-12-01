@@ -1,7 +1,7 @@
 import type { Request, RequestHandler } from 'express';
 import { Octokit } from '@octokit/core';
 import { db } from '@propr/core';
-import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, type ExtensionSkillBundle } from '@propr/shared';
+import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, extensionPackageCheckSchema, type ExtensionSkillBundle } from '@propr/shared';
 import { ExtensionError, ExtensionLibraryStore, type ExtensionLibraryItemRef } from '../../core/src/extensions/extensionProfileStore.js';
 import { extensionLibraryUsage } from '../../core/src/extensions/extensionLibraryUsage.js';
 import { extensionGatewayCall } from '../../core/src/extensions/mcpGateway.js';
@@ -11,6 +11,7 @@ import { resolveGitHubMetadataToken, verifyGitHubRepositoryAccess } from '../git
 import { isDemoViewer } from '../demoMode.js';
 import { refuseDemoViewer } from '../permissionGuards.js';
 import { extensionOAuth } from '../../core/src/extensions/extensionOAuthStore.js';
+import { resolvePypiPackage } from '../../core/src/extensions/pypiPackageRegistry.js';
 import { resolveNpmPackage } from '../../core/src/extensions/packageRegistry.js';
 import { createExtensionOAuthRoutes, extensionOAuthInstanceInfo } from './extensionOAuthRoutes.js';
 
@@ -82,11 +83,16 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       await store.authorize(actor);
       return { tools: [...new Set(names)] };
     }),
-    /** "Check" for a package server: registry lookup only. Nothing is downloaded, installed or executed. */
+    /** "Check" for a package server: registry metadata only. No package is installed or run. */
     resolvePackage: handle(async (req, actor) => {
       exact(req, ['ecosystem', 'package', 'version', 'bin']);
-      if (req.body.ecosystem !== 'npm') throw new ExtensionError(400, 'Only npm packages are supported');
-      const resolved = await resolveNpmPackage({ package: req.body.package, version: req.body.version, bin: req.body.bin }, store.environment);
+      const input = extensionPackageCheckSchema.safeParse(req.body);
+      if (!input.success) {
+        const field = input.error.issues[0]?.path[0];
+        throw new ExtensionError(400, field === 'version' ? 'Enter an exact version such as 1.2.3; ranges and tags are not accepted'
+          : field === 'package' ? 'Enter a valid package name' : 'Invalid package check request');
+      }
+      const resolved = input.data.ecosystem === 'pypi' ? await resolvePypiPackage(input.data) : await resolveNpmPackage(input.data, store.environment);
       await store.authorize(actor);
       return { package: { ecosystem: resolved.ecosystem, package: resolved.package, version: resolved.version, integrity: resolved.integrity, bin: resolved.bin, bins: resolved.bins } };
     }),

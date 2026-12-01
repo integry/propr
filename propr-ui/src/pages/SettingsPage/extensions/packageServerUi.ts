@@ -1,10 +1,12 @@
 import {
-  EXACT_VERSION_PATTERN, extensionPackageEnvConflict, extensionPackageEnvNameSchema, extensionPackageNameSchema, extensionPackageSecretKey,
-  type ExtensionLibraryServer, type ExtensionSecretAcknowledgement,
+  extensionPackageEnvConflict, extensionPackageEnvNameSchema, extensionPackageNameFor, extensionPackageVersionFor, extensionPackageSecretKey,
+  type ExtensionLibraryServer, type ExtensionPackageEcosystem, type ExtensionSecretAcknowledgement,
 } from '@propr/shared';
 
 export const PACKAGE_TYPE = '__package';
-export const isExactVersion = (version: string) => EXACT_VERSION_PATTERN.test(version);
+export const PYPI_PACKAGE_TYPE = '__pypi_package';
+export const packageRegistryLabel = (ecosystem: ExtensionPackageEcosystem) => ecosystem === 'pypi' ? 'PyPI' : 'npm';
+export const isExactVersion = (version: string, ecosystem: ExtensionPackageEcosystem) => extensionPackageVersionFor(ecosystem).safeParse(version).success;
 /** The acknowledgement still covers this package, version and set of secret variables. */
 export const acknowledgementCovers = (acknowledgement: ExtensionSecretAcknowledgement | undefined, server: ExtensionLibraryServer | undefined) => Boolean(acknowledgement
   && server?.kind === 'package' && acknowledgement.package === server.package && acknowledgement.version === server.version
@@ -25,7 +27,7 @@ export const packageSecretsDropped = (saved: ExtensionLibraryServer | undefined,
   && (draft.name !== saved.name || draft.ecosystem !== saved.ecosystem || draft.package !== saved.package);
 
 /** The value of the form's server type select. */
-export const serverTypeValue = (draft: ExtensionLibraryServer) => (draft.kind === 'catalog' ? draft.catalogId : draft.kind === 'package' ? PACKAGE_TYPE : '');
+export const serverTypeValue = (draft: ExtensionLibraryServer) => (draft.kind === 'catalog' ? draft.catalogId : draft.kind === 'package' ? (draft.ecosystem === 'pypi' ? PYPI_PACKAGE_TYPE : PACKAGE_TYPE) : '');
 /** The servers a save acknowledges: this package server when it has secret variables and the box is ticked. */
 export const acknowledgedNames = (draft: ExtensionLibraryServer, acknowledged: boolean) => (draft.kind === 'package' && draft.secretEnv.length && acknowledged ? [draft.name] : []);
 
@@ -36,8 +38,8 @@ export const serverKindLabel = (server: ExtensionLibraryServer) => (server.kind 
 /** Why a local package server cannot be saved yet, or null. */
 export function packageProblem(draft: ExtensionLibraryServer, acknowledged: boolean): string | null {
   if (draft.kind !== 'package') return null;
-  if (!extensionPackageNameSchema.safeParse(draft.package).success) return 'Enter an npm package name.';
-  if (!isExactVersion(draft.version)) return 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.';
+  if (!extensionPackageNameFor(draft.ecosystem).safeParse(draft.package).success) return draft.ecosystem === 'pypi' ? 'Enter a PyPI package name.' : 'Enter an npm package name.';
+  if (!isExactVersion(draft.version, draft.ecosystem)) return 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.';
   const invalid = [...draft.env.map(variable => variable.name), ...draft.secretEnv].find(name => !extensionPackageEnvNameSchema.safeParse(name).success);
   if (invalid !== undefined) return `${invalid || 'An empty name'} cannot be used as a variable name: use uppercase letters, digits and _, not a reserved name such as PATH or NODE_OPTIONS.`;
   const duplicate = extensionPackageEnvConflict(draft);

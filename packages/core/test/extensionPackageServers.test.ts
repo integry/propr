@@ -15,9 +15,11 @@ import { executeWithExtensions, currentExtensionLaunch } from '../src/extensions
 import { taskRunExtensionRequest } from '../src/extensions/extensionRunResolution.js';
 import { extensionGatewayCall } from '../src/extensions/mcpGateway.js';
 import { ExtensionPackageCache, type NpmRunner } from '../src/extensions/packageCache.js';
+import { resolvePypiPackage } from '../src/extensions/pypiPackageRegistry.js';
+import { executeWithNetworkPolicy } from '../src/network/egressExecution.js';
 import { resolveNpmPackage } from '../src/extensions/packageRegistry.js';
 import { claudeToolPolicyArgs, codexToolPolicyArgs, openCodeToolPolicyArgs, vibeToolPolicyArgs } from '../src/agents/agentToolPolicy.js';
-import { openCodeMcpConfig } from '../src/agents/mcpLaunch/openCodeMcpLaunch.js';
+import { antigravityMcpConfigTemplate, openCodeMcpConfig, piToolPolicyArgs } from '../src/agents/mcpLaunch/index.js';
 import type { AgentConfig, AgentExtensionRequest, AgentTaskOptions } from '../src/agents/types.js';
 import { up } from '../src/db/migrations/20261013210000_extension_profiles.js';
 import { up as grantMigration } from '../src/db/migrations/20261013220000_extension_grant_network.js';
@@ -87,12 +89,11 @@ async function fixture(t: TestContext) {
 }
 
 /** Speak MCP to the bridge as the agent CLI would, against the package installed in the worker cache. */
-async function bridgeSession(t: TestContext, bridgeConfig: string, env: Record<string, string>, installDirectory: string) {
+async function bridgeSession(t: TestContext, bridgeConfig: string, env: Record<string, string>, installDirectory: string, python?: string) {
   const config = JSON.parse(Buffer.from(bridgeConfig, 'base64url').toString());
-  // The task container mounts the install at /opt/propr/packages/<n> and runs the image's /usr/local/bin/node;
-  // outside a container use the worker path and this suite's Node, which may live anywhere (NVM, toolcache).
-  config.args[0] = config.args[0].replace(/^\/opt\/propr\/packages\/\d+/, installDirectory);
-  if (config.executable === '/usr/local/bin/node') config.executable = process.execPath;
+  // Map the container mount and interpreter to the same files on this host.
+  config.args = config.args.map((arg: string) => arg.replace(/^\/opt\/propr\/packages\/\d+/, installDirectory));
+  config.executable = python ?? process.execPath;
   const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '../../../scripts/extension-stdio-bridge.mjs'), Buffer.from(JSON.stringify(config)).toString('base64url')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const reader = createInterface({ input: child.stdout }); const pending = new Map<number, (rpc: any) => void>();
   reader.on('line', line => { const rpc = JSON.parse(line); pending.get(rpc.id)?.(rpc); pending.delete(rpc.id); });
@@ -128,7 +129,7 @@ test('a package server is saved with an exact version and the resolved integrity
   assert.equal(saved.kind === 'package' && saved.integrity, registry.integrity('propr-fixture-mcp', '1.0.0'), 'a client-sent integrity value is replaced by the registry value');
   assert.equal(library.acknowledgements, undefined, 'a server without secret variables needs no acknowledgement');
   for (const version of ['latest', '^1.2.0', '~1.0.0', '*']) await assert.rejects(save([packageServer({ version })]), /Invalid extension library/);
-  for (const extra of [{ command: 'sh' }, { argv: ['sh', '-c', 'id'] }, { url: 'https://8.8.8.8/mcp' }, { path: '/usr/bin/env' }, { mounts: ['/:/host'] }, { image: 'alpine' }, { dockerImage: 'alpine' }, { executable: '/bin/sh' }, { ecosystem: 'pypi' }, { env: [{ name: 'NODE_OPTIONS', value: '--require /tmp/x' }] }, { env: [{ name: 'PATH', value: '/tmp' }] }, { secretEnv: ['LD_PRELOAD'] }, { args: ['a\nb'] }]) {
+  for (const extra of [{ command: 'sh' }, { argv: ['sh', '-c', 'id'] }, { url: 'https://8.8.8.8/mcp' }, { path: '/usr/bin/env' }, { mounts: ['/:/host'] }, { image: 'alpine' }, { dockerImage: 'alpine' }, { executable: '/bin/sh' }, { ecosystem: 'other' }, { env: [{ name: 'NODE_OPTIONS', value: '--require /tmp/x' }] }, { env: [{ name: 'PATH', value: '/tmp' }] }, { secretEnv: ['LD_PRELOAD'] }, { args: ['a\nb'] }]) {
     await assert.rejects(save([packageServer(extra)]), /Invalid extension library/, JSON.stringify(extra));
   }
   await assert.rejects(save([packageServer({ env: [{ name: 'TOKEN', value: 'x' }], secretEnv: ['TOKEN'] })], {}, ['local-tools']), /Invalid extension library/);
@@ -308,4 +309,73 @@ test('a missing secret skips the server; a native export erases package secrets'
   const exported = await store.readLibrary('1');
   assert.deepEqual(exported.secrets['local-tools'], { count: 1, configured: false, configuredEnv: [] });
   assert.ok(!JSON.stringify(await database('extension_library_revisions').select('*')).includes(secret));
+});
+
+const livePypi = process.env.PROPR_TEST_PYPI_PYTHON;
+test('public PyPI wheel installs, launches for every extension runtime and answers MCP in an issue task', { skip: !livePypi }, async t => {
+  const { database, save, run, cache } = await fixture(t);
+  const pkg = { package: 'mcp-server-time', version: '2026.11.27' };
+  const expected = 'sha256-2166a84f10d0f0be374f1dd7346a022f68e6229332487a2040aafd9aa2616080';
+  const checked = await resolvePypiPackage(pkg);
+  assert.equal(checked.integrity, expected);
+  assert.equal(checked.bin, 'mcp-server-time');
+  const server = packageServer({ ...pkg, ecosystem: 'pypi', integrity: `sha256-${'0'.repeat(64)}`, tools: ['get_current_time'], args: [] });
+  const saved = await save([server]);
+  const pinned = saved.servers[0];
+  assert.ok(pinned.kind === 'package' && pinned.ecosystem === 'pypi' && pinned.pypiLock && pinned.pypiLock.length > 1);
+  assert.equal(pinned.integrity, expected, 'the server replaces the client hash');
+
+  const first = await run();
+  assert.deepEqual(first.event.packages, [{ name: 'local-tools', ecosystem: 'pypi', ...pkg }]);
+  const installed = await cache.verify(pinned);
+  assert.ok(first.mounts[1].includes(`source=${installed.hostDirectory},target=/opt/propr/packages/0,readonly`));
+  const local = first.launched.toolPolicy!.localMcpServers![0];
+  assert.equal(JSON.parse(Buffer.from(local.bridgeConfig, 'base64url').toString()).executable, '/opt/uv/tools/mistral-vibe/bin/python');
+  const call = await bridgeSession(t, local.bridgeConfig, {}, installed.localDirectory, livePypi);
+  assert.ok((await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agent', version: '1' } })).result.serverInfo.name);
+  assert.deepEqual((await call('tools/list')).result.tools.map((tool: { name: string }) => tool.name), ['get_current_time']);
+  const time = await call('tools/call', { name: 'get_current_time', arguments: { timezone: 'UTC' } });
+  assert.equal(time.result.isError, false);
+  assert.match(time.result.content[0].text, /UTC/);
+
+  const builders = [
+    [claude, (policy: NonNullable<AgentTaskOptions['toolPolicy']>) => claudeToolPolicyArgs(policy).cliArgs],
+    [codex, (policy: NonNullable<AgentTaskOptions['toolPolicy']>) => codexToolPolicyArgs(policy).cliArgs],
+    [openCode, openCodeMcpConfig],
+    [vibe, (policy: NonNullable<AgentTaskOptions['toolPolicy']>) => vibeToolPolicyArgs(policy).env.VIBE_MCP_SERVERS],
+    [{ ...claude, type: 'antigravity', alias: 'agy' } as AgentConfig, antigravityMcpConfigTemplate],
+    [{ ...claude, type: 'pi', alias: 'pi' } as AgentConfig, (policy: NonNullable<AgentTaskOptions['toolPolicy']>) => piToolPolicyArgs(policy).mcpConfig],
+  ] as const;
+  for (const [agent, config] of builders) {
+    const { result: restricted } = await executeWithNetworkPolicy({ mode: 'restricted', source: 'instance', allow: [], instanceAllow: [] }, () => run(issueTask(), agent));
+    const policy = restricted.launched.toolPolicy!;
+    assert.ok(JSON.stringify(config(policy)).includes(policy.localMcpServers![0].bridgeConfig), agent.type);
+  }
+
+  await save([server, ...Array.from({ length: 8 }, (_, i) => ({ ...pinned, name: `local-${i}` }))]);
+  assert.equal((await run()).event.packages.length, 8);
+  assert.deepEqual((await run()).event.omitted.map((item: { name: string }) => item.name), ['local-tools']);
+  await save([{ ...server, capability: 'write' }]);
+  assert.deepEqual((await run()).event.servers, []);
+  assert.deepEqual((await run(issueTask([], true))).event.servers, ['local-tools']);
+  for (const label of ['disable-mcps', 'disable-extensions']) {
+    assert.deepEqual((await run(issueTask([label], true))).event.labelOptOut.removed.servers, ['local-tools']);
+  }
+
+  // Simulate a bad saved dependency hash, with a different cache key so it
+  // has to fetch from the registry. Root hash and artifact still match.
+  const row = await database('extension_library_revisions').orderBy('revision', 'desc').first();
+  const snapshot = JSON.parse(row.snapshot);
+  const dependency = snapshot.servers[0].pypiLock.find((item: { name: string }) => item.name === 'tzdata');
+  assert.ok(dependency);
+  for (const wheel of dependency.wheels) wheel.sha256 = 'f'.repeat(64);
+  await database('extension_library_revisions').where({ revision: row.revision }).update({ snapshot: JSON.stringify(snapshot) });
+  const refused = await run(issueTask([], true));
+  const skipped = [{ kind: 'server', source: 'auto', name: 'local-tools', reason: 'package_integrity_mismatch' }];
+  assert.deepEqual(refused.event.skipped, skipped);
+
+  // The manifest covers the dependency lock as well as the root wheel.
+  const forgedDirectory = path.join(cache.roots().local, cache.key(snapshot.servers[0]));
+  await fs.rename(installed.localDirectory, forgedDirectory);
+  assert.deepEqual((await run(issueTask([], true))).event.skipped, skipped);
 });

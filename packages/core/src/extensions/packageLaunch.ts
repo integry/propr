@@ -1,6 +1,7 @@
 import type { ExtensionLibraryPackageServer, ExtensionSkippedItem, ResolvedExtensionSet } from '@propr/shared';
 import type { AgentExtensionRequest } from '../agents/types.js';
 import logger from '../utils/logger.js';
+import { PYPI_SITE_PACKAGES } from './pypiPackageInstall.js';
 import { ExtensionPackageCache, ExtensionPackageError, type InstalledPackage } from './packageCache.js';
 
 /** Where a run's package servers are mounted, read-only, in the task container. */
@@ -30,15 +31,29 @@ export async function preparePackageServers(set: ResolvedExtensionSet, request: 
   return { set: { ...set, servers: set.servers.filter(s => !names.has(s.name)), skipped: [...set.skipped, ...refused] }, installed };
 }
 
-/**
- * The stdio bridge configuration of one package server: Node runs the
- * package's executable from its read-only mount with the fixed arguments.
- * Plain variables travel in the configuration; secret values only through
- * the environment names in `secretEnv`.
- */
+// Isolated Python starts without ambient site packages or .pth startup
+// hooks. Import the pinned wheel's console script only inside the task.
+const PYPI_CONSOLE_LAUNCHER = [
+  'import sys',
+  'from importlib import import_module',
+  'site_packages, entry, *sys.argv = sys.argv[1:]',
+  'sys.path.insert(0, site_packages)',
+  'module, _, attribute = entry.partition(":")',
+  'command = import_module(module)',
+  'for name in attribute.split("."):',
+  '    command = getattr(command, name)',
+  'sys.exit(command())',
+].join('\n');
+
+/** Plain variables travel in the bridge configuration and secrets by environment name. */
 export function packageBridgeConfig(server: ExtensionLibraryPackageServer, installed: InstalledPackage, mount: string, secretEnv: Record<string, string>) {
+  const python = server.ecosystem === 'pypi';
+  const executable = python ? '/opt/uv/tools/mistral-vibe/bin/python' : '/usr/local/bin/node';
+  const entry = python
+    ? ['-I', '-S', '-B', '-u', '-c', PYPI_CONSOLE_LAUNCHER, `${mount}/${PYPI_SITE_PACKAGES}`, installed.entry, installed.bin!]
+    : [`${mount}/${installed.entry}`];
   return {
-    name: server.name, executable: '/usr/local/bin/node', args: [`${mount}/${installed.entry}`, ...server.args], tools: server.tools,
+    name: server.name, executable, args: [...entry, ...server.args], tools: server.tools,
     env: Object.fromEntries(server.env.map(variable => [variable.name, variable.value])), secretEnv,
   };
 }

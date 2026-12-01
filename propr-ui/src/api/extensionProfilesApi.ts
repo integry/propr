@@ -1,5 +1,5 @@
 import type {
-  ExtensionCatalogEntry, ExtensionLibraryInput, ExtensionPackageResolution, ExtensionLibraryRevision, ExtensionLibraryUsage, ExtensionOAuthCheckResult, ExtensionOAuthInstanceInfo, ExtensionSkillBundle,
+  ExtensionCatalogEntry, ExtensionLibraryInput, ExtensionPackageCheck, ExtensionPackageResolution, ExtensionLibraryRevision, ExtensionLibraryUsage, ExtensionOAuthCheckResult, ExtensionOAuthInstanceInfo, ExtensionSkillBundle,
 } from '@propr/shared';
 import { API_BASE_URL, apiFetch } from './apiClient';
 async function request<T>(path: string, body?: unknown): Promise<T> {
@@ -35,7 +35,14 @@ export const getExtensionLibrary = () => request<ExtensionLibraryResponse>('');
  * secret variables the administrator confirmed are readable in the task container.
  */
 export const saveExtensionLibrary = (input: ExtensionLibraryInput, expectedRevision: number, secrets: Record<string, string | null> = {}, acknowledgements: string[] = []) =>
-  request<{ library: ExtensionLibraryRevision }>('/library', { input, expectedRevision, secrets, ...(acknowledgements.length ? { acknowledgements } : {}) });
+  request<{ library: ExtensionLibraryRevision }>('/library', {
+    input: { ...input, servers: input.servers.map(server => {
+      if (server.kind !== 'package' || server.ecosystem !== 'pypi') return server;
+      const { pypiLock: _pypiLock, ...item } = server;
+      return item;
+    }) },
+    expectedRevision, secrets, ...(acknowledgements.length ? { acknowledgements } : {}),
+  });
 /** Switch one saved item on or off in its own revision, keeping its settings and stored secret. */
 export const setExtensionItemEnabled = (item: ExtensionItemRef, enabled: boolean) =>
   request<{ library: ExtensionLibraryRevision }>('/items/enabled', { item, enabled });
@@ -52,7 +59,7 @@ export async function importArchiveSkill(file: File): Promise<{ bundle: Extensio
 }
 
 /** "Check" a local package: a registry lookup of the exact version. Nothing is installed or run. */
-export const resolveExtensionPackage = (pkg: { ecosystem: 'npm'; package: string; version: string; bin?: string }) =>
+export const resolveExtensionPackage = (pkg: ExtensionPackageCheck) =>
   request<{ package: ExtensionPackageResolution }>('/packages/resolve', { ecosystem: pkg.ecosystem, package: pkg.package, version: pkg.version, ...(pkg.bin ? { bin: pkg.bin } : {}) });
 export const discoverExtensionTools = (url: string) => request<{ tools: string[] }>('/tools/discover', { url });
 export type GithubSkillRef = { name: string; ref: string; kind: 'branch' | 'tag' };
