@@ -150,12 +150,13 @@ interface SetupWizardLeftPaneProps {
 }
 
 function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, composerDisabled }: Pick<SetupWizardLeftPaneProps, 'importing' | 'onModeChange' | 'modeChangeDisabled'> & { composerDisabled: boolean }) {
+  const spacing = 'px-4 py-3 md:px-2 md:pt-0';
   if (!onModeChange) {
-    return importing ? <h2 className="mt-3 text-sm font-medium text-slate-700">Import existing plan</h2> : null;
+    return importing ? <h2 className={`${spacing} text-sm font-medium text-slate-700`}>Import existing plan</h2> : null;
   }
 
   return (
-    <fieldset aria-label="Plan source" disabled={modeChangeDisabled || composerDisabled} className="mt-3 flex flex-wrap gap-2">
+    <fieldset aria-label="Plan source" disabled={modeChangeDisabled || composerDisabled} className={`${spacing} flex flex-wrap gap-2`}>
       {(['generate', 'import'] as const).map(mode => {
         const selected = (mode === 'import') === Boolean(importing);
         return (
@@ -250,12 +251,13 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
           <StudioPhaseSwitcher wrap />
         </div>
         <ScopeError message={scopeErrorFor(isNewMode, branchError, repoError)} />
-        <PlanSourceSelector importing={importing} onModeChange={onModeChange} modeChangeDisabled={modeChangeDisabled} composerDisabled={composerDisabled} />
       </div>
 
       {/* One composer: prompt, attachments and generation settings. Desktop draws it as one bordered box;
           a phone runs it edge to edge as part of the white page, divided by hairlines. */}
       <div className="md:flex-1 md:min-h-0 md:overflow-auto md:p-4">
+        {/* The source choices scroll with the composer so they cannot crowd out its controls at enlarged text sizes. */}
+        <PlanSourceSelector importing={importing} onModeChange={onModeChange} modeChangeDisabled={modeChangeDisabled} composerDisabled={composerDisabled} />
         <div data-testid="setup-composer" className="flex flex-col border-b border-slate-100 bg-white md:rounded-lg md:border md:border-slate-200 md:focus-within:border-slate-300 md:focus-within:ring-1 md:focus-within:ring-slate-200">
           <textarea
             ref={textareaRef}
