@@ -160,9 +160,7 @@ export class SyntheticRoutingSession {
         const result = await selection.physicalAgent.analyze(prompt, {
           ...options,
           model: selection.physicalModel,
-          metadata: selection.synthetic
-            ? { ...options.metadata, syntheticRouting: this.service.metadataFor(selection) }
-            : options.metadata,
+          metadata: selection.synthetic ? { ...options.metadata, syntheticRouting: this.service.metadataFor(selection) } : options.metadata,
         });
         // The caller's total covers all physical attempts in this invocation.
         const cost = analysisAttemptCost(result);
@@ -199,9 +197,7 @@ export class SyntheticRoutingSession {
           retryReason: selection.attemptNumber > 1
             ? this.failureReason([...this.attemptedMemberIds][this.attemptedMemberIds.size - 2] || '') || options.retryReason
             : options.retryReason,
-          metadata: selection.synthetic
-            ? { ...options.metadata, syntheticRouting: this.service.metadataFor(selection) }
-            : options.metadata,
+          metadata: selection.synthetic ? { ...options.metadata, syntheticRouting: this.service.metadataFor(selection) } : options.metadata,
           onContainerId: async (containerId, containerName) => {
             await this.service.recordAttemptContainer(attemptHistoryId, selection, containerId, containerName);
             await options.onContainerId?.(containerId, containerName);
