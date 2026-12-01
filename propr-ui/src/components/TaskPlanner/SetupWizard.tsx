@@ -1,6 +1,7 @@
 import React, { useState, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { PlannerDraft, createDraft, GenerationTrace, getRepoBranches } from '../../api/proprApi';
+import { PlannerDraft, createDraft, GenerationTrace, getAttachmentUrl, getRepoBranches, uploadAttachment, type PlannerAttachment } from '../../api/proprApi';
+import { apiFetch, handleApiResponse } from '../../api/apiClient';
 import { getPlannerSettings } from '../../hooks/usePlannerSettings';
 import { useGenerationPolling } from '../../hooks/useGenerationPolling';
 import { useContextExport } from '../../hooks/useContextExport';
@@ -260,12 +261,27 @@ async function resolveRepoBaseBranch(newRepo: string, selection?: RepoSelection)
   return repoInfo.defaultBranch;
 }
 
+async function copyImportAttachments(sourceDraftId: string, targetDraftId: string, files: PlannerAttachment[]) {
+  const copiedAttachments: PlannerAttachment[] = [];
+  for (const attachment of files.filter(file => file.type === 'text')) {
+    const response = await apiFetch(getAttachmentUrl(sourceDraftId, attachment.id), { credentials: 'include' });
+    await handleApiResponse(response);
+    const content = await response.blob();
+    const file = new File([content], attachment.originalName, { type: attachment.mimeType || content.type });
+    copiedAttachments.push(await uploadAttachment(targetDraftId, file));
+  }
+  return copiedAttachments;
+}
+
 async function createDraftForRepoChange({ newRepo, resolvedBaseBranch, config, draft, locationTodoIds, navigate, onDraftCreated }: Omit<RepoChangeHandlerParams, 'setError' | 'setIsCreating'> & { newRepo: string; resolvedBaseBranch: string }) {
   if (newRepo === draft?.repository && resolvedBaseBranch === config.baseBranch) return false;
   const importing = config.mode === 'import';
   const newDraft = await createDraft(newRepo, importing ? config.prompt : config.prompt.trim() || 'Untitled', {
     todoIds: locationTodoIds, ...(importing && { mode: 'import' as const }),
   });
+  if (importing && draft) {
+    newDraft.attachments = await copyImportAttachments(draft.draft_id, newDraft.draft_id, config.files);
+  }
   const draftSetupSnapshot = getDraftSetupSnapshot({ ...config, baseBranch: resolvedBaseBranch });
   let baseBranchPersistenceWarning: string | null = null;
   try {

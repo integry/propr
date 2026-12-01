@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
 import { capture, fixture } from './planner-studio.fixture';
 
 const id = 'imported-plan';
@@ -7,6 +8,87 @@ const plan = [
   { id: 'command', title: 'Add the export command', body: '', implementation: '', dependsOn: [] },
   { id: 'docs', title: 'Document the command', body: 'after #1', implementation: '', dependsOn: ['command'] },
 ];
+
+test('preserves attachment-only import sources when changing the draft repository', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await fixture(page);
+  const replacementId = 'imported-plan-new-repo';
+  const documents = [
+    { name: '01-export-plan.md', text: source },
+    { name: '02-rollout.md', text: '3. Enable exports for existing accounts' },
+  ];
+  const attachmentFor = (name: string, id: string) => ({
+    id, originalName: name, mimeType: 'text/plain', tokenEstimate: 30, type: 'text',
+  });
+  const originalAttachments = documents.map(({ name }, index) => attachmentFor(name, `original-${index}`));
+  const originalDraft = {
+    draft_id: id, repository: 'integry/propr', initial_prompt: '', name: 'Account exports',
+    status: 'draft', attachments: originalAttachments, chat_history: [], plan_json: [],
+    created_at: '2026-11-29T12:00:00Z', context_config: { mode: 'import', baseBranch: 'main' },
+  };
+  const replacement = { ...originalDraft, draft_id: replacementId, repository: 'integry/exports', attachments: [] as typeof originalAttachments };
+  await page.route('**/api/instance/catalog', route => route.fulfill({ json: {
+    agents: [],
+    repositories: [
+      { name: originalDraft.repository, enabled: true, baseBranch: 'main' },
+      { name: replacement.repository, enabled: true, baseBranch: 'release' },
+    ],
+  } }));
+  for (const draft of [originalDraft, replacement]) {
+    const branch = draft === originalDraft ? 'main' : 'release';
+    await page.route(`**/api/github/repos/${draft.repository}/branches`, route => route.fulfill({ json: { defaultBranch: branch, branches: [branch] } }));
+    await page.route(`**/api/planner/drafts/${draft.draft_id}`, route => {
+      if (route.request().method() === 'PUT') Object.assign(draft, route.request().postDataJSON());
+      return route.fulfill({ json: draft });
+    });
+  }
+  for (const [index, document] of documents.entries()) {
+    await page.route(`**/api/planner/drafts/${id}/attachments/original-${index}`, route => {
+      expect(route.request().method()).toBe('GET');
+      return route.fulfill({ contentType: 'text/plain', body: document.text });
+    });
+    await page.route(`**/api/planner/drafts/${replacementId}/attachments/replacement-${index}`, route => {
+      expect(replacement.attachments[index]?.originalName).toBe(document.name);
+      return route.fulfill({ contentType: 'text/plain', body: document.text });
+    });
+  }
+  await page.route('**/api/planner/drafts', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    expect(route.request().postDataJSON()).toEqual({ repository: replacement.repository, mode: 'import', prompt: '' });
+    return route.fulfill({ status: 201, json: replacement });
+  });
+  await page.route(`**/api/planner/drafts/${replacementId}/attachments`, route => {
+    expect(route.request().method()).toBe('POST');
+    expect(page.url()).toMatch(new RegExp(`/studio/${id}$`));
+    const index = replacement.attachments.length;
+    const { name, text } = documents[index];
+    expect(route.request().postData()).toContain(`filename="${name}"`);
+    expect(route.request().postData()).toContain(text);
+    const attachment = attachmentFor(name, `replacement-${index}`);
+    replacement.attachments.push(attachment);
+    return route.fulfill({ json: attachment });
+  });
+
+  await page.goto(`/studio/${id}`);
+  const scope = page.getByTestId('scope-pill');
+  const submit = page.getByRole('button', { name: 'Import plan', exact: true });
+  await expect(submit).toBeEnabled();
+  await scope.getByRole('button').first().click();
+  await page.getByTestId('repo-item').filter({ hasText: replacement.repository }).click();
+  await expect(page).toHaveURL(new RegExp(`/studio/${replacementId}$`));
+  await expect(scope).toContainText('exports');
+  await expect(page.getByTestId('branch-chip')).toHaveText('release');
+  await expect(page.getByRole('textbox', { name: 'Plan source text' })).toHaveValue('');
+  for (const { name } of documents) await expect(page.getByText(name, { exact: true })).toBeVisible();
+  await expect(submit).toBeEnabled();
+  expect(replacement.attachments.map(({ originalName }) => originalName)).toEqual(documents.map(({ name }) => name));
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await page.getByTestId('setup-wizard-left-pane').screenshot({
+      animations: 'disabled', path: '../.propr/previews/planner-import-repository-change.png',
+    });
+  }
+});
 
 for (const layout of [
   { name: 'phone', width: 320, height: 720, paste: false },
