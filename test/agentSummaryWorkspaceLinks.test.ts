@@ -13,6 +13,23 @@ test('links files at the immutable PR head, with optional line anchors', () => {
         `Updated [**README**](${blob}/README.md#L4), [tests](${blob}/test/example.ts#L12-L18 "Updated tests") and [LICENSE](${blob}/LICENSE).`);
 });
 
+test('preserves URL fragments and encoded hashes in workspace citations', () => {
+    const source = [
+        '[Lines](/home/node/workspace/src/main.ts#L7-L9)',
+        '[Filename](/home/node/workspace/src/main.ts%23L7-L9)',
+        '[Both](file:///home/node/workspace/src/example%23draft.ts#L7)',
+        '[Notes](/home/node/workspace/docs/Release Notes.md#L7)',
+        '[Details](</home/node/workspace/docs/notes.md#release (v2>)',
+    ].join('\n');
+    assert.equal(rewriteWorkspaceLinks(source, context), [
+        `[Lines](${blob}/src/main.ts#L7-L9)`,
+        `[Filename](${blob}/src/main.ts%23L7-L9)`,
+        `[Both](${blob}/src/example%23draft.ts#L7)`,
+        `[Notes](${blob}/docs/Release%20Notes.md#L7)`,
+        `[Details](${blob}/docs/notes.md#release%20%28v2)`,
+    ].join('\n'));
+});
+
 test('accepts raw and encoded paths and encodes each GitHub path segment once', () => {
     const source = [
         '[Setup](</home/node/workspace/docs/Getting Started (v2).md:11>)',
@@ -62,7 +79,7 @@ test('leaves web and relative links, images and literal Markdown alone', () => {
 });
 
 test('rewrites reference-style citations without changing unrelated definitions', () => {
-    const source = '[Setup][instructions] and [Website][docs].\n\n> [instructions]: /home/node/workspace/setup.md:3\n\n[docs]: https://example.com/docs';
+    const source = '[Setup][instructions] and [Website][docs].\n\n> [instructions]: /home/node/workspace/setup.md#L3\n\n[docs]: https://example.com/docs';
     assert.equal(rewriteWorkspaceLinks(source, context),
-        `[Setup](${blob}/setup.md#L3) and [Website][docs].\n\n> [instructions]: /home/node/workspace/setup.md:3\n\n[docs]: https://example.com/docs`);
+        `[Setup](${blob}/setup.md#L3) and [Website][docs].\n\n> [instructions]: /home/node/workspace/setup.md#L3\n\n[docs]: https://example.com/docs`);
 });

@@ -38,8 +38,10 @@ function normalizeAbsolutePath(path: string): string {
 function localTarget(destination: string): { path: string; fragment: string } | undefined {
     const local = destination.replace(/^file:\/\/(?=\/)/i, '');
     if (!/^(?:\/|%2f)/i.test(local) || local.startsWith('//')) return undefined;
-    const lineSuffix = /:(\d+)(?:-(\d+))?$/.exec(local);
-    const encodedPath = lineSuffix ? local.slice(0, lineSuffix.index) : local;
+    const fragmentStart = local.indexOf('#');
+    const explicitFragment = fragmentStart === -1 ? '' : local.slice(fragmentStart);
+    const lineSuffix = explicitFragment ? null : /:(\d+)(?:-(\d+))?$/.exec(local);
+    const encodedPath = local.slice(0, explicitFragment ? fragmentStart : lineSuffix?.index);
     // Decode once before checking containment and re-encoding each URL segment.
     const decodedPath = encodedPath.replace(/(?:%[0-9a-f]{2})+/gi, escapes => {
         try {
@@ -49,7 +51,9 @@ function localTarget(destination: string): { path: string; fragment: string } | 
         }
     });
     if (!decodedPath.startsWith('/') || decodedPath.startsWith('//')) return undefined;
-    const fragment = lineSuffix ? `#L${lineSuffix[1]}${lineSuffix[2] ? `-L${lineSuffix[2]}` : ''}` : '';
+    const fragment = lineSuffix
+        ? `#L${lineSuffix[1]}${lineSuffix[2] ? `-L${lineSuffix[2]}` : ''}`
+        : explicitFragment;
     return { path: normalizeAbsolutePath(decodedPath), fragment };
 }
 
@@ -87,8 +91,9 @@ export function rewriteWorkspaceLinks(
         const root = roots.find(root => target.path.startsWith(root) && target.path.length > root.length);
         if (!root || !blobBase) return codeSpan(plainLabel.trim() || destination);
         const path = target.path.slice(root.length).split('/').map(encodePathSegment).join('/');
+        const fragment = target.fragment.replace(/[&\s()\\<>]/g, character => character === '&' ? '&amp;' : encodePathSegment(character));
         const linkTitle = title ? ` "${title.replace(/[\\"]/g, '\\$&')}"` : '';
-        return `[${formatText(label)}](${blobBase}/${path}${target.fragment}${linkTitle})`;
+        return `[${formatText(label)}](${blobBase}/${path}${fragment}${linkTitle})`;
     }
 
     // Only inspect Markdown nodes. A link-shaped example in code or an image

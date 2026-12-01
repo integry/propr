@@ -111,10 +111,10 @@ test('publishes file citations at the implementation head in the summary, templa
         const octokit = pullRequestOctokit({
             '.propr/pr-template.md': '## summary\n{{summary}}\n\n## digest\n{{digest}}',
         });
-        const citation = '[implementation](/home/node/workspace/app.js:1)';
+        const citation = '[implementation](/home/node/workspace/app.js#L1)';
         const body = await publish(octokit, directory, {
             diffBase: base, issueBody: '## Acceptance criteria\n\n- Pads the value',
-        }, `Updated ${citation}.\n\nAcceptance criteria:\n- AC1: met — [worktree file](${directory}/app.js:1)\n`);
+        }, `Updated ${citation}.\n\nAcceptance criteria:\n- AC1: met — [worktree file](${directory}/app.js#L1)\n`);
         assert.ok(body.includes('Updated [implementation](https://github.com/acme/app/blob/abcdef1234567/app.js#L1).'), body);
         assert.ok(body.includes('— [worktree file](https://github.com/acme/app/blob/abcdef1234567/app.js#L1)'), body);
         assert.ok(!body.includes('/home/node/workspace'), body);

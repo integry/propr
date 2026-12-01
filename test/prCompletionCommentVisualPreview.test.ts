@@ -60,7 +60,7 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
     }];
     const summary = [
         'Implemented F2–F5 only.',
-        'Updated [example](/home/node/workspace/src/example.ts:5-8) and checked [logs](/tmp/run.log).',
+        'Updated [example](/home/node/workspace/src/example.ts#L5-L8) and checked [logs](/tmp/run.log).',
         '',
         'Validation: 61 focused tests passed.',
         'No commits or preview files created.',

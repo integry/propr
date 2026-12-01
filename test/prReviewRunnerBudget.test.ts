@@ -39,7 +39,7 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
     namedExports: {
         buildReviewCommentWithReservedRecordRanges: mock.fn(async (_assignment: unknown, _result: unknown, _url: unknown, options: Record<string, unknown>) => {
             renderCalls.push(options);
-            return { reviewCommentBody: 'Reviewed [source](/home/node/workspace/src/main.ts:7).', findingCount: 0, suggestionCount: 0 };
+            return { reviewCommentBody: 'Reviewed [source](/home/node/workspace/src/main.ts#L7).', findingCount: 0, suggestionCount: 0 };
         }),
     },
 });
