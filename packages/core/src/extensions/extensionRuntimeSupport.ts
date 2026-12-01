@@ -74,6 +74,21 @@ export interface ExtensionRuntimeDrop {
   message: string;
 }
 
+async function findUnsupportedServers(servers: readonly ExtensionLibraryServer[], support: ExtensionRuntimeSupport, allClassesSupported: boolean, classify: ServerClassifier) {
+  const unsupportedServers = new Map<string, AgentRuntimeExtensionClass | 'pypi'>();
+  for (const server of servers) {
+    if (!support.bindMounts && server.kind === 'package' && server.ecosystem === 'pypi') {
+      unsupportedServers.set(server.name, 'pypi');
+      continue;
+    }
+    if (allClassesSupported) continue;
+    const extensionClass = await classify(server);
+    // An unavailable server (a catalog entry that no longer resolves) is not a runtime gap: it fails at launch as on Docker.
+    if (extensionClass !== 'unavailable' && !support.capabilities[extensionClass]) unsupportedServers.set(server.name, extensionClass);
+  }
+  return unsupportedServers;
+}
+
 /**
  * The set without the items this runtime cannot apply. An explicitly added
  * item of such a class refuses the run with the capability error naming it;
@@ -85,17 +100,7 @@ export async function applyRuntimeSupport(set: ResolvedExtensionSet, request: Ag
   const allClassesSupported = EXTENSION_CLASSES.every(extensionClass => capabilities[extensionClass]);
   if (support.bindMounts && allClassesSupported) return { set };
   const runtime = { kind, capabilities: { extensions: capabilities } };
-  const unsupportedServers = new Map<string, AgentRuntimeExtensionClass | 'pypi'>();
-  for (const server of set.servers) {
-    if (!support.bindMounts && server.kind === 'package' && server.ecosystem === 'pypi') {
-      unsupportedServers.set(server.name, 'pypi');
-      continue;
-    }
-    if (allClassesSupported) continue;
-    const extensionClass = await classify(server);
-    // An unavailable server (a catalog entry that no longer resolves) is not a runtime gap: it fails at launch as on Docker.
-    if (extensionClass !== 'unavailable' && !capabilities[extensionClass]) unsupportedServers.set(server.name, extensionClass);
-  }
+  const unsupportedServers = await findUnsupportedServers(set.servers, support, allClassesSupported, classify);
   const unsupportedSkills = capabilities.skills ? [] : set.skills;
   // Explicit items keep their strict behaviour: refused, never silently dropped.
   for (const extensionClass of ['remoteMcp', 'packageMcp', 'catalogMcp'] as const) {
