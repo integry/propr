@@ -418,6 +418,22 @@ test('an aliased PyPI project checks, saves and launches its default console scr
   for (const label of ['disable-mcps', 'disable-extensions']) {
     assert.deepEqual((await run(issueTask([label], true))).event.labelOptOut.removed.servers, ['local-tools']);
   }
+  for (const [runtime, label] of [['sprites', 'Sprites'], ['fly-machines', 'Fly Machines']] as const) {
+    const config = { ...claude, runtime };
+    const auto = await run(issueTask([], true), config);
+    assert.deepEqual(auto.event.skipped, [{ kind: 'server', source: 'auto', name: 'local-tools', reason: 'agent_runtime_unsupported' }]);
+    assert.deepEqual(auto.event.runtimeUnsupported.servers, ['local-tools']);
+    const message = new RegExp(`Agent runtime "${label}" cannot run PyPI MCP servers.*"local-tools".*Docker with bind mounts`);
+    assert.match(auto.event.runtimeUnsupported.message, message);
+    await assert.rejects(run({ ...issueTask([], true), servers: ['local-tools'] }, config), message);
+  }
+  const taskContext = { repository: 'team/repo', agentAlias: claude.alias, runtime: claude.type };
+  assert.deepEqual((await store.taskPreview({ ...taskContext, executionRuntime: 'docker' })).servers, [{ name: 'local-tools', capability: 'write' }]);
+  for (const executionRuntime of ['sprites', 'fly-machines']) {
+    const preview = await store.taskPreview({ ...taskContext, executionRuntime });
+    assert.deepEqual(preview.servers, []);
+    assert.deepEqual(preview.runtimeHints, { runtime: executionRuntime, droppedExtensions: ['local-tools'], droppedPypi: ['local-tools'] });
+  }
   await assert.rejects(fs.stat(cache.roots().local), { code: 'ENOENT' });
   const first = await run(issueTask([], true));
   assert.deepEqual(first.event.packages, [{ name: 'local-tools', ecosystem: 'pypi', package: spelling, version: pkg.version }]);

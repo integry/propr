@@ -1507,6 +1507,7 @@ export interface TaskSubmissionExtensions {
     restrictedNetwork?: "refused" | "dns-allowlist";
     droppedExtensions?: string[];
     droppedCatalogStdio?: string[];
+    droppedPypi?: string[];
   };
   /** Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent. */
   unsupported?: {

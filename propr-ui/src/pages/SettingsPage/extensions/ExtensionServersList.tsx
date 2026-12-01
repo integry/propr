@@ -7,7 +7,7 @@ import { ExtensionServerForm } from './ExtensionServerForm';
 import { ExtensionOAuthConnection } from './ExtensionOAuthConnection';
 import { itemNotes } from './extensionNotes';
 import { withServer } from './libraryEdits';
-import { serverKindLabel } from './packageServerUi';
+import { PYPI_RUNTIME_NOTE, serverKindLabel } from './packageServerUi';
 import { RUN_LIMITS, buttonClass, ownEntry, runLimitExcess, serverRef } from './extensionUi';
 import type { ExtensionLibraryState } from './useExtensionLibrary';
 
@@ -17,8 +17,9 @@ export function ExtensionServersList({ state }: { state: ExtensionLibraryState }
   const [editing, setEditing] = useState<{ opened?: ExtensionLibraryServer } | null>(null);
   const runtimeData = useAgentExecutionCapabilities();
   const library = state.library!;
-  const catalogStdioUnsupported = runtimeData?.runtimes.filter(runtime =>
-    runtimeData.activeRuntimes.includes(runtime.runtime) && !runtime.extensions.catalogMcp).map(runtime => runtime.runtime) ?? [];
+  const activeRuntimes = runtimeData?.runtimes.filter(runtime => runtimeData.activeRuntimes.includes(runtime.runtime)) ?? [];
+  const catalogStdioUnsupported = activeRuntimes.filter(runtime => !runtime.extensions.catalogMcp).map(runtime => runtime.runtime);
+  const pypiUnavailable = activeRuntimes.some(runtime => !runtime.bindMounts);
   const servers = library.servers;
   const full = servers.length >= EXTENSION_LIBRARY_LIMITS.servers;
   const excess = runLimitExcess(servers, state.choices, RUN_LIMITS.servers);
@@ -41,13 +42,14 @@ export function ExtensionServersList({ state }: { state: ExtensionLibraryState }
         </p>
       )}
       {editing && editing.opened === undefined && (
-        <ExtensionServerForm servers={servers} catalog={state.catalog} secrets={library.secrets} acknowledgements={library.acknowledgements} choices={state.choices} redirectUri={state.oauth.redirectUri} onSave={save} onCancel={() => setEditing(null)} />
+        <ExtensionServerForm servers={servers} catalog={state.catalog} secrets={library.secrets} acknowledgements={library.acknowledgements} choices={state.choices} redirectUri={state.oauth.redirectUri} showPypiRuntimeNote={pypiUnavailable} onSave={save} onCancel={() => setEditing(null)} />
       )}
       {servers.length === 0 && !editing && <p className="text-sm text-slate-500">No MCP servers yet.</p>}
       <ul className="space-y-2">
         {servers.map(server => (editing?.opened?.name === server.name ? (
           <li key={server.name}>
-            <ExtensionServerForm initial={editing.opened} servers={servers} catalog={state.catalog} secrets={library.secrets} acknowledgements={library.acknowledgements} choices={state.choices} redirectUri={state.oauth.redirectUri} onSave={save} onCancel={() => setEditing(null)} />
+            <ExtensionServerForm initial={editing.opened} servers={servers} catalog={state.catalog} secrets={library.secrets} acknowledgements={library.acknowledgements} choices={state.choices} redirectUri={state.oauth.redirectUri}
+              showPypiRuntimeNote={pypiUnavailable && editing.opened.kind === 'package' && editing.opened.ecosystem === 'pypi'} onSave={save} onCancel={() => setEditing(null)} />
           </li>
         ) : (
           <ExtensionItemRow key={server.name} testId="extension-server" name={server.name}
@@ -60,6 +62,8 @@ export function ExtensionServersList({ state }: { state: ExtensionLibraryState }
             {server.kind === 'catalog' && catalogStdioUnsupported.length > 0 && state.catalog.some(entry =>
               entry.id === server.catalogId && entry.digest === server.digest && entry.transport === 'stdio') &&
               <RuntimeCapabilityNote>Unavailable on {runtimeNames(catalogStdioUnsupported)}. Preinstalled stdio servers need Docker.</RuntimeCapabilityNote>}
+            {pypiUnavailable && server.kind === 'package' && server.ecosystem === 'pypi' &&
+              <RuntimeCapabilityNote>{PYPI_RUNTIME_NOTE}</RuntimeCapabilityNote>}
             {server.kind === 'https' && server.authentication === 'oauth' && (
               <ExtensionOAuthConnection name={server.name} status={ownEntry(state.oauth.connections, server.name)} redirectUri={state.oauth.redirectUri}
                 busy={state.isOAuthBusy(server.name) || editing !== null}

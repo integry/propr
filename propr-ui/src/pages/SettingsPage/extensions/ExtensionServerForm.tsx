@@ -1,8 +1,9 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import type { ExtensionCatalogEntry, ExtensionLibraryServer, ExtensionSecretAcknowledgement, ExtensionSecretStatus } from '@propr/shared';
+import { RuntimeCapabilityNote } from '../../../components/AgentExecutionRuntime';
 import { ExtensionItemLimits } from './ExtensionItemLimits';
 import { PackageServerFields } from './ExtensionPackageFields';
-import { PACKAGE_TYPE, PYPI_PACKAGE_TYPE, acknowledgedNames, acknowledgementCovers, acknowledgementScope, packageProblem, packageSecretsDropped, serverTypeValue, writeOnlyValues } from './packageServerUi';
+import { PACKAGE_TYPE, PYPI_PACKAGE_TYPE, PYPI_RUNTIME_NOTE, acknowledgedNames, acknowledgementCovers, acknowledgementScope, packageProblem, packageSecretsDropped, serverTypeValue, writeOnlyValues } from './packageServerUi';
 import { CatalogServerDetails, ServerAccessFields, ServerEndpointField, ServerNameField, ServerToolsField } from './ExtensionServerFields';
 import { buttonClass, inputClass, labelClass, ownEntry, primaryButtonClass, type ExtensionChoices } from './extensionUi';
 import { serverDraftDirty, useServerFieldChecks } from './extensionValidation';
@@ -32,13 +33,13 @@ const credentialDropped = (saved: ExtensionLibraryServer | undefined, draft: Ext
   && (draft.name !== saved.name || draft.url !== saved.url || draft.authentication !== saved.authentication || draft.clientId !== saved.clientId);
 
 /** The kind of a new server: an HTTPS endpoint, a local package or a preinstalled catalog entry. Its name and limits carry over. */
-function ServerTypeSelect({ draft, servers, catalog, onSelect }: {
-  draft: ExtensionLibraryServer; servers: ExtensionLibraryServer[]; catalog: ExtensionCatalogEntry[]; onSelect: (server: ExtensionLibraryServer) => void;
+function ServerTypeSelect({ draft, servers, catalog, describedBy, onSelect }: {
+  draft: ExtensionLibraryServer; servers: ExtensionLibraryServer[]; catalog: ExtensionCatalogEntry[]; describedBy?: string; onSelect: (server: ExtensionLibraryServer) => void;
 }) {
   return (
     <label className={labelClass}>
       Server type
-      <select className={inputClass} value={serverTypeValue(draft)} onChange={event => {
+      <select className={inputClass} value={serverTypeValue(draft)} aria-describedby={describedBy} onChange={event => {
         const type = event.target.value;
         const entry = catalog.find(item => item.id === type);
         onSelect(entry ? fromCatalog(entry, draft)
@@ -70,7 +71,7 @@ function useScopedAcknowledgement(initial: ExtensionLibraryServer | undefined, s
  * its tools, capability, write-only Bearer token and limits. Saving writes the
  * library at once; the enabled state is changed only from the list.
  */
-export function ExtensionServerForm({ initial, servers, catalog, secrets, acknowledgements, choices, redirectUri = null, onSave, onCancel }: {
+export function ExtensionServerForm({ initial, servers, catalog, secrets, acknowledgements, choices, redirectUri = null, showPypiRuntimeNote, onSave, onCancel }: {
   /** The saved server being edited; absent for a new one. */
   initial?: ExtensionLibraryServer;
   servers: ExtensionLibraryServer[];
@@ -81,11 +82,14 @@ export function ExtensionServerForm({ initial, servers, catalog, secrets, acknow
   choices: ExtensionChoices;
   /** The OAuth redirect URI of this instance; null without a public base URL. */
   redirectUri?: string | null;
+  showPypiRuntimeNote?: boolean;
   /** `secrets` are write-only values by replacement key; `acknowledged` names the server when its secret variables were acknowledged. */
   onSave: (server: ExtensionLibraryServer, secrets: Record<string, string>, acknowledged: string[]) => Promise<void>;
   onCancel: () => void;
 }) {
   const titleId = useId();
+  const runtimeNoteId = useId();
+  const pypiNoteId = showPypiRuntimeNote ? runtimeNoteId : undefined;
   const formRef = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState<ExtensionLibraryServer>(() => (initial ? { ...initial } : newHttpsServer(servers)));
   const [opened] = useState(() => JSON.stringify(draft));
@@ -133,9 +137,12 @@ export function ExtensionServerForm({ initial, servers, catalog, secrets, acknow
       <PendingEntryProvider value={entries.report}>
         <fieldset disabled={saving} className="min-w-0 space-y-4">
           {!initial && (
-            <ServerTypeSelect draft={draft} servers={servers} catalog={catalog} onSelect={next => {
+            <ServerTypeSelect draft={draft} servers={servers} catalog={catalog} describedBy={pypiNoteId} onSelect={next => {
               setToken(''); setSecretValues({}); setAcknowledged(false); setDraft(next);
             }} />
+          )}
+          {pypiNoteId && (
+            <div id={pypiNoteId}><RuntimeCapabilityNote>{PYPI_RUNTIME_NOTE}</RuntimeCapabilityNote></div>
           )}
           <div className="grid gap-3 sm:grid-cols-2">
             <ServerNameField name={draft.name} problem={shownProblem('name')} onBlur={() => touch('name')} onChange={name => change({ name })} />
