@@ -85,7 +85,12 @@ test('device sign-in returns only a validated same-origin target and consumes it
       }
       const redirect = await browser.request(startPath(target), { redirect: 'manual' });
       assert.equal(redirect.status, 302);
-      assert.equal(redirect.headers.get('location'), `${harness.origin}/login`);
+      const location = redirect.headers.get('location');
+      assert.ok(location);
+      const login = new URL(location);
+      assert.equal(login.origin, harness.origin);
+      assert.equal(login.pathname, '/login');
+      assert.equal(login.searchParams.get('redirect_to'), expected ?? null);
       await redirect.text();
       assert.deepEqual(await complete(browser), expected ? { status: 'complete', redirectTo: expected } : { status: 'complete' });
       if (expected) assert.deepEqual(await complete(browser), { status: 'complete' });
