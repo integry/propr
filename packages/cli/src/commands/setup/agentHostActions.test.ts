@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -131,6 +133,54 @@ test("setup agent validation treats a pulled digest-pinned preview agent image a
   assert.match(row.detail ?? "", /HOST_CLAUDE_DIR is not set/);
 });
 
+
+test("setup Pi validation checks a configured agent through the stack's health check, with its tasks' credentials", async (t) => {
+  const emptyPath = mkdtempSync(join(tmpdir(), "propr-agent-host-actions-path-"));
+  const home = mkdtempSync(join(tmpdir(), "propr-agent-host-actions-home-"));
+  const originalPath = process.env.PATH;
+  const originalHome = process.env.HOME;
+  process.env.PATH = emptyPath;
+  process.env.HOME = home;
+  const requests: string[] = [];
+  // The stack API: one OpenRouter Pi agent whose key is in its Settings env vars (redacted here).
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/config/agents") {
+      res.end(JSON.stringify({ agents: [{
+        id: "agent-or", type: "pi", alias: "pi-or", enabled: true, dockerImage: PINNED, configPath: "~/.propr/agent-credentials/agent-or/.pi/agent",
+        supportedModels: ["pi-openrouter/qwen/qwen3-coder"], defaultModel: "pi-openrouter/qwen/qwen3-coder", envVars: { OPENROUTER_API_KEY: "[REDACTED]" },
+      }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url?.startsWith("/api/agents/agent-or/health")) {
+      res.end(JSON.stringify({ agentId: "agent-or", status: "ready", credentials: { status: "ready", provider: "openrouter" } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.close();
+    process.env.PATH = originalPath;
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    rmSync(emptyPath, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { orch, calls } = fakeDocker(true);
+  const cfg = { images: { agent: PINNED }, apiPort: (server.address() as AddressInfo).port } as unknown as OrchestratorConfig;
+  const actions = createDefaultAgentSetupActions(undefined, { loadHostConfig: async () => ({ orch, cfg }) });
+
+  const [row] = await actions.validateAgents("/stack", ["pi"]);
+
+  assert.equal(row.type, "pi");
+  assert.equal(row.status, "ok", row.detail);
+  assert.equal(row.detail, "openrouter credentials ready");
+  assert.ok(requests.some((request) => /^POST \/api\/agents\/agent-or\/health\?fresh=true$/.test(request)), requests.join(", "));
+  assert.ok(!calls.some((args) => args.includes("auth")), "no local image check without the agent's API key");
+});
 
 test("Darwin agent login rejects unqualified ARM64 source images before handoff", async t => {
   const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;

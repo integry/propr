@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { Command } from "commander";
 import { ApiClient } from "../api/client.js";
 import { InvalidApiResponseError, INVALID_API_RESPONSE_MESSAGE } from "../api/errors.js";
@@ -81,30 +82,39 @@ function stubClient(): ApiClient {
 
 // 1. events wait --follow --timeout 0
 
-test("events wait --follow --timeout 0 against an immediate stub starts waits at least one second apart", async () => {
+test("events wait --follow --timeout 0 against an immediate stub starts waits at least one second apart", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
   const starts: number[] = [];
   globalThis.fetch = (async () => {
     starts.push(Date.now());
+    // Let the test regain control if the follow loop loses its pause.
+    if (starts.length === 3) process.emit("SIGINT");
     return json({ events: [], cursor: "rec1.c", truncated: false, outcome: "timeout", waitedMs: 0, timeoutSeconds: 0 });
   }) as typeof fetch;
   console.log = () => {};
   console.error = () => {};
-  const stop = setTimeout(() => process.emit("SIGINT"), 2_500);
+  const command = runEventsCommand(
+    { project: "a/b", follow: true, timeout: "0", afterCursor: "rec1.start" },
+    true,
+    { client: stubClient(), configManager: {} as ConfigManager },
+  );
+  let exitCode: number;
   try {
-    const code = await runEventsCommand(
-      { project: "a/b", follow: true, timeout: "0", afterCursor: "rec1.start" },
-      true,
-      { client: stubClient(), configManager: {} as ConfigManager },
-    );
-    assert.equal(code, 130);
+    await setImmediate();
+    assert.deepEqual(starts, [0]);
+
+    t.mock.timers.tick(999);
+    await setImmediate();
+    assert.deepEqual(starts, [0]);
+
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.deepEqual(starts, [0, 1000]);
   } finally {
-    clearTimeout(stop);
+    process.emit("SIGINT");
+    exitCode = await command;
   }
-  // Without the pause this loop sent >1000 requests in this window.
-  assert.ok(starts.length >= 2 && starts.length <= 3, `expected 2-3 waits in 2.5 s, got ${starts.length}`);
-  for (let i = 1; i < starts.length; i++) {
-    assert.ok(starts[i] - starts[i - 1] >= 990, `waits ${i - 1} and ${i} were ${starts[i] - starts[i - 1]} ms apart`);
-  }
+  assert.equal(exitCode, 130);
 });
 
 // 2. task get <unknown>
@@ -376,4 +386,86 @@ test("login verifies the token against the configured remote and says when it co
   assert.equal(seen.length, requestsBefore, "no request without a remote");
   assert.match(noRemote.lines[0], /not verified because no remote is configured/);
   assert.equal((await verifyTokenWithRemote(loginConfig(undefined), "t")).status, "no_remote");
+});
+
+test("plan import uploads the source and waits for Review with the selected branch and model", async t => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const directory = await mkdtemp(join(tmpdir(), "propr-cli-plan-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "epic.md");
+  const source = "# Export\n\n1. Add command\n2. Write docs (after #1)\n";
+  await writeFile(file, source);
+  const review = { draft_id: "new-plan", status: "review", plan_json: [
+    { id: "command", title: "Add command", dependsOn: [] },
+    { id: "docs", title: "Write docs", dependsOn: ["command"] },
+  ] };
+
+  const result = await run(createPlanCommand(), [
+    "import", "--file", file, "-p", "a/b", "-b", "release", "-m", "codex:gpt-5.3-codex", "--wait", "--json",
+  ], async (url, init) => {
+    switch (url.pathname) {
+      case "/api/planner/drafts":
+        assert.equal(init?.method, "POST");
+        assert.deepEqual(JSON.parse(String(init.body)), { repository: "a/b", prompt: "", mode: "import" });
+        return json({ draft_id: "new-plan", status: "draft" }, 201);
+      case "/api/planner/drafts/new-plan/attachments": {
+        assert.equal(init?.method, "POST");
+        assert.ok(init.body instanceof FormData);
+        assert.equal(new Headers(init.headers).has("Content-Type"), false);
+        const upload = init.body.get("file");
+        assert.ok(upload instanceof File);
+        assert.equal(upload.name, "epic.md");
+        assert.equal(upload.type, "text/markdown");
+        assert.equal(await upload.text(), source);
+        return json({ id: "upload" });
+      }
+      case "/api/planner/generate":
+        assert.equal(init?.method, "POST");
+        assert.deepEqual(JSON.parse(String(init.body)), { draftId: "new-plan", baseBranch: "release", generationModel: "codex:gpt-5.3-codex" });
+        return json({ success: true }, 202);
+      case "/api/planner/drafts/new-plan":
+        assert.equal(init?.method, "GET");
+        return json(review);
+      default:
+        assert.fail(`Unexpected request ${url.pathname}`);
+    }
+  });
+
+  assert.deepEqual(result.requests.map(url => url.pathname), [
+    "/api/planner/drafts", "/api/planner/drafts/new-plan/attachments", "/api/planner/generate", "/api/planner/drafts/new-plan",
+  ]);
+  assert.equal(result.exitCode, undefined);
+  assert.deepEqual(result.stderr, []);
+  assert.deepEqual(JSON.parse(result.stdout.join("\n")), review);
+});
+
+test("plan import --stdin preserves pasted text and reports when there are no work items", async t => {
+  const { Readable } = await import("node:stream");
+  const source = "    Some notes about the project.\n";
+  t.mock.getter(process, "stdin", () => Readable.from([source]) as typeof process.stdin);
+  const result = await run(createPlanCommand(), ["import", "--stdin", "-p", "a/b", "--wait"], (url, init) => {
+    if (url.pathname === "/api/planner/drafts") {
+      assert.deepEqual(JSON.parse(String(init?.body)), { repository: "a/b", prompt: source, mode: "import" });
+      return json({ draft_id: "new-plan", status: "draft" }, 201);
+    }
+    if (url.pathname === "/api/planner/generate") return json({ success: true }, 202);
+    assert.equal(url.pathname, "/api/planner/drafts/new-plan");
+    return json({ draft_id: "new-plan", status: "failed", generation_trace: { error: "No recognizable work items were found." } });
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr.join("\n"), /No recognizable work items were found/);
+});
+
+test("plan import requires exactly one source before contacting the Planner API", async () => {
+  for (const flags of [[], ["--file", "epic.md", "--stdin"]]) {
+    const result = await run(createPlanCommand(), ["import", "-p", "a/b", ...flags], () => {
+      assert.fail("Invalid import options contacted the API");
+    });
+    assert.equal(result.exitCode, 1);
+    assert.match(result.stderr.join("\n"), /exactly one of --file or --stdin/);
+    assert.deepEqual(result.requests, []);
+  }
 });

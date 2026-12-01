@@ -31,6 +31,7 @@ import {
 const PYPI_AGENT_TYPES = new Set<AgentType>(['vibe']);
 const INSTALLER_AGENT_TYPES = new Set<AgentType>(['antigravity']);
 
+/** One CLI version per CLI bundled in the unified agent image. */
 export type AgentCliVersionMatrix = Record<AgentType, string>;
 
 export function getDefaultAgentCliVersionMatrix(): AgentCliVersionMatrix {
@@ -145,7 +146,7 @@ export function getDockerTagComponent(value: string): string {
 /**
  * Resolves a version specification to an actual semver version.
  *
- * @param agentType - The agent type (claude, codex, antigravity, vibe)
+ * @param agentType - The bundled CLI (claude, codex, antigravity, opencode, vibe, pi)
  * @param versionType - How the version is specified
  * @param versionSpec - The version specification (tag name, version number, or custom input)
  * @returns The resolved semver version
@@ -201,7 +202,10 @@ export async function resolveVersion(
             if (!versionSpec) {
                 throw new Error('Version spec required');
             }
-            // For specific/custom, try to resolve (validates it exists)
+            // OpenCode publishes its series 1 releases under the original npm name.
+            if (agentType === 'opencode' && versionSpec.startsWith('1.')) {
+                return resolveVersionSpec('opencode-ai', versionSpec);
+            }
             return resolveVersionSpec(packageName, versionSpec);
 
         default:

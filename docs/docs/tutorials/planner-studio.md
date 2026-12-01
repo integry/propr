@@ -41,6 +41,15 @@ When the inputs look right, generate the plan. You can abort generation while it
 
 {/* SCREENSHOT PLACEHOLDER (P1 — interim: the site's ui-planner.png until a fresh capture): Capture the Define & Context step with a filled prompt, an attached screenshot, the granularity selector on Balanced, the context level selector, and the cost preview visible. Use a real repository with Smart File Selection enabled. */}
 
+### Import a plan you already wrote
+
+1. Open a new draft and select **Import existing plan**.
+2. Select the repository and its base branch, then choose the planning model.
+3. Paste your plan and/or choose **Attach files** to upload a text document such as `epic.md`.
+4. Select **Import plan**. The model uses the source to create one item per recognizable work item, in the original order. Explicit dependencies such as “after #2” are carried into the plan.
+
+Import skips repository context and takes you directly to **Review Plan**. From there, use the same refinement, history, publishing, and execution controls as for any draft. If the source has no recognizable work items, add or label the items and retry.
+
 ## Step 2: Review Plan
 
 Review the generated plan like a proposal:
@@ -77,6 +86,7 @@ The same flow is available from the `propr` CLI:
 
 ```bash
 propr plan create "<request>"
+propr plan import --file epic.md --wait
 propr plan generate <plan-id>
 propr plan finalize <plan-id>
 propr plan abort <plan-id>

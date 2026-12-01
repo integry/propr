@@ -1,4 +1,5 @@
 import { isOpenCodeJsonlEvent, parseAntigravityJsonl } from '@propr/core';
+import { isPiJsonLine, isPiRecord } from '../services/redisOutputParserPi.js';
 
 interface StoredExecutionOutputLine {
   type?: string;
@@ -21,7 +22,7 @@ interface StoredExecutionOutputLine {
   source?: string;
 }
 
-export type StoredOutputFormat = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'unknown';
+export type StoredOutputFormat = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'unknown';
 
 const CODEX_STORED_OUTPUT_TYPES = new Set([
   'message',
@@ -40,6 +41,8 @@ const ANTIGRAVITY_TRANSCRIPT_SOURCES = new Set(['MODEL', 'USER_EXPLICIT', 'SYSTE
 
 export function detectStoredOutputFormat(output: string): StoredOutputFormat {
   if (hasValidatedAntigravityStreamEnvelope(output)) return 'antigravity';
+  // Pi JSONL keys on `type` alone; its assistant messages would otherwise read as OpenCode.
+  if (output.split('\n').some(isPiJsonLine)) return 'pi';
 
   const wholeDocumentFormat = detectWholeDocumentStoredOutputFormat(output.trim());
   if (wholeDocumentFormat !== 'unknown') return wholeDocumentFormat;
@@ -110,6 +113,9 @@ function parseStoredOutputLine(line: string): StoredExecutionOutputLine | null {
 }
 
 function getImmediateStoredOutputFormat(parsed: StoredExecutionOutputLine): StoredOutputFormat | null {
+  // The live parser's discriminator: a record missing what Pi always writes (a
+  // tool record's toolCallId, a message record's message) is not Pi's.
+  if (isPiRecord(parsed)) return 'pi';
   if (isClaudeStoredOutputLine(parsed)) return 'claude';
   return isStrongOpenCodeStoredOutputLine(parsed) && !isCodexStoredOutputLine(parsed) ? 'opencode' : null;
 }

@@ -127,3 +127,37 @@ test('dynamic label builder clamps degenerate long aliases to GitHub limit', asy
   );
   assert.ok(label.length <= 50, `Label should fit in 50 chars, got ${label.length}`);
 });
+
+test('discovered Pi model labels resolve to the Pi agent, hashed when over 50 characters', async () => {
+  const registry = AgentRegistry.getInstance();
+  const luna = 'pi-openai-codex/gpt-6-luna';
+  const longOpenRouter = 'pi-openrouter/some-vendor/an-extremely-long-model-name-for-hashing-v2';
+  const agents = [
+    { config: { id: 'claude-agent-1', type: 'claude' as const, alias: 'claude', enabled: true, supportedModels: ['claude-sonnet-4-6'], defaultModel: 'claude-sonnet-4-6' } },
+    { config: { id: 'pi-agent-1', type: 'pi' as const, alias: 'pi', enabled: true, supportedModels: ['pi-openai-codex/gpt-6.2-astra', luna, longOpenRouter], defaultModel: 'pi-openai-codex/gpt-6.2-astra' } },
+  ];
+  const original = {
+    getAllAgents: registry.getAllAgents.bind(registry),
+    getDefaultAgent: registry.getDefaultAgent.bind(registry),
+    ensureInitialized: registry.ensureInitialized.bind(registry),
+    getAgentByAlias: registry.getAgentByAlias.bind(registry),
+  };
+  registry.getAllAgents = () => agents as any;
+  registry.getDefaultAgent = () => agents[0] as any;
+  registry.ensureInitialized = async () => {};
+  registry.getAgentByAlias = (alias: string) => agents.find(agent => agent.config.alias === alias) as any;
+  try {
+    const lunaLabel = buildDynamicLlmLabel('pi', luna);
+    assert.equal(lunaLabel, 'llm-pi~pi-openai-codex/gpt-6-luna');
+    assert.deepEqual(await resolveLlmLabel(lunaLabel.replace(/^llm-/, '')), { agentAlias: 'pi', model: luna });
+
+    const longLabel = buildDynamicLlmLabel('pi', longOpenRouter);
+    assert.ok(longLabel.length <= 50, `got ${longLabel.length}`);
+    assert.notEqual(longLabel, `llm-pi~${longOpenRouter}`, 'the long label is hashed');
+    const resolved = await resolveLlmLabel(longLabel.replace(/^llm-/, ''));
+    assert.equal(resolved.agentAlias, 'pi');
+    assert.equal(resolved.model, longOpenRouter);
+  } finally {
+    Object.assign(registry, original);
+  }
+});

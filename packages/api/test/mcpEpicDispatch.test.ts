@@ -458,6 +458,22 @@ async function startFromUI(issueNumber: number, autoMerge = false, useEpic = tru
   return { status, body };
 }
 
+test('issue implementation waits for plan publication even when the issues are already visible', async () => {
+  await database('task_drafts').where({ draft_id: planId }).update({
+    status: 'executing', context_config: JSON.stringify({ useEpic: true }),
+  });
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+
+  assert.equal((await startFromUI(10, true)).status, 409);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+  assert.deepEqual(labelCalls, []);
+
+  await database('task_drafts').where({ draft_id: planId }).update({ status: 'executed' });
+  assert.equal((await startFromUI(10, true)).status, 200);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.ready, true);
+  assert.deepEqual(dispatches, [10]);
+});
+
 test('UI initiated epic runs every remaining issue through the queue and finalizes once', async () => {
   epicPR = { number: 999, labels: [] };
   await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ useEpic: true }) });
@@ -478,6 +494,46 @@ test('UI initiated epic runs every remaining issue through the queue and finaliz
   issueLabels.set(999, ['AI-done']);
   await core.reconcileEpicExecutionQueues();
   assert.equal(labelCalls.filter(call => call.number === 999).length, 1);
+});
+
+test('a sparse imported plan publishes and executes as an epic', async () => {
+  const plan = [
+    { id: 'first', title: 'Add export command', body: '', implementation: '', dependsOn: [] },
+    { id: 'second', title: 'Document export command', body: 'After #1', implementation: '', dependsOn: ['first'] },
+  ];
+  await database('plan_issues').where({ draft_id: planId }).delete();
+  await database('task_drafts').where({ draft_id: planId }).update({
+    status: 'review', plan_json: JSON.stringify(plan), context_config: JSON.stringify({ mode: 'import', baseBranch: 'main' }),
+  });
+  const revision = (await database('task_drafts').where({ draft_id: planId }).first()).mcp_revision;
+  const publish = tools.find(tool => tool.name === 'publish_plan')!;
+  const titles: string[] = [];
+  const publisher = { ...principal, github: {
+    request: async (route: string, input: { title: string; body: string }) => {
+      if (route.endsWith('/dependencies/blocked_by')) return { data: [] };
+      assert.equal(route, 'POST /repos/{owner}/{repo}/issues');
+      assert.doesNotMatch(input.body, /## Implementation|Acceptance Criteria/);
+      const number = 10 * titles.push(input.title);
+      return { data: { number, id: number * 100, html_url: `https://github.com/acme/repo/issues/${number}`, title: input.title } };
+    },
+  } };
+  await publish.run({ principal: publisher, operationId: 'publish-import', args: publish.schema.parse({
+    repository, planId, expectedRevision: revision, idempotencyKey: 'publish-import',
+  }) } as never);
+  assert.deepEqual(titles, plan.map(item => item.title));
+  const published = await database('task_drafts').where({ draft_id: planId }).first();
+  assert.equal(published.status, 'executed');
+  assert.equal(JSON.parse(published.context_config).mode, 'import');
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+
+  epicPR = { number: 999, labels: [] };
+  assert.equal((await startFromUI(10, true)).status, 200);
+  assert.deepEqual((await core.getEpicExecutionQueue(planId))?.issues, [10, 20]);
+  for (const number of [10, 20]) {
+    await completePlanIssue(number);
+    await core.startEpicQueueHead(planId);
+  }
+  assert.equal((await core.getEpicExecutionQueue(planId))?.status, 'completed');
 });
 
 test('a completed MCP subset stays idle until the UI queues and completes the remainder', async () => {
@@ -1201,4 +1257,37 @@ test('a dispatch failure of a queued issue raises one deduplicated plan notifica
   const recipients = await database('notification_user_states').where({ event_id: cards[0].event_id }).pluck('user_id');
   assert.deepEqual(recipients, ['user'], 'the plan owner');
   assert.equal((await core.listEpicQueueBlockedEvents(planId)).events.length, 1);
+});
+
+for (const epicExecution of ['sequential', 'graph'] as const) {
+  test(`implement_plan for a new issue while the plan's epic queue is active is refused with 409, not a 500 (${epicExecution})`, async () => {
+    const { classifyError } = await import('../mcp/errorEnvelope.js');
+    await run({ issues: [10, 30] });
+    const queue = await core.getEpicExecutionQueue(planId);
+    assert.equal(queue?.status, 'active');
+    let refusal: unknown;
+    await run({ issues: [40], idempotencyKey: 'epic-request-2', epicExecution }).catch(error => { refusal = error; });
+    assert.ok(refusal instanceof McpError, 'an explicit refusal, not an internal error');
+    assert.equal(refusal.code, 'EPIC_EXECUTION_ACTIVE');
+    assert.equal(refusal.status, 409);
+    assert.equal(refusal.message, 'This plan\'s epic execution is still running issues #10, #30; retry when it finishes.');
+    assert.deepEqual(refusal.details, { executionId: queue?.executionId, issues: [10, 30] });
+    // A mutation's error envelope: the caller gets the refusal itself, not OUTCOME_UNKNOWN.
+    const envelope = classifyError(refusal, { sideEffectsPossible: true });
+    assert.deepEqual([envelope.code, envelope.status, envelope.retryable], ['EPIC_EXECUTION_ACTIVE', 409, true]);
+    // Refused before any claim, label or dispatch for the new issue.
+    assert.deepEqual(dispatches, [10]);
+    assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planId}:40` }).first(), undefined);
+    assert.equal((await core.getEpicExecutionQueue(planId))?.executionId, queue?.executionId);
+    assert.equal((await database('plan_issues').where({ draft_id: planId, issue_number: 40 }).first()).status, 'pending');
+  });
+}
+
+test('implement_plan for a new issue is accepted once the plan\'s epic queue has finished', async () => {
+  await run({ issues: [10] });
+  await completePlanIssue(10);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.status, 'completed');
+  const result = await run({ issues: [40], idempotencyKey: 'epic-request-2' });
+  assert.equal(result.status, 202);
+  assert.deepEqual(dispatches, [10, 40]);
 });

@@ -273,6 +273,7 @@ async function recordGoalMetrics(goal: GoalRow, job: GoalJobData, result: AgentE
         executionId: result.executionId, success: result.success, sessionId: result.sessionId, conversationId: result.conversationId,
         executionTime: result.executionTimeMs, model: result.modelUsed,
         conversationLog: result.conversationLog, tokenUsage: result.tokenUsage, error: result.error,
+        ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
     }, { number: 0, repoOwner, repoName }, {
         jobType: 'issue', correlationId: goal.goal_id, taskId: goal.current_task_id, reasoningLevel: result.reasoningLevel,
     });
@@ -459,6 +460,7 @@ async function runPreparedGoal(data: GoalJobData, prepared: PreparedGoalAttempt)
             taskId: goal.current_task_id,
             executionMode: 'goal',
             nativeGoalObjective: goal.initial_prompt,
+            goalId: goal.goal_id,
             resumeSessionId: goal.session_id ?? undefined,
             resumeConversationId: goal.conversation_id ?? undefined,
             initialControlInputId: liveControl ? pendingInput?.input_id : undefined,

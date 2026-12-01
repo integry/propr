@@ -237,6 +237,28 @@ export interface CostRow {
   cost_usd: number | null;
 }
 
+export interface CreatePlannerDraftRequest {
+  /** Target repository in owner/repo format. */
+  repository: string;
+  /** Request for generation or pasted source text for an import. Omit for an attachment-only import. */
+  prompt?: string;
+  /** Defaults to generate. Import converts the source without reading repository code. */
+  mode?: "generate" | "import";
+  /** To-do IDs to link to the draft. */
+  todoIds?: string[];
+}
+
+export interface CreatedPlannerDraft {
+  draft_id: string;
+  repository: string;
+  initial_prompt: string | null;
+  name: string;
+  status: "draft";
+  /** Serialized draft configuration, including mode when specified. */
+  context_config: string | null;
+  [key: string]: unknown;
+}
+
 export interface DemoModeStatus {
   demoMode: boolean;
 }
@@ -1195,7 +1217,7 @@ export interface TaskSubmission {
 
 /** Library items that would apply automatically to a task for this repository and agent. */
 export interface TaskSubmissionExtensions {
-  /** False when the agent's runtime does not use extensions (only Claude and Codex do). */
+  /** False when the agent's runtime does not use extensions (the runtime capability map enables Claude, Codex, Antigravity, Vibe, OpenCode 2.x and Pi). */
   qualified: boolean;
   /** Current library revision; tasks resolve the library again at launch. */
   revision: number;
@@ -1207,6 +1229,11 @@ export interface TaskSubmissionExtensions {
   skills: {
     name: string;
   }[];
+  /** Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent. */
+  unsupported?: {
+    agentAlias: string;
+    runtime: string;
+  };
 }
 
 /** A request to open a GitHub issue and start an implementation run for it. */

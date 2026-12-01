@@ -70,6 +70,7 @@ export interface ContextCache {
 }
 
 export interface TaskDraftConfig {
+  mode?: 'generate' | 'import';
   baseBranch: string;
   granularity: Granularity;
   contextLevel?: ContextLevel;

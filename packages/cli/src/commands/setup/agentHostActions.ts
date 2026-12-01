@@ -28,11 +28,13 @@ export function createDefaultAgentSetupActions(configManager?: ConfigManager, op
     return createApiClient({ baseUrl: localhostServiceUrl(cfg.apiPort) });
   };
 
+  const listAgents = async (rootDir: string) => {
+    const { listAgents: listStackAgents } = await import("../../api/agents.js");
+    return (await listStackAgents(await localApiClient(rootDir))).agents;
+  };
+
   return {
-    async listAgents(rootDir) {
-      const { listAgents } = await import("../../api/agents.js");
-      return (await listAgents(await localApiClient(rootDir))).agents;
-    },
+    listAgents,
     async addAgent(rootDir, options) {
       const { addAgent } = await import("../../api/agents.js");
       await addAgent(options, await localApiClient(rootDir));
@@ -80,11 +82,23 @@ export function createDefaultAgentSetupActions(configManager?: ConfigManager, op
         agents: types,
         skipHost: true,
         signal: validationOptions.signal,
+        // Pi checks the provider of the configured agent's default model.
+        loadPiAgents: async () => (await listAgents(rootDir))
+          .filter((agent) => agent.type === "pi" && agent.enabled)
+          .map((agent) => ({ id: agent.id, defaultModel: agent.defaultModel, supportedModels: agent.supportedModels, configPath: agent.configPath })),
+        // ...with the credentials its tasks use (incl. API keys from Settings).
+        checkPiAgentHealth: async (agentId, signal) => {
+          const { checkAgentHealth } = await import("../../api/agents.js");
+          return checkAgentHealth(agentId, await localApiClient(rootDir), { timeoutMs: 120_000, signal });
+        },
       });
       return rows.map((row) => ({
         type: row.type,
         status: row.image.status === "ok" ? "ok" as const : row.image.status === "fail" ? "failed" as const : "skipped" as const,
-        detail: row.image.detail,
+        // An unreadable agy keyring login is fixed on the host, not by retrying.
+        detail: row.type === "antigravity" && row.image.status === "fail" && row.image.fix
+          ? `${row.image.detail}. ${row.image.fix}`
+          : row.image.detail,
       }));
     },
   };

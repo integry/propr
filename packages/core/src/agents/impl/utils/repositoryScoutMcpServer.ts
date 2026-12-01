@@ -312,24 +312,28 @@ export function buildRepositoryScoutMcpConfig(): string {
 }
 
 /** Inline config has the highest normal OpenCode precedence. */
-export function buildOpenCodeRepositoryScoutConfig(): string {
+export function buildOpenCodeRepositoryScoutConfig(legacyCli = false): string {
+    const server = {
+        type: 'local',
+        command: ['node', '-e', REPOSITORY_SCOUT_MCP_SERVER_SOURCE],
+        environment: { PROPR_SCOUT_REPOSITORY_ROOT: REPOSITORY_SCOUT_CONTAINER_ROOT },
+    };
+    const tools = `${REPOSITORY_SCOUT_SERVER_NAME}_*`;
+    if (!legacyCli) {
+        return JSON.stringify({
+            permissions: [
+                { action: '*', resource: '*', effect: 'deny' },
+                { action: tools, resource: '*', effect: 'allow' },
+            ],
+            mcp: { servers: { [REPOSITORY_SCOUT_SERVER_NAME]: { ...server, codemode: false } } },
+            snapshots: false,
+            update: 'disable',
+        });
+    }
     return JSON.stringify({
-        permission: {
-            '*': 'deny',
-            [`${REPOSITORY_SCOUT_SERVER_NAME}_*`]: 'allow',
-        },
-        tools: {
-            '*': false,
-            [`${REPOSITORY_SCOUT_SERVER_NAME}_*`]: true,
-        },
-        mcp: {
-            [REPOSITORY_SCOUT_SERVER_NAME]: {
-                type: 'local',
-                command: ['node', '-e', REPOSITORY_SCOUT_MCP_SERVER_SOURCE],
-                environment: { PROPR_SCOUT_REPOSITORY_ROOT: REPOSITORY_SCOUT_CONTAINER_ROOT },
-                enabled: true,
-            },
-        },
+        permission: { '*': 'deny', [tools]: 'allow' },
+        tools: { '*': false, [tools]: true },
+        mcp: { [REPOSITORY_SCOUT_SERVER_NAME]: { ...server, enabled: true } },
         plugin: [],
         instructions: [],
         share: 'disabled',
@@ -406,5 +410,45 @@ export function buildCodexRepositoryScoutArgs(): string[] {
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.env.PROPR_SCOUT_REPOSITORY_ROOT=${tomlString(REPOSITORY_SCOUT_CONTAINER_ROOT)}`,
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.enabled_tools=${tomlArray(REPOSITORY_SCOUT_TOOL_NAMES)}`,
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.required=true`,
+    ];
+}
+
+/**
+ * Pi's `<PI_CODING_AGENT_DIR>/mcp.json` for the disposable scout agent dir.
+ * `direct` exposure declares the three tools to the model like built-ins, so
+ * the run needs neither `codemode` nor `tool_search`; automatic codemode stays
+ * off so no script runner appears.
+ */
+export function buildPiRepositoryScoutConfig(): string {
+    return JSON.stringify({
+        mcpServers: {
+            [REPOSITORY_SCOUT_SERVER_NAME]: {
+                command: 'node',
+                args: ['-e', REPOSITORY_SCOUT_MCP_SERVER_SOURCE],
+                env: { PROPR_SCOUT_REPOSITORY_ROOT: REPOSITORY_SCOUT_CONTAINER_ROOT },
+                exposure: 'direct',
+                description: 'Read, glob and search files in the read-only repository under review.',
+            },
+        },
+        autoEnableCodemode: false,
+    });
+}
+
+/**
+ * Pi CLI switches for an MCP-only scout session (verified against Pi 1.6.1):
+ * no built-in tools (`read`, `bash`, `edit`, `write`, ...), an allowlist of the
+ * scout's own MCP tools, and no extensions, skills or prompt templates.
+ * `--no-extensions` also unloads Pi's built-in extensions, MCP support
+ * included, so `builtin:mcp` is loaded back explicitly; `codemode` and
+ * `tool_search` stay unloaded. `--no-approve` keeps a project `.pi/` out.
+ */
+export function buildPiRepositoryScoutArgs(): string[] {
+    return [
+        '--no-builtin-tools',
+        '--tools', REPOSITORY_SCOUT_MCP_TOOLS.join(','),
+        '--no-extensions', '--extension', 'builtin:mcp',
+        '--no-skills',
+        '--no-prompt-templates',
+        '--no-approve',
     ];
 }

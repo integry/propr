@@ -9,6 +9,7 @@ export {
   ANTIGRAVITY_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
+  PI_MODELS,
   ALL_MODELS,
   AGENT_MODELS,
   AGENT_DISPLAY,
@@ -346,15 +347,51 @@ export {
 } from './taskIdentifiers.js';
 
 export {
+  PI_PROVIDERS,
+  getPiProviderApiKeyEnv,
+  getPiProviderInfo,
+  isPiKeyOnlyProvider,
+  type PiProviderInfo,
+} from './piProviders.js';
+
+export {
+  clearDiscoveredModelInfo,
+  formatPiTokenCount,
+  getDiscoveredModelInfo,
+  parsePiListModelsOutput,
+  parsePiTokenCount,
+  piDiscoveredModelId,
+  registerDiscoveredModelInfo,
+  type PiDiscoveredModel,
+} from './piModelDiscovery.js';
+
+export {
+  describePiAuthStoreRefusal,
+  interpretPiAuthCheckResult,
+  parsePiAuthCheckResult,
+  parsePiAuthStoreRefusal,
+  piAuthStoreRefusalReason,
+  type PiAuthCheckResult,
+  type PiAuthCheckStatus,
+  type PiAuthStoreRefusal,
+} from './piAuthStore.js';
+
+export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
+  buildAgentLoginCommand,
   getAgentLoginDescriptor,
+  getPiLoginProviders,
+  isValidAgentLoginProvider,
+  normalizePiModelId,
+  resolveAgentLoginOptions,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
   type AgentLoginDescriptor,
+  type AgentLoginOptions,
   type LoginableAgentType,
 } from './agentLogin.js';
 
@@ -362,6 +399,7 @@ export {
   REASONING_LEVELS,
   CODEX_REASONING_LEVELS,
   CLAUDE_REASONING_LEVELS,
+  PI_REASONING_LEVELS,
   getReasoningLevelsForAgentType,
   isReasoningLevelSupportedByAgentType,
   isReasoningLevel,
@@ -559,6 +597,7 @@ export * from './goalCheckpoints.js';
 export * from './goalCreation.js';
 
 export { ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, getModelInfoWithAntigravityCompatibility, antigravitySupportedModel, agentSupportsSavedModel, currentAntigravityModel } from './antigravityCompatibility.js';
+export { ANTIGRAVITY_FILE_TOKEN_ENV, ANTIGRAVITY_FILE_TOKEN_SIGN_IN_COMMAND, ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_KEYRING_MARKER_FILE, ANTIGRAVITY_KEYRING_LOGIN_GUIDANCE, ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, antigravityMissingLoginReason, isAntigravityMissingLoginOutput, antigravityLoginFailureReason, type AntigravityMissingLoginOptions } from './antigravityKeyringLogin.js';
 export { OPENCODE_RETIRED_MODEL_ROUTES, OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, retiredOpenCodeModelLabel } from './openCodeCompatibility.js';
 export { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
 export * from './goalBlockers.js';
@@ -576,6 +615,7 @@ export * from './proprRuntimePaths.js';
 
 // Agents: definition/run contract and the UTC cron evaluator shared by the
 // API, MCP, CLI, UI, worker and scheduler.
+export * from './agentRuntimeCapabilities.js';
 export * from './automationDefinitions.js';
 export * from './automationTemplates.js';
 export * from './automationRunProductivity.js';

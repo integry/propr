@@ -1,4 +1,6 @@
 import type { AgentType } from './modelDefinitions.js';
+import { ANTIGRAVITY_TOKEN_FILE } from './antigravityKeyringLogin.js';
+import { isPiKeyOnlyProvider } from './piProviders.js';
 
 /**
  * Portable prefix used for credential directories created by ProPR.
@@ -15,6 +17,7 @@ const MANAGED_CONFIG_SUFFIXES = {
   codex: '.codex',
   antigravity: '.gemini',
   opencode: '.config/opencode',
+  pi: '.pi/agent',
 } as const satisfies Record<LoginableAgentType, string>;
 
 const MANAGED_AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -33,7 +36,48 @@ export interface AgentLoginDescriptor {
   environment?: Readonly<Record<string, string>>;
   /** OpenCode stores provider credentials outside its XDG config directory. */
   additionalCredentialStore?: 'opencode-data';
+  /**
+   * The login command needs a provider (Pi: `pi auth login <provider>`). The
+   * provider and method are appended by buildAgentLoginCommand.
+   */
+  providerLogin?: true;
 }
+
+/** Options a caller may choose for a provider-scoped login (Pi). */
+export interface AgentLoginOptions {
+  /** Provider to sign in to, e.g. `anthropic`. */
+  provider?: string;
+  /** Save an API key for the provider instead of signing in with an account. */
+  apiKey?: boolean;
+}
+
+// agy 1.5.15 opens the sign-in menu on a clean interactive launch and keeps
+// running after sign-in. A wide, plain PTY keeps its OAuth URL on one line for
+// the dashboard's text terminal. Quit once agy writes a fresh file token.
+const ANTIGRAVITY_LOGIN_COMMAND = `
+stty rows 32 cols 1024 || exit 1
+token="$HOME/.gemini/${ANTIGRAVITY_TOKEN_FILE}"
+token_stamp() {
+  [ -f "$token" ] && [ -s "$token" ] && stat -Lc '%i:%s:%y' "$token" 2>/dev/null
+}
+baseline=$(token_stamp)
+token_changed() {
+  current=$(token_stamp) && [ "$current" != "$baseline" ]
+}
+agy <&0 &
+agy_pid=$!
+trap 'kill "$agy_pid" 2>/dev/null; wait "$agy_pid" 2>/dev/null' EXIT
+trap 'exit 143' TERM
+while kill -0 "$agy_pid" 2>/dev/null; do
+  if token_changed; then exit 0; fi
+  sleep 1
+done
+wait "$agy_pid" || exit $?
+if ! token_changed; then
+  echo 'Antigravity login finished without writing an OAuth token.' >&2
+  exit 1
+fi
+`;
 
 export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {
@@ -49,10 +93,12 @@ export const AGENT_LOGIN_DESCRIPTORS = {
   antigravity: {
     type: 'antigravity',
     containerConfigPath: '/home/node/.gemini',
-    command: ['/bin/bash', '-lc', 'exec agy login'],
+    command: ['/bin/bash', '-c', ANTIGRAVITY_LOGIN_COMMAND],
     environment: {
       ANTIGRAVITY_CLI: '1',
       ANTIGRAVITY_CLI_TRUST_WORKSPACE: 'true',
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      TERM: 'dumb',
     },
   },
   opencode: {
@@ -60,6 +106,18 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     containerConfigPath: '/home/node/.config/opencode',
     command: ['opencode', 'auth', 'login'],
     additionalCredentialStore: 'opencode-data',
+  },
+  pi: {
+    type: 'pi',
+    containerConfigPath: '/home/node/.pi/agent',
+    // pi-entrypoint.sh's login mode points PI_CODING_AGENT_DIR at the mounted
+    // credential dir instead of a disposable copy, so the login is kept.
+    command: ['pi', 'auth', 'login'],
+    environment: {
+      PROPR_PI_LOGIN: '1',
+      PROPR_PI_SOURCE_DIR: '/home/node/.pi/agent',
+    },
+    providerLogin: true,
   },
 } as const satisfies Partial<Record<AgentType, AgentLoginDescriptor>>;
 
@@ -75,6 +133,79 @@ export function isAgentLoginSupported(type: AgentType): type is LoginableAgentTy
 
 export function getAgentLoginDescriptor(type: AgentType): AgentLoginDescriptor | undefined {
   return isAgentLoginSupported(type) ? AGENT_LOGIN_DESCRIPTORS[type] : undefined;
+}
+
+/** Pi provider ids: lowercase letters, digits, dots, dashes and underscores. */
+const PI_LOGIN_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function isValidAgentLoginProvider(provider: string): boolean {
+  return PI_LOGIN_PROVIDER_RE.test(provider);
+}
+
+/**
+ * Providers named by an agent's Pi models (`pi-<provider>/<model>`), default
+ * model first, without duplicates.
+ */
+export function getPiLoginProviders(models: readonly string[], defaultModel?: string): string[] {
+  const providers: string[] = [];
+  for (const model of [defaultModel, ...models]) {
+    const match = model ? /^(?:[^:/]+:)?pi-([^/]+)\//i.exec(model.trim()) : null;
+    const provider = match?.[1].toLowerCase();
+    if (provider && isValidAgentLoginProvider(provider) && !providers.includes(provider)) providers.push(provider);
+  }
+  return providers;
+}
+
+/**
+ * A Pi model id with its provider lowercased (`pi-OpenRouter/Qwen` →
+ * `pi-openrouter/Qwen`). Pi provider ids are lowercase, and the login, the
+ * credential check and `pi --model` all compare them that way; the model part
+ * keeps its case. Other ids are returned trimmed and otherwise unchanged.
+ */
+export function normalizePiModelId(modelId: string): string {
+  const trimmed = modelId.trim();
+  const match = /^((?:[^:/]+:)?)pi-([^/]+)(\/.*)$/i.exec(trimmed);
+  return match ? `${match[1]}pi-${match[2].toLowerCase()}${match[3]}` : trimmed;
+}
+
+/**
+ * The login method a provider-scoped login (Pi) uses: the provider id
+ * lowercased, and an API key when asked for or when the provider is a known
+ * key-only one (e.g. `google`), whose account login cannot authenticate it.
+ * Other logins take their options unchanged.
+ */
+export function resolveAgentLoginOptions(
+  descriptor: AgentLoginDescriptor,
+  options: AgentLoginOptions = {},
+): AgentLoginOptions {
+  if (!descriptor.providerLogin) return options;
+  const provider = options.provider?.trim().toLowerCase();
+  if (!provider) return options.apiKey ? { apiKey: true } : {};
+  return { provider, ...((options.apiKey === true || isPiKeyOnlyProvider(provider)) && { apiKey: true }) };
+}
+
+/**
+ * The full command for a login. Provider-scoped logins (Pi) require a valid
+ * provider and always use the headless flow: `--no-browser` for an account
+ * (device code, or a pasted redirect URL), `--api-key` to save a key, which
+ * known key-only providers always use.
+ */
+export function buildAgentLoginCommand(
+  descriptor: AgentLoginDescriptor,
+  options: AgentLoginOptions = {},
+): string[] {
+  if (!descriptor.providerLogin) {
+    if (options.provider || options.apiKey) {
+      throw new Error(`${descriptor.type} login does not take a provider or API key option`);
+    }
+    return [...descriptor.command];
+  }
+  const { provider, apiKey } = resolveAgentLoginOptions(descriptor, options);
+  if (!provider) throw new Error(`${descriptor.type} login requires a provider`);
+  if (!isValidAgentLoginProvider(provider)) {
+    throw new Error('Provider must use lowercase letters, numbers, dots, dashes or underscores');
+  }
+  return [...descriptor.command, provider, apiKey ? '--api-key' : '--no-browser'];
 }
 
 /**

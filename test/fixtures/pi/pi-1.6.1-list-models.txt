@@ -1,0 +1,10 @@
+provider      model                    context  max-out  thinking  images
+openai-codex  gpt-5.6-luna             272K     128K     yes       yes
+openai-codex  gpt-5.6-sol              272K     128K     yes       yes
+openai-codex  gpt-6-astra              1M       128K     yes       yes
+openai-codex  gpt-6-luna               272K     128K     yes       yes
+openai-codex  gpt-6-sol                272K     128K     yes       yes
+openai-codex  gpt-6.1-sol              272K     128K     yes       yes
+openai-codex  gpt-6.2-astra            1.1M     128K     yes       yes
+openrouter    mistralai/devstral-2512  262.1K   65.5K    no        no
+openrouter    qwen/qwen3-coder:free    262.1K   262.1K   no        no

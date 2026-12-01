@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { AGENT_LOGIN_DESCRIPTORS, ANTIGRAVITY_TOKEN_FILE, buildAgentLoginCommand } from '@propr/shared';
 
 const dockerfile = readFileSync(new URL('../Dockerfile.agent', import.meta.url), 'utf8');
 const buildScript = readFileSync(new URL('../scripts/build-images.sh', import.meta.url), 'utf8');
@@ -27,6 +31,42 @@ test('Antigravity agent build uses a versioned artifact with a pinned checksum',
   assert.doesNotMatch(dockerfile, /ANTIGRAVITY_CLI_VERSION=latest/);
   assert.match(dockerfile, /ARG ANTIGRAVITY_CLI_SHA512=[a-f0-9]{128}/);
   assert.match(dockerfile, /antigravity-cli\/\$\{ANTIGRAVITY_CLI_VERSION\}-\$\{ANTIGRAVITY_CLI_RELEASE_ID\}/);
+});
+
+test('the Antigravity 1.5.15 login launches agy without arguments and waits for a new file token', () => {
+  const versions = [...dockerfile.matchAll(/^ARG ANTIGRAVITY_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
+  assert.deepEqual(versions, ['1.5.15', '1.5.15'], 'Recheck the interactive login and file token when changing the CLI pin');
+
+  const home = mkdtempSync(join(tmpdir(), 'propr-antigravity-login-'));
+  try {
+    const token = join(home, '.gemini', ANTIGRAVITY_TOKEN_FILE);
+    mkdirSync(dirname(token), { recursive: true });
+    writeFileSync(join(home, 'stty'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const descriptor = AGENT_LOGIN_DESCRIPTORS.antigravity;
+    assert.equal(descriptor.environment.TERM, 'dumb');
+    const [command, ...args] = buildAgentLoginCommand(descriptor);
+    const runLogin = (script: string) => {
+      writeFileSync(join(home, 'agy'), `#!/bin/sh\n[ "$#" = 0 ] || exit 2\n${script}\n`, { mode: 0o755 });
+      const result = spawnSync(command, args, {
+        env: { ...process.env, ...descriptor.environment, HOME: home, PATH: `${home}:${process.env.PATH}` },
+        encoding: 'utf8',
+        timeout: 5_000,
+      });
+      assert.ifError(result.error);
+      return result;
+    };
+
+    writeFileSync(token, 'existing token');
+    const unchanged = runLogin('exit 0');
+    assert.equal(unchanged.status, 1);
+    assert.match(unchanged.stderr, /without writing an OAuth token/);
+
+    const completed = runLogin(`printf 'new token' > "$HOME/.gemini/${ANTIGRAVITY_TOKEN_FILE}"\nexec sleep 10`);
+    assert.equal(completed.status, 0, completed.stderr);
+    assert.equal(readFileSync(token, 'utf8'), 'new token');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('Antigravity checksum verification happens before archive extraction', () => {
@@ -153,7 +193,7 @@ test('the single-layer agent image re-declares the layered image config exactly'
   assert.match(finalStage, /^WORKDIR \/home\/node\/workspace$/m);
   assert.match(finalStage, /^ENTRYPOINT \["\/usr\/bin\/tini", "--", "\/home\/node\/agent-entrypoint\.sh"\]$/m);
   assert.doesNotMatch(finalStage, /^CMD\b/m, 'the layered image had no CMD once it set its ENTRYPOINT');
-  for (const label of ['agent-bundle', 'agent.claude.version', 'agent.codex.version', 'agent.antigravity.version', 'agent.opencode.version', 'agent.vibe.version', 'agent-tank.version']) {
+  for (const label of ['agent-bundle', 'agent.claude.version', 'agent.codex.version', 'agent.antigravity.version', 'agent.opencode.version', 'agent.vibe.version', 'agent.pi.version', 'agent-tank.version']) {
     assert.match(finalStage, new RegExp(`dev\\.propr\\.${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=`), `the published stage must label ${label}`);
   }
   assert.doesNotMatch(dockerfile.slice(0, dockerfile.indexOf(FINAL_STAGE)), /^LABEL\b/m, 'labels set before scratch are dropped');

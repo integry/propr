@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 327
-    documented: 89
-    undocumented: 238
+    total: 331
+    documented: 92
+    undocumented: 239
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -1388,6 +1388,70 @@ paths:
     post:
       operationId: postApiAgentsAgentIdBuildImage
       summary: POST /api/agents/{agentId}/build-image
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/discovered-models:
+    get:
+      operationId: getApiAgentsAgentIdDiscoveredModels
+      summary: GET /api/agents/{agentId}/discovered-models
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/discovered-models/refresh:
+    post:
+      operationId: postApiAgentsAgentIdDiscoveredModelsRefresh
+      summary: POST /api/agents/{agentId}/discovered-models/refresh
       description: |-
         This route is registered but not documented yet.
 
@@ -3827,7 +3891,7 @@ paths:
       operationId: createGoal
       summary: Create a goal
       description: |-
-        Creates a goal and starts autonomous work on it. The request and response bodies are not described here yet; the MCP tool `create_goal` and `get_goal_capabilities` document the creation contract.
+        Creates a goal and starts autonomous work by default. Set `draft: true` to save it for later. A draft can have an empty objective. The MCP tools `create_goal` and `get_goal_capabilities` describe the launch options.
 
         Creation is idempotent per user and `Idempotency-Key`: repeating a request with the same key and the same body returns the goal it created (`200`) instead of creating another one. Reusing a key with a different body, or a key already used for another goal operation, is rejected with `409`.
 
@@ -3849,7 +3913,7 @@ paths:
         "200":
           description: "A replay: the goal this key already created, as `{ goal }`."
         "201":
-          description: The goal was created and its first attempt queued, as `{ goal }`.
+          description: The goal was saved as a draft or created and queued, as `{ goal }`.
         "400":
           description: Missing or invalid `Idempotency-Key`, or an invalid body.
           content:
@@ -4080,6 +4144,49 @@ paths:
       x-propr-auth: member
       x-undocumented: true
       x-legacy-error: true
+  /api/goals/{goalId}/draft:
+    patch:
+      operationId: updateGoalDraft
+      summary: Save a draft goal description
+      description: Updates a saved draft with the JSON `objective` string. The objective can be empty while the goal is a draft.
+      tags:
+        - Goals
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: goalId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The updated draft as `{ goal }`.
+        "400":
+          description: The objective is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "404":
+          description: The goal was not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The goal is no longer a draft.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
   /api/goals/{goalId}/input:
     post:
       operationId: postApiGoalsGoalIdInput
@@ -4235,6 +4342,61 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-undocumented: true
+      x-legacy-error: true
+  /api/goals/{goalId}/start:
+    post:
+      operationId: startGoalDraft
+      summary: Start a saved goal draft
+      description: Validates the saved objective and runtime, then queues the first attempt. Retrying a started draft returns its current state.
+      tags:
+        - Goals
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: goalId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The goal as `{ goal }`.
+        "400":
+          description: The objective or runtime selection is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The repository is not accessible to this installation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: The goal was not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The draft changed, the goal was created without a draft, or the runtime is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The goal was saved but its first attempt could not be queued. Recovery retries it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
       x-legacy-error: true
   /api/goals/{goalId}/wait:
     get:
@@ -5925,23 +6087,38 @@ paths:
       x-undocumented: true
       x-legacy-error: true
     post:
-      operationId: postApiPlannerDrafts
-      summary: POST /api/planner/drafts
-      description: This route is registered but not documented yet.
+      operationId: createPlannerDraft
+      summary: Create a plan draft
+      description: For imports, supply pasted source text in prompt and/or upload text attachments to the draft before starting generation. Set the target branch and generation model when starting generation.
       tags:
         - Planner
       security:
         - sessionCookie: []
         - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlannerDraftRequest"
       responses:
-        "200":
-          description: Success. The response body is not documented yet.
+        "201":
+          description: The draft was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedPlannerDraft"
+        "400":
+          description: The draft input was invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/repositories:
     get:
@@ -10288,6 +10465,58 @@ components:
         - cost_usd
       additionalProperties: false
       description: One group of recorded executions.
+    CreatePlannerDraftRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+          description: Target repository in owner/repo format.
+        prompt:
+          description: Request for generation or pasted source text for an import. Omit for an attachment-only import.
+          type: string
+        mode:
+          description: Defaults to generate. Import converts the source without reading repository code.
+          type: string
+          enum:
+            - generate
+            - import
+        todoIds:
+          description: To-do IDs to link to the draft.
+          type: array
+          items:
+            type: string
+      required:
+        - repository
+      additionalProperties: false
+    CreatedPlannerDraft:
+      type: object
+      properties:
+        draft_id:
+          type: string
+        repository:
+          type: string
+        initial_prompt:
+          type:
+            - string
+            - "null"
+        name:
+          type: string
+        status:
+          type: string
+          const: draft
+        context_config:
+          description: Serialized draft configuration, including mode when specified.
+          type:
+            - string
+            - "null"
+      required:
+        - draft_id
+        - repository
+        - initial_prompt
+        - name
+        - status
+        - context_config
+      additionalProperties: {}
     DemoModeStatus:
       type: object
       properties:
@@ -13089,7 +13318,7 @@ components:
       properties:
         qualified:
           type: boolean
-          description: False when the agent's runtime does not use extensions (only Claude and Codex do).
+          description: False when the agent's runtime does not use extensions (the runtime capability map enables Claude, Codex, Antigravity, Vibe, OpenCode 2.x and Pi).
         revision:
           type: integer
           description: Current library revision; tasks resolve the library again at launch.
@@ -13120,6 +13349,18 @@ components:
             required:
               - name
             additionalProperties: false
+        unsupported:
+          description: Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent.
+          type: object
+          properties:
+            agentAlias:
+              type: string
+            runtime:
+              type: string
+          required:
+            - agentAlias
+            - runtime
+          additionalProperties: false
       required:
         - qualified
         - revision
