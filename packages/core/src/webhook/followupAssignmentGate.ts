@@ -15,7 +15,7 @@
  */
 
 import type { Redis } from 'ioredis';
-import type { AttributedUser } from '@propr/shared';
+import { formatGitHubActor, type AttributedUser } from '@propr/shared';
 import { loadFollowupRequiresAssignment } from '../config/configManagerAssignment.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { syncSubjectAssignees, type TaskAssignmentClient } from '../services/taskAssignmentService.js';
@@ -200,7 +200,7 @@ export function followupAssignmentNoticeKey(pullRequest: FollowupGatePullRequest
 }
 
 export function buildFollowupAssignmentNotice(authorLogin: string): string {
-    return `@${authorLogin} ProPR only starts follow-up work on this pull request for people assigned to it, and you are not assigned, so your comment was not acted on. `
+    return `${formatGitHubActor(authorLogin)} ProPR only starts follow-up work on this pull request for people assigned to it, and you are not assigned, so your comment was not acted on. `
         + 'Ask an assignee or a maintainer to assign you, then comment again.';
 }
 

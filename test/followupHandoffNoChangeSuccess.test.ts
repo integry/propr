@@ -178,7 +178,7 @@ async function exitAgent(h: Harness, agentCompleted: boolean): Promise<HandoffRe
         taskId: 'task-1', sourceTaskIds: [], correlationId: 'corr-1',
         target: { repoOwner: 'acme', repoName: 'widgets', branchName: BRANCH, isFork: false },
         worktreePath: h.fx.wt, localRepoPath: h.fx.local,
-        claimedComments: [{ id: 11, body: 'please fix the widget', author: 'alice', type: 'issue' }],
+        claimedComments: [{ id: 11, body: 'please fix the widget', author: 'github-actions[bot]', type: 'issue' }],
         jobData: { pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets', correlationId: 'corr-1' } as never,
         llm: 'claude', lockKey: LOCK, lockToken: 'dead-worker-token',
         binding: { headSha: git(h.fx.wt, 'rev-parse', 'HEAD') },
@@ -210,7 +210,7 @@ test('F44: a recorded successful no-change run is completed by recovery, never e
     assert.deepEqual(h.octokit.mutations, ['PATCH'], 'exactly one completion, on the starting comment');
     const body = h.octokit.comments[0].body;
     assert.ok(body.includes(handoffCommentMarker(exited)));
-    assert.match(body, /Analyzed the follow-up request/);
+    assert.ok(body.includes('Analyzed the follow-up request** by [github-actions](https://github.com/apps/github-actions)'));
     assert.ok(body.includes(ANALYSIS), 'the persisted analysis is the delivered answer');
     assert.doesNotMatch(body, /interrupted before any changes/i);
     assert.match(body, /work-evidence/i, 'the completion carries completed evidence');
