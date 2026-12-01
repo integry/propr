@@ -146,8 +146,6 @@ await mock.module('@propr/core', {
         COMMENT_BATCH_DELAY_MS: 0,
         filterCommentByAuthor: () => ({ shouldFilter: true }),
         checkCommentTrigger: () => ({ triggered: false }),
-        checkCommentIgnore: () => ({ shouldIgnore: false }),
-        loadFollowupIgnoreKeywords: async () => [],
         extractLlmFromLabels: () => null,
         resolveModelAlias: (model: string) => model,
         hasValidTriggerLabel: () => false,
