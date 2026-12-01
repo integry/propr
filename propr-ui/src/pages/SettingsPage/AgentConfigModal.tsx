@@ -73,7 +73,7 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
   return {
     ...config,
     ...(runtime && { runtime: runtime.trim().toLowerCase() }),
-    defaultModel: agent.defaultModel || agent.supportedModels[0],
+    defaultModel: agent.type === 'pi' ? agent.defaultModel : agent.defaultModel || agent.supportedModels[0],
     modelCustomLabels: agent.modelCustomLabels || {},
     modelReasoningLevels: agent.modelReasoningLevels || {},
     envVars: agent.envVars || {},
@@ -224,9 +224,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       const supportedModels = selected
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
-      const fallback = pi ? (discovery || waitingForKeyEvidence
+      const fallback = pi
         ? supportedModels.find(id => isPiModelReady(id, prev.envVars, agent?.envVars, discovery))
-        : supportedModels[0])
         : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
       const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
         ? prev.defaultModel
@@ -239,15 +238,16 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => updatePiApiKey(prev, name, value, agent?.envVars, discovery));
   };
 
-  const handleDefaultModelChange = (modelId: string) => {
-    setFormData(prev => ({
+  const handleDefaultModelChange = (modelId: string) => setFormData(prev => {
+    if (pi && !isPiModelReady(modelId, prev.envVars, agent?.envVars, discovery)) return prev;
+    return {
       ...prev,
       defaultModel: modelId,
       supportedModels: pi && !prev.supportedModels.includes(modelId)
         ? [...prev.supportedModels, modelId]
         : prev.supportedModels,
-    }));
-  };
+    };
+  });
 
   const handleSelectAllModels = () => {
     const allModels = buildSelectableModels(

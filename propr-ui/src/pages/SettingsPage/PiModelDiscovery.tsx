@@ -25,19 +25,23 @@ function getDiscoveryGroups(
   query: string,
   selector: Pick<ModelSelectorProps, 'supportedModels' | 'defaultModel'>,
   isReady: (id: string) => boolean,
-  requireReady: boolean,
+  showUnconfirmedSelection: boolean,
 ) {
   const { supportedModels, defaultModel } = selector;
   const selectedIds = [...new Set([...supportedModels, ...(defaultModel ? [defaultModel] : [])])];
+  const unconfirmedIds: string[] = [];
   const discovered = result?.models ?? [];
   const discoveredIds = new Set(discovered.map(model => model.id));
-  const newlyReady = (result?.catalog ?? [])
+  const catalog = result?.catalog ?? PI_MODELS.flatMap(({ id }) => {
+    const provider = piModelProvider(id);
+    return provider ? [{ id, provider, credentialed: false }] : [];
+  });
+  const newlyReady = catalog
     .filter(entry => !entry.credentialed && !discoveredIds.has(entry.id) && isReady(entry.id))
     .map(entry => ({ ...entry, model: entry.id, name: getModelDisplayName(entry.id) }));
   const matches = groupPiDiscoveredModels([...discovered, ...newlyReady], query).flatMap(group => group.models);
   const visible = new Map<string, { id: string; provider: string; model: string; name: string }>();
-  const unavailable = new Set((result?.catalog ?? PI_MODELS)
-    .filter(entry => requireReady ? !isReady(entry.id) : !selectedIds.includes(entry.id)).map(entry => entry.id));
+  const unavailable = new Set(catalog.filter(entry => !isReady(entry.id)).map(entry => entry.id));
 
   for (const model of matches.slice(0, MAX_VISIBLE_MODELS)) {
     if (isReady(model.id)) visible.set(model.id, model);
@@ -46,9 +50,13 @@ function getDiscoveryGroups(
 
   for (const id of selectedIds) {
     const provider = piModelProvider(id);
-    if (!requireReady) continue;
     if (!provider || !isReady(id)) {
-      unavailable.add(id);
+      if (showUnconfirmedSelection) {
+        unconfirmedIds.push(id);
+        unavailable.delete(id);
+      } else {
+        unavailable.add(id);
+      }
       continue;
     }
     unavailable.delete(id);
@@ -57,7 +65,7 @@ function getDiscoveryGroups(
 
   const groups: ModelGroup[] = groupPiDiscoveredModels([...visible.values()], '')
     .map(group => ({ label: group.label, modelIds: group.models.map(model => model.id) }));
-  if (!requireReady && selectedIds.length) groups.push({ label: 'Selected models', modelIds: selectedIds });
+  if (unconfirmedIds.length) groups.push({ label: 'Selected models', modelIds: unconfirmedIds, disableDefaults: true });
   if (unavailable.size) groups.push({ label: 'Available after login', modelIds: [...unavailable], unavailable: true });
 
   return { groups, matchCount: matches.length };
@@ -94,7 +102,7 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
   }, [agentId, refreshOnOpen, request, onResult]);
 
   const isReady = (id: string) => isPiModelReady(id, envVars, savedEnvVars, result);
-  const { groups, matchCount } = getDiscoveryGroups(result, query, selector, isReady, Boolean(result) || waitingForKeyEvidence);
+  const { groups, matchCount } = getDiscoveryGroups(result, query, selector, isReady, !result && !waitingForKeyEvidence);
   const suggestion = getDefaultSuggestion(result, selector, isReady);
   const discovered = result?.models ?? [];
 
@@ -105,7 +113,11 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
         {agentId && (
           <button
             type="button"
-            onClick={() => setRequest(current => current + 1)}
+            onClick={() => {
+              // A new probe supersedes the previous result for default selection.
+              onResult(null);
+              setRequest(current => current + 1);
+            }}
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-md bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-200 disabled:text-gray-400"
           >

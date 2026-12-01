@@ -143,9 +143,10 @@ function getPiDefaultModelError(
   removedKeys: string[],
 ) {
   const { defaultModel, envVars, supportedModels } = formData;
-  if (!supportedModels.length || isPiModelReady(defaultModel, envVars, agent?.envVars, discovery)) return;
-  if (!discovery) return removedKeys.length ? PI_DEFAULT_CREDENTIALS_ERROR : undefined;
-  if (!defaultModel || defaultModel !== agent?.defaultModel) return PI_DEFAULT_CREDENTIALS_ERROR;
+  if ((!supportedModels.length && !defaultModel) || isPiModelReady(defaultModel, envVars, agent?.envVars, discovery)) return;
+  // An unchanged saved Pi default can be kept while credentials are unconfirmed.
+  if (!defaultModel || agent?.type !== 'pi' || defaultModel !== agent.defaultModel) return PI_DEFAULT_CREDENTIALS_ERROR;
+  if (!discovery && removedKeys.length) return PI_DEFAULT_CREDENTIALS_ERROR;
 
   const provider = piModelProvider(defaultModel);
   if (!provider) return;

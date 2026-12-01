@@ -86,6 +86,112 @@ describe('Pi model discovery helpers', () => {
 });
 
 describe('AgentConfigModal Pi model discovery', () => {
+  it('keeps an unavailable first checkbox selection from setting a default while the probe is pending or failed', async () => {
+    let rejectDiscovery!: (error: Error) => void;
+    vi.mocked(discoverPiModels).mockImplementationOnce(() => new Promise((_, reject) => { rejectDiscovery = reject; }));
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} modelsOnly refreshPiModels />);
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    unavailable.open = true;
+    const gemini = () => screen.getByRole('checkbox', { name: 'Pi Gemini 4 Argon' });
+    const save = screen.getByRole('button', { name: 'Save Changes' });
+    const selectGeminiAndTrySaving = () => {
+      fireEvent.click(gemini());
+      const radio = screen.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' });
+      expect(radio).toBeDisabled();
+      expect(radio).not.toBeChecked();
+      fireEvent.click(save);
+      expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
+      expect(onSave).not.toHaveBeenCalled();
+    };
+
+    expect(screen.getByRole('status')).toHaveTextContent('Checking models…');
+    selectGeminiAndTrySaving();
+    await act(async () => rejectDiscovery(new Error('Could not discover models')));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not discover models');
+    fireEvent.click(gemini());
+    selectGeminiAndTrySaving();
+
+    vi.mocked(discoverPiModels).mockResolvedValueOnce(discovery);
+    fireEvent.click(screen.getByRole('button', { name: 'Discover models' }));
+    const openAI = await screen.findByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    fireEvent.click(within(openAI).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
+    fireEvent.click(save);
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      defaultModel: piAgent.defaultModel,
+      supportedModels: [argon.id, piAgent.defaultModel],
+    });
+  });
+
+  it('requires readiness for a first custom model during and after a failed probe', async () => {
+    let rejectDiscovery!: (error: Error) => void;
+    vi.mocked(discoverPiModels).mockImplementationOnce(() => new Promise((_, reject) => { rejectDiscovery = reject; }));
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+
+    fireEvent.change(screen.getByLabelText('Pi model provider'), { target: { value: 'google' } });
+    const addCustomModel = (model: string) => {
+      fireEvent.change(screen.getByLabelText('Pi model', { exact: true }), { target: { value: model } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    };
+    const save = screen.getByRole('button', { name: 'Save Changes' });
+    addCustomModel('custom-gemini');
+    const customModel = screen.getByRole('checkbox', { name: /Custom Gemini/ });
+    const customDefault = screen.getByRole('radio', { name: /Custom Gemini/ });
+    expect(customModel).toBeChecked();
+    expect(customDefault).toBeDisabled();
+    expect(customDefault).not.toBeChecked();
+    fireEvent.click(save);
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => rejectDiscovery(new Error('Could not discover models')));
+    fireEvent.click(customModel);
+    addCustomModel('another-gemini');
+    expect(screen.getByRole('radio', { name: /Another Gemini/ })).not.toBeChecked();
+    fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: 'test-draft-key' } });
+    expect(screen.getByRole('radio', { name: /Another Gemini/ })).toBeChecked();
+    fireEvent.click(save);
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      defaultModel: 'pi-google/another-gemini',
+      supportedModels: ['pi-google/another-gemini'],
+    });
+  });
+
+  it('requires new evidence after a refresh starts and preserves the saved default after a failure', async () => {
+    let rejectRefresh!: (error: Error) => void;
+    vi.mocked(discoverPiModels).mockResolvedValueOnce(googleDiscovery).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectRefresh = reject; }),
+    );
+    const onSave = vi.fn();
+    const props = { agent: keyedAgent, existingAliases: [], onClose: vi.fn(), onSave };
+    const { unmount } = render(<AgentConfigModal {...props} modelsOnly />);
+    const google = await screen.findByRole('region', { name: 'Google Gemini' });
+    fireEvent.click(within(google).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
+
+    const save = screen.getByRole('button', { name: 'Save Changes' });
+    expect(screen.getByRole('status')).toHaveTextContent('Checking models…');
+    fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => rejectRefresh(new Error('Could not discover models')));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not discover models');
+    fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+
+    unmount();
+    vi.mocked(discoverPiModels).mockRejectedValueOnce(new Error('Could not discover models'));
+    render(<AgentConfigModal {...props} modelsOnly />);
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: keyedAgent.defaultModel });
+  });
+
   it('uses the probe for unchanged saved keys and uses edited keys for grouping and default selection', async () => {
     vi.mocked(discoverPiModels).mockResolvedValue(discovery);
     const onSave = vi.fn();

@@ -16,6 +16,7 @@ export interface ModelGroup {
   label: string;
   modelIds: string[];
   unavailable?: boolean;
+  disableDefaults?: boolean;
 }
 
 export interface ModelSelectorProps {
@@ -48,7 +49,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   errors, onModelToggle, onDefaultModelChange, onSelectAll, onDeselectAll, onCustomLabelChange,
   onReasoningLevelChange
 }) => {
-  const renderModel = (model: ReturnType<typeof buildSelectableModels>[number], unavailable = false) => {
+  const renderModel = (model: ReturnType<typeof buildSelectableModels>[number], unavailable: boolean, defaultDisabled: boolean) => {
     const modelName = groups && !unavailable ? getModelDisplayName(model.id) : model.name;
     const contextWindow = model.contextWindow || modelDetails?.[model.id]?.contextWindow;
     const isSupported = supportedModels.includes(model.id);
@@ -74,11 +75,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             type="radio"
             name="defaultModel"
             checked={isDefault}
-            disabled={!isSupported || unavailable}
+            disabled={!isSupported || defaultDisabled}
             aria-label={`Set ${modelName} as default`}
             onChange={() => onDefaultModelChange(model.id)}
             className="h-4 w-4 text-primary-600 border-gray-300 focus:ring-primary-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title={defaultModelTitle(isSupported, unavailable)}
+            title={defaultModelTitle(isSupported, defaultDisabled)}
           />
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
@@ -155,7 +156,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     {(!groups || groups.length > 0) && (
       <div className={`max-h-80 overflow-y-auto rounded-md border bg-gray-50 ${errors.supportedModels ? 'border-red-500' : 'border-gray-300'}`}>
         {groups ? groups.map(group => {
-          const rows = buildSelectableModels(agentType, group.modelIds, false).map(model => renderModel(model, group.unavailable));
+          const unavailable = Boolean(group.unavailable);
+          const defaultDisabled = unavailable || Boolean(group.disableDefaults);
+          const rows = buildSelectableModels(agentType, group.modelIds, false).map(model => renderModel(model, unavailable, defaultDisabled));
           return group.unavailable ? (
             <details key={group.label}>
               <summary className="cursor-pointer bg-gray-100 px-3 py-2 text-sm font-medium text-gray-700">{group.label}</summary>
@@ -168,7 +171,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             </section>
           );
         }) : buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])])
-          .map(model => renderModel(model))}
+          .map(model => renderModel(model, false, false))}
       </div>
     )}
     {errors.supportedModels && <p className="mt-1 text-xs text-red-600">{errors.supportedModels}</p>}
