@@ -269,7 +269,8 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
         const { body: next, title } = isUndeterminedPullRequestStatus(status)
             ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
             : { body: bodyWithStatus(current, status, deps.now(), { repository, prNumber }), title: await decideTitle(status) };
-        const written = extractPullRequestStatusBlock(next) !== null;
+        const nextBlock = extractPullRequestStatusBlock(next);
+        const written = nextBlock !== null;
         const unchangedResult = written ? 'unchanged' : 'skipped';
         const { bodyChanged, paceInMs } = await decideStatusBodyEdit(deps.redis, { repository, prNumber }, { current, next, renames: title.title !== null, budget: budget() }, deps.now().getTime());
         const read = {
@@ -283,11 +284,9 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
         // since may have changed the body, so this read must not be written.
         await lease.assertHeld();
         // Recorded before the PATCH, so the edited webhook it causes is recognised as ProPR's own however fast it arrives.
-        if (bodyChanged) {
-            await recordPullRequestStatusWrite(deps.redis, repository, prNumber, extractPullRequestStatusBlock(next));
-        }
+        if (bodyChanged) await recordPullRequestStatusWrite(deps.redis, repository, prNumber, nextBlock);
         // The title slot stays pending until GitHub accepts the rename: a rejected one is no slot a person removed.
-        const titleSlot = title.title !== null ? readStatusSlot(title.title) : null;
+        const titleSlot = readStatusSlot(title.title);
         if (title.title !== null) await recordPendingPullRequestTitleSlot(deps.redis, repository, prNumber, titleSlot);
         const [owner, repo] = repository.split('/');
         // The facts and provenance writes can outlast the lease. Verify ownership before the PATCH.

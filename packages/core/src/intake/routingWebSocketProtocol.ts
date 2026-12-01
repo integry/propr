@@ -626,16 +626,9 @@ export async function pullDeliveryPayload(opts: PullDeliveryPayloadOptions): Pro
  * `{ rawPayload }` (mirroring the inline `event` frame shape).
  */
 export function extractPulledPayload(body: unknown): unknown {
-    if (body && typeof body === 'object') {
-        const obj = body as { rawPayload?: unknown; payload?: { rawPayload?: unknown } | null };
-        if (obj.payload?.rawPayload !== undefined && obj.payload.rawPayload !== null) {
-            return obj.payload.rawPayload;
-        }
-        if (obj.rawPayload !== undefined && obj.rawPayload !== null) {
-            return obj.rawPayload;
-        }
-    }
-    return body;
+    if (body === null || typeof body !== 'object') return body;
+    const obj = body as { rawPayload?: unknown; payload?: { rawPayload?: unknown } | null };
+    return obj.payload?.rawPayload ?? obj.rawPayload ?? body;
 }
 
 /** Resolve the credential for a payload pull: frame token, else cached token. */
