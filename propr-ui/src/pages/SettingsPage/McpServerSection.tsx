@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { ActiveRuntimeNotes } from '../../components/AgentExecutionRuntime';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -142,9 +143,6 @@ function McpDetails({ data, saving, revoking, isOperatorManaged, onUpdateScopes,
               Copy
             </button>
           </div>
-          <p className="mt-1.5 text-[12px] leading-5 text-slate-500">
-            Claude Code: <code className="text-slate-700">claude mcp add --transport http propr {connectionUrl}</code>
-          </p>
         </div>
       )}
       {settings.scopeCeiling && !isOperatorManaged && (
@@ -339,6 +337,7 @@ export default function McpServerSection({ onError }: McpServerSectionProps) {
       status={<SettingsStatus tone={statusTone(data)} role="status">{statusLabel(data)}</SettingsStatus>}
     >
       <ActiveRuntimeNotes feature="mcp" />
+      <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect an agent →</Link>
       {successMessage && (
         <p className="mb-4 max-w-2xl text-[12px] leading-5 text-slate-500" role="status">{successMessage}</p>
       )}

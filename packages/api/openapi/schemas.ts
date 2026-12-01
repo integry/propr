@@ -39,6 +39,16 @@ export const Health = component('Health', z.object({
   status: z.literal('ok'),
 }), 'Liveness probe result.');
 
+export const McpSetup = component('McpSetup', z.object({
+  enabled: z.boolean(),
+  resource: z.url().optional(),
+  reachability: z.enum(['public', 'local-only', 'connect-pending']),
+  managedByConnect: z.boolean(),
+  connectedAppsUrl: z.url().nullable(),
+  moreApps: z.boolean(),
+  apps: z.array(z.object({ id: z.string(), name: z.string(), lastUsedAt: isoDateTime.nullable().optional() })),
+}));
+
 export const DesktopAuthenticationCapabilities = component('DesktopAuthenticationCapabilities', z.object({
   protocolVersion: z.literal(2),
   browserPairing: z.boolean(),

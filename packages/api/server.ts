@@ -14,6 +14,7 @@ import { createTaskSubmissionRoutes, taskSubmissionUpload } from './routes/taskS
 import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
+import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
 import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
@@ -490,6 +491,7 @@ export function setupRoutes(): void {
   const voiceRoutes = createVoiceRoutes({ briefingService: voiceBriefingService });
   const adminRoutes = createAdminRoutes();
   const followupHandoffRoutes = createFollowupHandoffRoutes(createDefaultFollowupHandoffDeps());
+  app.get('/api/instance/mcp/setup', createMcpSetupHandler(db));
   const adminMcpRoutes = createAdminMcpRoutes({ database: db, redisClient });
   const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
   const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });

@@ -9,13 +9,14 @@ export interface OnboardingWidgetProps {
   hasRepos: boolean;
   /** Whether the user has created at least one task */
   hasTasks: boolean;
+  hasConnectedApp: boolean;
 }
 
 /**
  * OnboardingWidget displays the onboarding steps for new users on the dashboard.
  *
  * Follows the Studio Aesthetic guidelines - uses divider-based layout instead of cards.
- * It shows three steps:
+ * It shows three setup steps and an optional MCP connection:
  * 1. Configure an AI Agent
  * 2. Add a Repository
  * 3. Create a Task
@@ -26,6 +27,7 @@ export const OnboardingWidget: React.FC<OnboardingWidgetProps> = ({
   hasAgents,
   hasRepos,
   hasTasks,
+  hasConnectedApp,
 }) => {
   const navigate = useNavigate();
 
@@ -87,6 +89,14 @@ export const OnboardingWidget: React.FC<OnboardingWidgetProps> = ({
           status={getTaskStepStatus()}
           actionLabel="Create Plan"
           onAction={handleCreateTask}
+        />
+        <OnboardingStep
+          stepNumber={4}
+          title="Connect a coding agent"
+          description="Optional setup for driving ProPR from your CLI or editor"
+          status={hasConnectedApp ? 'completed' : 'active'}
+          actionLabel="Connect an agent"
+          onAction={() => navigate('/connect-agent')}
         />
       </div>
     </div>

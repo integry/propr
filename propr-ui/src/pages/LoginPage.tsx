@@ -203,10 +203,19 @@ const LoginPage: React.FC = () => {
   const deviceSignIn = useDeviceSignIn({ desktop: Boolean(desktop), isDemoMode, isDemoModeLoading });
   const showDeviceSignIn = deviceSignIn && !isOAuthCompletion;
 
+  const navigateAfterSignIn = useCallback(() => {
+    // These pages are served by the API in an all-in-one deployment.
+    if (!desktop && /^\/mcp\/(consent|apps)\/?(?:[?#]|$)/.test(returnPath)) {
+      window.location.replace(returnPath);
+      return;
+    }
+    navigate(returnPathWithActiveFlow, { replace: true });
+  }, [desktop, navigate, returnPath, returnPathWithActiveFlow]);
+
   const completeDeviceSignIn = useCallback(async () => {
     await refreshCurrentUser();
-    navigate(returnPathWithActiveFlow, { replace: true });
-  }, [navigate, refreshCurrentUser, returnPathWithActiveFlow]);
+    navigateAfterSignIn();
+  }, [navigateAfterSignIn, refreshCurrentUser]);
 
   const stopHostedOAuthFlow = useCallback((closePopup = false) => {
     const flow = hostedOAuthFlowRef.current;
@@ -256,7 +265,7 @@ const LoginPage: React.FC = () => {
         if (cancelled) return;
         // The server still has (or could refresh) a valid session, so send
         // the user back to where they came from.
-        navigate(returnPathWithActiveFlow, { replace: true });
+        navigateAfterSignIn();
       } catch {
         // Auth failures, network errors, and invalid responses fall through to
         // the login UI.
@@ -267,7 +276,7 @@ const LoginPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigate, returnPathWithActiveFlow, urlErrorCode]);
+  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigateAfterSignIn, urlErrorCode]);
 
   useEffect(() => () => {
     stopHostedOAuthFlow(true);

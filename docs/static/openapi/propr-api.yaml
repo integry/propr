@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 349
-    documented: 100
+    total: 350
+    documented: 101
     undocumented: 249
 servers:
   - url: "{origin}"
@@ -5479,6 +5479,28 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/mcp/setup:
+    get:
+      operationId: getMcpSetup
+      summary: Read MCP connection status and the current user’s connected apps
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Secret-free MCP resource and status, with a preview of the caller’s active direct OAuth grants. ProPR Connect manages its grants separately.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpSetup"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
       x-legacy-error: true
   /api/instance/storage/v1/capabilities:
     get:
@@ -13529,6 +13551,55 @@ components:
         - error
       additionalProperties: {}
       description: "The ad-hoc error shape most existing routes return. Operations that use it carry `x-legacy-error: true`."
+    McpSetup:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        resource:
+          type: string
+          format: uri
+        reachability:
+          type: string
+          enum:
+            - public
+            - local-only
+            - connect-pending
+        managedByConnect:
+          type: boolean
+        connectedAppsUrl:
+          anyOf:
+            - type: string
+              format: uri
+            - type: "null"
+        moreApps:
+          type: boolean
+        apps:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              lastUsedAt:
+                anyOf:
+                  - type: string
+                    format: date-time
+                  - type: "null"
+            required:
+              - id
+              - name
+            additionalProperties: false
+      required:
+        - enabled
+        - reachability
+        - managedByConnect
+        - connectedAppsUrl
+        - moreApps
+        - apps
+      additionalProperties: false
     NotificationUnreadCount:
       type: object
       properties:

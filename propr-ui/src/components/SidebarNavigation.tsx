@@ -67,6 +67,7 @@ function getResourceNavigation(
   // instance — the same permission /api/admin/mcp/logs itself requires.
   if (canReadMcpLog) logs.push({ name: 'MCP Log', href: '/mcp-logs', icon: Plug });
   navigation.push(
+    { name: 'Connect an agent', href: '/connect-agent', icon: Plug },
     { name: 'Analytics', href: '/analytics', icon: ChartColumn },
     { name: 'Logs', icon: Logs, items: logs },
     { name: 'Settings', href: '/settings', icon: Settings },

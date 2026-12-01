@@ -248,8 +248,12 @@ export function startingPage(instance: InstanceInfo): string {
         title: 'ProPR is starting',
         refreshSeconds: 20,
         body: `<p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens in about 20 seconds.</p>
-<p>Sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>.</p>
-<p class="hint">Label an issue <code>AI</code> to get a pull request.</p>`,
+<h2>Next steps</h2>
+<ul>
+<li>Sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>.</li>
+<li>Label an issue <code>AI</code> to get a pull request.</li>
+<li><a href="/connect-agent">Connect a coding agent</a> to drive ProPR from your CLI or editor.</li>
+</ul>`,
     });
 }
 

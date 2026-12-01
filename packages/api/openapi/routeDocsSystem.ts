@@ -13,6 +13,7 @@ import {
   DesktopPairingStartRequest,
   DesktopPairingTicket,
   Health,
+  McpSetup,
   ExtensionItemEnabledRequest,
   ExtensionLibraryRevisionResponse,
   ExtensionLibrarySave,
@@ -40,6 +41,10 @@ function systemJsonResponse(operationId: string, summary: string, response: Resp
 }
 
 export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
+  'GET /api/instance/mcp/setup': systemJsonResponse('getMcpSetup', 'Read MCP connection status and the current user’s connected apps', {
+    description: 'Secret-free MCP resource and status, with a preview of the caller’s active direct OAuth grants. ProPR Connect manages its grants separately.',
+    schema: McpSetup,
+  }),
   'GET /api/instance/extensions/v1': {
     operationId: 'getAgentExtensionLibrary', summary: 'Read the current secret-free extension library revision, the imported skill bundles, the versioned contract and the operator catalog identity/digest, tools/capability and opaque secret count/configuration status, and where items are used (automations that add them, profiles migrated items came from) in one call.', tags: ['Configuration'],
     responses: { 200: { description: 'Current durable instance administrators only; works without Connect.', schema: ExtensionLibraryRead } },

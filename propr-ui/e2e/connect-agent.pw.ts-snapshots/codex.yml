@@ -1,0 +1,15 @@
+- tabpanel "Codex CLI":
+  - paragraph: Run the terminal command or add the Streamable HTTP server to your Codex config.
+  - text: Terminal
+  - button "Copy Terminal": Copy
+  - code: codex mcp add propr --url https://workshop.example.com/api/mcp
+  - status
+  - text: ~/.codex/config.toml
+  - button "Copy ~/.codex/config.toml": Copy
+  - code: "[mcp_servers.propr] url = \"https://workshop.example.com/api/mcp\""
+  - status
+  - paragraph: Run codex mcp login propr if the add command has not already opened browser sign-in. Start a new Codex session and run /mcp to see the server.
+  - paragraph:
+    - text: Syntax checked against
+    - link "Codex CLI 0.171.0":
+      - /url: https://developers.openai.com/codex/mcp

@@ -47,6 +47,7 @@ import {
   LlmLogsPage,
   LoginPage,
   McpLogsPage,
+  ConnectAgentPage,
   PlansPage,
   PlanStudioPage,
   RepositoriesPage,
@@ -230,6 +231,7 @@ const AppContent: React.FC = () => {
                     <Route path="/desktop/pairing" element={<DesktopPairingPage />} />
                     <Route path="/revert" element={<RevertPage />} />
                     <Route path="/" element={<Layout><Dashboard /></Layout>} />
+                    <Route path="/connect-agent" element={<Layout><ConnectAgentPage /></Layout>} />
                     <Route path="/inbox" element={<Layout><InboxPage /></Layout>} />
                     <Route path="/analytics" element={<Layout><AnalyticsPage /></Layout>} />
                     {/* One route for the list and a selected repository

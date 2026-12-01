@@ -1082,6 +1082,20 @@ export interface LegacyError {
   [key: string]: unknown;
 }
 
+export interface McpSetup {
+  enabled: boolean;
+  resource?: string;
+  reachability: "public" | "local-only" | "connect-pending";
+  managedByConnect: boolean;
+  connectedAppsUrl: string | null;
+  moreApps: boolean;
+  apps: Array<{
+    id: string;
+    name: string;
+    lastUsedAt?: string | null;
+  }>;
+}
+
 export interface NotificationUnreadCount {
   unreadCount: number;
 }

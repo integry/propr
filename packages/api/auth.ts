@@ -309,7 +309,12 @@ export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoMo
 
         // Device sign-in has no redirect leg: the login page runs it in place.
         if (browserAuthMode === 'device') {
-            res.redirect(`${process.env.FRONTEND_URL}/login`);
+            const login = new URL('/login', process.env.FRONTEND_URL);
+            if (redirectTo) {
+                const target = new URL(redirectTo);
+                if (target.origin === login.origin) login.searchParams.set('redirect_to', `${target.pathname}${target.search}${target.hash}`);
+            }
+            res.redirect(login.toString());
             return;
         }
 
