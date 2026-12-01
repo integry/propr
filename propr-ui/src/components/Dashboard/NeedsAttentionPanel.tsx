@@ -18,7 +18,7 @@
 
 import { formatDateTime } from '../../utils/dateFormat';
 import React, { useCallback, useEffect, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { CircleAlert, ShieldCheck } from 'lucide-react';
 import { getDashboardAttention, type AttentionItem, type DashboardAttentionResponse } from '../../api/dashboardApi';
 import {
   RepositoryLabel,
@@ -225,6 +225,7 @@ export const NeedsAttentionPanel: React.FC<DashboardSectionProps> = ({
   useNowTick();
 
   const items = data?.items ?? [];
+  const intake = data?.agentIntake;
   const unavailable = Boolean(error) && items.length === 0;
   const visible = showAll ? items : items.slice(0, VISIBLE_ITEMS);
   const overflowCount = items.length - VISIBLE_ITEMS;
@@ -244,18 +245,32 @@ export const NeedsAttentionPanel: React.FC<DashboardSectionProps> = ({
       <SectionHeading
         id="needs-attention-heading"
         title="Needs attention"
-        count={loading || unavailable ? null : items.length}
+        count={loading || unavailable ? null : items.length + (intake ? 1 : 0)}
       >
         {items.length > 0 && (
           <SectionLink to={filteredTasksHref('attention', repository)}>View all</SectionLink>
         )}
       </SectionHeading>
 
+      {intake && (
+        <div className="flex items-start gap-2 border-b border-amber-100 bg-amber-50 px-3 py-3 text-sm text-amber-950">
+          <CircleAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div className="min-w-0">
+            <p className="font-medium">GitHub intake paused</p>
+            <p className="mt-1">{intake.message} Check the runtime, credentials, and default model in Settings → Agents.</p>
+            {intake.skipped.length > 0 && (
+              <ul className="mt-2 list-disc space-y-1 break-words pl-4 text-xs">
+                {intake.skipped.map(message => <li key={message}>{message}</li>)}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
       {loading && <SectionSkeleton rows={2} label="Loading items that need attention…" />}
       {!loading && unavailable && (
         <SectionError message="Unable to load what needs attention" onRetry={reload} />
       )}
-      {!loading && !unavailable && items.length === 0 && <AllClear />}
+      {!loading && !unavailable && !intake && items.length === 0 && <AllClear />}
       {!loading && items.length > 0 && (
         <ul>
           {visible.map(item => (

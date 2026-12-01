@@ -1,3 +1,4 @@
+import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 /* eslint-disable max-lines */
@@ -76,6 +77,7 @@ export interface CommentEventConfig {
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN?: string;
     processCommentEvent?: typeof processCommentEvent;
+    readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
     /** Receipt identity supplied by an authenticated API submission. */
     jobId?: string;
     /** Called immediately before a durable queue or batch write. */
@@ -908,9 +910,14 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'author_not_assigned' };
     }
 
+    const skipIfPaused = async (): Promise<DeliveryDisposition | null> => {
+        const blocker = await config.readIntakeBlocker?.();
+        return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
+    };
+
     // Parse slash commands (/review, /fix, /merge, /switch, /use) before generic follow-up logic
     if (parsedCommand) {
-        return processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
+        return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
     }
 
     // Fetch PR labels early to check for processing label
@@ -923,6 +930,9 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id }, 'PR does not have processing label and comment does not contain trigger keyword, skipping');
         return { status: 'ignored', reason: 'no_comment_trigger' };
     }
+
+    const skipped = await skipIfPaused();
+    if (skipped) return skipped;
 
     // Gate only comments that would start work, so ordinary discussion on a
     // pull request costs no GitHub call and draws no notice.

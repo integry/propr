@@ -6,6 +6,7 @@ import { loadUltrafixRatingGoal } from '../../config/configManagerUltrafix.js';
 import { loadRepositoryPrTitleStatus } from '../../config/repositoryPrTitleStatusSetting.js';
 import { getNonBlockingChecksForRepository } from '../../daemon/configLoader.js';
 import { db } from '../../db/connection.js';
+import { readAgentIntakeBlocker } from '../../intake/agentIntakeReadiness.js';
 import { getIssueQueue } from '../../queue/taskQueue.js';
 import logger from '../../utils/logger.js';
 import { findPRsForCommitCached, getUltrafixStateRedis } from '../../webhook/checkRunHelpers.js';
@@ -81,15 +82,19 @@ export type PullRequestStatusSyncResult = 'updated' | 'removed' | 'unchanged' | 
 let runtimeEnabled = false;
 let runtimeDeps: Partial<PullRequestStatusSyncDeps> = {};
 let backfillStarted = false;
+let pauseWithAgentIntake = false;
 
 /**
  * `backfill` also schedules, once per process, the update of every open pull
  * request ProPR created (backfillPullRequestStatus): those that existed
  * before this process started get no transition of their own.
  */
-export function enablePullRequestStatusSync(deps: Partial<PullRequestStatusSyncDeps> = {}, options: { backfill?: boolean } = {}): void {
+export function enablePullRequestStatusSync(
+    deps: Partial<PullRequestStatusSyncDeps> = {}, options: { backfill?: boolean; pauseWithAgentIntake?: boolean } = {},
+): void {
     runtimeEnabled = true;
     runtimeDeps = deps;
+    pauseWithAgentIntake = options.pauseWithAgentIntake === true;
     setPullRequestStatusSyncRunner(schedulePullRequestStatusSync);
     setPullRequestStatusCommitSyncRunner(schedulePullRequestStatusSyncForCommit);
     setPullRequestStatusBaseSyncRunner(schedulePullRequestStatusSyncForBase);
@@ -108,6 +113,7 @@ export function disablePullRequestStatusSync(): void {
     runtimeEnabled = false;
     runtimeDeps = {};
     backfillStarted = false;
+    pauseWithAgentIntake = false;
     stopPullRequestStatusReconcileRuns();
     setPullRequestStatusSyncRunner(null);
     setPullRequestStatusCommitSyncRunner(null);
@@ -386,8 +392,12 @@ function runScheduled(target: ScheduleTarget): void {
     const awaitedBaseSha = entry.awaitedBaseSha;
     let unsettled = false;
     let titleSettleInMs: number | null = null;
-    void syncPullRequestStatusOnce(repository, prNumber, {})
+    void (async () => {
+        if (pauseWithAgentIntake && await readAgentIntakeBlocker(getUltrafixStateRedis())) return;
+        return syncPullRequestStatusOnce(repository, prNumber, {});
+    })()
         .then(outcome => {
+            if (!outcome) return;
             titleSettleInMs = outcome.titleSettleInMs;
             // A read from before GitHub compared the pull request with the pushed
             // base may still report the old mergeability, so it settles nothing.

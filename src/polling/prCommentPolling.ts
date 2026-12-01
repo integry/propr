@@ -1,3 +1,4 @@
+import { skipAgentIntake, type AgentIntakeBlocker } from '@propr/core';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody, logger } from '@propr/core';
 import { generateCorrelationId } from '@propr/core';
 import { handleError } from '@propr/core';
@@ -41,6 +42,7 @@ interface PollingConfig {
     GITHUB_BOT_USERNAME?: string;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
+    readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
 }
 
 interface RepoContext {
@@ -117,6 +119,7 @@ export async function pollForPullRequestComments(
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
+        if (await config.readIntakeBlocker?.()) return;
         for (const pr of prs) {
             await reconcileUltrafixForPR(pr, repoContext, config.redisClient);
         }
@@ -235,6 +238,11 @@ async function processPullRequestComments(
     );
 
     if (unprocessedComments.length > 0) {
+        const blocker = await config.readIntakeBlocker?.();
+        if (blocker) {
+            await skipAgentIntake(config.redisClient, { repository: repoFullName, number: pr.number, kind: 'pr' }, blocker);
+            return;
+        }
         await enqueuePRCommentJob(
             { unprocessedComments, selectedLlm, userId, pr, owner, repo },
             { repoFullName, correlationId, redisClient: config.redisClient }
@@ -330,6 +338,11 @@ async function collectUnprocessedComments(
             continue;
         }
 
+        const blocker = await config.readIntakeBlocker?.();
+        if (blocker) {
+            await skipAgentIntake(redisClient, { repository: `${owner}/${repo}`, number: pr.number, kind: 'pr' }, blocker);
+            break;
+        }
         if (!await mayFollowUp(comment)) continue;
 
         const llm = extractModelFromComment(comment.body || '', PR_FOLLOWUP_TRIGGER_KEYWORDS);

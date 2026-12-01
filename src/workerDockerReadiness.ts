@@ -51,7 +51,7 @@ export function resolveDockerStartupWaitSeconds(env: NodeJS.ProcessEnv, logger: 
     return seconds;
 }
 
-async function probeDockerApi(env: NodeJS.ProcessEnv): Promise<void> {
+export async function probeDockerApi(env: NodeJS.ProcessEnv = process.env): Promise<void> {
     const { stdout } = await execFileAsync('docker', ['version', '--format', '{{.Server.Version}}'], { env, timeout: PROBE_TIMEOUT_MS });
     if (!stdout.trim()) throw new Error('Docker API returned no server version');
 }

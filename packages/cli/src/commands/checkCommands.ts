@@ -607,6 +607,12 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
     return statusRead;
   };
   for (const r of await checkRoutingDiagnostics(fileEnv, readStatus)) emit(r);
+  const stackStatus = await readStatus().catch(() => undefined);
+  const intakeWarning = stackStatus?.warnings?.find(warning => warning.type === "agent_intake_paused")?.message;
+  if (intakeWarning) {
+    emit({ name: "GitHub work intake", status: "warn", detail: intakeWarning, group: "GitHub",
+      fix: "Check the runtime, credentials, and default model in Settings → Agents." });
+  }
 
   // 7d. Opt-in idle shutdown: the environment setting plus, when the backend is
   // reachable, the daemon's live status (blockers, last shutdown and wake).
@@ -1614,6 +1620,7 @@ export function createCheckCommand(
   agentValidationDependencies: AgentValidationFlowDependencies = defaultAgentValidationFlowDependencies
 ): Command {
   return new Command("check")
+    .alias("doctor")
     .description("Verify the host is ready to run a local ProPR stack")
     .argument("[mode]", "what to check: system (default) | agents | all", "system")
     .option("--root <dir>", "Stack root directory (where .env/data/logs/repos live)")

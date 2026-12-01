@@ -194,8 +194,10 @@ const { buildCiFailureFollowupMarker } = await import('../packages/core/src/webh
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
+const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
+        skipAgentIntake,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
         logger: mockLogger,

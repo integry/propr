@@ -99,8 +99,11 @@ ${option('sprites', selected === 'sprites', {
 ${option('fly-machines', selected === 'fly-machines', {
         title: 'Fly Machines', description: 'Agent Machines in a separate Fly app.', panel: flyMachinesPanel(agentApp, values, machinesDefault, context.controlPlaneMachines) })}
 ${option('none', selected === 'none', {
-        title: 'Not yet', description: 'Start the control plane only; add a runtime later.',
-        panel: '<p class="hint">Agent runs require a runtime.</p><p class="hint">Add <code>SPRITES_TOKEN</code> or the <code>PROPR_FLY_*</code> settings as Fly secrets.</p>' })}
+        title: 'Not yet', description: 'Start the control plane and configure an agent runtime later.',
+        panel: `<p class="hint">ProPR leaves labeled issues and PR follow-ups untouched until a runtime, agent credentials, and a default model are configured.</p>
+<p class="hint">Issues that still have their trigger label are picked up on the next scan.</p>
+<p class="hint">For Sprites, set <code>SPRITES_TOKEN</code> as a Fly secret.</p>
+<p class="hint">For Fly Machines, set <code>PROPR_AGENT_RUNTIME=fly-machines</code> and the <code>PROPR_FLY_*</code> settings.</p>` })}
 </fieldset>
 <p class="hint">Each choice is checked before it is saved.</p>
 <button type="submit" data-busy="Checking…">Check and save</button></form>`,
