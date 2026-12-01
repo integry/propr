@@ -107,6 +107,7 @@ export interface NotificationProjectionOptions {
 
 export interface SystemHealthSnapshot {
   timestamp: string;
+  agentAuthObservedAt?: string;
   [component: string]: unknown;
 }
 
@@ -868,7 +869,10 @@ export class NotificationProjectionService {
       }, recipients);
     }
     if (Array.isArray(snapshot.agentAuth)) {
-      await this.projectAgentAuth(snapshot.agentAuth, snapshotAt, recipients);
+      const observedAt = snapshot.agentAuthObservedAt === undefined
+        ? snapshotAt
+        : normalizeISO8601Timestamp(snapshot.agentAuthObservedAt);
+      await this.projectAgentAuth(snapshot.agentAuth, observedAt, recipients);
     }
   }
 
@@ -895,13 +899,12 @@ export class NotificationProjectionService {
       }, recipients);
     }
 
-    // A complete credential snapshot can retire failures for removed or
-    // disabled agents. A failed configuration read omits the snapshot.
-    const failures: string[] = await this.database('notification_system_failure_state')
+    // A complete credential snapshot retires removed or disabled agents.
+    // Advance healthy rows too so an older failure cannot arrive after removal.
+    const knownComponents: string[] = await this.database('notification_system_failure_state')
       .where('component', 'like', `${AGENT_AUTH_COMPONENT_PREFIX}%`)
-      .whereNotNull('failure_status')
       .pluck('component');
-    for (const component of failures) {
+    for (const component of knownComponents) {
       if (active.has(component)) continue;
       await this.reconcileSystemComponent({
         component, status: 'not_applicable', healthy: true, snapshotAt,

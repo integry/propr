@@ -20,6 +20,7 @@ type StatusRoutesDeps = {
   agentRegistry?: StatusAgentRegistry;
   loadAgents?: () => Promise<AgentConfig[]>;
   loadSyntheticAgents?: () => Promise<SyntheticAgentConfig[]>;
+  loadDefaultAgentRuntime?: () => Promise<string>;
   getIndexingQueue?: () => Promise<{
     getJobCounts: (...statuses: string[]) => Promise<Record<string, number>>;
     getJobs: (
@@ -539,6 +540,56 @@ test('/api/status uses stored remote credentials without inspecting Docker', {
   }
 });
 
+test('/api/status keeps agent and pool health conservative when the inherited runtime lookup times out', {
+  skip: process.platform === 'win32' && 'The API credential store requires Linux paths',
+}, async t => {
+  const configPath = await mkdtemp(join(tmpdir(), 'propr-unresolved-status-'));
+  t.after(() => rm(configPath, { recursive: true, force: true }));
+  const now = Date.now();
+  await writeFile(join(configPath, '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: 'test-token', expiresAt: now + 60_000 },
+  }));
+  const direct = createAgentConfig({
+    id: 'claude-1', alias: 'claude-prod', type: 'claude', configPath,
+  });
+  const pool: SyntheticAgentConfig = {
+    id: '33333333-3333-4333-8333-333333333333',
+    alias: 'claude-pool',
+    enabled: true,
+    defaultModel: 'balanced',
+    models: [{
+      id: 'balanced', enabled: true, strategy: 'round_robin',
+      members: [{
+        id: '44444444-4444-4444-8444-444444444444',
+        directAgentAlias: direct.alias, model: direct.supportedModels[0], enabled: true, priority: 100,
+      }],
+    }],
+  };
+  const body = await readStatus({
+    now: () => now,
+    loadAgents: async () => [direct],
+    loadSyntheticAgents: async () => [pool],
+    loadDefaultAgentRuntime: () => new Promise(() => undefined),
+    statusDependencyTimeoutMs: 20,
+    agentRegistry: createRegistry([
+      createAgent(direct, async () => false),
+      createAgent({ ...direct, id: pool.id, alias: pool.alias }, async () => true),
+    ], {
+      getOperationalStatus: () => ({ unifiedAgentImage: { status: 'unavailable', error: 'Docker is unavailable' } }),
+    }),
+  });
+
+  assert.deepEqual(body.agents, [
+    { id: direct.id, alias: direct.alias, type: 'claude', status: 'disconnected' },
+    { id: pool.id, alias: pool.alias, type: 'synthetic', status: 'degraded' },
+  ]);
+  assert.deepEqual(body.agentAuth, [{ id: direct.id, alias: direct.alias, type: 'claude', status: 'ready' }]);
+  assert.deepEqual(body.warnings, [{
+    type: 'agent_runtime_unified_image_unavailable',
+    message: 'Unified agent image is unavailable: Docker is unavailable',
+  }]);
+});
+
 test('/api/status includes warnings field in demo mode', async () => {
   configureStatusEnv();
   process.env.NODE_ENV = 'production';
@@ -764,6 +815,43 @@ test('/api/status invalidation isolates a new agent identity from an old in-flig
   const settled = createJsonResponse();
   await routes.getStatus({} as Request, settled.response);
   assert.equal((settled.body().agents as Array<{ id: string }>)[0]?.id, 'agent-b');
+});
+
+test('agent auth keeps its observation time across cache hits and in-flight invalidation', async () => {
+  configureStatusEnv();
+  let currentTime = 1_000;
+  const config = createAgentConfig();
+  let configs = [config];
+  const { promise: probing, resolve: startProbe } = Promise.withResolvers<void>();
+  const { promise: blocked, resolve: finishProbe } = Promise.withResolvers<boolean>();
+  const routes = await createRoutes({
+    redisClient: createRedisClient() as never,
+    loadAgents: async () => configs,
+    agentRegistry: createRegistry([createAgent(config, () => {
+      startProbe();
+      return blocked;
+    })]),
+    getIndexingQueue: async () => createIndexingQueue(),
+    loadSummarizationRuntimeState: async () => ({
+      primary_quota_failures: 0, primary_quota_failures_by_alias: {}, cooldowns: {},
+    }),
+    now: () => currentTime,
+  });
+
+  const oldSnapshot = routes.getStatusSnapshot();
+  await probing;
+  configs = [];
+  currentTime = 2_000;
+  routes.invalidateAgentStatusCache();
+  const removed = await routes.getStatusSnapshot();
+  currentTime = 3_000;
+  const cached = await routes.getStatusSnapshot();
+  finishProbe(true);
+
+  assert.deepEqual(removed.agentAuth, []);
+  assert.equal(removed.agentAuthObservedAt, new Date(2_000).toISOString());
+  assert.equal(cached.agentAuthObservedAt, removed.agentAuthObservedAt);
+  assert.equal((await oldSnapshot).agentAuthObservedAt, new Date(1_000).toISOString());
 });
 
 test('/api/status does not attribute an old registered runtime to changed persisted config', async () => {

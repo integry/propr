@@ -84,6 +84,47 @@ describe('Agent auth health projection', { concurrency: false }, () => {
     assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
   });
 
+  test('a complete snapshot retires a healthy agent before an older expired observation arrives', async () => {
+    const readyAt = iso();
+    clock += 1_000;
+    const expiredAt = iso();
+    clock += 1_000;
+    const removedAt = iso();
+    await projection.projectSystemSnapshot({
+      timestamp: readyAt, agentAuth: [{ ...claude, status: 'ready' }],
+    });
+    await projection.projectSystemSnapshot({ timestamp: removedAt, agentAuth: [] });
+    await projection.projectSystemSnapshot({
+      timestamp: expiredAt, agentAuth: [{ ...claude, status: 'expired' }],
+    });
+
+    const state = await database('notification_system_failure_state').first();
+    assert.equal(state.last_snapshot_at, removedAt);
+    assert.equal(state.failure_status, null);
+    assert.equal(await countNotificationEvents(database), 0);
+
+    clock += 1_000;
+    await projection.projectSystemSnapshot({
+      timestamp: iso(), agentAuth: [{ ...claude, status: 'expired' }],
+    });
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+  });
+
+  test('a newer response timestamp cannot revive a retired agent from cached auth data', async () => {
+    const expired = [{ ...claude, status: 'expired' }];
+    const expiredAt = iso();
+    await projection.projectSystemSnapshot({ timestamp: expiredAt, agentAuth: expired });
+    clock += 1_000;
+    await projection.projectSystemSnapshot({ timestamp: iso(), agentAuth: [] });
+    clock += 1_000;
+    await projection.projectSystemSnapshot({
+      timestamp: iso(), agentAuthObservedAt: expiredAt, agentAuth: expired,
+    });
+
+    assert.equal(await countNotificationEvents(database), 1);
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
+  });
+
   test('reconciles a legacy stale card without changing unrelated inbox history', async () => {
     const notifications = new NotificationService({ database, now: () => new Date(clock) });
     await notifications.createNotificationEvent({

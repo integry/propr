@@ -41,6 +41,7 @@ interface StatusRoutesDeps {
   agentRegistry?: StatusAgentRegistry;
   loadAgents?: () => Promise<AgentConfig[]>;
   loadSyntheticAgents?: () => Promise<SyntheticAgentConfig[]>;
+  loadDefaultAgentRuntime?: () => Promise<string>;
   getIndexingQueue?: () => Promise<IndexingStatusQueue>;
   agentStatusCacheTtlMs?: number;
   agentStatusCacheMaxAgeMs?: number;
@@ -89,7 +90,8 @@ interface AgentStatusSnapshot {
   agents: AgentStatus[];
   claudeAuth: Extract<ServiceStatus, 'connected' | 'disconnected' | 'unknown' | 'not_applicable'>;
   agentAuth?: AgentAuthStatus[];
-  usesDocker?: boolean;
+  agentAuthObservedAt?: string;
+  mayUseDocker?: boolean;
 }
 
 type AgentAuthStatus = Pick<AgentStatus, 'id' | 'alias'> & {
@@ -100,6 +102,7 @@ type AgentAuthStatus = Pick<AgentStatus, 'id' | 'alias'> & {
 interface AgentStatusSnapshotDeps {
   loadAgents: () => Promise<AgentConfig[]>;
   loadSyntheticAgents: () => Promise<SyntheticAgentConfig[]>;
+  loadDefaultAgentRuntime: () => Promise<string>;
   registry: StatusAgentRegistry;
   healthTimeoutMs: number;
   dependencyTimeoutMs: number;
@@ -195,6 +198,7 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     agentRegistry = AgentRegistry.getInstance() as StatusAgentRegistry,
     loadAgents = loadAgentConfigs,
     loadSyntheticAgents: configuredSyntheticLoader,
+    loadDefaultAgentRuntime = () => effectiveAgentRuntimeName(null),
     getIndexingQueue = loadIndexingQueue,
     agentStatusCacheTtlMs = 5000,
     agentStatusCacheMaxAgeMs = 30_000,
@@ -214,6 +218,7 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     load: () => getAgentStatusSnapshot({
       loadAgents,
       loadSyntheticAgents,
+      loadDefaultAgentRuntime,
       registry: agentRegistry,
       healthTimeoutMs: agentHealthTimeoutMs,
       dependencyTimeoutMs: statusDependencyTimeoutMs,
@@ -365,13 +370,16 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     ]);
     status.agents = agentSnapshot.agents;
     status.claudeAuth = agentSnapshot.claudeAuth;
-    if (agentSnapshot.agentAuth) status.agentAuth = agentSnapshot.agentAuth;
+    if (agentSnapshot.agentAuth) {
+      status.agentAuth = agentSnapshot.agentAuth;
+      status.agentAuthObservedAt = agentSnapshot.agentAuthObservedAt;
+    }
     status.indexing = indexing;
     // The operational warning below belongs to this snapshot only; never mutate
     // the cached summarization warning array.
     const warnings = [...cachedWarnings];
     const agentRuntime = agentRegistry.getOperationalStatus?.();
-    if (agentRuntime && agentSnapshot.usesDocker) {
+    if (agentRuntime && agentSnapshot.mayUseDocker) {
       status.agentRuntime = agentRuntime;
       const image = agentRuntime.unifiedAgentImage;
       if (image.status === 'unavailable') {
@@ -609,11 +617,15 @@ function formatCooldownUntil(until: string): string {
 async function getAgentStatusSnapshot({
   loadAgents,
   loadSyntheticAgents,
+  loadDefaultAgentRuntime,
   registry,
   healthTimeoutMs,
   dependencyTimeoutMs,
   now,
 }: AgentStatusSnapshotDeps): Promise<AgentStatusSnapshot> {
+  // Capture before the config read. A cache hit or a slow probe can deliver
+  // this observation after a newer config has already been projected.
+  const observedAt = now();
   // These are independent persisted documents. Loading them together avoids
   // adding two database/contention waits to the critical path.
   const [configuredResult, syntheticResult] = await Promise.allSettled([
@@ -671,17 +683,20 @@ async function getAgentStatusSnapshot({
   const enabledConfigs = configuredAgents.filter(agent => agent.enabled);
   if (enabledLegacyClaudeAgent) enabledConfigs.push(enabledLegacyClaudeAgent.config);
   const defaultRuntime = enabledConfigs.some(config => !config.runtime?.trim())
-    ? await withTimeout(effectiveAgentRuntimeName(null), dependencyTimeoutMs, undefined)
+    ? await withTimeout(loadDefaultAgentRuntime(), dependencyTimeoutMs, undefined)
     : undefined;
-  const usesDocker = (config: AgentConfig): boolean => {
+  const runtimeFor = (config: AgentConfig): 'docker' | 'remote' | 'unresolved' => {
     const runtime = config.runtime?.trim() ? selectedAgentRuntimeName(config) : defaultRuntime;
-    return runtime !== undefined && runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME;
+    if (runtime === undefined) return 'unresolved';
+    return runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME ? 'remote' : 'docker';
   };
   const authById = new Map(enabledConfigs.map(config => [
     config.id, buildAgentAuthStatus(config, healthTimeoutMs, now()),
   ]));
   const statusFor = async (config: AgentConfig, probeAgent?: Agent): Promise<AgentStatus> => {
-    if (!usesDocker(config)) {
+    const runtime = runtimeFor(config);
+    if (runtime === 'unresolved') return buildDisconnectedAgentStatus(config);
+    if (runtime === 'remote') {
       const auth = await authById.get(config.id);
       return { id: config.id, type: config.type, alias: config.alias,
         status: auth?.status === 'ready' ? 'connected' : 'disconnected' };
@@ -697,7 +712,10 @@ async function getAgentStatusSnapshot({
   // requiring a registered synthetic facade here would make every configured pool
   // look degraded until another API route happened to initialize the registry.
   const directProbeAgents = buildDirectStatusProbes(
-    syntheticAgents.length > 0 ? enabledConfigs : enabledConfigs.filter(usesDocker),
+    enabledConfigs.filter(config => {
+      const runtime = runtimeFor(config);
+      return runtime === 'docker' || (runtime === 'remote' && syntheticAgents.length > 0);
+    }),
     config => registeredById.get(config.id) ?? registeredByAlias.get(config.alias),
     registry,
   );
@@ -709,7 +727,8 @@ async function getAgentStatusSnapshot({
     loadSyntheticConfigs: async () => syntheticAgents,
     getDirectAgent: alias => directProbeAgents.get(alias),
   });
-  const allAgentsUseDocker = enabledConfigs.length > 0 && enabledConfigs.every(usesDocker);
+  const allAgentsUseDocker = enabledConfigs.length > 0
+    && enabledConfigs.every(config => runtimeFor(config) === 'docker');
 
   const syntheticStatusesPromise = Promise.all(syntheticAgents
     .filter(pool => pool.enabled)
@@ -749,7 +768,8 @@ async function getAgentStatusSnapshot({
   return {
     agents: [...directStatuses, ...syntheticStatuses],
     agentAuth,
-    usesDocker: enabledConfigs.some(usesDocker),
+    agentAuthObservedAt: new Date(observedAt).toISOString(),
+    mayUseDocker: enabledConfigs.some(config => runtimeFor(config) !== 'remote'),
     claudeAuth: claude.length === 0
       ? 'not_applicable'
       : claude.some(agent => agent.status === 'ready')
