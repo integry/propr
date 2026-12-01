@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import type { ExtensionCatalogEntry, ExtensionLibraryServer, ExtensionSecretStatus } from '@propr/shared';
 import { discoverExtensionTools } from '../../../api/extensionProfilesApi';
+import SecretInput from '../SecretInput';
 import { ExtensionItemPicker } from './ExtensionItemPicker';
 import { ServerOAuthFields } from './ExtensionOAuthFields';
 import { SERVER_NAME_MAX } from './extensionValidation';
@@ -128,6 +129,7 @@ export function ServerAccessFields({ server, configured, token, tokenDropped, re
   onChange: Patch;
   onToken: (token: string) => void;
 }) {
+  const tokenId = useId();
   const bearer = server.kind === 'https' && server.authentication === 'bearer';
   return (
     <>
@@ -152,14 +154,16 @@ export function ServerAccessFields({ server, configured, token, tokenDropped, re
         )}
       </div>
       {bearer && (
-        <label className={labelClass}>
-          Bearer token{' '}
-          <span className="text-[12px] text-slate-500">({configured && !tokenDropped ? 'saved' : 'not set'})</span>
-          <input type="password" autoComplete="new-password" className={inputClass} value={token}
+        <div>
+          <label className={labelClass} htmlFor={tokenId}>
+            Bearer token{' '}
+            <span className="text-[12px] text-slate-500">({configured && !tokenDropped ? 'saved' : 'not set'})</span>
+          </label>
+          <SecretInput id={tokenId} label="bearer token" className={inputClass} value={token}
             placeholder={configured && !tokenDropped ? 'Leave blank to keep the saved token' : 'Enter the token'}
-            onChange={event => onToken(event.target.value)} />
+            onChange={onToken} />
           {configured && tokenDropped && !token && <span className="mt-1 block text-[12px] text-amber-800">Changing the name or endpoint clears the stored token. Enter it again.</span>}
-        </label>
+        </div>
       )}
       {server.kind === 'https' && server.authentication === 'oauth' && (
         <ServerOAuthFields server={server} redirectUri={redirectUri} urlValid={urlValid} secretConfigured={configured} secret={token} secretDropped={tokenDropped} onChange={onChange} onSecret={onToken} />

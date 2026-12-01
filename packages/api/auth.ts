@@ -45,6 +45,7 @@ import {
 } from './connectAuth.js';
 import {
     authenticatedUserResponse,
+    isBootstrapAdmin,
     resolveAuthorization,
     resolveInstanceAuthorization,
     type InstanceAuthorization,
@@ -57,6 +58,7 @@ import { timeApiStage } from './apiPerformanceTiming.js';
 import { createCorsOriginValidator } from './corsValidation.js';
 import { loopbackOAuthStartRedirect } from './authLoopbackOrigin.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from './deviceAuth.js';
+import type { FlySetupSession } from './flySetupSession.js';
 
 declare module 'express-session' {
     interface SessionData {
@@ -188,6 +190,26 @@ async function completeAuthenticatedSessionWithPreviewCredential(req: Request, r
     clearReauthReason(req, res);
     await captureLoginGrants(req);
     completeAuthenticatedSession(req, res);
+}
+
+export function createFlySetupSessionHandler(handoff: FlySetupSession): RequestHandler {
+    return (req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        const claim = handoff.take(req);
+        if (claim) res.append('Set-Cookie', claim.clearCookie);
+        if (!claim || !isBootstrapAdmin(claim.user.username) || !isUserWhitelisted(claim.user.username)) {
+            res.redirect(getDefaultRedirectUrl());
+            return;
+        }
+        req.login(claim.user, { session: true }, error => {
+            if (error) {
+                console.error('Fly setup session could not be saved');
+                res.redirect(getDefaultRedirectUrl());
+                return;
+            }
+            void completeAuthenticatedSessionWithPreviewCredential(req, res).catch(next);
+        });
+    };
 }
 
 /** Durable grant capture shared by every browser sign-in path. Never fails the login. */
