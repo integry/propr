@@ -157,15 +157,7 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
   const chatHistory = buildInitialChatHistory(importedSource ? planTitle : draft.initial_prompt, validatedPlan.length);
   correlatedLogger.info({ taskCount: validatedPlan.length, messageCount: chatHistory.length }, 'Built initial chat history for refinement');
 
-  // Serialize chat history with error handling
-  let chatHistoryJson: string;
-  try {
-    chatHistoryJson = JSON.stringify(chatHistory);
-  } catch (error) {
-    correlatedLogger.warn({ error: (error as Error).message }, 'Failed to serialize chat history, using empty array');
-    chatHistoryJson = '[]';
-  }
-
+  const chatHistoryJson = serializeInitialChatHistory(chatHistory, correlatedLogger);
   const completed = await persistGenerationCompletion({
     database: db,
     draftId,
@@ -196,6 +188,18 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
   }
 
   return validatedPlan;
+}
+
+function serializeInitialChatHistory(
+  chatHistory: ReturnType<typeof buildInitialChatHistory>,
+  correlatedLogger: Pick<typeof logger, 'warn'>,
+): string {
+  try {
+    return JSON.stringify(chatHistory);
+  } catch (error) {
+    correlatedLogger.warn({ error: (error as Error).message }, 'Failed to serialize chat history, using empty array');
+    return '[]';
+  }
 }
 
 async function generateRepositoryContext(options: GeneratePlanOptions & {

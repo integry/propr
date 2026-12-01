@@ -9,7 +9,7 @@ import logger from '../../utils/logger.js';
 import { estimateLlmDuration } from '../../utils/llmEstimation.js';
 import { PlanImportInputError } from '../planning/planningErrors.js';
 import {
-  updateTraceForRun, validatePromptTokens, CLAUDE_CODE_OVERHEAD, PlanningFailedError, getModelHardLimit, getRawInputCharLimit
+  updateTraceForRun, validatePromptTokens, CLAUDE_CODE_OVERHEAD, PlanningFailedError, getModelHardLimit, getRawInputCharLimit, type MinimalLogger
 } from '../planning/index.js';
 import { enforceGranularity } from './granularity.js';
 import { buildPlanImportPrompt, PLAN_IMPORT_SOURCE_FILE } from './planImport.js';
@@ -21,7 +21,7 @@ import type { CallLLMOptions, CallLLMForPlanResult } from './types.js';
 
 export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPlanResult> {
   const {
-    draftId, runId, fullContext, githubToken, repository, correlationId, tokenLimit, model,
+    draftId, runId, fullContext, repository, correlationId, tokenLimit, model,
   } = opts;
   const importing = opts.mode === 'import';
   const importPrompt = importing ? buildPlanImportPrompt() : '';
@@ -113,6 +113,14 @@ export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPl
     return { plan };
   }
 
+  return generatePlanFromRepositoryContext(opts, correlatedLogger);
+}
+
+async function generatePlanFromRepositoryContext(
+  opts: Exclude<CallLLMOptions, { mode: 'import' }>,
+  correlatedLogger: MinimalLogger,
+): Promise<CallLLMForPlanResult> {
+  const { draftId, fullContext, githubToken, repository, correlationId, model } = opts;
   const { worktreePath, granularity, repairModel } = opts;
   const issueRef = { number: 0, repoOwner: repository.split('/')[0] || 'unknown', repoName: repository.split('/')[1] || 'unknown' };
   // Build metadata for LLM log tracking

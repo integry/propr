@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { PlannerAttachment, GenerationTrace, getAttachmentUrl } from '../../api/proprApi';
 import { Paperclip, Loader2 } from 'lucide-react';
 import { AttachmentChip, RemoteAttachmentChip } from './ComposerControls';
@@ -13,6 +13,13 @@ interface Repo { name: string; enabled: boolean; baseBranch?: string; starred?: 
 // New plans only resolve the repository's branch; an existing draft can also report a branch it could not use.
 const scopeErrorFor = (isNewMode: boolean, branchError: string | null, repoError: string | null) => (isNewMode ? repoError : branchError || repoError);
 
+function normalizePlanImportFile(file: File): File {
+  if ((!file.type || file.type === 'application/octet-stream') && /\.(txt|md|csv|json|log)$/i.test(file.name)) {
+    return new File([file], file.name, { type: 'text/plain' });
+  }
+  return file;
+}
+
 // Extracted: Attachments section
 const AttachmentsSection: React.FC<{
   isNewMode: boolean;
@@ -24,10 +31,16 @@ const AttachmentsSection: React.FC<{
   onRemoveFile: (attachmentId: string) => void;
   isUploading: boolean;
   isGenerating: boolean;
-  fileInputRef: React.RefObject<HTMLInputElement | null>;
-  onFileInputChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onUploadFile: (file: File) => Promise<void>;
   attachButtonPressed?: boolean;
-}> = ({ isNewMode, importing, localFiles, files, draftId, onRemoveLocalFile, onRemoveFile, isUploading, isGenerating, fileInputRef, onFileInputChange, attachButtonPressed }) => {
+}> = ({ isNewMode, importing, localFiles, files, draftId, onRemoveLocalFile, onRemoveFile, isUploading, isGenerating, onUploadFile, attachButtonPressed }) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const handleFileInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    for (const file of Array.from(event.target.files ?? [])) {
+      await onUploadFile(importing ? normalizePlanImportFile(file) : file);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
   const safeLocalFiles = Array.isArray(localFiles) ? localFiles : [];
   const safeFiles = Array.isArray(files) ? files : [];
   const hasLocalFiles = isNewMode && safeLocalFiles.length > 0;
@@ -40,7 +53,7 @@ const AttachmentsSection: React.FC<{
       <input
         type="file"
         ref={fileInputRef}
-        onChange={onFileInputChange}
+        onChange={handleFileInputChange}
         className="hidden"
         accept={importing ? 'text/plain,text/markdown,text/csv,application/json,.md,.csv,.log,.txt,.json' : 'image/*,.log,.txt,.json'}
         aria-label={importing ? 'Attach plan files' : undefined}
@@ -119,8 +132,7 @@ interface SetupWizardLeftPaneProps {
   onRemoveFile: (attachmentId: string) => void;
   onRemoveLocalFile?: (fileIndex: number) => void;
   isUploading: boolean;
-  fileInputRef: React.RefObject<HTMLInputElement | null>;
-  onFileInputChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onUploadFile: (file: File) => Promise<void>;
   error: string | null;
   generationError: string | null;
   isGenerating: boolean;
@@ -135,6 +147,26 @@ interface SetupWizardLeftPaneProps {
   attachButtonPressed?: boolean;
   /** Generation settings and the Generate button, docked to the bottom edge of the prompt box. */
   composerFooter?: React.ReactNode;
+}
+
+function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, composerDisabled }: Pick<SetupWizardLeftPaneProps, 'importing' | 'onModeChange' | 'modeChangeDisabled'> & { composerDisabled: boolean }) {
+  if (!onModeChange) {
+    return importing ? <h2 className="mt-3 text-sm font-medium text-slate-700">Import existing plan</h2> : null;
+  }
+
+  return (
+    <fieldset aria-label="Plan source" disabled={modeChangeDisabled || composerDisabled} className="mt-3 flex flex-wrap gap-2">
+      {(['generate', 'import'] as const).map(mode => {
+        const selected = (mode === 'import') === Boolean(importing);
+        return (
+          <label key={mode} className={`inline-flex min-h-9 cursor-pointer items-center rounded-md border px-2.5 text-xs sm:px-3 sm:text-sm focus-within:ring-2 focus-within:ring-teal-600 ${selected ? 'border-teal-600 bg-teal-50 font-medium text-teal-900' : 'border-slate-200 text-slate-600'}`}>
+            <input type="radio" name="plan-source" className="sr-only" checked={selected} onChange={() => onModeChange(mode === 'import' ? mode : undefined)} />
+            {mode === 'import' ? 'Import existing plan' : 'Describe a request'}
+          </label>
+        );
+      })}
+    </fieldset>
+  );
 }
 
 export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
@@ -164,8 +196,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   onRemoveFile,
   onRemoveLocalFile,
   isUploading,
-  fileInputRef,
-  onFileInputChange,
+  onUploadFile,
   error,
   generationError,
   isGenerating,
@@ -178,120 +209,111 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   hideManualFileSelector,
   attachButtonPressed,
   composerFooter,
-}) => (
-  <div data-testid="setup-wizard-left-pane" className={`w-full ${importing ? 'md:max-w-4xl md:mx-auto' : 'md:w-[65%]'} md:min-w-0 h-auto md:h-full flex flex-col`}>
-    {/* Header with repo/branch - Toolbar border for alignment with right pane */}
-    <div className="px-4 py-2 md:px-6 md:py-3 border-b border-gray-300">
-      {/* With enlarged text the phase pill wraps under repo and branch instead of running beneath the context pane. */}
-      <div className="flex flex-wrap items-center gap-2 text-sm">
-        {/* Repo and branch share the row with the phase pill, so their percentage widths are of this box. Sized by
-            their content, they push the pill to its own line before either has to be cut short. */}
-        <div className="flex min-w-0 flex-auto items-center gap-1.5 sm:gap-2">
-          {isNewMode ? (
-            <NewModeHeader
-              reposLoading={reposLoading}
-              selectedRepo={selectedRepo}
-              selectedBaseBranch={selectedBaseBranch}
-              repos={repos}
-              onRepoChange={onRepoChange}
-              baseBranch={baseBranch}
-              isLoadingBranches={isRepoLoading}
-              branchError={repoError}
-            />
-          ) : (
-            <EditModeHeader
-              repository={repository}
-              isRepoLoading={isRepoLoading}
-              baseBranch={baseBranch}
-              selectedBaseBranch={selectedBaseBranch}
-              configuredBaseBranch={configuredBaseBranch}
-              branchError={branchError}
-              repoError={repoError}
-              repos={repos}
-              onRepoChange={onRepoChange || (() => {})}
-              reposLoading={reposLoading}
-            />
-          )}
-        </div>
-        <StudioPhaseSwitcher wrap />
-      </div>
-      <ScopeError message={scopeErrorFor(isNewMode, branchError, repoError)} />
-      {onModeChange ? (
-        <fieldset aria-label="Plan source" disabled={modeChangeDisabled || isGenerating || isUploading} className="mt-3 flex flex-wrap gap-2">
-          {(['generate', 'import'] as const).map(mode => {
-            const selected = (mode === 'import') === Boolean(importing);
-            return (
-              <label key={mode} className={`inline-flex min-h-9 cursor-pointer items-center rounded-md border px-2.5 text-xs sm:px-3 sm:text-sm focus-within:ring-2 focus-within:ring-teal-600 ${selected ? 'border-teal-600 bg-teal-50 font-medium text-teal-900' : 'border-slate-200 text-slate-600'}`}>
-                <input type="radio" name="plan-source" className="sr-only" checked={selected} onChange={() => onModeChange(mode === 'import' ? mode : undefined)} />
-                {mode === 'import' ? 'Import existing plan' : 'Describe a request'}
-              </label>
-            );
-          })}
-        </fieldset>
-      ) : importing && <h2 className="mt-3 text-sm font-medium text-slate-700">Import existing plan</h2>}
-    </div>
-
-    {/* One composer: prompt, attachments and generation settings. Desktop draws it as one bordered box;
-        a phone runs it edge to edge as part of the white page, divided by hairlines. */}
-    <div className="md:flex-1 md:min-h-0 md:overflow-auto md:p-4">
-      <div data-testid="setup-composer" className="flex flex-col border-b border-slate-100 bg-white md:rounded-lg md:border md:border-slate-200 md:focus-within:border-slate-300 md:focus-within:ring-1 md:focus-within:ring-slate-200">
-        <textarea
-          ref={textareaRef}
-          value={prompt}
-          onChange={(e) => onPromptChange(e.target.value)}
-          onInput={autoResize}
-          onPaste={onPaste}
-          disabled={isGenerating || isUploading}
-          aria-label={importing ? 'Plan source text' : undefined}
-          placeholder={importing ? 'Paste your existing plan here or attach a text file below…' : 'Describe the feature, bug fix, or improvement you want to implement...'}
-          className={`w-full md:rounded-t-lg text-base text-gray-900 placeholder-gray-400 resize-none leading-relaxed p-4 focus:outline-none max-h-[60vh] ${importing ? 'min-h-[176px] md:min-h-[160px]' : 'min-h-[320px] md:min-h-[160px]'} ${
-            isGenerating || isUploading ? 'opacity-70 cursor-not-allowed bg-gray-50' : ''
-          }`}
-        />
-        <div className="px-4 py-3 border-t border-slate-100">
-          <div className="flex flex-col gap-3">
-            <AttachmentsSection
-              isNewMode={isNewMode}
-              importing={importing}
-              localFiles={localFiles}
-              files={files}
-              draftId={draftId}
-              onRemoveLocalFile={onRemoveLocalFile}
-              onRemoveFile={onRemoveFile}
-              isUploading={isUploading}
-              isGenerating={isGenerating}
-              fileInputRef={fileInputRef}
-              onFileInputChange={onFileInputChange}
-              attachButtonPressed={attachButtonPressed}
-            />
-            {!hideManualFileSelector && (
-              <ManualFileSelector
-                manualFiles={manualFiles}
-                onAddFile={onAddManualFile}
-                onRemoveFile={onRemoveManualFile}
-                disabled={isGenerating || isUploading}
+}) => {
+  const composerDisabled = isGenerating || isUploading;
+  const displayError = error || generationError;
+  return (
+    <div data-testid="setup-wizard-left-pane" className={`w-full ${importing ? 'md:max-w-4xl md:mx-auto' : 'md:w-[65%]'} md:min-w-0 h-auto md:h-full flex flex-col`}>
+      {/* Header with repo/branch - Toolbar border for alignment with right pane */}
+      <div className="px-4 py-2 md:px-6 md:py-3 border-b border-gray-300">
+        {/* With enlarged text the phase pill wraps under repo and branch instead of running beneath the context pane. */}
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          {/* Repo and branch share the row with the phase pill, so their percentage widths are of this box. Sized by
+              their content, they push the pill to its own line before either has to be cut short. */}
+          <div className="flex min-w-0 flex-auto items-center gap-1.5 sm:gap-2">
+            {isNewMode ? (
+              <NewModeHeader
+                reposLoading={reposLoading}
+                selectedRepo={selectedRepo}
+                selectedBaseBranch={selectedBaseBranch}
+                repos={repos}
+                onRepoChange={onRepoChange}
+                baseBranch={baseBranch}
+                isLoadingBranches={isRepoLoading}
+                branchError={repoError}
+              />
+            ) : (
+              <EditModeHeader
+                repository={repository}
+                isRepoLoading={isRepoLoading}
+                baseBranch={baseBranch}
+                selectedBaseBranch={selectedBaseBranch}
+                configuredBaseBranch={configuredBaseBranch}
+                branchError={branchError}
+                repoError={repoError}
+                repos={repos}
+                onRepoChange={onRepoChange || (() => {})}
+                reposLoading={reposLoading}
               />
             )}
           </div>
+          <StudioPhaseSwitcher wrap />
         </div>
-        {composerFooter && (
-          <div data-testid="composer-footer" className="rounded-b-lg border-t border-slate-200 bg-slate-50 px-3 py-2">
-            {composerFooter}
-          </div>
-        )}
+        <ScopeError message={scopeErrorFor(isNewMode, branchError, repoError)} />
+        <PlanSourceSelector importing={importing} onModeChange={onModeChange} modeChangeDisabled={modeChangeDisabled} composerDisabled={composerDisabled} />
       </div>
-    </div>
 
-    {/* Error display - above footer */}
-    {(error || generationError) && (
-      <div className="px-6 py-3 bg-red-50 border-b border-red-200 text-red-700 text-sm">
-        {error || generationError}
+      {/* One composer: prompt, attachments and generation settings. Desktop draws it as one bordered box;
+          a phone runs it edge to edge as part of the white page, divided by hairlines. */}
+      <div className="md:flex-1 md:min-h-0 md:overflow-auto md:p-4">
+        <div data-testid="setup-composer" className="flex flex-col border-b border-slate-100 bg-white md:rounded-lg md:border md:border-slate-200 md:focus-within:border-slate-300 md:focus-within:ring-1 md:focus-within:ring-slate-200">
+          <textarea
+            ref={textareaRef}
+            value={prompt}
+            onChange={(e) => onPromptChange(e.target.value)}
+            onInput={autoResize}
+            onPaste={onPaste}
+            disabled={composerDisabled}
+            aria-label={importing ? 'Plan source text' : undefined}
+            placeholder={importing ? 'Paste your existing plan here or attach a text file below…' : 'Describe the feature, bug fix, or improvement you want to implement...'}
+            className={`w-full md:rounded-t-lg text-base text-gray-900 placeholder-gray-400 resize-none leading-relaxed p-4 focus:outline-none max-h-[60vh] ${importing ? 'min-h-[176px] md:min-h-[160px]' : 'min-h-[320px] md:min-h-[160px]'} ${
+              composerDisabled ? 'opacity-70 cursor-not-allowed bg-gray-50' : ''
+            }`}
+          />
+          <div className="px-4 py-3 border-t border-slate-100">
+            <div className="flex flex-col gap-3">
+              <AttachmentsSection
+                isNewMode={isNewMode}
+                importing={importing}
+                localFiles={localFiles}
+                files={files}
+                draftId={draftId}
+                onRemoveLocalFile={onRemoveLocalFile}
+                onRemoveFile={onRemoveFile}
+                isUploading={isUploading}
+                isGenerating={isGenerating}
+                onUploadFile={onUploadFile}
+                attachButtonPressed={attachButtonPressed}
+              />
+              {!hideManualFileSelector && (
+                <ManualFileSelector
+                  manualFiles={manualFiles}
+                  onAddFile={onAddManualFile}
+                  onRemoveFile={onRemoveManualFile}
+                  disabled={composerDisabled}
+                />
+              )}
+            </div>
+          </div>
+          {composerFooter && (
+            <div data-testid="composer-footer" className="rounded-b-lg border-t border-slate-200 bg-slate-50 px-3 py-2">
+              {composerFooter}
+            </div>
+          )}
+        </div>
       </div>
-    )}
-    {showGenerationProgress && (
-      <div className="px-6 py-3 border-b border-gray-100">
-        <GenerationProgress trace={generationTrace} onAbort={onAbort} />
-      </div>
-    )}
-  </div>
-);
+
+      {/* Error display - above footer */}
+      {displayError && (
+        <div className="px-6 py-3 bg-red-50 border-b border-red-200 text-red-700 text-sm">
+          {displayError}
+        </div>
+      )}
+      {showGenerationProgress && (
+        <div className="px-6 py-3 border-b border-gray-100">
+          <GenerationProgress trace={generationTrace} onAbort={onAbort} />
+        </div>
+      )}
+    </div>
+  );
+};

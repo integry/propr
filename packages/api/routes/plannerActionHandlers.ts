@@ -65,6 +65,49 @@ interface PlannerActionAuthorizationDeps {
   runGeneration?: typeof runBackgroundGeneration;
 }
 
+async function checkGenerationReadiness(
+  draftId: string,
+  draft: Record<string, unknown>,
+  hasRunningContainer: typeof hasRunningPlannerContainer,
+) {
+  if (isDraftOperationActive(draft.status)) return { status: 409, error: 'Another operation is already running for this draft' };
+  if (await hasRunningContainer(draftId, 'plan-generation')) return { status: 409, error: 'Plan generation is already running for this draft' };
+
+  const [owner, repoName] = (draft.repository as string).split('/');
+  if (!owner || !repoName) return { status: 400, error: 'Invalid repository format' };
+}
+
+async function getImportGenerationConfig(
+  body: GenerateRequestBody,
+  repository: string,
+  savedBaseBranch?: string,
+): Promise<GenerateRequestBody> {
+  const { baseBranch, generationModel } = body;
+  if (baseBranch || savedBaseBranch) return { baseBranch, generationModel };
+
+  const repositoryName = repository.toLowerCase();
+  const configured = (await loadMonitoredReposRaw()).find(repo => repo.enabled && repo.name.toLowerCase() === repositoryName);
+  return { baseBranch: configured?.baseBranch || configured?.defaultBranch, generationModel };
+}
+
+const generationErrorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
+
+async function releaseFailedGenerationClaim(db: Knex, draftId: string, error: unknown): Promise<void> {
+  try {
+    await db('task_drafts').where({ draft_id: draftId, status: 'generating' }).update({
+      status: 'failed',
+      generation_trace: JSON.stringify({
+        steps: [],
+        error: generationErrorMessage(error, 'Failed to start plan generation'),
+        failedAt: new Date().toISOString()
+      }),
+      updated_at: db.fn.now()
+    });
+  } catch (updateError) {
+    console.error('Failed to release generation claim:', updateError);
+  }
+}
+
 export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {
   const resolveMetadataToken = deps.resolveMetadataToken ?? resolveGitHubMetadataToken;
   const verifyRepositoryAccess = deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess;
@@ -78,7 +121,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     const body = req.body as GenerateRequestBody;
     const validationError = validateGenerateRequest(body);
     if (validationError) { res.status(400).json({ error: validationError }); return; }
-    const { draftId = '', baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, excludedFiles } = body;
+    const { draftId = '', contextRepositories } = body;
 
     const correlationId = generateCorrelationId();
     let generationClaimed = false;
@@ -96,17 +139,8 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
         res.status(409).json({ error: 'Another planner operation is still preparing this draft' });
         return;
       }
-      if (isDraftOperationActive(draft.status)) {
-        res.status(409).json({ error: 'Another operation is already running for this draft' });
-        return;
-      }
-      if (await hasRunningContainer(draftId, 'plan-generation')) {
-        res.status(409).json({ error: 'Plan generation is already running for this draft' });
-        return;
-      }
-
-      const [owner, repoName] = (draft.repository as string).split('/');
-      if (!owner || !repoName) { res.status(400).json({ error: 'Invalid repository format' }); return; }
+      const readinessError = await checkGenerationReadiness(draftId, draft, hasRunningContainer);
+      if (readinessError) { res.status(readinessError.status).json({ error: readinessError.error }); return; }
 
       const accessToken = await resolveMetadataToken(req);
       await verifyPlannerRepositoryAccess(
@@ -123,15 +157,8 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
         ? { worktreePath: undefined, authToken: '' }
         : await setupRepository({ repository: draft.repository as string }, accessToken);
 
-      let importBaseBranch = baseBranch;
-      if (importing && !importBaseBranch && !savedConfig?.baseBranch) {
-        const repository = String(draft.repository).toLowerCase();
-        const configured = (await loadMonitoredReposRaw()).find(repo => repo.enabled && repo.name.toLowerCase() === repository);
-        importBaseBranch = configured?.baseBranch || configured?.defaultBranch;
-      }
-      await updateDraftContextConfig(db, draftId, draft, importing
-        ? { baseBranch: importBaseBranch, generationModel }
-        : { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, excludedFiles });
+      const config = importing ? await getImportGenerationConfig(body, String(draft.repository), savedConfig?.baseBranch) : body;
+      await updateDraftContextConfig(db, draftId, draft, config);
 
       generationClaimed = await claimDraftOperation(db, draftId, 'generating', {
         updates: { generation_trace: JSON.stringify({
@@ -140,10 +167,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
           runId: correlationId,
         }) }
       });
-      if (!generationClaimed) {
-        res.status(409).json({ error: 'Another operation is already running for this draft' });
-        return;
-      }
+      if (!generationClaimed) { res.status(409).json({ error: 'Another operation is already running for this draft' }); return; }
 
       res.status(202).json({ success: true, status: 'generating', message: 'Plan generation started', runId: correlationId });
 
@@ -151,22 +175,8 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     } catch (error) {
       if (await handleGitHubRepositoryAccessError(req, res, error)) return;
       console.error('Generate plan error:', error);
-      if (generationClaimed && !res.headersSent) {
-        try {
-          await db('task_drafts').where({ draft_id: draftId, status: 'generating' }).update({
-            status: 'failed',
-            generation_trace: JSON.stringify({
-              steps: [],
-              error: error instanceof Error ? error.message : 'Failed to start plan generation',
-              failedAt: new Date().toISOString()
-            }),
-            updated_at: db.fn.now()
-          });
-        } catch (updateError) {
-          console.error('Failed to release generation claim:', updateError);
-        }
-      }
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate plan' });
+      if (generationClaimed && !res.headersSent) await releaseFailedGenerationClaim(db, draftId, error);
+      res.status(500).json({ error: generationErrorMessage(error, 'Failed to generate plan') });
     } finally {
       if (preparationClaimed) releaseDraftPreparation(draftId, 'plan-generation');
     }

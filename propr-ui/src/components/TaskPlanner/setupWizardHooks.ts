@@ -317,10 +317,11 @@ export function usePromptPersistence(
   draftId: string | undefined,
   prompt: string,
   initialPrompt: string | undefined,
-  persistOnInitialDraft = false,
+  options: boolean | { persistOnInitialDraft?: boolean; preserveWhitespace?: boolean } = false,
   onPersisted?: (update: PromptPersistedUpdate) => void,
-  preserveWhitespace = false,
 ) {
+  const { persistOnInitialDraft = false, preserveWhitespace = false } =
+    typeof options === 'boolean' ? { persistOnInitialDraft: options } : options;
   const savedPrompt = preserveWhitespace ? prompt : prompt.trim();
   const { debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef } = useDebouncedDraftPersistence(preserveWhitespace ? initialPrompt || '' : (initialPrompt || '').trim(), draftId);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());

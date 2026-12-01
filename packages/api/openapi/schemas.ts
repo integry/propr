@@ -43,22 +43,17 @@ export const CreatePlannerDraftRequest = component('CreatePlannerDraftRequest', 
 }));
 
 export const CreatedPlannerDraft = component('CreatedPlannerDraft', z.object({
-  draft_id: z.string(),
-  repository: z.string(),
+  draft_id: z.string(), repository: z.string(),
   initial_prompt: z.string().nullable(),
-  name: z.string(),
-  status: z.literal('draft'),
+  name: z.string(), status: z.literal('draft'),
   context_config: z.string().nullable().describe('Serialized draft configuration, including mode when specified.'),
 }).loose());
 
-export const Health = component('Health', z.object({
-  status: z.literal('ok'),
-}), 'Liveness probe result.');
+export const Health = component('Health', z.object({ status: z.literal('ok') }), 'Liveness probe result.');
 
 export const DesktopAuthenticationCapabilities = component('DesktopAuthenticationCapabilities', z.object({
   protocolVersion: z.literal(2),
-  browserPairing: z.boolean(),
-  instanceBearerTokens: z.boolean(),
+  browserPairing: z.boolean(), instanceBearerTokens: z.boolean(),
   socketIoBearerAuthentication: z.boolean(),
 }));
 
@@ -154,9 +149,7 @@ export const AuthenticatedUser = component('AuthenticatedUser', z.object({
   authorizationSource: z.enum(['bootstrap', 'local', 'managed', 'implicit', 'demo']),
 }), 'The signed-in GitHub user and their instance role.');
 
-export const DemoModeStatus = component('DemoModeStatus', z.object({
-  demoMode: z.boolean(),
-}));
+export const DemoModeStatus = component('DemoModeStatus', z.object({ demoMode: z.boolean() }));
 
 export const AttributedUser = component('AttributedUser', z.object({
   id: z.string().describe('Stable GitHub numeric user id.'),
@@ -196,8 +189,7 @@ export const TaskSummary = component('TaskSummary', z.object({
 export const TaskPage = component('TaskPage', z.object({
   tasks: z.array(TaskSummary),
   total: z.number().int().describe('Matching runs, or matching tasks with `groupBy=task`.'),
-  offset: z.number().int(),
-  limit: z.number().int(),
+  offset: z.number().int(), limit: z.number().int(),
   totalRuns: z.number().int().optional().describe('With `groupBy=task`: matching runs across all tasks.'),
 }), 'A page of task runs.');
 
@@ -317,9 +309,7 @@ export const AssignableUsers = component('AssignableUsers', z.object({
   truncated: z.boolean().describe('True when the repository has more assignable users than were listed.'),
 }), 'Users that can be assigned to issues and pull requests of a repository.');
 
-export const NotificationUnreadCount = component('NotificationUnreadCount', z.object({
-  unreadCount: z.number().int().min(0),
-}));
+export const NotificationUnreadCount = component('NotificationUnreadCount', z.object({ unreadCount: z.number().int().min(0) }));
 
 /** Generic JSON object for documented routes whose body is not modelled yet. */
 export const JsonObject = component('JsonObject', z.object({}).loose(), 'A JSON object whose fields are not documented yet.');
@@ -430,13 +420,9 @@ export const FollowupHandoffStatus = component('FollowupHandoffStatus', z.object
   updatedAt: z.number().describe('Unix milliseconds of the last durable update.'),
 }), 'Operator-facing status of one durable follow-up publication handoff.');
 
-export const FollowupHandoffList = component('FollowupHandoffList', z.object({
-  handoffs: z.array(FollowupHandoffStatus),
-}));
+export const FollowupHandoffList = component('FollowupHandoffList', z.object({ handoffs: z.array(FollowupHandoffStatus) }));
 
-export const FollowupHandoffDetail = component('FollowupHandoffDetail', z.object({
-  status: FollowupHandoffStatus,
-}));
+export const FollowupHandoffDetail = component('FollowupHandoffDetail', z.object({ status: FollowupHandoffStatus }));
 
 export const FollowupHandoffRecoverySummary = component('FollowupHandoffRecoverySummary', z.object({
   inspected: z.number().int().nonnegative(),
