@@ -16,8 +16,9 @@ import { automationExtensionsSchema, extensionLibraryInputSchema, extensionPacka
 export const apiSchemas = z.registry<{ id: string }>();
 
 export function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
-  const described = (description ? schema.describe(description) : schema) as T;
-  return described.register(apiSchemas, { id });
+  const described = description ? schema.describe(description) : schema;
+  apiSchemas.add(described, { id });
+  return described;
 }
 
 const isoDateTime = z.string().meta({ format: 'date-time' });
@@ -320,7 +321,8 @@ export const JsonObject = component('JsonObject', z.object({}).loose(), 'A JSON 
 export const apiQuerySets = z.registry<{ id: string }>();
 
 export function querySet<T extends z.ZodObject>(id: string, schema: T): T {
-  return schema.register(apiQuerySets, { id });
+  apiQuerySets.add(schema, { id });
+  return schema;
 }
 
 export const ListTasksQuery = querySet('ListTasksQuery', z.object({
