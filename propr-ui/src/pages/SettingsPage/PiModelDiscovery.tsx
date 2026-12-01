@@ -11,6 +11,7 @@ interface PiModelDiscoveryProps {
   agentId?: string;
   refreshOnOpen: boolean;
   result: PiModelDiscoveryResult | null;
+  waitingForKeyEvidence: boolean;
   onResult: (result: PiModelDiscoveryResult | null) => void;
   selector: ModelSelectorProps;
   envVars?: Record<string, string>;
@@ -23,21 +24,30 @@ function getDiscoveryGroups(
   query: string,
   selector: Pick<ModelSelectorProps, 'supportedModels' | 'defaultModel'>,
   isReady: (id: string) => boolean,
+  requireReady: boolean,
 ) {
   const { supportedModels, defaultModel } = selector;
   const selectedIds = [...new Set([...supportedModels, ...(defaultModel ? [defaultModel] : [])])];
   const discovered = result?.models ?? [];
-  const matches = groupPiDiscoveredModels(discovered, query).flatMap(group => group.models);
-  const visible = new Map<string, { id: string; provider: string; model: string; name: string }>(
-    matches.slice(0, MAX_VISIBLE_MODELS).map(model => [model.id, model]),
-  );
-  const unavailable = new Set((result ? result.catalog : PI_MODELS.map(model => ({ id: model.id, credentialed: false })))
-    .filter(entry => !entry.credentialed && (result || !selectedIds.includes(entry.id))).map(entry => entry.id));
+  const discoveredIds = new Set(discovered.map(model => model.id));
+  const newlyReady = (result?.catalog ?? [])
+    .filter(entry => !entry.credentialed && !discoveredIds.has(entry.id) && isReady(entry.id))
+    .map(entry => ({ ...entry, model: entry.id, name: getModelDisplayName(entry.id) }));
+  const matches = groupPiDiscoveredModels([...discovered, ...newlyReady], query).flatMap(group => group.models);
+  const visible = new Map<string, { id: string; provider: string; model: string; name: string }>();
+  const unavailable = new Set((result?.catalog ?? PI_MODELS)
+    .filter(entry => requireReady ? !isReady(entry.id) : !selectedIds.includes(entry.id)).map(entry => entry.id));
+
+  for (const model of matches.slice(0, MAX_VISIBLE_MODELS)) {
+    if (isReady(model.id)) visible.set(model.id, model);
+    else unavailable.add(model.id);
+  }
 
   for (const id of selectedIds) {
     const provider = piModelProvider(id);
-    if (!result || !provider || !isReady(id)) {
-      if (result) unavailable.add(id);
+    if (!requireReady) continue;
+    if (!provider || !isReady(id)) {
+      unavailable.add(id);
       continue;
     }
     unavailable.delete(id);
@@ -46,7 +56,7 @@ function getDiscoveryGroups(
 
   const groups: ModelGroup[] = groupPiDiscoveredModels([...visible.values()], '')
     .map(group => ({ label: group.label, modelIds: group.models.map(model => model.id) }));
-  if (!result && selectedIds.length) groups.push({ label: 'Selected models', modelIds: selectedIds });
+  if (!requireReady && selectedIds.length) groups.push({ label: 'Selected models', modelIds: selectedIds });
   if (unavailable.size) groups.push({ label: 'Available after login', modelIds: [...unavailable], unavailable: true });
 
   return { groups, matchCount: matches.length };
@@ -55,11 +65,13 @@ function getDiscoveryGroups(
 function getDefaultSuggestion(result: PiModelDiscoveryResult | null, selector: ModelSelectorProps, isReady: (id: string) => boolean) {
   const { supportedModels, defaultModel } = selector;
   if (!result || !defaultModel) return;
-  const readySelection = supportedModels.find(isReady) ?? result.models[0]?.id;
+  const readySelection = supportedModels.find(isReady) ?? result.models.find(model => isReady(model.id))?.id;
   if (!isReady(defaultModel) && readySelection) return { defaultModel, readySelection };
 }
 
-const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnOpen, result, onResult, selector, envVars }) => {
+const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
+  agentId, refreshOnOpen, result, waitingForKeyEvidence, onResult, selector, envVars,
+}) => {
   const [query, setQuery] = useState('');
   const [request, setRequest] = useState(0);
   const [loading, setLoading] = useState(Boolean(agentId));
@@ -80,8 +92,8 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({ agentId, refreshOnO
     return () => { active = false; };
   }, [agentId, refreshOnOpen, request, onResult]);
 
-  const isReady = (id: string) => isPiModelReady(id, envVars, result?.providers);
-  const { groups, matchCount } = getDiscoveryGroups(result, query, selector, isReady);
+  const isReady = (id: string) => isPiModelReady(id, envVars, result);
+  const { groups, matchCount } = getDiscoveryGroups(result, query, selector, isReady, Boolean(result) || waitingForKeyEvidence);
   const suggestion = getDefaultSuggestion(result, selector, isReady);
   const discovered = result?.models ?? [];
 

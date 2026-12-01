@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { AGENT_DEFAULTS, AGENT_MODELS } from '@propr/shared';
 import type { AgentConfig } from '../src/api/proprTypes';
-import { mockConfiguration, mockPiSetup, piAstra, piDiscoveryResponse } from './coding-agents-configuration.fixtures';
+import { mockConfiguration, mockPiSetup, mockPiWithSavedGeminiKey, piAstra, piDiscoveryResponse } from './coding-agents-configuration.fixtures';
 
 const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const).map(type => ({
   id: `${type}-config`,
@@ -140,6 +140,33 @@ test('Pi shows model readiness after logging in to a provider other than the def
   await editor.getByRole('button', { name: 'Save Changes' }).click();
   await expect(editor).toHaveCount(0);
   expect(saved()?.defaultModel).toBe(piAstra);
+});
+
+test('clearing a saved Pi key disables its default and allows switching to a stored login', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const saved = await mockPiWithSavedGeminiKey(page);
+
+  const configuration = await openConfiguration(page);
+  await configuration.getByRole('button', { name: 'More actions for pi' }).click();
+  await configuration.getByRole('menuitem', { name: 'Edit path' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit agent' });
+  const google = editor.getByRole('region', { name: 'Google Gemini' });
+  await expect(google.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' })).toBeChecked();
+  await editor.getByRole('textbox', { name: /^GEMINI_API_KEY/ }).fill('');
+  await expect(google).toHaveCount(0);
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  expect(saved()).toBeUndefined();
+  await expect(editor.getByText('Select a default model from a provider with credentials.')).toBeVisible();
+  const discovery = editor.getByTestId('pi-model-discovery');
+  await discovery.scrollIntoViewIfNeeded();
+  await capture(page, discovery, 'pi-default-after-saved-key-removal');
+  await editor.getByText('Available after login').click();
+  await expect(editor.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' })).toBeDisabled();
+  await editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' }).click();
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(editor).toHaveCount(0);
+  expect(saved()?.defaultModel).toBe(piAstra);
+  expect(saved()?.envVars).toBeUndefined();
 });
 
 test('a Pi agent using existing config saves its first model with a key entered in the editor', async ({ page }) => {

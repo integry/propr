@@ -1,11 +1,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { Agent, AgentConfig } from '@propr/core';
+import type { Agent, AgentConfig, PiDiscoveryEnvKeys } from '@propr/core';
 import {
   AgentConfigPathUnavailableError,
   buildPiDiscoveredModelInfo,
   effectiveAgentBaseImage,
+  getPiDiscoveryProviderEnvKeys,
   getModelName,
   getModelShortName,
   redactSecrets,
@@ -42,6 +43,8 @@ export interface PiModelDiscoveryResult {
   models: PiDiscoveredModelEntry[];
   /** Providers the agent's credentials cover (at least one model listed). */
   providers: string[];
+  /** Saved environment key names that listed providers depend on. */
+  providerEnvKeys: Record<string, PiDiscoveryEnvKeys>;
   /** ProPR's Pi catalog, and the agent's other configured Pi models, with whether their provider is credentialed. */
   catalog: PiCatalogModelCredentialState[];
   discoveredAt: string;
@@ -126,14 +129,15 @@ interface PiDiscoveryRun {
   discoveredAt: number;
 }
 
-function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): PiModelDiscoveryResult {
+async function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): Promise<PiModelDiscoveryResult> {
   const models = run.discovered.map(model => toEntry(model, config.alias));
-  const providers = new Set(models.map(model => model.provider));
+  const providers = [...new Set(models.map(model => model.provider))].sort();
   return {
     agentId: config.id,
     models,
-    providers: [...providers].sort(),
-    catalog: catalogStates(config, providers),
+    providers,
+    providerEnvKeys: await getPiDiscoveryProviderEnvKeys(config, providers),
+    catalog: catalogStates(config, new Set(providers)),
     discoveredAt: new Date(run.discoveredAt).toISOString(),
     expiresAt: new Date(run.discoveredAt + ttlMs).toISOString(),
     cached,

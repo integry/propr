@@ -31,11 +31,13 @@ export function mockConfiguration(
 }
 
 export const piAstra = 'pi-openai-codex/gpt-6.2-astra';
+export const piArgon = 'pi-google/gemini-4-argon';
 
 export function piDiscoveryResponse(agent: AgentConfig) {
   return {
     agentId: agent.id,
     providers: ['openai-codex'],
+    providerEnvKeys: {},
     models: [
       { id: piAstra, model: 'gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', contextWindowLabel: '1.05M', inCatalog: true },
       { id: 'pi-openai-codex/gpt-6-luna', model: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', contextWindowLabel: '272K', inCatalog: false },
@@ -47,6 +49,33 @@ export function piDiscoveryResponse(agent: AgentConfig) {
     expiresAt: new Date(Date.now() + 300_000).toISOString(),
     cached: false,
   };
+}
+
+export async function mockPiWithSavedGeminiKey(page: Page) {
+  const pi = {
+    id: 'pi-config', type: 'pi', alias: 'pi', enabled: true, dockerImage: 'propr/agent:test', configPath: '~/.pi/agent',
+    defaultModel: piArgon, supportedModels: [piArgon, piAstra], envVars: { GEMINI_API_KEY: 'fixture-gemini-key' },
+  } satisfies AgentConfig;
+  let saved: AgentConfig | undefined;
+  await mockConfiguration(page, [pi], (route, { pathname }) => {
+    if (pathname === '/api/config/agents' && route.request().method() === 'POST') {
+      [saved] = route.request().postDataJSON().agents;
+      return route.fulfill({ json: { agents: [saved] } });
+    }
+    if (pathname === `/api/agents/${pi.id}/discovered-models`) {
+      const response = piDiscoveryResponse(pi);
+      return route.fulfill({ json: {
+        ...response,
+        providers: [...response.providers, 'google'],
+        providerEnvKeys: { google: { names: ['GEMINI_API_KEY'] } },
+        models: [...response.models, {
+          ...response.models[0], id: piArgon, model: 'gemini-4-argon', name: 'Pi Gemini 4 Argon', shortName: 'Gemini 4 Argon', provider: 'google',
+        }],
+        catalog: response.catalog.map(model => model.id === piArgon ? { ...model, credentialed: true } : model),
+      } });
+    }
+  });
+  return () => saved;
 }
 
 export async function mockPiSetup(page: Page, initial?: AgentConfig) {

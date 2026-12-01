@@ -109,7 +109,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
-  const { agentId: piAgentId, discovery, defaultModelError, modelErrors } =
+  const { agentId: piAgentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors } =
     getPiDiscoveryFormState(formData, agent, piDiscovery, errors);
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
@@ -224,8 +224,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       const supportedModels = selected
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
-      const fallback = pi ? (discovery
-        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, discovery.providers))
+      const fallback = pi ? (discovery || waitingForKeyEvidence
+        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, discovery))
         : supportedModels[0])
         : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
       const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
@@ -236,7 +236,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   const handlePiEnvVarChange = (name: string, value: string) => {
-    setFormData(prev => updatePiApiKey(prev, name, value, discovery?.providers));
+    setFormData(prev => updatePiApiKey(prev, name, value, discovery));
   };
 
   const handleDefaultModelChange = (modelId: string) => {
@@ -402,6 +402,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               agentId={piAgentId}
               refreshOnOpen={Boolean(refreshPiModels)}
               result={discovery}
+              waitingForKeyEvidence={waitingForKeyEvidence}
               onResult={setPiDiscovery}
               selector={selector}
               envVars={formData.envVars}
