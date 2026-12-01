@@ -64,45 +64,39 @@ function getContentModeValues({ isNewMode, draft, repoLoader, newModeBranches, r
     repository: draft?.repository ?? repoLoader.selectedRepo,
     isRepoLoading: isNewMode ? newModeBranches.isLoading : repoInfo.isLoading,
     repoError: isNewMode ? newModeBranches.error : repoInfo.error,
-    onRepoChange: isNewMode
-      ? (repo: string, selection?: RepoSelection) => repoLoader.setSelectedRepository(repo, selection)
-      : handleRepoChangeInEditMode,
+    onRepoChange: isNewMode ? repoLoader.setSelectedRepository : handleRepoChangeInEditMode,
     selectedBaseBranch: isNewMode ? repoLoader.selectedBaseBranch : initialConfiguredBaseBranch,
     configuredBaseBranch: draftContextConfig?.baseBranch
   };
 }
 
-function getGenerateDisabledState(props: SetupWizardContentProps, promptTrimmed: string, isDemoMode: boolean, modeValues: ReturnType<typeof getContentModeValues>) {
-  return isDemoMode || (props.config.mode !== 'import' && props.contextRefresh.preview.isLoading)
-    || (props.config.mode === 'import' && props.fileHandling.isUploading)
+function getContentControls(props: SetupWizardContentProps, promptTrimmed: string, isDemoMode: boolean, modeValues: ReturnType<typeof getContentModeValues>, isMobile: boolean) {
+  const { config, contextExport, contextRefresh, draft, fileHandling, generationHandlers, generationPolling, isCreating, isNewMode } = props;
+  const importing = config.mode === 'import';
+  const isGenerating = generationPolling.isGenerating || generationHandlers.isStartingGeneration;
+  const importStarting = importing && isCreating;
+  const generateDisabled = isDemoMode || (!importing && contextRefresh.preview.isLoading)
+    || (importing && fileHandling.isUploading)
     || computeIsGenerateDisabled({
-    isNewMode: props.isNewMode,
-    isCreating: props.isCreating,
-    selectedRepo: props.repoLoader.selectedRepo,
-    promptTrimmed,
-    hasAttachments: props.config.mode === 'import' && (props.isNewMode ? props.fileHandling.localFiles.length : props.config.files.length) > 0,
-    reposLoading: props.repoLoader.reposLoading,
-    isGenerating: props.generationPolling.isGenerating || props.generationHandlers.isStartingGeneration,
-    branchError: props.branchError,
-    repoInfoLoading: modeValues.isRepoLoading,
-    repoError: modeValues.repoError,
-    baseBranch: props.config.baseBranch
-  });
-}
-
-function isContextExportDisabled({ contextExport, contextRefresh, isNewMode, config }: SetupWizardContentProps, prompt: string) {
-  return contextExport.isExporting || contextRefresh.preview.isLoading || !computeCanExport(isNewMode, prompt, config.baseBranch);
-}
-
-function getContentVisibility({ importing, isMobile, isGenerating, isCreating, isNewMode, isDemoMode }: {
-  importing: boolean; isMobile: boolean; isGenerating: boolean; isCreating: boolean; isNewMode: boolean; isDemoMode: boolean;
-}) {
+      isNewMode,
+      isCreating,
+      selectedRepo: props.repoLoader.selectedRepo,
+      promptTrimmed,
+      hasAttachments: importing && (isNewMode ? fileHandling.localFiles.length : config.files.length) > 0,
+      reposLoading: props.repoLoader.reposLoading,
+      isGenerating,
+      branchError: props.branchError,
+      repoInfoLoading: modeValues.isRepoLoading,
+      repoError: modeValues.repoError,
+      baseBranch: config.baseBranch
+    });
   return {
-    showMobileContext: isMobile && !importing,
-    showDesktopContext: !isMobile && !importing,
-    showPreviewProgress: !isGenerating || !isMobile,
-    importStarting: importing && isCreating,
+    importing, isGenerating, importStarting, generateDisabled,
+    generationError: generationPolling.generationError || (draft?.status === 'failed' ? draft.generation_trace?.error ?? null : null),
+    composerBusy: isGenerating || importStarting,
     canChangeMode: isNewMode && !isDemoMode,
+    showPreviewProgress: !isGenerating || !isMobile,
+    exportDisabled: contextExport.isExporting || contextRefresh.preview.isLoading || !computeCanExport(isNewMode, promptTrimmed, config.baseBranch),
   };
 }
 
@@ -114,35 +108,25 @@ function getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isN
   return <GenerateButtonContent isNewMode={isNewMode} isCreating={isCreating} isGenerating={isGenerating} issueCountText={getEstimatedIssueText(granularity)} />;
 }
 
-function getGenerationError(draft: PlannerDraft | undefined, pollingError: string | null) {
-  return pollingError || (draft?.status === 'failed' ? draft.generation_trace?.error ?? null : null);
-}
-
 const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const { isNewMode, draft, config, setConfig, repoLoader, fileHandling, generationPolling, contextExport, contextRefresh, generationHandlers, autoResize, textareaRef, error, branchError, isCreating, handleExportContext, handleGenerate, handleManualRefresh, agents, availableRepos, previewTrace } = props;
   const { isDemoMode } = useDemoMode();
   const modeValues = getContentModeValues(props);
-  const importing = config.mode === 'import';
   const promptTrimmed = config.prompt.trim();
-  const setPrompt = updateConfigField(setConfig, 'prompt');
   const setContextLevel = updateConfigField(setConfig, 'contextLevel');
-  const setGranularity = updateConfigField(setConfig, 'granularity');
-  const isGenerateDisabled = getGenerateDisabledState(props, promptTrimmed, isDemoMode, modeValues);
-  const handleModelChange = updateConfigField(setConfig, 'generationModel');
   const handleAddContextRepo = appendConfigArrayValue(setConfig, 'contextRepositories');
   const handleRemoveContextRepo = (repository: string) =>
     setConfig(prev => ({
       ...prev,
       contextRepositories: prev.contextRepositories.filter(value => value.repository !== repository)
     }));
-  const handleAddManualFile = appendConfigArrayValue(setConfig, 'manualFiles');
   const handleRemoveManualFile = (filePath: string) =>
     setConfig(prev => ({ ...prev, manualFiles: prev.manualFiles.filter(value => value !== filePath) }));
   const handleExcludeFile = appendConfigArrayValue(setConfig, 'excludedFiles');
-  const isGenerating = generationPolling.isGenerating || generationHandlers.isStartingGeneration;
   const isMobile = useIsMobile(768);
-  const { showMobileContext, showDesktopContext, showPreviewProgress, importStarting, canChangeMode } = getContentVisibility({ importing, isMobile, isGenerating, isCreating, isNewMode, isDemoMode });
-  const composerBusy = isGenerating || importStarting;
+  const { importing, isGenerating, importStarting, generateDisabled, generationError, composerBusy, canChangeMode, showPreviewProgress, exportDisabled } =
+    getContentControls(props, promptTrimmed, isDemoMode, modeValues, isMobile);
+  const showMobileContext = isMobile && !importing;
   const smartSelection = contextRefresh.preview.data?.smartSelection;
   // The selected model's window is known before the preview returns, and stays right while a model change refreshes it.
   const modelMaxTokens = useSelectedModelMaxTokens(config.generationModel, contextRefresh.preview.data?.stats.modelMaxContextTokens);
@@ -165,7 +149,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   ] : [];
   const generateAction = {
     onGenerate: isDemoMode ? undefined : handleGenerate,
-    generateDisabled: isGenerateDisabled,
+    generateDisabled,
     generateLabel: getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity: config.granularity }),
     generateTitle: isDemoMode ? 'Demo mode is read-only' : undefined,
   };
@@ -175,11 +159,11 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       importing={importing}
       extraSettingsRows={mobileSettingsRows}
       granularity={config.granularity}
-      onGranularityChange={setGranularity}
-      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={handleModelChange} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
+      onGranularityChange={updateConfigField(setConfig, 'granularity')}
+      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
-      exportDisabled={isContextExportDisabled(props, promptTrimmed)}
+      exportDisabled={exportDisabled}
       {...generateAction}
     />
   );
@@ -199,7 +183,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           baseBranch={config.baseBranch}
           branchError={branchError}
           prompt={config.prompt}
-          onPromptChange={setPrompt}
+          onPromptChange={updateConfigField(setConfig, 'prompt')}
           textareaRef={textareaRef}
           autoResize={autoResize}
           onPaste={fileHandling.handlePaste}
@@ -211,18 +195,18 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           isUploading={fileHandling.isUploading}
           onUploadFile={fileHandling.handleUpload}
           error={error}
-          generationError={getGenerationError(draft, generationPolling.generationError)}
+          generationError={generationError}
           isGenerating={composerBusy}
           showGenerationProgress={generationPolling.isGenerating}
           generationTrace={generationPolling.generationTrace}
           onAbort={generationHandlers.handleAbortGeneration}
           hideManualFileSelector={importing}
           manualFiles={config.manualFiles}
-          onAddManualFile={handleAddManualFile}
+          onAddManualFile={appendConfigArrayValue(setConfig, 'manualFiles')}
           onRemoveManualFile={handleRemoveManualFile}
           composerFooter={isMobile ? undefined : composerFooter}
         />
-        {showDesktopContext && <SetupWizardRightPane
+        {!isMobile && !importing && <SetupWizardRightPane
           contextLevel={config.contextLevel}
           onContextLevelChange={setContextLevel}
           modelMaxTokens={modelMaxTokens}
@@ -257,8 +241,7 @@ async function resolveRepoBaseBranch(newRepo: string, selection?: RepoSelection)
   if (selection?.baseBranch) return selection.baseBranch;
   const [owner, repo] = newRepo.split('/');
   if (!owner || !repo) throw new Error('Invalid repository format');
-  const repoInfo = await getRepoBranches(owner, repo);
-  return repoInfo.defaultBranch;
+  return (await getRepoBranches(owner, repo)).defaultBranch;
 }
 
 async function copyImportAttachments(sourceDraftId: string, targetDraftId: string, files: PlannerAttachment[]) {
