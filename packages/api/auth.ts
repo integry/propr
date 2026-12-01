@@ -45,6 +45,7 @@ import {
 } from './connectAuth.js';
 import {
     authenticatedUserResponse,
+    isBootstrapAdmin,
     resolveAuthorization,
     resolveInstanceAuthorization,
     type InstanceAuthorization,
@@ -57,6 +58,7 @@ import { timeApiStage } from './apiPerformanceTiming.js';
 import { createCorsOriginValidator } from './corsValidation.js';
 import { loopbackOAuthStartRedirect } from './authLoopbackOrigin.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from './deviceAuth.js';
+import type { FlySetupSession } from './flySetupSession.js';
 
 declare module 'express-session' {
     interface SessionData {
@@ -190,6 +192,26 @@ async function completeAuthenticatedSessionWithPreviewCredential(req: Request, r
     completeAuthenticatedSession(req, res);
 }
 
+export function createFlySetupSessionHandler(handoff: FlySetupSession): RequestHandler {
+    return (req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        const claim = handoff.take(req);
+        if (claim) res.append('Set-Cookie', claim.clearCookie);
+        if (!claim || !isBootstrapAdmin(claim.user.username) || !isUserWhitelisted(claim.user.username)) {
+            res.redirect(getDefaultRedirectUrl());
+            return;
+        }
+        req.login(claim.user, { session: true }, error => {
+            if (error) {
+                console.error('Fly setup session could not be saved');
+                res.redirect(getDefaultRedirectUrl());
+                return;
+            }
+            void completeAuthenticatedSessionWithPreviewCredential(req, res).catch(next);
+        });
+    };
+}
+
 /** Durable grant capture shared by every browser sign-in path. Never fails the login. */
 async function captureLoginGrants(req: Request): Promise<void> {
     if (req.user && isUserWhitelisted(req.user.username)) {
@@ -220,6 +242,20 @@ async function captureLoginGrants(req: Request): Promise<void> {
     if (req.user) await rememberCreator(req.user);
 }
 
+function getDeviceRedirectPath(redirectTo: unknown): string | undefined {
+    if (typeof redirectTo !== 'string' || redirectTo.startsWith('//')) return undefined;
+    const frontend = getValidatedRedirectTo(process.env.FRONTEND_URL);
+    if (!frontend) return undefined;
+
+    const origin = new URL(frontend).origin;
+    const validated = getValidatedRedirectTo(redirectTo.startsWith('/') ? origin + redirectTo : redirectTo);
+    if (!validated) return undefined;
+    const target = new URL(validated);
+    // URL normalization can turn a path like /a/..//host into //host.
+    if (target.origin !== origin || target.pathname.startsWith('//')) return undefined;
+    return target.pathname + target.search + target.hash;
+}
+
 /**
  * Finish a device sign-in poll with the normal session: whitelist first, then
  * Passport login (which regenerates the session id), grant capture, and a
@@ -246,6 +282,7 @@ export function createDeviceFinishLogin(
                 clearReauthReason(req, res);
                 await captureGrants(req);
                 const authSession = req.session as AuthSession;
+                const redirectTo = getDeviceRedirectPath(authSession.redirectTo);
                 delete authSession.redirectTo;
                 delete authSession.connectOAuthState;
                 req.session.save((saveError) => {
@@ -254,7 +291,7 @@ export function createDeviceFinishLogin(
                         fail(503, 'session_unavailable', 'GitHub sign-in could not be saved because the instance session store is unavailable. Try again shortly.');
                         return;
                     }
-                    res.json({ status: 'complete' });
+                    res.json({ status: 'complete', redirectTo });
                 });
             })();
         });
@@ -300,16 +337,36 @@ export function createSessionCsrfProtection(
 /** Start browser OAuth; exported with the callback factory for cookie-jar route tests. */
 export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoModeAtStartup: boolean): RequestHandler {
     return (req: Request, res: Response, next: NextFunction) => {
-        const redirectTo = getValidatedRedirectTo(req.query.redirect_to as string | undefined);
+        const useDeviceSignIn = browserAuthMode === 'device' && !demoModeAtStartup;
+        const redirectTo = useDeviceSignIn
+            ? getDeviceRedirectPath(req.query.redirect_to)
+            : getValidatedRedirectTo(req.query.redirect_to as string | undefined);
 
         if (demoModeAtStartup) {
             res.redirect(redirectTo || getDefaultRedirectUrl());
             return;
         }
 
-        // Device sign-in has no redirect leg: the login page runs it in place.
-        if (browserAuthMode === 'device') {
-            res.redirect(`${process.env.FRONTEND_URL}/login`);
+        if (useDeviceSignIn) {
+            const authSession = req.session as AuthSession;
+            const loginUrl = `${process.env.FRONTEND_URL}/login`;
+            if (authSession.redirectTo === redirectTo) {
+                res.redirect(loginUrl);
+                return;
+            }
+            if (redirectTo) {
+                authSession.redirectTo = redirectTo;
+            } else {
+                delete authSession.redirectTo;
+            }
+            req.session.save((error) => {
+                if (error) {
+                    console.error('Could not save device sign-in redirect:', error);
+                    redirectAuthError(res, 'session_unavailable');
+                    return;
+                }
+                res.redirect(loginUrl);
+            });
             return;
         }
 

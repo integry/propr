@@ -1,3 +1,4 @@
+import { AGENT_WORKSPACE_PATH } from '@propr/shared';
 import { PROPR_MCP_SERVER_NAME } from '../agentToolPolicy.js';
 import type { AgentToolPolicy, AgentType } from '../types.js';
 import { isSpritesMcpForwardUrl } from './sprites/spritesMcpForwardConfig.js';
@@ -19,7 +20,7 @@ export interface AgentRunSpecInit {
     mcpGrant?: AgentRunMcpGrant;
 }
 
-export const AGENT_WORKSPACE_PATH = '/home/node/workspace';
+export { AGENT_WORKSPACE_PATH };
 
 /** `bridge` unless the run must join a named network (an MCP grant's Compose network). */
 export function agentRunNetwork(name: string): AgentRunNetwork {

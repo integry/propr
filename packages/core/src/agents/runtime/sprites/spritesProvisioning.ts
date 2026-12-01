@@ -71,6 +71,7 @@ export class SpritePool {
     private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
         // incarnation of this worker, can still have a live run on one it created.
+        // A worker rollout provisions fresh checkpoints with the updated setup script.
         // Provisioning time (setup, package installs, checkpoint) is under the reservation's lease,
         // which the inventory renews every few seconds; only the create request has its own window.
         const started = Date.now();
@@ -86,16 +87,14 @@ export class SpritePool {
             if (this.inventory && created.name !== name) throw new Error('Provider returned an unexpected Sprite name');
             return created;
         })();
-        let sprite: Sprite;
-        try { sprite = await startupStep(signal, () => creating); }
-        catch (error) {
+        const sprite = await startupStep(signal, () => creating).catch(async error => {
             if (signal.aborted) void creating.then(late => this.discard(late), () => this.inventory?.stopRenewing(name)).catch(() => {});
             else if (isSpriteCreateCapacityError(error)) {
                 await this.inventory?.finish(name, 'gone'); // The provider rejected creation.
                 throw new SpriteCreateCapacityError('The Sprites provider is at capacity', { cause: error });
             } else this.inventory?.stopRenewing(name);
             throw error;
-        }
+        });
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
         try {
             const step = <T>(operation: () => Promise<T>) => startupStep(signal, operation);
@@ -106,7 +105,11 @@ export class SpritePool {
                 await step(() => fs.writeFile(dir + '/' + file, readFileSync(path.join(projectRoot(), 'scripts', file))));
             }
             const pins = Object.entries(readSpritesCliPins()).map(([name, value]) => `${name}=${value}`);
-            await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir], { signal, timeout: 20 * 60_000 }));
+            const { stderr } = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
+                { signal, timeout: 20 * 60_000 }));
+            const warningPrefix = 'ProPR Sprite setup: Warning: ';
+            stderr.toString().split('\n').filter(line => line.startsWith(warningPrefix))
+                .forEach(line => logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length)));
             // Instance runtime packages go into the clean checkpoint, so every run on this Sprite has them.
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.
@@ -127,11 +130,9 @@ export class SpritePool {
             // Decide before the discard: deleting the Sprite releases its lease, which is part of
             // `signal`, so checking afterwards would report every failure as "Sprite lease expired".
             const cancelled = signal.aborted ? signal.reason : undefined;
-            try {
-                await this.discard(sprite);
-            } catch (cleanupError) {
+            await this.discard(sprite).catch(cleanupError => {
                 throw new AggregateError([failure, cleanupError], `${failure.message} (also failed to delete Sprite ${sprite.name})`);
-            }
+            });
             if (cancelled !== undefined) throw cancelled;
             throw failure;
         }

@@ -66,10 +66,26 @@ test('real Sprite provisions all pinned CLIs, captures a Chromium preview as nod
             test ! -e previous-run
             touch /tmp/previous-run previous-run
             ${provider === 'claude' ? `
-            npx --yes playwright@1.62.1 install chromium
+            npm install --prefix /tmp/propr-preview-tools --no-save playwright@1.62.1
+            /tmp/propr-preview-tools/node_modules/.bin/playwright install chromium
             mkdir -p .propr/previews
-            npx --yes playwright@1.62.1 screenshot --browser chromium --viewport-size 1024,768 \\
-                'data:text/html,<h1>Sprite visual preview</h1>' .propr/previews/chromium.png
+            node <<'JS'
+            const assert = require('node:assert/strict');
+            const { chromium } = require('/tmp/propr-preview-tools/node_modules/playwright');
+            (async () => {
+                const browser = await chromium.launch();
+                try {
+                    const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+                    await page.setContent('<main style="font: 32px system-ui, sans-serif"><h1>Sprite visual preview</h1><span>WWWW</span> <span>iiii</span></main>');
+                    const [wide, narrow] = await page.locator('span').evaluateAll(spans =>
+                        spans.map(span => span.getBoundingClientRect().width));
+                    assert.ok(wide > narrow, 'system-ui should render with proportional glyph widths');
+                    await page.screenshot({ path: '.propr/previews/chromium.png' });
+                } finally {
+                    await browser.close();
+                }
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+JS
             test -s .propr/previews/chromium.png
             ` : ''}
             ${provider === 'antigravity' ? `test -z "$PROPR_ANTIGRAVITY_SOURCE_CONFIG"

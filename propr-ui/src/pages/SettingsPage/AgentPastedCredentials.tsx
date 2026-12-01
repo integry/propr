@@ -8,6 +8,7 @@ import {
 import type { AgentType } from '../../config/modelDefinitions';
 import { clearAgentCredential, getAgentCredentials } from '../../api/agentCredentialApi';
 import InlineCodeText from './InlineCodeText';
+import SecretInput from './SecretInput';
 
 export interface PendingAgentCredential {
   kind: PastedAgentCredentialKind;
@@ -70,13 +71,8 @@ const CredentialInput: React.FC<{
   return (
     <>
       <label className="sr-only" htmlFor={id}>{label}</label>
-      {multiline ? (
-        <textarea id={id} value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder}
-          rows={4} spellCheck={false} autoComplete="off" className={className} />
-      ) : (
-        <input id={id} type="password" value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder}
-          autoComplete="new-password" spellCheck={false} className={className} />
-      )}
+      <SecretInput id={id} label={label} value={value} onChange={onChange} placeholder={placeholder}
+        rows={multiline ? 4 : undefined} className={className} />
     </>
   );
 };
@@ -160,6 +156,7 @@ const AgentPastedCredentials: React.FC<AgentPastedCredentialsProps> = ({ type, a
       )}
       {statusError && <p className="mb-1 text-xs text-red-600">{statusError}</p>}
       <CredentialInput
+        key={definition.kind}
         id={`pasted-credential-${definition.kind}`}
         label={definition.label}
         multiline={definition.multiline}

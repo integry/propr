@@ -67,6 +67,13 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
     let polling: Promise<DeviceProgress> | undefined;
     let disabledUntil = 0;
     let held: { token: string; expiresAt: number } | undefined;
+    let heldExpiry: NodeJS.Timeout | undefined;
+
+    const clearHeld = (): void => {
+        held = undefined;
+        clearTimeout(heldExpiry);
+        heldExpiry = undefined;
+    };
 
     const available = (): boolean => Boolean(clientId) && now() >= disabledUntil;
     const waiting = (current: Flow): DeviceWaiting => ({
@@ -113,7 +120,7 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
             if (!available()) throw new DeviceFlowDisabledError();
             const started = ++generation;
             flow = undefined;
-            held = undefined;
+            clearHeld();
             let code;
             try {
                 code = await requestDeviceCode(clientId!, fetcher);
@@ -139,14 +146,16 @@ export function createDeviceEnrollment(options: DeviceEnrollmentOptions): Device
         cancel() {
             generation++;
             flow = undefined;
-            held = undefined;
+            clearHeld();
         },
         hold(token) {
+            clearHeld();
             held = { token, expiresAt: now() + HELD_TOKEN_TTL_MS };
+            heldExpiry = setTimeout(clearHeld, HELD_TOKEN_TTL_MS).unref();
         },
         takeHeld() {
             const entry = held;
-            held = undefined;
+            clearHeld();
             return entry && now() < entry.expiresAt ? entry.token : undefined;
         },
     };

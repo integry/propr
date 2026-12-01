@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Check, KeyRound, LoaderCircle, Unplug, X } from 'lucide-react';
 import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
 import { SettingsSection, SettingsStatus } from './SettingsLayout';
+import SecretInput from './SecretInput';
 import {
   disconnectVisualPreviewAuth,
   getVisualPreviewAuthStatus,
@@ -57,7 +58,8 @@ const VisualPreviewAuthControls: React.FC<VisualPreviewAuthControlsProps> = ({
     const submittedToken = token.trim();
     if (!submittedToken) return;
     setToken('');
-    if (await onSaveToken(submittedToken)) setEditingToken(false);
+    setEditingToken(false);
+    if (!(await onSaveToken(submittedToken))) setEditingToken(true);
   };
 
   return (
@@ -76,7 +78,7 @@ const VisualPreviewAuthControls: React.FC<VisualPreviewAuthControlsProps> = ({
         )}
         <button
           type="button"
-          onClick={() => { setEditingToken(value => !value); onClearError(); }}
+          onClick={() => { setEditingToken(value => !value); setToken(''); onClearError(); }}
           disabled={saving}
           className={`${canConnectCurrentLogin ? 'border border-slate-300 text-slate-600 hover:bg-slate-50' : 'bg-slate-900 text-white hover:bg-slate-800'} inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50`}
         >
@@ -102,13 +104,11 @@ const VisualPreviewAuthControls: React.FC<VisualPreviewAuthControlsProps> = ({
             GitHub personal access token
           </label>
           <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
-            <input
+            <SecretInput
               id="visual-preview-token"
-              type="password"
+              label="GitHub personal access token"
               value={token}
-              onChange={(event) => setToken(event.target.value)}
-              autoComplete="off"
-              spellCheck={false}
+              onChange={setToken}
               maxLength={512}
               placeholder="github_pat_… or ghp_…"
               className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 shadow-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"

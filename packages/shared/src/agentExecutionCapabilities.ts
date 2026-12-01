@@ -17,6 +17,7 @@ export interface AgentExecutionRuntimeCapability {
   mcpPrivateNetwork: boolean;
   mcpReachableUrl: boolean;
   mcpReverseForward: boolean;
+  mcpUnavailable?: string;
   reattach: boolean;
   workspaceTransports: readonly ('bind' | 'clone' | 'none')[];
   extensions: { skills: boolean; remoteMcp: boolean; packageMcp: boolean; catalogMcp: boolean };

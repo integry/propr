@@ -2,6 +2,8 @@ import type { ClaudeCodeResponse } from '@propr/core';
 import type { UnprocessedComment } from '@propr/core';
 import {
     type ReviewFeedbackSelection,
+    type WorkspaceLinkContext,
+    rewriteWorkspaceLinks,
     describeReviewFeedbackSelection,
     isEmptyReviewFeedbackSelection,
 } from '@propr/shared';
@@ -46,6 +48,7 @@ export interface CommentContext {
     visualPreviewSection?: string;
     /** Rendered review digest of the follow-up commit; empty or absent without a diff. */
     reviewDigestSection?: string;
+    workspaceLinks?: WorkspaceLinkContext;
 }
 
 export interface UndoLinkContext {
@@ -256,7 +259,7 @@ export async function buildCompletionComment(
     const addressedLine = buildAddressedFeedbackLine(addressedFeedback);
     const { terminationReason, partial, unfinished, unfinishedWarning, noChangeWarning, unconfirmed } = describeRunOutcome(claudeResult);
 
-    const cleanBody = cleanCompletionReport;
+    const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(text), commentContext.workspaceLinks);
 
     if (commitResult) {
         let prCommentBody = buildCommittedHeadline(commitResult.commitHash.substring(0, 7), { terminationReason, partial, unfinishedWarning });
@@ -282,7 +285,7 @@ export async function buildCompletionComment(
         }
         prCommentBody += unfinished ? buildCommittedFilesSection(claudeResult.modifiedFiles) : '';
 
-        prCommentBody += buildDigestAndRemainingWork(commentContext.reviewDigestSection, partial);
+        prCommentBody += buildDigestAndRemainingWork(rewriteWorkspaceLinks(commentContext.reviewDigestSection ?? '', commentContext.workspaceLinks), partial);
 
         if (visualPreviewSection) {
             prCommentBody += `${visualPreviewSection}\n\n`;

@@ -13,7 +13,7 @@ export interface DeviceSignInStart {
 
 export type DeviceSignInPoll =
   | { status: 'pending'; interval: number; retryAfterMs: number }
-  | { status: 'complete' }
+  | { status: 'complete'; redirectTo?: string }
   | { status: 'failed'; error: string; message: string };
 
 export class DeviceSignInRequestError extends Error {
@@ -72,7 +72,11 @@ export const pollDeviceSignIn = async (attempt: string): Promise<DeviceSignInPol
       retryAfterMs: typeof body.retryAfterMs === 'number' ? body.retryAfterMs : 5_000,
     };
   }
-  if (body.status === 'complete') return { status: 'complete' };
+  if (body.status === 'complete') {
+    return typeof body.redirectTo === 'string'
+      ? { status: 'complete', redirectTo: body.redirectTo }
+      : { status: 'complete' };
+  }
   const failure = failureFrom(body);
   return { status: 'failed', error: failure.code, message: failure.message };
 };
