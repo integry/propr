@@ -397,7 +397,7 @@ seconds says how far it got, for example `timeout after 10 s (connected over
 IPv6 2a09:…, TLS done, no response)`. Redirects, private,
 loopback, link-local, metadata and reserved destinations are refused. The fake-IP
 DNS range `198.18.0.0/15` remains reachable, matching the existing egress proxy;
-TLS still verifies the original endpoint hostname. Operator-installed catalog entries can qualify local stdio and fixed internal HTTPS exceptions, and [local package servers](#local-package-servers) run a pinned npm package through the same stdio bridge, as described below. Customer commands, host paths, Docker sockets and bind
+TLS still verifies the original endpoint hostname. Operator-installed catalog entries can qualify local stdio and fixed internal HTTPS exceptions, and [local package servers](#local-package-servers) run a pinned npm or PyPI package through the same stdio bridge, as described below. Customer commands, host paths, Docker sockets and bind
 mounts are rejected by the shared strict contract.
 
 Core bounds each request to 64 KiB, each response to 1 MiB, four simultaneous
@@ -608,6 +608,8 @@ tokens.
 
 ### Out of scope
 
+- PyPI source builds and private indexes.
+
 - Login flows inside agent containers, and reuse of the Claude or Codex
   runtimes' own MCP connectors or stored credentials.
 - Presenting any other product's OAuth client identity.
@@ -617,34 +619,34 @@ tokens.
 
 ## Local package servers
 
-A **local package** server is an MCP server published as an npm package and
-started with `npx` elsewhere. An administrator adds it from Settings; it runs
-inside the task container, next to the agent. PyPI packages (`uvx`) are not
-supported yet: the agent image ships Node but no Python runtime for them.
+A **local package** server is an MCP server published on npm or PyPI. These
+are packages you might otherwise start with `npx` or `uvx`. An administrator
+adds the server in Settings, and it runs inside the task container next to the agent.
 
 ### Adding one
 
-**Add server**, then **Server type** › **Local package (npm)**. The form asks for:
+**Add server**, then choose **Local package (npm)** or **Local package (PyPI)** under **Server type**.
 
 | Field | Meaning |
 | --- | --- |
-| Package | The npm package name, for example `@scope/browser-mcp`. Public npm registry only. |
-| Exact version | For example `1.4.2`. Ranges and tags (`latest`, `^1.2`, `1.x`) are rejected. |
-| Executable | Optional. Needed only when the package declares several executables; otherwise ProPR runs the only one, or the one named after the package. |
+| Package | The public registry package name, for example `@scope/browser-mcp` on npm or `mcp-server-time` on PyPI. |
+| Exact version | For example `1.4.2`. PyPI uses normalized PEP 440 versions. Ranges, tags, URLs, VCS references, local paths and package extras are rejected. |
+| Executable / console script | Optional. Needed only when the package declares several executables; otherwise ProPR runs the only one, or the one named after the package. |
 | Arguments | A fixed list, one per line. Passed as is, without a shell. |
 | Variables | Plain `NAME=value` pairs, saved with the server and shown in Settings. |
 | Secret variables | Variable names whose values are write-only, stored like other extension secrets. |
 
 Then the common controls: allowed tools (typed in; the package is never run in
 Settings to discover them), capability, **Limit to repositories**, **Apply
-automatically** and **Limit to agents**. Variables that change how Node loads
-code or where a launch looks for programs (`PATH`, `HOME`, `NODE_OPTIONS`,
-`NODE_PATH`, `LD_*`, proxy variables, `PROPR_*`, `NPM_*`) are refused.
+automatically** and **Limit to agents**. Variables that change how a runtime loads
+code or where a launch looks for programs are refused, including `PATH`, `HOME`,
+`NODE_OPTIONS`, `NODE_PATH`, `LD_*`, proxy variables, `PROPR_*`, `NPM_*`,
+`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PIP_*`, `UV_*` and `VIRTUAL_ENV`.
 
 **Check** looks the exact version up in the registry and shows the resolved
-version, its integrity value and the executable that will run. Nothing is
-downloaded or executed. The row shows the server as **Local** with its package
-and version.
+version, its integrity value and the executable that will run. For PyPI, Check
+reads the wheel's console-script metadata with bounded range requests. The row
+shows the server as **Local** with its package and version.
 
 The library contract is:
 
@@ -663,14 +665,19 @@ are rejected by the API. Secret values are sent separately, as
 
 ### Pinning and integrity
 
-Saving resolves the version in the registry and stores the registry's SHA-512
-integrity value with the item; administrators never enter it, and a value sent
-by a client is replaced. A later save that keeps the package, version and
+Saving resolves the version in the registry and stores the artifact's hash with
+the item (SHA-512 for npm and SHA-256 for PyPI). ProPR replaces any client-supplied
+hash. For PyPI, the same revision stores the complete dependency lock with exact
+versions and wheel hashes. A later save that keeps the package, version and
 executable keeps the stored value without asking the registry again. Updating a
 server is an explicit edit of its version, which creates a new library revision;
 ProPR never updates a version on its own.
 
-A package that declares install scripts (`preinstall`, `install`,
+A PyPI package or dependency must have a wheel compatible with the task image's
+CPython 3.12 on Linux amd64. ProPR reports which package needs a source build
+when a compatible wheel is unavailable.
+
+An npm package that declares install scripts (`preinstall`, `install`,
 `postinstall`) or a native build is unsupported: installs never run lifecycle
 scripts, so such a package would not work.
 
@@ -678,8 +685,11 @@ scripts, so such a package would not work.
 
 - The package is installed once per pinned package and integrity value, by the
   worker, into a worker-owned cache next to the skill staging area (under
-  `PROPR_EGRESS_SOCKET_DIR`), never at task start and never in the task
-  workspace. The install uses `npm install --ignore-scripts` with no user or
+  `PROPR_EGRESS_SOCKET_DIR`). A cold cache is populated by the worker before
+  it launches the task container. PyPI installs use `uv pip sync` with the saved wheel lock, hash
+  verification and wheel-only mode. The PyPI install proxy allows only
+  `pypi.org:443` and `files.pythonhosted.org:443` at public addresses.
+  The npm install uses `npm install --ignore-scripts` with no user or
   global npm configuration and no registry credentials; dependencies are
   installed the same way, and their lifecycle scripts do not run either. The
   installed package must report the stored integrity value, or the install is
@@ -704,7 +714,7 @@ scripts, so such a package would not work.
   skipped with `package_unavailable`. To recover from a changed install, remove
   its directory from the cache; the next run installs it again.
 - The run mounts the install read-only at `/opt/propr/packages/<n>` and starts
-  it with the image's Node through the same stdio bridge
+  it with the image's Node or isolated CPython 3.12 through the same stdio bridge
   (`/opt/propr/extension-stdio-bridge.mjs`) as an operator catalog stdio entry,
   for Claude, Codex, Antigravity, OpenCode, Vibe and Pi alike. The bridge enforces the selected tools, bounds the
   JSON protocol, drops the server's stderr and redacts the configured secrets.
@@ -761,7 +771,7 @@ package and version; it never includes variable values or secrets.
 
 ### Out of scope
 
-- PyPI packages.
+- PyPI source builds.
 - Servers distributed as Docker images or run as sidecar containers.
 - Free-form commands, shell snippets, host executables and host paths.
 - Private registries and registry credentials.

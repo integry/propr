@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { extensionPackageNameSchema, extensionRepositorySchema, extensionServerNameSchema, type ExtensionLibraryServer } from '@propr/shared';
-import { isExactVersion } from './packageServerUi';
+import { extensionPackageNameFor, extensionRepositorySchema, extensionServerNameSchema, type ExtensionLibraryServer } from '@propr/shared';
+import { isExactVersion, packageRegistryLabel } from './packageServerUi';
 
 /**
  * Client-side checks of the server form. They mirror the API's rules
@@ -54,10 +54,11 @@ export function serverFieldProblems(draft: ExtensionLibraryServer, others: reado
     if (url) problems.url = url;
   }
   if (draft.kind === 'package') {
-    if (!draft.package) problems.package = 'Enter the npm package name.';
-    else if (!extensionPackageNameSchema.safeParse(draft.package).success) problems.package = 'Enter a valid npm package name, such as @scope/name.';
+    if (!draft.package) problems.package = `Enter the ${packageRegistryLabel(draft.ecosystem)} package name.`;
+    else if (!extensionPackageNameFor(draft.ecosystem).safeParse(draft.package).success) problems.package = draft.ecosystem === 'pypi'
+      ? 'Enter a valid PyPI package name, such as mcp-server-fetch.' : 'Enter a valid npm package name, such as @scope/name.';
     if (!draft.version) problems.version = 'Enter an exact version.';
-    else if (!isExactVersion(draft.version)) problems.version = 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.';
+    else if (!isExactVersion(draft.version, draft.ecosystem)) problems.version = 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.';
   }
   return problems;
 }

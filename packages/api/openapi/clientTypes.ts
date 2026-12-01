@@ -69,7 +69,8 @@ export function renderType(schema: JsonSchema, indent = ''): string {
 function renderDeclaration(name: string, schema: JsonSchema): string {
   const type = renderType(schema);
   const doc = jsDoc(schema.description, '');
-  return type.startsWith('{')
+  const object = type.startsWith('{') && !schema.oneOf && !schema.anyOf;
+  return object
     ? `${doc}export interface ${name} ${type}\n`
     : `${doc}export type ${name} = ${type};\n`;
 }

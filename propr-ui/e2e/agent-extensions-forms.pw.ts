@@ -1,4 +1,5 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import type { ExtensionLibraryPackageServer, ExtensionLibraryRevision } from '@propr/shared';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { installSettingsFixture } from './settings-layout.fixture';
@@ -10,12 +11,12 @@ import { installSettingsFixture } from './settings-layout.fixture';
  */
 
 const instanceId = 'c63a25da-fd5e-4a46-8fe1-566136e12289';
-const library = { version: 1, instanceId, revision: 0, servers: [], skills: [], secrets: {}, skillBundles: [], createdAt: 0, updatedAt: 0, auditActor: '' };
+const library: ExtensionLibraryRevision = { version: 1, instanceId, revision: 0, servers: [], skills: [], secrets: {}, skillBundles: [], createdAt: 0, updatedAt: 0, auditActor: '' };
 const repositories = Array.from({ length: 26 }, (_, i) => ({ name: `example/service-${String(i + 1).padStart(2, '0')}`, enabled: true }));
 const commit = '3f786850e387550fdab836ed7e6dc881de23001b';
 const previews = process.env.PROPR_CAPTURE_PREVIEWS ? path.resolve('../.propr/previews') : null;
 
-async function open(page: Page, width: number) {
+async function open(page: Page, width: number, initial = library) {
   await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: {
     agents: [{ alias: 'claude-main', kind: 'direct', type: 'claude', enabled: true, supportedModels: [] }], repositories,
@@ -25,18 +26,27 @@ async function open(page: Page, width: number) {
     const request = route.request(); const url = new URL(request.url());
     if (request.method() === 'POST') {
       const body = request.postDataJSON(); requests.push({ path: url.pathname, body });
+      if (url.pathname.endsWith('/packages/resolve') && body.ecosystem === 'pypi') {
+        return route.fulfill({ json: { package: {
+          ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27', bin: 'mcp-server-time', bins: ['mcp-server-time'],
+          integrity: 'sha256-2166a84f10d0f0be374f1dd7346a022f68e6229332487a2040aafd9aa2616080',
+        } } });
+      }
+      if (url.pathname.endsWith('/library') && body.input?.servers?.some((server: { kind?: string }) => server.kind === 'package')) {
+        return route.fulfill({ json: { library: { ...initial, ...body.input, revision: initial.revision + 1 } } });
+      }
       if (url.pathname.endsWith('/skills/github-source')) {
         if (!body.ref) return route.fulfill({ json: { refs: [{ name: 'main', ref: 'refs/heads/main', kind: 'branch' }] } });
         return body.ref === commit || body.ref === 'refs/heads/main' ? route.fulfill({ json: { commit } }) : route.fulfill({ status: 404, json: { error: 'Git source commit unavailable' } });
       }
       return route.fulfill({ status: 500, json: {} });
     }
-    return route.fulfill({ json: { instanceId, library, bundles: [], catalog: [] } });
+    return route.fulfill({ json: { instanceId, library: initial, bundles: [], catalog: [] } });
   });
   await page.setViewportSize({ width, height: width > 600 ? 1000 : 844 });
   await page.goto('/settings?tab=agent-extensions');
   const section = page.getByRole('region', { name: 'Skills & MCP servers', exact: true });
-  await expect(section.getByTestId('extension-library-status')).toHaveText('Changes apply to new runs.');
+  await expect(section.getByTestId('extension-library-status')).toContainText('Changes apply to new runs.');
   return { section, requests };
 }
 
@@ -51,6 +61,87 @@ async function capture(page: Page, testInfo: TestInfo, name: string, target = pa
   if (previews) { await mkdir(previews, { recursive: true }); await target.screenshot({ path: path.join(previews, `${name}.png`), animations: 'disabled' }); }
   if (tall) await page.setViewportSize(viewport);
 }
+
+test('PyPI checks and displays a pinned console script and SHA-256', async ({ page }, testInfo) => {
+  const { section, requests } = await open(page, 1440);
+  await section.getByRole('button', { name: 'Add server' }).click();
+  const form = section.getByTestId('extension-server-form');
+  await form.getByLabel('Server type').selectOption({ label: 'Local package (PyPI)' });
+  await form.getByLabel(/^Server name/).fill('world-clock');
+  const packageName = form.getByLabel('Package', { exact: true });
+  const version = form.getByLabel('Exact version', { exact: true });
+  const check = form.getByRole('button', { name: 'Check package' });
+  const save = form.getByRole('button', { name: 'Add server' });
+  await packageName.fill('mcp-server-time');
+  for (const invalid of ['>=2026.11', 'latest']) {
+    await version.fill(invalid);
+    await expect(check).toBeDisabled();
+    await expect(save).toBeDisabled();
+  }
+  await version.fill('2026.11.27');
+  for (const invalid of ['https://example.test/a.whl', 'git+https://example.test/source']) {
+    await packageName.fill(invalid);
+    await expect(check).toBeDisabled();
+    await expect(save).toBeDisabled();
+  }
+  await packageName.fill('mcp-server-time');
+  await form.getByLabel('Tool name').fill('get_current_time');
+  await form.getByLabel('Tool name').press('Enter');
+  await check.click();
+  const resolved = form.getByTestId('extension-package-check');
+  await expect(resolved).toContainText('mcp-server-time@2026.11.27');
+  await expect(resolved).toContainText('sha256-2166a84f10d0f0be374f1dd7346a022f68e6229332487a2040aafd9aa2616080');
+  await expect(form.getByLabel('Console script (optional)')).toBeVisible();
+  expect(requests.map(request => request.body)).toEqual([{ ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27' }]);
+  await expect(save).toBeEnabled();
+  await capture(page, testInfo, 'pypi-package-form', form);
+  const variables = form.getByLabel(/^Variables/);
+  await variables.fill('PYTHONPATH=/opt/example');
+  await save.click();
+  await expect(form.getByRole('alert')).toContainText('PYTHONPATH cannot be used');
+  await variables.clear();
+  await form.getByLabel('New secret variable name').fill('UV_TOKEN');
+  await form.getByRole('button', { name: 'Add secret variable' }).click();
+  await save.click();
+  await expect(form.getByRole('alert')).toContainText('UV_TOKEN cannot be used');
+  expect(requests).toHaveLength(1);
+  await form.getByRole('button', { name: 'Remove secret variable UV_TOKEN' }).click();
+  await save.click();
+  await expect(form).toHaveCount(0);
+  expect(requests[1].body).toMatchObject({
+    expectedRevision: 0,
+    input: { servers: [{ name: 'world-clock', kind: 'package', ecosystem: 'pypi', package: 'mcp-server-time', version: '2026.11.27', tools: ['get_current_time'] }] },
+  });
+});
+
+test('editing an npm server keeps its existing plain and secret variables', async ({ page }, testInfo) => {
+  const server: ExtensionLibraryPackageServer = {
+    name: 'browser-tools', kind: 'package', ecosystem: 'npm', package: '@example/browser-mcp', version: '1.4.2',
+    enabled: true, capability: 'read', tools: ['navigate'], args: [], env: [{ name: 'PYTHONPATH', value: '/opt/example' }],
+    secretEnv: ['UV_TOKEN'], agents: [], repositories: [], autoApply: true,
+  };
+  const { section, requests } = await open(page, 1440, {
+    ...library, servers: [server], revision: 3, updatedAt: 1796126400000,
+    secrets: { [server.name]: { count: 1, configured: true, configuredEnv: ['UV_TOKEN'] } },
+    acknowledgements: { [server.name]: { actor: '1', at: 1796126400000, package: server.package, version: server.version, secretEnv: ['UV_TOKEN'] } },
+  });
+  const servers = section.getByRole('region', { name: 'MCP servers', exact: true });
+  await servers.getByRole('button', { name: /Edit/ }).click();
+  const form = servers.getByTestId('extension-server-form');
+  await expect(form.getByLabel(/^Variables/)).toHaveValue('PYTHONPATH=/opt/example');
+  await expect(form.getByLabel(/^UV_TOKEN/)).toHaveValue('');
+  await expect(form.getByText('UV_TOKEN (saved)', { exact: true })).toBeVisible();
+  await form.getByLabel(/^Arguments/).fill('--read-only');
+  await form.getByRole('button', { name: 'Save server' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(section.getByText('Server browser-tools saved.')).toBeVisible();
+  expect(requests[0].body).toMatchObject({
+    expectedRevision: 3,
+    input: { servers: [{ ...server, args: ['--read-only'] }] },
+    secrets: {},
+  });
+  await capture(page, testInfo, 'npm-variables-saved', section);
+});
 
 for (const width of [1440, 390]) {
   test(`Add server validates each field and stays usable at ${width}px`, async ({ page }, testInfo) => {

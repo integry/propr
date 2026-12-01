@@ -106,6 +106,8 @@ export interface EgressProxyOptions {
      * non-public address. Repository entries never do. Defaults to none.
      */
     addressAllowlist?: EgressAllowlist;
+    /** Optional stricter public-address classification for a dedicated proxy. */
+    isPublicAddress?: (address: string) => boolean;
     /** Test seam: how a permitted upstream connection (or one to the worker's proxy) is opened. */
     connect?: (port: number, host: string) => net.Socket;
     /** Test seam: how an allowed hostname is resolved on the worker. */
@@ -265,7 +267,8 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
         recorder.deny(deniedTarget(host, port));
         return false;
     };
-    const reachable = (address: string, port: number): boolean => !isNonPublicAddress(address) || addressAllowlist.allows(address, port);
+    const isPublicAddress = options.isPublicAddress ?? (address => !isNonPublicAddress(address));
+    const reachable = (address: string, port: number): boolean => isPublicAddress(address) || addressAllowlist.allows(address, port);
     /**
      * Resolves an allowed hostname once, here, and connects to the vetted
      * address so a second lookup cannot answer differently. Through the

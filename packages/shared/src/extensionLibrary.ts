@@ -5,7 +5,7 @@ import {
   EXTENSION_LIMITS, EXTENSION_PROFILE_VERSION, catalogMcpSchema, extensionAgentAliasSchema, extensionRepositorySchema,
   extensionServerNameSchema, remoteMcpSchema, type ExtensionSecretStatus, type ExtensionSkillBundle,
 } from './extensionProfiles.js';
-import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageEnvConflict, packageServerFields, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
+import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageCheckSchema, extensionPackageEnvConflict, extensionPackageIntegritySchema, packageServerFields, pypiLockSchema, pypiPackageEnvFields, pypiPackageIntegritySchema, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
 
 /**
  * The instance extension library: one list of MCP servers and skill bundle
@@ -27,11 +27,19 @@ const itemLimits = {
 };
 export const libraryRemoteServerSchema = remoteMcpSchema.extend(itemLimits);
 export const libraryCatalogServerSchema = catalogMcpSchema.extend(itemLimits);
-/** A local server from a pinned npm package, run through the stdio bridge in the task container. */
-export const libraryPackageServerSchema = z.strictObject({
+const packageLibraryFields = {
   name: extensionServerNameSchema, enabled: z.boolean(), tools: remoteMcpSchema.shape.tools, capability: z.enum(['read', 'write']),
   ...packageServerFields, ...itemLimits,
-});
+};
+/** A local server from a pinned registry package, run through the stdio bridge in the task container. */
+export const libraryPackageServerSchema = z.discriminatedUnion('ecosystem', [
+  z.strictObject({ ...packageLibraryFields, ...extensionPackageCheckSchema.options[0].shape, integrity: extensionPackageIntegritySchema.optional() }),
+  z.strictObject({
+    ...packageLibraryFields, ...pypiPackageEnvFields, ...extensionPackageCheckSchema.options[1].shape, integrity: pypiPackageIntegritySchema.optional(),
+    /** Server-owned wheel lock. The server replaces any client-supplied lock on save. */
+    pypiLock: pypiLockSchema.optional(),
+  }),
+]);
 export const extensionLibraryServerSchema = z.discriminatedUnion('kind', [libraryRemoteServerSchema, libraryCatalogServerSchema, libraryPackageServerSchema]);
 export type ExtensionLibraryPackageServer = z.infer<typeof libraryPackageServerSchema>;
 export const extensionLibrarySkillSchema = z.strictObject({ bundleId: z.uuid(), enabled: z.boolean(), ...itemLimits });

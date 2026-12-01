@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { automationExtensionsSchema, extensionLibraryInputSchema, extensionSelectionSchema, INSTANCE_PERMISSIONS, MAX_RUN_COST_CAP_USD, MAX_TASK_ASSIGNEES } from '@propr/shared';
+import { automationExtensionsSchema, extensionLibraryInputSchema, extensionPackageCheckSchema, extensionPackageResolutionSchema, extensionSelectionSchema, INSTANCE_PERMISSIONS, MAX_RUN_COST_CAP_USD, MAX_TASK_ASSIGNEES } from '@propr/shared';
 
 /**
  * Request and response schemas for the dashboard HTTP API reference.
@@ -16,7 +16,7 @@ import { automationExtensionsSchema, extensionLibraryInputSchema, extensionSelec
 export const apiSchemas = z.registry<{ id: string }>();
 
 export function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
-  const described = (description ? schema.describe(description) : schema) as T;
+  const described = description ? schema.describe(description) : schema;
   apiSchemas.add(described, { id });
   return described;
 }
@@ -138,9 +138,7 @@ export const DesktopPairingCancellation = component('DesktopPairingCancellation'
 }), 'The provisional instance token was revoked.');
 
 export const AuthenticatedUser = component('AuthenticatedUser', z.object({
-  id: z.string(),
-  login: z.string(),
-  username: z.string(),
+  id: z.string(), login: z.string(), username: z.string(),
   displayName: z.string().nullable().optional(),
   email: z.string().nullable().optional(),
   avatarUrl: z.string().nullable().optional(),
@@ -193,7 +191,9 @@ export const TaskPage = component('TaskPage', z.object({
   totalRuns: z.number().int().optional().describe('With `groupBy=task`: matching runs across all tasks.'),
 }), 'A page of task runs.');
 
-export const ExtensionLibraryInput = component('ExtensionLibraryInput', extensionLibraryInputSchema as unknown as z.ZodType, 'Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected.');
+export const ExtensionLibraryInput = component('ExtensionLibraryInput', extensionLibraryInputSchema as unknown as z.ZodType, 'Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Local package descriptors accept exact npm or PyPI versions. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected.');
+export const ExtensionPackageCheckRequest = component('ExtensionPackageCheckRequest', extensionPackageCheckSchema);
+export const ExtensionPackageCheckResponse = component('ExtensionPackageCheckResponse', z.strictObject({ package: extensionPackageResolutionSchema }));
 export const ExtensionLibrarySave = component('ExtensionLibrarySave', z.strictObject({ input: ExtensionLibraryInput, expectedRevision: z.number().int().min(0), secrets: z.record(z.string(), z.string().nullable()).optional(), acknowledgements: z.array(z.string()).optional().describe('Names of local package servers whose secret variables the administrator confirms are readable inside the task container. Required for a package server with secret variables whenever its package, version or secret variable names are new or changed; an unchanged server keeps its recorded acknowledgement. Only package servers with secret variables may be listed.') }));
 export const ExtensionItemEnabledRequest = component('ExtensionItemEnabledRequest', z.strictObject({ item: z.union([z.strictObject({ kind: z.literal('server'), name: z.string() }), z.strictObject({ kind: z.literal('skill'), bundleId: z.uuid() })]), enabled: z.boolean() }));
 export const ExtensionSecretReplaceRequest = component('ExtensionSecretReplaceRequest', z.strictObject({ name: z.string(), secret: z.string().nullable(), expectedRevision: z.number().int().min(0).optional() }));
@@ -281,8 +281,7 @@ export const TaskReviewResult = component('TaskReviewResult', TaskFollowupResult
 }), 'Idempotent review receipt. Only queued or batched confirms acceptance; unknown requires inspection.');
 
 export const TaskSubject = component('TaskSubject', z.object({
-  owner: z.string(),
-  repo: z.string(),
+  owner: z.string(), repo: z.string(),
   number: z.number().int().describe('Issue or pull request number.'),
   kind: z.enum(['issue', 'pull_request']),
 }), 'The GitHub issue or pull request a task is assigned through.');
