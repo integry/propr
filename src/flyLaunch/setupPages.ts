@@ -2,7 +2,7 @@
  * Server-rendered pages of the Fly dashboard launch setup wizard (#3827).
  * Plain HTML forms in the ProPR look (setupLayout.ts): the wizard runs before
  * the API and the Web UI start, so it serves its own few assets. Every page
- * works without JavaScript; the script only adds busy states and copy buttons.
+ * works without JavaScript; the script enhances the forms and copy controls.
  * Every link that leaves the wizard opens in a new tab; only the GitHub flows
  * that return to the wizard (manifest, install, sign-in) navigate this tab.
  * Each submit button names its busy label in data-busy.
@@ -11,7 +11,7 @@
  */
 import type { RelayInstallation } from './connectSetup.js';
 import { GITHUB_TOKEN_SETTINGS_URL, PROPR_APP_INSTALL_URL } from './connectSetup.js';
-import { escapeHtml, externalLink, renderPage, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
+import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
 
 export type { GithubPath, InstanceInfo, SetupStep } from './setupLayout.js';
 export { CONNECT_SETUP_STEPS, escapeHtml, SETUP_STEPS } from './setupLayout.js';
@@ -23,8 +23,8 @@ export function claimPage(instance: InstanceInfo, error?: string): string {
         step: 'claim',
         error,
         body: `<p>Enter the one-time code from this Machine's logs.</p>
-<form method="post" action="/setup/claim"><label for="code">Setup code</label>
-<input id="code" class="code" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="XXXX-XXXX-XXXX">
+<form method="post" action="/setup/claim">
+${secretField('code', 'Setup code', { required: true, placeholder: 'XXXX-XXXX-XXXX', className: 'code' })}
 <p class="hint">Find it in the dashboard's ${instance.app ? externalLink(`https://fly.io/apps/${encodeURIComponent(instance.app)}/monitoring`, 'Live Logs') : '<strong>Live Logs</strong>'} (or <code>fly logs</code>) after <code>ProPR setup code</code>.</p>
 ${why('The first browser to enter the code claims the instance, and no other browser can set it up. A restart before then prints a new code.')}
 <button type="submit" data-busy="Checking…">Claim this instance</button></form>`,
@@ -85,7 +85,7 @@ const DEVICE_DISABLED_NOTE = '<p class="hint" role="status">Device sign-in isn\'
 
 function pastedTokenForm(installations: RelayInstallation[]): string {
     return `<form method="post" action="/setup/connect/enroll">${installationPicker(installations, false)}
-<label for="githubToken">GitHub token</label><input id="githubToken" name="githubToken" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_…">
+${secretField('githubToken', 'GitHub token', { required: true, placeholder: 'github_pat_…' })}
 <p class="hint">Used once to enroll this instance, then discarded; never stored or logged.</p>
 ${why('ProPR Connect only reads who you are, to check that you can use the App\'s installation and to issue this instance\'s relay token. You can delete the token on GitHub right after.')}
 <button type="submit" data-busy="Connecting…">Connect this instance</button></form>`;
