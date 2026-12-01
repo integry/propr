@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { McpAdminResponse } from '../../api/adminMcpApi';
 
@@ -40,7 +41,7 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
 
   test('shows the Connect toggle, registration status and the public Connect URL', async () => {
     api.getMcpAdminSettings.mockResolvedValue(tunnelResponse());
-    render(<McpServerSection />);
+    render(<McpServerSection />, { wrapper: MemoryRouter });
 
     const toggle = await screen.findByLabelText('Allow MCP clients through ProPR Connect');
     expect(toggle).toBeChecked();
@@ -54,7 +55,7 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
   test('turning the toggle off saves connectEnabled=false', async () => {
     api.getMcpAdminSettings.mockResolvedValue(tunnelResponse());
     api.updateMcpAdminSettings.mockResolvedValue({ status: tunnelResponse({ enabled: false, connectEnabled: false, connectMcp: 'disabled' }, false).status });
-    render(<McpServerSection />);
+    render(<McpServerSection />, { wrapper: MemoryRouter });
 
     fireEvent.click(await screen.findByLabelText('Allow MCP clients through ProPR Connect'));
 
@@ -65,7 +66,7 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
 
   test('reports a registration failure and a missing key without secrets', async () => {
     api.getMcpAdminSettings.mockResolvedValue(tunnelResponse({ enabled: false, connectMcp: 'failed:KEY_MISSING', setupError: 'KEY_MISSING' }));
-    render(<McpServerSection />);
+    render(<McpServerSection />, { wrapper: MemoryRouter });
 
     expect(await screen.findByText('Setup required')).toBeInTheDocument();
     expect(screen.getByText(/persisted MCP encryption key is missing or changed/)).toBeInTheDocument();
@@ -75,7 +76,7 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
     api.getMcpAdminSettings.mockResolvedValue(tunnelResponse({
       enabled: true, connectAvailable: false, connectResource: undefined, connectMcp: 'disabled', connectTrustDisabled: true,
     }));
-    render(<McpServerSection />);
+    render(<McpServerSection />, { wrapper: MemoryRouter });
 
     const toggle = await screen.findByLabelText('Allow MCP clients through ProPR Connect');
     expect(toggle).not.toBeChecked();

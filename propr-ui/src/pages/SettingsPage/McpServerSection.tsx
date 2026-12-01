@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link, useInRouterContext } from 'react-router-dom';
 import {
   getMcpAdminSettings,
   updateMcpAdminSettings,
@@ -146,9 +147,6 @@ function McpDetails({ data, saving, revoking, isOperatorManaged, onUpdateScopes,
               Reachable from the internet at {connectionUrl}. Clients sign in with OAuth.
             </p>
           )}
-          <p className="mt-1.5 text-[12px] leading-5 text-slate-500">
-            Claude Code: <code className="text-slate-700">claude mcp add --transport http propr {connectionUrl}</code>
-          </p>
         </div>
       )}
       {settings.scopeCeiling && !isOperatorManaged && (
@@ -230,6 +228,7 @@ interface McpServerSectionProps {
 }
 
 export default function McpServerSection({ onError }: McpServerSectionProps) {
+  const inRouter = useInRouterContext();
   const { isDemoMode } = useDemoMode();
   const [data, setData] = useState<McpAdminResponse | null>(null);
   const [saving, setSaving] = useState(false);
@@ -342,6 +341,9 @@ export default function McpServerSection({ onError }: McpServerSectionProps) {
       </>}
       status={<SettingsStatus tone={statusTone(data)} role="status">{statusLabel(data)}</SettingsStatus>}
     >
+      {inRouter && (
+        <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect an agent →</Link>
+      )}
       {successMessage && (
         <p className="mb-4 max-w-2xl text-[12px] leading-5 text-slate-500" role="status">{successMessage}</p>
       )}

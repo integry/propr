@@ -29,6 +29,8 @@ import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useSystemReadiness } from '../hooks/useSystemReadiness';
+import { useMcpSetup } from '../hooks/useMcpSetup';
+import { ConnectAgentPromo } from './Dashboard/ConnectAgentPromo';
 import { OnboardingWidget } from './Dashboard/OnboardingWidget';
 import { NoDefaultModelAlert } from './Dashboard/NoDefaultModelAlert';
 import AgentTankDetectionBanner from './AgentTankDetectionBanner';
@@ -48,9 +50,16 @@ import { PageLoadingStatus } from './ui/Skeleton';
 import { ALL_REPOSITORIES, REPOSITORY_PARAM } from './Dashboard/sectionState';
 import { useSectionRefreshTokens } from './Dashboard/useSectionRefreshTokens';
 
+function useDashboardMcpSetup(currentUser: ReturnType<typeof useCurrentUser>) {
+  const mcpUserId = currentUser?.authorizationSource === 'demo' ? undefined : currentUser?.id;
+  const mcpSetup = useMcpSetup(mcpUserId)?.data;
+  return { mcpUserId, mcpSetup };
+}
+
 const Dashboard: React.FC = () => {
   useDocumentTitle('Dashboard');
   const currentUser = useCurrentUser();
+  const { mcpUserId, mcpSetup } = useDashboardMcpSetup(currentUser);
   const canManageAgents = userHasPermission(currentUser, 'instance.manage_agents');
   const canManageSettings = userHasPermission(currentUser, 'instance.manage_settings');
 
@@ -190,6 +199,7 @@ const Dashboard: React.FC = () => {
         <DashboardSummary repository={repository} activityToken={refreshTokens.summary} />
 
         <ConnectSoftPromoBanner />
+        {mcpUserId && <ConnectAgentPromo key={mcpUserId} userId={mcpUserId} setup={mcpSetup} />}
 
         {canManageAgents && !readinessLoading && (!hasAgents || !hasDefaultModel) && (
           <div className="px-4 pt-4 sm:px-6">
@@ -199,7 +209,7 @@ const Dashboard: React.FC = () => {
 
         {showOnboarding && (
           <div className="px-4 pt-4 sm:px-6">
-            <OnboardingWidget hasAgents={hasAgents} hasRepos={hasRepos} hasTasks={hasTasks} />
+            <OnboardingWidget hasAgents={hasAgents} hasRepos={hasRepos} hasTasks={hasTasks} hasConnectedApp={!!mcpSetup?.apps.length} />
           </div>
         )}
 

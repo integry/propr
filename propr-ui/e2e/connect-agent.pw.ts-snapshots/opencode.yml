@@ -1,0 +1,11 @@
+- tabpanel "OpenCode":
+  - paragraph: Add the propr entry under mcp.servers in your OpenCode project config.
+  - text: opencode.jsonc
+  - button "Copy opencode.jsonc": Copy
+  - code: "{ \"mcp\": { \"servers\": { \"propr\": { \"type\": \"remote\", \"url\": \"https://workshop.example.com/api/mcp\" } } } }"
+  - status
+  - paragraph: Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.
+  - paragraph:
+    - text: Syntax checked against
+    - link "OpenCode 2.4.2":
+      - /url: https://opencode.ai/docs/mcp-servers/

@@ -17,6 +17,7 @@ import { loginErrorMessage } from './loginErrors';
 import { useClearReauthReason } from './useClearReauthReason';
 import { useDeviceSignIn } from './useDeviceSignIn';
 import DeviceSignInPanel, { GitHubMark } from './DeviceSignInPanel';
+import { LoginFooter } from './LoginFooter';
 
 // For OAuth, use main API to avoid registering multiple callback URLs
 // Falls back to API_BASE_URL for main site
@@ -150,20 +151,6 @@ export const buildGithubOAuthUrl = (
   return oauthUrl.toString();
 };
 
-const LoginFooter: React.FC = () => (
-  <footer className="w-full border-t border-gray-100 bg-white/80 px-4 py-3 text-center text-[11px] leading-tight text-gray-400 dark:border-gray-800 dark:bg-gray-900/80 dark:text-gray-500">
-    <a
-      href="https://propr.dev"
-      target="_blank"
-      rel="noopener noreferrer"
-      className="hover:text-gray-600 hover:underline"
-    >
-      ProPR
-    </a>{' '}
-    v{__APP_VERSION__} <span className="mx-1">·</span> © {new Date().getFullYear()} Rinalds Uzkalns
-  </footer>
-);
-
 const LoginPage: React.FC = () => {
   useDocumentTitle('Login');
   const [searchParams] = useSearchParams();
@@ -203,11 +190,20 @@ const LoginPage: React.FC = () => {
   const deviceSignIn = useDeviceSignIn({ desktop: Boolean(desktop), isDemoMode, isDemoModeLoading });
   const showDeviceSignIn = deviceSignIn && !isOAuthCompletion;
 
+  const navigateAfterSignIn = useCallback(() => {
+    // These pages are served by the API in an all-in-one deployment.
+    if (!desktop && /^\/mcp\/(consent|apps)\/?(?:[?#]|$)/.test(returnPath)) {
+      window.location.replace(returnPath);
+      return;
+    }
+    navigate(returnPathWithActiveFlow, { replace: true });
+  }, [desktop, navigate, returnPath, returnPathWithActiveFlow]);
+
   const completeDeviceSignIn = useCallback(async (redirectTo?: string) => {
     if (isSafeInternalPath(redirectTo)) return navigateToUiPath(redirectTo);
     await refreshCurrentUser();
-    navigate(returnPathWithActiveFlow, { replace: true });
-  }, [navigate, refreshCurrentUser, returnPathWithActiveFlow]);
+    navigateAfterSignIn();
+  }, [navigateAfterSignIn, refreshCurrentUser]);
 
   const stopHostedOAuthFlow = useCallback((closePopup = false) => {
     const flow = hostedOAuthFlowRef.current;
@@ -257,7 +253,7 @@ const LoginPage: React.FC = () => {
         if (cancelled) return;
         // The server still has (or could refresh) a valid session, so send
         // the user back to where they came from.
-        navigate(returnPathWithActiveFlow, { replace: true });
+        navigateAfterSignIn();
       } catch {
         // Auth failures, network errors, and invalid responses fall through to
         // the login UI.
@@ -268,7 +264,7 @@ const LoginPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigate, returnPathWithActiveFlow, urlErrorCode]);
+  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigateAfterSignIn, urlErrorCode]);
 
   useEffect(() => () => {
     stopHostedOAuthFlow(true);

@@ -1,0 +1,11 @@
+- tabpanel "Gemini CLI":
+  - paragraph: Add the propr entry to mcpServers in your Gemini settings.
+  - text: ~/.gemini/settings.json
+  - button "Copy ~/.gemini/settings.json": Copy
+  - code: "{ \"mcpServers\": { \"propr\": { \"httpUrl\": \"https://workshop.example.com/api/mcp\", \"oauth\": { \"enabled\": true } } } }"
+  - status
+  - paragraph: Restart Gemini CLI and run /mcp auth propr to sign in.
+  - paragraph:
+    - text: Syntax checked against
+    - link "Gemini CLI 0.63":
+      - /url: https://geminicli.com/docs/tools/mcp-server/

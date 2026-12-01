@@ -349,7 +349,9 @@ export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoMo
 
         if (useDeviceSignIn) {
             const authSession = req.session as AuthSession;
-            const loginUrl = `${process.env.FRONTEND_URL}/login`;
+            const login = new URL('/login', process.env.FRONTEND_URL);
+            if (redirectTo) login.searchParams.set('redirect_to', redirectTo);
+            const loginUrl = login.toString();
             if (authSession.redirectTo === redirectTo) {
                 res.redirect(loginUrl);
                 return;

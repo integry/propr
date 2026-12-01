@@ -78,3 +78,18 @@ test('device routes are mounted and bound to a session', async () => {
   assert.equal((await response.json() as { error: string }).error, 'device_login_missing');
   assert.equal(response.headers.get('cache-control'), 'no-store');
 });
+
+test('device sign-in keeps the Fly MCP consent target and drops untrusted targets', async () => {
+  const target = '/mcp/consent?request=example-request';
+  for (const [redirectTo, expected] of [
+    [`${environment.FRONTEND_URL}${target}`, target],
+    [`https://other.example${target}`, null],
+  ]) {
+    const response = await fetch(`${origin}/api/auth/github?redirect_to=${encodeURIComponent(redirectTo!)}`, { redirect: 'manual' });
+    assert.equal(response.status, 302);
+    const login = new URL(response.headers.get('location')!);
+    assert.equal(login.origin, environment.FRONTEND_URL);
+    assert.equal(login.pathname, '/login');
+    assert.equal(login.searchParams.get('redirect_to'), expected);
+  }
+});

@@ -1,0 +1,11 @@
+- tabpanel "Cursor":
+  - paragraph: Add the propr entry to mcpServers in your user or project MCP configuration.
+  - text: ~/.cursor/mcp.json
+  - button "Copy ~/.cursor/mcp.json": Copy
+  - code: "{ \"mcpServers\": { \"propr\": { \"url\": \"https://workshop.example.com/api/mcp\" } } }"
+  - status
+  - paragraph: Open Cursor Settings → Tools & MCP, then connect to propr and complete browser sign-in.
+  - paragraph:
+    - text: Syntax checked against
+    - link "Cursor 2.x":
+      - /url: https://cursor.com/docs/mcp

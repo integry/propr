@@ -81,6 +81,7 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'post', path: '/token', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/register', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/revoke', auth: 'public', source: 'mcp/server.ts' },
+  { method: 'get', path: '/api/instance/mcp/setup', auth: 'member', source: 'server.ts' },
   // `app.all('/api/mcp')`: Streamable HTTP uses POST for requests, GET for the
   // server stream and DELETE to end a session.
   { method: 'post', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },

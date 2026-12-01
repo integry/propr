@@ -266,8 +266,12 @@ export function startingPage(instance: InstanceInfo, signIn?: { url: string; non
 }
 setTimeout(waitForDashboard, 2000);`,
         body: `<p class="waiting" role="status"${signIn ? ` data-dashboard="${escapeHtml(signIn.url)}"` : ''}><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens ${signIn ? 'when ProPR is ready' : 'in about 20 seconds'}.</p>
-<p>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</p>
-<p class="hint">Label an issue <code>AI</code> to get a pull request.</p>`,
+<h2>Next steps</h2>
+<ul>
+<li>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</li>
+<li>Label an issue <code>AI</code> to get a pull request.</li>
+<li><a href="/connect-agent">Connect a coding agent</a> to drive ProPR from your CLI or editor.</li>
+</ul>`,
     });
 }
 
