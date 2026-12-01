@@ -105,13 +105,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   managed login, or provider API keys. Pi supports task and analysis runs,
   live and stored output, and resumable goals. **Discover models** lists
   provider models from the agent's own credentials and marks catalog
-  models that still need login. `PI_TIMEOUT_MS` defaults to 24 hours.
+  models that still need login. Setup starts with login, then offers the
+  discovered models. `PI_TIMEOUT_MS` defaults to 24 hours.
   `PI_CONFIG_PATH` and the launcher's `HOST_PI_DIR` are optional paths for
-  reusing host credentials. (#3839, #3849, #3856, #3857, #3858, #3859, #3869)
+  reusing host credentials. (#3839, #3849, #3856, #3857, #3858, #3859, #3869, #3934)
 - **Connect a coding agent.** Copy MCP setup instructions for Claude Code,
   Codex, Claude.ai, Cursor and other clients. Settings reports whether
   external MCP is reachable. Relay-enrolled instances on any host can use
   GitHub device sign-in with `PROPR_WEB_AUTH_MODE=device`. (#3868, #3937, #3947)
+- **Local MCP servers from PyPI packages.** Add a pinned PyPI package as a
+  local MCP server in the Extension Library. ProPR resolves exact versions,
+  installs hash-checked wheels with `uv` through the restricted egress proxy
+  (`pypi.org` and its file host only) and launches the package's console
+  script. PyPI servers need the Docker runtime; Sprites and Fly Machines skip
+  them. (#3958)
+- **Import an existing plan in Planner Studio.** Start a plan from pasted
+  text or uploaded files, from the UI or with the `propr` CLI. Changing the
+  draft's repository keeps its attachments. (#3957, #3968)
 - **Save draft goals.** Save a goal and start it later. (#3810)
 
 ### Changed
@@ -160,6 +170,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`WORKTREE_DISK_PRESSURE_MAX_WAIT_MS`; set `0` to disable waiting). If space
   does not return, ProPR posts the reason and takes the associated plan
   issue out of processing. (#3862)
+- **Fewer GitHub API calls.** Merge-conflict sweeps read each page of open
+  pull requests in one GraphQL request, repeated pushes are coalesced, and
+  configuration reads are cached briefly. ProPR tracks the installation's
+  remaining rate budget across processes and defers background work while
+  it is low, instead of exhausting it. (#3952)
+- **No intake before setup.** An instance without a usable agent runtime,
+  agent credentials or default model leaves labeled issues and PR
+  follow-ups alone, shows why on the dashboard and status page, and picks
+  skipped issues up once setup is complete. (#3956)
 
 ### Fixed
 
@@ -193,6 +212,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - All-in-one shutdown exits within `PROPR_SHUTDOWN_TIMEOUT_MS` (50 seconds by
   default), even if a component is still starting. An unfinished idle
   drain restarts the control plane so it can keep serving requests. (#3775)
+- OpenCode provider-reported costs are recorded instead of zero, a partial
+  step total no longer replaces the whole-run estimate, and execution
+  details for long conversations are persisted reliably. (#3780, #3782, #3961)
+- The REST comment poller applies follow-up ignore keywords, so ProPR's own
+  status comments are not queued as follow-ups. ProPR's comments link bot
+  accounts to their GitHub App instead of an unrelated user. (#3963, #3967)
+- The Antigravity health check probes current Gemini 4 models and no longer
+  reports an invalid model or a startup notice as a sign-in problem. (#3971)
+- Wake-overflow notices reach environment administrators
+  (`PROPR_ADMIN_USERS`). (#3953)
 
 ## [0.9.3] - 2026-11-20
 
