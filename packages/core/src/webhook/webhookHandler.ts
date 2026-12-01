@@ -247,20 +247,18 @@ async function handlePullRequestComment(
     } else if (payload.action === 'edited') {
         await handleCommentEdited(payload, eventType, correlationId, blocker);
         return ACCEPTED_NO_SEAT_DISPOSITION;
-    } else if (isIssueCommentCreatedEvent(payload) && !hasPullRequest) {
-        // Issue comments start work only as a plugin command; anything else stays ignored.
-        // Loaded lazily: its assignment-gate/config graph is only needed for plain-issue comments.
-        const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
-        return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
     }
 
-    const reason = eventType === 'issue_comment' ? 'unsupported_comment_action' : 'unsupported_review_comment_action';
-    return { status: 'ignored', reason };
+    return { status: 'ignored', reason: eventType === 'issue_comment' ? 'unsupported_comment_action' : 'unsupported_review_comment_action' };
 }
 
 async function handleIssueComment(payload: IssueCommentEvent, correlationId: string, blocker?: AgentIntakeBlocker): Promise<DeliveryDisposition> {
-    if (!('pull_request' in payload.issue && payload.issue.pull_request)) return { status: 'ignored', reason: 'not_pull_request_comment' };
-    return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
+    if ('pull_request' in payload.issue && payload.issue.pull_request) return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
+    if (blocker || payload.action !== 'created') return { status: 'ignored', reason: 'not_pull_request_comment' };
+
+    // Load the plugin command dependencies only for new comments on issues.
+    const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
+    return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
 }
 
 /**

@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { EXTENSION_OAUTH_REGISTRATIONS } from './extensionOAuth.js';
 import { extensionServerNameSchema, remoteMcpSchema } from './extensionProfiles.js';
-import { extensionPackageEnvNameSchema, extensionPackageIntegritySchema, packageServerFields, EXACT_VERSION_PATTERN } from './extensionPackages.js';
+import {
+  EXACT_VERSION_PATTERN, extensionPackageBinSchema, extensionPackageEnvNameSchema, extensionPackageIntegritySchema,
+  extensionPackageNameSchema, extensionPackageVersionSchema, packageServerFields,
+} from './extensionPackages.js';
 import { isRepositoryEventType } from './repositoryEvents.js';
 import { BUILT_IN_COMMAND_NAMES, COMMAND_NAME_PATTERN, COMMAND_TARGETS, isBuiltInCommandName, pluginCommandInstruction, type CommandTarget } from './commands.js';
 
@@ -294,9 +297,15 @@ export const pluginRemoteServerSchema = remoteMcpSchema.omit({ enabled: true, sc
  */
 export const pluginPackageServerSchema = z.strictObject({
   name: extensionServerNameSchema, tools: remoteMcpSchema.shape.tools, capability: z.enum(['read', 'write']),
-  ...packageServerFields,
+  kind: packageServerFields.kind,
+  ecosystem: z.enum(['npm']),
+  package: extensionPackageNameSchema,
+  version: extensionPackageVersionSchema,
   integrity: z.string({ error: issue => (issue.input === undefined ? 'Record the integrity value (sha512-…) of the pinned package version' : undefined) })
     .pipe(extensionPackageIntegritySchema),
+  bin: extensionPackageBinSchema.optional(),
+  args: packageServerFields.args,
+  env: packageServerFields.env,
   secretEnv: z.array(z.strictObject({ name: extensionPackageEnvNameSchema, connection: keySchema })).max(16).default([]),
   autoApply: serverAutoApplySchema,
 });
