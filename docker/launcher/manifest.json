@@ -1,12 +1,12 @@
 {
-  "version": "0.9.3",
-  "git_sha": "83ed9acd089e0226071a5863176b1c6314bba036",
+  "version": "0.9.4",
+  "git_sha": "6d75203fe806048911e7328c6a221335ed2a1a36",
   "registry": "propr",
   "images": {
-    "app": "propr/app:0.9.3",
-    "ui": "propr/ui:0.9.3",
-    "docs": "propr/docs:0.9.3",
-    "agent": "propr/agent:0.9.3",
+    "app": "propr/app:0.9.4",
+    "ui": "propr/ui:0.9.4",
+    "docs": "propr/docs:0.9.4",
+    "agent": "propr/agent:0.9.4",
     "redis": "redis:7-alpine",
     "cloudflared": "cloudflare/cloudflared:2024.12.2"
   }
