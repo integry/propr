@@ -5,6 +5,7 @@ import {
     type WorkspaceLinkContext,
     rewriteWorkspaceLinks,
     describeReviewFeedbackSelection,
+    formatGitHubActor,
     isEmptyReviewFeedbackSelection,
 } from '@propr/shared';
 import { buildMetricsSection } from './prCommentJobUtils.js';
@@ -269,7 +270,7 @@ export async function buildCompletionComment(
         if (unprocessedComments.length > 1) {
             prCommentBody += `Processed ${unprocessedComments.length} comments:\n`;
             unprocessedComments.forEach((comment, index) => {
-                prCommentBody += `- Comment ${index + 1} by @${comment.author} (ID: ${String(comment.id)}✓)\n`;
+                prCommentBody += `- Comment ${index + 1} by ${formatGitHubActor(comment.author)} (ID: ${String(comment.id)}✓)\n`;
             });
             prCommentBody += '\n';
         }

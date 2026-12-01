@@ -1,4 +1,4 @@
-import { formatTaskTerminalReason } from '@propr/shared';
+import { formatGitHubActor, formatTaskTerminalReason } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
@@ -206,7 +206,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     llm = resolvedLlm;
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(state.octokit, prData!, context);
     const { combinedCommentBody, commentAuthors } = buildCombinedComment(state.unprocessedComments);
-    state.authorsText = commentAuthors.map(a => `@${a}`).join(', ');
+    state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
     const taskUrl = taskPageUrl(taskId);
 
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {

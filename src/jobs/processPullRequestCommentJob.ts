@@ -1,5 +1,5 @@
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
-import { formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
+import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
 import { prepareRepositoryWorkflow, resolveAttemptRepositoryWorkflow, persistRepositoryWorkflowDeferral, repositoryWorkflowHistoryMetadata,
     withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError, nonRetryableRepositoryWorkflowError } from './repositoryWorkflow.js';
@@ -216,7 +216,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const repositoryWorkflow = await applyWorkflowCostCap(job.data.repositoryWorkflowDeferrals ? await reconcileRepositoryWorkflowAdmission(state.repositoryWorkflow = await policy.admitted(job)) : policy.workflow);
         const publication = state.publication ??= new PullRequestPublication(octokit, context, prData!.data);
         const { combinedCommentBody, combinedBodyHtml, commentAuthors } = buildCombinedComment(state.unprocessedComments);
-        state.authorsText = commentAuthors.map(a => `@${a}`).join(', ');
+        state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
 
         const commentsByTime = allComments
             .filter(comment => !comment.body || !isReviewComment(comment.body))

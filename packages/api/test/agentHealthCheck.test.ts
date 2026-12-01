@@ -268,7 +268,10 @@ test('remote Pi readiness reports credentials by provider and only an explicit r
       createAgent: effective => {
         assert.equal(effective.runtime, runtime);
         return { analyze: async () => { throw new Error('Unexpected prompt'); },
-          checkCredentials: async model => { checks.push(model); return { status: 'ready', provider: 'anthropic' }; } };
+          checkCredentials: async model => {
+            checks.push(model);
+            return { status: 'ready', provider: 'anthropic', checkedProvider: 'anthropic' };
+          } };
       },
     });
     fs.rmSync(auth, { force: true });
@@ -308,7 +311,9 @@ test('remote Pi readiness reports credentials by provider and only an explicit r
     assert.equal((await check(pi.id))?.status, 'ready');
     pi = { ...pi, envVars: undefined };
     assert.deepEqual(checks, []);
-    assert.equal((await check(pi.id, true))?.status, 'ready');
+    const refreshed = await check(pi.id, true);
+    assert.equal(refreshed?.status, 'ready');
+    assert.equal(refreshed?.credentials?.checkedProvider, 'anthropic');
     assert.deepEqual(checks, [model]);
   }
 });

@@ -4,9 +4,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { clearDiscoveredModelInfo, getModelInfoWithAntigravityCompatibility, parsePiListModelsOutput, parsePiTokenCount } from '@propr/shared';
 import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
 import { buildPiDiscoveredModelInfo, buildPiModelDiscoveryDockerArgs, registerPiDiscoveredModels, runPiModelDiscovery } from '../packages/core/src/agents/impl/utils/piModelDiscovery.js';
+import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
+import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { getModelHardLimit } from '../packages/core/src/config/modelLimits.js';
 import { getModelName, getModelShortName } from '../packages/core/src/config/modelAliases.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
@@ -71,6 +74,53 @@ describe('parsePiListModelsOutput', () => {
         assert.equal(parsePiTokenCount('-'), undefined);
         assert.equal(parsePiTokenCount('0'), undefined);
     });
+});
+
+describe('Pi model discovery on remote runtimes', () => {
+    for (const [runtime, Runtime] of [['sprites', SpritesRuntime], ['fly-machines', FlyMachinesRuntime]] as const) {
+        test(`uses the runtime probe result on ${runtime}`, async t => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
+            t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+            fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+                anthropic: { type: 'api_key', key: '$PROPR_TEST_MISSING_PI_KEY' },
+            }), { mode: 0o600 });
+            const envVars = { FIREWORKS_API_KEY: 'test-fireworks' };
+            const config = piConfig({ runtime, configPath: dir, supportedModels: [], defaultModel: undefined, envVars });
+
+            // Pi 1.6.1 lists Fireworks from its environment and omits the unresolved Anthropic key.
+            const stdout = [
+                'provider   model                                                          context  max-out  thinking  images',
+                'fireworks  accounts/fireworks/models/deepseek-v4p1-flash                  1.0M     384K     yes       yes',
+            ].join('\n');
+            const start: SpritesRuntime['start'] = spec => ({
+                spec,
+                stdout: Readable.from([]),
+                stderr: Readable.from([]),
+                wait: async () => ({ stdout, stderr: '', exitCode: 0, messageTimestamps: new Map() }),
+                stop: async () => {},
+                inspect: async () => ({ name: spec.name, liveness: 'stopped' }),
+                isAlive: async () => false,
+            });
+            const started = t.mock.method(Runtime.prototype, 'start', start);
+
+            const models = await new PiAgent(config).discoverModels();
+            assert.equal(started.mock.callCount(), 1);
+            const [spec, options] = started.mock.calls[0].arguments;
+            assert.deepEqual(spec.args, ['pi', '--list-models']);
+            assert.ok(spec.mounts.some(mount => mount.type === 'bind'
+                && mount.source === dir && mount.purpose === 'credential' && mount.readOnly));
+            assert.ok(spec.env.some(env => env.name === 'FIREWORKS_API_KEY' && env.value === undefined));
+            assert.deepEqual(options?.extraEnvVars, envVars);
+            assert.deepEqual(models, [{
+                provider: 'fireworks',
+                model: 'accounts/fireworks/models/deepseek-v4p1-flash',
+                contextWindow: 1_000_000,
+                maxOutput: 384_000,
+                thinking: true,
+                images: true,
+            }]);
+        });
+    }
 });
 
 describe('buildPiModelDiscoveryDockerArgs', () => {

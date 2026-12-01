@@ -1,4 +1,4 @@
-import { proprAgentTrailer, rewriteWorkspaceLinks } from '@propr/shared';
+import { formatGitHubActor, proprAgentTrailer, rewriteWorkspaceLinks } from '@propr/shared';
 import { buildAcceptedRequestMarkers, buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { handoffCommentMarker, HANDOFF_NORMAL_COMPLETION_MARKER, HANDOFF_NORMAL_FAILURE_MARKER } from './followupHandoffMarker.js';
 import { parseClaimedComments, type FollowupHandoffRecord } from './followupHandoffStore.js';
@@ -16,7 +16,7 @@ export function recoveryCommitMessage(record: FollowupHandoffRecord): string {
 export function recoveredCompletionBody(record: FollowupHandoffRecord): string {
     const comments = filterRealComments(parseClaimedComments(record));
     const ids = comments.map(comment => comment.id);
-    const authors = [...new Set(comments.map(comment => comment.author))].map(author => `@${author}`).join(', ');
+    const authors = [...new Set(comments.map(comment => comment.author))].map(formatGitHubActor).join(', ');
     return [
         handoffCommentMarker(record),
         `✅ **Recovered and published follow-up changes**${authors ? ` requested by ${authors}` : ''}`,
@@ -41,7 +41,7 @@ export function recoveredCompletionBody(record: FollowupHandoffRecord): string {
 export function recoveredNoChangeCompletionBody(record: FollowupHandoffRecord): string {
     const comments = filterRealComments(parseClaimedComments(record));
     const ids = comments.map(comment => comment.id);
-    const authors = [...new Set(comments.map(comment => comment.author))].map(author => `@${author}`).join(', ');
+    const authors = [...new Set(comments.map(comment => comment.author))].map(formatGitHubActor).join(', ');
     const [repoOwner, repoName] = record.target_repository.split('/');
     const summary = rewriteWorkspaceLinks(record.agent_summary ?? '', {
         repoOwner, repoName, headSha: record.head_sha ?? undefined, workspacePath: record.worktree_path,
@@ -70,7 +70,7 @@ export function interruptedWithoutChangesBody(record: FollowupHandoffRecord): st
     const worktreeLost = worktreeWasLost(record);
     const comments = filterRealComments(parseClaimedComments(record));
     const ids = comments.map(comment => comment.id);
-    const authors = [...new Set(comments.map(comment => comment.author))].map(author => `@${author}`).join(', ');
+    const authors = [...new Set(comments.map(comment => comment.author))].map(formatGitHubActor).join(', ');
     return [
         handoffCommentMarker(record),
         `⚠️ **Follow-up interrupted before any changes were produced**${authors ? ` (requested by ${authors})` : ''}`,
