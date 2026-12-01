@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Request, Response } from 'express';
-import { closeConnection, shutdownQueue, type AgentConfig } from '@propr/core';
+import { closeConnection, PiAgent, shutdownQueue, type AgentConfig } from '@propr/core';
 import type { PiDiscoveredModel } from '@propr/shared';
 import { createPiModelDiscovery, piCredentialState, PiModelDiscoveryError } from '../services/piModelDiscovery.js';
 import { registerPiModelDiscoveryRoutes, setPiModelDiscoveryForTesting } from '../routes/piModelDiscoveryRoutes.js';
@@ -103,6 +103,25 @@ describe('Pi model discovery service', () => {
     fs.writeFileSync(auth, JSON.stringify({ google: baseAuth.google }));
     assert.deepEqual((await h.discovery(pi.id))?.providerEnvKeys, {
       ...expected, openrouter: { names: ['OPENROUTER_API_KEY'] },
+    });
+  });
+
+  test('refresh lists additional keyed providers from the remote shortcut', async () => {
+    let config: AgentConfig = { ...pi, runtime: 'sprites', envVars: { GEMINI_API_KEY: 'test-gemini' } };
+    const discovery = createPiModelDiscovery({
+      loadAgents: async () => [config],
+      createAgent: agent => new PiAgent(agent),
+    });
+
+    assert.deepEqual((await discovery(pi.id))?.providers, ['google']);
+    config = { ...config, envVars: { ...config.envVars, FIREWORKS_API_KEY: 'test-fireworks' } };
+    const result = await discovery(pi.id, { refresh: true });
+
+    assert.equal(result?.cached, false);
+    assert.deepEqual(result?.providers, ['fireworks', 'google']);
+    assert.deepEqual(result?.providerEnvKeys, {
+      fireworks: { names: ['FIREWORKS_API_KEY'] },
+      google: { names: ['GEMINI_API_KEY'] },
     });
   });
 

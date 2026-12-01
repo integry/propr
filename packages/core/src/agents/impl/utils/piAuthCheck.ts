@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { describePiAuthStoreRefusal, getPiLoginProviders, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider, PI_PROVIDERS,
+import { findEnvKeys } from '@earendil-works/pi-ai/compat';
+import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
+import { describePiAuthStoreRefusal, getPiLoginProviders, interpretPiAuthCheckResult, isValidAgentLoginProvider,
     parsePiAuthCheckResult, piAuthStoreRefusalReason, type PiAuthStoreRefusal } from '@propr/shared';
 import { AgentConfigPathUnavailableError, resolveConfigPath } from '../../../config/agentConfigPaths.js';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
@@ -32,6 +34,11 @@ export function piAuthProvider(model: string): string {
 const isObject = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
 const nonEmpty = (value: unknown) => typeof value === 'string' && Boolean(value.trim());
+
+export function getConfiguredPiEnvKeys(provider: string, env: Record<string, string>): string[] {
+    // Pi also searches process.env. Only values forwarded to the agent count here.
+    return findEnvKeys(provider, env)?.filter(name => Object.hasOwn(env, name) && nonEmpty(env[name])) ?? [];
+}
 
 function refusedPiAuthStore(provider: string, refusal: PiAuthStoreRefusal): AgentCredentialCheckResult {
     return { status: 'invalid', provider, reason: piAuthStoreRefusalReason(refusal), message: describePiAuthStoreRefusal(refusal, provider) };
@@ -91,16 +98,14 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
         refusal = 'unreadable';
     }
     const env = forwardablePiEnvVars(config.envVars);
-    const envKey = (id: string) => {
-        const name = getPiProviderApiKeyEnv(id);
-        return name && env[name];
-    };
-    const keyedProviders = PI_PROVIDERS.filter(({ id }) => nonEmpty(envKey(id))).map(({ id }) => id);
+    const keysByProvider = new Map<string, string[]>(getBuiltinProviders().map(id => [id, getConfiguredPiEnvKeys(id, env)]));
+    const hasKey = (id: string) => Boolean(keysByProvider.get(id)?.length);
+    const keyedProviders = [...keysByProvider.keys()].filter(hasKey);
     const modelProviders = [...new Set([...getPiLoginProviders(config.supportedModels, config.defaultModel), ...keyedProviders])];
-    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal, envKey(provider),
-        modelProviders.map(id => [id, nonEmpty(envKey(id))])]))
+    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal,
+        keysByProvider.get(provider)?.map(name => [name, env[name]]), modelProviders.map(id => [id, hasKey(id)])]))
         .update(content ?? '').digest('hex');
-    const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, id => nonEmpty(envKey(id)));
+    const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, hasKey);
     if (result.providerStatuses || !keyedProviders.length) return { fingerprint, result };
 
     // Refusing the store does not affect credentials Pi receives through its environment.
@@ -114,8 +119,8 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
 }
 
 /** Provider IDs with a stored login or configured API key. No CLI run is needed. */
-export function getStoredPiProviders(config: AgentConfig): string[] {
-    const { result } = storedPiAuth(config, PI_PROVIDERS[0].id);
+export function getStoredPiProviders(config: AgentConfig, configPath?: string): string[] {
+    const { result } = storedPiAuth(config, 'anthropic', configPath);
     return Object.entries(result.providerStatuses ?? (result.provider ? { [result.provider]: result.status } : {}))
         .filter(([, status]) => status === 'ready')
         .map(([provider]) => provider);

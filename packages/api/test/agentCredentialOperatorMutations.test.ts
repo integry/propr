@@ -39,7 +39,7 @@ function agent(type: 'claude' | 'codex' | 'opencode' | 'pi', id = `${type}-1`): 
 }
 
 test('Pi credential status names logged-in providers before models are configured', () => {
-  const pi = { ...agent('pi'), supportedModels: [], envVars: { GEMINI_API_KEY: 'test-key' } };
+  const pi = { ...agent('pi'), supportedModels: [], envVars: { GEMINI_API_KEY: 'test-key', FIREWORKS_API_KEY: 'test-fireworks' } };
   const { config } = resolveAgentCredentialStores(pi);
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'auth.json'), JSON.stringify({
@@ -49,7 +49,7 @@ test('Pi credential status names logged-in providers before models are configure
 
   const status = readAgentCredentialStatus(pi);
   assert.deepEqual({ ...status, piProviders: status.piProviders?.sort() }, {
-    agentId: pi.id, credentials: [], loginPresent: true, piProviders: ['google', 'openai-codex'],
+    agentId: pi.id, credentials: [], loginPresent: true, piProviders: ['fireworks', 'google', 'openai-codex'],
   });
 });
 

@@ -5,7 +5,7 @@ import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../cred
 import type { AgentConfig } from '../../types.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
 import { buildPiProbeRunSpec, forwardablePiEnvVars, PI_NO_WRITE_BACK_ENV, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
-import { getStoredPiProviders, resolvePiConfigPath, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
+import { getConfiguredPiEnvKeys, getStoredPiProviders, resolvePiConfigPath, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
 
 export { PI_NO_WRITE_BACK_ENV } from './piDockerArgsBuilder.js';
 
@@ -56,10 +56,7 @@ function configuredEnvKeys(value: string, env: Record<string, string>, overrides
 export async function getPiDiscoveryProviderEnvKeys(config: AgentConfig, providers: readonly string[]): Promise<Record<string, PiDiscoveryEnvKeys>> {
     const env = forwardablePiEnvVars(config.envVars);
     if (!providers.length || !Object.keys(env).length) return {};
-    const [{ findEnvKeys }, { getBuiltinProviders }] = await Promise.all([
-        import('@earendil-works/pi-ai/compat'),
-        import('@earendil-works/pi-ai/providers/all'),
-    ]);
+    const { getBuiltinProviders } = await import('@earendil-works/pi-ai/providers/all');
     const builtins = new Set<string>(getBuiltinProviders());
     const configPath = resolvePiConfigPath(config);
     const auth = readPiDiscoveryConfig(configPath, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES);
@@ -77,10 +74,8 @@ export async function getPiDiscoveryProviderEnvKeys(config: AgentConfig, provide
             const names = configuredEnvKeys(key, env, storedKey ? credential.env : undefined);
             return names.length ? [[provider, { names, requireAll: true }]] : [];
         }
-        const names = builtins.has(provider)
-            ? findEnvKeys(provider, env)?.filter(name => Object.hasOwn(env, name) && env[name].trim())
-            : undefined;
-        return names?.length ? [[provider, { names }]] : [];
+        const names = builtins.has(provider) ? getConfiguredPiEnvKeys(provider, env) : [];
+        return names.length ? [[provider, { names }]] : [];
     }));
 }
 
@@ -94,12 +89,16 @@ export async function discoverStoredPiModels(config: AgentConfig, configPath: st
         import('@earendil-works/pi-ai'),
     ]);
     if (configPath && existsSync(join(configPath, 'models.json'))) return undefined;
-    const providers = getStoredPiProviders(config);
+    const providers = getStoredPiProviders(config, configPath);
     if (!providers.length && !Object.keys(config.envVars ?? {}).length) return [];
     const version = config.cliVersionResolved || config.cliVersion;
     if (version && version !== PI_AI_VERSION) return undefined;
     const available = getBuiltinProviders().filter(provider => providers.includes(provider));
     if (available.length !== providers.length || (!providers.length && Object.keys(config.envVars ?? {}).length)) return undefined;
+    const env = forwardablePiEnvVars(config.envVars);
+    const resolvedKeys = new Set(available.flatMap(provider => getConfiguredPiEnvKeys(provider, env)));
+    // Other forwarded variables may enable authentication that requires the runtime (e.g. AWS credentials).
+    if (Object.entries(env).some(([name, value]) => value.trim() && !resolvedKeys.has(name))) return undefined;
     return available.flatMap(provider => getBuiltinModels(provider).map(model => ({
         provider,
         model: model.id,
