@@ -59,6 +59,12 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
         break;
       case '/api/instance/catalog': json = { repositories: repos, agents: [] }; break;
       case '/api/github/repos': json = { repos: [] }; break;
+      case '/api/github/repos/integry/propr/workflows':
+        json = { workflows: [
+          { id: 1, name: 'Build and lint', file: 'pr-build-check.yml', path: '.github/workflows/pr-build-check.yml', triggers: ['pull_request'], pullRequest: true },
+          { id: 2, name: 'Full test suite', file: 'pr-test-on-label.yml', path: '.github/workflows/pr-test-on-label.yml', triggers: ['pull_request'], pullRequest: true },
+        ] };
+        break;
       case '/api/config/settings': json = { auto_resolve_merge_conflicts: true }; break;
       case '/api/user/repo-preferences': json = { preferences: { 'integry/propr': { starred: true } } }; break;
       case '/api/repositories/indexing-status':
@@ -83,6 +89,28 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
   return { writes, indexingWrites, improvementRequests, chatLoads: () => chatLoads };
 }
 
+test('edits the Connect Plus inline policy for all repository branches', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const api = await stubRepositoryApis(page, true, ['main', 'release'].map(branch => ({
+    id: branch, name: 'acme/storefront', baseBranch: branch, enabled: true,
+    visualPreview: { enabled: true, types: ['image'] },
+  })));
+  await page.goto('/repositories');
+  await page.getByRole('button', { name: 'Select acme/storefront', exact: true }).first().click();
+  const repository = page.getByRole('region', { name: 'Settings for acme/storefront' });
+  const policy = repository.getByRole('combobox', { name: 'Connect Plus inline images for acme/storefront' });
+  await expect(policy).toHaveValue('auto');
+  await policy.selectOption('originals-only');
+  await expect.poll(() => api.writes.at(-1)?.map(repo => repo.visualPreview?.connectInlinePreview))
+    .toEqual(['originals-only', 'originals-only']);
+  await expect(repository.getByText('Anyone with a public image link can view the preview.', { exact: false })).toBeVisible();
+
+  const control = policy.locator('../../..');
+  await control.scrollIntoViewIfNeeded();
+  const box = await control.boundingBox();
+  if (box) await capturePreview(page, 'connect-inline-repository-policy', box);
+});
+
 test('shows and updates the follow-up CI cancellation option and its workflow selection', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const api = await stubRepositoryApis(page, true, [
@@ -101,7 +129,6 @@ test('shows and updates the follow-up CI cancellation option and its workflow se
   await expect(cancelCi).toBeChecked();
   await expect(workflows).toHaveValue('pr-build-check.yml');
   await expect(settings.getByText(/Cancels exactly this workflow: pr-build-check\.yml\./)).toBeVisible();
-  await capturePreview(page, 'repository-cancel-ci-workflow-selection');
 
   // The selection is stored for every branch entry of the repository.
   await workflows.fill('pr-build-check.yml, .github/workflows/pr-test-on-label.yml');
@@ -109,13 +136,17 @@ test('shows and updates the follow-up CI cancellation option and its workflow se
   await expect.poll(() => api.writes.at(-1)?.map(repo => repo.cancelCiDuringFollowupWorkflows))
     .toEqual([['pr-build-check.yml', '.github/workflows/pr-test-on-label.yml'], ['pr-build-check.yml', '.github/workflows/pr-test-on-label.yml']]);
 
-  // Clearing it hands the decision to the environment fallback, which the empty
-  // state discloses instead of promising that nothing is cancelled.
+  // Clearing the selection leaves CI running.
   await workflows.fill('');
   await workflows.blur();
-  await expect(settings.getByText(/No workflows selected for this repository, so the instance-wide/)).toBeVisible();
-  await expect(settings.getByText(/nothing is cancelled when your operator left it unset/)).toBeVisible();
-  await capturePreview(page, 'repository-cancel-ci-empty-selection');
+  const emptySelection = settings.getByText(/follow-up runs leave CI running/);
+  await expect(emptySelection).toBeVisible();
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await emptySelection.locator('..').screenshot({
+      animations: 'disabled', path: '../.propr/previews/repository-cancel-ci-empty-selection.png',
+    });
+  }
 
   await settings.getByText('Cancel CI while follow-up implementation is in progress', { exact: true }).click();
   await expect(cancelCi).not.toBeChecked();

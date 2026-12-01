@@ -17,6 +17,13 @@ export interface PullRequestGitTarget {
     isFork: boolean;
 }
 
+export function pullRequestHeadRepository(repository: PullRequestHead['repo']) {
+    const [fullNameOwner, fullNameRepo] = repository?.full_name?.split('/', 2) ?? [];
+    const repoOwner = repository?.owner?.login?.trim() || fullNameOwner?.trim();
+    const repoName = repository?.name?.trim() || fullNameRepo?.trim();
+    return repoOwner && repoName ? { repoOwner, repoName } : undefined;
+}
+
 /**
  * Resolve the repository that actually owns a pull request's head branch.
  *
@@ -37,12 +44,11 @@ export function resolvePullRequestGitTarget(
         throw new Error('Cannot process pull request: the head repository is unavailable or has been deleted');
     }
 
-    const [fullNameOwner, fullNameRepo] = head.repo.full_name?.split('/', 2) ?? [];
-    const repoOwner = head.repo.owner?.login?.trim() || fullNameOwner?.trim();
-    const repoName = head.repo.name?.trim() || fullNameRepo?.trim();
-    if (!repoOwner || !repoName) {
+    const repository = pullRequestHeadRepository(head.repo);
+    if (!repository) {
         throw new Error('Cannot process pull request: GitHub did not return a complete head repository identity');
     }
+    const { repoOwner, repoName } = repository;
 
     return {
         branchName,

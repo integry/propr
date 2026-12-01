@@ -3,7 +3,7 @@
  */
 
 import { Redis } from 'ioredis';
-import { logger, loadPrimaryProcessingLabels, getDefaultModel } from '@propr/core';
+import { loadPrimaryProcessingLabels, getDefaultModel } from '@propr/core';
 export { getPrLabel } from '../prLabel.js';
 
 export const redisClient = new Redis({
@@ -13,16 +13,6 @@ export const redisClient = new Redis({
   enableReadyCheck: false,
 });
 
-export const DEFAULT_MODEL_NAME: string | null = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel() || null;
+export const DEFAULT_MODEL_NAME: string | null = getDefaultModel() || null;
 
-export async function getPrimaryProcessingLabels(): Promise<string[]> {
-  try {
-    if (process.env.CONFIG_REPO) return await loadPrimaryProcessingLabels();
-  } catch (error) {
-    logger.warn({ error: (error as Error).message }, 'Failed to load primary processing labels from config, using fallback');
-  }
-  if (process.env.PRIMARY_PROCESSING_LABELS) {
-    return process.env.PRIMARY_PROCESSING_LABELS.split(',').map(l => l.trim()).filter(l => l);
-  }
-  return [process.env.AI_PRIMARY_TAG || 'AI'];
-}
+export { loadPrimaryProcessingLabels as getPrimaryProcessingLabels };

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import type { McpSetup } from '../src/api/mcpSetupApi';
 
 const delays = {
   demoMode: { total: 180, server: 60 },
@@ -79,6 +80,14 @@ const runningItem = {
 
 const fallbackResponses: Record<string, unknown> = {
   '/api/instance/catalog': { agents: [], repositories: [] },
+  '/api/instance/mcp/setup': {
+    enabled: false,
+    reachability: 'local-only',
+    managedByConnect: false,
+    connectedAppsUrl: null,
+    moreApps: false,
+    apps: [],
+  } satisfies McpSetup,
   '/api/tasks': { tasks: [task], total: 1 },
   '/api/dashboard/summary': { repository: 'all', needsAttention: 0, running: 1, queued: 0, completedRecently: 0, recentWindowHours: 24 },
   '/api/dashboard/attention': { repository: 'all', items: [], counts: { blocked: 0, decisions: 0, total: 0 } },

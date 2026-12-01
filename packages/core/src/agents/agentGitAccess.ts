@@ -4,7 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { getAuthenticatedOctokit, type PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import { loadMonitoredReposStrict } from '../config/configManager.js';
 import { assertGitHubRepositoryIdentity } from '../git/repositoryPaths.js';
-import type { AgentTaskOptions, AnalyzeOptions } from './types.js';
+import type { AgentConfig, AgentTaskOptions, AnalyzeOptions } from './types.js';
+import { getAgentRuntime } from './runtime/registry.js';
 
 export const AGENT_READ_PERMISSIONS = {
     contents: 'read', issues: 'read', pull_requests: 'read', metadata: 'read',
@@ -38,10 +39,20 @@ export function agentOwnsGit(options: Pick<AgentTaskOptions, 'executionMode' | '
     return options.executionMode === 'goal' && options.environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'orchestrate';
 }
 
+/** Git settings every agent run receives: no stored credential helper, `gh` answers GitHub. */
+export function agentGitCredentialEnvironment(): Array<{ name: string; value: string }> {
+    return [
+        { name: 'GIT_OPTIONAL_LOCKS', value: '0' },
+        { name: 'GIT_CONFIG_COUNT', value: '2' },
+        { name: 'GIT_CONFIG_KEY_0', value: 'credential.helper' },
+        { name: 'GIT_CONFIG_VALUE_0', value: '' },
+        { name: 'GIT_CONFIG_KEY_1', value: 'credential.https://github.com.helper' },
+        { name: 'GIT_CONFIG_VALUE_1', value: '!gh auth git-credential' },
+    ];
+}
+
 export function buildAgentGitCredentialArgs(): string[] {
-    return ['-e', 'GIT_OPTIONAL_LOCKS=0', '-e', 'GIT_CONFIG_COUNT=2', '-e', 'GIT_CONFIG_KEY_0=credential.helper',
-        '-e', 'GIT_CONFIG_VALUE_0=', '-e', 'GIT_CONFIG_KEY_1=credential.https://github.com.helper',
-        '-e', 'GIT_CONFIG_VALUE_1=!gh auth git-credential'];
+    return agentGitCredentialEnvironment().flatMap(({ name, value }) => ['-e', `${name}=${value}`]);
 }
 
 export function buildAgentGitMountArgs(worktreePath: string, writable = false, readOnlyWorkspace = false): string[] {
@@ -200,8 +211,12 @@ export async function prepareAgentGitAccess(options: AgentTaskOptions, readOnlyW
 }
 
 /** Repository inspection stays credential-free; context-free analysis has no repository access. */
-export async function prepareAnalysisGitAccess(options: AnalyzeOptions | undefined, worktreePath: string): Promise<{ githubToken: string; gitMountArgs: string[] }> {
+export async function prepareAnalysisGitAccess(options: AnalyzeOptions | undefined, worktreePath: string, config?: Pick<AgentConfig, 'runtime'>): Promise<{ githubToken: string; gitMountArgs: string[] }> {
     if (!options?.repository || (options.readOnlyWorkspacePath && options.allowReadOnlyCommands)) {
+        return { githubToken: '', gitMountArgs: [] };
+    }
+    // A repository name can be supplied for attribution even when there is no checkout.
+    if (!options.readOnlyWorkspacePath && !getAgentRuntime(config).capabilities.supportsBindMounts) {
         return { githubToken: '', gitMountArgs: [] };
     }
     resolveContextRepositories(options.repository, 'none'); // Validate before interpreting the identity.

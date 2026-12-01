@@ -1,0 +1,12 @@
+- tabpanel "Claude.ai / Desktop":
+  - paragraph: In Claude, open Customize → Connectors and add a custom connector named ProPR. Paste this URL as the remote MCP server.
+  - paragraph: Claude’s remote connector requires a publicly reachable HTTPS URL on port 443, including when you use Claude Desktop.
+  - text: Remote MCP server URL
+  - button "Copy Remote MCP server URL": Copy
+  - code: https://workshop.example.com/api/mcp
+  - status
+  - paragraph: Select Connect and complete sign-in. For a managed Claude workspace, ask an owner to add the connector first.
+  - paragraph:
+    - text: Syntax checked against
+    - link "Claude custom connectors (December 2026)":
+      - /url: https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp

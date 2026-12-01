@@ -5,31 +5,36 @@ import { assertToolPolicySupported, withPromptOnlyToolPolicy } from '../agentToo
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import logger from '../../utils/logger.js';
 import type { Agent, AgentConfig, AgentCredentialCheckResult, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
-import { executeDockerCommand, type ExecutionResult as DockerCommandResult } from '../../claude/docker/dockerExecutor.js';
+import type { ExecutionResult as DockerCommandResult } from '../../claude/docker/dockerExecutor.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { resolveConfigPath, AgentConfigPathUnavailableError, loadModelReasoningLevel, resolveAgentModelReasoningLevel, resolvePiReasoningLevel, type PiThinkingLevel } from '../../config/configManager.js';
+import { loadModelReasoningLevel, resolveAgentModelReasoningLevel, resolvePiReasoningLevel, type PiThinkingLevel } from '../../config/configManager.js';
 import type { ModelReasoningLevel } from '../../config/configManagerReasoning.js';
 import { persistLlmLog, createLlmLogFromAnalysis, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import { analysisReasoningLevelField, buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/index.js';
 import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } from './utils/vibeAgentHelpers.js';
-import { buildPiDockerArgs, type PiDockerArgsParams, type PiDockerInvocation } from './utils/piDockerArgsBuilder.js';
+import { buildPiRunSpec, renderPiDockerInvocation, type PiDockerArgsParams, type PiRunInvocation } from './utils/piDockerArgsBuilder.js';
 import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
-import { buildPiAuthCheckDockerArgs, runPiAuthCheck, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
-import { buildPiModelDiscoveryDockerArgs, runPiModelDiscovery } from './utils/piModelDiscovery.js';
+import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, withStoredPiProviderStatuses, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
+import { buildPiModelDiscoveryRunSpec, runPiModelDiscovery } from './utils/piModelDiscovery.js';
 import type { PiDiscoveredModel } from '@propr/shared';
-import { resolvePiThinkingLevel, toPiCliModel } from './piModelIds.js';
+import { resolvePiThinkingLevel } from './piModelIds.js';
 import { buildPiExecutionResult, reportedPiReasoningLevel } from './utils/piExecutionResult.js';
 import { failedExecutionResult } from './utils/failedAgentExecution.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
+import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile.js';
+import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
+import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 
 export { UsageLimitError };
 export { parsePiOutput, parsePiConversationLog, isSuccessfulPiResult } from './utils/piOutputParser.js';
 
 const DEFAULT_PI_ANALYSIS_TIMEOUT_MS = 1800000;
+const isRemoteRuntime = (runtime: string) => runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME;
 /**
  * Analysis workspaces live under the host-shared git-processor dir (as for
  * OpenCode): in a containerized deployment the host daemon resolves the bind
@@ -111,6 +116,7 @@ export class PiAgent implements Agent {
         try {
             if (!effectiveModel) throw new NoDefaultModelConfiguredError();
             assertToolPolicySupported(options);
+            if (goalMode) assertNativeGoalRuntime(this.config);
             // Goal input is delivered verbatim (goal mode has no tool policy or retry context).
             // Pi has no native web switch: the restriction is best effort through the prompt.
             prompt = goalMode ? customPrompt : buildPromptWithRetryContext(withPromptOnlyToolPolicy(customPrompt, options.toolPolicy), isRetry, retryReason);
@@ -119,9 +125,9 @@ export class PiAgent implements Agent {
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const goalSession = goalMode ? this.prepareGoalSession(options) : undefined;
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
-            const invocation = this.buildDockerArgs({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
+            const invocation = this.buildRunSpec({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
             const sessionReporter = createSessionReporter(onSessionId, goalSession);
-            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => executeDockerCommand('docker', invocation.args, {
+            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
                 agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: this.diagnosticContext(invocation),
                 timeout: this.timeoutMs, cwd: worktreePath, ...sessionReporter.streamOptions, onContainerId, worktreePath, taskId,
                 stdinData: prompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv },
@@ -130,7 +136,7 @@ export class PiAgent implements Agent {
 
             const built = buildPiExecutionResult({ result, modelUsed: effectiveModel, thinkingLevel, prompt, executionTimeMs: Date.now() - startTime, usageMetrics });
             const parsed = built.parsed;
-            const response = goalSession ? withGoalSessionCheck(built.response, parsed, goalSession) : built.response;
+            const response = attachComputeUsage(goalSession ? withGoalSessionCheck(built.response, parsed, goalSession) : built.response, result);
             completed = { response, parsed, result };
             await sessionReporter.afterRun(parsed.sessionId);
             await this.persistTaskLog(response, parsed, { result, metadata, issueNumber: issueRef.number, repository, taskId, prNumber, isRetry, retryReason });
@@ -195,17 +201,21 @@ export class PiAgent implements Agent {
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
         logger.info({ agentAlias: this.config.alias, promptLength: prompt.length, hasContext: !!context, requestedModel: model, taskId, executionType }, 'Running lightweight analysis via Pi agent...');
 
-        let analysisWorkspace: string | undefined;
+        let temporaryWorkspace = '';
         try {
-            analysisWorkspace = readOnlyWorkspacePath || this.createAnalysisWorkspace();
+            const { supportsBindMounts } = getAgentRuntime(this.config).capabilities;
+            if (!readOnlyWorkspacePath && supportsBindMounts) temporaryWorkspace = this.createAnalysisWorkspace();
+            const analysisWorkspace = readOnlyWorkspacePath || temporaryWorkspace;
             const thinkingLevel = await this.resolveThinkingLevel(reasoningLevel, effectiveModel, useConfiguredReasoningLevel);
-            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace);
-            const invocation = this.buildDockerArgs({
+            const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace, this.config);
+            const invocation = this.buildRunSpec({
                 // The host daemon resolves bind mounts, so mount the host-visible path.
-                worktreePath: readOnlyWorkspacePath ? analysisWorkspace : resolveHostBindPath(analysisWorkspace), gitMountArgs: gitAccess.gitMountArgs, modelName: effectiveModel, thinkingLevel,
+                worktreePath: temporaryWorkspace ? resolveHostBindPath(temporaryWorkspace) : analysisWorkspace, gitMountArgs: gitAccess.gitMountArgs, modelName: effectiveModel, thinkingLevel,
                 issueNumber: 0, taskId, executionType, mode: 'analysis', repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands,
-            }, gitAccess.githubToken);
-            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => executeDockerCommand('docker', invocation.args, {
+            }, gitAccess.githubToken, !analysisWorkspace);
+            invocation.spec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
+            if (supportsBindMounts) invocation.spec.workspace.mode = 'bind';
+            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
                 agentAlias: this.config.alias, diagnostics: this.diagnosticContext(invocation),
                 timeout: timeoutMs ?? parseInt(process.env.PI_ANALYSIS_TIMEOUT_MS || String(DEFAULT_PI_ANALYSIS_TIMEOUT_MS), 10),
                 stdinData: analysisPrompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv }, taskId, model: effectiveModel,
@@ -217,8 +227,8 @@ export class PiAgent implements Agent {
             logger.error({ agentAlias: this.config.alias, error: err.message, executionTimeMs }, 'Lightweight analysis failed');
             return { response: '', modelUsed: effectiveModel, executionTimeMs, success: false, error: err.message };
         } finally {
-            if (analysisWorkspace && !readOnlyWorkspacePath) {
-                try { fs.rmSync(analysisWorkspace, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+            if (temporaryWorkspace) {
+                try { fs.rmSync(temporaryWorkspace, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
             }
         }
     }
@@ -255,6 +265,8 @@ export class PiAgent implements Agent {
         const model = this.config.defaultModel || this.config.supportedModels[0];
         if (!model) return false;
         try {
+            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeName(this.config) : await effectiveAgentRuntimeName(this.config);
+            if (isRemoteRuntime(runtime)) return checkStoredPiCredentials(this.config, model).status === 'ready';
             return (await this.checkCredentials(model)).status === 'ready';
         } catch {
             logger.warn({ agentAlias: this.config.alias }, 'Pi credential check could not run');
@@ -268,9 +280,14 @@ export class PiAgent implements Agent {
      * token refresh.
      */
     async checkCredentials(model: string, run?: PiAuthCheckRunner): Promise<AgentCredentialCheckResult> {
-        const { provider } = toPiCliModel(model);
-        const invocation = buildPiAuthCheckDockerArgs({ config: this.config, configPath: this.resolveOptionalConfigPath(), provider });
-        const result = await runPiAuthCheck(invocation, provider, { run });
+        const provider = piAuthProvider(model);
+        const configPath = resolvePiConfigPath(this.config);
+        const result = !run && isRemoteRuntime(selectedAgentRuntimeName(this.config))
+            ? await runRemotePiAuthCheck(this.config, provider, configPath)
+            : withStoredPiProviderStatuses(
+                await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run }),
+                checkStoredPiCredentials(this.config, model),
+            );
         logger.info({ agentAlias: this.config.alias, provider, status: result.status, reason: result.reason, authType: result.authType }, 'Pi credential check finished');
         return result;
     }
@@ -280,8 +297,8 @@ export class PiAgent implements Agent {
      * read-only (no network, read-only credential mount, no write-back).
      */
     async discoverModels(run?: PiAuthCheckRunner): Promise<PiDiscoveredModel[]> {
-        const invocation = buildPiModelDiscoveryDockerArgs({ config: this.config, configPath: this.resolveOptionalConfigPath() });
-        const models = await runPiModelDiscovery(invocation, { run });
+        const invocation = buildPiModelDiscoveryRunSpec({ config: this.config, configPath: resolvePiConfigPath(this.config) });
+        const models = await runPiModelDiscovery(invocation, { config: this.config, run });
         logger.info({ agentAlias: this.config.alias, models: models.length, providers: [...new Set(models.map(model => model.provider))] }, 'Pi model discovery finished');
         return models;
     }
@@ -299,36 +316,21 @@ export class PiAgent implements Agent {
         return resolvePiThinkingLevel({ ...sources, globalDefault: resolvePiReasoningLevel(await loadModelReasoningLevel()) });
     }
 
-    /**
-     * The host Pi agent dir, or undefined when a containerized install has no
-     * mapping for it: provider API keys alone are enough to run Pi.
-     */
-    private resolveOptionalConfigPath(): string | undefined {
-        try {
-            return resolveConfigPath(this.config.configPath);
-        } catch (error) {
-            if (error instanceof AgentConfigPathUnavailableError) return undefined;
-            throw error;
-        }
-    }
-
     private createAnalysisWorkspace(): string {
         const root = piAnalysisRoot();
         fs.mkdirSync(root, { recursive: true, mode: 0o755 });
         return fs.mkdtempSync(path.join(root, 'analysis-'));
     }
 
-    private diagnosticContext(invocation: PiDockerInvocation) {
+    private diagnosticContext(invocation: PiRunInvocation) {
         return { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: { ...this.config.envVars, ...invocation.secretEnv } };
     }
 
-    buildDockerArgs(params: Omit<PiDockerArgsParams, 'config' | 'configPath'>, githubToken: string): PiDockerInvocation {
-        const invocation = buildPiDockerArgs({ ...params, config: this.config, configPath: this.resolveOptionalConfigPath() }, githubToken);
-        logger.info({
-            issueNumber: params.issueNumber, agentAlias: this.config.alias, mode: params.mode ?? 'execute', repositoryInspection: !!params.repositoryInspection,
-            dockerImage: this.config.dockerImage, thinkingLevel: params.thinkingLevel ?? null, forwardedEnv: Object.keys(invocation.secretEnv),
-            mcpServers: params.toolPolicy ? [...(params.toolPolicy.localMcpServers ?? []), ...(params.toolPolicy.mcpServers ?? [])].map(server => server.name) : [],
-        }, 'Docker args built for Pi agent');
-        return invocation;
+    buildDockerArgs(params: Omit<PiDockerArgsParams, 'config' | 'configPath'>, githubToken: string) {
+        return renderPiDockerInvocation(this.buildRunSpec(params, githubToken));
+    }
+
+    private buildRunSpec(params: Omit<PiDockerArgsParams, 'config' | 'configPath'>, githubToken: string, workspaceFree = false): PiRunInvocation {
+        return buildPiRunSpec({ ...params, config: this.config, configPath: resolvePiConfigPath(this.config) }, githubToken, workspaceFree);
     }
 }

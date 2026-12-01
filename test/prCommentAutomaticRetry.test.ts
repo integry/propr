@@ -105,7 +105,7 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: () => {}, restorePendingComments: noOp,
     },
     prProcessingLock: {
-        acquirePRProcessingLock: async () => true, ensurePRProcessingLockToken: async () => 'lease-token',
+        acquirePRProcessingLock: async () => true, persistPRProcessingLockToken: async () => 'lease-token',
         acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey }: { lockKey: string }) => lockKey,
         releasePRProcessingLock: async () => true, startPRProcessingLockHeartbeat: () => noOp,
     },
@@ -115,7 +115,7 @@ const modules: Record<string, Record<string, unknown>> = {
     followupCiSuspension: { suspendObsoleteValidationForImplementation: noOp, releaseFollowupCiSuspensionsForTask: noOp },
     ultrafixJobHelpers: { handleUltrafixContinuation: noOp, markSelectedUltrafixFindings: noOp, restorePendingCommentsIfUltrafixJobSuperseded: async () => false },
     ultrafixReviewExecutionGate: { shouldDeferUltrafixReview: async () => null, ultrafixReviewDeferralUpdate: () => ({}) },
-    prCommentAgentUtils: { generateSummaryTitle: noOp, resolveAndExecuteAgent: noOp, resolvePRCommentModelName: async () => 'Claude Opus 5.5' },
+    prCommentAgentUtils: { generateSummaryTitle: noOp, resolveAndExecuteAgent: noOp, resolvePRCommentModelName: async () => 'Claude Opus 5.5', resolvePRCommentRuntime: async () => ({ kind: 'docker' }) },
     prCommentReviewJob: {
         executeReviewProcessing: async ({ taskId }: { taskId: string }) => {
             const current = (await stateManager.getTaskState(taskId))!;

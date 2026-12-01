@@ -50,6 +50,7 @@ export interface AttentionItem {
 export interface DashboardAttentionResponse {
   repository: RepositoryFilter;
   items: AttentionItem[];
+  agentIntake?: { message: string; skipped: string[] };
   counts: { blocked: number; decisions: number; total: number };
 }
 

@@ -168,6 +168,17 @@ function countDiffLines(diff: string): { linesAdded: number; linesRemoved: numbe
     return { linesAdded, linesRemoved };
 }
 
+async function getUntrackedFileChange(git: SimpleGit, path: string): Promise<FileChange | null> {
+    try {
+        const diff = await git.diff(['--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', `./${path}`]);
+        if (!diff) return null;
+        return { path, status: 'added', diff, ...countDiffLines(diff) };
+    } catch (error) {
+        logger.debug({ path, error: (error as Error).message }, 'Failed to read untracked file diff');
+        return null;
+    }
+}
+
 /**
  * Parse a single stat line and create a FileChange object
  */
@@ -191,17 +202,28 @@ async function parseStatLine(line: string, statusOutput: string, git: SimpleGit)
 /**
  * Get the current file changes from a git worktree
  * Uses git diff --stat and git diff to get change information
- * Supply the task's starting commit for a final scan after commit and push.
+ * Supply the task's starting commit to include changes even after commit and push.
  */
-export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string): Promise<FileChange[]> {
+export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string, options?: { includeUntracked?: boolean }): Promise<FileChange[]> {
+    const logOnce = (condition: string, log: () => void) => logOncePerTaskWorktree(taskId, worktreePath, condition, log);
     try {
         const git: SimpleGit = simpleGit({ baseDir: worktreePath });
         if (comparisonRef) {
-            // Final scans must include committed changes even when unrelated
-            // untracked files remain. Compare the working tree with the task
-            // base to include any remaining tracked edits as well.
-            const base = (await git.raw(['merge-base', comparisonRef, 'HEAD'])).trim();
-            return parseCommitDiffOutput(await git.diff([base]));
+            // The same starting point covers both commits and tracked edits
+            // while the task is running and after post-processing pushes.
+            // Discover untracked paths first so a file staged during this scan
+            // can still be picked up by the tracked diff and reported once.
+            const untracked = options?.includeUntracked
+                ? (await git.raw(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+                : [];
+            const files = parseCommitDiffOutput(await git.diff([comparisonRef, '--']));
+            const trackedPaths = new Set(files.map(file => file.path));
+            for (const path of untracked) {
+                if (trackedPaths.has(path) || path.endsWith('/')) continue;
+                const file = await getUntrackedFileChange(git, path);
+                if (file) files.push(file);
+            }
+            return files;
         }
         const statusOutput = await getGitStatusOutput(git);
         if (!statusOutput) {
@@ -212,7 +234,17 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
             try {
                 comparisonBranch = (await git.revparse(['--abbrev-ref', '@{upstream}'])).trim();
             } catch {
-                comparisonBranch = 'HEAD~1';
+                // A clean checkout of a single-commit or shallow clone has no
+                // parent (Sprites runs keep the local worktree clean while the
+                // agent works remotely). Nothing is committed on top of the
+                // base yet, so there are no changes to show.
+                const parent = await resolveParentCommit(git);
+                if (!parent) {
+                    logOnce('no-parent', () => logger.info({ worktreePath },
+                        'Worktree HEAD has no parent commit (root or shallow clone); no committed changes to show'));
+                    return [];
+                }
+                comparisonBranch = parent;
             }
             return parseCommitDiffOutput(await git.diff([`${comparisonBranch}...HEAD`]));
         }
@@ -232,9 +264,43 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
 
         return files;
     } catch (error) {
-        logger.error({ worktreePath, error: (error as Error).message }, 'Error getting worktree changes');
+        const message = (error as Error).message;
+        // The probe polls every few seconds during a run: report each distinct error once.
+        logOnce(`error:${message}`, () => logger.error({ worktreePath, error: message }, 'Error getting worktree changes'));
         return [];
     }
+}
+
+async function resolveParentCommit(git: SimpleGit): Promise<string> {
+    try {
+        // simple-git does not reject on a quiet non-zero exit, so check the output too.
+        return (await git.raw(['rev-parse', '--verify', '--quiet', 'HEAD^'])).trim();
+    } catch {
+        return '';
+    }
+}
+
+const MAX_LOGGED_WORKTREES = 256;
+const loggedWorktreeConditions = new Map<string, Set<string>>();
+
+/**
+ * Run `log` the first time `condition` is seen for one task's worktree, so a
+ * polling run reports each condition once while a later task reusing the same
+ * path reports it again. Without a task id (one-off scans) it always logs.
+ * Bounded so a long-lived worker cannot grow it.
+ */
+function logOncePerTaskWorktree(taskId: string | undefined, worktreePath: string, condition: string, log: () => void): void {
+    if (!taskId) return log();
+    const key = `${taskId}\0${worktreePath}`;
+    let seen = loggedWorktreeConditions.get(key);
+    if (!seen) {
+        if (loggedWorktreeConditions.size >= MAX_LOGGED_WORKTREES) loggedWorktreeConditions.clear();
+        seen = new Set();
+        loggedWorktreeConditions.set(key, seen);
+    }
+    if (seen.has(condition)) return;
+    seen.add(condition);
+    log();
 }
 
 /**
@@ -304,8 +370,8 @@ export async function clearFileChanges(taskId: string): Promise<void> {
  * Update file changes by scanning the worktree and storing results
  * This is the main function to call during task execution
  */
-export async function updateFileChangesFromWorktree(taskId: string, worktreePath: string, comparisonRef?: string): Promise<FileChange[]> {
-    const changes = await getWorktreeChanges(worktreePath, comparisonRef);
+export async function updateFileChangesFromWorktree(taskId: string, worktreePath: string, comparisonRef?: string, options?: { includeUntracked?: boolean }): Promise<FileChange[]> {
+    const changes = await getWorktreeChanges(worktreePath, comparisonRef, taskId, options);
     await storeFileChanges(taskId, changes);
     return changes;
 }

@@ -9,7 +9,7 @@ import type { DetailedUsageStats, ClaudeResult as TokenCalcClaudeResult } from '
 import { formatSubscriptionUsage } from './formatSubscriptionUsage.js';
 import type { SubscriptionUsageMetrics } from './formatSubscriptionUsage.js';
 import { describeAgentTermination, resolveAgentTerminationReason } from '../../agents/termination.js';
-import { committedFilesList, isUnfinishedRun, unfinishedRunWarning } from '@propr/shared';
+import { committedFilesList, isUnfinishedRun, rewriteWorkspaceLinks, unfinishedRunWarning } from '@propr/shared';
 import { sanitizeAgentReport } from '../../agents/agentReportSanitizer.js';
 import { redactVisualPreviewPaths } from '../../services/visualPreviewPaths.js';
 import { redactSecrets } from '../secretRedaction.js';
@@ -39,6 +39,8 @@ interface CompletionCommentOptions {
     review?: { changes: readonly ReviewDigestChange[]; config?: ReviewConfig; acceptanceCriteria?: readonly AcceptanceCriterion[] };
     /** The run committed nothing; the report must not refer to committed work. */
     noCodeChanges?: boolean;
+    headSha?: string;
+    workspacePath?: string;
 }
 
 interface ConversationMessage {
@@ -57,6 +59,8 @@ interface FinalResult {
 interface ClaudeResult {
     /** Container-observed workflow validation report, independent of agent prose. */
     repositoryValidation?: string;
+    /** Auto-applied Extension Library items the agent runtime could not apply. */
+    extensionNotice?: string;
     repositoryValidationResult?: RepositoryValidationResult;
     success?: boolean;
     sessionId?: string | null;
@@ -418,12 +422,14 @@ export async function generateCompletionCommentParts(
         ? buildReviewDigest(options.review.changes, result.repositoryValidationResult, options.review.config,
             options.review.acceptanceCriteria && { criteria: options.review.acceptanceCriteria, agentReport: result.summary })
         : null;
+    const links = { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, headSha: options.headSha, workspacePath: options.workspacePath };
     return {
         run: execution.text,
-        summary: buildSummarySection(result, options.noCodeChanges === true),
-        digest: renderReviewDigest(reviewDigest),
+        summary: rewriteWorkspaceLinks(buildSummarySection(result, options.noCodeChanges === true), links),
+        digest: renderReviewDigest(reviewDigest, links),
         reviewDigest,
-        validation: result.repositoryValidation ? `${redactSecrets(result.repositoryValidation)}\n\n` : '',
+        validation: (result.extensionNotice ? `${result.extensionNotice}\n\n` : '')
+            + (result.repositoryValidation ? `${redactSecrets(result.repositoryValidation)}\n\n` : ''),
         logs,
         trailer: options.publishedAs === 'issue_comment'
             ? `*This processing report was generated automatically by [ProPR](https://propr.dev) for issue #${issueRef.number}.*`

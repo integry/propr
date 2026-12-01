@@ -171,6 +171,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', {
 // ========== Modules under test ==========
 
 const { db, runMigrations, closeConnection } = await import('../packages/core/src/db/connection.js');
+const { loadSettingsFromConfig } = await import('../packages/core/src/daemon/configLoader.js');
 const { shutdownQueue, getIssueQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const gate = await import('../packages/core/src/webhook/followupAssignmentGate.js');
 const { loadTaskAssignees } = await import('../packages/core/src/services/taskAssignmentService.js');
@@ -193,8 +194,10 @@ const { buildCiFailureFollowupMarker } = await import('../packages/core/src/webh
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
+const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
+        skipAgentIntake,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
         logger: mockLogger,
@@ -886,20 +889,21 @@ describe('pollForPullRequestComments with the assignment gate', () => {
     describe('with ProPR\'s bot whitelisted and the real author filter', () => {
         const BOT: GitHubUser = { id: 999, login: BOT_LOGIN };
         const ciFollowup = `${buildCiFailureFollowupMarker('b'.repeat(64))}\nCI failed, please fix.`;
-        let savedWhitelist: string | undefined;
+        before(async () => {
+            await actualConfigManager.saveSettings({ github_user_whitelist: ['alice', 'bob', BOT_LOGIN] });
+            await loadSettingsFromConfig();
+        });
 
         beforeEach(() => {
-            savedWhitelist = process.env.GITHUB_USER_WHITELIST;
-            process.env.GITHUB_USER_WHITELIST = `alice,bob,${BOT_LOGIN}`;
             useRealAuthorFilter = true;
             gateEnabled = true;
             github.assignees.set(PR, [ALICE]);
         });
 
-        after(() => {
+        after(async () => {
             useRealAuthorFilter = false;
-            if (savedWhitelist === undefined) delete process.env.GITHUB_USER_WHITELIST;
-            else process.env.GITHUB_USER_WHITELIST = savedWhitelist;
+            await actualConfigManager.saveSettings({ github_user_whitelist: [] });
+            await loadSettingsFromConfig();
         });
 
         for (const [name, body] of [['CI-failure follow-up', ciFollowup], ['/ultrafix', '/ultrafix']]) {

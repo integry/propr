@@ -230,6 +230,21 @@ describe('AgentLoginModal for Pi', () => {
     expect(screen.getByText(/^anthropic · Credentials are saved to/)).toBeInTheDocument();
   });
 
+  it('presents the default model’s provider first and shows what each login unlocks', () => {
+    const opus = 'pi-anthropic/claude-opus-5-5';
+    const sonnet = 'pi-anthropic/claude-sonnet-5-5';
+    const astra = 'pi-openai-codex/gpt-6.2-astra';
+    render(<AgentLoginModal agent={{ ...piAgent, defaultModel: opus, supportedModels: [astra, opus, sonnet] }} onClose={vi.fn()} />);
+    const select = screen.getByRole('combobox', { name: 'Provider' });
+    expect(select).toHaveValue('anthropic');
+    expect(screen.getAllByRole('option')[0]).toHaveTextContent('Anthropic (default model provider)');
+    expect(select).toHaveAccessibleDescription('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.');
+
+    fireEvent.change(select, { target: { value: 'openai-codex' } });
+    expect(select).toHaveAccessibleDescription('Unlocks Pi GPT-6.2 Astra. The default model, Pi Claude Opus 5.5, requires a login for Anthropic.');
+    expect(startAgentLogin).not.toHaveBeenCalled();
+  });
+
   it('recomputes the method whenever the resolved provider changes, including typed custom ids', async () => {
     render(<AgentLoginModal agent={piAgent} onClose={vi.fn()} />);
     const accountButton = () => screen.getByRole('button', { name: /Sign in with an account/ });

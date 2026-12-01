@@ -266,9 +266,8 @@ export async function adoptPredecessorFollowupHandoff(
         // Durable successor ownership, installed before any recovery mutation:
         // a suspended predecessor's normal-path checkpoint treats an unchanged
         // owner token as proof it still owns the row, so the token must change
-        // here. A same-task redelivery shares the job's persisted lease token
-        // with the stale attempt, so its adoption installs a distinct
-        // adoption-scoped token instead.
+        // here. Use a distinct adoption-scoped token for a same-task redelivery,
+        // including when recovering data written with a shared lease token.
         const ownerToken = recoveredBy ? params.lockToken : `${params.lockToken}#redelivery:${randomUUID()}`;
         const adopted = await advanceFollowupHandoff(resolved.store, record, {
             lock_token: ownerToken,

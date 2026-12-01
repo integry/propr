@@ -1,11 +1,15 @@
+import { rewriteWorkspaceLinks } from '@propr/shared';
+import { pullRequestHeadRepository, type PullRequestHead } from './prGitTarget.js';
 import { writePullRequestBody } from '../github/pullRequestBodyWriter.js';
 import {
     appendVisualPreviewSection,
+    formatComputeUsage,
     formatSubscriptionUsage,
     getAuthenticatedOctokit,
     getDetailedUsageStats,
     getModelName,
     logger,
+    normalizeComputeUsage,
     redactSecrets,
     sanitizeAgentReport,
     retryConfigs,
@@ -20,6 +24,7 @@ interface CompletedGoal {
     repository: string;
     objective: string;
     branch_name: string | null;
+    workspacePath?: string;
 }
 
 interface GoalPullRequestCompletionDependencies {
@@ -80,6 +85,8 @@ function buildImplementationDetails(result: AgentExecutionResult): string {
         lines.push(`* **Tokens:** ${stats.totalTokens.toLocaleString()} (${stats.totalInputWithCache.toLocaleString()} in / ${stats.outputTokens.toLocaleString()} out)`);
     }
     if (result.cost != null && result.cost > 0) lines.push(`* **Cost:** $${result.cost.toFixed(2)}`);
+    const computeUsage = normalizeComputeUsage(result.computeUsage);
+    if (computeUsage) lines.push(`* **Compute:** ${formatComputeUsage(computeUsage)}`);
     const subscriptionUsage = formatSubscriptionUsage(result.usageMetrics);
     if (subscriptionUsage) lines.push(`* **Subscription usage:** ${subscriptionUsage}`);
     if (result.modifiedFiles.length > 0) {
@@ -91,7 +98,10 @@ function buildImplementationDetails(result: AgentExecutionResult): string {
 export function buildCompletedGoalPullRequestBody(
     goal: CompletedGoal,
     result: AgentExecutionResult,
+    head?: PullRequestHead,
 ): string {
+    const [repoOwner, repoName] = goal.repository.split('/');
+    const summary = rewriteWorkspaceLinks(cleanSummary(result.summary), { ...(pullRequestHeadRepository(head?.repo) ?? { repoOwner, repoName }), headSha: head?.sha, workspacePath: goal.workspacePath });
     const metadata = [
         `**Goal:** ${redactSecrets(goal.objective)}`,
         goal.branch_name ? `**Branch:** \`${goal.branch_name.replaceAll('`', '\\`')}\`` : '',
@@ -106,7 +116,7 @@ export function buildCompletedGoalPullRequestBody(
         '',
         '## Summary of Changes',
         '',
-        `${cleanSummary(result.summary)}${buildChangedFilesSection(result.modifiedFiles)}`,
+        `${summary}${buildChangedFilesSection(result.modifiedFiles)}`,
         '',
         '---',
         '',
@@ -143,11 +153,11 @@ export async function updateCompletedGoalPullRequest(
         const current = await dependencies.retry(
             () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
                 owner, repo, pull_number: pullRequestNumber,
-            }) as Promise<{ data: { body?: string | null } }>,
+            }) as Promise<{ data: { body?: string | null; head?: PullRequestHead } }>,
             `get_completed_goal_pr_${pullRequestNumber}`,
         );
         const body = appendVisualPreviewSection(
-            buildCompletedGoalPullRequestBody(goal, result),
+            buildCompletedGoalPullRequestBody(goal, result, current.data.head),
             visualPreviewSection(current.data.body || ''),
         );
         await dependencies.retry(

@@ -6,6 +6,7 @@ import { loadUltrafixRatingGoal } from '../../config/configManagerUltrafix.js';
 import { loadRepositoryPrTitleStatus } from '../../config/repositoryPrTitleStatusSetting.js';
 import { getNonBlockingChecksForRepository } from '../../daemon/configLoader.js';
 import { db } from '../../db/connection.js';
+import { readAgentIntakeBlocker } from '../../intake/agentIntakeReadiness.js';
 import { getIssueQueue } from '../../queue/taskQueue.js';
 import logger from '../../utils/logger.js';
 import { findPRsForCommitCached, getUltrafixStateRedis } from '../../webhook/checkRunHelpers.js';
@@ -81,15 +82,19 @@ export type PullRequestStatusSyncResult = 'updated' | 'removed' | 'unchanged' | 
 let runtimeEnabled = false;
 let runtimeDeps: Partial<PullRequestStatusSyncDeps> = {};
 let backfillStarted = false;
+let pauseWithAgentIntake = false;
 
 /**
  * `backfill` also schedules, once per process, the update of every open pull
  * request ProPR created (backfillPullRequestStatus): those that existed
  * before this process started get no transition of their own.
  */
-export function enablePullRequestStatusSync(deps: Partial<PullRequestStatusSyncDeps> = {}, options: { backfill?: boolean } = {}): void {
+export function enablePullRequestStatusSync(
+    deps: Partial<PullRequestStatusSyncDeps> = {}, options: { backfill?: boolean; pauseWithAgentIntake?: boolean } = {},
+): void {
     runtimeEnabled = true;
     runtimeDeps = deps;
+    pauseWithAgentIntake = options.pauseWithAgentIntake === true;
     setPullRequestStatusSyncRunner(schedulePullRequestStatusSync);
     setPullRequestStatusCommitSyncRunner(schedulePullRequestStatusSyncForCommit);
     setPullRequestStatusBaseSyncRunner(schedulePullRequestStatusSyncForBase);
@@ -108,6 +113,7 @@ export function disablePullRequestStatusSync(): void {
     runtimeEnabled = false;
     runtimeDeps = {};
     backfillStarted = false;
+    pauseWithAgentIntake = false;
     stopPullRequestStatusReconcileRuns();
     setPullRequestStatusSyncRunner(null);
     setPullRequestStatusCommitSyncRunner(null);
@@ -124,10 +130,6 @@ export function isPullRequestStatusSyncEnabled(): boolean {
     return runtimeEnabled;
 }
 
-async function countQueuedJobs(repository: string, prNumber: number): Promise<number> {
-    return await countQueuedPullRequestJobs(await getIssueQueue(), repository, prNumber);
-}
-
 type ResolvedDeps = Omit<PullRequestStatusSyncDeps, 'github'> & { github: () => Promise<PullRequestStatusGitHub> };
 
 function resolveDeps(overrides: Partial<PullRequestStatusSyncDeps> = {}): ResolvedDeps {
@@ -141,7 +143,7 @@ function resolveDeps(overrides: Partial<PullRequestStatusSyncDeps> = {}): Resolv
             redis,
             loadRatingGoal: loadUltrafixRatingGoal,
             loadNonBlockingChecks: getNonBlockingChecksForRepository,
-            countQueuedJobs,
+            countQueuedJobs: async (repository, prNumber) => countQueuedPullRequestJobs(await getIssueQueue(), repository, prNumber),
         },
         now: merged.now ?? (() => new Date()),
         findPullRequestsForCommit: merged.findPullRequestsForCommit ?? findOpenPullRequestsForCommit,
@@ -201,11 +203,6 @@ function bodyWithStatus(current: string, status: PullRequestStatus | null, now: 
 }
 
 const earliest = (a: number | null, b: number | null): number | null => a === null ? b : b === null ? a : Math.min(a, b);
-
-/** GitHub is still computing mergeability, so the status cannot settle yet. */
-function awaitsMergeability(status: PullRequestStatus | null): boolean {
-    return status?.state === 'working' && status.detail.activity === 'checking_mergeability';
-}
 
 /** checksAwaitedForMs: the status waits this long for the head's checks to appear (DesiredStatus). */
 interface SyncOutcome extends Pick<DesiredStatus, 'checksAwaitedForMs'> {
@@ -288,13 +285,15 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
             ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
             : { body: bodyWithStatus(current, status, deps.now(), { repository, prNumber }), title: await decideTitle(status) };
         const written = extractPullRequestStatusBlock(next) !== null;
+        const unchangedResult = written ? 'unchanged' : 'skipped';
         const { bodyChanged, paceInMs } = await decideStatusBodyEdit(deps.redis, { repository, prNumber }, { current, next, renames: title.title !== null, budget: budget() }, deps.now().getTime());
         const read = {
-            awaitingMergeability: awaitsMergeability(status), open: status !== null, baseSha: pull.base?.sha ?? null, checksReadFailed, checksAwaitedForMs: desired.checksAwaitedForMs,
+            awaitingMergeability: status?.state === 'working' && status.detail.activity === 'checking_mergeability',
+            open: status !== null, baseSha: pull.base?.sha ?? null, checksReadFailed, checksAwaitedForMs: desired.checksAwaitedForMs,
             titleSettleInMs: withEpicChildReadContinuation(earliest(earliest(title.settleInMs, desired.checksAwaitedForMs), paceInMs), desired),
             notes: await epicSyncNotes(deps.redis, { repository, prNumber, lease }, desired, bodyChanged || title.title !== null),
         };
-        if (!bodyChanged && title.title === null) return { result: written ? 'unchanged' : 'skipped', ...read };
+        if (!bodyChanged && title.title === null) return { result: unchangedResult, ...read };
         // The facts read can outlast the lease; a writer that took the lock
         // since may have changed the body, so this read must not be written.
         await lease.assertHeld();
@@ -313,8 +312,7 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
         });
         if (title.title !== null) await recordPullRequestTitleSlot(deps.redis, repository, prNumber, titleSlot);
         logger.debug({ repository, prNumber, removed: bodyChanged && !written, title: title.title !== null }, 'Updated the pull request status');
-        if (!bodyChanged) return { result: written ? 'unchanged' : 'skipped', ...read };
-        return { result: written ? 'updated' : 'removed', ...read };
+        return { result: bodyChanged ? (written ? 'updated' : 'removed') : unchangedResult, ...read };
     });
 }
 
@@ -386,8 +384,12 @@ function runScheduled(target: ScheduleTarget): void {
     const awaitedBaseSha = entry.awaitedBaseSha;
     let unsettled = false;
     let titleSettleInMs: number | null = null;
-    void syncPullRequestStatusOnce(repository, prNumber, {})
+    void (async () => {
+        if (pauseWithAgentIntake && await readAgentIntakeBlocker(getUltrafixStateRedis())) return;
+        return syncPullRequestStatusOnce(repository, prNumber, {});
+    })()
         .then(outcome => {
+            if (!outcome) return;
             titleSettleInMs = outcome.titleSettleInMs;
             // A read from before GitHub compared the pull request with the pushed
             // base may still report the old mergeability, so it settles nothing.
@@ -434,13 +436,9 @@ function finishScheduled(
         arm(entry, target, DEFAULT_DEBOUNCE_MS);
         return;
     }
-    if (refreshDelay !== undefined) {
-        entry.refreshes++;
-        arm(entry, target, refreshDelay);
-        return;
-    }
+    if (refreshDelay !== undefined) entry.refreshes++;
     // A ⚠️ or ✅ waits to settle; a transition before then reads again sooner.
-    arm(entry, target, run.titleSettleInMs as number);
+    arm(entry, target, refreshDelay ?? (run.titleSettleInMs as number));
 }
 
 /**

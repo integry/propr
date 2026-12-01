@@ -259,6 +259,11 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
         addressedFeedback,
         visualPreviewSection: hasVisualPreviewContent ? VISUAL_PREVIEW_SLOT : undefined,
         reviewDigestSection: options.reviewDigestSection,
+        workspaceLinks: {
+            ...(context.publication.target ?? { repoOwner, repoName }),
+            headSha: commitResult?.commitHash ?? state.followupHandoff?.head_sha ?? context.publication.headSha,
+            workspacePath: state.worktreeInfo?.worktreePath,
+        },
     }, state.claudeResult);
     // The handoff marker lets restart recovery recognize this completion if the
     // worker dies before its durable checkpoint records the comment URL.

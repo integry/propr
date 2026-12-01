@@ -1,4 +1,5 @@
 import type { SubscriptionUsageMetrics } from './github/formatSubscriptionUsage.js';
+import type { AgentRunComputeUsage } from '../agents/runtime/computeUsage.js';
 
 export interface Usage {
     input_tokens?: number;
@@ -64,7 +65,9 @@ export interface ClaudeResult {
     conversationLog?: ConversationStep[];
     error?: string;
     tokenUsage?: TokenUsage;
-    /** Actual provider-reported cost in USD; preferred over a catalog estimate, and 0 is a reported cost. */
+    /** What the agent's sandbox consumed; stored on the execution row beside the token cost. */
+    computeUsage?: AgentRunComputeUsage | null;
+    /** Provider-reported cost in USD (Pi `totalFromProvider`, OpenCode); preferred over a catalog estimate, and 0 is a reported cost. */
     providerCostUsd?: number;
     usageMetrics?: SubscriptionUsageMetrics | null;
 }

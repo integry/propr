@@ -107,10 +107,14 @@ export const SETTINGS_CATEGORY_GUIDES: Record<SettingsCategoryId, SettingsCatego
       'Database exports and repository cache cleanup recheck your administrator authority on every request. A cleanup confirmation expires after five minutes.',
       'Cache cleanup only removes eligible repository caches, which are refetched on next use. Worktrees are always protected.',
       'Held follow-ups that settle on their own, for example when the pull request closes, move to Show released.',
+      'Sleep when idle to save compute, including on Fly. Idle shutdown is off by default.',
+      'Sprites belong to the Sprites organization, not the Fly app. Remove this instance\'s Sprites under Agent runtime before you delete the app, or they keep using Sprite slots.',
     ],
     links: [
       { label: 'Instance data', href: `${DOCS}/architecture/instance-storage-v1#native-instance-data-management-3013` },
       { label: 'Stuck follow-ups', href: `${DOCS}/operations/maintenance#stuck-follow-ups-settle-themselves` },
+      { label: 'Idle shutdown', href: `${DOCS}/operations/idle-shutdown` },
+      { label: 'Removing ProPR from Fly', href: `${DOCS}/tutorials/setup-fly#removing-propr` },
     ],
   },
   experimental: {

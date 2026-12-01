@@ -4,6 +4,9 @@ import type { Redis } from 'ioredis';
 export const PR_PROCESSING_LOCK_TTL_SECONDS = 60 * 60;
 export const PR_PROCESSING_LOCK_RENEW_INTERVAL_MS = 30 * 1000;
 
+/** How much lease TTL a heartbeating owner is allowed to have consumed and still count as live. */
+export const PR_PROCESSING_LOCK_FRESHNESS_SECONDS = 4 * (PR_PROCESSING_LOCK_RENEW_INTERVAL_MS / 1000);
+
 export type PRProcessingLockRedisClient = Pick<Redis, 'set' | 'eval'>;
 
 export class PRProcessingLeaseLostError extends Error {
@@ -57,41 +60,57 @@ end
 return 0
 `;
 
+const RECLAIM_STALE_JOB_LOCK_SCRIPT = `
+local current = redis.call('get', KEYS[1])
+if current ~= false then
+    if string.match(current, '^(.*):[^:]+$') ~= ARGV[1] then
+        return 0
+    end
+    local ttl = redis.call('ttl', KEYS[1])
+    if ttl < 0 or ttl > tonumber(ARGV[4]) then
+        return 0
+    end
+end
+redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+`;
+
 export function createPRProcessingLockToken(correlationId: string): string {
     return `${correlationId}:${randomUUID()}`;
 }
 
-export async function ensurePRProcessingLockToken(
+export async function persistPRProcessingLockToken(
     data: { prProcessingLockToken?: string },
     correlationId: string,
     persist: () => Promise<void>,
 ): Promise<string> {
-    if (data.prProcessingLockToken) return data.prProcessingLockToken;
-    data.prProcessingLockToken = createPRProcessingLockToken(correlationId);
+    const token = createPRProcessingLockToken(correlationId);
+    data.prProcessingLockToken = token;
     await persist();
-    return data.prProcessingLockToken;
+    return token;
 }
 
 export async function acquirePRProcessingLock(
     redisClient: PRProcessingLockRedisClient,
     lockKey: string,
     lockToken: string,
-    ttlSeconds = PR_PROCESSING_LOCK_TTL_SECONDS,
+    { ttlSeconds = PR_PROCESSING_LOCK_TTL_SECONDS, correlationId }: { ttlSeconds?: number; correlationId?: string } = {},
 ): Promise<boolean> {
     const result = await redisClient.set(lockKey, lockToken, 'EX', ttlSeconds, 'NX');
     if (result === 'OK') return true;
 
-    // A worker can exit after acquiring the lease but before releasing it.
-    // BullMQ redelivery of that same logical execution must be able to resume
-    // immediately with its persisted token, while a different token remains
-    // excluded even when it shares the same correlation ID.
-    return renewPRProcessingLock(redisClient, lockKey, lockToken, ttlSeconds);
+    if (!correlationId) return renewPRProcessingLock(redisClient, lockKey, lockToken, ttlSeconds);
+
+    // A replacement job retains the correlation ID. Swap the stale token
+    // atomically so the old execution can no longer renew or release.
+    const reclaimed = await redisClient.eval(
+        RECLAIM_STALE_JOB_LOCK_SCRIPT, 1, lockKey, correlationId, lockToken,
+        ttlSeconds, ttlSeconds - PR_PROCESSING_LOCK_FRESHNESS_SECONDS,
+    );
+    return Number(reclaimed) === 1;
 }
 
 export type PRProcessingLockAdoption = 'adopted' | 'live_owner' | 'other_owner';
-
-/** How much lease TTL a heartbeating owner is allowed to have consumed and still count as live. */
-export const PR_PROCESSING_LOCK_FRESHNESS_SECONDS = 4 * (PR_PROCESSING_LOCK_RENEW_INTERVAL_MS / 1000);
 
 /**
  * Takes durable successor ownership of a lease whose recorded owner stopped
@@ -136,6 +155,7 @@ export async function releasePRProcessingLock(
 export interface CurrentPRLockParams {
     lockKey: string;
     lockToken: string;
+    correlationId: string;
     onContended: (lockKey: string) => void;
 }
 
@@ -147,22 +167,27 @@ export interface CurrentPRLockParams {
  */
 export async function acquireCurrentPRProcessingLock(
     redisClient: PRProcessingLockRedisClient,
-    { lockKey, lockToken, onContended }: CurrentPRLockParams,
+    { lockKey, lockToken, correlationId, onContended }: CurrentPRLockParams,
     resolveLockKey: () => Promise<string>,
 ): Promise<string | null> {
     for (;;) {
-        if (!await acquirePRProcessingLock(redisClient, lockKey, lockToken)) {
+        if (!await acquirePRProcessingLock(redisClient, lockKey, lockToken, { correlationId })) {
             onContended(lockKey);
             return null;
         }
         let resolvedLockKey: string;
         try {
             resolvedLockKey = await resolveLockKey();
+            if (resolvedLockKey === lockKey) {
+                // Revalidation may have waited on GitHub. Confirm ownership
+                // before handing off to the processing heartbeat.
+                if (await renewPRProcessingLock(redisClient, lockKey, lockToken)) return lockKey;
+                continue;
+            }
         } catch (error) {
             await releasePRProcessingLock(redisClient, lockKey, lockToken);
             throw error;
         }
-        if (resolvedLockKey === lockKey) return lockKey;
         await releasePRProcessingLock(redisClient, lockKey, lockToken);
         lockKey = resolvedLockKey;
     }

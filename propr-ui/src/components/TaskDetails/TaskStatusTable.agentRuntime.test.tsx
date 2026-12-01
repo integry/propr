@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import TaskStatusTable from './TaskStatusTable';
 import type { HistoryItem } from './types';
@@ -36,4 +36,28 @@ describe.each(['rail', 'branch'] as const)('%s agent runtime event', (variant) =
     }
     expect(screen.getByTestId('agent-runtime-detail')).toHaveTextContent('configured 0.170.0 was still being prepared');
   });
+});
+
+it.each(['sprites', 'fly-machines', 'docker'])('counts only execution starts after a %s run publishes its digest', (runtime) => {
+  const history: HistoryItem[] = [
+    { state: 'PENDING', timestamp: at(0) },
+    { state: 'PROCESSING', timestamp: at(4) },
+    { state: 'PROCESSING', timestamp: at(10), metadata: { event: 'agent.runtime', agentRuntime: {
+      agentAlias: 'pi', agentType: 'pi', cliVersion: '1.6.1', image: 'test-image', executionRuntime: runtime,
+    } } },
+    { state: 'CLAUDE_EXECUTION', timestamp: at(59), reason: 'Claude execution started' },
+    { state: 'CLAUDE_EXECUTION', timestamp: at(59), reason: 'pi agent execution completed' },
+    { state: 'CLAUDE_EXECUTION', timestamp: at(60), reason: 'Review digest: 1 file', metadata: { event: 'review.digest' } },
+  ];
+  const { rerender } = render(<TaskStatusTable variant="branch" history={[...history, { state: 'COMPLETED', timestamp: at(61) }]} />);
+  const steps = screen.getByRole('list', { name: 'Run steps' });
+  expect(within(steps).getByText('Implementing Changes')).toBeVisible();
+  expect(within(steps).getByText('Implementation Completed')).toBeVisible();
+  expect(within(steps).getByText('Review Digest Prepared').closest('li')).toHaveTextContent('1s');
+  expect(within(steps).queryByText(/Retry Implementing Changes/)).not.toBeInTheDocument();
+
+  rerender(<TaskStatusTable variant="branch" history={[
+    ...history, { state: 'CLAUDE_EXECUTION_STARTED', timestamp: at(61) }, { state: 'COMPLETED', timestamp: at(63) },
+  ]} />);
+  expect(within(steps).getByText('Retry Implementing Changes 2')).toBeVisible();
 });

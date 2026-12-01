@@ -130,8 +130,10 @@ const mockAreAllChecksPassing = mock.fn(async () => ciStatus.allPassing);
 const mockGetCheckRunsStatusForRepo = mock.fn(async (_owner: string, _repo: string, _ref: string) => ciStatus);
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
 
+const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
+        skipAgentIntake,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
         reevaluatePRAutoMerge: async () => undefined,

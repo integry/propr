@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
-import type { AcceptanceCriterion, ReasoningLevel } from '@propr/shared';
+import { rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
@@ -48,6 +48,7 @@ export interface RunReviewsContext {
     taskId: string;
     taskUrl: string;
     reviewedHead?: string;
+    reviewedRepository?: { repoOwner: string; repoName: string };
     combinedCommentBody: string;
     commentHistory: string;
     originalTaskSpec: string;
@@ -189,13 +190,16 @@ export async function runSingleReview(
             },
         );
 
+        const body = rewriteWorkspaceLinks(reviewCommentBody, {
+            ...(ctx.reviewedRepository ?? { repoOwner, repoName }), headSha: ctx.reviewedHead,
+        });
         const reviewComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-            owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body: reviewCommentBody,
+            owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body,
         });
 
         const isPartial = promptResult.prDiffTruncated === true || promptResult.missingPatchFiles.length > 0
             || promptResult.ioGuardOmittedFiles.length > 0 || promptResult.budgetOmittedFiles.length > 0;
-        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, commentBody: reviewCommentBody };
+        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, commentBody: body };
     } catch (reviewError) {
         const errorMsg = (reviewError as Error).message;
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');

@@ -1,4 +1,4 @@
-import type { GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 /**
  * Repository Configuration API
  *
@@ -232,6 +232,7 @@ export interface MonitoredRepo {
 
 export interface VisualPreviewSettings {
   githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+  connectInlinePreview?: ConnectInlinePreviewPolicy;
   githubAttachmentCapacity?: GitHubAttachmentCapacity;
   enabled: boolean;
   types: Array<'image' | 'video'>;
@@ -252,6 +253,8 @@ export interface GetReposResponse {
  * Options for adding a new repository.
  */
 export interface AddRepoOptions {
+  /** Skip an existing entry and require an optimistic revision for the write. */
+  ifMissing?: boolean;
   /**
    * Optional display alias for the repository.
    */
@@ -415,15 +418,20 @@ export async function addRepo(
   const apiClient = client ?? (await createApiClient());
 
   // First, fetch the current list of repos
-  const currentRepos = await getRepos(apiClient);
+  const snapshot = await apiClient.get<GetReposResponse>("/api/config/repos");
+  const currentRepos = snapshot.data;
 
   // Check if repo already exists
   const existingRepo = currentRepos.repos_to_monitor.find(
     (r) => r.name.toLowerCase() === fullName.toLowerCase()
   );
   if (existingRepo) {
+    if (options.ifMissing) return { ...currentRepos, success: true };
     throw new Error(`Repository "${fullName}" is already being monitored`);
   }
+
+  const expectedRevision = snapshot.headers?.get("X-ProPR-Config-Revision");
+  if (options.ifMissing && !expectedRevision) throw new Error("This instance does not support revision-checked repository setup. Use the Repositories page.");
 
   // Create new repo entry
   const newRepo: MonitoredRepo = {
@@ -446,10 +454,10 @@ export async function addRepo(
   };
 
   // Add to list and save
-  const updatedRepos = [...currentRepos.repos_to_monitor, newRepo];
+  const updatedRepos = options.ifMissing ? [newRepo] : [...currentRepos.repos_to_monitor, newRepo];
 
   const response = await apiClient.post<RepoConfigResponse>("/api/config/repos", {
-    body: { repos_to_monitor: updatedRepos },
+    body: { repos_to_monitor: updatedRepos, ...(expectedRevision && { expectedRevision }), ...(options.ifMissing && { addOnly: true }) },
   });
 
   return response.data;
@@ -496,6 +504,7 @@ export async function updateRepo(
 
   // Apply updates
   const existingRepo = currentRepos.repos_to_monitor[repoIndex];
+  const connectInlinePreview = updates.visualPreview?.connectInlinePreview ?? existingRepo.visualPreview?.connectInlinePreview;
   const updatedInstructions = updates.visualPreview?.instructions === undefined
     ? existingRepo.visualPreview?.instructions
     : updates.visualPreview.instructions?.trim() || undefined;
@@ -515,6 +524,7 @@ export async function updateRepo(
       visualPreview: {
         ...((updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan) !== undefined
           ? { githubAttachmentPlan: updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan } : {}),
+        ...(connectInlinePreview !== undefined && { connectInlinePreview }),
         enabled: updates.visualPreview.enabled ?? existingRepo.visualPreview?.enabled ?? false,
         types: updates.visualPreview.types ?? existingRepo.visualPreview?.types ?? ['image'],
         ...(updatedInstructions ? { instructions: updatedInstructions } : {})

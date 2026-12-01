@@ -13,6 +13,7 @@ const { sanitizeErrorMessage } = await import('../src/jobs/errorSanitizer.js');
 const { describeFailureCause } = await import('../src/jobs/failureCause.js');
 const { stripUpstreamPageTitles } = await import('../src/jobs/upstreamPageTitle.js');
 const { releasedTriggerLabels } = await import('../src/jobs/issueJobCompletionLabels.js');
+const { taskPageUrl } = await import('../src/jobs/taskPageUrl.js');
 const { generateCompletionComment, generateCompletionCommentParts } = await import('../packages/core/src/utils/github/logFiles.js');
 const { buildCiFailureFollowupComment } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
 const { getCommentRevisionIdentity } = await import('../packages/core/src/webhook/commentEventHandler.js');
@@ -120,7 +121,7 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!body.includes('Comment ID'));
         assert.ok(!body.includes('0✓'));
         assert.ok(!body.includes('Please check the logs'));
-        assert.match(body, /\[View task\]\(https?:\/\/[^)]+\/tasks\/pr-comments-batch-1\)/);
+        assert.match(body, /\[View task\]\(https?:\/\/[^)]+\/tasks\?task=pr-comments-batch-1\)/);
         assert.ok(!body.includes('propr:work-evidence'));
     });
 
@@ -206,6 +207,20 @@ describe('PR bodies (66 of 77 bodies carried a debug block)', () => {
     test('without a task URL the logs part is empty', async () => {
         const parts = await generateCompletionCommentParts({ success: true, rawOutput: 'raw' }, { number: 1, repoOwner: 'o', repoName: 'r' });
         assert.strictEqual(parts.logs, '');
+    });
+
+    test('the View task link uses the dashboard route on a single-origin Fly instance', async (t) => {
+        const origin = 'https://propr-dash-example.fly.dev';
+        const env = process.env;
+        process.env = { ...env, FRONTEND_URL: origin, API_PUBLIC_URL: origin };
+        delete process.env.WEB_UI_URL;
+        t.after(() => { process.env = env; });
+
+        const taskId = 'integry-propr-demo-leftovers-4-codex-gpt-6.2-sol-run';
+        const parts = await generateCompletionCommentParts({ success: true },
+            { number: 4, repoOwner: 'integry', repoName: 'propr-demo-leftovers' }, { taskUrl: taskPageUrl(taskId) });
+
+        assert.strictEqual(parts.logs, `[View task](${origin}/tasks?task=${taskId}) for the run's logs and conversation.\n\n`);
     });
 });
 

@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { AGENT_TYPES } from '@propr/shared';
+import { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from '../packages/core/src/agents/runtime/agentExecutionCapabilities.ts';
+import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
+import { EXTENSION_CLASSES, extensionClassRefusal } from '../packages/core/src/agents/runtime/extensionCapabilities.ts';
+import { assertNativeGoalRuntime, getAgentRuntime, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from '../packages/core/src/agents/runtime/registry.ts';
+import type { AgentConfig, AgentType } from '../packages/core/src/agents/types.ts';
+import { closeConnection } from '../packages/core/src/db/connection.ts';
+
+after(closeConnection);
+
+function spec(type: AgentType) {
+  return new AgentRunSpecBuilder({
+    agentType: type, image: 'propr/agent:test', name: 'fixture', stdin: true, user: '0:0',
+    network: agentRunNetwork('bridge'),
+    workspace: { hostPath: '/tmp/work', containerPath: '/home/node/workspace', readOnly: false },
+  }).command(type).build();
+}
+
+const agent: AgentConfig = {
+  id: 'codex', alias: 'codex', type: 'codex', enabled: true,
+  dockerImage: 'propr/agent:test', configPath: '/tmp/codex', supportedModels: [],
+  cliVersionType: 'specific', cliVersion: '0.0.1',
+};
+
+for (const runtime of ['docker', 'sprites', 'fly-machines']) {
+  test(`${runtime} capabilities agree with descriptor fields and launch refusals`, () => {
+    const provider = getAgentRuntime({ runtime });
+    const summary = describeAgentExecutionRuntime(runtime, {});
+    const { capabilities } = provider;
+    assert.equal(summary.bindMounts, capabilities.supportsBindMounts);
+    assert.deepEqual(summary.workspaceTransports, capabilities.workspaceTransports);
+    assert.equal(summary.restrictedNetwork === 'refused', !!restrictedNetworkRefusal(provider));
+    assert.equal(summary.runtimePackages, !runtimePackagesRefusal(provider, ['ripgrep']));
+    assert.equal(summary.mcpPrivateNetwork, capabilities.supportsMcpPrivateNetwork);
+    assert.equal(summary.mcpReachableUrl, runtimeSupportsMcpReachableUrl(capabilities));
+    assert.equal(summary.mcpReverseForward, capabilities.supportsMcpReverseForward === true);
+    assert.equal(summary.reattach, capabilities.reattach);
+    const supportsScratch = summary.workspaceTransports.includes('none');
+    const supportsBind = summary.bindMounts && summary.workspaceTransports.includes('bind');
+    assert.equal(summary.playgroundWithoutRepository, supportsScratch || supportsBind);
+    if (summary.goals) assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime }, {}));
+    else assert.throws(() => assertNativeGoalRuntime({ runtime }, {}), /support only/);
+    for (const extensionClass of EXTENSION_CLASSES) {
+      assert.equal(summary.extensions[extensionClass], !extensionClassRefusal(provider, extensionClass));
+    }
+    for (const type of AGENT_TYPES) {
+      assert.equal(summary.agentTypes.includes(type), !provider.unsupportedAgentConfig?.({ type }, spec(type)));
+    }
+    const [configured] = buildAgentExecutionCapabilities([{ ...agent, runtime }], 'docker', {}).agents;
+    assert.equal(configured?.cliVersionRefusal, provider.unsupportedAgentConfig?.(agent, spec('codex')));
+    if (configured?.pinnedCliVersion) {
+      assert.equal(provider.unsupportedAgentConfig?.({ ...agent, cliVersion: configured.pinnedCliVersion }, spec('codex')), undefined);
+    }
+  });
+}
+
+test('the instance workspace transport override also applies to goal availability', () => {
+  const environment = { PROPR_WORKSPACE_TRANSPORT: 'clone' };
+  assert.equal(describeAgentExecutionRuntime('docker', environment).goals, false);
+  assert.throws(() => assertNativeGoalRuntime({ runtime: 'docker' }, environment), /bind.*workspace transport/);
+});
+
+test('MCP setup guidance follows the effective transport for Sprites and Fly Machines', () => {
+  const publicApi = { API_PUBLIC_URL: 'https://propr.example.com' };
+  const forwardOff = { PROPR_SPRITES_MCP_FORWARD: '0' };
+  const spriteGuidance = (environment: NodeJS.ProcessEnv) => describeAgentExecutionRuntime('sprites', environment).mcpUnavailable;
+  assert.equal(spriteGuidance({ FLY_APP_NAME: 'propr', ...publicApi }), undefined);
+  assert.equal(spriteGuidance({}), undefined);
+  assert.match(spriteGuidance(forwardOff) ?? '', /Set PROPR_SPRITES_MCP_FORWARD=1.*PROPR_SPRITES_MCP_URL/);
+  assert.equal(spriteGuidance({ ...publicApi, ...forwardOff }), undefined);
+  assert.match(spriteGuidance({ ...publicApi, ...forwardOff, PROPR_SPRITES_MCP_TRANSPORT: 'forward' }) ?? '', /Set PROPR_SPRITES_MCP_FORWARD=1/);
+
+  const flyGuidance = (environment: NodeJS.ProcessEnv) => describeAgentExecutionRuntime('fly-machines', environment).mcpUnavailable;
+  assert.match(flyGuidance({}) ?? '', /Set PROPR_FLY_MCP_URL/);
+  assert.equal(flyGuidance(publicApi), undefined);
+  assert.equal(flyGuidance({ FLY_APP_NAME: 'propr', FLY_PRIVATE_IP: 'fdaa::1' }), undefined);
+});
+
+test('restricted Sprites require a public HTTPS endpoint when an explicit MCP URL takes precedence', () => {
+  const explicitHttp = { PROPR_SPRITES_MCP_URL: 'http://propr.example.com/api/mcp' };
+  const guidance = (environment: NodeJS.ProcessEnv, mode: 'open' | 'restricted' = 'restricted') =>
+    describeAgentExecutionRuntime('sprites', environment, mode).mcpUnavailable;
+
+  assert.equal(guidance(explicitHttp), 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.');
+  assert.equal(guidance({ ...explicitHttp, PROPR_SPRITES_MCP_FORWARD: '0' }), guidance(explicitHttp));
+  assert.equal(guidance(explicitHttp, 'open'), undefined);
+  assert.equal(guidance({ PROPR_SPRITES_MCP_URL: 'https://propr.example.com/api/mcp' }), undefined);
+  assert.equal(guidance({}), undefined);
+  assert.equal(guidance({ ...explicitHttp, PROPR_SPRITES_MCP_TRANSPORT: 'forward' }), undefined);
+});

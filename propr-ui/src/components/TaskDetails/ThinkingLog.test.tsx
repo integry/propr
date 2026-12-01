@@ -1,6 +1,7 @@
-import { render, screen } from '@testing-library/react';
+import { render, renderHook, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import ThinkingLog from './ThinkingLog';
+import { useThinkingLog } from './useThinkingLog';
 
 describe('ThinkingLog without steps', () => {
   it('says so instead of leaving the trace blank', () => {
@@ -15,6 +16,22 @@ describe('ThinkingLog without steps', () => {
 });
 
 describe('ThinkingLog summary', () => {
+  it('anchors the trace to a real execution start and clamps a skewed summary to zero', () => {
+    const { result } = renderHook(() => useThinkingLog({
+      events: [
+        { type: 'thought', content: 'Checking the test results.', timestamp: '2026-10-05T10:01:05Z' },
+        { type: 'thought', content: 'The checks passed.', timestamp: '2026-10-05T10:00:26Z' },
+      ],
+      todos: [], currentTask: null,
+    }, [
+      { state: 'CLAUDE_EXECUTION', timestamp: '2026-10-05T10:00:01Z', metadata: { event: 'repository.validation' } },
+      { state: 'CLAUDE_EXECUTION_STARTED', timestamp: '2026-10-05T10:01:00Z' },
+    ]));
+    expect(result.current.thinkingLogWithTimestamps.map(event => event.relativeTime)).toEqual(['5s', '0s']);
+    render(<ThinkingLog events={result.current.thinkingLogWithTimestamps} />);
+    expect(screen.getByText('SUMMARY').parentElement?.parentElement).toHaveTextContent('0s');
+  });
+
   const events = [
     { type: 'thought' as const, content: 'Applying the oauthFlow edits:', timestamp: '2026-10-05T10:00:00Z' },
     { type: 'thought' as const, content: 'Worker side is done. Now the app: viewing the remaining proxy call sites.', timestamp: '2026-10-05T10:01:00Z' },

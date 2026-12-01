@@ -1,10 +1,13 @@
+import { once } from 'node:events';
 import { createExtensionLibraryRoutes } from './routes/extensionProfileRoutes.js';
 import { startConfiguredFleetData, refusePublicFleetData } from './fleetDataListener.js';
 import { createStorageRouteEntries } from './instanceStorageRouteRegistry.js';
 import { protectStorageQueue } from '../core/src/storage/lifecycle.js';
 import { createDefaultStorageService, createInstanceStorageRoutes } from './routes/instanceStorageRoutes.js';
 import { startDashboardReadService, type DashboardReadService } from './services/dashboardReadService.js';
+import { readDashboardAgentIntake } from './services/dashboardAgentIntake.js';
 import { createUsageTipsRoutes } from './routes/usageTipsRoutes.js';
+import { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import { dashboardNarrativeModel } from './routes/dashboardNarrativeModel.js';
 import { isDashboardSummaryEnabled } from './routes/dashboardSummarySetting.js';
 import { officialCachePrice } from './routes/analyticsPricing.js';
@@ -12,6 +15,7 @@ import { createTaskSubmissionRoutes, taskSubmissionUpload } from './routes/taskS
 import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
+import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
 import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
@@ -26,7 +30,8 @@ import { createClient, RedisClientType } from 'redis';
 import { Queue } from 'bullmq';
 import 'dotenv/config';
 import { Redis, RedisOptions } from 'ioredis';
-import { authenticateSocketRequest, setupAuth } from './auth.js';
+import { authenticateSocketRequest, createFlySetupSessionHandler, setupAuth } from './auth.js';
+import { FLY_SETUP_SESSION_PATH, type FlySetupSession } from './flySetupSession.js';
 import { configureDemoMode, createDemoRedisClient, demoModeReadOnlyMiddleware } from './demoMode.js';
 import { resolveGithubAuthMode, resolveGithubEventIntakeMode, validateIntakeModePrerequisites } from '@propr/shared';
 import { initSocketService, closeSocketService } from './services/socketService.js';
@@ -58,6 +63,7 @@ import {
   createAgentRuntimeRoutes, createNotificationRoutes,
   createAdminRoutes,
   createAdminMcpRoutes,
+  createIdleShutdownRoutes,
   createGoalRoutes,
   createAutomationDefinitionRoutes,
   automationDefinitionAttachmentUpload,
@@ -75,6 +81,12 @@ import {
 import { agentLoginSessionManager } from './services/agentLoginSessionManager.js';
 import { checkAndExecuteDelayedReindex } from './routes/indexingQueueHelpers.js';
 import {
+  agentIntakePausedMessage,
+  readAgentIntakeBlocker,
+  type AgentIntakeBlocker,
+  bootstrapEnvironmentSettings,
+  detectBotUsername,
+  getFollowupKeywords,
   createManagedPreviewStorageClient,
   generateCorrelationId,
   processWebhookEvent,
@@ -104,6 +116,7 @@ import { resolveInstanceWebPushConfiguration } from './services/instanceWebPushC
 import { WEB_PUSH_CONFIGURATION_WARNINGS, type ValidatedWebPushConfiguration } from './services/webPushConfiguration.js';
 import { assertInstanceAdministratorConfigured, resolveDurableInstanceAuthorization } from './authorization.js';
 import { resolveApiListenHost } from './listenAddress.js';
+import { mountStaticUi, publicOriginOf, resolveStaticUi } from './staticUi.js';
 import {
   configureApiProxyTrust,
   createApiRequestRateLimiter,
@@ -123,6 +136,10 @@ import {
   registerRouteEntries,
 } from './routeRegistry.js';
 import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js';
+import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
+import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
+import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
+import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
   startVisualPreviewOAuthRefreshScheduler,
@@ -173,15 +190,14 @@ const redisRuntimeConfig = getRedisRuntimeConfig();
 const ioRedisClient = demoMode ? null : new Redis(redisRuntimeConfig.url, redisRuntimeConfig.options);
 
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
-const PR_FOLLOWUP_TRIGGER_KEYWORDS = (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS !== undefined ? process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS : '').split(',').filter(k => k.trim()).map(k => k.trim());
 
-function getCommentConfig(): CommentEventConfig {
+function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
     return {
         redisClient: getIoRedisClient(),
-        PR_FOLLOWUP_TRIGGER_KEYWORDS,
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        readIntakeBlocker: blocker ? async () => blocker : readIntakeBlocker,
+        processCommentEvent,
     };
 }
 
@@ -190,11 +206,16 @@ function getIoRedisClient(): Redis {
   return ioRedisClient;
 }
 
+const readIntakeBlocker = () => readAgentIntakeBlocker(getIoRedisClient());
+
 const processDetectedIssue = (issue: DetectedIssue, correlationId: string): Promise<void | DeliveryDisposition> =>
   processDetectedIssueBase(issue, correlationId, getIoRedisClient() as unknown as Parameters<typeof processDetectedIssueBase>[2]);
-const processCommentEventWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig());
+const processCommentEventWrapper = (
+  payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker,
+): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+  handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export const app = express();
 app.disable('x-powered-by');
@@ -202,6 +223,22 @@ app.disable('x-powered-by');
 installApiFinalHandler(app);
 app.use(apiSecurityHeaders);
 app.use(refusePublicFleetData);
+// Opt-in idle shutdown: in-flight requests keep the instance awake, and the
+// Connect wake ping (or any first request) names what woke it.
+app.use(createIdleActivityMiddleware(() => ioRedisClient));
+app.post('/wake', createWakeHandler(() => ioRedisClient));
+
+// All-in-one mode serves the built UI on the API origin (no separate UI
+// container). Mounted ahead of CORS and the /api limiters; server-owned paths
+// always fall through to their routes.
+const staticUi = resolveStaticUi();
+if (staticUi.enabled && staticUi.distDir) {
+  mountStaticUi(app, { distDir: staticUi.distDir, publicApiUrl: staticUi.publicApiUrl });
+  console.log(`Serving the Web UI from ${staticUi.distDir}`);
+} else if (process.env.PROPR_SERVE_UI !== undefined || process.env.PROPR_UI_DIST_DIR !== undefined) {
+  console.warn(`Web UI serving requested but disabled: ${staticUi.reason}`);
+}
+const servedUiOrigin = staticUi.enabled ? publicOriginOf(process.env.API_PUBLIC_URL) : undefined;
 const PORT = Number(process.env.DASHBOARD_API_PORT || 4000);
 const HOST = resolveApiListenHost();
 
@@ -250,6 +287,12 @@ app.use((req, res, next) => {
   // user-controlled configuration even when it is gated by an allowlist.
   const mcpOrigin = getMcpOriginSync();
   const validateRequestCorsOrigin: CorsOriginValidator = (origin, callback) => {
+    // The UI served by this API (all-in-one) is same-origin with it, even when
+    // FRONTEND_URL names a different (e.g. hosted) UI origin.
+    if (servedUiOrigin && origin === servedUiOrigin) {
+      callback(null, true);
+      return;
+    }
     if (req.path.startsWith('/mcp/') && mcpOrigin && origin === mcpOrigin) {
       callback(null, true);
       return;
@@ -306,6 +349,7 @@ let resolvedWebPushConfiguration: ValidatedWebPushConfiguration = { configured: 
 let desktopPairingCleanupTimer: NodeJS.Timeout | undefined;
 let visualPreviewOAuthRefreshScheduler: VisualPreviewOAuthRefreshScheduler | undefined;
 let connectMcpRegistration: ConnectRegistrationManager | undefined;
+let stopApiIdleShutdown: (() => Promise<void>) | undefined;
 
 function createDemoTaskQueue(): Queue {
   return {
@@ -353,6 +397,10 @@ let readSystemStatus: (() => Promise<Record<string, unknown>>) | undefined;
 export function setupRoutes(): void {
   const statusRoutes = createStatusRoutes({
     redisClient,
+    readAgentIntakeWarning: demoMode ? undefined : async () => {
+      const blocker = await readIntakeBlocker();
+      return blocker ? agentIntakePausedMessage(blocker) : undefined;
+    },
     ...(notificationBackground === undefined ? {} : {
       projectSystemSnapshot: (
         snapshot: Record<string, unknown> & { timestamp: string },
@@ -439,7 +487,11 @@ export function setupRoutes(): void {
   // Journal appends committed in this process wake repository event waiters at once.
   void installRepositoryEventAppendHook();
   const costExportRoutes = createCostExportRoutes({ db });
-  const dashboardRoutes = createDashboardRoutes({ db, redisClient, taskQueue, completedRows: dashboardReads?.load, narrativeModel: dashboardNarrativeModel, isSummaryEnabled: isDashboardSummaryEnabled });
+  const dashboardRoutes = createDashboardRoutes({
+    db, redisClient, taskQueue, completedRows: dashboardReads?.load,
+    narrativeModel: dashboardNarrativeModel, isSummaryEnabled: isDashboardSummaryEnabled,
+    readAgentIntake: demoMode ? undefined : repository => readDashboardAgentIntake(getIoRedisClient(), repository),
+  });
   const summaryBrowserRoutes = createSummaryBrowserRoutes();
   const repoChatRoutes = createRepoChatRoutes();
   const repoImprovementsRoutes = createRepoImprovementsRoutes();
@@ -447,6 +499,7 @@ export function setupRoutes(): void {
   const userRepoPreferencesRoutes = createUserRepoPreferencesRoutes();
   const agentRuntimeRoutes = createAgentRuntimeRoutes({ getRuntimeBuildQueue: () => runtimeBuildQueue });
   const usageTipsRoutes = createUsageTipsRoutes();
+  const agentExecutionCapabilityRoutes = createAgentExecutionCapabilityRoutes();
   const notificationRoutes = createNotificationRoutes({ webPushDispatcherConfigured, resolvedWebPushConfiguration });
   const voiceBriefingService = createVoiceBriefingService({
     database: db,
@@ -456,7 +509,10 @@ export function setupRoutes(): void {
   const voiceRoutes = createVoiceRoutes({ briefingService: voiceBriefingService });
   const adminRoutes = createAdminRoutes();
   const followupHandoffRoutes = createFollowupHandoffRoutes(createDefaultFollowupHandoffDeps());
+  app.get('/api/instance/mcp/setup', createMcpSetupHandler(db));
   const adminMcpRoutes = createAdminMcpRoutes({ database: db, redisClient });
+  const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });
@@ -512,6 +568,7 @@ export function setupRoutes(): void {
     taskRoutes,
     taskSubmissionRoutes,
     usageTipsRoutes,
+    agentExecutionCapabilityRoutes,
     userRepoPreferencesRoutes,
     voiceRoutes,
     taskSubmissionUpload,
@@ -523,6 +580,8 @@ export function setupRoutes(): void {
     ...operationalRoutes,
     ...createStorageRouteEntries(storageRoutes),
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
+    ...createIdleShutdownRouteEntries(idleShutdownRoutes),
+    ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,
@@ -612,9 +671,7 @@ function setupWebhookRoute(): void {
     try {
       await handleWebhookRequest(req, res, {
         webhookSecret: process.env.GH_WEBHOOK_SECRET,
-        redis: { set: (key, value, opts) => opts
-          ? redisClient.set(key, value, { ...(opts.NX ? { NX: true as const } : {}), ...(opts.EX != null ? { EX: opts.EX } : {}) }) as Promise<string | null>
-          : redisClient.set(key, value) as Promise<string | null> },
+        redis: redisClient,
         processor: async (payload, event, cid, deliveryId) => {
           await processWebhookEvent(payload, event as WebhookEventType, cid, deliveryId);
         },
@@ -669,10 +726,28 @@ async function initializeNotificationBackground(): Promise<void> {
   }
 }
 
-async function start(): Promise<void> {
+export interface StartedApiServer {
+  /** Stops intake, closes every API-owned resource, then the HTTP server. Never exits the process. */
+  close(): Promise<void>;
+}
+
+export interface StartApiServerOptions {
+  /** Install the standalone SIGTERM handler that closes and exits (default true). */
+  installSignalHandlers?: boolean;
+  flySetupSession?: FlySetupSession;
+}
+
+function registerFlySetupSessionRoute(flySetupSession?: FlySetupSession): void {
+  if (!demoMode && flySetupSession) {
+    app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(flySetupSession));
+  }
+}
+
+async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
   try {
     console.log('SQLite persistence is enabled');
     await runMigrations();
+    if (!demoMode) await bootstrapEnvironmentSettings();
     // API chat and health checks launch agents: refuse a policy that would leave one uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
     // Copy extension profiles into the extension library once; never blocks startup.
@@ -708,6 +783,7 @@ async function start(): Promise<void> {
       // Subscribe first, then enqueue the initial load through the same serial
       // chain so no settings update can race with the startup snapshot.
       await configReloadSubscription.reload();
+      await detectBotUsername();
       await initializePushSubscriptionMaintenance();
       visualPreviewOAuthRefreshScheduler = await startVisualPreviewOAuthRefreshScheduler();
       try {
@@ -740,6 +816,7 @@ async function start(): Promise<void> {
       connectMcpRegistration = startConnectMcpRegistration({ database: db });
       void connectMcpRegistration.trigger();
     }
+    registerFlySetupSessionRoute(options.flySetupSession);
     setupRoutes();
     // Configured Fleet transport is required for readiness. In a rolling overlap,
     // fail startup and let the supervisor restart after the old listener exits.
@@ -758,7 +835,10 @@ async function start(): Promise<void> {
       desktopPairingCleanupTimer.unref();
     }
     if (!demoMode) {
-      const socketService = initSocketService(httpServer, validateCorsOrigin, {
+      const socketService = initSocketService(httpServer, (origin, callback) => {
+        if (servedUiOrigin && origin === servedUiOrigin) { callback(null, true); return; }
+        validateCorsOrigin(origin, callback);
+      }, {
         engineMiddleware: socketAuthMiddleware.engineMiddleware,
         authenticate: authenticateSocketRequest,
       });
@@ -769,6 +849,11 @@ async function start(): Promise<void> {
         notificationProjection: notificationBackground,
       });
       console.log('[WebSocket] Queue features initialized for real-time updates');
+      stopApiIdleShutdown = startApiIdleShutdown({
+        redis: getIoRedisClient(),
+        countSessions: () => socketService.getConnectedClientCount(),
+        log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
+      });
       await initializeUltrafix(getIoRedisClient());
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process
@@ -788,10 +873,18 @@ async function start(): Promise<void> {
         enableGithubWebhooks: process.env.ENABLE_GITHUB_WEBHOOKS,
       });
       if (apiIntakeMode === 'direct_webhook') {
-        await initializeWebhookHandler({ issueProcessor: processDetectedIssue, commentProcessor: processCommentEventWrapper, commentDeletedHandler: handleCommentDeletedWrapper, commentEditedHandler: handleCommentEditedWrapper, redisClient: getIoRedisClient(), repositoryFilter: isMonitoredRepository });
+        await initializeWebhookHandler({
+          issueProcessor: processDetectedIssue,
+          commentProcessor: processCommentEventWrapper,
+          commentDeletedHandler: handleCommentDeletedWrapper,
+          commentEditedHandler: handleCommentEditedWrapper,
+          redisClient: getIoRedisClient(),
+          repositoryFilter: isMonitoredRepository,
+          readIntakeBlocker,
+        });
         console.log('[webhook] Webhook handler initialized');
         // Webhook transitions (PR state, check runs) keep PR status blocks current.
-        enablePullRequestStatusSync();
+        enablePullRequestStatusSync({}, { pauseWithAgentIntake: true });
       }
       setInterval(async () => {
         try {
@@ -801,10 +894,11 @@ async function start(): Promise<void> {
         }
       }, 30 * 1000);
     }
-    httpServer.listen(PORT, HOST, () => { console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`); });
+    httpServer.listen(PORT, HOST);
+    await once(httpServer, 'listening');
+    console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`);
 
-    process.on('SIGTERM', async () => {
-      console.log('SIGTERM received, shutting down gracefully...');
+    const close = async (): Promise<void> => {
       // Stop admissions and drain Fleet handlers before their dependencies close.
       await (await fleetDataListener)?.shutdown().catch(error => {
         console.warn('Fleet listener socket cleanup refused:', error);
@@ -824,21 +918,33 @@ async function start(): Promise<void> {
           { name: 'visual-preview OAuth refresh scheduler', close: () => visualPreviewOAuthRefreshScheduler?.close() ?? Promise.resolve() },
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },
           { name: 'ultrafix state redis', close: () => closeUltrafixStateRedis() },
+          { name: 'idle shutdown activity', close: () => stopApiIdleShutdown?.() ?? Promise.resolve() },
           { name: 'socket service', close: () => closeSocketService() },
           { name: 'browser sessions', close: () => socketAuthMiddleware.close() },
           { name: 'io redis client', close: () => getIoRedisClient().quit() }
         );
       }
       await closeResources(shutdownTasks);
-      httpServer.close(() => {
-        console.log('Server closed');
+      await new Promise<void>(resolveClose => httpServer.close(() => resolveClose()));
+      console.log('Server closed');
+    };
+    if (options.installSignalHandlers !== false) {
+      process.on('SIGTERM', async () => {
+        console.log('SIGTERM received, shutting down gracefully...');
+        await close();
         process.exit(0);
       });
-    });
+    }
+    return { close };
   } catch (error) {
     console.error('Failed to start server:', error);
     process.exit(1);
   }
+}
+
+/** Composable entry for supervisors (all-in-one) that own signal handling and exit. */
+export function startApiServer(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
+  return start(options);
 }
 
 // Importing supervisors and symlinked entries retain the production startup contract.

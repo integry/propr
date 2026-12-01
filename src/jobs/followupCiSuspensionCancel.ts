@@ -339,8 +339,6 @@ async function beginSuspension(
         }
         const policy = await resolvePolicy(deps, target);
         if (policy.source === 'unreadable') {
-            // The repository's own selection may name workflows the environment
-            // fallback does not, so an unreadable configuration cancels nothing.
             log.warn({ repository, pullRequest: target.pullRequestNumber, taskId },
                 'Skipping follow-up CI cancellation: the repository workflow selection could not be read. '
                 + 'CI is left untouched until the configuration is readable again');
@@ -349,7 +347,7 @@ async function beginSuspension(
         if (policy.selected.size === 0) {
             log.info({ repository, pullRequest: target.pullRequestNumber, taskId },
                 'Skipping follow-up CI cancellation: no validation workflows are selected for this repository. '
-                + 'Select the workflows to cancel next to the repository option, or set CANCEL_CI_FOLLOWUP_WORKFLOWS');
+                + 'Select the workflows to cancel next to the repository option');
             return { suspended: false, reason: 'no_workflows_selected', cancelledRunIds: [] };
         }
         const octokit = await resolveOctokit(deps);

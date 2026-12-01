@@ -1,0 +1,11 @@
+- tabpanel "Claude Code":
+  - paragraph: Run this command in the terminal from the project where you want to use ProPR.
+  - text: Terminal
+  - button "Copy Terminal": Copy
+  - code: claude mcp add --transport http propr https://workshop.example.com/api/mcp
+  - status
+  - paragraph: Open Claude Code, run /mcp, then select propr to sign in.
+  - paragraph:
+    - text: Syntax checked against
+    - link "Claude Code 2.1.330":
+      - /url: https://code.claude.com/docs/en/mcp

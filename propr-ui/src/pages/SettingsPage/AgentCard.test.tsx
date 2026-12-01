@@ -66,6 +66,16 @@ describe('AgentCard', () => {
     expect(screen.queryByRole('button', { name: 'View Quota / Usage' })).not.toBeInTheDocument();
   });
 
+  it('says "Not signed in" rather than "Authentication expired" when no credentials are stored', () => {
+    const error = 'No credentials are stored for this agent. Paste an API key or token under Edit agent → Credentials, or log in.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'auth_required', error }, onRecheck: vi.fn() });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Not signed in');
+    expect(alert).not.toHaveTextContent('Authentication expired');
+    expect(alert).toHaveTextContent('No credentials are stored for this agent');
+    expect(screen.getByRole('button', { name: 'Log in' })).toBeInTheDocument();
+  });
+
   it('explains an Antigravity login kept in the OS keyring and keeps the managed login offer', () => {
     const error = "agy stores its login in the OS keyring on desktops, which ProPR containers can't read. Sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`, or use ProPR's managed login.";
     renderCard({ agent: { ...agent, type: 'antigravity', alias: 'antigravity' }, health: { agentId: agent.id, status: 'error', errorCode: 'auth_required', error }, onRecheck: vi.fn() });

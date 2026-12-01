@@ -1,4 +1,5 @@
 import type { RepoToMonitor } from '@propr/core';
+import { resolveGitHubAttachmentCapacity } from '@propr/shared';
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 
@@ -15,6 +16,7 @@ after(async () => {
 function createResponse() {
   return {
     statusCode: 200,
+    setHeader() {},
     body: undefined as Record<string, unknown> | undefined,
     status(code: number) { this.statusCode = code; return this; },
     json(payload: Record<string, unknown>) { this.body = payload; return this; }
@@ -32,6 +34,7 @@ function createRoutes(previousRepos: RepoToMonitor[], saveMonitoredRepos: Return
     } as never,
     configStore: {
       loadMonitoredReposRaw: async () => previousRepos,
+      loadGitHubAttachmentCapacity: async () => resolveGitHubAttachmentCapacity(),
       saveMonitoredRepos,
       clearRemovedRepositoryIndexData: async () => {}
     } as never,
@@ -102,6 +105,7 @@ test('POST repository config round-trips the validation workflow selection and p
   const read = createResponse();
   await createRoutes(saveMonitoredRepos.mock.calls[0]!.arguments[0], saveMonitoredRepos)
     .getRepos({} as never, read as never);
+  assert.equal(read.statusCode, 200);
   assert.deepEqual(
     (read.body?.repos_to_monitor as RepoToMonitor[]).map(repo => repo.cancelCiDuringFollowupWorkflows),
     [['pr-build-check.yml', 'Full Test Suite'], ['ci-validation.yml']]

@@ -28,7 +28,7 @@ export function parseNonNegativeInteger(value: unknown): number | null {
 }
 
 /** The environment value, or the built-in default when unset or invalid. */
-export function resolveAgentWatchdogEnvDefault(definition: WatchdogSettingDefinition, env: NodeJS.ProcessEnv = process.env): number {
+export function resolveAgentWatchdogEnvDefault(definition: WatchdogSettingDefinition, env: NodeJS.ProcessEnv = {}): number {
     const raw = env[definition.env];
     if (raw === undefined || raw.trim() === '') return definition.defaultValue;
     const parsed = parseNonNegativeInteger(raw);
@@ -40,13 +40,11 @@ export function resolveAgentWatchdogEnvDefault(definition: WatchdogSettingDefini
 }
 
 /**
- * Environment values are the defaults; a stored instance setting overrides
- * them when set. `null` (or no row) means "use the environment". Invalid
- * stored values fall back to the default with a warning.
+ * Resolve stored instance settings against the built-in defaults.
  */
 export function resolveAgentWatchdogSettings(
     stored: Partial<Record<AgentWatchdogSettingKey, unknown>>,
-    env: NodeJS.ProcessEnv = process.env,
+    env: NodeJS.ProcessEnv = {},
 ): AgentWatchdogSettings {
     const settings = {} as AgentWatchdogSettings;
     for (const definition of AGENT_WATCHDOG_SETTING_DEFINITIONS) {

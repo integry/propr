@@ -20,6 +20,10 @@ await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishActivity: async () => true }) } });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => { throw new Error('no GitHub'); } } });
 await mock.module('../src/config/configManager.js', { namedExports: { loadPrLabel: async () => null } });
+await mock.module('../src/daemon/configLoader.js', { namedExports: {
+  getBotUsername: () => undefined,
+  getPrimaryProcessingLabels: () => ['AI'],
+} });
 await mock.module('../src/webhook/planIssueTrackingHelpers.js', { namedExports: { checkAndMigrateRepositoryFromWebhook: async () => {} } });
 await mock.module('../src/config/planIssueManager.js', { namedExports: {
   findPlanIssueByRepoAndNumber: async () => null,

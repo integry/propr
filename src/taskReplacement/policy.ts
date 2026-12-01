@@ -43,14 +43,8 @@ export function describeReplacementSkip(reason: ReplacementSkipReason): string {
     return SKIP_REASON_TEXT[reason];
 }
 
-/** A saved instance setting wins over the environment; both fall back to the default. */
-export function resolveMaxProviderReplacements(
-    settingValue: unknown,
-    env: NodeJS.ProcessEnv = process.env,
-): number {
-    return parseMaxProviderReplacements(settingValue)
-        ?? parseMaxProviderReplacements(env.MAX_PROVIDER_REPLACEMENTS)
-        ?? DEFAULT_MAX_PROVIDER_REPLACEMENTS;
+export function resolveMaxProviderReplacements(settingValue: unknown): number {
+    return parseMaxProviderReplacements(settingValue) ?? DEFAULT_MAX_PROVIDER_REPLACEMENTS;
 }
 
 export function infraLostReplacementEnabled(env: NodeJS.ProcessEnv = process.env): boolean {

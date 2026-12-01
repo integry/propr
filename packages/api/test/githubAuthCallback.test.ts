@@ -7,6 +7,7 @@ import session from 'express-session';
 import passport from 'passport';
 import type { Profile } from 'passport-github2';
 import { createCorsOriginValidator } from '../corsValidation.js';
+import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
 import { configureApiProxyTrust } from '../requestRateLimits.js';
 
 // Replace infrastructure only: setupAuth installs the real GitHub strategy,
@@ -24,7 +25,7 @@ await mock.module('redis', {
   },
 });
 const { setupAuth } = await import('../auth.js');
-const { closeConnection } = await import('@propr/core');
+const { db, closeConnection, loadSettingsFromConfig } = await import('@propr/core');
 const { resetConfiguredDemoMode } = await import('../demoMode.js');
 
 const environment = {
@@ -38,7 +39,6 @@ const environment = {
   PROPR_UI_TUNNEL_ENABLED: 'false',
   PROPR_DEMO_MODE: 'false',
   PROPR_ADMIN_USERS: 'pairing-user',
-  GITHUB_USER_WHITELIST: '',
   AUTH_REDIRECT_ALLOWED_HOSTS: '',
   AUTH_ALLOW_HTTP_REDIRECT: 'false',
   PROPR_AUTH_RATE_LIMIT_MAX: '1000',
@@ -47,6 +47,7 @@ const originalEnvironment = Object.fromEntries(Object.keys(environment).map(key 
 const pairingReturn = 'https://ui.gitfix.dev/desktop/pairing?pairing_id=integration-pairing-2286';
 const accessToken = 'integration-only-access-token';
 const refreshToken = 'integration-only-refresh-token';
+const originalFetch = globalThis.fetch;
 let tokenExchanges = 0;
 let origin: string;
 let server: ReturnType<express.Express['listen']>;
@@ -90,6 +91,8 @@ before(async () => {
 beforeEach(async () => {
   Object.assign(process.env, environment);
   tokenExchanges = 0;
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+  await loadSettingsFromConfig();
   await new Promise<void>((resolve, reject) => store.clear(error => error ? reject(error) : resolve()));
 });
 
@@ -105,7 +108,7 @@ after(async () => {
 });
 
 function request(path: string, cookie?: string): Promise<Response> {
-  return fetch(`${origin}${path}`, {
+  return originalFetch(`${origin}${path}`, {
     redirect: 'manual',
     headers: {
       'x-forwarded-proto': 'https',
@@ -197,6 +200,40 @@ test('ordinary GitHub login still uses the default frontend return', async () =>
   assert.equal((await request('/api/auth/user', responseCookie(callback))).status, 200);
 });
 
+test('logout destroys the browser session even when its expired GitHub token cannot be renewed', async () => {
+  const start = await startLogin();
+  const callback = await request(callbackPath(start.state), start.cookie);
+  const cookie = responseCookie(callback);
+  const stored = await storedSession(cookie) as session.SessionData & { passport: { user: { tokenExpiresAt?: number } } };
+  stored.passport.user.tokenExpiresAt = Date.now() - 1;
+  await new Promise<void>((resolve, reject) => {
+    store.set(sessionId(cookie), stored, error => error ? reject(error) : resolve());
+  });
+  let refreshRequests = 0;
+  globalThis.fetch = async (input, init) => {
+    if (input === 'https://github.com/login/oauth/access_token') {
+      refreshRequests += 1;
+      return new Response(null, { status: 503 });
+    }
+    return originalFetch(input, init);
+  };
+  try {
+    const user = await request('/api/auth/user', cookie);
+    assert.equal(user.status, 503);
+    assert.equal((await user.json()).code, 'GITHUB_TOKEN_REFRESH_UNAVAILABLE');
+    assert.ok(await storedSession(cookie));
+    const logout = await request('/api/auth/logout', cookie);
+    assert.equal(logout.status, 302);
+    assert.equal(logout.headers.get('location'), `${environment.FRONTEND_URL}/login?logged_out=true`);
+    assert.match(logout.headers.get('set-cookie') ?? '', /connect\.sid=;/);
+    assert.equal(await storedSession(cookie), undefined);
+    assert.equal((await request('/api/auth/user', cookie)).status, 401);
+    assert.equal(refreshRequests, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('untrusted and insecure return URLs cannot survive OAuth login', async () => {
   for (const redirectTo of ['https://evil.example/desktop/pairing', 'https://ui.gitfix.dev.evil.example/', 'http://ui.gitfix.dev/', '//evil.example/', 'javascript:alert(1)']) {
     const start = await startLogin(redirectTo);
@@ -255,7 +292,8 @@ test('GitHub denial does not authenticate or return to pairing', async () => {
 });
 
 test('a non-whitelisted GitHub account cannot complete the pairing return or keep a browser login', async () => {
-  process.env.GITHUB_USER_WHITELIST = 'someone-else';
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: ['someone-else'] });
+  await loadSettingsFromConfig();
   const start = await startLogin(pairingReturn);
   const callback = await request(callbackPath(start.state), start.cookie);
   assert.equal(callback.headers.get('location'), `${environment.FRONTEND_URL}/login?error=not_authorized`);

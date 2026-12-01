@@ -19,7 +19,9 @@ function bytes(value: number): string {
   return `${value} bytes`;
 }
 
-export default function ManagedPreviewStorageSection() {
+export default function ManagedPreviewStorageSection({ onStorageAvailabilityChange }: {
+  onStorageAvailabilityChange?: (configured: boolean) => void;
+} = {}) {
   const [status, setStatus] = useState<ManagedPreviewStorageStatus | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   useEffect(() => {
@@ -32,6 +34,8 @@ export default function ManagedPreviewStorageSection() {
     try { setStatus(await getManagedPreviewStorageStatus()); }
     finally { setRefreshing(false); }
   };
+  const storageEnabled = status?.enabled === true;
+  useEffect(() => onStorageAvailabilityChange?.(storageEnabled), [storageEnabled, onStorageAvailabilityChange]);
   const values = status?.effective ?? PREVIEW_STORAGE_V1_DEFAULTS;
   return (
     <SettingsSection
