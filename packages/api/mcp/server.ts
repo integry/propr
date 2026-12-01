@@ -300,9 +300,10 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
     next();
   };
 
-  app.use((req, res, next) => {
+  app.use(async (req, res, next) => {
     if (!/^\/mcp(?:\/|$)/i.test(req.path)) { next(); return; }
-    gate(req, res, () => browserRouter(req, res, next));
+    if (!await mcpActive()) { next(); return; }
+    browserRouter(req, res, next);
   });
 
   app.get('/.well-known/oauth-authorization-server', gate, (_req, res) => {
