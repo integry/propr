@@ -84,14 +84,12 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/extensions/mcp/:serverName': {
     operationId: 'callAgentExtensionMcp', summary: 'Run-scoped bounded MCP gateway; no browser or OAuth authority.', tags: ['MCP'], requestBody: { schema: JsonObject, description: 'JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call. The gateway holds any upstream MCP session; no session id reaches the caller.' }, responses: { 200: { description: 'Sanitized MCP response.', schema: JsonObject }, 202: { description: 'Notification accepted.' } },
   },
-  'GET /api/instance/storage/v1/capabilities': {
-    operationId: 'getInstanceStorageCapabilities', summary: 'Negotiate native instance storage capabilities and process generation.', tags: ['System'],
-    responses: { 200: { description: 'Instance administrator capabilities; no Connect subscription required.', schema: InstanceStorageCapabilities } },
-  },
-  'GET /api/instance/storage/v1/repositories': {
-    operationId: 'getInstanceRepositoryInventory', summary: 'Read a bounded partial repository storage inventory with protection reasons.', tags: ['System'],
-    responses: { 200: { description: 'Safe identifiers and sizes; no host paths or contents.', schema: InstanceRepositoryInventory } },
-  },
+  'GET /api/instance/storage/v1/capabilities': systemJsonResponse(
+    'getInstanceStorageCapabilities', 'Negotiate native instance storage capabilities and process generation.',
+    { description: 'Instance administrator capabilities; no Connect subscription required.', schema: InstanceStorageCapabilities }),
+  'GET /api/instance/storage/v1/repositories': systemJsonResponse(
+    'getInstanceRepositoryInventory', 'Read a bounded partial repository storage inventory with protection reasons.',
+    { description: 'Safe identifiers and sizes; no host paths or contents.', schema: InstanceRepositoryInventory }),
   'POST /api/instance/storage/v1/exports': {
     operationId: 'startInstanceDatabaseExport', summary: 'Start a private asynchronous customer database snapshot.', tags: ['System'],
     requestBody: { schema: InstanceDatabaseExportRequest },

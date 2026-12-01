@@ -362,14 +362,13 @@ export class ExtensionLibraryStore {
    * is not skipped and its use still refuses on identity, as before.
    */
   private async withCurrentCatalogSecrets(snapshot: ExtensionLibraryRevision): Promise<ExtensionLibraryRevision> {
-    const catalogServers = snapshot.servers.filter(s => s.kind === 'catalog' && s.enabled);
+    const catalogServers = snapshot.servers.filter(s => s.kind === 'catalog').filter(s => s.enabled);
     if (!catalogServers.length) return snapshot;
     const catalog = this.catalog;
-    let entries: Awaited<ReturnType<OperatorCatalog['entries']>> = [];
-    try { entries = await catalog.entries(); } catch { /* an unavailable catalog refuses when an item is used */ }
+    // An unavailable catalog refuses when an item is used.
+    const entries = await catalog.entries().catch(() => []);
     const secrets = { ...snapshot.secrets };
     for (const server of catalogServers) {
-      if (server.kind !== 'catalog') continue;
       const entry = entries.find(e => e.id === server.catalogId && operatorCatalogDigest(e) === server.digest);
       if (!entry) { delete secrets[server.name]; continue; }
       const values = Object.values(catalog.secrets(entry));
@@ -517,5 +516,4 @@ export class ExtensionLibraryStore {
   }
 }
 /** @deprecated Extension profiles were replaced by the library; use ExtensionLibraryStore. */
-export const ExtensionProfileStore = ExtensionLibraryStore;
-export type ExtensionProfileStore = ExtensionLibraryStore;
+export { ExtensionLibraryStore as ExtensionProfileStore };
