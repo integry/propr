@@ -384,7 +384,7 @@ below is bundled in the propr/app image under the stated license.
 "cookie@0.7.2","MIT","https://github.com/jshttp/cookie"
 "cors@2.8.5","MIT","https://github.com/expressjs/cors"
 "cron-parser@4.9.0","MIT","https://github.com/harrisiirak/cron-parser"
-"cross-spawn@7.0.6","MIT","https://github.com/moxystudio/node-cross-spawn"
+"cross-spawn@7.1.2","MIT","https://github.com/moxystudio/node-cross-spawn"
 "dateformat@4.6.3","MIT","https://github.com/felixge/node-dateformat"
 "debug@2.6.9","MIT","https://github.com/visionmedia/debug"
 "debug@4.3.4","MIT","https://github.com/debug-js/debug"
