@@ -32,12 +32,8 @@ import {
     WRITE_GITHUB_RATE_WINDOW,
     runMigrations,
     readAgentIntakeBlocker,
-    type AgentIntakeBlocker,
-} from '@propr/core';
-import type { CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
-import { pollForPullRequestComments } from './polling/prCommentPolling.js';
-import {
-    logger, loadAllConfigs,
+    logger,
+    loadAllConfigs,
     reloadConfigs,
     getRepos,
     monitoredRepositoryFilter,
@@ -45,8 +41,10 @@ import {
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
-    loadSettingsFromConfig
+    loadSettingsFromConfig,
+    type AgentIntakeBlocker, type CommentPayload, type CommentEventConfig, type CommentEventType, type DeliveryDisposition,
 } from '@propr/core';
+import { pollForPullRequestComments } from './polling/prCommentPolling.js';
 import { resetQueues, resetIssueLabels } from './daemon/queueReset.js';
 import { sweepDraftContext } from './daemon/draftContextSweep.js';
 import { sweepRepositoryEvents } from './daemon/repositoryEventRetention.js';

@@ -1,11 +1,10 @@
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
-import logger from '../utils/logger.js';
-import { generateCorrelationId } from '../utils/logger.js';
+import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
-import { getIssueQueue } from '../queue/taskQueue.js';
+import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -42,12 +41,6 @@ interface GitHubIssue {
     updated_at: string;
     pull_request?: unknown;
     user?: { id: number; login: string } | null;
-}
-
-interface GitHubSearchResponse {
-    data: {
-        items: GitHubIssue[];
-    };
 }
 
 async function resolveLabelApplierCached(opts: {
@@ -183,6 +176,18 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
 /** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
 const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
+// Trust the configured GitHub App bot as well as actors on the user whitelist.
+function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger): boolean {
+    if (isAuthorizedIssueTriggerActor(issue.triggeredBy)) return true;
+    log.warn(
+        { issueNumber: issue.number, repository, triggeredBy: issue.triggeredBy ?? null, source: issue.source },
+        issue.triggeredBy
+            ? 'Trigger actor not in whitelist, skipping'
+            : 'No triggeredBy on issue — skipping (fail closed). Check that all DetectedIssue producers populate triggeredBy.',
+    );
+    return false;
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -212,18 +217,7 @@ export async function processDetectedIssue(
         return { status: 'ignored', reason: 'no_processing_label' };
     }
 
-    // Enforce the user whitelist on the trigger actor (no-op when no whitelist is
-    // configured). The configured GitHub App bot is also trusted for issue-label
-    // triggers so app-driven label application can start work.
-    if (!isAuthorizedIssueTriggerActor(issue.triggeredBy)) {
-        correlatedLogger.warn({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            triggeredBy: issue.triggeredBy ?? null,
-            source: issue.source
-        }, issue.triggeredBy
-            ? 'Trigger actor not in whitelist, skipping'
-            : 'No triggeredBy on issue — skipping (fail closed). Check that all DetectedIssue producers populate triggeredBy.');
+    if (!authorizeTrigger(issue, repoFullName, correlatedLogger)) {
         return { status: 'ignored', reason: 'user_not_allowed' };
     }
 
@@ -275,28 +269,17 @@ export async function processDetectedIssue(
         issueUrl: issue.url,
         repository: repoFullName,
         labels: issue.labels,
-        triggeringLabel: triggeringLabel
+        triggeringLabel
     }, 'Detected eligible issue');
 
     const queue = await getIssueQueue();
     const activeJobs = await queue.getActive();
     const waitingJobs = await queue.getWaiting();
-    const existingJobs = [...activeJobs, ...waitingJobs];
-
-    interface JobData {
-        number?: number;
-        repoOwner?: string;
-        repoName?: string;
-        isChildJob?: boolean;
-    }
-
-    const jobExists = existingJobs.some(job =>
-        job.name === 'processGitHubIssue' &&
-        (job.data as JobData).number === issue.number &&
-        (job.data as JobData).repoOwner === issue.repoOwner &&
-        (job.data as JobData).repoName === issue.repoName &&
-        !(job.data as JobData).isChildJob
-    );
+    const jobExists = [...activeJobs, ...waitingJobs].some(job => {
+        if (job.name !== 'processGitHubIssue') return false;
+        const { number, repoOwner, repoName, isChildJob } = job.data as IssueJobData;
+        return number === issue.number && repoOwner === issue.repoOwner && repoName === issue.repoName && !isChildJob;
+    });
 
     if (jobExists) {
         correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'A parent job for this issue is already active or waiting, skipping duplicate');
@@ -307,7 +290,7 @@ export async function processDetectedIssue(
         issueId: issue.id,
         issueNumber: issue.number,
         repository: repoFullName,
-        triggeringLabel: triggeringLabel
+        triggeringLabel
     }, 'Enqueueing parent job for matrix dispatch');
 
     // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
@@ -342,7 +325,7 @@ export async function processDetectedIssue(
             repoName: issue.repoName,
             number: issue.number,
             ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
-            triggeringLabel: triggeringLabel,
+            triggeringLabel,
             correlationId: generateCorrelationId(),
             ...issueCommandJobFields(pendingCommand),
         };
@@ -409,8 +392,8 @@ export async function fetchIssuesForRepo(
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
 
-    const fetchWithRetry = (): Promise<GitHubSearchResponse> => withRetry(
-        async (): Promise<GitHubSearchResponse> => {
+    const fetchWithRetry = (): Promise<GitHubIssue[]> => withRetry(
+        async () => {
             const allIssues: GitHubIssue[] = [];
 
             for (const primaryLabel of primaryProcessingLabels) {
@@ -457,19 +440,19 @@ export async function fetchIssuesForRepo(
                 excludedLabels: allExcludeLabels
             }, 'Filtered issues (excluding PRs and labels)');
 
-            return { data: { items: filteredIssues } };
+            return filteredIssues;
         },
         { ...retryConfigs.githubApi, correlationId },
         `fetch_issues_${repoFullName}`
     );
 
     try {
-        const response = await fetchWithRetry();
+        const items = await fetchWithRetry();
 
         correlatedLogger.info({
             repo: repoFullName,
-            count: response.data.items.length
-        }, `Found ${response.data.items.length} matching issues.`);
+            count: items.length
+        }, `Found ${items.length} matching issues.`);
 
         const detected: DetectedIssue[] = [];
         const hasWhitelist = getGithubUserWhitelist().length > 0;
@@ -477,7 +460,6 @@ export async function fetchIssuesForRepo(
         // Resolve label appliers with bounded concurrency to avoid N+1
         // sequential timeline API calls when many issues match at once.
         const MAX_CONCURRENT_TIMELINE = 5;
-        const items = response.data.items;
         if (recovery) {
             const eligible = new Set(items.map(item => item.number));
             await recovery.onNoLongerEligible([...recovery.issueNumbers].filter(number => !eligible.has(number)));
@@ -535,9 +517,7 @@ export async function fetchIssuesForRepo(
                     ...(renewedTrigger ? { renewedTrigger } : {})
                 };
             }));
-            for (const r of results) {
-                if (r) detected.push(r);
-            }
+            detected.push(...results.filter(issue => issue !== null));
         }
         return detected;
     } catch (error) {
