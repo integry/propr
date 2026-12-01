@@ -138,9 +138,7 @@ export const AuthenticatedUser = component('AuthenticatedUser', z.object({
   authorizationSource: z.enum(['bootstrap', 'local', 'managed', 'implicit', 'demo']),
 }), 'The signed-in GitHub user and their instance role.');
 
-export const DemoModeStatus = component('DemoModeStatus', z.object({
-  demoMode: z.boolean(),
-}));
+export const DemoModeStatus = component('DemoModeStatus', z.object({ demoMode: z.boolean() }));
 
 export const AttributedUser = component('AttributedUser', z.object({
   id: z.string().describe('Stable GitHub numeric user id.'),
