@@ -31,7 +31,7 @@ The live Sprite checks provide a baseline for interpreting the first run’s cos
 
 These are individual test runs. A real issue also spends time running the agent and its tests. [Sprite timing measurements](https://github.com/integry/propr/issues/3765) · [Small-edit measurements](https://github.com/integry/propr/issues/3764)
 
-On the **personal Free plan**, adding a card gives $5 monthly usage, up to three Machines, three Sprites and 5 GB per volume. Count stopped Machines too when planning capacity, to be safe. One control plane leaves at most two Machine slots for agents. Set worker concurrency accordingly or set `PROPR_SPRITES_MAX=1` to start with one Sprite.
+On the **personal Free plan**, adding a card gives $5 monthly usage, up to three Machines, three Sprites and 5 GB per volume. Count stopped Machines too when planning capacity, to be safe. One control plane leaves at most two Machine slots for agents. For the Sprites runtime, setup starts with two task Sprites and one slot for interactive logins.
 
 > **Fly Machines on the Free Plan.** An organization can have **3 Machines, stopped ones included**. With the Fly Machines runtime every agent run creates a Machine, so beside the control plane at most **2 agent runs** can run at once, fewer if other apps in the organization have Machines. When the limit is hit, Fly refuses the create with `HTTP 422: Your organization has reached its machine limit`: the run retries it for up to 5 minutes and then fails. On the Free Plan use Sprites (`RUNTIME=sprites`), or add `PROPR_FLY_MACHINES_MAX` to the environment file set to the free Machine slots: 3 minus the control plane and other apps' Machines, usually `PROPR_FLY_MACHINES_MAX=2`. Runs over that cap wait for a free slot instead of failing, a slot is freed only once the run's Machine is destroyed or Fly reports it gone, and a build Machine for the runtime packages image takes a slot too while it exists. The cap is counted per worker process: with several workers, the effective limit is `PROPR_FLY_MACHINES_MAX` × workers, so split the free slots between them. [Fly Machines capacity](../architecture/agent-runtime.md#fly-machines)
 
@@ -70,15 +70,15 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
      1. Select **Install the ProPR App on GitHub** and install it on the repositories ProPR should work on.
      2. Connect has to know who you are before it issues this instance a relay token. `propr deploy fly` takes your token from `propr login`; the wizard uses GitHub's device flow with the shared App instead. Select **Sign in with GitHub**: the wizard shows a one-time code and a link to `github.com/login/device`. Enter the code there and authorize the ProPR App. The wizard page checks back on its own, at the interval GitHub sets, and continues once you've authorized. The code works only in the browser that claimed setup and expires after about 15 minutes; **Cancel and go back** drops it.
         - **Fallback: paste a token.** GitHub enables the device flow per App. While it is off for the ProPR App, GitHub answers `device_flow_disabled` and the wizard says *Device sign-in isn't enabled for the ProPR App yet* and offers the token field instead. The field is also always under **Paste a GitHub token instead**. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with the shortest expiry and **no** permissions (Connect only reads who you are), and paste it. A token from `gh auth token` works too.
-        - With a relay of your own (`PROPR_GH_RELAY_URL`), the device flow needs the client ID of that relay's GitHub App in `PROPR_GH_DEVICE_CLIENT_ID`, with Device Flow enabled on that App. A pasted token works for enrollment, and administrator and browser sign-in require device flow.
+        - With a relay of your own (`PROPR_GH_RELAY_URL`), the device flow needs the client ID of that relay's GitHub App in `PROPR_GH_DEVICE_CLIENT_ID`, with Device Flow enabled on that App.
      3. The wizard asks Connect which installations that account can use. It takes the only one, or lists them for you to pick. After a device sign-in you just pick; the wizard holds that sign-in in memory for up to 10 minutes and uses it once. After a pasted token, paste it again with your pick: it was not kept. Connect then enrolls a relay token labelled `fly:<app>@<host>`, as the CLI labels it. The wizard verifies the relay token by listing the installed repositories. These are the repositories you can choose to monitor at **Finish**.
-     4. Only the relay token is kept. The GitHub sign-in (from the device flow or pasted) is used for this one enrollment and is never written to the volume or logged; you can delete a pasted token on GitHub right after. Enrolling needs the **owner** of the account the App is installed on (an organization owner, for an organization). Any other account gets `Only the owner … can connect an instance to it`, and nothing is stored.
+     4. The wizard also uses the GitHub token to read your profile and verify access to the selected installation. It keeps the verified identity and the relay token. It discards the GitHub token after these checks, so you can delete a pasted token on GitHub right after. Enrolling requires the **owner** of the account where the App is installed (an organization owner for an organization).
    - **Advanced: Create your own GitHub App.** Use this when you want no ProPR-hosted service in the path. The wizard sends GitHub an App manifest with this instance's webhook (`/webhook`), sign-in callback and setup URLs filled in. Leave the organization empty for your personal account. GitHub returns the App's credentials to the instance, which stores them on the volume. Then **install the App** on the repositories you want to make available for selection at **Finish**.
-6. **Sign in with GitHub.** The account you authorize becomes the first administrator (`PROPR_ADMIN_USERS`). On the ProPR App path, select **Sign in with GitHub** and enter the displayed code on GitHub. Use an account that can access the enrolled installation. Browser sign-in after setup uses the same device flow. If GitHub says device flow is disabled, it must be enabled on the App before you continue. With your own GitHub App, the wizard uses its OAuth callback.
+6. **Confirm the administrator.** On the ProPR App path, select **Continue as administrator** to make the verified account the first administrator (`PROPR_ADMIN_USERS`). Select **Use a different GitHub account** to sign in with another account that can access the enrolled installation. If a pasted token cannot verify installation access, use **Sign in with GitHub** at this step. This requires Device Flow to be enabled on the App. With your own GitHub App, sign in using its OAuth callback.
 7. **Choose the agent runtime.** Only the chosen option's fields are shown. Each choice is checked before it is saved, and the next step shows what the check found, for example `Token works · organization personal · 3 of 3 Sprites free`:
    - **Sprites (the default):** select **Create Token** on Fly's [Sprites tokens page](https://fly.io/dashboard/personal/sprites/tokens). The link opens the personal organization; for another one, switch organization there. Scope the token as the wizard suggests:
      1. **Name prefix:** the prefix shown in the wizard, `propr-<16 hex>-`. ProPR names every Sprite of this instance with it. It is derived from the instance ID (the app name, unless a `PROPR_INSTANCE_ID` secret sets one), or read from the marker ProPR keeps on the volume once it has run.
-     2. **Max Sprites:** 1 on the Free Plan. ProPR uses one Sprite at a time.
+     2. **Max Sprites:** 3 on the Free Plan. This allows two parallel tasks and one login.
      3. **Expiry:** optional.
 
      The check lists Sprites under that prefix, so a token scoped to it passes.
@@ -93,7 +93,11 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
    - **Not yet:** the control plane starts without a runtime, and agent runs fail with a clear error until you add `SPRITES_TOKEN` or the `PROPR_FLY_*` settings as Fly secrets.
 8. **Finish.** Use the repository picker to choose which repositories this instance should monitor. All boxes are unchecked by default. When you finish setup, ProPR starts monitoring only the repositories you selected. You can add or remove repositories later on the **Repositories** page. If another ProPR instance already monitors a repository you select, both instances will process its events.
 
-   Idle shutdown stays off unless you tick it; on the ProPR App path, ticking it also registers the instance's `/wake` URL with Connect (see [Idle shutdown and wake](#idle-shutdown-and-wake)). The wizard closes for good and ProPR starts in the same Machine. Sign in, add a model provider in **Settings → Agents**, and label an issue `AI` in a monitored repository.
+   **Sleep when idle to save Fly compute** is checked by default. The Machine stops after 15 minutes without work. Uncheck it to keep the Machine running when idle. Opening the dashboard or receiving a GitHub event wakes it in about 10–20 seconds. On the ProPR App path, finishing with idle shutdown enabled registers the instance's `/wake` URL with Connect. See [Idle shutdown and wake](#idle-shutdown-and-wake).
+
+   The wizard closes for good and ProPR starts in the same Machine. On the ProPR App path, the browser that finished setup opens the dashboard signed in as the first administrator. With your own GitHub App, sign in when the dashboard opens. Add a model provider in **Settings → Agents** and label an issue `AI` in a monitored repository.
+
+   The automatic dashboard session uses your verified identity. Features that need a personal GitHub credential, such as authorizing MCP browser access, require a regular GitHub sign-in.
 
 ### Deploy your own changes
 
@@ -113,7 +117,7 @@ The wizard uses ProPR's own look, with a small **on Fly.io** badge naming the in
 
 ![Advanced: creating your own GitHub App from a manifest with the instance's URLs](/img/screenshots/fly-launch/wizard-github-app.png)
 
-![The ProPR App proceeds directly to administrator sign-in](/img/screenshots/fly-launch/wizard-administrator.png)
+On the ProPR App path, the **Administrator** step shows the verified GitHub account and lets you confirm it or sign in with a different account.
 
 ![The agent runtime step: Sprites by default, with the token page and the scope to use](/img/screenshots/fly-launch/wizard-runtime.png)
 
@@ -138,11 +142,11 @@ If you lose the browser session that claimed setup, run `fly ssh console -C "rm 
 
 ### Idle shutdown and wake
 
-In a dashboard launch, ProPR and Redis share one container, so ProPR exiting stops the Machine: idle shutdown needs no Machine stop token. `fly.toml` restarts the Machine only on failure, keeps Fly's traffic-based autostop off and keeps `auto_start_machines` on, so a request (the UI, an MCP client or a GitHub webhook) starts a stopped Machine again. Idle shutdown is off unless you choose it in the last wizard step.
+In a dashboard launch, ProPR and Redis share one container, so ProPR exiting stops the Machine: idle shutdown needs no Machine stop token. `fly.toml` restarts the Machine only on failure, keeps Fly's traffic-based autostop off and keeps `auto_start_machines` on, so a request (the UI, an MCP client or a GitHub webhook) starts a stopped Machine again. Use the last wizard step to turn off idle shutdown.
 
 How events reach a stopped Machine depends on the GitHub path:
 
-- **ProPR App path (Connect intake).** GitHub delivers to Connect, not to the Machine. Ticking idle shutdown registers `https://<app>.fly.dev/wake` as this relay token's Connect wake target (`PUT /v1/wake-target`); if Connect refuses it, Finish shows the error and you can retry or leave idle shutdown off. While the Machine is stopped, Connect keeps its deliveries (on the free tier the newest 25, for one hour; see [Idle shutdown](../operations/idle-shutdown.md)). When one arrives, Connect pings `/wake`, Fly's proxy starts the Machine, and the instance asks for the cached deliveries once it reconnects. Before stopping, the instance sends Connect the wake hint and stops only after Connect acknowledges it. A relay without idle wake support never acknowledges, so the Machine then stays up rather than miss events.
+- **ProPR App path (Connect intake).** GitHub delivers to Connect, not to the Machine. Finishing setup with idle shutdown enabled registers `https://<app>.fly.dev/wake` as this relay token's Connect wake target (`PUT /v1/wake-target`); if Connect refuses it, Finish shows the error and you can retry or uncheck the idle shutdown option. While the Machine is stopped, Connect keeps its deliveries (on the free tier the newest 25, for one hour; see [Idle shutdown](../operations/idle-shutdown.md)). When one arrives, Connect pings `/wake`, Fly's proxy starts the Machine, and the instance asks for the cached deliveries once it reconnects. Before stopping, the instance sends Connect the wake hint and stops only after Connect acknowledges it. A relay without idle wake support never acknowledges, so the Machine then stays up rather than miss events.
 - **Your own App (direct webhooks).** A webhook starts the Machine through Fly's proxy. A cold start takes 15 to 20 seconds, and GitHub gives up on a webhook after 10 seconds without retrying it. The instance recovers the failed deliveries from the App's delivery history after it wakes. If you left it off, the idle shutdown control in Settings works as on any instance. If you turned it on in the wizard, that choice acts like environment configuration and wins over the Settings control; set the Fly secret `PROPR_IDLE_SHUTDOWN=off` to turn it off.
 
 ### Machine size
@@ -183,7 +187,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | GitHub App | The shared ProPR App through ProPR Connect (default; relay token enrolled in the wizard), or your own App created with the manifest flow | ProPR Connect (relay token enrolled with your `propr login` token), or your own App from the env file |
 | Browser sign-in | GitHub device flow with the ProPR App, or OAuth with your own App | [Device flow, managed tunnel, or GitHub OAuth](../operations/deploy-fly.md#browser-sign-in) |
 | Agent runtime | Sprites or Fly Machines, chosen and checked in the wizard | `--agent-runtime` and the env file; also legacy Docker |
-| Idle shutdown | Off by default; wizard opt-in, no stop token needed; registers the Connect wake URL on the ProPR App path | Off by default; `--idle-shutdown` plus an app-scoped stop token |
+| Idle shutdown | On by default at 15 minutes. The ProPR App path registers the Connect wake URL during setup. | On by default at 15 minutes with an app-scoped stop token. Use `--no-idle-shutdown` to keep the Machine running. |
 | Machine memory | 512 MB plus 512 MB swap; `fly scale memory 1024` for more | 1 GB |
 | Updates | Sync the fork; Fly redeploys | Rerun `propr deploy fly` |
 
@@ -200,7 +204,7 @@ export APP=my-propr ORG=personal REGION=iad RUNTIME=sprites
 export ENV_FILE=/absolute/private/path/fly.env
 ```
 
-Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins. For a small installation, use `WORKER_CONCURRENCY=1` and `PROPR_SPRITES_MAX=1`. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys.
+Set `PROPR_ADMIN_USERS` to your GitHub login or a comma-separated list of administrator logins. For Sprites, the CLI defaults to `WORKER_CONCURRENCY=2` and `PROPR_SPRITES_MAX=2`. Change the Sprite task pool size in **Settings → Maintenance → Agent runtime**. The CLI generates a session secret and a system task secret on first deploy and keeps both on redeploys.
 
 - **Your own GitHub App.** Add `GH_APP_ID`, `GH_INSTALLATION_ID`, `PROPR_GH_PRIVATE_KEY_B64` (single-line base64 PEM) and `GH_WEBHOOK_SECRET` to the file. For browser sign-in add `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET`, with callback `https://<app>.fly.dev/api/auth/github/callback`. Install the App on the repository with [ProPR’s GitHub permissions](../operations/github-auth.md#create-your-own-app). Set its signed JSON webhook to `https://<app>.fly.dev/webhook` and subscribe to issue and pull request events. The CLI mounts the key at `/etc/propr/github-app.pem` and selects direct webhook intake.
 - **Shared ProPR App without a tunnel.** Install the shared ProPR App on the repository and sign in with `propr login`. The CLI enrolls a relay token, and browsers sign in at `https://<app>.fly.dev` with [GitHub device sign-in](../operations/github-auth.md#device-sign-in): no OAuth App is needed.
@@ -223,7 +227,11 @@ With `--repo`, the CLI waits for the API after deployment and adds the repositor
 
 The CLI uses its launcher manifest’s app image. When testing an unreleased checkout, pass `--image` with a published control-plane image built from that checkout.
 
-Idle shutdown is **off by default**. Add `--idle-shutdown 15m` to opt in. The flyctl backend creates an app-scoped stop token. With the Machines API backend, supply an app-scoped token using `--machine-stop-token`. Direct webhooks wake the Machine, and ProPR requests redelivery from the GitHub App’s delivery history after a cold start. Polling keeps the Machine awake. Connect idle shutdown requires a relay that acknowledges the wake hint and replays events after reconnect. [Idle shutdown and wake](../operations/idle-shutdown.md#how-it-wakes)
+### Sleep when idle with the CLI
+
+Idle shutdown is **on by default** after 15 minutes without work. Use `--idle-shutdown <after>` to set a different duration or `--no-idle-shutdown` to keep the Machine running. The flyctl backend creates an app-scoped stop token. With the Machines API backend, create one with `fly tokens create deploy --app "$APP"` and pass it using `--machine-stop-token`.
+
+Direct webhooks wake the Machine, and ProPR requests redelivery from the GitHub App’s delivery history after a cold start. Polling keeps the Machine awake. If you deploy with ProPR Connect, register `https://<app>.fly.dev/wake` as the instance’s Connect wake target so GitHub events can wake it. The relay must acknowledge the wake hint before the Machine stops and replay events after it reconnects. [Idle shutdown and wake](../operations/idle-shutdown.md#how-it-wakes)
 
 ### Add secrets after deployment
 
@@ -272,7 +280,7 @@ flyctl ssh console --app "$APP" --container app -C "sh -c 'cd /usr/src/app && ec
 A Fly instance has no Docker daemon, so agent credentials are set up in one of two ways in **Settings → Agents**. Both write to the agent's managed credential directory on the mounted volume, which both runtimes read.
 
 - **Paste a key or token.** When adding the agent, choose **Paste a key or token**: an Anthropic API key or a `claude setup-token` token for Claude Code, an OpenAI API key or a copied `~/.codex/auth.json` for Codex. To change it later, open **Edit** on the agent card. The value is never shown again, only that it is set and its last four characters. [Paste credentials](../features/agents-and-models.md#paste-credentials-instead-of-logging-in)
-- **Log in interactively.** Choose **Log in to a new account**, or **Log in** on the agent card. The login CLI runs on the agent runtime: on a Sprite with `--agent-runtime sprites`, or on an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` with `--agent-runtime fly-machines`. A new Sprite takes a few minutes to provision. When the login finishes, ProPR copies the login files into the agent's store and deletes the Sprite or Machine. The login uses one Sprite or Machine slot (`PROPR_SPRITES_MAX`, `PROPR_FLY_MACHINES_MAX`); with every slot busy it fails after 30 seconds and names the cap. [Interactive login without Docker](../features/agents-and-models.md#interactive-login-without-docker)
+- **Log in interactively.** Choose **Log in to a new account**, or **Log in** on the agent card. The login CLI runs on the agent runtime: on a Sprite with `--agent-runtime sprites`, or on an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` with `--agent-runtime fly-machines`. A new Sprite takes a few minutes to provision. When the login finishes, ProPR copies the login files into the agent's store and deletes the Sprite or Machine. Sprites logins have a dedicated slot. Fly Machines logins share the `PROPR_FLY_MACHINES_MAX` limit. A login waits up to 30 seconds for its slot. [Interactive login without Docker](../features/agents-and-models.md#interactive-login-without-docker)
 
 The agent card then shows **Ready** when the runtime token is valid, the CLI version or agent image resolves and the agent has a credential. It never prepares a local agent image on these instances.
 

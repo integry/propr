@@ -47,7 +47,7 @@ export const formatModelName = (modelId: string | undefined): string => {
 };
 
 export const formatRelativeTime = (milliseconds: number): string => {
-  const seconds = Math.floor(milliseconds / 1000);
+  const seconds = Math.floor(Math.max(0, milliseconds) / 1000);
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   const remainingSeconds = seconds % 60;

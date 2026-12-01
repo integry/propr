@@ -15,7 +15,7 @@
  *       sign in with GitHub's device flow (connectRoutes.ts; a pasted
  *       token while the App does not enable it) to enroll a relay token;
  *     - your own App (advanced): manifest flow → install;
- *   → administrator sign-in → agent runtime → finish (repository selection and idle shutdown opt-in;
+ *   → administrator sign-in → agent runtime → finish (repository selection and idle shutdown on by default;
  *   on the ProPR App path it registers the /wake URL with Connect).
  *
  * Writes: every step's handler awaits GitHub or a runtime check before it
@@ -29,6 +29,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { FLY_SETUP_SESSION_PATH, type FlySetupSession } from '../../packages/api/flySetupSession.js';
 import { GITHUB_APP_KEY_FILE, readLaunchConfig, writeLaunchConfig, type LaunchConfig, type LaunchRuntime } from './launchConfig.js';
 import type { LaunchStore } from './launchStore.js';
 import { SETUP_CLAIM_COOKIE, type SetupAccess } from './setupAccess.js';
@@ -40,23 +41,17 @@ import { DEFAULT_PROPR_GH_RELAY_URL, registerWakeTarget } from './connectSetup.j
 import { createConnectRoutes } from './connectRoutes.js';
 import { countAppMachines, RUNTIME_ENV_KEYS, spritesNamePrefix, validateRuntimeChoice, type RuntimeValidators } from './runtimeValidation.js';
 import type { InstanceInfo } from './setupLayout.js';
-import { readCookie, readForm, sendSetupAsset } from './setupHttp.js';
+import { readCookie, readForm, REFERRER_POLICY, sendSetupAsset, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
     adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
     startingPage, type RuntimeFormValues, type SetupStep,
 } from './setupPages.js';
 
-export { currentSetupStep, githubPath };
+export { currentSetupStep, githubPath, REFERRER_POLICY };
 
 const STATE_TTL_MS = 60 * 60_000;
 export const FLY_LAUNCH_IDLE_SHUTDOWN_AFTER = '15m';
-/**
- * Nothing (no code, no state) is sent to GitHub, but same-origin form POSTs
- * keep their Origin header: under `no-referrer` Chromium sends `Origin: null`,
- * which the origin check below would refuse.
- */
-export const REFERRER_POLICY = 'same-origin';
 
 export interface SetupWizardOptions {
     store: LaunchStore;
@@ -84,6 +79,7 @@ export interface SetupWizardOptions {
     /** The clock of the device sign-in's polling interval and expiry (tests). */
     now?: () => number;
     validators?: RuntimeValidators;
+    dashboardSession?: FlySetupSession;
     log?: (message: string) => void;
 }
 
@@ -139,17 +135,6 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         return true;
     };
 
-    const send = (response: ServerResponse, status: number, html: string, nonce?: string): void => {
-        response.writeHead(status, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-            'Referrer-Policy': REFERRER_POLICY,
-            'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY',
-            'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''}; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'`,
-        });
-        response.end(html);
-    };
     const redirect = (response: ServerResponse, location: string, cookie?: string): void => {
         response.writeHead(303, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': REFERRER_POLICY, ...(cookie ? { 'Set-Cookie': cookie } : {}) });
         response.end();
@@ -175,7 +160,14 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
         finishPage(instance, RUNTIME_LABELS[config.runtime!], error, {
             path: githubPath(config), checked: config.runtimeCheck, repositories: config.repositories, selected, idle,
+            signInAtFinish: Boolean(options.dashboardSession && config.connect && config.admin),
         });
+
+    const setupErrorMessage = (error: unknown, pathname: string): string => {
+        if (error instanceof GithubSetupError) return error.message;
+        log(`fly-launch: setup step failed (${pathname})`);
+        return 'Something went wrong. Try again.';
+    };
 
     /** `form`: which GitHub form an error came from, so the page shows it there. */
     const stepPage = async (config: LaunchConfig, error?: string, form?: 'connect' | 'own-app'): Promise<string> => {
@@ -183,7 +175,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         switch (currentSetupStep(config, keyExists())) {
             case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn() });
             case 'install': return installPage(instance, config.github!.slug, error);
-            case 'admin': return adminPage(instance, config.repositories ?? [], error, path);
+            case 'admin': return adminPage(instance, config.repositories ?? [], error, { path, verifiedLogin: config.connect ? config.admin?.login : undefined });
             case 'runtime': return showRuntime(config, error);
             case 'finish': return showFinish(config, error);
         }
@@ -208,7 +200,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         const manifest = launchGithubAppManifest(publicUrl, form.get('name') ?? undefined);
         const action = githubAppRegistrationUrl(form.get('org') ?? undefined, issueState('manifest'));
         const nonce = randomBytes(16).toString('base64');
-        send(response, 200, manifestRedirectPage(instance, action, manifest, nonce), nonce);
+        send(response, 200, manifestRedirectPage(instance, action, manifest, nonce), { nonce });
     };
 
     const manifestCreated: Route = async ({ response, url, config }) => {
@@ -222,6 +214,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             }
             return storeManifestCredentials(store, latest, credentials);
         });
+        connectRoutes.cancelEnrollment();
         log(`fly-launch: created GitHub App ${credentials.slug} (id ${credentials.id}); credentials stored on the volume`);
         redirect(response, githubAppInstallUrl(credentials.slug, issueState('install')));
     };
@@ -317,12 +310,12 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         try {
             await registerWakeTarget({ relayUrl: config.env.PROPR_GH_RELAY_URL || relayUrl, bearer: relayToken, fetcher: options.fetcher ?? fetch }, wakeUrl);
         } catch (error) {
-            throw new GithubSetupError(`ProPR Connect could not register this instance's wake URL (${(error as Error).message}) Leave idle shutdown off, or try again.`);
+            throw new GithubSetupError(`ProPR Connect could not register this instance's wake URL (${(error as Error).message}) Uncheck “Sleep when idle to save Fly compute” or try again.`);
         }
         return wakeUrl;
     };
 
-    const finishSetup: Route = async ({ request, response, config, step }) => {
+    const finishSetup: Route = async ({ request, response, url, config, step }) => {
         if (step !== 'finish') return redirect(response, '/setup');
         const repositories = config.repositories ?? [];
         // Allow submitting every offered checkbox while keeping the request size bounded.
@@ -331,27 +324,30 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         const available = new Set(repositories);
         const selected = new Set(form.getAll('repository'));
         const idle = form.get('idleShutdown') === 'on';
-        if ([...selected].some(repository => !available.has(repository))) {
-            throw new GithubSetupError('Choose repositories from this GitHub App installation.');
-        }
-        let wakeTarget: string | undefined;
+        let final: LaunchConfig;
         try {
-            if (idle) wakeTarget = await registerWake(config);
+            if (!selected.isSubsetOf(available)) throw new GithubSetupError('Choose repositories from this GitHub App installation.');
+            const wakeTarget = idle ? await registerWake(config) : undefined;
+            final = await commitConfig(latest => {
+                if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
+                const env = { ...latest.env };
+                delete env.PROPR_IDLE_SHUTDOWN;
+                delete env.PROPR_IDLE_SHUTDOWN_AFTER;
+                if (idle) Object.assign(env, { PROPR_IDLE_SHUTDOWN: 'on', PROPR_IDLE_SHUTDOWN_AFTER: FLY_LAUNCH_IDLE_SHUTDOWN_AFTER });
+                const connect = latest.connect && wakeTarget ? { ...latest.connect, wakeTarget } : latest.connect;
+                return { ...latest, env, ...(connect ? { connect } : {}), selectedRepositories: [...selected], completedAt: new Date().toISOString() };
+            });
         } catch (error) {
-            if (!(error instanceof GithubSetupError)) throw error;
-            return send(response, 400, showFinish(config, error.message, selected, idle));
+            if (error instanceof SetupCompletedError) throw error;
+            const latest = readLaunchConfig(store);
+            if (currentSetupStep(latest, keyExists()) !== 'finish') throw error;
+            return send(response, 400, showFinish(latest, setupErrorMessage(error, url.pathname), selected, idle));
         }
-        const final = await commitConfig(latest => {
-            if (currentSetupStep(latest, keyExists()) !== 'finish') throw new GithubSetupError('An earlier setup step changed. Check it and finish again.');
-            const env = { ...latest.env };
-            delete env.PROPR_IDLE_SHUTDOWN;
-            delete env.PROPR_IDLE_SHUTDOWN_AFTER;
-            if (idle) Object.assign(env, { PROPR_IDLE_SHUTDOWN: 'on', PROPR_IDLE_SHUTDOWN_AFTER: FLY_LAUNCH_IDLE_SHUTDOWN_AFTER });
-            const connect = latest.connect && wakeTarget ? { ...latest.connect, wakeTarget } : latest.connect;
-            return { ...latest, env, ...(connect ? { connect } : {}), selectedRepositories: [...selected], completedAt: new Date().toISOString() };
-        });
         access.close();
         done = true;
+        const dashboardCookie = final.connect && final.admin && options.dashboardSession?.issue(final.admin, secureCookie);
+        const signIn = dashboardCookie ? { url: FLY_SETUP_SESSION_PATH, nonce: randomBytes(16).toString('base64') } : undefined;
+        if (dashboardCookie) response.setHeader('Set-Cookie', dashboardCookie);
         log(`fly-launch: setup complete (idle shutdown ${idle ? 'on' : 'off'}); starting ProPR`);
         // Setup is complete once `completedAt` is stored, whatever happens to this answer:
         // settle when it is sent, when its connection closes, or now if the browser already
@@ -361,7 +357,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         response.once('close', settle);
         // The wizard server closes after this answer; the browser must not reuse the connection.
         response.shouldKeepAlive = false;
-        send(response, 200, startingPage(instance));
+        send(response, 200, startingPage(instance, signIn), { nonce: signIn?.nonce, connectToSelf: Boolean(signIn) });
         if (response.destroyed || response.closed) settle();
     };
 
@@ -375,6 +371,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         'POST /setup/connect/device': connectRoutes.startDeviceSignIn,
         'GET /setup/connect/device': connectRoutes.deviceSignInProgress,
         'POST /setup/connect/device/cancel': connectRoutes.cancelDeviceSignIn,
+        'POST /setup/admin/confirm': connectRoutes.confirmAdministrator,
         'POST /setup/admin/device': connectRoutes.startAdminDevice,
         'GET /setup/admin/device': connectRoutes.adminDeviceProgress,
         'POST /setup/admin/device/cancel': connectRoutes.cancelAdminDevice,
@@ -395,9 +392,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
                 log('fly-launch: a setup step finished after setup was completed; its result was not saved');
                 return send(response, 409, setupCompletedPage(instance));
             }
-            const message = error instanceof GithubSetupError ? error.message : 'Something went wrong. Try again.';
-            if (!(error instanceof GithubSetupError)) log(`fly-launch: setup step failed: ${(error as Error)?.message ?? 'unknown error'}`);
-            send(response, 400, await stepPage(readLaunchConfig(store), message, url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
+            send(response, 400, await stepPage(readLaunchConfig(store), setupErrorMessage(error, url.pathname), url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
         }
     }
 

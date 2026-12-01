@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import type { Request, Response } from 'express';
 import Redis from 'ioredis-mock';
-import { spritePoolKey, spritePoolStatus } from '@propr/shared';
+import { spritePoolKey, spritePoolStatus, spriteTaskPoolSizeKey } from '@propr/shared';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.ts';
 import { SpritePool } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts';
 import { createInstanceSpritesRoutes } from '../packages/api/routes/instanceSpritesRoutes.ts';
@@ -34,6 +34,7 @@ async function fixture() {
     // The API's node-redis client, over the same store the worker's ioredis uses.
     const apiRedis = {
         get: (key: string) => redis.get(key),
+        set: (key: string, value: string) => redis.set(key, value),
         eval: (script: string, options: { keys: string[]; arguments?: string[] }) => redis.eval(script, options.keys.length, ...options.keys, ...options.arguments ?? []),
     };
     const status = async () => spritePoolStatus({ ...await redis.hgetall(spritePoolKey()), ...await redis.hgetall(spritePoolKey() + ':runners') })!;
@@ -64,6 +65,14 @@ async function idleSprite(pool: SpritePool) {
     await pool.release(slot);
     return slot.sprite.name;
 }
+
+test('pool status includes the login slot alongside the live task pool limit', async t => {
+    const { pool, apiRedis } = await fixture();
+    t.after(() => pool.close());
+    assert.equal((await readSpritePoolStatus(apiRedis))?.cap, 3);
+    await apiRedis.set(spriteTaskPoolSizeKey(spritePoolKey()), '1');
+    assert.equal((await readSpritePoolStatus(apiRedis))?.cap, 2);
+});
 
 for (const phase of ['inUse', 'provisioning'] as const) {
     test(`cleanup removes a crashed worker's ${phase} Sprite after its lease expires`, async t => {

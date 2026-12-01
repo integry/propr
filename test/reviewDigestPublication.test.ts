@@ -151,13 +151,13 @@ test('a follow-up completion comment shows the digest of its commit after the su
 test('the digest is recorded as one task_history metadata event without changing the task state', async () => {
     const digest = buildReviewDigest([{ path: 'src/a.ts', linesAdded: 2, linesRemoved: 1 }], validation)!;
     const inserted: Array<Record<string, unknown>> = [];
-    await recordReviewDigestEvent('task-1', digest, logger, { database: fakeDatabase(inserted), currentState: async () => 'post_processing' });
+    await recordReviewDigestEvent('task-1', digest, logger, { database: fakeDatabase(inserted), currentState: async () => 'claude_execution' });
     assert.equal(inserted.length, 1);
     assert.equal(inserted[0].table, 'task_history');
-    assert.equal(inserted[0].state, 'post_processing');
+    assert.equal(inserted[0].state, 'claude_execution');
     assert.equal(inserted[0].reason, 'Review digest: 1 file (+2/−1): 0 high, 1 normal, 0 low risk; validation passed');
-    assert.deepEqual(JSON.parse(String(inserted[0].metadata)), { event: 'review.digest', reviewDigest: JSON.parse(JSON.stringify(digest)) });
-    assert.deepEqual(reviewDigestEvent(digest).metadata, { event: 'review.digest', reviewDigest: digest });
+    assert.deepEqual(JSON.parse(String(inserted[0].metadata)), { event: 'review.digest', description: 'Review Digest Prepared', reviewDigest: JSON.parse(JSON.stringify(digest)) });
+    assert.deepEqual(reviewDigestEvent(digest).metadata, { event: 'review.digest', description: 'Review Digest Prepared', reviewDigest: digest });
     const withCriteria = buildReviewDigest([{ path: 'src/a.ts', linesAdded: 2, linesRemoved: 1 }], validation, {}, {
         criteria: [{ id: 'AC1', text: 'Adds a' }, { id: 'AC2', text: 'Tests a' }], agentReport: '- AC1: met — `src/a.ts`',
     })!;

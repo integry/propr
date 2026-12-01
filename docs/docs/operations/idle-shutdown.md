@@ -1,13 +1,13 @@
 ---
 sidebar_label: "Idle shutdown"
 title: "Stop the control plane when idle and wake it on demand"
-description: "Opt-in idle shutdown for small or metered hosts: what counts as idle, how the control plane drains and exits, the wake hint, Connect wake pings, recovery after a wake, and Fly and systemd setup."
+description: "Idle shutdown for small or metered hosts: what counts as idle, how the control plane drains and exits, the wake hint, Connect wake pings, recovery after a wake, and Fly and systemd setup."
 ---
 # Idle shutdown
 
 On a small or metered host the control plane can stop when there is nothing to do and start again when something needs it. A 1 GB Fly Machine that runs all month costs more than one that is awake about four hours a day, and the same applies to a home server or a laptop that you want to sleep.
 
-**Idle shutdown is off by default.** Without it the control plane runs continuously, exactly as before.
+Idle shutdown defaults to on when you finish the Fly setup wizard or run `propr deploy fly`. Other installations default to running continuously.
 
 **It needs the single-process control plane**: `propr all-in-one` (the `minimal` profile, or `node dist/src/allInOne.js` under your own supervisor) with the indexing worker inline (`PROPR_INDEXING=inline`, the default) or off. With separate processes (the default multi-container `full` profile, `PROPR_INDEXING=separate`, or more API or worker processes) the instance never stops, and the status names why (blocker `separate_processes`). When a stop is called off (see [How it stops](#how-it-stops)), the process exits with code 1 so that the supervisor starts it again, and only the components inside that process restart with it. A separate process that had already exited with code 0 would stay stopped.
 
@@ -133,7 +133,7 @@ Delayed jobs whose time passed run as soon as a worker is up; Ultrafix retries a
 
 ## Fly
 
-The Machine runs the all-in-one control plane (the app image's `node dist/src/allInOne.js`). Use `propr deploy fly --idle-shutdown` (see [Deploy to Fly](./deploy-fly.md#idle-shutdown)): it generates the settings below and creates the stop token.
+The Machine runs the all-in-one control plane (the app image's `node dist/src/allInOne.js`). By default, `propr deploy fly` generates the settings below and creates the stop token when using flyctl. See [Deploy to Fly](./deploy-fly.md#idle-shutdown) for token setup with the Machines API backend.
 
 On a Fly Machine an exit alone does not stop the Machine. The `propr deploy fly` Machine also runs Redis (and optionally cloudflared and a Docker daemon) as containers of the same Machine, and they keep it `started` after the app exits. It is then unreachable and still billed, and the Fly proxy never starts it again, because it only starts a *stopped* Machine. So, on a Fly Machine (`FLY_MACHINE_ID` set), the idle stop asks the Machines API to stop the whole Machine before it exits 0. The request is `POST /v1/apps/$FLY_APP_NAME/machines/$FLY_MACHINE_ID/stop` to the Machine's private `_api.internal:4280` endpoint. It uses an app-scoped deploy token from the `PROPR_FLY_MACHINE_STOP_TOKEN` secret. A stop that the API refuses or does not answer within 10 seconds exits with **code 1** instead, so the restart policy starts the app again and the Machine stays reachable. A Machine without the token never stops idle: the blocker reads `could not read a way to stop this Fly Machine (PROPR_FLY_MACHINE_STOP_TOKEN not set …)`.
 

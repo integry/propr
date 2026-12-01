@@ -19,6 +19,7 @@
  */
 import 'dotenv/config';
 import { idleActivity, logger, setIdleShutdownComposedProcess } from '@propr/core';
+import type { FlySetupSession } from '../packages/api/flySetupSession.js';
 import {
     createBoundedExit, createComponentSupervisor, installShutdownSignalHandlers, prepareAllInOneEnvironment, resolveIndexingMode,
     resolveShutdownTimeoutMs, type StartupStage,
@@ -37,7 +38,7 @@ export interface StartedAllInOne {
  * closes it together with whatever already started. The whole stop is
  * bounded too and ends in process.exit (see `createBoundedExit`).
  */
-export async function startAllInOne(options: { afterMigrations?: () => Promise<void> } = {}): Promise<StartedAllInOne> {
+export async function startAllInOne(options: { afterMigrations?: () => Promise<void>; flySetupSession?: FlySetupSession } = {}): Promise<StartedAllInOne> {
     const indexingMode = resolveIndexingMode(process.env.PROPR_INDEXING);
     const defaulted = prepareAllInOneEnvironment(process.env);
     logger.info({ indexingMode, defaulted }, 'Starting ProPR all-in-one control plane');
@@ -112,7 +113,9 @@ export async function startAllInOne(options: { afterMigrations?: () => Promise<v
             // be able to watch that from the dashboard.
             name: 'api',
             role: 'api',
-            run: async () => (await import('../packages/api/server.js')).startApiServer({ installSignalHandlers: false }),
+            run: async () => (await import('../packages/api/server.js')).startApiServer({
+                installSignalHandlers: false, flySetupSession: options.flySetupSession,
+            }),
         },
         {
             name: 'daemon',

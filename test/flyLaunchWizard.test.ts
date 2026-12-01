@@ -12,15 +12,19 @@ import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, test } from 'node:test';
+import { after, afterEach, test } from 'node:test';
 import { readdirSync } from 'node:fs';
 import { load } from 'cheerio';
+import express from 'express';
+import session from 'express-session';
+import { Passport } from 'passport';
 import { PROPR_APP_INSTALL_URL, storeConnectEnrollment, type ConnectEnrollment } from '../src/flyLaunch/connectSetup.ts';
 import { storeManifestCredentials, type ManifestCredentials } from '../src/flyLaunch/githubSetup.ts';
 import { applyLaunchEnv, GITHUB_APP_KEY_FILE, readLaunchConfig, setupRequired, writeLaunchConfig, type LaunchConfig } from '../src/flyLaunch/launchConfig.ts';
 import { createLaunchStore, type LaunchStore } from '../src/flyLaunch/launchStore.ts';
 import { createSetupAccess, SETUP_ACCESS_FILE, SETUP_CLAIM_COOKIE } from '../src/flyLaunch/setupAccess.ts';
 import { resolveBrowserAuthMode } from '../packages/api/connectAuth.ts';
+import { createFlySetupSession, FLY_SETUP_SESSION_PATH } from '../packages/api/flySetupSession.ts';
 import { createSetupWizard, runSetupWizard, SETUP_WIZARD_CLOSE_GRACE_MS, type SetupWizardOptions } from '../src/flyLaunch/setupWizard.ts';
 import { DEFAULT_AGENT_IMAGE, spritesNamePrefix, SPRITES_TOKENS_URL, type RuntimeValidators } from '../src/flyLaunch/runtimeValidation.ts';
 import { WIZARD_SCRIPT } from '../src/flyLaunch/setupLayout.ts';
@@ -33,6 +37,12 @@ const PEM = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+let closeDatabase: (() => Promise<void>) | undefined;
+const dashboardData = mkdtempSync(join(tmpdir(), 'fly-launch-dashboard-'));
+after(async () => {
+    await closeDatabase?.();
+    rmSync(dashboardData, { recursive: true, force: true });
+});
 
 function credentials(overrides: Partial<ManifestCredentials> = {}): ManifestCredentials {
     return {
@@ -170,7 +180,7 @@ function fakeGithub(calls: string[], relay: RelayFake = relayFake(), device: Dev
             case 'POST github.com/login/oauth/access_token': return json({ access_token: 'gho_user' });
             case 'GET api.github.com/user': return json(await device.profile?.() ?? { login: 'Octo', id: 1001 });
             case 'GET api.github.com/user/installations':
-                assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${DEVICE_USER_TOKEN}`);
+                assert.ok([DEVICE_USER_TOKEN, USER_TOKEN].some(token => new Headers(init?.headers).get('authorization') === `Bearer ${token}`));
                 await device.checkInstallations?.();
                 return json({ installations: (device.userInstallations ?? [77]).map(id => ({ id })) });
             default: return json({ message: 'not found' }, 404);
@@ -212,6 +222,7 @@ interface WizardOverrides {
     /** The installation's repositories; two by default. */
     repositories?: string[];
     githubResponse?: (key: string) => Response | Promise<Response> | undefined;
+    dashboardSession?: boolean;
 }
 
 async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
@@ -231,6 +242,7 @@ async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
     const options: SetupWizardOptions = {
         store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', fetcher: fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
         now: () => clock,
+        dashboardSession: overrides.dashboardSession ? createFlySetupSession(() => clock) : undefined,
         ...(overrides.relayUrl ? { relayUrl: overrides.relayUrl } : {}),
         ...(overrides.deviceClientId ? { deviceClientId: overrides.deviceClientId } : {}),
         dataDir: mkdtempSync(join(tmpdir(), 'fly-launch-data-')), countMachines: overrides.countMachines ?? (async () => undefined),
@@ -393,10 +405,16 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     const finishPage = await (await h.request('/setup', { cookie })).text();
     assert.match(finishPage, /Agent runtime: <strong>Sprites/);
     assert.match(finishPage, /name="repository" value="octo\/repo">/);
+    assert.match(finishPage, /name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint" checked> Sleep when idle to save Fly compute/);
+    assert.match(finishPage, /Your settings are kept when ProPR sleeps or restarts/);
+    assert.match(finishPage, /After 15 minutes without work, the Machine stops and uses less of your Fly allowance/);
+    assert.match(finishPage, /A GitHub event or opening the dashboard wakes it in about 10–20 seconds/);
+    assert.match(finishPage, /GitHub webhooks wake the Machine directly/);
+    assert.match(finishPage, /A browser tab polling the dashboard keeps it awake/);
     assert.ok(!finishPage.includes('good-sprites'), 'tokens are never echoed');
 
-    // 6. Finish: idle shutdown stays off unless chosen; the wizard completes and closes.
-    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    // 6. Finish with the default idle shutdown setting; the wizard completes and closes.
+    const done = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(done.status, 200);
     const final = await h.completed;
     assert.ok(final.completedAt);
@@ -414,7 +432,8 @@ test('the full wizard: manifest flow, install, administrator, runtime, finish; t
     assert.equal(config.env.PROPR_AGENT_RUNTIME, 'sprites');
     assert.equal(config.env.SPRITES_TOKEN, 'good-sprites');
     assert.equal(config.env.PROPR_FLY_API_TOKEN, undefined, 'the earlier runtime choice is cleared');
-    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN, 'on');
+    assert.equal(config.env.PROPR_IDLE_SHUTDOWN_AFTER, '15m');
     assert.equal(statSync(h.store.path('config.json')).mode & 0o777, 0o600);
 
     const logged = h.logs.join('\n');
@@ -577,12 +596,80 @@ async function startAdminDevice(h: Harness, cookie: string): Promise<void> {
     assert.equal(started.headers.get('location'), '/setup/admin/device');
 }
 
+async function confirmAdministrator(h: Harness, cookie: string): Promise<void> {
+    assert.equal((await h.request('/setup/admin/confirm', { method: 'POST', cookie })).status, 303);
+}
+
 async function connectThroughAdministrator(h: Harness, cookie: string): Promise<void> {
     assert.equal((await enroll(h, cookie)).status, 303);
-    await startAdminDevice(h, cookie);
-    h.device.polls.push('token');
+    await confirmAdministrator(h, cookie);
+}
+
+async function deviceEnroll(h: Harness, cookie: string): Promise<void> {
+    assert.equal((await startDevice(h, cookie)).headers.get('location'), '/setup/connect/device');
     h.advance(5_000);
-    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    assert.equal((await h.request('/setup/connect/device', { cookie })).status, 303);
+}
+
+async function startDashboard(h: Harness, admin: string): Promise<void> {
+    const previousFilename = process.env.DB_FILENAME;
+    process.env.DB_FILENAME = join(dashboardData, 'propr.sqlite');
+    cleanups.push(() => {
+        if (previousFilename === undefined) delete process.env.DB_FILENAME;
+        else process.env.DB_FILENAME = previousFilename;
+    });
+    const { createFlySetupSessionHandler, ensureAuthenticated } = await import('../packages/api/auth.ts');
+    const { resolveAuthorization } = await import('../packages/api/authorization.ts');
+    if (!closeDatabase) {
+        const { closeConnection, runMigrations } = await import('@propr/core');
+        closeDatabase = closeConnection;
+        await runMigrations();
+    }
+    const previous = process.env.PROPR_ADMIN_USERS;
+    process.env.PROPR_ADMIN_USERS = admin;
+    cleanups.push(() => {
+        if (previous === undefined) delete process.env.PROPR_ADMIN_USERS;
+        else process.env.PROPR_ADMIN_USERS = previous;
+    });
+    const app = express();
+    const passport = new Passport();
+    passport.serializeUser((user, done) => done(null, user));
+    passport.deserializeUser((user: Express.User, done) => done(null, user));
+    app.use(session({ secret: 'fly-setup-test-session-secret', resave: false, saveUninitialized: false }));
+    app.use(passport.initialize());
+    app.use(passport.session());
+    app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(h.options.dashboardSession!));
+    app.get('/api/auth/user', ensureAuthenticated, resolveAuthorization, (req, res) => {
+        res.json({ ...req.user, role: req.authorization?.role });
+    });
+    const server = app.listen(h.port, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+    cleanups.push(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+}
+
+async function assertDashboardSignIn(h: Harness, finished: Response, claimCookie: string, admin: { login: string; id: number }): Promise<void> {
+    assert.match(await finished.text(), /content="20;url=\/api\/auth\/fly-setup"/);
+    const header = finished.headers.get('set-cookie')!;
+    assert.match(header, /Path=\/api\/auth\/fly-setup; HttpOnly; SameSite=Strict; Max-Age=600; Secure/);
+    const handoffCookie = header.split(';')[0];
+    await h.completed;
+    await startDashboard(h, admin.login);
+    const authCookie = (response: Response) => response.headers.getSetCookie().find(value => value.startsWith('connect.sid='));
+    for (const cookie of [undefined, claimCookie, 'propr_fly_setup_session=' + 'A'.repeat(43)]) {
+        assert.equal(authCookie(await h.request(FLY_SETUP_SESSION_PATH, { cookie })), undefined);
+    }
+    assert.equal(authCookie(await h.request(FLY_SETUP_SESSION_PATH, { method: 'HEAD', cookie: handoffCookie })), undefined);
+    const redeemed = await h.request(FLY_SETUP_SESSION_PATH, { cookie: handoffCookie });
+    assert.equal(redeemed.status, 302);
+    assert.match(redeemed.headers.get('set-cookie')!, /Max-Age=0/);
+    const sessionCookie = authCookie(redeemed)!.split(';')[0];
+    const profile = await h.request('/api/auth/user', { cookie: sessionCookie });
+    assert.equal(profile.status, 200);
+    assert.deepEqual(await profile.json(), {
+        id: String(admin.id), login: admin.login, username: admin.login, displayName: admin.login, email: null, avatarUrl: null, role: 'admin',
+    });
+    assert.equal(authCookie(await h.request(FLY_SETUP_SESSION_PATH, { cookie: handoffCookie })), undefined);
+    assert.equal((await h.request('/api/auth/user')).status, 401);
 }
 
 test('the GitHub step offers the ProPR App first (recommended) and your own App as the advanced choice', async () => {
@@ -601,20 +688,32 @@ test('the GitHub step offers the ProPR App first (recommended) and your own App 
     assert.equal(h.calls.length, 0, 'nothing is sent anywhere until a path is chosen');
 });
 
-test('the ProPR App path end to end: enroll, administrator device sign-in, runtime, finish with idle wake; restart-safe and the user token is never kept', async () => {
-    const h = await startWizard({ run: true });
+test('one ProPR App device sign-in enrolls, verifies the administrator and signs the claimant in to the dashboard', async () => {
+    const h = await startWizard({ run: true, dashboardSession: true, device: deviceFake({ polls: ['token'] }) });
     const cookie = await claim(h);
-    await connectThroughAdministrator(h, cookie);
+    await deviceEnroll(h, cookie);
+    const confirmation = await (await h.request('/setup', { cookie })).text();
+    assert.match(confirmation, /You are <strong>@Octo<\/strong>/);
+    assert.match(confirmation, /Use a different GitHub account/);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, undefined);
+    await confirmAdministrator(h, cookie);
 
     // Enrollment: discovery and enrollment with the user token, the label the CLI uses, then one installation token with the relay token.
     assert.deepEqual(h.relay.enrolled, [{ installation_id: 77, label: 'fly:propr-test@machine-1' }]);
-    assert.deepEqual(h.relay.auth.slice(0, 3), [`me Bearer ${USER_TOKEN}`, `enroll Bearer ${USER_TOKEN}`, `mint Bearer ${RELAY_TOKEN}`]);
+    assert.deepEqual(h.relay.auth.slice(0, 3), [`me Bearer ${DEVICE_USER_TOKEN}`, `enroll Bearer ${DEVICE_USER_TOKEN}`, `mint Bearer ${RELAY_TOKEN}`]);
     assert.deepEqual(h.relay.revoked, []);
 
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
-    assert.match(finish, /registers the instance's <code>\/wake<\/code> URL with ProPR Connect/);
-    assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } })).status, 200);
+    assert.equal(load(finish)('input[name="idleShutdown"]').is(':checked'), true);
+    assert.match(finish, /ProPR Connect holds GitHub events and delivers them when the Machine wakes/);
+    assert.match(finish, /The free Connect tier keeps the newest 25 events for up to an hour/);
+    assert.doesNotMatch(finish, /\/wake\b|wake hint|acknowledge/);
+    assert.equal((await h.request('/setup/finish', { method: 'POST', form: {} })).headers.get('set-cookie'), null);
+    const finished = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
+    assert.equal(finished.status, 200);
+    await assertDashboardSignIn(h, finished, cookie, { login: 'Octo', id: 1001 });
+    assert.equal(h.device.started.length, 1);
     const final = await h.completed;
 
     // Idle shutdown registered this instance's /wake with Connect, with the relay token.
@@ -666,10 +765,8 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
     const $summary = load(summary);
     assert.equal($summary('.notice strong').text(), '✓ ProPR App installed');
     assert.deepEqual($summary('.notice .hint li').map((_, item) => $summary(item).text()).get(), DEFAULT_REPOSITORIES);
-    await startAdminDevice(h, cookie);
-    h.device.polls.push('token');
-    h.advance(5_000);
-    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    await confirmAdministrator(h, cookie);
+    assert.equal(h.device.started.length, 0);
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     const finish = await (await h.request('/setup', { cookie })).text();
     const $finish = load(finish);
@@ -684,7 +781,9 @@ async function assertDashboardRepositoryRegistration(repository?: string): Promi
 
     const invalid = await h.request('/setup/finish', { method: 'POST', cookie, form: { repository: 'someone/else' } });
     assert.equal(invalid.status, 400);
-    assert.match(await invalid.text(), /Choose repositories from this GitHub App installation/);
+    const invalidPage = await invalid.text();
+    assert.match(invalidPage, /Choose repositories from this GitHub App installation/);
+    assert.equal(load(invalidPage)('input[name="idleShutdown"]').is(':checked'), false);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
 
     const selected = repository ? [repository] : [];
@@ -766,13 +865,13 @@ test('a restart mid-setup resumes the ProPR App path where it stopped, with the 
     const first = await startWizard();
     const cookie = await claim(first);
     assert.equal((await enroll(first, cookie)).status, 303);
-    assert.match(await (await first.request('/setup', { cookie })).text(), /Sign in as the administrator/);
+    assert.match(await (await first.request('/setup', { cookie })).text(), /Confirm the administrator/);
 
     // Same volume, new process: no new code is printed, the claim cookie still works, the step is the same.
     const second = await startWizard({ store: first.store });
     assert.equal(createSetupAccess(first.store).issueCode(), null);
     const page = await (await second.request('/setup', { cookie })).text();
-    assert.match(page, /Sign in as the administrator/);
+    assert.match(page, /Confirm the administrator/);
     assert.match(page, /action="\/setup\/admin\/device"/);
     assert.doesNotMatch(page, /sign-in app|Client secret/);
     assert.equal(second.relay.enrolled.length, 0, 'nothing is enrolled again');
@@ -782,7 +881,7 @@ test('a restart mid-setup resumes the ProPR App path where it stopped, with the 
     await startAdminDevice(second, cookie);
     const third = await startWizard({ store: first.store });
     assert.equal((await third.request('/setup/admin/device', { cookie })).headers.get('location'), '/setup');
-    assert.match(await (await third.request('/setup', { cookie })).text(), /Sign in as the administrator/);
+    assert.match(await (await third.request('/setup', { cookie })).text(), /Confirm the administrator/);
 });
 
 test('more than one installation: the wizard asks which one, keeps no token, and enrolls the one picked', async () => {
@@ -1024,7 +1123,9 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
 
     const refusedFinish = await h.request('/setup/finish', { method: 'POST', cookie, form: { idleShutdown: 'on' } });
     assert.equal(refusedFinish.status, 400);
-    assert.match(await refusedFinish.text(), /could not register this instance&#39;s wake URL/);
+    const refusedPage = await refusedFinish.text();
+    assert.match(refusedPage, /could not register this instance&#39;s wake URL/);
+    assert.equal(load(refusedPage)('input[name="idleShutdown"]').is(':checked'), true);
     assert.equal(readLaunchConfig(h.store).completedAt, undefined);
     assert.ok(await isPending(h.completed));
 
@@ -1032,6 +1133,7 @@ test('idle shutdown on the ProPR App path needs the wake URL registered: a failu
     assert.equal((await h.request('/setup/finish', { method: 'POST', cookie, form: {} })).status, 200);
     const final = await h.completed;
     assert.equal(final.env.PROPR_IDLE_SHUTDOWN, undefined);
+    assert.equal(final.env.PROPR_IDLE_SHUTDOWN_AFTER, undefined);
     assert.equal(final.connect?.wakeTarget, undefined);
     assert.equal(relay.auth.filter(entry => entry.startsWith('wake ')).length, 1, 'only the failed attempt');
 });
@@ -1120,10 +1222,11 @@ test('administrator device sign-in requires the claimant and access to the enrol
     assert.equal(readLaunchConfig(h.store).admin?.login, 'Octo');
 });
 
-test('a GitHub App with device flow disabled cannot finish administrator setup', async () => {
-    const h = await startWizard({ device: deviceFake({ disabled: true }) });
+test('a pasted token without installation access still needs administrator device sign-in', async () => {
+    const h = await startWizard({ device: deviceFake({ disabled: true, userInstallations: [] }) });
     const cookie = await claim(h);
     assert.equal((await enroll(h, cookie)).status, 303);
+    assert.match(await (await h.request('/setup', { cookie })).text(), /Sign in as the administrator/);
     const denied = await h.request('/setup/admin/device', { method: 'POST', cookie });
     assert.equal(denied.status, 400);
     assert.match(await denied.text(), /Device sign-in isn&#39;t enabled/);
@@ -1133,11 +1236,11 @@ test('a GitHub App with device flow disabled cannot finish administrator setup',
 test('cancel and restart discard an in-flight administrator installation check', async () => {
     const started = Promise.withResolvers<void>();
     const held = Promise.withResolvers<void>();
-    const h = await startWizard({ device: deviceFake({
-        polls: ['token', 'token'], checkInstallations: async () => { started.resolve(); await held.promise; },
-    }) });
+    const h = await startWizard({ device: deviceFake({ polls: ['token', 'token'], userInstallations: [] }) });
     const cookie = await claim(h);
     assert.equal((await enroll(h, cookie)).status, 303);
+    h.device.userInstallations = [77];
+    h.device.checkInstallations = async () => { started.resolve(); await held.promise; };
     await startAdminDevice(h, cookie);
     h.advance(5_000);
     const stale = h.request('/setup/admin/device', { cookie });
@@ -1150,6 +1253,52 @@ test('cancel and restart discard an in-flight administrator installation check',
     h.advance(5_000);
     assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
     assert.equal(readLaunchConfig(h.store).admin?.login, 'Octo');
+});
+
+test('a different verified GitHub account becomes the first administrator and dashboard user', async () => {
+    const device = deviceFake({ polls: ['token', 'access_denied', 'token'] });
+    const h = await startWizard({ run: true, dashboardSession: true, device });
+    const cookie = await claim(h);
+    await deviceEnroll(h, cookie);
+    await startAdminDevice(h, cookie);
+    h.advance(5_000);
+    const cancelled = await h.request('/setup/admin/device', { cookie });
+    assert.match(await cancelled.text(), /The sign-in was cancelled on GitHub/);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, undefined);
+    assert.equal(readLaunchConfig(h.store).admin?.login, 'Octo');
+    device.profile = async () => ({ login: 'SetupMaintainer', id: 1002 });
+    await startAdminDevice(h, cookie);
+    h.advance(5_000);
+    assert.equal((await h.request('/setup/admin/device', { cookie })).status, 303);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, 'SetupMaintainer');
+    assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
+    const finished = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    await assertDashboardSignIn(h, finished, cookie, { login: 'SetupMaintainer', id: 1002 });
+});
+
+test('a pasted token that can verify installation access signs the claimant in without device flow', async () => {
+    const h = await startWizard({ run: true, dashboardSession: true, device: deviceFake({ disabled: true }) });
+    const cookie = await claim(h);
+    await connectThroughAdministrator(h, cookie);
+    assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
+    const finished = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    await assertDashboardSignIn(h, finished, cookie, { login: 'Octo', id: 1001 });
+    assert.deepEqual(h.device.started, []);
+    assert.ok(!volumeText(h.store).includes(USER_TOKEN));
+});
+
+test('an expired dashboard handoff cannot create a session', async () => {
+    const h = await startWizard({ run: true, dashboardSession: true });
+    const cookie = await claim(h);
+    await connectThroughAdministrator(h, cookie);
+    assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
+    const finished = await h.request('/setup/finish', { method: 'POST', cookie, form: {} });
+    const handoffCookie = finished.headers.get('set-cookie')!.split(';')[0];
+    h.advance(600_000);
+    await h.completed;
+    await startDashboard(h, 'Octo');
+    const expired = await h.request(FLY_SETUP_SESSION_PATH, { cookie: handoffCookie });
+    assert.equal(expired.headers.get('set-cookie'), null);
 });
 
 test('the two paths never mix: storing one clears the other, including the App key file', () => {
@@ -1200,7 +1349,7 @@ test('setup wizard keeps primary paragraphs and list rows short', () => {
         'admin code': deviceCodePage(instance, waiting, 'admin'),
         manifest: manifestRedirectPage(instance, 'https://github.com/settings/apps/new', {}, 'test'),
         install: installPage(instance, 'propr-test'),
-        admin: adminPage(instance, DEFAULT_REPOSITORIES, undefined, 'connect'),
+        admin: adminPage(instance, DEFAULT_REPOSITORIES, undefined, { path: 'connect' }),
         runtime: runtimePage(instance, runtime),
         finish: finishPage(instance, 'Sprites', undefined, { repositories: DEFAULT_REPOSITORIES }),
         starting: startingPage(instance),
@@ -1214,7 +1363,7 @@ test('setup wizard keeps primary paragraphs and list rows short', () => {
         $('.hint, details.why, .sr').remove();
         $('br').replaceWith('\u2028');
         $('.card p, .card li').each((_, row) => {
-            for (const line of $(row).text().split('\u2028')) {
+            for (const line of $(row).clone().find('ul, ol').remove().end().text().split('\u2028')) {
                 const text = line.trim().replace(/\s+/g, ' ');
                 assert.ok(text.length <= 90, `${name}: ${text.length} characters in "${text}"`);
             }
@@ -1258,9 +1407,18 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assertPageConventions(page, 'runtime');
     const prefix = spritesNamePrefix('propr-test', h.options.dataDir!);
     assert.ok(page.includes(`href="${SPRITES_TOKENS_URL}" target="_blank"`), 'links the Sprites tokens page in a new tab');
-    assert.match(page, /Switch org there/);
-    assert.ok(page.includes(`<li>Name prefix: <code>${prefix}</code></li><li>Max Sprites: 2–3 on the Free Plan.</li><li>Expiry: optional.</li>`));
-    assert.match(page, /The Free Plan allows 3 Sprites per org\..*<code>PROPR_SPRITES_MAX<\/code>.*Setup starts with one Sprite\./);
+    const $ = load(page);
+    const scope = $('ol.scope > li').toArray().map(item => $(item).text());
+    assert.match(scope[0], /Click Create Token and copy the token\. Fly only shows it once\./);
+    assert.match(scope[1], /New tokens are unrestricted\./);
+    assert.match(scope[1], /Open the token's settings dropdown to scope it \(optional, recommended\)/);
+    assert.equal($('ol.scope code').text(), prefix);
+    assert.match(scope[1], /Max sprites 3 \(or your plan's limit\)/);
+    assert.match(scope[1], /Expiry if you want one/);
+    assert.equal(scope[2], 'Paste the token here.');
+    assert.match(page, /<p>Setup starts with a pool of 2 Sprites for up to 2 parallel tasks\.<\/p>/);
+    assert.match(page, /<p>The Free Plan allows 3 Sprites per organization\.<\/p>/);
+    assert.match(page, /<p>With a token cap of 3, one Sprite is reserved for interactive logins\.<\/p>/);
     assert.match(page, /name="runtime" value="sprites" checked/, 'Sprites is the default');
     // Removing ProPR: the Sprites outlive the Fly app; the Settings action or the Sprites dashboard removes them.
     assert.match(page, /<details class="why"><summary>Removing ProPR<\/summary><div>The Sprites belong to the Sprites organization, not to the Fly app/);
@@ -1277,7 +1435,6 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
     assert.match(page, /<details class="advanced"><summary>Advanced: build your own agent image<\/summary>[^]*Dockerfile.agent/);
     assert.match(page, /\.option:not\(:has\(input\[name=runtime\]:checked\)\) \.panel\{display:none\}/, 'unchosen options are collapsed');
     // Hints are one sentence; longer explanations sit behind "Why?".
-    const $ = load(page);
     const hints = $('p.hint');
     assert.ok(hints.length > 0, 'the runtime page has hints');
     for (const hint of hints.toArray()) {
@@ -1286,6 +1443,32 @@ test('agent runtime: Sprites token page and scope with the exact prefix; Fly Mac
         assert.ok(sentences.length <= 1, `expected at most one sentence in "${text}"`);
     }
     assert.ok((page.match(/<details class="why">/g) ?? []).length >= 2);
+});
+
+test('pasted wizard secrets render empty with masking and password manager opt-outs', async () => {
+    const h = await startWizard();
+    const claimPage = await (await h.request('/setup')).text();
+    const cookie = await claim(h);
+    const github = await (await h.request('/setup', { cookie })).text();
+    const runtime = runtimePage({ host: 'propr-test.fly.dev' }, {
+        admin: 'demo', controlPlaneApp: 'propr-test', spritesPrefix: 'propr-example-',
+    });
+
+    for (const [page, ids] of [[claimPage, ['code']], [github, ['githubToken']], [runtime, ['spritesToken', 'flyToken']]] as const) {
+        const $ = load(page);
+        assert.equal($('input[type="password"]').length, 0);
+        for (const id of ids) {
+            const input = $(`input#${id}.secret-masked`);
+            assert.equal(input.attr('type'), 'text');
+            assert.equal(input.attr('value'), undefined);
+            assert.equal(input.attr('autocomplete'), 'off');
+            assert.equal(input.attr('autocapitalize'), 'off');
+            assert.equal(input.attr('spellcheck'), 'false');
+            assert.equal(input.attr('data-lpignore'), 'true');
+            assert.ok(input.is('[data-1p-ignore][data-bwignore]'));
+            assert.equal($(`button[type="button"][aria-controls="${id}"]`).text(), 'Show');
+        }
+    }
 });
 
 test('agent runtime: the defaults save as shown, and the next step shows what the check found', async () => {
@@ -1309,6 +1492,8 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     // Sprites: listed under this instance's prefix; the summary replaces the earlier one.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'good-sprites' } })).status, 303);
     assert.deepEqual(seen, [spritesNamePrefix('propr-test', h.options.dataDir!)]);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_SPRITES_MAX, '2');
+    assert.equal(readLaunchConfig(h.store).env.WORKER_CONCURRENCY, '2');
     finish = await (await h.request('/setup', { cookie })).text();
     assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));
@@ -1321,12 +1506,14 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
 test('a failed check re-renders the step with an inline error and a fresh button', async () => {
     const h = await startWizard();
     const cookie = await throughAdministrator(h);
-    const failed = await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: 'bad' } });
+    const secret = 'unrecognized-sprites-token';
+    const failed = await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'sprites', spritesToken: secret } });
     assert.equal(failed.status, 400);
     const page = await failed.text();
     assert.match(page, /<p class="error" role="alert">That Sprites token could not list Sprites/);
     assert.match(page, /<button type="submit" data-busy="Checking…">Check and save<\/button>/);
     assert.doesNotMatch(page, /class="notice"/);
+    assert.ok(!page.includes(secret));
 });
 
 /** Start a device sign-in from the GitHub step; returns the code page's path. */
@@ -1374,7 +1561,7 @@ test('device sign-in: the default ProPR App path shows a GitHub code, polls on G
     assert.deepEqual(h.relay.enrolled, [{ installation_id: 77, label: 'fly:propr-test@machine-1' }]);
     assert.deepEqual(h.relay.auth.slice(0, 2), [`me Bearer ${DEVICE_USER_TOKEN}`, `enroll Bearer ${DEVICE_USER_TOKEN}`]);
     assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, RELAY_TOKEN);
-    assert.match(await (await h.request('/setup', { cookie })).text(), /Sign in as the administrator/);
+    assert.match(await (await h.request('/setup', { cookie })).text(), /Confirm the administrator/);
     assert.equal((await h.request('/setup/connect/device', { cookie })).headers.get('location'), '/setup', 'the code page is gone');
 
     const volume = volumeText(h.store);

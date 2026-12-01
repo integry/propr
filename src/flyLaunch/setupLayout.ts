@@ -7,7 +7,7 @@
  *
  * Like the Web UI, the wizard has a single light theme in every OS color
  * scheme. Pages work without JavaScript: the script only adds busy states
- * to submit buttons, copy buttons and the agent-app name in the command.
+ * to submit buttons, copy buttons, secret visibility and the agent-app name in the command.
  */
 import { FAVICON_PNG, LOGO_PNG, LOGO_SIZE } from './setupAssetData.js';
 
@@ -49,6 +49,17 @@ export const externalLink = (href: string, text: string, className = ''): string
 /** A "Why?" disclosure for anything longer than the one-sentence hint. */
 export const why = (body: string, summary = 'Why?'): string => `<details class="why"><summary>${summary}</summary><div>${body}</div></details>`;
 
+/** Pasted secrets stay text inputs so browsers don't treat them as login passwords. */
+export function secretField(id: string, label: string, { required = false, placeholder, className = '' }: {
+    required?: boolean;
+    placeholder?: string;
+    className?: string;
+} = {}): string {
+    return `<label for="${id}">${label}</label><div class="secret-field">
+<input id="${id}" name="${id}" type="text" class="secret-masked ${className}" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore${required ? ' required' : ''}${placeholder ? ` placeholder="${escapeHtml(placeholder)}"` : ''}>
+<button type="button" class="copy" data-secret-toggle aria-controls="${id}" aria-label="Show ${label}" hidden>Show</button></div>`;
+}
+
 /** The instance the wizard sets up, for the header. */
 export interface InstanceInfo {
     /** `<app>.fly.dev`, or the API_PUBLIC_URL host. */
@@ -89,15 +100,20 @@ ol.progress li.current .dot{border-color:var(--primary);color:var(--primary);box
 ol.progress li.current{color:var(--strong);font-weight:600}ol.progress li.done{color:var(--muted)}
 @media (max-width:560px){ol.progress li:not(.current) .label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}ol.progress li.current .label{white-space:nowrap}}
 label{display:block;font-weight:500;font-size:14px;color:var(--strong);margin:16px 0 6px}
-input[type=text],input[type=password]{width:100%;padding:8px 12px;border:1px solid var(--input);border-radius:6px;background:#fff;color:var(--text);font:inherit;box-shadow:0 1px 2px rgba(0,0,0,.05)}
-input[type=text]:focus,input[type=password]:focus{outline:none;border-color:var(--primary-ring);box-shadow:0 0 0 3px rgba(36,163,163,.25)}
+input[type=text]{width:100%;padding:8px 12px;border:1px solid var(--input);border-radius:6px;background:#fff;color:var(--text);font:inherit;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+input[type=text]:focus{outline:none;border-color:var(--primary-ring);box-shadow:0 0 0 3px rgba(36,163,163,.25)}
 input[type=radio],input[type=checkbox]{accent-color:var(--primary);width:16px;height:16px}
 .code{font:600 20px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase}
 .hint{color:var(--faint);font-size:13px;margin:6px 0 0}
 button,.button{display:inline-flex;align-items:center;justify-content:center;gap:8px;margin-top:20px;padding:9px 16px;border:0;border-radius:6px;background:var(--primary);color:#fff;font:500 15px/1.25 inherit;font-family:inherit;text-decoration:none;cursor:pointer;transition:background-color .15s}
 button:hover,.button:hover{background:var(--primary-hover);color:#fff}button:focus-visible,.button:focus-visible{outline:2px solid var(--primary-ring);outline-offset:2px}
 button:disabled,.button[aria-disabled=true]{background:#9CA3AF;cursor:progress}
+button.secondary{margin-top:10px;background:var(--card);color:var(--strong);border:1px solid var(--input)}
+button.secondary:hover{background:var(--bg)}button.secondary:disabled{color:var(--muted)}
 button.copy{margin:0;padding:4px 10px;font-size:12px;background:#fff;color:var(--muted);border:1px solid var(--input)}button.copy:hover{background:var(--bg);color:var(--strong)}
+.secret-field{display:flex;align-items:center;gap:8px}.secret-field input{min-width:0}
+.secret-field button[hidden]{display:none}
+.secret-masked:not(:placeholder-shown){-webkit-text-security:disc}
 .spinner{width:15px;height:15px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation-duration:2s}}
 .error{background:var(--error-bg);color:var(--error);border-radius:6px;padding:10px 12px;margin:0 0 16px;font-size:14px}
@@ -120,7 +136,7 @@ label.choice{display:flex;gap:8px;align-items:baseline;font-weight:500;margin:12
 .repository-choices{max-height:15rem;overflow:auto;margin:12px 0 16px;padding:2px 12px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .repository-choices label.choice{margin:8px 0;cursor:pointer}
 .panel{margin:4px 0 0 26px}@supports selector(:has(*)){.option:not(:has(input[name=runtime]:checked)) .panel{display:none}}
-ol.scope{margin:8px 0 0;padding-left:20px;font-size:13px;color:var(--muted)}ol.scope li{margin:0 0 2px}
+ol.scope{margin:8px 0 0;padding-left:20px;font-size:13px;color:var(--muted)}ol.scope li{margin:0 0 4px}ol.scope ul{margin:4px 0}
 .cmd{display:flex;gap:8px;align-items:flex-start;margin:8px 0 0}.cmd pre{flex:1;margin:0;padding:8px 10px;background:#111827;color:#F9FAFB;border-radius:6px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
 .cmd pre.usercode{font-size:24px;line-height:1.3;letter-spacing:.12em;text-align:center;padding:12px}
 .waiting{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:14px;margin:16px 0 0}.waiting .spinner{color:var(--primary);flex:none}
@@ -148,6 +164,13 @@ document.querySelectorAll('form[data-submitting]').forEach(function(f){f.removeA
 document.querySelectorAll('.cmd').forEach(function(box){if(!navigator.clipboard)return;var pre=box.querySelector('pre');var b=document.createElement('button');
 b.type='button';b.className='copy';b.textContent='Copy';b.addEventListener('click',function(){navigator.clipboard.writeText(pre.textContent).then(function(){
 b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);});});box.appendChild(b);});
+document.querySelectorAll('[data-secret-toggle]').forEach(function(b){
+var input=document.getElementById(b.getAttribute('aria-controls'));var label=input.labels[0].textContent;
+var show=function(visible){input.classList.toggle('secret-masked',!visible);b.textContent=visible?'Hide':'Show';
+b.setAttribute('aria-label',b.textContent+' '+label);};
+b.hidden=false;b.addEventListener('click',function(){show(input.classList.contains('secret-masked'));});
+window.addEventListener('pageshow',function(e){if(e.persisted){input.value='';show(false);}});
+});
 var app=document.getElementById('flyApp');if(app)app.addEventListener('input',function(){var v=app.value.trim()||app.placeholder;
 document.querySelectorAll('[data-agent-app]').forEach(function(s){s.textContent=v;});});
 })();`;
@@ -175,6 +198,7 @@ export interface PageOptions {
     refreshSeconds?: number;
     /** Where the refresh goes; the wizard's start by default. */
     refreshUrl?: string;
+    refreshWithoutScript?: boolean;
 }
 
 function progress(current: SetupStep | undefined, path: GithubPath | undefined): string {
@@ -196,8 +220,9 @@ function brandHeader(instance: InstanceInfo): string {
 
 export function renderPage(instance: InstanceInfo, options: PageOptions): string {
     const notice = options.notice ? `<div class="notice" role="status"><strong>✓ Checked:</strong> ${escapeHtml(options.notice)}${options.noticeHint ? `<p class="hint">${escapeHtml(options.noticeHint)}</p>` : ''}</div>` : '';
+    const refresh = options.refreshSeconds ? `<meta http-equiv="refresh" content="${options.refreshSeconds};url=${escapeHtml(options.refreshUrl ?? '/')}">` : '';
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex">${options.refreshSeconds ? `<meta http-equiv="refresh" content="${options.refreshSeconds};url=${escapeHtml(options.refreshUrl ?? '/')}">` : ''}
+<meta name="robots" content="noindex">${options.refreshWithoutScript ? `<noscript>${refresh}</noscript>` : refresh}
 <title>${escapeHtml(options.title)} · ProPR setup</title><link rel="icon" type="image/png" href="${ASSET_PATHS.favicon}"><style>${STYLE}</style>
 <script src="${ASSET_PATHS.script}" defer></script></head>
 <body><main>${brandHeader(instance)}<h1>Set up ProPR</h1><p class="sub">First-visit setup for this Fly instance.</p>${progress(options.step, options.path)}

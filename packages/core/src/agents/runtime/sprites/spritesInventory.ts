@@ -6,7 +6,7 @@ import { withRetry } from '../../../utils/retryHandler.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
 import type { SpritesClient } from '@fly/sprites';
-import { spritePoolKey } from '@propr/shared';
+import { spriteCapacityConfig, spritePoolKey, spriteTaskPoolSizeKey } from '@propr/shared';
 import logger from '../../../utils/logger.js';
 import { logSpriteLeaseExpiry, readSpriteLeaseHolder, spriteLeaseExpiredError, SpriteLeaseExpired, SpriteLeaseReleased, type OwnedSpriteLease, type SpriteLeaseHolder } from './spritesLease.js';
 
@@ -67,7 +67,7 @@ else
         end
     elseif not (${sizeMatches}) then return 0 end
 end
-for i = 5, #ARGV do redis.call('HSETNX', runners, ARGV[i], 'orphan') end
+for i = 6, #ARGV do redis.call('HSETNX', runners, ARGV[i], 'orphan') end
 for _, field in ipairs(redis.call('HKEYS', meta)) do
     if string.sub(field, 1, 6) == 'propr-' then
         redis.call('HSET', runners, field, redis.call('HGET', meta, field))
@@ -80,14 +80,28 @@ redis.call('HSET', meta, 'size', redis.call('HLEN', runners))
 redis.call('HDEL', meta, 'recoverAfter')
 redis.call('HSETNX', meta, 'orphansDeleted', '0')
 redis.call('HSETNX', meta, 'cap', ARGV[3])
+redis.call('HSETNX', meta, 'tokenCap', ARGV[5])
 return 1`;
 
-const reserve = `local meta, runners, lease, waiting, deployment = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+// The name identifies the temporary login Sprite across lease expiry and Redis recovery.
+const poolCapacity = `local tokenCap = tonumber(redis.call('HGET', meta, 'tokenCap'))
+local cap = tonumber(redis.call('GET', setting)) or tonumber(redis.call('HGET', meta, 'cap'))
+if tokenCap and cap then cap = math.min(cap, tokenCap - 1) end
+local function isLogin(name) return string.sub(name, 24, 27) == 'aux-' end
+local function countLogins()
+    local logins = 0
+    for _, name in ipairs(redis.call('HKEYS', runners)) do
+        if isLogin(name) then logins = logins + 1 end
+    end
+    return logins
+end`;
+
+const reserve = `local meta, runners, lease, waiting, deployment, setting = unpack(KEYS)
 local expectedMarker = ARGV[4]
 ${restoreMarker}
 local size = tonumber(redis.call('HGET', meta, 'size'))
-local cap = tonumber(redis.call('HGET', meta, 'cap'))
-if not size or not cap then return -1 end
+${poolCapacity}
+if not size or not cap or not tokenCap then return -1 end
 if size ~= redis.call('HLEN', runners) then return 0 end
 if redis.call('GET', lease) == ARGV[2] then
     redis.call('PEXPIRE', lease, ARGV[3])
@@ -97,8 +111,10 @@ if redis.call('GET', lease) == ARGV[2] then
 end
 local speculative = ARGV[5] == '1'
 if speculative and redis.call('EXISTS', waiting) == 1 then return 0 end
-if size >= cap then
-    if not speculative then redis.call('SET', waiting, ARGV[2], 'PX', 10000) end
+local login = isLogin(ARGV[1])
+local logins = countLogins()
+if size >= tokenCap or (login and logins >= 1) or (not login and size - logins >= cap) then
+    if not login and not speculative then redis.call('SET', waiting, ARGV[2], 'PX', 10000) end
     return 0
 end
 if redis.call('HEXISTS', runners, ARGV[1]) == 1 or not redis.call('SET', lease, ARGV[2], 'PX', ARGV[3], 'NX') then return 0 end
@@ -123,6 +139,11 @@ return 1`;
 // Every mutation after reservation is fenced, including a cleaner's final acknowledgement.
 const update = `if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
 local action = ARGV[4]
+local runners, meta, setting = KEYS[1], KEYS[3], KEYS[4]
+if (action == 'inUse' or action == 'idle') and redis.call('HEXISTS', runners, ARGV[1]) == 1 then
+    ${poolCapacity}
+    if cap and not isLogin(ARGV[1]) and redis.call('HLEN', runners) - countLogins() > cap then return -1 end
+end
 if action == 'gone' or action == 'deleted' then
     ${removeRunner}
     redis.call('DEL', KEYS[2])
@@ -203,21 +224,21 @@ export class SpriteInventory {
     private constructor(
         private readonly redis: SpritePoolRedis,
         private readonly provider: Provider,
-        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number },
+        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number; tokenCap: number },
         private disconnect?: () => void,
     ) {}
 
     get prefix() { return this.config.prefix; }
 
-    get cap() { return this.config.cap; }
     get queueMinutes() { return this.config.queueMinutes; }
 
-    async listManagedSprites() {
-        return (await this.provider.listAllSprites(this.prefix)).filter(sprite => this.matches(sprite.name));
+    async listTaskSprites() {
+        return (await this.provider.listAllSprites(this.prefix)).filter(sprite =>
+            this.matches(sprite.name) && !sprite.name.startsWith(this.prefix + 'aux-'));
     }
 
     static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis) {
-        const cap = positive(env.PROPR_SPRITES_MAX, 2, 'PROPR_SPRITES_MAX');
+        const { poolSize: cap, tokenCap } = spriteCapacityConfig(env);
         const queueMinutes = positive(env.PROPR_SPRITES_QUEUE_TIMEOUT, 10, 'PROPR_SPRITES_QUEUE_TIMEOUT');
         const age = positive(env.PROPR_SPRITES_ORPHAN_AGE, 30, 'PROPR_SPRITES_ORPHAN_AGE') * 60_000;
         let owned: Redis | undefined;
@@ -232,9 +253,9 @@ export class SpriteInventory {
             // Stable across worker restarts and token rotation, unique even for two installs in one Fly org.
             const key = spritePoolKey(env.PROPR_INSTANCE_ID);
             const marker = await deploymentMarker(redis, provider, env, key);
-            const config = { key, cap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
+            const config = { key, cap, tokenCap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
-            await redis.hset(key, 'cap', cap);
+            await redis.hset(key, 'cap', cap, 'tokenCap', tokenCap);
             void inventory.sweep().catch(err => logger.warn({ err }, 'Sprite pool startup sweep failed'));
             return inventory;
         } catch (error) {
@@ -281,12 +302,12 @@ export class SpriteInventory {
 
     private admission(name: string, speculative: boolean) {
         const { key, marker } = this.config;
-        return this.redis.eval(reserve, 5, key, this.runners, this.lease(name), key + ':waiting', key + ':deployment',
+        return this.redis.eval(reserve, 6, key, this.runners, this.lease(name), key + ':waiting', key + ':deployment', spriteTaskPoolSizeKey(key),
             name, this.owner, leaseMs, marker, speculative ? '1' : '0');
     }
 
     private async snapshot() {
-        const { key, cap, marker } = this.config;
+        const { key, cap, tokenCap, marker } = this.config;
         const start = await this.redis.eval(beginSnapshot, 3, key, this.runners, key + ':deployment', randomUUID(), recoverySeconds, marker);
         if (typeof start === 'number') return { retryAt: start * 1000 };
         if (!Array.isArray(start)) return;
@@ -294,7 +315,7 @@ export class SpriteInventory {
         const listed = await this.provider.listAllSprites(this.prefix);
         const present = new Set(listed.map(sprite => sprite.name).filter(name => this.matches(name)));
         const hasPrefix = listed.some(sprite => sprite.name.startsWith(this.prefix));
-        const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, ...present);
+        const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, tokenCap, ...present);
         if (result === 1 || result === -1) return { listedAt, present };
         if (typeof result === 'number' && result > 1) return { retryAt: result * 1000 };
     }
@@ -381,7 +402,8 @@ export class SpriteInventory {
         const extendsLease = action === 'renew' || action === 'inUse' || action === 'idle' || action === 'provisioning';
         if (extendsLease && owner === this.owner && this.signal(name).aborted) return false;
         const sent = performance.now();
-        const changed = await this.redis.eval(update, 3, this.runners, this.lease(name), this.config.key, name, owner, leaseMs, action);
+        const changed = await this.redis.eval(update, 4, this.runners, this.lease(name), this.config.key, spriteTaskPoolSizeKey(this.config.key), name, owner, leaseMs, action);
+        if (changed === -1) return false; // The task pool was reduced; the caller retires this Sprite.
         if (owner === this.owner && !changed && this.owned.has(name)) this.expire(name, `Redis refused to ${action === 'renew' ? 'renew' : `record "${action}" under`} the lease`,
             await readSpriteLeaseHolder(this.redis, this.lease(name)).catch(() => undefined));
         if (!changed || !extendsLease) return !!changed;
@@ -444,7 +466,7 @@ export class SpriteInventory {
     }
 
     private matches(name: string) {
-        return name.startsWith(this.prefix) && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name.slice(this.prefix.length));
+        return name.startsWith(this.prefix) && /^(?:aux-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name.slice(this.prefix.length));
     }
 
     private async inspect(name: string, absentAt?: number) {

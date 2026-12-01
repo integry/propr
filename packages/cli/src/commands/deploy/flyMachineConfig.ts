@@ -22,7 +22,7 @@
 
 import { posix } from "node:path";
 import { Buffer } from "node:buffer";
-import { DEFAULT_PROPR_GH_RELAY_URL } from "@propr/shared";
+import { DEFAULT_PROPR_GH_RELAY_URL, DEFAULT_SPRITE_TASK_POOL_SIZE } from "@propr/shared";
 import {
   buildLegacyDockerContainer,
   legacyDockerDiskSizeGb,
@@ -89,7 +89,7 @@ export interface FlyDeployPlan {
   volumeSizeGb: number;
   agentRuntime: FlyAgentRuntime;
   /**
-   * Opt-in idle shutdown (#3770); undefined keeps the Machine always on. When
+   * Idle shutdown delay (#3770). An undefined delay keeps the Machine always on. When
    * idle, the app stops the whole Machine with the FLY_MACHINE_STOP_TOKEN_SECRET
    * token.
    */
@@ -140,6 +140,8 @@ export function validateFlyVolumeName(name: string): string | null {
   return null;
 }
 
+const SPRITES_CAPACITY_ENV_KEYS = ["PROPR_SPRITES_MAX", "WORKER_CONCURRENCY"];
+
 /**
  * Plain environment for the app container. Secrets (session secret, GitHub
  * credentials, agent keys, tunnel token) are set as Fly app secrets instead
@@ -187,7 +189,12 @@ export function buildAppEnv(plan: FlyDeployPlan): Record<string, string> {
     env.MCP_PUBLIC_ORIGIN = new URL(publicUrl).origin;
     env.MCP_INSTANCE_ID = flyMcpInstanceId(plan.app);
   }
-  if (plan.agentRuntime === "sprites") env.SPRITES_CLIENT_SIGNALS = "0";
+  if (plan.agentRuntime === "sprites") {
+    env.SPRITES_CLIENT_SIGNALS = "0";
+    for (const key of SPRITES_CAPACITY_ENV_KEYS) {
+      if (!plan.secretNames?.includes(key)) env[key] = String(DEFAULT_SPRITE_TASK_POOL_SIZE);
+    }
+  }
   if (plan.tunnel) {
     // Same derivation as `propr tunnel setup`: the hosted UI drives this
     // instance through https://t-<id>.propr.dev. cloudflared reaches the API
@@ -210,8 +217,8 @@ export function buildAppEnv(plan: FlyDeployPlan): Record<string, string> {
 /**
  * Every key {@link buildAppEnv} can set, across all plan variants (tunnel,
  * GitHub App key, idle shutdown, legacy Docker, Sprites). Derived rather than
- * listed so a setting the builder owns can never be overridden by a stack .env
- * value uploaded as a Fly secret.
+ * listed so deploy-owned values cannot be overridden by a stack .env. Sprites
+ * capacity defaults are omitted when a Fly secret already sets those keys.
  */
 function generatedAppEnvKeys(): string[] {
   const variants: FlyDeployPlan[] = FLY_AGENT_RUNTIMES.map((agentRuntime) => ({
@@ -220,7 +227,7 @@ function generatedAppEnvKeys(): string[] {
     idleShutdownAfter: FLY_DEFAULTS.idleShutdownAfter, tunnel: { instanceId: "i", publicUrl: "https://t-i.propr.dev" },
     legacyDocker: true, githubAppKey: true,
   }));
-  return variants.flatMap((plan) => Object.keys(buildAppEnv(plan)));
+  return variants.flatMap((plan) => Object.keys(buildAppEnv({ ...plan, secretNames: SPRITES_CAPACITY_ENV_KEYS })));
 }
 
 /** Keys the deploy owns; a stack .env value for one of these is never uploaded. */

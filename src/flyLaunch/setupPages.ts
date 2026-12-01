@@ -2,7 +2,7 @@
  * Server-rendered pages of the Fly dashboard launch setup wizard (#3827).
  * Plain HTML forms in the ProPR look (setupLayout.ts): the wizard runs before
  * the API and the Web UI start, so it serves its own few assets. Every page
- * works without JavaScript; the script only adds busy states and copy buttons.
+ * works without JavaScript; the script enhances the forms and copy controls.
  * Every link that leaves the wizard opens in a new tab; only the GitHub flows
  * that return to the wizard (manifest, install, sign-in) navigate this tab.
  * Each submit button names its busy label in data-busy.
@@ -11,7 +11,7 @@
  */
 import type { RelayInstallation } from './connectSetup.js';
 import { GITHUB_TOKEN_SETTINGS_URL, PROPR_APP_INSTALL_URL } from './connectSetup.js';
-import { escapeHtml, externalLink, renderPage, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
+import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
 
 export type { GithubPath, InstanceInfo, SetupStep } from './setupLayout.js';
 export { CONNECT_SETUP_STEPS, escapeHtml, SETUP_STEPS } from './setupLayout.js';
@@ -23,8 +23,8 @@ export function claimPage(instance: InstanceInfo, error?: string): string {
         step: 'claim',
         error,
         body: `<p>Enter the one-time code from this Machine's logs.</p>
-<form method="post" action="/setup/claim"><label for="code">Setup code</label>
-<input id="code" class="code" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="XXXX-XXXX-XXXX">
+<form method="post" action="/setup/claim">
+${secretField('code', 'Setup code', { required: true, placeholder: 'XXXX-XXXX-XXXX', className: 'code' })}
 <p class="hint">Find it in the dashboard's ${instance.app ? externalLink(`https://fly.io/apps/${encodeURIComponent(instance.app)}/monitoring`, 'Live Logs') : '<strong>Live Logs</strong>'} (or <code>fly logs</code>) after <code>ProPR setup code</code>.</p>
 ${why('The first browser to enter the code claims the instance, and no other browser can set it up. A restart before then prints a new code.')}
 <button type="submit" data-busy="Checking…">Claim this instance</button></form>`,
@@ -85,7 +85,7 @@ const DEVICE_DISABLED_NOTE = '<p class="hint" role="status">Device sign-in isn\'
 
 function pastedTokenForm(installations: RelayInstallation[]): string {
     return `<form method="post" action="/setup/connect/enroll">${installationPicker(installations, false)}
-<label for="githubToken">GitHub token</label><input id="githubToken" name="githubToken" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_…">
+${secretField('githubToken', 'GitHub token', { required: true, placeholder: 'github_pat_…' })}
 <p class="hint">Used once to enroll this instance, then discarded; never stored or logged.</p>
 ${why('ProPR Connect only reads who you are, to check that you can use the App\'s installation and to issue this instance\'s relay token. You can delete the token on GitHub right after.')}
 <button type="submit" data-busy="Connecting…">Connect this instance</button></form>`;
@@ -176,28 +176,34 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
     });
 }
 
-export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, path: GithubPath = 'own-app'): string {
+export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string } = {}): string {
+    const { path = 'own-app', verifiedLogin } = options;
     const app = path === 'connect' ? 'ProPR App' : 'App';
     const repositoryList = repositories.length
         ? `<ul class="hint">${repositories.slice(0, 8).map(name => `<li>${escapeHtml(name)}</li>`).join('')}${repositories.length > 8 ? `<li>${repositories.length - 8} more</li>` : ''}</ul>`
         : '';
     return renderPage(instance, {
-        title: 'Sign in as the administrator',
+        title: verifiedLogin ? 'Confirm the administrator' : 'Sign in as the administrator',
         step: 'admin',
         path,
         error,
         body: `${error ? '' : `<div class="notice" role="status"><strong>✓ ${app} installed</strong>${repositoryList}</div>`}
-<p>Sign in with GitHub to become the first administrator.</p>
+<p>${verifiedLogin ? `You are <strong>@${escapeHtml(verifiedLogin)}</strong>. You will be the first administrator.` : 'Sign in with GitHub to become the first administrator.'}</p>
 <p class="hint">You can add others later in Settings → Access.</p>
-${path === 'connect'
+${verifiedLogin
+        ? `<form method="post" action="/setup/admin/confirm"><button type="submit" data-busy="Confirming…">Continue as administrator</button></form>
+<form method="post" action="/setup/admin/device"><button class="secondary" type="submit" data-busy="Starting sign-in…">Use a different GitHub account</button></form>`
+        : path === 'connect'
     ? '<form method="post" action="/setup/admin/device"><button type="submit" data-busy="Starting sign-in…">Sign in with GitHub</button></form>'
     : '<a class="button" href="/setup/github/signin" data-busy="Opening GitHub…">Sign in with GitHub</a>'}`,
     });
 }
 
 const IDLE_WHY: Record<GithubPath, string> = {
-    'own-app': 'The Machine stops itself after 15 minutes without work, and any request (the UI, a GitHub webhook) starts it again in 10–20 seconds. Polling keeps it awake.',
-    connect: 'This registers the instance\'s <code>/wake</code> URL with ProPR Connect. While the Machine is stopped, Connect keeps GitHub events for it (on the free tier the newest 25, for one hour), wakes it through <code>/wake</code> and replays them once it reconnects; a request to the UI also starts it. The Machine stops only after Connect has acknowledged the wake hint.',
+    'own-app': `<p class="hint">GitHub webhooks wake the Machine directly.</p>
+<p class="hint">A browser tab polling the dashboard keeps it awake.</p>`,
+    connect: `<p class="hint">ProPR Connect holds GitHub events and delivers them when the Machine wakes.</p>
+<p class="hint">The free Connect tier keeps the newest 25 events for up to an hour.</p>`,
 };
 
 function repositoryPicker(repositories: string[], selected: ReadonlySet<string>): string {
@@ -215,9 +221,9 @@ function repositoryPicker(repositories: string[], selected: ReadonlySet<string>)
 
 /** `checked`: what the runtime check found, shown as the step's notice. */
 export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?: string, options: {
-    path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean;
+    path?: GithubPath; checked?: string; repositories?: string[]; selected?: ReadonlySet<string>; idle?: boolean; signInAtFinish?: boolean;
 } = {}): string {
-    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle } = options;
+    const { path = 'own-app', checked, repositories = [], selected = new Set<string>(), idle = true } = options;
     const check = checked?.split(' · ') ?? [];
     return renderPage(instance, {
         title: 'Start ProPR',
@@ -227,23 +233,40 @@ export function finishPage(instance: InstanceInfo, runtimeLabel: string, error?:
         notice: error ? undefined : check.slice(0, 2).join(' · '),
         noticeHint: check.slice(2).join(' · '),
         body: `<p>Agent runtime: <strong>${escapeHtml(runtimeLabel)}</strong></p>
-<p class="hint">Settings saved on the volume survive restarts and idle stops.</p>
+<p class="hint">Your settings are kept when ProPR sleeps or restarts.</p>
 <form method="post" action="/setup/finish">
 ${repositoryPicker(repositories, selected)}
-<label class="choice"><input type="checkbox" name="idleShutdown" value="on"${idle ? ' checked' : ''}> Stop the Machine when idle (after 15 minutes without work)</label>
-<p class="hint">Off by default; a request starts the Machine again.</p>
+<label class="choice"><input type="checkbox" name="idleShutdown" value="on" aria-describedby="idle-shutdown-hint"${idle ? ' checked' : ''}> Sleep when idle to save Fly compute</label>
+<div id="idle-shutdown-hint">
+<p class="hint">After 15 minutes without work, the Machine stops and uses less of your Fly allowance.</p>
+<p class="hint">A GitHub event or opening the dashboard wakes it in about 10–20 seconds.</p>
+</div>
 ${why(IDLE_WHY[path])}
 <button type="submit" data-busy="Starting…">Finish setup and start ProPR</button></form>
-<p class="hint">Next, sign in and add a model provider in Settings → Agents.</p>`,
+<p class="hint">Next, ${options.signInAtFinish ? '' : 'sign in and '}add a model provider in Settings → Agents.</p>`,
     });
 }
 
-export function startingPage(instance: InstanceInfo): string {
+export function startingPage(instance: InstanceInfo, signIn?: { url: string; nonce: string }): string {
     return renderPage(instance, {
         title: 'ProPR is starting',
         refreshSeconds: 20,
-        body: `<p class="waiting" role="status"><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens in about 20 seconds.</p>
-<p>Sign in with GitHub and add a model provider in <strong>Settings → Agents</strong>.</p>
+        refreshUrl: signIn?.url,
+        refreshWithoutScript: Boolean(signIn),
+        nonce: signIn?.nonce,
+        script: signIn && `async function waitForDashboard() {
+    try {
+        const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (response.ok && !(await response.json()).setup) {
+            location.replace(document.querySelector('[data-dashboard]').dataset.dashboard);
+            return;
+        }
+    } catch { /* The API is still starting. */ }
+    setTimeout(waitForDashboard, 2000);
+}
+setTimeout(waitForDashboard, 2000);`,
+        body: `<p class="waiting" role="status"${signIn ? ` data-dashboard="${escapeHtml(signIn.url)}"` : ''}><span class="spinner" aria-hidden="true"></span>Setup is complete. The dashboard opens ${signIn ? 'when ProPR is ready' : 'in about 20 seconds'}.</p>
+<p>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</p>
 <p class="hint">Label an issue <code>AI</code> to get a pull request.</p>`,
     });
 }

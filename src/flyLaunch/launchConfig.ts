@@ -10,7 +10,7 @@
  * a fly.toml [env] value always wins, so an operator can override any of them
  * with `fly secrets set` (or the dashboard's Secrets page) at any time.
  */
-import { flyMcpInstanceId, flyPublicUrl, parseTruthyEnvValue } from '@propr/shared';
+import { DEFAULT_SPRITE_TASK_POOL_SIZE, flyMcpInstanceId, flyPublicUrl, parseTruthyEnvValue } from '@propr/shared';
 import type { LaunchStore } from './launchStore.js';
 
 export const LAUNCH_CONFIG_FILE = 'config.json';
@@ -60,6 +60,7 @@ export interface LaunchConfig {
     selectedRepositories?: string[];
     /** The control plane imported the selection into SQLite. */
     repositoriesRegistered?: boolean;
+    /** Verified identity. On the Connect path, PROPR_ADMIN_USERS records its confirmation. */
     admin?: { login: string; id: number };
     runtime?: LaunchRuntime;
     /** What the runtime check found ("Token works · …"), shown on the finish step; never a token. */
@@ -169,6 +170,12 @@ export function applyLaunchEnv(
     for (const [name, value] of Object.entries(launchDerivedEnv(env, options))) fill(name, value, false);
     // The wizard's runtime choice (or Sprites, the CLI default) when no operator setting picks one.
     fill('PROPR_AGENT_RUNTIME', 'sprites', false);
-    if (env.PROPR_AGENT_RUNTIME === 'sprites') fill('SPRITES_CLIENT_SIGNALS', '0', false);
+    if (env.PROPR_AGENT_RUNTIME === 'sprites') {
+        fill('SPRITES_CLIENT_SIGNALS', '0', false);
+        if (config.runtime !== 'none') {
+            fill('PROPR_SPRITES_MAX', String(DEFAULT_SPRITE_TASK_POOL_SIZE), false);
+            fill('WORKER_CONCURRENCY', String(DEFAULT_SPRITE_TASK_POOL_SIZE), false);
+        }
+    }
     return result;
 }

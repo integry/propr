@@ -90,11 +90,21 @@ test("app env: SQLite on the volume, Redis on loopback, served UI, Sprites agent
   assert.equal(env.GH_OAUTH_CALLBACK_URL, "https://my-propr.fly.dev/api/auth/github/callback");
   assert.equal(env.PROPR_AGENT_RUNTIME, "sprites");
   assert.equal(env.SPRITES_CLIENT_SIGNALS, "0");
+  assert.equal(env.PROPR_SPRITES_MAX, "2");
+  assert.equal(env.WORKER_CONCURRENCY, "2");
   assert.equal(env.PROPR_IDLE_SHUTDOWN, undefined);
   assert.equal(env.DOCKER_HOST, undefined);
   assert.equal(env.PROPR_INTERNAL_API_URL, "http://127.0.0.1:4000", "the worker reaches the API in the same container");
   assert.equal(env.DASHBOARD_API_HOST, "::", "dual-stack: Fly Machines agents reach the API over IPv6 6PN");
   assert.equal(env.MCP_ENABLED, undefined);
+});
+
+test("an explicit 1/1 validation configuration overrides the Sprites deployment defaults", () => {
+  const secrets = selectEnvFileSecrets({ PROPR_SPRITES_MAX: "1", WORKER_CONCURRENCY: "1" });
+  assert.deepEqual(secrets, { PROPR_SPRITES_MAX: "1", WORKER_CONCURRENCY: "1" });
+  const env = buildAppEnv(basePlan({ secretNames: Object.keys(secrets) }));
+  assert.equal(env.PROPR_SPRITES_MAX, undefined);
+  assert.equal(env.WORKER_CONCURRENCY, undefined);
 });
 
 test("app env: a plan with MCP serves it at the public origin under a stable instance id", () => {
@@ -107,7 +117,7 @@ test("app env: a plan with MCP serves it at the public origin under a stable ins
   for (const key of ["MCP_ENABLED", "MCP_PUBLIC_ORIGIN", "MCP_INSTANCE_ID", "MCP_ENCRYPTION_KEY"]) assert.equal(FLY_MANAGED_ENV_KEYS.has(key), false, key);
 });
 
-test("idle shutdown is opt-in: on-failure restart, proxy autostop off, autostart on", () => {
+test("idle shutdown uses on-failure restart, proxy autostop off, and autostart on", () => {
   const plan = basePlan({ idleShutdownAfter: "20m" });
   const config = buildMachineConfig(plan);
   assert.equal((config.restart as JsonObject).policy, "on-failure");
@@ -299,12 +309,13 @@ test("a non-default stack SESSION_REDIS_PORT is not uploaded; the session store 
   assert.match((redis.cmd as string[]).join(" "), /--port 6379 /);
 });
 
-test("every setting the app env builder can emit is excluded from uploaded secrets", () => {
+test("deploy-owned app env values are excluded from uploaded secrets", () => {
   const tunnel = { instanceId: "abc", publicUrl: "https://t-abc.propr.dev" };
   for (const agentRuntime of ["sprites", "fly-machines", "docker"] as const) {
     for (const legacyDocker of [false, true]) {
       const plan = basePlan({ agentRuntime, legacyDocker, tunnel, githubAppKey: true, idleShutdownAfter: "15m" });
-      for (const key of Object.keys(buildAppEnv(plan))) {
+      const secretNames = ["PROPR_SPRITES_MAX", "WORKER_CONCURRENCY"];
+      for (const key of Object.keys(buildAppEnv({ ...plan, secretNames }))) {
         assert.ok(FLY_MANAGED_ENV_KEYS.has(key) || key.startsWith("HOST_"), `${key} (${agentRuntime}, legacyDocker=${legacyDocker})`);
       }
     }
