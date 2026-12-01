@@ -2,14 +2,14 @@
   "cliVersion": "1.5.15",
   "models": [
     {
-      "id": "gemini-3.8-flash-high",
-      "displayName": "Gemini 3.8 Flash (High)",
+      "id": "gemini-4-hydrogen-high",
+      "displayName": "Gemini 4 Hydrogen (High)",
       "stream": [
         {
           "event": "init",
           "conversation_id": "fixture-conversation-high",
           "init": {
-            "model": "gemini-3.8-flash-high",
+            "model": "gemini-4-hydrogen-high",
             "cwd": "/tmp",
             "tools": []
           }
@@ -35,14 +35,14 @@
       ]
     },
     {
-      "id": "gemini-3.8-flash-medium",
-      "displayName": "Gemini 3.8 Flash (Medium)",
+      "id": "gemini-4-hydrogen-medium",
+      "displayName": "Gemini 4 Hydrogen (Medium)",
       "stream": [
         {
           "event": "init",
           "conversation_id": "fixture-conversation-medium",
           "init": {
-            "model": "gemini-3.8-flash-medium",
+            "model": "gemini-4-hydrogen-medium",
             "cwd": "/tmp",
             "tools": []
           }
@@ -68,14 +68,14 @@
       ]
     },
     {
-      "id": "gemini-3.8-flash-low",
-      "displayName": "Gemini 3.8 Flash (Low)",
+      "id": "gemini-4-hydrogen-low",
+      "displayName": "Gemini 4 Hydrogen (Low)",
       "stream": [
         {
           "event": "init",
           "conversation_id": "fixture-conversation-low",
           "init": {
-            "model": "gemini-3.8-flash-low",
+            "model": "gemini-4-hydrogen-low",
             "cwd": "/tmp",
             "tools": []
           }
