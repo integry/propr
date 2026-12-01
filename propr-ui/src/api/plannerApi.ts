@@ -74,7 +74,7 @@ export const createDraft = async (repository: string, prompt: string, options?: 
   const response = await apiFetch(`${API_BASE_URL}/api/planner/drafts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ repository, prompt, todoIds: options?.todoIds }),
+    body: JSON.stringify({ repository, prompt, todoIds: options?.todoIds, mode: options?.mode }),
     credentials: 'include'
   });
   await handleApiResponse(response);

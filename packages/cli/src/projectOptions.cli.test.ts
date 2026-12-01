@@ -62,6 +62,7 @@ test("every advertised nested project option remains in the command surface audi
     "config profile set",
     "issue implement",
     "plan create",
+    "plan import",
     "plan list",
     "task import",
     "task inspect",

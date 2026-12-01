@@ -102,15 +102,21 @@ const StudioShell: React.FC<{ currentStage: StudioStage; intro?: React.ReactNode
 );
 
 const GeneratingView: React.FC<{ currentStage: StudioStage; draft: PlannerDraft; onRefetch: () => void }> = ({ currentStage, draft, onRefetch }) => {
-  const { generationTrace, startPolling, stopPolling } = useGenerationPolling({
+  const { generationTrace, generationError, startPolling, stopPolling } = useGenerationPolling({
     draftId: draft.draft_id,
     onComplete: onRefetch,
   });
 
+  const importing = getDraftContextConfig(draft)?.mode === 'import';
   useEffect(() => {
-    startPolling(draft.generation_trace?.runId);
+    if (importing) startPolling(draft.generation_trace?.runId, 'import');
+    else startPolling(draft.generation_trace?.runId);
     return () => stopPolling();
-  }, [draft.generation_trace?.runId, startPolling, stopPolling]);
+  }, [draft.generation_trace?.runId, importing, startPolling, stopPolling]);
+
+  useEffect(() => {
+    if (importing && generationError) onRefetch();
+  }, [generationError, importing, onRefetch]);
 
   // Use the trace from the hook if available, otherwise fall back to draft's trace
   const displayTrace = generationTrace || draft.generation_trace;
@@ -132,7 +138,7 @@ const GeneratingView: React.FC<{ currentStage: StudioStage; draft: PlannerDraft;
                 transition={{ duration: 1.5, repeat: Infinity }}
                 className="w-2 h-2 bg-yellow-500 rounded-full"
               />
-              Generating
+              {importing ? 'Importing' : 'Generating'}
             </span>
           </div>
           <StudioPhaseSwitcher />
@@ -141,7 +147,7 @@ const GeneratingView: React.FC<{ currentStage: StudioStage; draft: PlannerDraft;
         <div className="flex min-h-0 flex-1 flex-col px-4 py-4 md:px-6">
           <GenerationProgress trace={displayTrace} hideCompletedSteps={false} />
           {/* The scan takes minutes; the rest of the canvas shows what it is finding as it goes. */}
-          <GenerationTelemetry trace={displayTrace} preview={getDraftContextConfig(draft)?.lastPreview} className="mt-4 md:min-h-[240px] md:flex-1" />
+          {!importing && <GenerationTelemetry trace={displayTrace} preview={getDraftContextConfig(draft)?.lastPreview} className="mt-4 md:min-h-[240px] md:flex-1" />}
         </div>
       </motion.div>
     </StudioShell>

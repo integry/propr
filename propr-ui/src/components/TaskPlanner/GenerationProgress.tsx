@@ -14,19 +14,22 @@ interface GenerationProgressProps {
 const STEP_LABELS: Record<string, string> = {
   relevance: 'Analyzing Relevance',
   context: 'Gathering Context',
-  llm: 'Generating Plan'
+  llm: 'Generating Plan',
+  import: 'Importing Plan'
 };
 
 const STEP_DESCRIPTIONS: Record<string, string> = {
   relevance: 'Identifying relevant files and analyzing codebase structure...',
   context: 'Compiling source code context from selected files...',
-  llm: 'AI is analyzing the context and generating the implementation plan...'
+  llm: 'AI is analyzing the context and generating the implementation plan...',
+  import: 'Converting the source into plan items…'
 };
 
 const STEP_PENDING_DESCRIPTIONS: Record<string, string> = {
   relevance: 'Will analyze codebase to identify relevant files',
   context: 'Will compile source code from selected files',
-  llm: 'Will analyze context and generate implementation plan'
+  llm: 'Will analyze context and generate implementation plan',
+  import: 'Will convert the source into plan items'
 };
 
 /** Maximum progress percentage to show when execution takes longer than estimated */
@@ -248,7 +251,7 @@ const StepItem: React.FC<{
   }, [step.data?.estimatedDuration, step.data?.startedAt]);
 
   const hasProgressData = cachedProgressData !== null;
-  const showProgressBar = ['relevance', 'context', 'llm'].includes(step.name) &&
+  const showProgressBar = Object.prototype.hasOwnProperty.call(STEP_LABELS, step.name) &&
     (step.status === 'in_progress' || step.status === 'completed') &&
     hasProgressData;
 
@@ -324,7 +327,7 @@ export const GenerationProgress: React.FC<GenerationProgressProps> = ({ trace, o
 
   if (!trace || !trace.steps || trace.steps.length === 0) return null;
 
-  let visibleSteps = trace.steps.filter(step => ['relevance', 'context', 'llm'].includes(step.name));
+  let visibleSteps = trace.steps.filter(step => Object.prototype.hasOwnProperty.call(STEP_LABELS, step.name));
 
   // When hideCompletedSteps is true (used for preview), filter out completed steps
   // This prevents showing a brief "completed" state before the result appears

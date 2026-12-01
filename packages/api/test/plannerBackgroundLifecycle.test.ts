@@ -14,7 +14,7 @@ const {
   runWithPlannerAbortContext,
   shouldTerminateAfterAbortLookupFailure,
 } = await import('../../core/src/claude/docker/dockerExecutor.js');
-const { closeConnection } = await import('@propr/core');
+const { closeConnection, PlanImportInputError } = await import('@propr/core');
 const { persistGenerationCompletion } = await import('../../core/src/services/taskPlanningService.js');
 const { getSafePlannerFailureMessage, runBackgroundGeneration } = await import('../routes/plannerHelpers/utils.js');
 const { createRefineHandler } = await import('../routes/plannerHelpers/handlers/generationHandlers.js');
@@ -202,6 +202,28 @@ describe('planner background abort reconciliation', () => {
     assert.equal(failure.error, 'Plan generation failed. Detailed diagnostics are available in server logs.');
     assert.equal(JSON.stringify(failure).includes(rawError), false);
     assert.equal(JSON.stringify(publishedTrace).includes(rawError), false);
+  });
+
+  test('publishes the actionable no-work-items import failure', async t => {
+    t.mock.method(console, 'error', () => undefined);
+    const draftId = 'import-no-items';
+    const runId = 'import-run';
+    await database('task_drafts').insert({
+      draft_id: draftId, status: 'generating',
+      generation_trace: JSON.stringify({ steps: [{ name: 'import', status: 'in_progress' }], runId }),
+    });
+    const publishDraftUpdate = mock.fn(async () => true);
+    await runBackgroundGeneration({ db: database, draftId, authToken: '', correlationId: runId, runId }, {
+      generate: async () => { throw new PlanImportInputError('no-items'); },
+      getPublisher: () => ({ publishDraftUpdate }) as never,
+    });
+    const draft = await database('task_drafts').where({ draft_id: draftId }).first();
+    assert.equal(draft.status, 'failed');
+    assert.equal(draft.plan_json, null);
+    const trace = JSON.parse(draft.generation_trace);
+    assert.deepEqual(trace.steps, [{ name: 'import', status: 'failed' }]);
+    assert.match(trace.error, /No recognizable work items were found/);
+    assert.equal(publishDraftUpdate.mock.callCount(), 1);
   });
 
   test('classifies expired provider OAuth sessions as an authentication failure', () => {

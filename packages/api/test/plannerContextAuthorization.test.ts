@@ -36,6 +36,8 @@ async function createPlannerDatabase(contextRepositories: string[]): Promise<Kne
     table.text('repository').notNullable();
     table.text('context_config');
     table.text('status');
+    table.text('generation_trace');
+    table.timestamp('updated_at');
   });
   await database('task_drafts').insert({
     draft_id: 'draft-1',
@@ -181,4 +183,39 @@ test('refine denies a saved context repository before background cloning can sta
 
   assert.equal(recorder.record.status, 404);
   assert.deepEqual(verified, ['allowed/primary', 'installation-only/saved-context']);
+});
+
+test('import verifies only the target repository and starts without setting up a worktree', async () => {
+  const database = await createPlannerDatabase(['saved/context']);
+  const verified: string[] = [];
+  let started: { worktreePath?: string; authToken: string } | undefined;
+  try {
+    await database('task_drafts').where({ draft_id: 'draft-1' }).update({
+      status: 'draft',
+      context_config: JSON.stringify({ mode: 'import', contextRepositories: [{ repository: 'saved/context' }] }),
+    });
+    const handler = createGenerateHandler(database, {
+      hasRunningContainer: async () => false,
+      resolveMetadataToken: async () => 'user-grant',
+      verifyRepositoryAccess: async repository => { verified.push(repository); },
+      setupRepository: async () => assert.fail('Import attempted to set up a repository'),
+      runGeneration: async options => { started = options; },
+    });
+    const recorder = responseRecorder();
+    await handler({ user: { id: 'user-1' }, body: {
+      draftId: 'draft-1', baseBranch: 'release', generationModel: 'test:model', contextRepositories: [{ repository: 'ignored/other' }],
+    } } as Request, recorder.response);
+    assert.equal(recorder.record.status, 202);
+    assert.deepEqual(verified, ['allowed/primary']);
+    assert.ok(started);
+    assert.equal(started.worktreePath, undefined);
+    assert.equal(started.authToken, '');
+    const draft = await database('task_drafts').where({ draft_id: 'draft-1' }).first();
+    assert.equal(draft.status, 'generating');
+    assert.deepEqual(JSON.parse(draft.generation_trace).steps, [{ name: 'import', status: 'pending' }]);
+    assert.equal(JSON.parse(draft.context_config).baseBranch, 'release');
+    assert.equal(JSON.parse(draft.context_config).generationModel, 'test:model');
+  } finally {
+    await database.destroy();
+  }
 });

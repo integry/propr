@@ -30,8 +30,8 @@ info:
     identifier: Apache-2.0
   x-route-coverage:
     total: 350
-    documented: 101
-    undocumented: 249
+    documented: 102
+    undocumented: 248
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -6574,23 +6574,38 @@ paths:
       x-undocumented: true
       x-legacy-error: true
     post:
-      operationId: postApiPlannerDrafts
-      summary: POST /api/planner/drafts
-      description: This route is registered but not documented yet.
+      operationId: createPlannerDraft
+      summary: Create a plan draft
+      description: For imports, supply pasted source text in prompt and/or upload text attachments to the draft before starting generation. Set the target branch and generation model when starting generation.
       tags:
         - Planner
       security:
         - sessionCookie: []
         - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlannerDraftRequest"
       responses:
-        "200":
-          description: Success. The response body is not documented yet.
+        "201":
+          description: The draft was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedPlannerDraft"
+        "400":
+          description: The draft input was invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/repositories:
     get:
@@ -11255,6 +11270,58 @@ components:
         - cost_usd
       additionalProperties: false
       description: One group of recorded executions.
+    CreatePlannerDraftRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+          description: Target repository in owner/repo format.
+        prompt:
+          description: Request for generation or pasted source text for an import. Omit for an attachment-only import.
+          type: string
+        mode:
+          description: Defaults to generate. Import converts the source without reading repository code.
+          type: string
+          enum:
+            - generate
+            - import
+        todoIds:
+          description: To-do IDs to link to the draft.
+          type: array
+          items:
+            type: string
+      required:
+        - repository
+      additionalProperties: false
+    CreatedPlannerDraft:
+      type: object
+      properties:
+        draft_id:
+          type: string
+        repository:
+          type: string
+        initial_prompt:
+          type:
+            - string
+            - "null"
+        name:
+          type: string
+        status:
+          type: string
+          const: draft
+        context_config:
+          description: Serialized draft configuration, including mode when specified.
+          type:
+            - string
+            - "null"
+      required:
+        - draft_id
+        - repository
+        - initial_prompt
+        - name
+        - status
+        - context_config
+      additionalProperties: {}
     DemoModeStatus:
       type: object
       properties:

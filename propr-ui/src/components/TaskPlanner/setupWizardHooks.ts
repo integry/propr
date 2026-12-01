@@ -24,12 +24,12 @@ export { useDraftCreation } from './useDraftCreation';
 export { getDraftSetupSnapshot } from './setupWizardPayloads';
 
 export interface Repo { name: string; enabled: boolean; baseBranch?: string; starred?: boolean; iconPath?: string | null; }
-export interface PlannerConfig { prompt: string; baseBranch: string; granularity: Granularity; contextLevel: number; compress: boolean; files: PlannerAttachment[]; contextRepositories: { repository: string; branch?: string }[]; generationModel: string | null; manualFiles: string[]; excludedFiles: string[]; }
+export interface PlannerConfig { mode?: 'generate' | 'import'; prompt: string; baseBranch: string; granularity: Granularity; contextLevel: number; compress: boolean; files: PlannerAttachment[]; contextRepositories: { repository: string; branch?: string }[]; generationModel: string | null; manualFiles: string[]; excludedFiles: string[]; }
 
 export interface PromptPersistedUpdate { draftId: string; initial_prompt: string; name: string; }
 interface RepoInfoState { isLoading: boolean; error: string | null; }
-interface GenerationHandlersParams { draft: PlannerDraft | undefined; config: PlannerConfig; branchError: string | null; flushPrompt?: (draftId: string, prompt: string) => Promise<void>; contextHelpers: { isContextStale: boolean; clearCountdown: () => void; fetchPreview: () => Promise<boolean> }; startPolling: (runId?: string) => void; stopPolling: () => void; onGenerationStarted?: (runId: string, draftId: string, snapshot?: PlannerDraft) => void; setError: React.Dispatch<React.SetStateAction<string | null>>; setGenerationError: (error: string | null) => void; }
-interface GenerateDisabledParams { isNewMode: boolean; isCreating: boolean; selectedRepo: string; promptTrimmed: string; reposLoading: boolean; isGenerating: boolean; branchError: string | null; repoInfoLoading: boolean; repoError: string | null; baseBranch: string; }
+interface GenerationHandlersParams { draft: PlannerDraft | undefined; config: PlannerConfig; branchError: string | null; flushPrompt?: (draftId: string, prompt: string) => Promise<void>; contextHelpers: { isContextStale: boolean; clearCountdown: () => void; fetchPreview: () => Promise<boolean> }; startPolling: (runId?: string, mode?: PlannerConfig['mode']) => void; stopPolling: () => void; onGenerationStarted?: (runId: string, draftId: string, snapshot?: PlannerDraft) => void; setError: React.Dispatch<React.SetStateAction<string | null>>; setGenerationError: (error: string | null) => void; }
+interface GenerateDisabledParams { isNewMode: boolean; isCreating: boolean; selectedRepo: string; promptTrimmed: string; hasAttachments?: boolean; reposLoading: boolean; isGenerating: boolean; branchError: string | null; repoInfoLoading: boolean; repoError: string | null; baseBranch: string; }
 
 type PlannerConfigSetter = React.Dispatch<React.SetStateAction<PlannerConfig>>;
 
@@ -166,13 +166,14 @@ export function usePlannerSettingsPersistence(config: PlannerConfig, draftReposi
   useEffect(() => { const repo = draftRepository || selectedRepo; const baseBranch = draftRepository ? draftBaseBranch : selectedBaseBranch || null; if (repo) savePlannerSettings({ lastRepository: repo, lastBaseBranch: baseBranch || null }); }, [draftBaseBranch, draftRepository, selectedRepo, selectedBaseBranch]);
 }
 
-export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefined, setConfig: PlannerConfigSetter, setError: React.Dispatch<React.SetStateAction<string | null>>) {
+export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefined, setConfig: PlannerConfigSetter, setError: React.Dispatch<React.SetStateAction<string | null>>, importing = false) {
   const [localFiles, setLocalFiles] = useState<File[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const handleUpload = useCallback(async (file: File) => {
     setIsUploading(true);
     setError(null);
     try {
+      if (importing && file.type.startsWith('image/')) throw new Error('Upload a text file to import a plan.');
       const processedFile = await processFileForUpload(file);
       if (isNewMode) setLocalFiles(prev => [...prev, processedFile]);
       else if (draft) {
@@ -184,7 +185,7 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
     } finally {
       setIsUploading(false);
     }
-  }, [isNewMode, draft, setConfig, setError]);
+  }, [isNewMode, draft, setConfig, setError, importing]);
   const handleRemoveFile = useCallback(async (attachmentId: string) => {
     if (!draft) return;
     try {
@@ -196,6 +197,7 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
   }, [draft, setConfig, setError]);
   const handleRemoveLocalFile = useCallback((fileIndex: number) => setLocalFiles(prev => prev.filter((_, index) => index !== fileIndex)), []);
   const handlePaste = useCallback(async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (importing) return;
     const imageItem = Array.from(event.clipboardData?.items || []).find(item => item.type.startsWith('image/'));
     if (!imageItem) return;
     event.preventDefault();
@@ -207,7 +209,7 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
       setError('Failed to process pasted image');
       console.error('Paste error:', err);
     }
-  }, [handleUpload, setError]);
+  }, [handleUpload, setError, importing]);
   return { localFiles, isUploading, handleUpload, handleRemoveFile, handleRemoveLocalFile, handlePaste };
 }
 const savePromptDirectly = async (draftId: string, prompt: string) => { const trimmed = prompt.trim(); await updateDraft(draftId, { initial_prompt: trimmed, name: truncateToSentences(trimmed) }); };
@@ -230,7 +232,7 @@ export function useGenerationHandlers({ draft, config, branchError, flushPrompt 
     try {
       await flushPrompt(draft.draft_id, config.prompt);
       const latestContextHelpers = contextHelpersRef.current;
-      if (latestContextHelpers.isContextStale) {
+      if (config.mode !== 'import' && latestContextHelpers.isContextStale) {
         latestContextHelpers.clearCountdown();
         const previewReady = await latestContextHelpers.fetchPreview();
         if (!previewReady) {
@@ -241,7 +243,8 @@ export function useGenerationHandlers({ draft, config, branchError, flushPrompt 
       const generation = await generatePlan(draft.draft_id, buildGenerationPayload(config));
       if (currentDraftIdRef.current !== draft.draft_id) return;
       onGenerationStarted?.(generation.runId, draft.draft_id, draft);
-      startPolling(generation.runId);
+      if (config.mode === 'import') startPolling(generation.runId, 'import');
+      else startPolling(generation.runId);
     } catch (err) {
       stopPolling();
       setError((err as Error).message || 'Failed to start plan generation');
@@ -262,8 +265,9 @@ export function useGenerationHandlers({ draft, config, branchError, flushPrompt 
   return { isStartingGeneration, handleGenerateForExistingDraft, handleAbortGeneration };
 }
 export function computeIsGenerateDisabled(params: GenerateDisabledParams): boolean {
-  if (params.isNewMode) return params.isCreating || !params.selectedRepo || !params.promptTrimmed || params.reposLoading || params.repoInfoLoading || !!params.repoError || !params.baseBranch;
-  return params.isCreating || params.isGenerating || !!params.branchError || params.repoInfoLoading || !!params.repoError || !params.promptTrimmed || !params.baseBranch;
+  const hasSource = !!params.promptTrimmed || params.hasAttachments;
+  if (params.isNewMode) return params.isCreating || !params.selectedRepo || !hasSource || params.reposLoading || params.repoInfoLoading || !!params.repoError || !params.baseBranch;
+  return params.isCreating || params.isGenerating || !!params.branchError || params.repoInfoLoading || !!params.repoError || !hasSource || !params.baseBranch;
 }
 
 export function computeCanExport(isNewMode: boolean, promptTrimmed: string, baseBranch: string): boolean { return !isNewMode && !!(promptTrimmed && baseBranch); }
@@ -300,8 +304,8 @@ export function useDraftContextConfigSync(
   }, [draft?.draft_id, draftSnapshot, preserveLocalPromptOnInitialDraft, setConfig]);
 }
 
-export function useSetupWizardEffects({ autoResize, prompt, generationError, repoLoadError, autoCreateError, autoCreateWarning, baseBranchPersistenceWarning, addToast, setError }: { autoResize: () => void; prompt: string; generationError: string | null; repoLoadError: string | null; autoCreateError?: string | null; autoCreateWarning?: string | null; baseBranchPersistenceWarning?: string | null; addToast: ({ type, message }: { type: 'error' | 'warning'; message: string }) => void; setError: React.Dispatch<React.SetStateAction<string | null>>; }) {
-  useEffect(() => { autoResize(); }, [prompt, autoResize]);
+export function useSetupWizardEffects({ autoResize, prompt, mode, generationError, repoLoadError, autoCreateError, autoCreateWarning, baseBranchPersistenceWarning, addToast, setError }: { autoResize: () => void; prompt: string; mode?: PlannerConfig['mode']; generationError: string | null; repoLoadError: string | null; autoCreateError?: string | null; autoCreateWarning?: string | null; baseBranchPersistenceWarning?: string | null; addToast: ({ type, message }: { type: 'error' | 'warning'; message: string }) => void; setError: React.Dispatch<React.SetStateAction<string | null>>; }) {
+  useEffect(() => { autoResize(); }, [prompt, mode, autoResize]);
   useEffect(() => { if (generationError) addToast({ type: 'error', message: `Plan generation failed: ${generationError}` }); }, [generationError, addToast]);
   useEffect(() => { if (repoLoadError) setError(repoLoadError); }, [repoLoadError, setError]);
   useEffect(() => { if (autoCreateError) addToast({ type: 'error', message: autoCreateError }); }, [autoCreateError, addToast]);
@@ -313,42 +317,44 @@ export function usePromptPersistence(
   draftId: string | undefined,
   prompt: string,
   initialPrompt: string | undefined,
-  persistOnInitialDraft = false,
+  options: boolean | { persistOnInitialDraft?: boolean; preserveWhitespace?: boolean } = false,
   onPersisted?: (update: PromptPersistedUpdate) => void,
 ) {
-  const trimmedPrompt = prompt.trim();
-  const { debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef } = useDebouncedDraftPersistence((initialPrompt || '').trim(), draftId);
+  const { persistOnInitialDraft = false, preserveWhitespace = false } =
+    typeof options === 'boolean' ? { persistOnInitialDraft: options } : options;
+  const savedPrompt = preserveWhitespace ? prompt : prompt.trim();
+  const { debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef } = useDebouncedDraftPersistence(preserveWhitespace ? initialPrompt || '' : (initialPrompt || '').trim(), draftId);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   // Kept in a ref so an inline callback does not recreate enqueuePromptSave
   const onPersistedRef = useRef(onPersisted);
   onPersistedRef.current = onPersisted;
   const enqueuePromptSave = useCallback((targetDraftId: string, value: string) => {
     const save = saveQueueRef.current.then(async () => {
-      const name = truncateToSentences(value);
+      const name = truncateToSentences(value) || (preserveWhitespace ? 'Imported plan' : '');
       await updateDraft(targetDraftId, { initial_prompt: value, name });
       lastSavedValueRef.current = value;
       onPersistedRef.current?.({ draftId: targetDraftId, initial_prompt: value, name });
     });
     saveQueueRef.current = save.catch(() => undefined);
     return save;
-  }, [lastSavedValueRef]);
+  }, [lastSavedValueRef, preserveWhitespace]);
   const flushPrompt = useCallback((targetDraftId: string, value: string) => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     debounceTimerRef.current = null;
-    return enqueuePromptSave(targetDraftId, value.trim());
-  }, [debounceTimerRef, enqueuePromptSave]);
+    return enqueuePromptSave(targetDraftId, preserveWhitespace ? value : value.trim());
+  }, [debounceTimerRef, enqueuePromptSave, preserveWhitespace]);
   useEffect(() => {
     if (!draftId) return;
     const previousDraftId = previousDraftIdRef.current;
     const draftChanged = previousDraftId !== draftId;
     const shouldPersistInitialDraft = persistOnInitialDraft && previousDraftId === undefined;
     previousDraftIdRef.current = draftId;
-    if ((draftChanged && !shouldPersistInitialDraft) || trimmedPrompt === lastSavedValueRef.current) return;
+    if ((draftChanged && !shouldPersistInitialDraft) || savedPrompt === lastSavedValueRef.current) return;
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     const timeoutId = setTimeout(async () => {
       if (!isMountedRef.current) return;
       try {
-        await enqueuePromptSave(draftId, trimmedPrompt);
+        await enqueuePromptSave(draftId, savedPrompt);
       } catch (err) {
         console.error('Failed to persist prompt:', err);
       }
@@ -358,13 +364,13 @@ export function usePromptPersistence(
       clearTimeout(timeoutId);
       if (debounceTimerRef.current === timeoutId) debounceTimerRef.current = null;
     };
-  }, [draftId, trimmedPrompt, persistOnInitialDraft, enqueuePromptSave, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
+  }, [draftId, savedPrompt, persistOnInitialDraft, enqueuePromptSave, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
   return { flushPrompt };
 }
 export function useDraftSettingsPersistence(draftId: string | undefined, config: PlannerConfig, draft: PlannerDraft | undefined) {
-  const { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles } = config;
+  const { mode, baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles } = config;
   const serverSettings = draft ? getPersistedDraftSettings({ ...config, ...(getDraftConfigSnapshot(draft) ?? {}) }) : null;
-  const serializedSettings = serializePersistedDraftSettings({ baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles });
+  const serializedSettings = serializePersistedDraftSettings(getPersistedDraftSettings(config));
   const { debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef } = useDebouncedDraftPersistence(serverSettings ? serializePersistedDraftSettings(serverSettings) : '', draftId);
   useEffect(() => {
     if (!draftId) return;
@@ -372,7 +378,9 @@ export function useDraftSettingsPersistence(draftId: string | undefined, config:
     previousDraftIdRef.current = draftId;
     if (draftChanged || serializedSettings === lastSavedValueRef.current) return;
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    const settings = { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles };
+    const settings = mode === 'import'
+      ? { mode, baseBranch, generationModel }
+      : { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles };
     const timeoutId = setTimeout(async () => {
       if (!isMountedRef.current) return;
       try {
@@ -387,5 +395,5 @@ export function useDraftSettingsPersistence(draftId: string | undefined, config:
       clearTimeout(timeoutId);
       if (debounceTimerRef.current === timeoutId) debounceTimerRef.current = null;
     };
-  }, [baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles, draftId, serializedSettings, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
+  }, [mode, baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles, draftId, serializedSettings, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
 }

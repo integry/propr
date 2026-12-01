@@ -183,8 +183,11 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { repository, prompt, todoIds } = req.body;
+    const { repository, prompt, todoIds, mode } = req.body;
 
+    if (mode !== undefined && mode !== 'generate' && mode !== 'import') {
+      res.status(400).json({ error: 'Mode must be generate or import' }); return;
+    }
     const repoValidation = validateRepository(repository);
     if (!repoValidation.valid) { res.status(400).json({ error: repoValidation.error }); return; }
     if (prompt !== undefined && typeof prompt !== 'string') { res.status(400).json({ error: 'Prompt must be a string' }); return; }
@@ -194,9 +197,12 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
 
     try {
       const draftId = crypto.randomUUID();
-      const name = prompt || 'Untitled Plan';
+      const name = mode === 'import' ? 'Imported plan' : prompt || 'Untitled Plan';
       await db!('task_drafts')
-        .insert({ draft_id: draftId, user_id: req.user!.id, repository, initial_prompt: prompt, name });
+        .insert({
+          draft_id: draftId, user_id: req.user!.id, repository, initial_prompt: prompt, name,
+          ...(mode !== undefined && { context_config: JSON.stringify({ mode }) }),
+        });
 
       if (Array.isArray(todoIds) && todoIds.length > 0) await linkTodosToDraft(todoIds, draftId, req.user!.id);
 
