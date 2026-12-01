@@ -567,6 +567,17 @@ const createFixture = async (mode, fixedOrigin) => {
     // Socket lifecycle evidence requires the same boolean consumed from the
     // production endpoint; the generic API fixture shape is not compatible.
     if (request.url === '/api/auth/demo-mode') return json(response, 200, { demoMode: false });
+    if (requestUrl.pathname === '/api/instance/mcp/setup') {
+      return json(response, 200, {
+        enabled: false,
+        resource: `${fixedOrigin}/api/mcp`,
+        reachability: 'local-only',
+        managedByConnect: false,
+        connectedAppsUrl: null,
+        moreApps: false,
+        apps: [],
+      });
+    }
     // The live notification badge validates this response on initial and reconnect reads.
     if (requestUrl.pathname === '/api/notifications/unread-count') return json(response, 200, { unreadCount: 0 });
     if (request.url?.startsWith('/api/status')) return json(response, 200, { daemon: 'Running', redis: 'Connected', githubAuth: 'Authenticated', claudeAuth: 'Ready', agents: [], githubEventIntake: 'ProPR Connect', githubEventIntakeStatus: 'Connected' });
