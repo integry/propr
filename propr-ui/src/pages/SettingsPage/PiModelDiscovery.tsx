@@ -15,6 +15,7 @@ interface PiModelDiscoveryProps {
   onResult: (result: PiModelDiscoveryResult | null) => void;
   selector: ModelSelectorProps;
   envVars?: Record<string, string>;
+  savedEnvVars?: Record<string, string>;
 }
 
 const MAX_VISIBLE_MODELS = 200;
@@ -70,7 +71,7 @@ function getDefaultSuggestion(result: PiModelDiscoveryResult | null, selector: M
 }
 
 const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
-  agentId, refreshOnOpen, result, waitingForKeyEvidence, onResult, selector, envVars,
+  agentId, refreshOnOpen, result, waitingForKeyEvidence, onResult, selector, envVars, savedEnvVars,
 }) => {
   const [query, setQuery] = useState('');
   const [request, setRequest] = useState(0);
@@ -92,7 +93,7 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
     return () => { active = false; };
   }, [agentId, refreshOnOpen, request, onResult]);
 
-  const isReady = (id: string) => isPiModelReady(id, envVars, result);
+  const isReady = (id: string) => isPiModelReady(id, envVars, savedEnvVars, result);
   const { groups, matchCount } = getDiscoveryGroups(result, query, selector, isReady, Boolean(result) || waitingForKeyEvidence);
   const suggestion = getDefaultSuggestion(result, selector, isReady);
   const discovered = result?.models ?? [];

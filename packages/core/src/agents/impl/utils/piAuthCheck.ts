@@ -83,8 +83,14 @@ function parseStoredPiAuth(
 /** Preserve the CLI verdict for its provider and use the local store for the rest. */
 export function withStoredPiProviderStatuses(checked: AgentCredentialCheckResult, stored: AgentCredentialCheckResult): AgentCredentialCheckResult {
     if (!stored.providerStatuses || !stored.provider) return checked;
-    if (checked.status === 'not_ready' && checked.reason === 'credentials_not_configured' && stored.status === 'not_ready') return stored;
-    return { ...checked, providerStatuses: { ...stored.providerStatuses, [stored.provider]: checked.status } };
+    if (checked.provider === stored.provider && checked.status === 'not_ready'
+        && checked.reason === 'credentials_not_configured' && stored.status === 'not_ready') {
+        return { ...stored, checkedProvider: checked.checkedProvider };
+    }
+    return {
+        ...checked,
+        providerStatuses: { ...stored.providerStatuses, ...(checked.provider && { [checked.provider]: checked.status }) },
+    };
 }
 
 function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)): { fingerprint: string; result: AgentCredentialCheckResult } {
@@ -235,7 +241,8 @@ export async function runPiAuthCheck(invocation: PiRunInvocation | PiDockerInvoc
         const detail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 500) || 'no output';
         throw new Error(`pi auth check could not run (exit code ${exitCode ?? 'none'}): ${detail}`);
     }
-    return withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, exitCode, provider), stderr);
+    const result = withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, exitCode, provider), stderr);
+    return result.provider === provider ? { ...result, checkedProvider: provider } : result;
 }
 
 /**

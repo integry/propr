@@ -225,7 +225,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
       const fallback = pi ? (discovery || waitingForKeyEvidence
-        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, discovery))
+        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, agent?.envVars, discovery))
         : supportedModels[0])
         : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
       const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
@@ -236,7 +236,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   const handlePiEnvVarChange = (name: string, value: string) => {
-    setFormData(prev => updatePiApiKey(prev, name, value, discovery));
+    setFormData(prev => updatePiApiKey(prev, name, value, agent?.envVars, discovery));
   };
 
   const handleDefaultModelChange = (modelId: string) => {
@@ -406,6 +406,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onResult={setPiDiscovery}
               selector={selector}
               envVars={formData.envVars}
+              savedEnvVars={agent?.envVars}
               showApiKeys={!modelsOnly}
               onEnvVarChange={handlePiEnvVarChange}
               onAddModel={modelId => updateModelSelection(modelId, true)}

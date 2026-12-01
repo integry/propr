@@ -86,6 +86,38 @@ describe('Pi model discovery helpers', () => {
 });
 
 describe('AgentConfigModal Pi model discovery', () => {
+  it('uses the probe for unchanged saved keys and uses edited keys for grouping and default selection', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValue(discovery);
+    const onSave = vi.fn();
+    const agent = {
+      ...keyedAgent,
+      envVars: { ...keyedAgent.envVars, ANTHROPIC_API_KEY: 'test-saved-anthropic' },
+    };
+    render(<AgentConfigModal agent={agent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+
+    const codex = await screen.findByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    const gemini = screen.getByLabelText(/^GEMINI_API_KEY/);
+    const defaultName = 'Set Pi Gemini 4 Argon as default';
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    expect(screen.queryByRole('region', { name: 'Anthropic' })).not.toBeInTheDocument();
+    expect(within(unavailable).getByRole('checkbox', { name: 'Pi Claude Opus 5.5', hidden: true })).not.toBeChecked();
+    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).toBeDisabled();
+
+    fireEvent.click(within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
+    fireEvent.change(gemini, { target: { value: '  test-saved-key  ' } });
+    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(gemini, { target: { value: 'test-draft-key' } });
+    const google = screen.getByRole('region', { name: 'Google Gemini' });
+    expect(within(google).getByRole('radio', { name: defaultName })).toBeChecked();
+    fireEvent.change(gemini, { target: { value: 'test-saved-key' } });
+    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('moves models backed only by a cleared saved key out of the ready list even after refresh', async () => {
     let finishRefresh!: (result: PiModelDiscoveryResult) => void;
     vi.mocked(discoverPiModels).mockResolvedValueOnce(googleDiscovery).mockImplementationOnce(

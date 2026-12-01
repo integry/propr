@@ -467,6 +467,8 @@ export interface AgentCredentialCheckResult {
     /** ready: usable; not_ready: none configured; invalid: present but unusable. */
     status: 'ready' | 'not_ready' | 'invalid';
     provider?: string;
+    /** Provider whose status came from a Pi runtime probe. */
+    checkedProvider?: string;
     /** Provider-reported reason code, e.g. `credentials_not_configured`. */
     reason?: string;
     /** How the provider is authenticated when ready, e.g. `oauth` or `api_key`. */

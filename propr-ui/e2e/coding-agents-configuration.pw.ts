@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { AGENT_DEFAULTS, AGENT_MODELS } from '@propr/shared';
 import type { AgentConfig } from '../src/api/proprTypes';
-import { mockConfiguration, mockPiSetup, mockPiWithSavedGeminiKey, piAstra, piDiscoveryResponse } from './coding-agents-configuration.fixtures';
+import { capture, mockConfiguration, mockPiSetup, mockPiWithSavedGeminiKey, piAstra, piDiscoveryResponse } from './coding-agents-configuration.fixtures';
 
 const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const).map(type => ({
   id: `${type}-config`,
@@ -24,12 +24,6 @@ function agentCard(configuration: Locator, alias: string) {
   return configuration.locator('.coding-agent-card').filter({
     has: configuration.page().getByRole('button', { name: new RegExp(` ${alias} models$`) }),
   });
-}
-
-async function capture(page: Page, target: Locator, filename: string) {
-  if (!process.env.PROPR_CAPTURE_PREVIEWS) return;
-  await page.mouse.move(0, 0);
-  await target.screenshot({ animations: 'disabled', path: `../.propr/previews/${filename}.png` });
 }
 
 const codexLoginResponse = {
@@ -136,6 +130,8 @@ test('Pi shows model readiness after logging in to a provider other than the def
   await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
   await card.getByRole('button', { name: 'Expand pi models' }).click();
   await expect(card.getByRole('button', { name: /Select Pi GPT-6.2 Astra.*Ready/ })).toBeEnabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5/ })).toBeEnabled();
+  await card.getByRole('button', { name: 'Check again' }).click();
   const disclosure = card.getByText('Available after login', { exact: false });
   await expect(disclosure.locator('..')).not.toHaveAttribute('open');
   await capture(page, card, 'pi-card-actions');

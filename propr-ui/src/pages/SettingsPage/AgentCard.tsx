@@ -194,9 +194,9 @@ function showHealthFeedback(agent: AgentConfig, health?: AgentHealthState): heal
   return agent.enabled && (health?.status === 'error' || health?.status === 'preparing');
 }
 
-function getPiProviderStatuses(agent: AgentConfig, health?: AgentHealthState) {
+function getPiHealthCredentials(agent: AgentConfig, health?: AgentHealthState) {
   if (!agent.enabled || agent.type !== 'pi' || health?.status === 'checking') return undefined;
-  return health?.credentials?.providerStatuses;
+  return health?.credentials;
 }
 
 const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
@@ -281,15 +281,19 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
   const currentModels = agent.supportedModels.filter(modelId => !isLegacyModel(agent.type, modelId));
   const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
 
-  const providerStatuses = getPiProviderStatuses(agent, health);
+  const credentials = getPiHealthCredentials(agent, health);
+  const modelCredentialStatus = (modelId: string) => {
+    const provider = credentials && getPiLoginProviders([modelId])[0];
+    if (!provider) return;
+    if (provider === credentials?.checkedProvider) return credentials.status;
+    if (credentials?.providerStatuses?.[provider] === 'ready') return 'ready';
+  };
   const unavailableModels = currentModels.filter(modelId => {
-    const provider = getPiLoginProviders([modelId])[0];
-    const status = provider && providerStatuses?.[provider];
+    const status = modelCredentialStatus(modelId);
     return status === 'not_ready' || status === 'invalid';
   });
   const renderModelRow = (modelId: string) => {
-    const provider = providerStatuses && getPiLoginProviders([modelId])[0];
-    const status = provider ? providerStatuses?.[provider] : undefined;
+    const status = modelCredentialStatus(modelId);
     return (
       <ModelRow
         key={modelId}

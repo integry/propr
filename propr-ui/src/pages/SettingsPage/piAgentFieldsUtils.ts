@@ -117,31 +117,35 @@ function getPiProviderEnvKeys(result: PiModelDiscoveryResult | null | undefined,
 export function isPiModelReady(
   modelId: string | undefined,
   envVars: Record<string, string> | undefined,
+  savedEnvVars: Record<string, string> | undefined,
   discovery?: PiModelDiscoveryResult | null,
 ): boolean {
   const provider = modelId && piModelProvider(modelId);
   if (!provider) return false;
+  const discovered = discovery?.providers.includes(provider) ?? false;
   const savedKeys = getPiProviderEnvKeys(discovery, provider);
-  const hasDraftKey = (name: string) => Boolean(envVars?.[name]?.trim());
-  if (savedKeys?.requireAll) return savedKeys.names.every(hasDraftKey);
+  const hasKey = (name: string) => Boolean(envVars?.[name]?.trim());
+  if (savedKeys?.requireAll) return discovered && savedKeys.names.every(hasKey);
   const keyName = getPiProviderApiKeyEnv(provider);
-  if (keyName && hasDraftKey(keyName)) return true;
-  return Boolean(discovery?.providers.includes(provider)
-    && (!savedKeys || savedKeys.names.some(hasDraftKey)));
+  if (keyName) {
+    const draftKey = envVars?.[keyName]?.trim();
+    if (draftKey && draftKey !== savedEnvVars?.[keyName]?.trim()) return true;
+  }
+  return discovered && (!savedKeys || savedKeys.names.some(hasKey));
 }
 
 const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
 
 function getPiDefaultModelError(
   formData: AgentFormData,
-  savedDefault: string | undefined,
+  agent: AgentConfig | null,
   discovery: PiModelDiscoveryResult | null,
   removedKeys: string[],
 ) {
   const { defaultModel, envVars, supportedModels } = formData;
-  if (!supportedModels.length || isPiModelReady(defaultModel, envVars, discovery)) return;
+  if (!supportedModels.length || isPiModelReady(defaultModel, envVars, agent?.envVars, discovery)) return;
   if (!discovery) return removedKeys.length ? PI_DEFAULT_CREDENTIALS_ERROR : undefined;
-  if (!defaultModel || defaultModel !== savedDefault) return PI_DEFAULT_CREDENTIALS_ERROR;
+  if (!defaultModel || defaultModel !== agent?.defaultModel) return PI_DEFAULT_CREDENTIALS_ERROR;
 
   const provider = piModelProvider(defaultModel);
   if (!provider) return;
@@ -167,7 +171,7 @@ export function getPiDiscoveryFormState(
   const discovery = agentId && result?.agentId === agentId && (result.providerEnvKeys || !removedKeys.length)
     ? result : null;
   const waitingForKeyEvidence = !discovery && removedKeys.length > 0;
-  const defaultModelError = pi ? getPiDefaultModelError(formData, agent?.defaultModel, discovery, removedKeys) : undefined;
+  const defaultModelError = pi ? getPiDefaultModelError(formData, agent, discovery, removedKeys) : undefined;
   const modelErrors = !defaultModelError && errors.supportedModels === PI_DEFAULT_CREDENTIALS_ERROR
     ? { ...errors, supportedModels: '' }
     : errors;
@@ -178,10 +182,11 @@ export function updatePiApiKey(
   formData: AgentFormData,
   name: string,
   value: string,
+  savedEnvVars: Record<string, string> | undefined,
   discovery?: PiModelDiscoveryResult | null,
 ): AgentFormData {
   const envVars = { ...formData.envVars, [name]: value };
   const defaultModel = formData.defaultModel
-    ?? formData.supportedModels.find(id => isPiModelReady(id, envVars, discovery));
+    ?? formData.supportedModels.find(id => isPiModelReady(id, envVars, savedEnvVars, discovery));
   return { ...formData, envVars, defaultModel };
 }

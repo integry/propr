@@ -14,6 +14,8 @@ export interface AgentHealthResult {
   credentials?: {
     status: 'ready' | 'not_ready' | 'invalid';
     provider?: string;
+    /** Provider checked by Pi in the agent runtime. */
+    checkedProvider?: string;
     reason?: string;
     /** Pi credential readiness by provider. */
     providerStatuses?: Record<string, 'ready' | 'not_ready' | 'invalid'>;

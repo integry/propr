@@ -1,4 +1,4 @@
-import { expect, type Page, type Route } from '@playwright/test';
+import { expect, type Locator, type Page, type Route } from '@playwright/test';
 import { AGENT_MODELS } from '@propr/shared';
 import type { AgentConfig } from '../src/api/proprTypes';
 
@@ -81,7 +81,7 @@ export async function mockPiWithSavedGeminiKey(page: Page) {
 export async function mockPiSetup(page: Page, initial?: AgentConfig) {
   let pi = initial;
   let signedIn = false;
-  await mockConfiguration(page, initial ? [initial] : [], (route, { pathname }) => {
+  await mockConfiguration(page, initial ? [initial] : [], (route, { pathname, searchParams }) => {
     if (pathname === '/api/config/agents' && route.request().method() === 'POST') {
       [pi] = route.request().postDataJSON().agents;
       return route.fulfill({ json: { agents: [pi] } });
@@ -114,6 +114,7 @@ export async function mockPiSetup(page: Page, initial?: AgentConfig) {
         error: signedIn ? 'Credentials are available for another Pi provider.' : 'No login is stored for this agent.',
         credentials: {
           status: 'not_ready', provider: 'anthropic',
+          ...(searchParams.get('fresh') === 'true' ? { checkedProvider: 'anthropic' } : {}),
           reason: signedIn ? 'different_provider_configured' : 'credentials_not_configured',
           providerStatuses: { anthropic: 'not_ready', 'openai-codex': signedIn ? 'ready' : 'not_ready', google: 'not_ready', openrouter: 'not_ready' },
         },
@@ -121,4 +122,10 @@ export async function mockPiSetup(page: Page, initial?: AgentConfig) {
     }
   });
   return () => pi;
+}
+
+export async function capture(page: Page, target: Locator, filename: string) {
+  if (!process.env.PROPR_CAPTURE_PREVIEWS) return;
+  await page.mouse.move(0, 0);
+  await target.screenshot({ animations: 'disabled', path: `../.propr/previews/${filename}.png` });
 }
