@@ -1,6 +1,6 @@
 import { Redis } from 'ioredis';
 import type { AnalysisResult } from '../../agents/types.js';
-import { endedAnalysisWithoutSpend, exhaustedRouteProviderCost } from '../syntheticRoutingTypes.js';
+import { analysisAttemptCost, endedAnalysisWithoutSpend, exhaustedRouteProviderCost } from '../syntheticRoutingTypes.js';
 
 // --- Types ---
 
@@ -220,13 +220,17 @@ export function createProviderCostTracker(): ProviderCostTracker {
 
 export async function analyzeWithProviderCost(
   tracker: ProviderCostTracker | undefined,
-  analyze: () => Promise<AnalysisResult>
+  analyze: () => Promise<AnalysisResult>,
+  routed = false
 ): Promise<AnalysisResult> {
   let cost: number | undefined;
   let spent = true;
   try {
     const result = await analyze();
-    cost = result.providerCostUsd;
+    // A direct agent may return its capacity wait as a failed result instead of
+    // throwing it; that reached no provider either. A routing session has already
+    // classified its attempts, so its total (0 when none ran) is taken as reported.
+    ({ spent, providerCostUsd: cost } = routed ? { spent: true, providerCostUsd: result.providerCostUsd } : analysisAttemptCost(result));
     return result;
   } catch (error) {
     // An exhausted route or a capacity wait still reports the spend of the fully

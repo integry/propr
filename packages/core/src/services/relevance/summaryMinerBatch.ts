@@ -415,7 +415,7 @@ async function analyzeBatchWithAgent(options: {
       };
       const analysisResult = await analyzeWithProviderCost(costTracker, () => routingSession
         ? routingSession.analyze(activePrompt, analyzeOptions)
-        : agent.analyze(activePrompt, analyzeOptions));
+        : agent.analyze(activePrompt, analyzeOptions), !!routingSession);
       if (!analysisResult.success) {
         throw new Error(analysisResult.error || 'Summarization agent analysis failed');
       }

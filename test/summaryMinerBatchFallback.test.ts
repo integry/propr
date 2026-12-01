@@ -12,6 +12,7 @@ const {
 } = await import('../packages/core/src/index.js');
 const { processSingleBatch } = await import('../packages/core/src/services/relevance/summaryMinerBatch.js');
 const { processDirectoryBatch } = await import('../packages/core/src/services/relevance/summaryMinerDirectoryBatch.js');
+const { analyzeWithProviderCost, createProviderCostTracker, trackedProviderCost } = await import('../packages/core/src/services/relevance/summaryMinerMetrics.js');
 const { extractKeywordsWithLLM, invalidateSettingsCache } = await import('../packages/core/src/services/relevance/keywordExtractor.js');
 const { scoreSemanticRelevance } = await import('../packages/core/src/services/relevance/semanticScorer.js');
 const { SyntheticRoutingService } = await import('../packages/core/src/services/syntheticRoutingService.js');
@@ -1474,21 +1475,73 @@ describe('summary miner batch fallback', () => {
       }
     }
 
-    test('file batch ignores a capacity wait raised by a direct agent before its first attempt', async () => {
-      let calls = 0;
-      const primary = createAgent('primary', unlistedModel, async () => {
-        if (++calls === 1) throw capacityWait();
-        return { success: true, response: fileSummary, modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.5 };
+    for (const caller of ['file batch', 'directory batch']) {
+      test(`${caller} ignores a capacity wait raised by a direct agent before its first attempt`, async () => {
+        let calls = 0;
+        const primary = createAgent('primary', unlistedModel, async () => {
+          if (++calls === 1) throw capacityWait();
+          return {
+            success: true, response: caller === 'file batch' ? fileSummary : directorySummary,
+            modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.5
+          };
+        });
+        const batchOptions = {
+          fullName: 'integry/propr', agent: primary as never, log: log as never,
+          modelUsed: unlistedModel, primaryAgentAliasSetting: 'primary', branch: 'main'
+        };
+
+        const result = caller === 'file batch'
+          ? await processSingleBatch({ ...batchOptions, batch: [file] })
+          : await processDirectoryBatch({ ...batchOptions, directories: [directory] });
+
+        assert.equal(result.fallbackUsed, false);
+        assert.equal(calls, 2);
+        assert.equal((await latestLog()).cost_usd, 0.5);
       });
 
-      const result = await processSingleBatch({
-        fullName: 'integry/propr', batch: [file], agent: primary as never, log: log as never,
-        modelUsed: unlistedModel, primaryAgentAliasSetting: 'primary', branch: 'main'
-      });
+      // OpenCodeAgent.analyze catches the admission error and returns it as a failed
+      // result. The batch does not retry that message, so the wait ends the batch;
+      // the priced attempt before it must still be logged.
+      test(`${caller} keeps the cost of a priced attempt when a direct agent then returns a capacity wait`, async () => {
+        let calls = 0;
+        const primary = createAgent('primary', unlistedModel, async () => (++calls === 1
+          ? { success: true, response: '', modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.25 }
+          : { success: false, response: '', modelUsed: unlistedModel, executionTimeMs: 1, error: capacityWait().message }));
+        const batchOptions = {
+          fullName: 'integry/propr', agent: primary as never, log: log as never,
+          modelUsed: unlistedModel, primaryAgentAliasSetting: 'primary', branch: 'main'
+        };
 
-      assert.equal(result.success, true);
-      assert.equal(calls, 2);
-      assert.equal((await latestLog()).cost_usd, 0.5);
+        if (caller === 'file batch') await processSingleBatch({ ...batchOptions, batch: [file] });
+        else await processDirectoryBatch({ ...batchOptions, directories: [directory] });
+
+        assert.equal(calls, 2);
+        const llmLog = await latestLog();
+        assert.equal(llmLog.success, 0);
+        assert.equal(llmLog.cost_usd, 0.25);
+      });
+    }
+
+    test('a capacity wait returned by a direct agent does not invalidate the priced retry after it', async () => {
+      const tracker = createProviderCostTracker();
+      await analyzeWithProviderCost(tracker, async () => ({ success: false, response: '', modelUsed: unlistedModel, executionTimeMs: 1, error: capacityWait().message }));
+      assert.equal(trackedProviderCost(tracker), undefined);
+      await analyzeWithProviderCost(tracker, async () => ({ success: true, response: '', modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.5 }));
+      assert.equal(trackedProviderCost(tracker), 0.5);
+    });
+
+    test('a direct failed result that is not a capacity wait still leaves the total unknown', async () => {
+      const tracker = createProviderCostTracker();
+      await analyzeWithProviderCost(tracker, async () => ({ success: false, response: '', modelUsed: unlistedModel, executionTimeMs: 1, error: 'provider returned 500' }));
+      await analyzeWithProviderCost(tracker, async () => ({ success: true, response: '', modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.5 }));
+      assert.equal(trackedProviderCost(tracker), undefined);
+    });
+
+    test('a routed capacity result without a total stays unknown: an unpriced attempt ran before it', async () => {
+      const tracker = createProviderCostTracker();
+      await analyzeWithProviderCost(tracker, async () => ({ success: false, response: '', modelUsed: unlistedModel, executionTimeMs: 1, error: capacityWait().message }), true);
+      await analyzeWithProviderCost(tracker, async () => ({ success: true, response: '', modelUsed: unlistedModel, executionTimeMs: 1, providerCostUsd: 0.5 }), true);
+      assert.equal(trackedProviderCost(tracker), undefined);
     });
 
     test('file batch sums the cost of every retry and the fallback', async () => {
