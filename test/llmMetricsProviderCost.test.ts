@@ -25,6 +25,7 @@ await mock.module('../packages/core/src/config/modelAliases.js', { namedExports:
 // A catalog estimate that no test expects, so a catalog price shows up as a wrong cost.
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { calculateCostWithCachePricing: () => 99 } });
 const { recordLLMMetrics } = await import('../packages/core/src/utils/llmMetrics.js');
+const { parseOpenCodeJsonl } = await import('../packages/core/src/agents/impl/openCodeParsing.js');
 
 const issueRef = { repoOwner: 'o', repoName: 'r', number: 1 };
 // A custom LiteLLM model the pricing catalog does not know.
@@ -45,6 +46,17 @@ test('a provider cost beats the catalog estimate, and a reported zero is kept', 
     pricing = { prompt: 1, completion: 1 };
     await recordLLMMetrics(result({ providerCostUsd: 0 }), issueRef, { taskId: 'task-1', correlationId: 'c2' });
     assert.equal(executionCost(), 0);
+});
+
+test('a zero-cost OpenCode step and an unpriced step use token pricing', async () => {
+    pricing = { prompt: 1, completion: 1 };
+    const parsed = parseOpenCodeJsonl([
+        { type: 'step_finish', part: { id: 'a', cost: 0, tokens: { input: 10, output: 5 } } },
+        { type: 'step_finish', part: { id: 'b', tokens: { input: 20, output: 10 } } },
+    ].map(event => JSON.stringify(event)).join('\n'));
+    assert.deepEqual(parsed.tokenUsage, { input_tokens: 30, output_tokens: 15 });
+    await recordLLMMetrics(result({ providerCostUsd: parsed.cost, tokenUsage: parsed.tokenUsage }), issueRef, { taskId: 'task-1', correlationId: 'opencode-partial' });
+    assert.equal(executionCost(), 99);
 });
 
 test('invalid provider costs fall back to the other cost sources', async () => {
