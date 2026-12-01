@@ -160,16 +160,19 @@ export interface NotificationServiceOptions extends PushSubscriptionPolicyOption
     publishUpdate?: NotificationUpdatePublisher;
 }
 
-export interface SystemFailureTransitionInput {
+interface SystemFailureTransition {
     component: string;
     status: string;
     healthy: boolean;
-    snapshotAt: TimestampInput;
     eventFor: (
         status: string,
         failureStartedAt: ISO8601Timestamp
     ) => CreateNotificationEventInput<'system_failure'>
         | Promise<CreateNotificationEventInput<'system_failure'>>;
+}
+
+export interface SystemFailureTransitionInput extends SystemFailureTransition {
+    snapshotAt: TimestampInput;
 }
 
 /** One active Inbox receipt a server-side cleanup dismissed, and its owner. */
@@ -324,7 +327,7 @@ function validateNotificationInput<T>(parser: () => T): T {
 
 function isContinuingSystemFailure(
     existing: SystemFailureStateRow | undefined,
-    input: SystemFailureTransitionInput
+    input: SystemFailureTransition
 ): existing is SystemFailureStateRow & { failure_started_at: string } {
     return !input.healthy
         && existing?.failure_status === input.status
@@ -622,114 +625,178 @@ export class NotificationService {
         input: SystemFailureTransitionInput,
         recipients: readonly NotificationRecipient[] = []
     ): Promise<SystemFailureTransitionResult> {
-        assertIdentifier(input.component, 'notification system component');
-        assertIdentifier(input.status, 'notification system status');
+        const snapshotAt = normalizeISO8601Timestamp(input.snapshotAt);
+        const normalizedRecipients = normalizeRecipients(recipients);
+        const announcements: NotificationAnnouncement[] = [];
+        const outcome = await this.database.transaction(transaction =>
+            this.reconcileSystemFailureInTransaction(
+                transaction, input, snapshotAt, normalizedRecipients, announcements
+            ));
+        await this.flushAnnouncements(announcements);
+        return outcome;
+    }
+
+    /**
+     * Apply a complete observation of a component group. Its watermark also
+     * covers IDs that have never had a transition row.
+     */
+    async reconcileSystemFailureSnapshot(
+        input: {
+            componentPrefix: string;
+            snapshotAt: TimestampInput;
+            activeComponents: ReadonlySet<string>;
+            transitions: readonly SystemFailureTransition[];
+            retire: (component: string) => SystemFailureTransition;
+        },
+        recipients: readonly NotificationRecipient[] = []
+    ): Promise<void> {
+        const { componentPrefix, activeComponents, transitions, retire } = input;
+        assertIdentifier(componentPrefix, 'notification system component prefix');
         const snapshotAt = normalizeISO8601Timestamp(input.snapshotAt);
         const normalizedRecipients = normalizeRecipients(recipients);
         const announcements: NotificationAnnouncement[] = [];
 
-        const outcome = await this.database.transaction(async transaction => {
-            // Acquire SQLite's write reservation before reading. Concurrent
-            // instances therefore observe transitions in commit order instead
-            // of both reading the same pre-transition snapshot.
-            const inserted = await transaction('notification_system_failure_state')
+        await this.database.transaction(async transaction => {
+            // Reserve the prefix itself for the watermark. This first write
+            // also acquires SQLite's write reservation before any reads.
+            const accepted = await transaction('notification_system_failure_state')
                 .insert({
-                    component: input.component,
-                    failure_status: input.healthy ? null : input.status,
-                    failure_started_at: input.healthy ? null : snapshotAt,
+                    component: componentPrefix,
+                    failure_status: null,
+                    failure_started_at: null,
                     last_snapshot_at: snapshotAt
                 })
                 .onConflict('component')
-                .ignore()
-                .returning('component') as Array<{ component: string }>;
-            const initializing = inserted.length > 0;
-            const existing = await transaction<SystemFailureStateRow>(
-                'notification_system_failure_state'
-            )
-                .where({ component: input.component })
-                .first();
-            if (existing && snapshotAt < existing.last_snapshot_at) {
-                return { accepted: false, event: null, dismissedReceipts: [], created: false };
-            }
-            if (initializing) {
-                return this.reconcileInitialSystemFailureReceipts(
-                    transaction,
-                    input,
-                    snapshotAt,
-                    normalizedRecipients,
-                    announcements
-                );
-            }
+                .merge({ last_snapshot_at: snapshotAt })
+                // Cached observations can be projected again for additional recipients.
+                .where('last_snapshot_at', '<=', snapshotAt)
+                .returning('component');
+            if (accepted.length === 0) return;
 
-            const continuingFailure = isContinuingSystemFailure(existing, input);
-            // Receipts dismissed by this commit, so the caller can tell the
-            // Inboxes that actually hold those cards they disappeared
-            // server-side - whoever their owners are today.
-            let dismissedReceipts: DismissedNotificationReceipt[] = [];
-            const failureStartedAt = input.healthy
-                ? null
-                : continuingFailure ? existing.failure_started_at : snapshotAt;
-            await transaction('notification_system_failure_state')
-                .insert({
-                    component: input.component,
-                    failure_status: input.healthy ? null : input.status,
-                    failure_started_at: failureStartedAt,
-                    last_snapshot_at: snapshotAt
-                })
-                .onConflict('component')
-                .merge({
-                    failure_status: input.healthy ? null : input.status,
-                    failure_started_at: failureStartedAt,
-                    last_snapshot_at: snapshotAt
-                });
-
-            if (!continuingFailure
-                && existing?.failure_status !== null
-                && typeof existing?.failure_status === 'string'
-                && typeof existing.failure_started_at === 'string'
-            ) {
-                const superseded = await input.eventFor(
-                    existing.failure_status,
-                    existing.failure_started_at as ISO8601Timestamp
+            const knownComponents: string[] = await transaction('notification_system_failure_state')
+                .whereRaw('substr(component, 1, length(?)) = ?', [componentPrefix, componentPrefix])
+                .whereNot('component', componentPrefix)
+                .pluck('component');
+            const reconcile = (transition: SystemFailureTransition) =>
+                this.reconcileSystemFailureInTransaction(
+                    transaction, transition, snapshotAt, normalizedRecipients, announcements
                 );
-                dismissedReceipts = await this.dismissReceiptsFor(
-                    () => transaction('notification_events')
-                        .select('event_id')
-                        .where({ deduplication_key: superseded.deduplicationKey }),
-                    transaction,
-                    { into: announcements, repository: null }
-                );
+            for (const transition of transitions) await reconcile(transition);
+            for (const component of knownComponents) {
+                if (!activeComponents.has(component)) await reconcile(retire(component));
             }
-
-            if (input.healthy || failureStartedAt === null) {
-                return { accepted: true, event: null, dismissedReceipts, created: false };
-            }
-            const event = this.prepareNotificationEvent(await input.eventFor(
-                input.status,
-                failureStartedAt as ISO8601Timestamp
-            ));
-            return {
-                accepted: true,
-                event: await this.persistNotificationEvent(
-                    transaction,
-                    event,
-                    normalizedRecipients,
-                    announcements
-                ),
-                dismissedReceipts,
-                // A continuing failure re-persists the card this component
-                // already had; only a replaced one is news.
-                created: !continuingFailure
-            };
         });
         await this.flushAnnouncements(announcements);
-        return outcome;
+    }
+
+    // eslint-disable-next-line max-params -- one transition, its transaction, and its announcement context
+    private async reconcileSystemFailureInTransaction(
+        transaction: Knex.Transaction,
+        input: SystemFailureTransition,
+        snapshotAt: ISO8601Timestamp,
+        normalizedRecipients: NormalizedRecipient[],
+        announcements: NotificationAnnouncement[]
+    ): Promise<SystemFailureTransitionResult> {
+        assertIdentifier(input.component, 'notification system component');
+        assertIdentifier(input.status, 'notification system status');
+        // Acquire SQLite's write reservation before reading. Concurrent
+        // instances therefore observe transitions in commit order instead
+        // of both reading the same pre-transition snapshot.
+        const inserted = await transaction('notification_system_failure_state')
+            .insert({
+                component: input.component,
+                failure_status: input.healthy ? null : input.status,
+                failure_started_at: input.healthy ? null : snapshotAt,
+                last_snapshot_at: snapshotAt
+            })
+            .onConflict('component')
+            .ignore()
+            .returning('component') as Array<{ component: string }>;
+        const initializing = inserted.length > 0;
+        const existing = await transaction<SystemFailureStateRow>(
+            'notification_system_failure_state'
+        )
+            .where({ component: input.component })
+            .first();
+        if (existing && snapshotAt < existing.last_snapshot_at) {
+            return { accepted: false, event: null, dismissedReceipts: [], created: false };
+        }
+        if (initializing) {
+            return this.reconcileInitialSystemFailureReceipts(
+                transaction,
+                input,
+                snapshotAt,
+                normalizedRecipients,
+                announcements
+            );
+        }
+
+        const continuingFailure = isContinuingSystemFailure(existing, input);
+        // Receipts dismissed by this commit, so the caller can tell the
+        // Inboxes that actually hold those cards they disappeared
+        // server-side - whoever their owners are today.
+        let dismissedReceipts: DismissedNotificationReceipt[] = [];
+        const failureStartedAt = input.healthy
+            ? null
+            : continuingFailure ? existing.failure_started_at : snapshotAt;
+        await transaction('notification_system_failure_state')
+            .insert({
+                component: input.component,
+                failure_status: input.healthy ? null : input.status,
+                failure_started_at: failureStartedAt,
+                last_snapshot_at: snapshotAt
+            })
+            .onConflict('component')
+            .merge({
+                failure_status: input.healthy ? null : input.status,
+                failure_started_at: failureStartedAt,
+                last_snapshot_at: snapshotAt
+            });
+
+        if (!continuingFailure
+            && existing?.failure_status !== null
+            && typeof existing?.failure_status === 'string'
+            && typeof existing.failure_started_at === 'string'
+        ) {
+            const superseded = await input.eventFor(
+                existing.failure_status,
+                existing.failure_started_at as ISO8601Timestamp
+            );
+            dismissedReceipts = await this.dismissReceiptsFor(
+                () => transaction('notification_events')
+                    .select('event_id')
+                    .where({ deduplication_key: superseded.deduplicationKey }),
+                transaction,
+                { into: announcements, repository: null }
+            );
+        }
+
+        if (input.healthy || failureStartedAt === null) {
+            return { accepted: true, event: null, dismissedReceipts, created: false };
+        }
+        const event = this.prepareNotificationEvent(await input.eventFor(
+            input.status,
+            failureStartedAt as ISO8601Timestamp
+        ));
+        return {
+            accepted: true,
+            event: await this.persistNotificationEvent(
+                transaction,
+                event,
+                normalizedRecipients,
+                announcements
+            ),
+            dismissedReceipts,
+            // A continuing failure re-persists the card this component
+            // already had; only a replaced one is news.
+            created: !continuingFailure
+        };
     }
 
     // eslint-disable-next-line max-params -- one bootstrap transition, its recipients and the announcements it produces
     private async reconcileInitialSystemFailureReceipts(
         transaction: Knex.Transaction,
-        input: SystemFailureTransitionInput,
+        input: SystemFailureTransition,
         failureStartedAt: ISO8601Timestamp,
         normalizedRecipients: NormalizedRecipient[],
         announcements?: NotificationAnnouncement[]

@@ -16,6 +16,11 @@ import {
 import {
   AgentRegistry,
   SyntheticRoutingService,
+  checkStoredPiCredentials,
+  FLY_MACHINES_AGENT_RUNTIME,
+  SPRITES_AGENT_RUNTIME,
+  effectiveAgentRuntimeName,
+  selectedAgentRuntimeName,
   getIndexingQueue as loadIndexingQueue,
   loadAgents as loadAgentConfigs,
   loadSyntheticAgents as loadSyntheticAgentConfigs,
@@ -28,12 +33,15 @@ import { applyRoutingStatus, parseConnectAccountStatus, type RoutingState } from
 import { getOrCreatePublicInstanceIdentity } from '../publicInstanceIdentity.js';
 import { readSpritePoolStatus } from '../services/spritePoolStatus.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
+import { agentHealthModel } from '../services/agentHealthCheck.js';
+import { readStoredAgentAuth } from '../services/agentCredentialStore.js';
 
 interface StatusRoutesDeps {
   redisClient: RedisClientType;
   agentRegistry?: StatusAgentRegistry;
   loadAgents?: () => Promise<AgentConfig[]>;
   loadSyntheticAgents?: () => Promise<SyntheticAgentConfig[]>;
+  loadDefaultAgentRuntime?: () => Promise<string>;
   getIndexingQueue?: () => Promise<IndexingStatusQueue>;
   agentStatusCacheTtlMs?: number;
   agentStatusCacheMaxAgeMs?: number;
@@ -81,14 +89,25 @@ interface AgentStatus {
 interface AgentStatusSnapshot {
   agents: AgentStatus[];
   claudeAuth: Extract<ServiceStatus, 'connected' | 'disconnected' | 'unknown' | 'not_applicable'>;
+  agentAuth?: AgentAuthStatus[];
+  agentAuthObservedAt?: string;
+  mayUseDocker?: boolean;
 }
+
+type AgentAuthStatus = Pick<AgentStatus, 'id' | 'alias'> & {
+  type: AgentConfig['type'];
+  status: 'ready' | 'not_signed_in' | 'expired' | 'unknown';
+};
 
 interface AgentStatusSnapshotDeps {
   loadAgents: () => Promise<AgentConfig[]>;
   loadSyntheticAgents: () => Promise<SyntheticAgentConfig[]>;
+  loadDefaultAgentRuntime: () => Promise<string>;
   registry: StatusAgentRegistry;
   healthTimeoutMs: number;
   dependencyTimeoutMs: number;
+  observedAt: number;
+  now: () => number;
 }
 
 interface RuntimeStatusSnapshot {
@@ -180,6 +199,7 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     agentRegistry = AgentRegistry.getInstance() as StatusAgentRegistry,
     loadAgents = loadAgentConfigs,
     loadSyntheticAgents: configuredSyntheticLoader,
+    loadDefaultAgentRuntime = () => effectiveAgentRuntimeName(null),
     getIndexingQueue = loadIndexingQueue,
     agentStatusCacheTtlMs = 5000,
     agentStatusCacheMaxAgeMs = 30_000,
@@ -195,14 +215,23 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
   // it explicitly supplies one; production still uses persisted configuration.
   const loadSyntheticAgents = configuredSyntheticLoader
     ?? (deps.loadAgents ? async () => [] : loadSyntheticAgentConfigs);
+  let lastAgentObservation = -Infinity;
   const agentStatusCache = createBoundedFreshCache({
-    load: () => getAgentStatusSnapshot({
-      loadAgents,
-      loadSyntheticAgents,
-      registry: agentRegistry,
-      healthTimeoutMs: agentHealthTimeoutMs,
-      dependencyTimeoutMs: statusDependencyTimeoutMs,
-    }),
+    load: () => {
+      // Capture before the config read. An invalidation can start a newer
+      // observation while an older probe is still pending, even in the same ms.
+      lastAgentObservation = Math.max(now(), lastAgentObservation + 1);
+      return getAgentStatusSnapshot({
+        loadAgents,
+        loadSyntheticAgents,
+        loadDefaultAgentRuntime,
+        registry: agentRegistry,
+        healthTimeoutMs: agentHealthTimeoutMs,
+        dependencyTimeoutMs: statusDependencyTimeoutMs,
+        observedAt: lastAgentObservation,
+        now,
+      });
+    },
     now,
     freshForMs: agentStatusCacheTtlMs,
     maxAgeMs: agentStatusCacheMaxAgeMs,
@@ -349,12 +378,16 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     ]);
     status.agents = agentSnapshot.agents;
     status.claudeAuth = agentSnapshot.claudeAuth;
+    if (agentSnapshot.agentAuth) {
+      status.agentAuth = agentSnapshot.agentAuth;
+      status.agentAuthObservedAt = agentSnapshot.agentAuthObservedAt;
+    }
     status.indexing = indexing;
     // The operational warning below belongs to this snapshot only; never mutate
     // the cached summarization warning array.
     const warnings = [...cachedWarnings];
     const agentRuntime = agentRegistry.getOperationalStatus?.();
-    if (agentRuntime) {
+    if (agentRuntime && agentSnapshot.mayUseDocker) {
       status.agentRuntime = agentRuntime;
       const image = agentRuntime.unifiedAgentImage;
       if (image.status === 'unavailable') {
@@ -592,9 +625,12 @@ function formatCooldownUntil(until: string): string {
 async function getAgentStatusSnapshot({
   loadAgents,
   loadSyntheticAgents,
+  loadDefaultAgentRuntime,
   registry,
   healthTimeoutMs,
   dependencyTimeoutMs,
+  observedAt,
+  now,
 }: AgentStatusSnapshotDeps): Promise<AgentStatusSnapshot> {
   // These are independent persisted documents. Loading them together avoids
   // adding two database/contention waits to the critical path.
@@ -644,49 +680,61 @@ async function getAgentStatusSnapshot({
   // agent that the registry actually created, and only when its legacy
   // environment configuration is explicit. This avoids reviving the old
   // fabricated disconnected default for genuinely unconfigured instances.
-  const legacyClaudeAgent = configuredAgents.length === 0 && hasExplicitLegacyClaudeConfiguration()
+  const legacyClaudeAgent = configuredAgents.length === 0 && process.env.CLAUDE_CONFIG_PATH?.trim()
     ? registeredById.get('default-claude-agent')
     : undefined;
   const enabledLegacyClaudeAgent = legacyClaudeAgent?.config.enabled && legacyClaudeAgent.config.type === 'claude'
     ? legacyClaudeAgent
     : undefined;
+  const enabledConfigs = configuredAgents.filter(agent => agent.enabled);
+  if (enabledLegacyClaudeAgent) enabledConfigs.push(enabledLegacyClaudeAgent.config);
+  const defaultRuntime = enabledConfigs.some(config => !config.runtime?.trim())
+    ? await withTimeout(loadDefaultAgentRuntime(), dependencyTimeoutMs, undefined)
+    : undefined;
+  const runtimeFor = (config: AgentConfig): 'docker' | 'remote' | 'unresolved' => {
+    const runtime = config.runtime?.trim() ? selectedAgentRuntimeName(config) : defaultRuntime;
+    if (runtime === undefined) return 'unresolved';
+    return runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME ? 'remote' : 'docker';
+  };
+  const authById = new Map(enabledConfigs.map(config => [
+    config.id, buildAgentAuthStatus(config, healthTimeoutMs, now()),
+  ]));
+  const statusFor = async (config: AgentConfig, probeAgent?: Agent): Promise<AgentStatus> => {
+    const runtime = runtimeFor(config);
+    if (runtime === 'unresolved') return buildDisconnectedAgentStatus(config);
+    if (runtime === 'remote') {
+      const auth = await authById.get(config.id);
+      return { id: config.id, type: config.type, alias: config.alias,
+        status: auth?.status === 'ready' ? 'connected' : 'disconnected' };
+    }
+    return probeAgent
+      ? buildRegisteredAgentStatus(probeAgent, healthTimeoutMs, config)
+      : buildDisconnectedAgentStatus(config);
+  };
 
   // Build the same read-only fallback runtimes used by direct status probes once,
   // then make them available to synthetic routing as well. The API intentionally
   // does not initialize its execution registry from this diagnostic endpoint, so
   // requiring a registered synthetic facade here would make every configured pool
   // look degraded until another API route happened to initialize the registry.
-  const directProbeAgents = new Map<string, Agent>();
-  for (const config of configuredAgents.filter(agent => agent.enabled)) {
-    const registeredAgent = registeredById.get(config.id) ?? registeredByAlias.get(config.alias);
-    if (registeredAgent) {
-      if (registeredAgentMatchesConfig(registeredAgent, config)) {
-        directProbeAgents.set(config.alias, registeredAgent);
-      }
-      continue;
-    }
-    try {
-      directProbeAgents.set(config.alias, registry.createAgentFromConfig(config));
-    } catch (error) {
-      console.error('Error creating configured agent status probe:', error);
-    }
-  }
+  const directProbeAgents = buildDirectStatusProbes(
+    enabledConfigs.filter(config => {
+      const runtime = runtimeFor(config);
+      return runtime === 'docker' || (runtime === 'remote' && syntheticAgents.length > 0);
+    }),
+    config => registeredById.get(config.id) ?? registeredByAlias.get(config.alias),
+    registry,
+  );
 
-  const directStatusesPromise = Promise.all(configuredAgents
-    .filter(agent => agent.enabled)
-    .map(config => {
-      const probeAgent = directProbeAgents.get(config.alias);
-      // A persisted change can reach this process before its live registry
-      // refresh. Never attribute the old registered runtime to the new config.
-      return probeAgent
-        ? buildRegisteredAgentStatus(probeAgent, healthTimeoutMs, config)
-        : Promise.resolve(buildDisconnectedAgentStatus(config));
-    }));
+  const directStatusesPromise = Promise.all(enabledConfigs.map(config =>
+    statusFor(config, directProbeAgents.get(config.alias))));
 
   const syntheticFallbackRouting = new SyntheticRoutingService({
     loadSyntheticConfigs: async () => syntheticAgents,
     getDirectAgent: alias => directProbeAgents.get(alias),
   });
+  const allAgentsUseDocker = enabledConfigs.length > 0
+    && enabledConfigs.every(config => runtimeFor(config) === 'docker');
 
   const syntheticStatusesPromise = Promise.all(syntheticAgents
     .filter(pool => pool.enabled)
@@ -694,13 +742,13 @@ async function getAgentStatusSnapshot({
       const registered = registeredById.get(pool.id) ?? registeredByAlias.get(pool.alias);
       let healthy = false;
       try {
-        const healthCheck = registered
+        const healthCheck = registered && allAgentsUseDocker
           ? registered.healthCheck()
           : syntheticFallbackRouting.healthCheck(syntheticFallbackRouting.begin({
             requestedAgentAlias: pool.alias,
             requestedModel: pool.defaultModel,
             requiredTokens: 0,
-          }));
+          }), async agent => (await statusFor(agent.config, agent)).status === 'connected');
         healthy = await withTimeout(healthCheck, healthTimeoutMs, false);
       } catch {
         healthy = false;
@@ -713,35 +761,60 @@ async function getAgentStatusSnapshot({
       };
     }));
 
-  const legacyClaudeStatusesPromise = enabledLegacyClaudeAgent
-    ? buildRegisteredAgentStatus(enabledLegacyClaudeAgent, healthTimeoutMs).then(status => [status])
-    : Promise.resolve([] as AgentStatus[]);
-  // Direct, legacy, and synthetic checks do not depend on each other. Keeping
-  // them in one stage makes the route latency the slowest bounded probe rather
-  // than the sum of up to three probe groups.
-  const [directStatuses, legacyClaudeStatuses, syntheticStatuses] = await timeApiStage(
+  // Keep the checks in one stage so route latency is bounded by the slowest probe.
+  const [directStatuses, syntheticStatuses, agentAuth] = await timeApiStage(
     'status.health-probes',
     () => Promise.all([
       directStatusesPromise,
-      legacyClaudeStatusesPromise,
       syntheticStatusesPromise,
+      Promise.all(authById.values()),
     ]),
   );
-  const agents = [...directStatuses, ...legacyClaudeStatuses, ...syntheticStatuses];
-  const claudeApplicable = configuredAgents.some(agent => agent.enabled && agent.type === 'claude')
-    || enabledLegacyClaudeAgent !== undefined;
+  const claude = agentAuth.filter(agent => agent.type === 'claude');
   return {
-    agents,
-    claudeAuth: !claudeApplicable
+    agents: [...directStatuses, ...syntheticStatuses],
+    agentAuth,
+    agentAuthObservedAt: new Date(observedAt).toISOString(),
+    mayUseDocker: enabledConfigs.some(config => runtimeFor(config) !== 'remote'),
+    claudeAuth: claude.length === 0
       ? 'not_applicable'
-      : agents.some(agent => agent.type === 'claude' && agent.status === 'connected')
+      : claude.some(agent => agent.status === 'ready')
         ? 'connected'
-        : 'disconnected',
+        : claude.some(agent => agent.status === 'unknown') ? 'unknown' : 'disconnected',
   };
 }
 
-function hasExplicitLegacyClaudeConfiguration(): boolean {
-  return Boolean(process.env.AGENT_DOCKER_IMAGE?.trim() || process.env.CLAUDE_CONFIG_PATH?.trim());
+function buildDirectStatusProbes(
+  configs: AgentConfig[],
+  getRegisteredAgent: (config: AgentConfig) => Agent | undefined,
+  registry: StatusAgentRegistry,
+): Map<string, Agent> {
+  const probes = new Map<string, Agent>();
+  for (const config of configs) {
+    const registeredAgent = getRegisteredAgent(config);
+    if (registeredAgent && !registeredAgentMatchesConfig(registeredAgent, config)) continue;
+    try {
+      probes.set(config.alias, registeredAgent ?? registry.createAgentFromConfig(config));
+    } catch (error) {
+      console.error('Error creating configured agent status probe:', error);
+    }
+  }
+  return probes;
+}
+
+async function buildAgentAuthStatus(config: AgentConfig, timeoutMs: number, now: number): Promise<AgentAuthStatus> {
+  const { id, type, alias } = config;
+  try {
+    if (type === 'pi') {
+      const model = agentHealthModel(config);
+      const credentials = model && checkStoredPiCredentials(config, model);
+      return { id, type, alias, status: credentials && credentials.status === 'ready' ? 'ready' : 'not_signed_in' };
+    }
+    const status = await withTimeout(readStoredAgentAuth(config, {}, now).then(auth => auth.status), timeoutMs, 'unknown');
+    return { id, type, alias, status };
+  } catch {
+    return { id, type, alias, status: 'unknown' };
+  }
 }
 
 function registeredAgentMatchesConfig(agent: Agent, config: AgentConfig): boolean {
@@ -754,6 +827,7 @@ function registeredAgentMatchesConfig(agent: Agent, config: AgentConfig): boolea
     value.alias,
     value.enabled,
     value.configPath,
+    value.runtime,
     value.supportedModels,
     value.defaultModel,
     value.envVars,
