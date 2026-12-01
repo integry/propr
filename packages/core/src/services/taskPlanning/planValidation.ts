@@ -105,7 +105,8 @@ function findJsonArrayEnd(text: string, start: number): number | null {
  * prints a JSON report and exits 0 only when the plan is valid. With
  * `--tasks <dir>` it first assembles `<dir>/*.json`, one task object per file
  * in file-name order, into plan.json, so a plan too large for one message can
- * be written task by task. With an
+ * be written task by task. With `--import`, body and implementation can be
+ * empty strings when the source has no details. With an
  * original present it also proves that the plan keeps the original's content:
  * every task and field matches its original occurrence, in task order. An
  * ambiguous original fails closed rather than authorizing content loss.
@@ -122,6 +123,9 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const tasksFlag = args.indexOf('--tasks');
 const tasksDir = tasksFlag === -1 ? null : (args.splice(tasksFlag, 2)[1] || 'tasks');
+const importFlag = args.indexOf('--import');
+const importing = importFlag !== -1;
+if (importing) args.splice(importFlag, 1);
 const documentFlag = args.indexOf('--document');
 const documentMode = documentFlag !== -1;
 if (documentMode) args.splice(documentFlag, 1);
@@ -171,7 +175,8 @@ if (plan !== undefined && documentMode) {
       return;
     }
     for (const field of REQUIRED) {
-      if (typeof task[field] !== 'string' || !task[field].trim()) {
+      const needsText = !importing || field === 'title';
+      if (typeof task[field] !== 'string' || (needsText && !task[field].trim())) {
         errors.push(label(index) + ' has no non-empty "' + field + '" string');
       }
     }
@@ -408,7 +413,7 @@ export async function unreadableDocumentOriginal(original: string, options: { sa
  * Assembles and validates task files (name → content, one task object each)
  * with ProPR's own validator. Returns the assembled plan text when valid.
  */
-export async function validatePlanTaskFiles(taskFiles: Record<string, string>): Promise<PlanValidationReport & { planText: string | null }> {
+export async function validatePlanTaskFiles(taskFiles: Record<string, string>, options: { importing?: boolean } = {}): Promise<PlanValidationReport & { planText: string | null }> {
   const directory = await mkdtemp(path.join(tmpdir(), 'propr-plan-validate-'));
   try {
     await mkdir(path.join(directory, PLAN_TASKS_DIR));
@@ -416,7 +421,7 @@ export async function validatePlanTaskFiles(taskFiles: Record<string, string>): 
       if (path.basename(name) !== name || !name.endsWith('.json')) throw new Error(`Invalid task file name: ${name}`);
       await writeFile(path.join(directory, PLAN_TASKS_DIR, name), content);
     }
-    const report = await runOwnValidator(directory, ['--tasks', PLAN_TASKS_DIR, PLAN_FILE]);
+    const report = await runOwnValidator(directory, [...(options.importing ? ['--import'] : []), '--tasks', PLAN_TASKS_DIR, PLAN_FILE]);
     const planText = report.valid ? await readFile(path.join(directory, PLAN_FILE), 'utf8') : null;
     return { ...report, planText };
   } finally {

@@ -136,6 +136,7 @@ export interface PlanGenerationOptions {
 }
 
 export interface CreateDraftOptions {
+  mode?: DraftContextConfig['mode'];
   todoIds?: string[];
 }
 
@@ -160,6 +161,7 @@ export interface ChatMessage {
 }
 
 export interface DraftContextConfig {
+  mode?: 'generate' | 'import';
   baseBranch?: string;
   granularity?: Granularity;
   contextLevel?: number;

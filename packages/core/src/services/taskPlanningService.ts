@@ -3,25 +3,26 @@
  * This maintains backwards compatibility with existing imports.
  */
 
-import { duplicatePlanItemIdErrors, preparePlanItemsFromModel } from '@propr/shared';
+import { assignPlanItemIds, duplicatePlanItemIdErrors, preparePlanItemsFromModel, validatePlanItemGraph } from '@propr/shared';
 import { db } from '../db/connection.js';
 import { loadFileSummaries } from './relevance/contextBuilder.js';
 import logger from '../utils/logger.js';
 import { PathValidationService } from './pathValidationService.js';
 import type { Knex } from 'knex';
 import {
-  updateTraceForRun, parseGenerationTrace, buildDraftUpdateTraceSnapshot, findFilesForPlan, parseContextConfig, checkoutBaseBranch, truncateToSentences, PlanningFailedError
+  updateTraceForRun, parseGenerationTrace, buildDraftUpdateTraceSnapshot, findFilesForPlan, getModelHardLimit, parseContextConfig, checkoutBaseBranch, truncateToSentences, PlanningFailedError
 } from './planning/index.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { loadSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
+import { buildPlanImportSource } from './taskPlanning/planImport.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 
 // Re-export everything from the taskPlanning module
 export * from './taskPlanning/index.js';
 
 // Re-export from planning module
-export { BranchNotFoundError, PlanningFailedError, buildFullContext } from './planning/index.js';
+export { BranchNotFoundError, PlanningFailedError, PlanImportInputError, buildFullContext } from './planning/index.js';
 export type { SmartFileSelection, PreviewStats, PreviewResult, GenerateContextPreviewOptions } from './planning/index.js';
 export { generateContextPreview } from './planning/index.js';
 export { checkoutBranch } from './planning/index.js';
@@ -31,7 +32,7 @@ export type { Granularity, TaskDraftConfig, ContextRepository } from './planning
 import {
   parseAttachments, loadImageAttachmentsAsBase64, parseDraftContextConfig,
   calculateTokenBudgets, generateContextWithRetry, callLLMForPlan, buildInitialChatHistory,
-  type GeneratePlanOptions, type Plan, type TaskDraft
+  type GeneratePlanOptions, type GranularityEnforcementMetadata, type Plan, type TaskDraft
 } from './taskPlanning/index.js';
 
 const MAX_ATTACHMENT_PERCENT = 0.25;
@@ -81,44 +82,143 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
 
   if (!db) throw new Error('Database not available');
 
-  // Load planner models from settings (used as defaults)
-  const settings = await loadSettings();
-  const requestedContextModel = await resolveConfiguredModel(settings.planner_context_model);
-  const requestedDefaultGenerationModel = await resolveConfiguredModel(settings.planner_generation_model);
-  // JSON repair is deliberately handled by the configured default coding model,
-  // independently of whichever model was selected to generate the plan.
-  const requestedRepairModel = await resolveConfiguredModel();
-  const registry = AgentRegistry.getInstance();
-  await registry.ensureInitialized();
-  correlatedLogger.info({
-    draftId,
-    contextModel: requestedContextModel,
-    defaultGenerationModel: requestedDefaultGenerationModel,
-    jsonRepairModel: requestedRepairModel,
-  }, 'Starting plan generation');
-
   const draft = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first();
   if (!draft) throw new Error(`Draft not found: ${draftId}`);
-  if (!draft.initial_prompt) throw new Error('Draft has no initial prompt');
 
-  // Parse context_config - generationModel from draft config takes priority over global setting
   const parsedContextConfig = parseDraftContextConfig(draft.context_config, draftId, correlatedLogger);
-  const requestedGenerationModel = configModelFromDraft(parsedContextConfig) || requestedDefaultGenerationModel;
+  const importing = parsedContextConfig?.mode === 'import';
+  const importedSource = importing
+    ? await buildPlanImportSource(draft.initial_prompt, parseAttachments(draft.attachments))
+    : undefined;
+
+  const settings = await loadSettings();
+  const requestedGenerationModel = configModelFromDraft(parsedContextConfig) || await resolveConfiguredModel(settings.planner_generation_model);
+  const registry = AgentRegistry.getInstance();
+  await registry.ensureInitialized();
   const generationRoute = registry.beginRoutingSession(parseRoutingModel(requestedGenerationModel));
   const generationSelection = await generationRoute.select();
   const generationModel = `${generationSelection.physicalAgentAlias}:${generationSelection.physicalModel}`;
-  // Keep this route lazy: selecting it is only necessary when generated JSON
-  // is malformed, and must not consume routing capacity for successful plans.
-  const repairRoute = registry.beginRoutingSession(parseRoutingModel(requestedRepairModel));
+  const llmOptions = {
+    draftId, runId, githubToken, repository: draft.repository,
+    correlationId, model: generationModel, routingSession: generationRoute,
+  };
+
+  let fullContext: string | null = null;
+  let validatedPlan: Plan;
+  let enforcementMetadata: GranularityEnforcementMetadata | undefined;
+  if (importedSource) {
+    const { plan } = await callLLMForPlan({
+      ...llmOptions, mode: 'import', fullContext: importedSource.text, tokenLimit: getModelHardLimit(generationModel),
+    });
+    validatedPlan = validateImportedPlan(plan);
+  } else {
+    if (!worktreePath) throw new Error('Repository workspace is required for plan generation');
+    const config = parseContextConfig(parsedContextConfig && { ...parsedContextConfig, generationModel }, generationModel);
+    fullContext = await generateRepositoryContext({
+      draft, draftId, runId, worktreePath, githubToken, correlationId, generationModel,
+      config, rawContextLevel: parsedContextConfig?.contextLevel, correlatedLogger, registry,
+      contextModelSetting: settings.planner_context_model,
+    });
+    // The coding model handles JSON repair independently of the generation model.
+    // Keep routing lazy so successful plans consume no repair capacity.
+    const repairModel = await resolveConfiguredModel();
+    const repairRoute = registry.beginRoutingSession(parseRoutingModel(repairModel));
+    const result = await callLLMForPlan({
+      ...llmOptions, mode: 'generate', fullContext, worktreePath, tokenLimit: config.tokenLimit,
+      granularity: config.granularity, repairModel, repairRoutingSession: repairRoute,
+    });
+    enforcementMetadata = result.enforcementMetadata;
+    // Duplicate ids are ambiguous because either copy could own the dependents.
+    const duplicateIds = duplicatePlanItemIdErrors(result.plan);
+    if (duplicateIds.length) throw new PlanningFailedError(`The generated plan has duplicate task ids, so nothing was saved. ${duplicateIds[0].message} Regenerate the plan.`);
+    validatedPlan = preparePlanItemsFromModel(await PathValidationService.validateAndRepair(worktreePath, result.plan, { correlationId }));
+  }
+  correlatedLogger.info({ taskCount: validatedPlan.length }, 'Plan generated successfully');
+
+  // Add trace step for granularity enforcement if tasks were merged
+  if (enforcementMetadata?.enforced) {
+    await updateGenerationTrace(draftId, 'granularity_enforcement', 'completed', {
+      runId,
+      data: {
+        originalTaskCount: enforcementMetadata.originalTaskCount, finalTaskCount: enforcementMetadata.finalTaskCount,
+        granularity: enforcementMetadata.granularity, message: enforcementMetadata.message
+      }
+    });
+    correlatedLogger.info({ originalTaskCount: enforcementMetadata.originalTaskCount, finalTaskCount: enforcementMetadata.finalTaskCount }, 'Granularity enforcement applied - added trace step');
+  }
+
+  const finalTrace = await updateGenerationTrace(draftId, importing ? 'import' : 'llm', 'completed', { runId });
+
+  // Persist the virtual request, never the implementation detail selected for this call.
+  const updatedContextConfig = { ...parsedContextConfig, generationModel: requestedGenerationModel, granularityEnforcement: enforcementMetadata };
+
+  // Build initial chat history with user prompt summary and assistant confirmation
+  const planTitle = importedSource?.title ?? truncateToSentences(draft.initial_prompt);
+  const chatHistory = buildInitialChatHistory(importedSource ? planTitle : draft.initial_prompt, validatedPlan.length);
+  correlatedLogger.info({ taskCount: validatedPlan.length, messageCount: chatHistory.length }, 'Built initial chat history for refinement');
+
+  // Serialize chat history with error handling
+  let chatHistoryJson: string;
+  try {
+    chatHistoryJson = JSON.stringify(chatHistory);
+  } catch (error) {
+    correlatedLogger.warn({ error: (error as Error).message }, 'Failed to serialize chat history, using empty array');
+    chatHistoryJson = '[]';
+  }
+
+  const completed = await persistGenerationCompletion({
+    database: db,
+    draftId,
+    runId,
+    expectedTrace: JSON.stringify(finalTrace),
+    updates: {
+      plan_json: JSON.stringify(validatedPlan), context_config: JSON.stringify(updatedContextConfig),
+      generated_context: fullContext, chat_history: chatHistoryJson, status: 'review',
+      name: planTitle, updated_at: db.fn.now()
+    }
+  });
+  if (!completed) {
+    throw new Error(`Planner generation run ${runId} is no longer active`);
+  }
+
+  // Emit final completion event so the UI can transition without polling
+  const eventPublisher = getEventPublisher();
+  const published = await eventPublisher.publishDraftUpdate({
+    draftId,
+    runId,
+    step: 'complete',
+    status: 'completed',
+    draftStatus: 'review',
+    generationTrace: buildDraftUpdateTraceSnapshot(finalTrace)
+  });
+  if (!published) {
+    correlatedLogger.warn('Failed to publish completion event — client will resync via safety-net poll');
+  }
+
+  return validatedPlan;
+}
+
+async function generateRepositoryContext(options: GeneratePlanOptions & {
+  worktreePath: string;
+  draft: TaskDraft;
+  config: ReturnType<typeof parseContextConfig>;
+  generationModel: string;
+  rawContextLevel: TaskDraft['context_config']['contextLevel'];
+  correlatedLogger: Pick<typeof logger, 'info' | 'warn' | 'error' | 'debug'>;
+  registry: AgentRegistry;
+  contextModelSetting?: string;
+}): Promise<string> {
+  const {
+    draft, draftId, runId, worktreePath, githubToken, correlationId, config, rawContextLevel,
+    generationModel, correlatedLogger, registry, contextModelSetting,
+  } = options;
+  if (!draft.initial_prompt) throw new Error('Draft has no initial prompt');
+  const requestedContextModel = await resolveConfiguredModel(contextModelSetting);
   const contextRoute = registry.beginRoutingSession(parseRoutingModel(requestedContextModel));
   const contextSelection = await contextRoute.select();
   const contextModel = `${contextSelection.physicalAgentAlias}:${contextSelection.physicalModel}`;
-  const config = parseContextConfig(
-    { ...parsedContextConfig, generationModel } as NonNullable<Parameters<typeof parseContextConfig>[0]>,
-    generationModel,
-  );
   // Use the effective generation model: draft config > global setting
-  correlatedLogger.info({ draftId, granularity: config.granularity, contextLevel: config.contextLevel, tokenLimit: config.tokenLimit, rawContextLevel: parsedContextConfig?.contextLevel, generationModel, draftGenerationModel: config.generationModel }, 'Parsed context config for plan generation');
+  correlatedLogger.info({ draftId, granularity: config.granularity, contextLevel: config.contextLevel, tokenLimit: config.tokenLimit, rawContextLevel, generationModel, draftGenerationModel: config.generationModel }, 'Parsed context config for plan generation');
 
   // Parse and load attachments after context config so images can be sized for the selected token budget.
   const attachments = parseAttachments(draft.attachments);
@@ -173,79 +273,14 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
     data: { includedFiles: contextResult.includedFiles, tokenCount: contextResult.totalTokens }
   });
 
-  const { plan, enforcementMetadata } = await callLLMForPlan({
-    draftId, runId, fullContext: fullContext!, worktreePath, githubToken, repository: draft.repository,
-    correlationId, tokenLimit: config.tokenLimit, model: generationModel, repairModel: requestedRepairModel,
-    granularity: config.granularity, routingSession: generationRoute, repairRoutingSession: repairRoute,
-  });
+  return fullContext;
+}
 
-  correlatedLogger.info({ taskCount: plan.length }, 'Validating and repairing file paths');
-  // Repeated ids are ambiguous (either copy could own the dependents), so they fail generation instead of being repaired.
-  const duplicateIds = duplicatePlanItemIdErrors(plan);
-  if (duplicateIds.length) throw new PlanningFailedError(`The generated plan has duplicate task ids, so nothing was saved. ${duplicateIds[0].message} Regenerate the plan.`);
-  const validatedPlan = preparePlanItemsFromModel(await PathValidationService.validateAndRepair(worktreePath, plan, { correlationId }));
-  correlatedLogger.info({ taskCount: validatedPlan.length }, 'Plan generated successfully');
-
-  // Add trace step for granularity enforcement if tasks were merged
-  if (enforcementMetadata.enforced) {
-    await updateGenerationTrace(draftId, 'granularity_enforcement', 'completed', {
-      runId,
-      data: {
-        originalTaskCount: enforcementMetadata.originalTaskCount, finalTaskCount: enforcementMetadata.finalTaskCount,
-        granularity: enforcementMetadata.granularity, message: enforcementMetadata.message
-      }
-    });
-    correlatedLogger.info({ originalTaskCount: enforcementMetadata.originalTaskCount, finalTaskCount: enforcementMetadata.finalTaskCount }, 'Granularity enforcement applied - added trace step');
-  }
-
-  const finalTrace = await updateGenerationTrace(draftId, 'llm', 'completed', { runId });
-
-  // Persist the virtual request, never the implementation detail selected for this call.
-  const updatedContextConfig = { ...parsedContextConfig, generationModel: requestedGenerationModel, granularityEnforcement: enforcementMetadata };
-
-  // Build initial chat history with user prompt summary and assistant confirmation
-  const chatHistory = buildInitialChatHistory(draft.initial_prompt, validatedPlan.length);
-  correlatedLogger.info({ taskCount: validatedPlan.length, messageCount: chatHistory.length }, 'Built initial chat history for refinement');
-
-  // Serialize chat history with error handling
-  let chatHistoryJson: string;
-  try {
-    chatHistoryJson = JSON.stringify(chatHistory);
-  } catch (error) {
-    correlatedLogger.warn({ error: (error as Error).message }, 'Failed to serialize chat history, using empty array');
-    chatHistoryJson = '[]';
-  }
-
-  const completed = await persistGenerationCompletion({
-    database: db,
-    draftId,
-    runId,
-    expectedTrace: JSON.stringify(finalTrace),
-    updates: {
-      plan_json: JSON.stringify(validatedPlan), context_config: JSON.stringify(updatedContextConfig),
-      generated_context: fullContext, chat_history: chatHistoryJson, status: 'review',
-      name: truncateToSentences(draft.initial_prompt), updated_at: db.fn.now()
-    }
-  });
-  if (!completed) {
-    throw new Error(`Planner generation run ${runId} is no longer active`);
-  }
-
-  // Emit final completion event so the UI can transition without polling
-  const eventPublisher = getEventPublisher();
-  const published = await eventPublisher.publishDraftUpdate({
-    draftId,
-    runId,
-    step: 'complete',
-    status: 'completed',
-    draftStatus: 'review',
-    generationTrace: buildDraftUpdateTraceSnapshot(finalTrace)
-  });
-  if (!published) {
-    correlatedLogger.warn('Failed to publish completion event — client will resync via safety-net poll');
-  }
-
-  return validatedPlan;
+function validateImportedPlan(plan: Plan): Plan {
+  const withIds = assignPlanItemIds(plan);
+  const graph = validatePlanItemGraph(withIds);
+  if (!graph.valid) throw new PlanningFailedError(graph.errors[0].message);
+  return withIds;
 }
 
 function configModelFromDraft(value: unknown): string | undefined {

@@ -19,7 +19,7 @@ export interface RequestOptions {
   method?: HttpMethod;
 
   /**
-   * Request body. Will be JSON stringified.
+   * Request body. FormData is sent as multipart. Other values are JSON stringified.
    */
   body?: unknown;
 

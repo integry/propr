@@ -204,6 +204,7 @@ export interface MulterFile {
 }
 
 export interface ProcessUploadOptions {
+  planImport?: boolean;
   storageRoot?: string;
   tempRoot?: string;
   persistAttachment?: (draftId: string, attachment: Attachment) => Promise<void>;
@@ -310,6 +311,9 @@ export class AttachmentService {
 
       const isImage = isImageType(file.mimetype, ext);
       const isText = isTextType(file.mimetype, ext);
+      if (options.planImport && (isImage || !isText || ext === '.pdf')) {
+        throw new Error('Unsupported file type. Upload a text file to import a plan.');
+      }
       if (!isImage && !isText) {
         throw new Error(`Unsupported file type: ${file.mimetype}. Please upload images or text files.`);
       }
@@ -329,6 +333,7 @@ export class AttachmentService {
           throw new Error('Binary files are not supported. The file appears to contain binary data.');
         }
         if (content.length > MAX_TEXT_CHARS) {
+          if (options.planImport) throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for plan import.`);
           const head = content.slice(0, HEAD_CHARS);
           const tail = content.slice(content.length - TAIL_CHARS);
           const removed = content.length - (HEAD_CHARS + TAIL_CHARS);

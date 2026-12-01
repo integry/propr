@@ -4,7 +4,7 @@ import { recordPlannerStop } from './executionStop.js';
  */
 
 import { Knex } from 'knex';
-import { generatePlan, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext } from '@propr/core';
+import { generatePlan, PlanImportInputError, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext } from '@propr/core';
 import type { DraftUpdateGenerationTrace } from '@propr/shared';
 import type { GenerateRequestBody, BackgroundGenerationOptions } from './types.js';
 import { VALID_GRANULARITIES } from './validation.js';
@@ -24,6 +24,7 @@ const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> 
 ];
 
 export function getSafePlannerFailureMessage(error: unknown): string {
+  if (error instanceof PlanImportInputError) return error.message;
   const detail = error instanceof Error ? error.message.trim() : '';
   if (!detail) return RESTRICTED_PLANNER_FAILURE;
   return SAFE_PLANNER_FAILURE_CLASSES.find(({ pattern }) => pattern.test(detail))?.summary

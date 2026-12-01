@@ -10,6 +10,8 @@ import { associateSubmissionTask, closeConnection, runCostCapKey } from '@propr/
 import { configureDemoMode } from '../demoMode.js';
 import { DesktopAuthService } from '../desktopAuthService.js';
 import {
+  CreatedPlannerDraft,
+  CreatePlannerDraftRequest,
   DesktopPairingActivationReceipt,
   DesktopPairingCancellation,
   DesktopPairingPoll,
@@ -23,6 +25,7 @@ import {
 } from '../openapi/schemas.js';
 import { TaskHistory } from '../openapi/schemasTaskHistory.js';
 import type { FlatRequest } from '../requestTypes.js';
+import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { createDesktopAuthRoutes } from '../routes/desktopAuthRoutes.js';
 import { createTaskHistoryRoutes } from '../routes/taskHistoryRoutes.js';
 import { createTaskRoutes } from '../routes/taskRoutes.js';
@@ -86,6 +89,23 @@ function redis(values: Record<string, unknown> = {}): RedisClientType {
 }
 
 describe('Handler responses match the published schemas', () => {
+  it('POST /api/planner/drafts accepts import mode with an attachment-only source', async () => {
+    const db = await migratedDatabase();
+    const routes = createPlannerRoutes({ db });
+    const body = { repository: 'acme/app', mode: 'import' };
+    assertConforms(CreatePlannerDraftRequest, body, 'planner draft request');
+    const { response, sent } = recorder();
+    await routes.createDraft({ body, user: { id: 'alice' } } as Request, response);
+    assert.equal(sent.status, 201);
+    assertConforms(CreatedPlannerDraft, sent.body, 'planner draft response');
+    const draft = sent.body as z.infer<typeof CreatedPlannerDraft>;
+    assert.deepEqual(JSON.parse(draft.context_config!), { mode: 'import' });
+
+    const invalid = recorder();
+    await routes.createDraft({ body: { ...body, mode: 'unknown' }, user: { id: 'alice' } } as Request, invalid.response);
+    assert.equal(invalid.sent.status, 400);
+  });
+
   it('GET /api/tasks returns TaskPage, by run and grouped by task', async () => {
     const db = await migratedDatabase();
     await db('tasks').insert([

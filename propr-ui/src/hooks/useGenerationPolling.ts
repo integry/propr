@@ -16,7 +16,7 @@ interface UseGenerationPollingResult {
   isGenerating: boolean;
   generationTrace: GenerationTrace | undefined;
   generationError: string | null;
-  startPolling: (runId?: string) => void;
+  startPolling: (runId?: string, mode?: 'generate' | 'import') => void;
   stopPolling: () => void;
   setGenerationError: (error: string | null) => void;
 }
@@ -174,7 +174,7 @@ export function useGenerationPolling({
     activeRunIdRef.current = undefined;
   }, []);
 
-  const startPolling = useCallback((runId?: string) => {
+  const startPolling = useCallback((runId?: string, mode?: 'generate' | 'import') => {
     generationStartedAtRef.current = Date.now();
     activeRunIdRef.current = runId;
     setIsGenerating(true);
@@ -182,7 +182,7 @@ export function useGenerationPolling({
     setConnectedActivityTick((tick) => tick + 1);
     setGenerationTrace({
       ...(runId ? { runId } : {}),
-      steps: [
+      steps: mode === 'import' ? [{ name: 'import', status: 'in_progress' }] : [
         { name: 'relevance', status: 'in_progress' },
         { name: 'context', status: 'pending' },
         { name: 'llm', status: 'pending' }

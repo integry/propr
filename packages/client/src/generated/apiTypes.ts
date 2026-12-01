@@ -237,6 +237,28 @@ export interface CostRow {
   cost_usd: number | null;
 }
 
+export interface CreatePlannerDraftRequest {
+  /** Target repository in owner/repo format. */
+  repository: string;
+  /** Request for generation or pasted source text for an import. Omit for an attachment-only import. */
+  prompt?: string;
+  /** Defaults to generate. Import converts the source without reading repository code. */
+  mode?: "generate" | "import";
+  /** To-do IDs to link to the draft. */
+  todoIds?: string[];
+}
+
+export interface CreatedPlannerDraft {
+  draft_id: string;
+  repository: string;
+  initial_prompt: string | null;
+  name: string;
+  status: "draft";
+  /** Serialized draft configuration, including mode when specified. */
+  context_config: string | null;
+  [key: string]: unknown;
+}
+
 export interface DemoModeStatus {
   demoMode: boolean;
 }

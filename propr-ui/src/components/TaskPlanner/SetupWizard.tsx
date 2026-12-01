@@ -72,11 +72,14 @@ function getContentModeValues({ isNewMode, draft, repoLoader, newModeBranches, r
 }
 
 function getGenerateDisabledState(props: SetupWizardContentProps, promptTrimmed: string, isDemoMode: boolean, modeValues: ReturnType<typeof getContentModeValues>) {
-  return isDemoMode || props.contextRefresh.preview.isLoading || computeIsGenerateDisabled({
+  return isDemoMode || (props.config.mode !== 'import' && props.contextRefresh.preview.isLoading)
+    || (props.config.mode === 'import' && props.fileHandling.isUploading)
+    || computeIsGenerateDisabled({
     isNewMode: props.isNewMode,
     isCreating: props.isCreating,
     selectedRepo: props.repoLoader.selectedRepo,
     promptTrimmed,
+    hasAttachments: props.config.mode === 'import' && (props.isNewMode ? props.fileHandling.localFiles.length : props.config.files.length) > 0,
     reposLoading: props.repoLoader.reposLoading,
     isGenerating: props.generationPolling.isGenerating || props.generationHandlers.isStartingGeneration,
     branchError: props.branchError,
@@ -92,6 +95,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const { isNewMode, draft, config, setConfig, repoLoader, newModeBranches, repoInfo, fileHandling, generationPolling, contextExport, contextRefresh, generationHandlers, autoResize, textareaRef, fileInputRef, error, branchError, isCreating, initialConfiguredBaseBranch, handleRepoChangeInEditMode, handleFileInputChange, handleExportContext, handleGenerate, handleManualRefresh, agents, availableRepos, previewTrace } = props;
   const { isDemoMode } = useDemoMode();
   const modeValues = getContentModeValues({ isNewMode, draft, repoLoader, newModeBranches, repoInfo, initialConfiguredBaseBranch, handleRepoChangeInEditMode });
+  const importing = config.mode === 'import';
   const promptTrimmed = config.prompt.trim();
   const setPrompt = updateConfigField(setConfig, 'prompt');
   const setContextLevel = updateConfigField(setConfig, 'contextLevel');
@@ -116,7 +120,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   // The selected model's window is known before the preview returns, and stays right while a model change refreshes it.
   const modelMaxTokens = useSelectedModelMaxTokens(config.generationModel, contextRefresh.preview.data?.stats.modelMaxContextTokens);
   // On a phone the context pane's controls become rows of the one settings group under the prompt.
-  const mobileSettingsRows = isMobile ? [
+  const mobileSettingsRows = isMobile && !importing ? [
     <ContextLevelSlider key="scope" compact value={config.contextLevel} onChange={setContextLevel} modelMaxTokens={modelMaxTokens} />,
     <ContextRepositoriesSection key="repos" compact repositories={config.contextRepositories} availableRepos={availableRepos} onAdd={handleAddContextRepo} onRemove={handleRemoveContextRepo} />,
     // The cost states draw their own top rule for the desktop pane; the group's divider replaces it here.
@@ -136,16 +140,19 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const generateAction = {
     onGenerate: isDemoMode ? undefined : handleGenerate,
     generateDisabled: isGenerateDisabled,
-    generateLabel: isDemoMode ? 'Read-only demo' : <GenerateButtonContent isNewMode={isNewMode} isCreating={isCreating} isGenerating={isGenerating} issueCountText={getEstimatedIssueText(config.granularity)} />,
+    generateLabel: isDemoMode ? 'Read-only demo' : importing
+      ? isCreating || isGenerating ? 'Importing plan…' : 'Import plan'
+      : <GenerateButtonContent isNewMode={isNewMode} isCreating={isCreating} isGenerating={isGenerating} issueCountText={getEstimatedIssueText(config.granularity)} />,
     generateTitle: isDemoMode ? 'Demo mode is read-only' : undefined,
   };
   const composerFooter = (
     <SetupComposerFooter
       stacked={isMobile}
+      importing={importing}
       extraSettingsRows={mobileSettingsRows}
       granularity={config.granularity}
       onGranularityChange={setGranularity}
-      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={handleModelChange} disabled={isGenerating} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
+      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={handleModelChange} disabled={isGenerating || (importing && isCreating)} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={contextExport.isExporting || contextRefresh.preview.isLoading || !canExport}
@@ -157,12 +164,15 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-auto">
         <SetupWizardLeftPane
           isNewMode={isNewMode}
+          importing={importing}
+          onModeChange={isNewMode && !isDemoMode ? updateConfigField(setConfig, 'mode') : undefined}
+          modeChangeDisabled={isCreating}
           repository={modeValues.repository}
           repos={repoLoader.repos}
           selectedRepo={repoLoader.selectedRepo}
           selectedBaseBranch={modeValues.selectedBaseBranch}
           configuredBaseBranch={modeValues.configuredBaseBranch}
-          onRepoChange={modeValues.onRepoChange}
+          onRepoChange={importing && isCreating ? undefined : modeValues.onRepoChange}
           reposLoading={repoLoader.reposLoading}
           baseBranch={config.baseBranch}
           isRepoLoading={modeValues.isRepoLoading}
@@ -182,17 +192,18 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           fileInputRef={fileInputRef}
           onFileInputChange={handleFileInputChange}
           error={error}
-          generationError={generationPolling.generationError}
-          isGenerating={isGenerating}
+          generationError={generationPolling.generationError || (draft?.status === 'failed' ? draft.generation_trace?.error ?? null : null)}
+          isGenerating={isGenerating || (importing && isCreating)}
           showGenerationProgress={generationPolling.isGenerating}
           generationTrace={generationPolling.generationTrace}
           onAbort={generationHandlers.handleAbortGeneration}
+          hideManualFileSelector={importing}
           manualFiles={config.manualFiles}
           onAddManualFile={handleAddManualFile}
           onRemoveManualFile={handleRemoveManualFile}
           composerFooter={isMobile ? undefined : composerFooter}
         />
-        {!isMobile && <SetupWizardRightPane
+        {!importing && !isMobile && <SetupWizardRightPane
           contextLevel={config.contextLevel}
           onContextLevelChange={setContextLevel}
           modelMaxTokens={modelMaxTokens}
@@ -213,7 +224,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
         />}
         {/* A phone runs the form edge to edge on the white page: prompt, settings rows, then the files found. */}
         {isMobile && <div data-testid="composer-footer">{composerFooter}</div>}
-        {isMobile && !!smartSelection?.length && (
+        {!importing && isMobile && !!smartSelection?.length && (
           <div className="border-b border-slate-100">
             <SmartFileSelection smartSelection={smartSelection} onExcludeFile={handleExcludeFile} />
           </div>
@@ -264,7 +275,10 @@ interface RepoChangeExecutionParams { newRepo: string; resolvedBaseBranch: strin
 
 async function createDraftForRepoChange({ newRepo, resolvedBaseBranch, config, draft, locationTodoIds, navigate, onDraftCreated }: RepoChangeExecutionParams) {
   if (shouldSkipRepoDraftCreation(newRepo, resolvedBaseBranch, draft, config)) return false;
-  const newDraft = await createDraft(newRepo, config.prompt.trim() || 'Untitled', { todoIds: locationTodoIds });
+  const importing = config.mode === 'import';
+  const newDraft = await createDraft(newRepo, importing ? config.prompt : config.prompt.trim() || 'Untitled', {
+    todoIds: locationTodoIds, ...(importing && { mode: 'import' as const }),
+  });
   const { draftSetupSnapshot, warning: baseBranchPersistenceWarning } = await persistDraftSetupWarning(newDraft.draft_id, config, resolvedBaseBranch);
   onDraftCreated?.(newDraft.draft_id);
   navigate(`/studio/${newDraft.draft_id}`, {
@@ -286,6 +300,7 @@ function useSetupWizardConfig(draft: PlannerDraft | undefined, locationState: Lo
   const draftContextConfig = getDraftContextConfig(draft);
   const initialConfiguredBaseBranch = draftContextConfig?.baseBranch ?? locationState?.initialBaseBranch ?? '';
   const [config, setConfig] = useState<PlannerConfig>(() => ({
+    mode: draftContextConfig?.mode,
     prompt: draft?.initial_prompt ?? locationState?.initialPrompt ?? '',
     baseBranch: initialConfiguredBaseBranch,
     granularity: draftContextConfig?.granularity ?? (singleTask ? 'single' : savedSettings.lastGranularity),
@@ -310,7 +325,8 @@ function useSetupWizardLoaders({ isNewMode, draft, locationState, savedSettings,
   const newModeBranches = useBranchesLoader(repoLoader.selectedRepo, repoLoader.selectedBaseBranch, setConfig, isNewMode);
   const repoInfo = useRepoInfoLoader(isNewMode, draft, setConfig);
   const agents = useAgentsLoader();
-  const availableRepos = useIndexedRepositoriesLoader(draft?.repository, repoLoader.selectedRepo);
+  const importing = config.mode === 'import';
+  const availableRepos = useIndexedRepositoriesLoader(importing ? undefined : draft?.repository, importing ? '' : repoLoader.selectedRepo);
 
   usePlannerSettingsPersistence(
     config,
@@ -319,7 +335,7 @@ function useSetupWizardLoaders({ isNewMode, draft, locationState, savedSettings,
     repoLoader.selectedRepo,
     repoLoader.selectedBaseBranch
   );
-  const { flushPrompt } = usePromptPersistence(draft?.draft_id, config.prompt, draft?.initial_prompt, persistPromptOnInitialDraft, onDraftMetadataPersisted);
+  const { flushPrompt } = usePromptPersistence(draft?.draft_id, config.prompt, draft?.initial_prompt, persistPromptOnInitialDraft, onDraftMetadataPersisted, importing);
   useDraftSettingsPersistence(draft?.draft_id, config, draft);
 
   return { repoLoader, newModeBranches, repoInfo, agents, availableRepos, flushPrompt };
@@ -371,16 +387,17 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ draft, onGenerateCompl
     config,
     setConfig
   }, Boolean(onDraftCreatedInPlace), onDraftMetadataPersisted);
-  const fileHandling = useFileHandling(isNewMode, draft, setConfig, setError);
+  const importing = config.mode === 'import';
+  const fileHandling = useFileHandling(isNewMode, draft, setConfig, setError, importing);
   const handleGenerateComplete = useCallback(() => {
-    addToast({ type: 'success', message: 'Plan generated successfully' });
+    addToast({ type: 'success', message: importing ? 'Plan imported successfully' : 'Plan generated successfully' });
     onGenerateComplete();
-  }, [addToast, onGenerateComplete]);
+  }, [addToast, importing, onGenerateComplete]);
   const draftId = draft?.draft_id ?? '';
   const generationPolling = useGenerationPolling({ draftId, onComplete: handleGenerateComplete });
   const contextExport = useContextExport(setError);
-  const contextRefresh = useContextRefresh({ draftId, config, onBranchError: setBranchError, autoRefresh: false });
-  const previewTrace = usePreviewTrace(draft, draftId, contextRefresh.preview.isLoading);
+  const contextRefresh = useContextRefresh({ draftId: importing ? '' : draftId, config, onBranchError: setBranchError, autoRefresh: false });
+  const previewTrace = usePreviewTrace(importing ? undefined : draft, importing ? '' : draftId, contextRefresh.preview.isLoading);
   const setupSnapshot = useMemo(() => getDraftSetupSnapshot(config), [config]);
   const generationHandlers = useGenerationHandlers({ draft, config, branchError, flushPrompt, contextHelpers: { isContextStale: contextRefresh.isContextStale, clearCountdown: contextRefresh.clearCountdown, fetchPreview: contextRefresh.fetchPreview },
     startPolling: generationPolling.startPolling, stopPolling: generationPolling.stopPolling, onGenerationStarted, setError, setGenerationError: generationPolling.setGenerationError });
@@ -394,13 +411,20 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ draft, onGenerateCompl
   const autoResize = useAutoResize(textareaRef);
   const handleRepoChangeInEditMode = useRepoChangeInEditMode({ draft, config, locationTodoIds: locationState?.todoIds, navigate, onDraftCreated, setError, setIsCreating });
   const handleFileInputChange = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files?.length) { for (const file of Array.from(e.target.files)) await fileHandling.handleUpload(file); }
+    if (e.target.files?.length) {
+      for (const file of Array.from(e.target.files)) {
+        const textFile = importing && (!file.type || file.type === 'application/octet-stream') && /\.(txt|md|csv|json|log)$/i.test(file.name)
+          ? new File([file], file.name, { type: 'text/plain' })
+          : file;
+        await fileHandling.handleUpload(textFile);
+      }
+    }
     if (fileInputRef.current) fileInputRef.current.value = '';
-  }, [fileHandling]);
+  }, [fileHandling, importing]);
   const handleExportContext = useCallback(() => {
-    if (!draft) return;
+    if (!draft || importing) return;
     contextExport.exportContext({ draftId: draft.draft_id, prompt: config.prompt, baseBranch: config.baseBranch, granularity: config.granularity, contextLevel: config.contextLevel, compress: config.compress, files: config.files });
-  }, [contextExport, draft, config]);
+  }, [contextExport, draft, config, importing]);
   const handleGenerate = useCallback(async () => { await (isNewMode ? handleCreateDraftAndGenerate() : generationHandlers.handleGenerateForExistingDraft()); }, [isNewMode, handleCreateDraftAndGenerate, generationHandlers]);
   const { handleManualRefresh: refreshContext } = contextRefresh;
   const handleManualRefresh = useCallback(async () => {
@@ -408,7 +432,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ draft, onGenerateCompl
     const draftIdForPreview = isNewMode ? (await ensureDraftCreated())?.draft_id : draftId;
     if (draftIdForPreview) await refreshContext(draftIdForPreview);
   }, [isNewMode, ensureDraftCreated, draftId, refreshContext]);
-  useSetupWizardEffects({ autoResize, prompt: config.prompt, generationError: generationPolling.generationError, repoLoadError: repoLoader.loadError, autoCreateError, autoCreateWarning, baseBranchPersistenceWarning: locationState?.baseBranchPersistenceWarning, addToast, setError });
+  useSetupWizardEffects({ autoResize, prompt: config.prompt, mode: config.mode, generationError: generationPolling.generationError, repoLoadError: repoLoader.loadError, autoCreateError, autoCreateWarning, baseBranchPersistenceWarning: locationState?.baseBranchPersistenceWarning, addToast, setError });
   return (
     <SetupWizardContent
       isNewMode={isNewMode} draft={draft} config={config} setConfig={setConfig}

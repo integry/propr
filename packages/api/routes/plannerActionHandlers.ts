@@ -10,10 +10,13 @@ import {
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
+  loadMonitoredReposRaw,
   estimateTokens,
   REFINER_SYSTEM_PROMPT,
   getEventPublisher,
   resolveConfiguredModel,
+  parseExistingContextConfig,
+  type TaskDraftConfig,
   type Plan
 } from '@propr/core';
 import {
@@ -59,6 +62,7 @@ interface PlannerActionAuthorizationDeps {
   verifyRepositoryAccess?: typeof verifyGitHubRepositoryAccess;
   setupRepository?: typeof setupRepoContext;
   hasRunningContainer?: typeof hasRunningPlannerContainer;
+  runGeneration?: typeof runBackgroundGeneration;
 }
 
 export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {
@@ -66,6 +70,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
   const verifyRepositoryAccess = deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess;
   const setupRepository = deps.setupRepository ?? setupRepoContext;
   const hasRunningContainer = deps.hasRunningContainer ?? hasRunningPlannerContainer;
+  const runGeneration = deps.runGeneration ?? runBackgroundGeneration;
   return async function generate(req: Request, res: Response): Promise<void> {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
@@ -84,6 +89,8 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const draft = ownership.draft!;
+      const savedConfig = parseExistingContextConfig(draft.context_config as TaskDraftConfig | string | null);
+      const importing = savedConfig?.mode === 'import';
       preparationClaimed = claimDraftPreparation(draftId, 'plan-generation');
       if (!preparationClaimed) {
         res.status(409).json({ error: 'Another planner operation is still preparing this draft' });
@@ -107,17 +114,31 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
           repository: draft.repository as string,
           context_config: draft.context_config,
         },
-        contextRepositories,
+        importing ? [] : contextRepositories,
         accessToken,
         verifyRepositoryAccess,
       );
 
-      const { worktreePath, authToken } = await setupRepository({ repository: draft.repository as string }, accessToken);
+      const { worktreePath, authToken } = importing
+        ? { worktreePath: undefined, authToken: '' }
+        : await setupRepository({ repository: draft.repository as string }, accessToken);
 
-      await updateDraftContextConfig(db, draftId, draft, { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, excludedFiles });
+      let importBaseBranch = baseBranch;
+      if (importing && !importBaseBranch && !savedConfig?.baseBranch) {
+        const repository = String(draft.repository).toLowerCase();
+        const configured = (await loadMonitoredReposRaw()).find(repo => repo.enabled && repo.name.toLowerCase() === repository);
+        importBaseBranch = configured?.baseBranch || configured?.defaultBranch;
+      }
+      await updateDraftContextConfig(db, draftId, draft, importing
+        ? { baseBranch: importBaseBranch, generationModel }
+        : { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, excludedFiles });
 
       generationClaimed = await claimDraftOperation(db, draftId, 'generating', {
-        updates: { generation_trace: JSON.stringify({ steps: [], startedAt: new Date().toISOString(), runId: correlationId }) }
+        updates: { generation_trace: JSON.stringify({
+          steps: importing ? [{ name: 'import', status: 'pending' }] : [],
+          startedAt: new Date().toISOString(),
+          runId: correlationId,
+        }) }
       });
       if (!generationClaimed) {
         res.status(409).json({ error: 'Another operation is already running for this draft' });
@@ -126,7 +147,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
 
       res.status(202).json({ success: true, status: 'generating', message: 'Plan generation started', runId: correlationId });
 
-      void runBackgroundGeneration({ db, draftId, worktreePath, authToken, correlationId, runId: correlationId });
+      void runGeneration({ db, draftId, worktreePath, authToken, correlationId, runId: correlationId });
     } catch (error) {
       if (await handleGitHubRepositoryAccessError(req, res, error)) return;
       console.error('Generate plan error:', error);

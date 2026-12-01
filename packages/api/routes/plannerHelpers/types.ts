@@ -53,7 +53,7 @@ export interface GenerateRequestBody {
 export interface BackgroundGenerationOptions {
   db: import('knex').Knex;
   draftId: string;
-  worktreePath: string;
+  worktreePath?: string;
   authToken: string;
   correlationId: string;
   runId: string;

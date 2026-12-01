@@ -35,6 +35,22 @@ export const LegacyError = component('LegacyError', z.object({
   message: z.string().optional().describe('Longer explanation, present on some authentication errors.'),
 }).loose(), 'The ad-hoc error shape most existing routes return. Operations that use it carry `x-legacy-error: true`.');
 
+export const CreatePlannerDraftRequest = component('CreatePlannerDraftRequest', z.object({
+  repository: z.string().describe('Target repository in owner/repo format.'),
+  prompt: z.string().optional().describe('Request for generation or pasted source text for an import. Omit for an attachment-only import.'),
+  mode: z.enum(['generate', 'import']).optional().describe('Defaults to generate. Import converts the source without reading repository code.'),
+  todoIds: z.array(z.string()).optional().describe('To-do IDs to link to the draft.'),
+}));
+
+export const CreatedPlannerDraft = component('CreatedPlannerDraft', z.object({
+  draft_id: z.string(),
+  repository: z.string(),
+  initial_prompt: z.string().nullable(),
+  name: z.string(),
+  status: z.literal('draft'),
+  context_config: z.string().nullable().describe('Serialized draft configuration, including mode when specified.'),
+}).loose());
+
 export const Health = component('Health', z.object({
   status: z.literal('ok'),
 }), 'Liveness probe result.');

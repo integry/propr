@@ -16,6 +16,7 @@ const scopeErrorFor = (isNewMode: boolean, branchError: string | null, repoError
 // Extracted: Attachments section
 const AttachmentsSection: React.FC<{
   isNewMode: boolean;
+  importing?: boolean;
   localFiles: File[];
   files: PlannerAttachment[];
   draftId?: string;
@@ -26,7 +27,7 @@ const AttachmentsSection: React.FC<{
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   onFileInputChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   attachButtonPressed?: boolean;
-}> = ({ isNewMode, localFiles, files, draftId, onRemoveLocalFile, onRemoveFile, isUploading, isGenerating, fileInputRef, onFileInputChange, attachButtonPressed }) => {
+}> = ({ isNewMode, importing, localFiles, files, draftId, onRemoveLocalFile, onRemoveFile, isUploading, isGenerating, fileInputRef, onFileInputChange, attachButtonPressed }) => {
   const safeLocalFiles = Array.isArray(localFiles) ? localFiles : [];
   const safeFiles = Array.isArray(files) ? files : [];
   const hasLocalFiles = isNewMode && safeLocalFiles.length > 0;
@@ -41,7 +42,8 @@ const AttachmentsSection: React.FC<{
         ref={fileInputRef}
         onChange={onFileInputChange}
         className="hidden"
-        accept="image/*,.log,.txt,.json"
+        accept={importing ? 'text/plain,text/markdown,text/csv,application/json,.md,.csv,.log,.txt,.json' : 'image/*,.log,.txt,.json'}
+        aria-label={importing ? 'Attach plan files' : undefined}
         multiple
       />
       <button
@@ -71,7 +73,7 @@ const AttachmentsSection: React.FC<{
             <AttachmentChip
               key={`file-${index}`}
               file={file}
-              onRemove={() => onRemoveLocalFile?.(index)}
+              onRemove={() => { if (!isGenerating) onRemoveLocalFile?.(index); }}
             />
           ))}
           {hasRemoteFiles && safeFiles.map((attachment) => (
@@ -81,7 +83,7 @@ const AttachmentsSection: React.FC<{
               mimeType={attachment.mimeType}
               tokenEstimate={attachment.tokenEstimate}
               previewUrl={draftId && attachment.mimeType?.startsWith('image/') ? getAttachmentUrl(draftId, attachment.id) : undefined}
-              onRemove={() => onRemoveFile(attachment.id)}
+              onRemove={() => { if (!isGenerating) onRemoveFile(attachment.id); }}
             />
           ))}
         </div>
@@ -92,6 +94,9 @@ const AttachmentsSection: React.FC<{
 
 interface SetupWizardLeftPaneProps {
   isNewMode: boolean;
+  importing?: boolean;
+  modeChangeDisabled?: boolean;
+  onModeChange?: (mode: 'generate' | 'import' | undefined) => void;
   repository: string;
   repos?: Repo[];
   selectedRepo?: string;
@@ -134,6 +139,9 @@ interface SetupWizardLeftPaneProps {
 
 export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   isNewMode,
+  importing,
+  onModeChange,
+  modeChangeDisabled,
   repository,
   repos = [],
   selectedRepo = '',
@@ -171,7 +179,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   attachButtonPressed,
   composerFooter,
 }) => (
-  <div data-testid="setup-wizard-left-pane" className="w-full md:w-[65%] md:min-w-0 h-auto md:h-full flex flex-col">
+  <div data-testid="setup-wizard-left-pane" className={`w-full ${importing ? 'md:max-w-4xl md:mx-auto' : 'md:w-[65%]'} md:min-w-0 h-auto md:h-full flex flex-col`}>
     {/* Header with repo/branch - Toolbar border for alignment with right pane */}
     <div className="px-4 py-2 md:px-6 md:py-3 border-b border-gray-300">
       {/* With enlarged text the phase pill wraps under repo and branch instead of running beneath the context pane. */}
@@ -208,6 +216,19 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
         <StudioPhaseSwitcher wrap />
       </div>
       <ScopeError message={scopeErrorFor(isNewMode, branchError, repoError)} />
+      {onModeChange ? (
+        <fieldset aria-label="Plan source" disabled={modeChangeDisabled || isGenerating || isUploading} className="mt-3 flex flex-wrap gap-2">
+          {(['generate', 'import'] as const).map(mode => {
+            const selected = (mode === 'import') === Boolean(importing);
+            return (
+              <label key={mode} className={`inline-flex min-h-9 cursor-pointer items-center rounded-md border px-2.5 text-xs sm:px-3 sm:text-sm focus-within:ring-2 focus-within:ring-teal-600 ${selected ? 'border-teal-600 bg-teal-50 font-medium text-teal-900' : 'border-slate-200 text-slate-600'}`}>
+                <input type="radio" name="plan-source" className="sr-only" checked={selected} onChange={() => onModeChange(mode === 'import' ? mode : undefined)} />
+                {mode === 'import' ? 'Import existing plan' : 'Describe a request'}
+              </label>
+            );
+          })}
+        </fieldset>
+      ) : importing && <h2 className="mt-3 text-sm font-medium text-slate-700">Import existing plan</h2>}
     </div>
 
     {/* One composer: prompt, attachments and generation settings. Desktop draws it as one bordered box;
@@ -221,8 +242,9 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
           onInput={autoResize}
           onPaste={onPaste}
           disabled={isGenerating || isUploading}
-          placeholder="Describe the feature, bug fix, or improvement you want to implement..."
-          className={`w-full md:rounded-t-lg text-base text-gray-900 placeholder-gray-400 resize-none leading-relaxed p-4 focus:outline-none min-h-[320px] md:min-h-[160px] max-h-[60vh] ${
+          aria-label={importing ? 'Plan source text' : undefined}
+          placeholder={importing ? 'Paste your existing plan here or attach a text file below…' : 'Describe the feature, bug fix, or improvement you want to implement...'}
+          className={`w-full md:rounded-t-lg text-base text-gray-900 placeholder-gray-400 resize-none leading-relaxed p-4 focus:outline-none max-h-[60vh] ${importing ? 'min-h-[176px] md:min-h-[160px]' : 'min-h-[320px] md:min-h-[160px]'} ${
             isGenerating || isUploading ? 'opacity-70 cursor-not-allowed bg-gray-50' : ''
           }`}
         />
@@ -230,6 +252,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
           <div className="flex flex-col gap-3">
             <AttachmentsSection
               isNewMode={isNewMode}
+              importing={importing}
               localFiles={localFiles}
               files={files}
               draftId={draftId}
