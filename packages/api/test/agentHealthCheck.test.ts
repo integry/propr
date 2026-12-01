@@ -20,7 +20,8 @@ test('probes use configured lightweight models for each provider and respect cus
     ['claude', ['claude-opus-5-5', 'claude-haiku-4-5-20251001'], 'claude-haiku-4-5-20251001'],
     ['claude', ['claude-opus-5-5', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5'], 'claude-haiku-5-5'],
     ['claude', ['claude-opus-5-5', 'claude-sonnet-5-5'], 'claude-sonnet-5-5'],
-    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
+    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
+    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-argon'],
     ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
     ['opencode', ['opencode-big-pickle', 'opencode-deepseek-v4.1-flash-free'], 'opencode-deepseek-v4.1-flash-free'],
     ['vibe', ['zai-glm-5-3', 'mistral-medium-3.5'], 'mistral-medium-3.5'],
@@ -165,6 +166,8 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
     ['HTTP 429: Too many requests. Please log in again.', 'rate_limit'],
     ['RESOURCE_EXHAUSTED', 'rate_limit'],
     ['Quota exhausted', 'rate_limit'],
+    ['Antigravity authentication-related configuration found\nerror: invalid model selection (--model "gemini-3.8-flash-medium"): model gemini-3.8-flash-medium is not recognized as a known model', 'unknown'],
+    ['Antigravity authentication-related configuration found\nDocker execution timed out', 'unknown'],
     ['Docker execution timed out', 'unknown'],
   ] as const) {
     const check = createAgentHealthCheck({
