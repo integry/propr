@@ -1,5 +1,5 @@
 import {
-  extensionPackageEnvConflict, extensionPackageEnvNameSchema, extensionPackageNameFor, extensionPackageVersionFor, extensionPackageSecretKey,
+  extensionPackageEnvConflict, extensionPackageEnvNameFor, extensionPackageNameFor, extensionPackageVersionFor, extensionPackageSecretKey,
   type ExtensionLibraryServer, type ExtensionPackageEcosystem, type ExtensionSecretAcknowledgement,
 } from '@propr/shared';
 
@@ -40,7 +40,8 @@ export function packageProblem(draft: ExtensionLibraryServer, acknowledged: bool
   if (draft.kind !== 'package') return null;
   if (!extensionPackageNameFor(draft.ecosystem).safeParse(draft.package).success) return draft.ecosystem === 'pypi' ? 'Enter a PyPI package name.' : 'Enter an npm package name.';
   if (!isExactVersion(draft.version, draft.ecosystem)) return 'Enter an exact version such as 1.2.3. Ranges and tags (latest, ^1.2) are not accepted.';
-  const invalid = [...draft.env.map(variable => variable.name), ...draft.secretEnv].find(name => !extensionPackageEnvNameSchema.safeParse(name).success);
+  const envNameSchema = extensionPackageEnvNameFor(draft.ecosystem);
+  const invalid = [...draft.env.map(variable => variable.name), ...draft.secretEnv].find(name => !envNameSchema.safeParse(name).success);
   if (invalid !== undefined) return `${invalid || 'An empty name'} cannot be used as a variable name: use uppercase letters, digits and _, not a reserved name such as PATH or NODE_OPTIONS.`;
   const duplicate = extensionPackageEnvConflict(draft);
   if (duplicate) return `Variable ${duplicate} is listed more than once.`;

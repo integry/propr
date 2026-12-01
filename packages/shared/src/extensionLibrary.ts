@@ -5,7 +5,7 @@ import {
   EXTENSION_LIMITS, EXTENSION_PROFILE_VERSION, catalogMcpSchema, extensionAgentAliasSchema, extensionRepositorySchema,
   extensionServerNameSchema, remoteMcpSchema, type ExtensionSecretStatus, type ExtensionSkillBundle,
 } from './extensionProfiles.js';
-import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageCheckSchema, extensionPackageEnvConflict, extensionPackageIntegritySchema, packageServerFields, pypiLockSchema, pypiPackageIntegritySchema, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
+import { EXTENSION_PACKAGE_ECOSYSTEMS, extensionPackageCheckSchema, extensionPackageEnvConflict, extensionPackageIntegritySchema, packageServerFields, pypiLockSchema, pypiPackageEnvFields, pypiPackageIntegritySchema, type ExtensionSecretAcknowledgement } from './extensionPackages.js';
 
 /**
  * The instance extension library: one list of MCP servers and skill bundle
@@ -35,7 +35,7 @@ const packageLibraryFields = {
 export const libraryPackageServerSchema = z.discriminatedUnion('ecosystem', [
   z.strictObject({ ...packageLibraryFields, ...extensionPackageCheckSchema.options[0].shape, integrity: extensionPackageIntegritySchema.optional() }),
   z.strictObject({
-    ...packageLibraryFields, ...extensionPackageCheckSchema.options[1].shape, integrity: pypiPackageIntegritySchema.optional(),
+    ...packageLibraryFields, ...pypiPackageEnvFields, ...extensionPackageCheckSchema.options[1].shape, integrity: pypiPackageIntegritySchema.optional(),
     /** Server-owned wheel lock. The server replaces any client-supplied lock on save. */
     pypiLock: pypiLockSchema.optional(),
   }),

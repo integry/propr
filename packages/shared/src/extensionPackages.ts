@@ -42,22 +42,30 @@ export const extensionPackageBinSchema = z.string().regex(/^[A-Za-z0-9@._-]{1,12
  * A package server cannot override them.
  */
 const RESERVED_ENV = new Set(['PATH', 'HOME', 'NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_REPL_EXTERNAL_MODULE',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SHELL', 'BASH_ENV', 'ENV', 'IFS', 'PS4', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
-  'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'VIRTUAL_ENV']);
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SHELL', 'BASH_ENV', 'ENV', 'IFS', 'PS4', 'SSL_CERT_FILE', 'SSL_CERT_DIR']);
+const PYPI_RESERVED_ENV = new Set(['PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'VIRTUAL_ENV']);
 export const extensionPackageEnvNameSchema = z.string().regex(/^[A-Z_][A-Z0-9_]{0,99}$/, 'Use uppercase letters, digits and _')
-  .refine(name => !RESERVED_ENV.has(name) && !/^(LD_|DYLD_|NPM_|PIP_|UV_|PROPR_|npm_)/.test(name), 'This variable name is reserved');
+  .refine(name => !RESERVED_ENV.has(name) && !/^(LD_|DYLD_|NPM_|PROPR_|npm_)/.test(name), 'This variable name is reserved');
+const pypiEnvNameSchema = extensionPackageEnvNameSchema
+  .refine(name => !PYPI_RESERVED_ENV.has(name) && !/^(PIP_|UV_)/.test(name), 'This variable name is reserved');
+export const extensionPackageEnvNameFor = (ecosystem: ExtensionPackageEcosystem) => ecosystem === 'pypi' ? pypiEnvNameSchema : extensionPackageEnvNameSchema;
 // eslint-disable-next-line no-control-regex -- launch arguments and values never carry NUL or line breaks
 const plainText = (max: number) => z.string().max(max).regex(/^[^\x00\r\n]*$/);
 export const extensionPackageArgsSchema = z.array(plainText(EXTENSION_PACKAGE_LIMITS.argBytes)).max(EXTENSION_PACKAGE_LIMITS.args);
-export const extensionPackageEnvSchema = z.array(z.strictObject({ name: extensionPackageEnvNameSchema, value: plainText(EXTENSION_PACKAGE_LIMITS.envValueBytes) })).max(EXTENSION_PACKAGE_LIMITS.env);
+const packageEnvSchema = (name: typeof extensionPackageEnvNameSchema) => z.array(z.strictObject({ name, value: plainText(EXTENSION_PACKAGE_LIMITS.envValueBytes) })).max(EXTENSION_PACKAGE_LIMITS.env);
+export const extensionPackageEnvSchema = packageEnvSchema(extensionPackageEnvNameSchema);
 export const extensionPackageSecretEnvSchema = z.array(extensionPackageEnvNameSchema).max(EXTENSION_PACKAGE_LIMITS.secretEnv);
 
-/** Fields a package server adds to every library item's fields. */
+/** Fields a package server adds to every library item's fields, with the npm environment defaults. */
 export const packageServerFields = {
   kind: z.literal('package'),
   args: extensionPackageArgsSchema.default([]),
   env: extensionPackageEnvSchema.default([]),
   secretEnv: extensionPackageSecretEnvSchema.default([]),
+};
+export const pypiPackageEnvFields = {
+  env: packageEnvSchema(pypiEnvNameSchema).default([]),
+  secretEnv: z.array(pypiEnvNameSchema).max(EXTENSION_PACKAGE_LIMITS.secretEnv).default([]),
 };
 
 /** The ecosystem determines which exact name/version syntax is accepted. */

@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import type { ExtensionLibraryInput, ExtensionLibraryServerInput } from '@propr/shared';
 import { extensionTestResources } from './helpers/extensionTestResources.js';
 import { npmRegistryFixture } from './helpers/npmRegistryFixture.js';
+import { pypiRegistryFixture } from './helpers/pypiRegistryFixture.js';
 import { ExtensionLibraryStore } from '../src/extensions/extensionProfileStore.js';
 import { executeWithExtensions, currentExtensionLaunch } from '../src/extensions/extensionLaunch.js';
 import { taskRunExtensionRequest } from '../src/extensions/extensionRunResolution.js';
@@ -174,6 +175,22 @@ test('secret variables need an acknowledgement recorded on the revision and are 
   assert.ok(!everything.includes(secret));
 });
 
+test('npm keeps Python-related plain and secret variables when another library item is edited', async t => {
+  const { save, run } = await fixture(t);
+  const env = ['VIRTUAL_ENV', 'PYTHONPATH', 'PIP_CONFIG_FILE'].map(name => ({ name, value: plainValue }));
+  const server = packageServer({ env, secretEnv: ['UV_TOKEN'] });
+  const other = packageServer({ name: 'other', enabled: false });
+  const saved = await save([server, other], { 'local-tools/UV_TOKEN': secret }, ['local-tools']);
+  const updated = await save([saved.servers[0], { ...other, tools: ['echo'] }]);
+  assert.deepEqual(updated.servers[0], saved.servers[0]);
+  assert.deepEqual(updated.secrets['local-tools'].configuredEnv, ['UV_TOKEN']);
+  const { launched } = await run();
+  const [local] = launched.toolPolicy!.localMcpServers!;
+  const config = JSON.parse(Buffer.from(local.bridgeConfig, 'base64url').toString());
+  assert.deepEqual(config.env, Object.fromEntries(env.map(({ name, value }) => [name, value])));
+  assert.equal(local.env[config.secretEnv.UV_TOKEN], secret);
+});
+
 test('a matching run launches the package through the stdio bridge for Claude and Codex; installed once, read-only, outside the workspace, without lifecycle scripts', async t => {
   const { save, run, registry, worktree, root, installs, cache, store } = await fixture(t);
   await save([packageServer({ secretEnv: ['FIXTURE_TOKEN'] }), packageServer({ name: 'elsewhere', repositories: ['other/repo'] })], { 'local-tools/FIXTURE_TOKEN': secret }, ['local-tools']);
@@ -309,6 +326,61 @@ test('a missing secret skips the server; a native export erases package secrets'
   const exported = await store.readLibrary('1');
   assert.deepEqual(exported.secrets['local-tools'], { count: 1, configured: false, configuredEnv: [] });
   assert.ok(!JSON.stringify(await database('extension_library_revisions').select('*')).includes(secret));
+});
+
+test('an aliased PyPI project checks, saves and launches its default console script from pinned wheels offline', async t => {
+  const { database, save, run, cache, root, environment, store } = await fixture(t);
+  const binDirectory = path.join(root, 'fixture-bin');
+  const { dependency, integrity, python, requests } = await pypiRegistryFixture(t, binDirectory);
+  environment.PATH = [binDirectory, environment.PATH].join(path.delimiter);
+  const pkg = { package: 'Example_Server', version: '1.2.3' };
+  const checked = await resolvePypiPackage(pkg);
+  assert.equal(checked.bin, 'example-server');
+  assert.deepEqual(checked.bins, ['example-admin', 'example-server']);
+  const server = packageServer({ ...pkg, ecosystem: 'pypi', capability: 'write', integrity: `sha256-${'0'.repeat(64)}`, tools: ['echo'], args: [] });
+  await save([server]);
+  const [pinned] = (await store.readLibrary('1')).servers;
+  assert.ok(pinned.kind === 'package' && pinned.ecosystem === 'pypi');
+  assert.equal(pinned.package, pkg.package);
+  assert.equal(pinned.bin, undefined);
+  assert.equal(pinned.integrity, integrity);
+  assert.deepEqual(pinned.pypiLock?.map(({ name, wheels }) => [name, wheels[0].sha256]), [
+    ['example-server', checked.wheel.sha256], [dependency.name, dependency.sha256],
+  ]);
+  const before = requests.callCount();
+  const spelling = 'EXAMPLE..Server';
+  const alias = await save([{ ...server, package: spelling }]);
+  const [aliased] = alias.servers;
+  assert.ok(aliased.kind === 'package' && aliased.ecosystem === 'pypi');
+  assert.deepEqual(aliased.pypiLock, pinned.pypiLock);
+  assert.equal(requests.callCount(), before, 'equivalent spelling reuses the saved wheel lock');
+
+  assert.deepEqual((await run()).event.servers, []);
+  for (const label of ['disable-mcps', 'disable-extensions']) {
+    assert.deepEqual((await run(issueTask([label], true))).event.labelOptOut.removed.servers, ['local-tools']);
+  }
+  await assert.rejects(fs.stat(cache.roots().local), { code: 'ENOENT' });
+  const first = await run(issueTask([], true));
+  assert.deepEqual(first.event.packages, [{ name: 'local-tools', ecosystem: 'pypi', package: spelling, version: pkg.version }]);
+  const installed = await cache.verify(aliased);
+  assert.equal(installed.bin, checked.bin);
+  assert.equal((await cache.verify({ ...aliased, bin: 'example-admin' })).entry, 'example_server:admin');
+  assert.deepEqual(first.mounts, ['--mount', `type=bind,source=${installed.hostDirectory},target=/opt/propr/packages/0,readonly,bind-recursive=disabled`]);
+  const [local] = first.launched.toolPolicy!.localMcpServers!;
+  const call = await bridgeSession(t, local.bridgeConfig, {}, installed.localDirectory, python);
+  assert.equal((await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agent', version: '1' } })).result.serverInfo.name, 'local-tools');
+  assert.deepEqual((await call('tools/list')).result.tools.map((tool: { name: string }) => tool.name), ['echo']);
+  assert.equal((await call('tools/call', { name: 'echo', arguments: {} })).result.content[0].text, 'fixture dependency:example-server');
+
+  // A changed dependency hash forces a cold install under a different key.
+  const row = await database('extension_library_revisions').where({ revision: alias.revision }).first();
+  const snapshot = JSON.parse(row.snapshot);
+  snapshot.servers[0].pypiLock[1].wheels[0].sha256 = 'f'.repeat(64);
+  await database('extension_library_revisions').where({ revision: alias.revision }).update({ snapshot: JSON.stringify(snapshot) });
+  const refused = await run(issueTask([], true));
+  assert.deepEqual(refused.event.skipped, [{ kind: 'server', source: 'auto', name: 'local-tools', reason: 'package_integrity_mismatch' }]);
+  assert.equal(refused.launched.toolPolicy, undefined);
+  await assert.rejects(fs.stat(path.join(cache.roots().local, cache.key(snapshot.servers[0]))), { code: 'ENOENT' });
 });
 
 const livePypi = process.env.PROPR_TEST_PYPI_PYTHON;

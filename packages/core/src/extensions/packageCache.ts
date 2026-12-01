@@ -9,6 +9,7 @@ import { assertRegistryDependencies, startPackageInstallProxy } from './packageI
 import { packageBins, selectPackageBin } from './packageRegistry.js';
 import { ExtensionPackageError } from './extensionErrors.js';
 import { installPypiPackage } from './pypiPackageInstall.js';
+import { pypiProjectName } from './pypiPackageRegistry.js';
 
 export { ExtensionPackageError } from './extensionErrors.js';
 const MANIFEST = '.propr-package.json';
@@ -144,7 +145,8 @@ export class ExtensionPackageCache {
     if (stored.ecosystem !== server.ecosystem || stored.package !== server.package || stored.packageVersion !== server.version || stored.integrity !== server.integrity) throw mismatch();
     if (server.ecosystem === 'pypi' && stored.lockDigest !== pypiLockDigest(server)) throw mismatch();
     if (await packageTreeDigest(directory) !== stored.tree) throw mismatch();
-    const bin = selectPackageBin(server.package, stored.bins, server.bin);
+    const project = server.ecosystem === 'pypi' ? pypiProjectName(server.package) : server.package;
+    const bin = selectPackageBin(project, stored.bins, server.bin);
     const hostDirectory = path.join(roots.host, key);
     if (/[,:\n]/.test(hostDirectory)) throw new ExtensionPackageError('package_unavailable', 'Extension mount namespace unavailable');
     const mount = { localDirectory: directory, hostDirectory };
