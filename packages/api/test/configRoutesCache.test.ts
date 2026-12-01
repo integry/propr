@@ -69,21 +69,21 @@ test('repository writes check the persisted revision and preserve persisted opti
     assert.equal(persisted.prTitleStatus, false);
 });
 
-test('settings writes check the persisted whitelist and merge into the latest settings', async () => {
+test('settings writes check the normalized persisted whitelist under the lock and merge into the latest settings', async () => {
     const original = { github_user_whitelist: ['alice'], worker_concurrency: 2 };
-    const latest = { github_user_whitelist: ['bob'], worker_concurrency: 5 };
+    const latest = { github_user_whitelist: [' bob ', ''], worker_concurrency: 5 };
     await core.saveConfig('settings', original);
     assert.deepEqual(await core.loadSettings(), original);
-    await updateFromAnotherProcess('settings', latest);
-    assert.deepEqual(await core.loadSettings(), original);
+    beforeLockAcquired = () => updateFromAnotherProcess('settings', latest);
 
     const settings = { github_user_whitelist: ['carol'] };
     const stale = await post(routes.postSettings, { settings, expectedRevision: configRevision(original.github_user_whitelist) });
     assert.equal(stale.statusCode, 409);
     assert.equal(stale.body.code, 'STALE_REVISION');
     assert.deepEqual(await core.loadSettings({ fresh: true }), latest);
+    assert.deepEqual(await core.loadSettings(), original);
 
-    const saved = await post(routes.postSettings, { settings, expectedRevision: configRevision(latest.github_user_whitelist) });
+    const saved = await post(routes.postSettings, { settings, expectedRevision: configRevision(['bob']) });
     assert.equal(saved.statusCode, 200);
     assert.deepEqual(await core.loadSettings({ fresh: true }), { ...latest, ...settings });
 });
