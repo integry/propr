@@ -44,7 +44,9 @@ provided separately by `integry/propr-routing` and must implement this contract:
   Redirects are rejected, and the relay bearer
   credential is never forwarded to the object store.
 - `POST /v1/preview-artifacts/:id/finalize` accepts version, object key,
-  size/type/hash. The relay verifies the stored object before returning a
+  size/type/hash, and an optional boolean `inline`. The client sends `inline: true`
+  for images without a GitHub attachment when the repository allows public image
+  links. The relay verifies the stored object before returning a
   `PreviewArtifactV1`: `version: 1`, `artifactId`, `state: 'ready'`, verified
   size/type/hash, all persisted task/repository/PR/filename metadata,
   `viewerUrl`, and `retentionExpiresAt`. The client checks these against the grant
@@ -54,6 +56,10 @@ provided separately by `integry/propr-routing` and must implement this contract:
   trusted Connect origin, with no credentials, query string, or fragment. Connect
   must require viewer authentication and authorize repository access on every
   request; the URL itself grants no access.
+  Inline images require a Connect relay that returns `inlineUrl` from finalize.
+  The client accepts HTTPS inline URLs on the configured Connect origin. If
+  finalize does not return a usable `inlineUrl`, the publisher links the
+  authenticated original when available.
 - `DELETE /v1/preview-artifacts/:id` is used only when `deleteSupported` is true.
   It returns a successful HTTP status. No automatic mutation retries are made;
   the relay must expire abandoned upload reservations.
@@ -70,13 +76,13 @@ malformed statuses fail closed. Future v2 support can be added alongside v1.
 
 ## Publication outcomes
 
-`storeManagedVisualPreviewOriginals(evidence, { taskId, repository, pullRequestNumber? })`
+`storeManagedVisualPreviewOriginals(evidence, { taskId, repository, pullRequestNumber?, inlineAssetIndexes? })`
 returns one versioned result per input asset, in input order. Each result includes
 `version: 1`, `assetIndex`, and `relativePath` (the index disambiguates duplicate
 paths), plus either `{ stored: true, artifact: PreviewArtifactV1 }` or
-`{ stored: false, code }`. Successful artifacts carry the trusted `viewerUrl` and
-retention metadata, so the publisher can render links without uploading
-again. Staged evidence retains its task ID for existing publication callers.
+`{ stored: false, code }`. Successful artifacts carry the trusted `viewerUrl`,
+retention metadata, and the optional `inlineUrl` for assets requested inline.
+Staged evidence retains its task ID for existing publication callers.
 
 Failures are isolated per asset, including local file errors and unavailable or
 disabled storage. Codes are a bounded union (`PreviewStorageErrorCodeV1`,

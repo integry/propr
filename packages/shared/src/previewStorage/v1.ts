@@ -5,6 +5,17 @@ export const PREVIEW_STORAGE_V1_DEFAULTS = {
   retentionDays: 90,
 } as const;
 
+export const CONNECT_INLINE_PREVIEW_POLICIES = ['auto', 'public', 'originals-only'] as const;
+export type ConnectInlinePreviewPolicy = typeof CONNECT_INLINE_PREVIEW_POLICIES[number];
+
+export function isConnectInlinePreviewPolicy(value: unknown): value is ConnectInlinePreviewPolicy {
+  return CONNECT_INLINE_PREVIEW_POLICIES.some(policy => policy === value);
+}
+
+export function supportsPreviewInlineDerivative(contentType: string): boolean {
+  return ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(contentType);
+}
+
 export interface PreviewStorageStatusV1 {
   version: 1;
   installationId: number;
@@ -51,12 +62,14 @@ export interface PreviewUploadV1 extends PreviewUploadRequestV1 {
 export interface PreviewFinalizeRequestV1 extends PreviewObjectV1 {
   version: 1;
   objectKey: string;
+  inline?: boolean;
 }
 /** Safe finalized projection for publishers/APIs; contains no object-store credentials or keys. */
 export interface PreviewArtifactV1 extends PreviewUploadRequestV1 {
   artifactId: string;
   state: 'ready';
   viewerUrl: string;
+  inlineUrl?: string;
   retentionExpiresAt: string;
 }
 export type PreviewStorageErrorCodeV1 =
@@ -161,6 +174,7 @@ export function parsePreviewArtifactV1(value: unknown, trustedConnectOrigin: str
   if (!record(value) || !artifactIdentity(value) || value.state !== 'ready'
     || typeof value.viewerUrl !== 'string' || value.viewerUrl.length > 2048
     || typeof value.retentionExpiresAt !== 'string' || !Number.isFinite(Date.parse(value.retentionExpiresAt))) return undefined;
+  let inlineUrl: string | undefined;
   try {
     const trusted = new URL(trustedConnectOrigin);
     const viewer = new URL(value.viewerUrl);
@@ -170,13 +184,26 @@ export function parsePreviewArtifactV1(value: unknown, trustedConnectOrigin: str
       || viewer.protocol !== 'https:' || viewer.origin !== trusted.origin
       || viewer.username || viewer.password || viewer.search || viewer.hash
       || /[\s\\]/.test(value.viewerUrl)) return undefined;
+    inlineUrl = parsePreviewInlineUrl(value.inlineUrl, trusted.origin);
   } catch { return undefined; }
   const original = parsePreviewUploadRequestV1(value);
   return original ? {
     ...original, artifactId: value.artifactId as string, state: 'ready',
     viewerUrl: value.viewerUrl, retentionExpiresAt: value.retentionExpiresAt,
+    ...(inlineUrl ? { inlineUrl } : {}),
   } : undefined;
 }
+function parsePreviewInlineUrl(value: unknown, trustedConnectOrigin: string): string | undefined {
+  if (typeof value !== 'string' || value.length > 2048) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && url.origin === trustedConnectOrigin && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch { return undefined; }
+  return undefined;
+}
+
 export function parseManagedPreviewStorageStatus(value: unknown): ManagedPreviewStorageStatus | undefined {
   if (!record(value) || value.version !== 1
     || !['enabled', 'plus_required', 'disabled', 'unavailable'].includes(value.state as string)

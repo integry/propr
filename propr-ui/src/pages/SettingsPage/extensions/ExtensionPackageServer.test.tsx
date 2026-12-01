@@ -107,8 +107,16 @@ describe('local package servers', () => {
     fireEvent.change(within(form).getByLabelText(/^Exact version/), { target: { value: '1.0.0' } });
     fireEvent.change(within(form).getByLabelText('New secret variable name'), { target: { value: 'api_token' } });
     fireEvent.click(within(form).getByRole('button', { name: 'Add secret variable' }));
-    fireEvent.change(within(form).getByLabelText(/^API_TOKEN/), { target: { value: 'synthetic-secret' } });
-    expect(within(form).getByLabelText(/^API_TOKEN/)).toHaveAttribute('type', 'password');
+    const secret = within(form).getByLabelText(/^API_TOKEN/);
+    const maskingClass = '[&:not(:placeholder-shown)]:[-webkit-text-security:disc]';
+    fireEvent.change(secret, { target: { value: 'synthetic-secret' } });
+    expect(secret).toHaveAttribute('type', 'text');
+    expect(secret).toHaveAttribute('autocomplete', 'off');
+    expect(secret).toHaveClass(maskingClass);
+    fireEvent.click(within(form).getByRole('button', { name: 'Show API_TOKEN' }));
+    expect(secret).not.toHaveClass(maskingClass);
+    fireEvent.click(within(form).getByRole('button', { name: 'Hide API_TOKEN' }));
+    expect(secret).toHaveClass(maskingClass);
     expect(within(form).getByText(/same container as the agent/)).toHaveTextContent('narrowly scoped credential');
     fireEvent.click(within(form).getByRole('button', { name: 'Add server' }));
     expect(await within(form).findByRole('alert')).toHaveTextContent('Confirm that the secret values are readable inside the task container');

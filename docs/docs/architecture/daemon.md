@@ -95,7 +95,7 @@ llm-antigravity-opus55
 
 Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Argon, Flash and Claude support low / medium / high, and GPT-OSS uses medium.
 
-If an issue carries a trigger label but no model label, ProPR falls back to the deployment default model (`DEFAULT_CLAUDE_MODEL`, or the catalog default when unset). The exact model labels available in a deployment come from AI Agents in the Web UI.
+If an issue carries a trigger label but no model label, ProPR uses the default configured agent and its model. The exact model labels available in a deployment come from AI Agents in the Web UI.
 
 Reasoning level labels override the global `model_reasoning_level` setting for one issue. They match `level-low`, `level-medium`, `level-high`, `level-xhigh`, `level-max`, `level-ultra`, `level-ultracode`, or `level-auto`, case-insensitively. If multiple valid reasoning labels are present on the same item, ProPR chooses the highest-priority level in this order: `ultracode`, `ultra`, `max`, `xhigh`, `high`, `medium`, `low`, `auto`; additional valid reasoning labels are logged as a warning. For PR follow-ups, a reasoning label directly on the PR takes precedence over any reasoning label on its linked issue. Reasoning labels do not expand the job matrix, so an issue with multiple `base-*` or `llm-*` labels still creates the same number of jobs, with the selected reasoning level stamped onto each child job.
 
@@ -129,13 +129,11 @@ Common settings:
 
 ```bash
 # Repository monitoring
-GITHUB_REPOS_TO_MONITOR=owner/repo1,owner/repo2
 POLLING_INTERVAL_MS=60000
 
 # Label configuration
-PRIMARY_PROCESSING_LABELS=AI,propr
 MODEL_LABEL_PATTERN=^llm-(.+)$
-DEFAULT_CLAUDE_MODEL=<model-id-used-when-no-llm-label-is-present>
+
 
 # Event intake mode: routing_websocket (default), polling, or direct_webhook.
 # GH_WEBHOOK_SECRET applies only to direct_webhook (your own GitHub App).

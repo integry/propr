@@ -49,6 +49,7 @@ import {
   createTankCommand,
   createRelayCommand,
   createRuntimeCommand,
+  createDeployCommand,
   createHandoffsCommand,
   createPluginCommand,
   runChecks,
@@ -429,6 +430,7 @@ program.addCommand(createConnectCommand());
 program.addCommand(createTankCommand());
 program.addCommand(createRelayCommand());
 program.addCommand(createRuntimeCommand());
+program.addCommand(createDeployCommand());
 program.addCommand(createHandoffsCommand());
 program.addCommand(createConfigCommand());
 

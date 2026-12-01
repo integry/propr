@@ -121,7 +121,7 @@ test("an existing intake config pre-selects keep, so a blank Enter never rewrite
   assert.equal(defaultIntakeChoice("none", { intakeConfigured: true }), "keep");
 });
 
-test("a running backend saves through settings and mirrors into .env", async () => {
+test("a running backend saves the whitelist through settings only", async () => {
   const settings: string[][] = [];
   const env: string[][] = [];
   const result = await saveWhitelist({
@@ -139,7 +139,7 @@ test("a running backend saves through settings and mirrors into .env", async () 
   assert.equal(result.count, 2);
   assert.equal(result.error, undefined);
   assert.deepEqual(settings, [["alice", "bob"]], "saved through the settings API");
-  assert.deepEqual(env, [["alice", "bob"]], "and mirrored into .env");
+  assert.deepEqual(env, []);
 });
 
 test("a down backend saves to .env only", async () => {

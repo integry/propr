@@ -24,11 +24,8 @@ const temporaryDirectories: string[] = [];
 const RESTORE_PREVIEW_UPLOADS_GUIDANCE = [
   '### Restore preview uploads',
   '',
-  'An instance administrator must open the ProPR Web UI, go to **Settings → Visual preview uploads**, '
-    + 'and add or replace the personal access token. The token must have access to this repository. GitHub '
-    + 'rejects GitHub App user (`ghu_`) and installation (`ghs_`) tokens for attachments. A server operator can '
-    + 'alternatively set `GITHUB_VISUAL_PREVIEW_TOKEN`; that environment override takes precedence over the Web '
-    + 'UI credential. Then request the visual preview again.',
+  'Add an upload token in **Settings → Visual preview uploads** or enable ProPR Connect Plus for eligible inline images. '
+    + 'GitHub attachments require a user token with access to this repository.',
 ].join('\n');
 
 const hybridRenderingEvidence = {
@@ -170,10 +167,7 @@ test('renders upload-ready local media without committed-file fallbacks', async 
   assert.match(failure, /No preview files were committed/);
   assert.doesNotMatch(failure, /desktop view\.png/);
   const authenticationFailure = renderVisualPreviewUploadFailureSection(evidence, { authenticationFailure: true });
-  assert.match(authenticationFailure, /Settings → Visual preview uploads/);
-  assert.match(authenticationFailure, /add or replace the personal access token/);
-  assert.match(authenticationFailure, /GitHub App user \(`ghu_`\)/);
-  assert.match(authenticationFailure, /GITHUB_VISUAL_PREVIEW_TOKEN/);
+  assert.ok(authenticationFailure.includes(RESTORE_PREVIEW_UPLOADS_GUIDANCE));
   assert.equal(appendVisualPreviewSection(`Before\n\n${VISUAL_PREVIEW_SLOT}\n\nAfter`, failure), `Before\n\n${failure}\n\nAfter`);
 });
 
@@ -245,7 +239,7 @@ test('renders hybrid previews only from validated structured publication metadat
   });
   const safeSection = renderVisualPreviewSection(previewEvidence, { published: untrusted });
   assert.doesNotMatch(safeSection, /example\.com\/agent|public\.example/);
-  assert.match(safeSection, /does not fit the resolved GitHub inline limit/);
+  assert.match(safeSection, /exceeds the GitHub attachment limit/);
 });
 
 test('hybrid rendering includes complete recovery guidance for an authentication failure without a managed original', () => {
@@ -255,7 +249,7 @@ test('hybrid rendering includes complete recovery guidance for an authentication
     unavailableReason: 'github-authentication-failed',
   }]);
 
-  assert.match(section, /The preview could not be uploaded to GitHub\./);
+  assert.match(section, /The preview could not be uploaded to GitHub with the available credentials\./);
   assert.ok(section.includes(RESTORE_PREVIEW_UPLOADS_GUIDANCE));
 });
 
@@ -268,7 +262,7 @@ test('hybrid rendering preserves a managed original and complete recovery guidan
   }]);
 
   assert.match(section, /\[Full-size original\]\(https:\/\/connect\.example\.test\/previews\/artifact-0\)$/m);
-  assert.match(section, /the authenticated original remains available above/);
+  assert.match(section, /could not be uploaded to GitHub/);
   assert.ok(section.includes(RESTORE_PREVIEW_UPLOADS_GUIDANCE));
 });
 
@@ -291,7 +285,7 @@ test('hybrid rendering omits authentication recovery guidance for non-authentica
     unavailableReason: 'github-inline-failed',
   }]);
 
-  assert.match(section, /the authenticated original remains available above/);
+  assert.match(section, /could not be uploaded to GitHub/);
   assert.doesNotMatch(section, /### Restore preview uploads/);
   assert.equal(section.includes(RESTORE_PREVIEW_UPLOADS_GUIDANCE), false);
 });

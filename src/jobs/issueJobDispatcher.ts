@@ -1,4 +1,4 @@
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
@@ -16,7 +16,8 @@ import type { RepoValidationResult } from '@propr/core';
 
 type RepoValidation = RepoValidationResult;
 import { issueQueue, type IssueJobData, type JobResult } from '@propr/core';
-import { getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError } from '@propr/core';
+import { getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError } from '@propr/core';
+import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 import { AgentRegistry } from '@propr/core';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
@@ -194,12 +195,6 @@ async function resolveDispatchTargets(
         }, 'Multiple reasoning level labels found; using highest-priority label');
     }
 
-    // Get all configured custom labels from agents
-    const customLabels = await deps.getAllCustomLabels();
-    const customLabelMatches = labels.filter(l =>
-        customLabels.some(cl => cl.toLowerCase() === l.toLowerCase())
-    );
-
     const basesToProcess: BaseToProcess[] = baseLabels.length > 0
         ? baseLabels.map(l => ({ branch: l.substring('base-'.length), label: l }))
         : [{ branch: defaultBranch, label: null }];
@@ -211,7 +206,7 @@ async function resolveDispatchTargets(
     if (llmLabels.length > 0) {
         for (const label of llmLabels) {
             const llmPart = label.substring('llm-'.length);
-            const resolution = await deps.resolveLlmLabel(llmPart);
+            const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
             agentModelsToProcess.push({
                 agentAlias: resolution.agentAlias,
                 model: resolution.model,
@@ -224,6 +219,9 @@ async function resolveDispatchTargets(
             }, 'Resolved LLM label');
         }
     }
+
+    const customLabels = await deps.getAllCustomLabels();
+    const customLabelMatches = labels.filter(label => customLabels.some(custom => custom.toLowerCase() === label.toLowerCase()));
 
     // Then, process custom labels (that don't overlap with llm- labels)
     if (customLabelMatches.length > 0) {
@@ -248,7 +246,7 @@ async function resolveDispatchTargets(
     if (agentModelsToProcess.length === 0) {
         // No LLM or custom labels - use default agent from settings
         const { agentAlias, modelToUse } = await deps.resolveDefaultAgentForDispatcher(correlatedLogger);
-        const resolvedModel = modelToUse || process.env.DEFAULT_CLAUDE_MODEL || deps.getDefaultModel();
+        const resolvedModel = modelToUse || deps.getDefaultModel();
 
         if (!resolvedModel) {
             throw new NoDefaultModelConfiguredError();
@@ -443,6 +441,31 @@ async function settleCarriedCommand(issueRef: IssueJobData, storedData: IssueJob
     }
 }
 
+async function handleDispatchFailure(
+    error: unknown,
+    context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
+    deps: DispatcherDeps,
+): Promise<never> {
+    const { job, issueRef, submission, octokit, log } = context;
+    const { id: jobId } = job;
+    if (error instanceof UnknownAgentAliasError && octokit) {
+        log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
+        await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
+            kind: 'agent-configuration', scope: 'dispatch', fingerprint: error.alias, body: error.message,
+        }, { log });
+        if (submission) await deps.recordDispatchFailure(submission.id, error.message);
+        throw new UnrecoverableError(error.message);
+    }
+    if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
+    log.error({
+        jobId,
+        issue: issueRef.number,
+        errMessage: (error as Error).message,
+        stack: (error as Error).stack
+    }, 'Error in matrix dispatcher, job will fail and not dispatch children');
+    throw error;
+}
+
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
     const { id: jobId, name: jobName, data: issueRef } = job;
     const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
@@ -458,7 +481,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');
 
-    let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+    let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
     let currentIssueData: CurrentIssueData;
     let repoValidation: RepoValidation;
 
@@ -470,8 +493,9 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             'get_authenticated_octokit_dispatcher'
         );
 
+        const issueClient = octokit;
         currentIssueData = await deps.withRetry(
-            () => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
                 owner: issueRef.repoOwner,
                 repo: issueRef.repoName,
                 issue_number: issueRef.number,
@@ -550,13 +574,6 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         return { status: 'dispatched', jobsEnqueued, issueNumber: issueRef.number };
 
     } catch (error) {
-        if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
-        correlatedLogger.error({
-            jobId,
-            issue: issueRef.number,
-            errMessage: (error as Error).message,
-            stack: (error as Error).stack
-        }, 'Error in matrix dispatcher, job will fail and not dispatch children');
-        throw error;
+        return handleDispatchFailure(error, { job, issueRef, submission, octokit, log: correlatedLogger }, deps);
     }
 }

@@ -6,6 +6,8 @@ import { NetworkEgressDetail, NetworkEgressIcon } from './NetworkEgressDetail';
 import { AgentRuntimeDetail } from './AgentRuntimeDetail';
 import { foldAgentRuntimeEvent, isAgentRuntimeEvent } from './agentRuntime';
 import { getReplacementEventLabel } from './timelineEventLabels';
+import { executionStarts } from './executionHistory';
+import { getModelDisplayName } from '../../utils/modelDisplay';
 import { isNetworkEgress, networkEgressLabel, networkEgressNeedsAttention } from './networkEgress';
 import { formatDateOnly, formatTimeOnly, formatRelativeTime } from './utils';
 import { RUN_DURATION_COLUMN, RUN_LEAD_INSET, RUN_TAG_COLUMN } from './runTimelineColumns';
@@ -25,6 +27,7 @@ interface TaskStatusTableProps {
 }
 
 const isBudgetExceeded = (item: HistoryItem): boolean => item.metadata?.event === 'budget.exceeded';
+const routingModelName = (model?: string): string | undefined => model ? getModelDisplayName(model) : undefined;
 
 const BUDGET_SOURCE_LABELS = { override: 'task override', workflow: '.propr/workflow.yml', instance_default: 'instance default' } as const;
 
@@ -68,6 +71,8 @@ const getEventLabel = (item: HistoryItem): string | null => {
   if (item.metadata?.repositoryWorkflowDeferrals || item.metadata?.agentCapacityDeferrals) return `Waiting for ${item.metadata.repositoryWorkflowDeferrals ? 'Repository' : 'Agent'} Capacity`;
   if (isBudgetExceeded(item)) return 'Spend Cap Reached';
   if (isAgentRuntimeEvent(item)) return 'Agent CLI';
+  if (item.metadata?.event === 'review.digest') return item.metadata.description || 'Review Digest Prepared';
+  if (item.metadata?.event === 'repository.validation') return item.reason || 'Repository Validation';
   return extensionsEventLabel(item.metadata) ?? networkEgressLabel(item);
 };
 
@@ -76,26 +81,21 @@ const getClaudeExecutionLabel = (item: HistoryItem, index: number, history: Hist
   if (routing) {
     const attempt = routing.attemptNumber ?? history.slice(0, index + 1)
       .filter(entry => entry.metadata?.syntheticRouting).length;
-    const physical = [routing.physicalAgentAlias, routing.physicalModel].filter(Boolean).join(' · ');
+    const physical = [routing.physicalAgentAlias, routingModelName(routing.physicalModel)].filter(Boolean).join(' · ');
     return `Pool attempt ${attempt}${physical ? ` — ${physical}` : ''}`;
   }
   const isReview = commandMode === 'review';
   const isFix = commandMode === 'fix';
-  const claudeCount = history.slice(0, index + 1).filter(h => {
-    const s = h.state?.toUpperCase();
-    return (s === 'CLAUDE_EXECUTION' || s === 'CLAUDE_EXECUTION_STARTED') && !isBudgetExceeded(h) && !isNetworkEgress(h) && !isAgentRuntimeEvent(h);
-  }).length;
-
   const isReport = commandMode === AUTOMATION_REPORT_MODE;
   const actionLabel = isReport ? 'Generating Report' : isReview ? 'Reviewing' : isFix ? 'Applying Fix' : 'Implementing Changes';
   const completedLabel = isReport ? 'Report Generated' : isReview ? 'Review Completed' : isFix ? 'Fix Completed' : 'Implementation Completed';
 
-  if (item.reason?.toLowerCase().includes('completed')) return completedLabel;
-  if (item.reason?.toLowerCase().includes('started')) {
-    return claudeCount === 1 ? actionLabel : `Retry ${actionLabel} ${claudeCount}`;
+  if (!item.metadata?.event && /\bexecution completed\b/i.test(item.reason ?? '')) return completedLabel;
+  const starts = executionStarts(history.slice(0, index + 1));
+  if (starts.includes(history[index])) {
+    return starts.length === 1 ? actionLabel : `Retry ${actionLabel} ${starts.length}`;
   }
-  if (item.metadata?.description) return item.metadata.description;
-  return claudeCount === 1 ? actionLabel : `Retry ${actionLabel} ${claudeCount}`;
+  return item.metadata?.description || item.reason || actionLabel;
 };
 
 const TimelineIcon: React.FC<{ state: string; isRunning: boolean; isFailure: boolean; isCancelled: boolean; isBudgetStop?: boolean; isReport?: boolean }> = ({
@@ -216,7 +216,7 @@ const TimelineContent: React.FC<{
           <PushFailureDetails metadata={item.metadata} />
           {routing && (
             <div className="mt-0.5 break-words text-[10px] text-slate-500">
-              Virtual {routing.virtualAgentAlias} · {routing.virtualModel}
+              Virtual {routing.virtualAgentAlias} · {routingModelName(routing.virtualModel)}
               {routing.selectionReason ? ` · ${routing.selectionReason}` : ''}
             </div>
           )}
@@ -420,7 +420,7 @@ const TaskStatusTable: React.FC<TaskStatusTableProps> = ({ history, compact = fa
     const processed = timelineHistory.map((item, index) => {
       const nextItem = timelineHistory[index + 1];
       const duration = nextItem && item.timestamp && nextItem.timestamp
-        ? new Date(nextItem.timestamp).getTime() - new Date(item.timestamp).getTime()
+        ? Math.max(0, new Date(nextItem.timestamp).getTime() - new Date(item.timestamp).getTime())
         : null;
 
       if (duration !== null && duration > maxDur) {

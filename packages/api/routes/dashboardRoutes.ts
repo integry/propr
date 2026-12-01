@@ -18,6 +18,7 @@ import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
+import type { DashboardAgentIntake } from '../services/dashboardAgentIntake.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { validatePositiveInteger, validateStringLength } from './validation.js';
 import { repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
@@ -47,6 +48,7 @@ const MAX_OUTCOME_SEARCH_LENGTH = 200;
 export interface DashboardRoutesDeps {
   db: Knex;
   completedRows?: CompletionLoader;
+  readAgentIntake?: (repository: string) => Promise<DashboardAgentIntake | undefined>;
   redisClient: RedisClientType;
   taskQueue: Pick<Queue, 'isPaused' | 'getActiveCount'>;
   /**
@@ -283,12 +285,19 @@ export function createDashboardRoutes(deps: DashboardRoutesDeps) {
     const repository = await readRepositoryFilter(req, res);
     if (repository === null) return;
     try {
-      const work = await timeApiStage('dashboard.attention', () =>
-        loadDashboardWork(db, repository, { now: now(), ownerId: req.user?.id ? String(req.user.id) : null }));
+      const [work, agentIntake] = await Promise.all([
+        timeApiStage('dashboard.attention', () =>
+          loadDashboardWork(db, repository, { now: now(), ownerId: req.user?.id ? String(req.user.id) : null })),
+        deps.readAgentIntake?.(repository).catch(error => {
+          console.warn('Could not read agent intake attention', error);
+          return undefined;
+        }),
+      ]);
       const blocked = work.attention.filter(item => item.category === 'blocked').length;
       res.json({
         repository,
         items: work.attention,
+        ...(agentIntake ? { agentIntake } : {}),
         counts: {
           blocked,
           decisions: work.attention.length - blocked,

@@ -72,7 +72,7 @@ export const FOLLOWUP_ASSIGNMENT_NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60;
 /** The logins ProPR itself comments as. */
 export function getSystemBotUsernames(): Set<string> {
     return new Set(
-        [getBotUsername(), process.env.GITHUB_BOT_USERNAME, 'propr-dev[bot]']
+        [getBotUsername(), 'propr-dev[bot]']
             .filter((value): value is string => typeof value === 'string' && value.length > 0)
     );
 }

@@ -55,7 +55,7 @@ for (const deferred of [false, true]) test(`the PR lock is held until the worktr
     const log = { debug: noOp, info: noOp, warn: noOp, error: noOp };
     await cleanupJob({
         skipPendingCommentFollowup: deferred,
-        beforeReleaseLock: async () => { events.push('heartbeat-stopped'); },
+        releaseLock: async () => { events.push('heartbeat-stopped', 'lock-released'); return true; },
         stateManager: { getTaskState: async () => null } as never, lockKey: 'lock:pr:acme:web:42', lockToken: 'token', taskId: 'task-1',
         localRepoPath: '/repo', worktreeInfo: { worktreePath: '/worktrees/pr-42', branchName: 'feature' } as never,
         repoOwner: 'acme', repoName: 'web', pullRequestNumber: 42, jobBranchName: 'feature', jobLlm: null,

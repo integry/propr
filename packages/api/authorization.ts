@@ -3,6 +3,7 @@ import type { Knex } from 'knex';
 import { db } from '@propr/core';
 import {
     INSTANCE_PERMISSIONS,
+    parseBootstrapAdminUsernames,
     type AuthenticatedInstanceUser,
     type InstanceAuthorizationSource,
     type InstanceMemberSource,
@@ -31,12 +32,7 @@ interface InstanceMemberRow {
 const ADMIN_PERMISSIONS: InstancePermission[] = [...INSTANCE_PERMISSIONS];
 
 export function getBootstrapAdminUsernames(): string[] {
-    return [...new Set(
-        (process.env.PROPR_ADMIN_USERS || '')
-            .split(',')
-            .map(value => value.trim().toLowerCase())
-            .filter(Boolean)
-    )];
+    return parseBootstrapAdminUsernames(process.env.PROPR_ADMIN_USERS);
 }
 
 export function isBootstrapAdmin(username: string): boolean {

@@ -18,6 +18,7 @@ test('API process answers errors, unknown routes and 401s as JSON with security 
   process.env.SESSION_SECRET = 'synthetic-test-session-secret-with-enough-entropy-123456789';
   process.env.SYSTEM_TASK_SECRET = 'synthetic-test-custody-root';
   process.env.PROPR_API_RATE_LIMIT_MAX = '1000';
+  process.env.MCP_ENABLED = 'false';
   const demo = await import('../demoMode.js');
   mock.module('../demoMode.js', { namedExports: { ...demo, configureDemoMode: () => true, isDemoMode: () => false } });
   const auth = await import('../auth.js');
@@ -34,8 +35,8 @@ test('API process answers errors, unknown routes and 401s as JSON with security 
     next();
   });
   await initRedis(); setupRoutes();
-  // A route mounted after setupRoutes (as the lazy MCP browser routes are) is
-  // still reachable, and its errors still reach the JSON final handler.
+  // With the MCP browser router disabled, routes added after setupRoutes are
+  // still reachable and their errors reach the JSON final handler.
   app.get('/mcp/late-route', () => { throw new Error('/usr/src/app/secret/path.js exploded'); });
   const server = app.listen(0, '127.0.0.1'); await new Promise<void>(r => server.once('listening', r));
   t.after(async () => { await new Promise<void>(r => server.close(() => r())); await core.closeConnection(); mock.restoreAll(); await fs.rm(root, { recursive: true, force: true }); });
@@ -81,6 +82,7 @@ test('API process answers errors, unknown routes and 401s as JSON with security 
   await expectJsonError(await fetch(`${base}/api/definitely/not/a/route`, { method: 'POST', headers: { ...json, ...member }, body: '{}' }), 404, 'NOT_FOUND');
   await expectJsonError(await fetch(`${base}/health/extra`), 404, 'NOT_FOUND');
   await expectJsonError(await fetch(`${base}/mcp/unknown`), 404, 'NOT_FOUND');
+  await expectJsonError(await fetch(`${base}/mcp/apps`), 404, 'NOT_FOUND');
   await expectJsonError(await fetch(`${base}/mcp/late-route`), 500, 'INTERNAL_ERROR');
   const health = await fetch(`${base}/health`);
   assert.equal(health.status, 200);

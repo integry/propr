@@ -86,6 +86,7 @@ export interface ExecuteWorktreeResult {
 export interface ExecutionParams {
   octokit: Awaited<ReturnType<typeof import('@propr/core').getAuthenticatedOctokit>>;
   worktreeInfo: WorktreeInfo;
+  fileChangesBase: string;
   issueRef: IssueJobData;
   githubToken: GitHubToken;
   currentIssueData: CurrentIssueData;

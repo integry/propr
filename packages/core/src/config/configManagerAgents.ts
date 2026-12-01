@@ -43,6 +43,8 @@ export interface AgentConfig {
     cliVersionType?: CliVersionType;
     cliVersion?: string;
     cliVersionResolved?: string;
+    /** Agent runtime the runs use (`docker`, `sprites`); unset follows PROPR_AGENT_RUNTIME. */
+    runtime?: string;
 }
 
 /**
@@ -144,23 +146,6 @@ export interface AgentTankSettings {
 export const DEFAULT_AGENT_TANK_URL = 'http://0.0.0.0:3456';
 
 /**
- * Environment fallback for headless/automated deployments that configure the
- * stack entirely through `.env` and never open the Settings UI. Database
- * settings still win; this only fills in a missing record.
- */
-function environmentModeFallback(): AgentTankMode | undefined {
-    const raw = process.env.AGENT_TANK_MODE?.trim();
-    if (!raw) return undefined;
-    const normalized = normalizeAgentTankMode(raw);
-    // normalizeAgentTankMode is total, so an unrecognized value silently becomes
-    // 'disabled'. Log it instead of pretending the operator asked for that.
-    if (normalized === 'disabled' && raw !== 'disabled') {
-        logger.warn({ AGENT_TANK_MODE: raw }, 'Unrecognized AGENT_TANK_MODE; treating Agent Tank as disabled');
-    }
-    return normalized;
-}
-
-/**
  * Accepts both the current `{ mode, url }` shape and the legacy
  * `{ enabled, url }` shape written before bundled mode existed.
  */
@@ -169,13 +154,13 @@ export function normalizeAgentTankSettings(raw: unknown): AgentTankSettings {
     const mode = 'mode' in record
         ? normalizeAgentTankMode(record.mode)
         // No `mode` key at all means this record predates the feature (or is
-        // empty). Derive from the legacy boolean, then from the environment.
+        // empty). Derive from the legacy boolean when present.
         : ('enabled' in record
             ? agentTankModeFromLegacyEnabled(record.enabled)
-            : environmentModeFallback() ?? 'disabled');
+            : 'disabled');
     const url = typeof record.url === 'string' && record.url.trim()
         ? record.url.trim()
-        : (process.env.AGENT_TANK_URL?.trim() || DEFAULT_AGENT_TANK_URL);
+        : DEFAULT_AGENT_TANK_URL;
     return { mode, enabled: mode !== 'disabled', url };
 }
 

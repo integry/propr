@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { ExtensionLibraryServer, ExtensionOAuthCheckResult } from '@propr/shared';
 import { checkExtensionOAuth } from '../../../api/extensionProfilesApi';
+import SecretInput from '../SecretInput';
 import { NO_PUBLIC_URL } from './ExtensionOAuthConnection';
 import { buttonClass, hintClass, inputClass, labelClass } from './extensionUi';
 
@@ -31,16 +32,19 @@ function OAuthCheckResult({ result }: { result: ExtensionOAuthCheckResult }) {
 
 /** The write-only secret of a pre-registered client. */
 function ClientSecretField({ configured, secret, dropped, onSecret }: { configured: boolean; secret: string; dropped: boolean; onSecret: (secret: string) => void }) {
+  const id = useId();
   const kept = configured && !dropped;
   return (
-    <label className={labelClass}>
-      Client secret{' '}
-      <span className="text-[12px] text-slate-500">({kept ? 'saved' : 'not set'})</span>
-      <input type="password" autoComplete="new-password" className={inputClass} value={secret}
+    <div>
+      <label className={labelClass} htmlFor={id}>
+        Client secret{' '}
+        <span className="text-[12px] text-slate-500">({kept ? 'saved' : 'not set'})</span>
+      </label>
+      <SecretInput id={id} label="client secret" className={inputClass} value={secret}
         placeholder={kept ? 'Leave blank to keep the saved secret' : 'Optional; only if the provider issued one'}
-        onChange={event => onSecret(event.target.value)} />
+        onChange={onSecret} />
       {configured && dropped && !secret && <span className="mt-1 block text-[12px] text-amber-800">Changing the name, endpoint or client id clears the stored secret. Enter it again.</span>}
-    </label>
+    </div>
   );
 }
 

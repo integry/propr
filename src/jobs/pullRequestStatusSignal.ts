@@ -32,8 +32,8 @@ export function signalPullRequestStatus(repository: string | null | undefined, p
  */
 export async function enablePullRequestStatusMaintenance(options: { backfill?: boolean } = {}): Promise<void> {
     try {
-        const core = await import('@propr/core') as { enablePullRequestStatusSync?: (deps?: object, options?: { backfill?: boolean }) => void };
-        core.enablePullRequestStatusSync?.({}, options);
+        const core = await import('@propr/core') as { enablePullRequestStatusSync?: (deps?: object, options?: { backfill?: boolean; pauseWithAgentIntake?: boolean }) => void };
+        core.enablePullRequestStatusSync?.({}, { ...options, pauseWithAgentIntake: true });
         maintenanceEnabled = true;
     } catch {
         // Status maintenance is optional; the process keeps running without it.

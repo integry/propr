@@ -279,6 +279,18 @@ export async function resolvePRCommentAgent(llm: string | null | undefined, corr
     return { agentAlias: resolvedAlias, model: resolvedModel };
 }
 
+export async function resolvePRCommentRuntime(llm: string | null | undefined, correlatedLogger: Logger) {
+    const { getAgentRuntime } = await import('@propr/core');
+    try {
+        const { agentAlias } = await resolvePRCommentAgent(llm, correlatedLogger);
+        return getAgentRuntime(AgentRegistry.getInstance().getAgentByAlias(agentAlias)?.config);
+    } catch (error) {
+        // Jobs that need no agent can still pass the gate without a configured model.
+        if (error instanceof NoDefaultModelConfiguredError) return getAgentRuntime();
+        throw error;
+    }
+}
+
 export interface AgentExecutionParams {
     llm: string | null | undefined;
     worktreePath: string;

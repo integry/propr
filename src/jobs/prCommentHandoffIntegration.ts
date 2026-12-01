@@ -278,6 +278,9 @@ export interface PredecessorHandoffGateParams {
     lockKey: string;
     lockToken: string;
     correlatedLogger: Logger;
+    releaseLock?: () => Promise<boolean>;
+    /** The caller's lease heartbeat aborts this signal if ownership is lost. */
+    executionSignal?: AbortSignal;
     /**
      * How the pull request was closed, or null while it is open. Read only when
      * a predecessor blocks this writer: a merged or closed pull request ends the
@@ -351,8 +354,9 @@ function predecessorBlockReason(adoption: Awaited<ReturnType<typeof adoptPredece
  */
 export async function gatePredecessorHandoff(params: PredecessorHandoffGateParams): Promise<JobResult | undefined> {
     const { job, ref, taskId, stateManager, redisClient, correlatedLogger } = params;
+    const releaseLock = params.releaseLock ?? (() => releasePRProcessingLock(redisClient, params.lockKey, params.lockToken));
     let leaseLost = false;
-    const stopHeartbeat = startPRProcessingLockHeartbeat({
+    const stopHeartbeat = params.executionSignal ? undefined : startPRProcessingLockHeartbeat({
         redisClient, lockKey: params.lockKey, lockToken: params.lockToken,
         onLockLost: () => { leaseLost = true; },
         onError: error => correlatedLogger.warn({ lockKey: params.lockKey, error: (error as Error).message }, 'Failed to renew PR processing lock during predecessor handoff adoption'),
@@ -366,7 +370,7 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
         // state. Persistent supersession falls through as a blocking reason.
         for (let attempt = 0; ; attempt += 1) {
             adoption = await adoptPredecessorFollowupHandoff(
-                { ...ref, currentTaskId: taskId, log: correlatedLogger, lockToken: params.lockToken, isOwnershipLost: () => leaseLost },
+                { ...ref, currentTaskId: taskId, log: correlatedLogger, lockToken: params.lockToken, isOwnershipLost: () => leaseLost || params.executionSignal?.aborted === true },
                 { redis: redisClient, stateManager },
             );
             if (attempt >= 2 || !('resumed' in adoption) || adoption.resumed?.outcome !== 'superseded') break;
@@ -380,17 +384,17 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
         correlatedLogger.warn({ error: (error as Error).message }, 'Predecessor follow-up handoff adoption failed; rescheduling this writer');
         blocked = 'predecessor_recovery_failed';
     } finally {
-        await stopHeartbeat();
+        await stopHeartbeat?.();
     }
     blocked ??= predecessorBlockReason(adoption);
     if (!blocked) {
         if ('releasedCancelledClaimIds' in adoption) cancelledClaimIds.push(...adoption.releasedCancelledClaimIds);
         if (cancelledClaimIds.length === 0) return undefined;
         const skipped = dropReleasedCancelledClaims(params, cancelledClaimIds);
-        if (skipped) await releasePRProcessingLock(redisClient, params.lockKey, params.lockToken);
+        if (skipped) await releaseLock();
         return skipped;
     }
-    const closed = await endWaitOnClosedPullRequest(params, blocked);
+    const closed = await endWaitOnClosedPullRequest(params, blocked, releaseLock);
     if (closed) return closed;
     // Wait in place as the same job and task, backing off: an operator hold
     // can stand for days, and a fresh replacement every minute left thousands
@@ -400,14 +404,14 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
         message: 'A predecessor follow-up handoff blocks this PR; waiting in place',
     });
     if (waited) {
-        await releasePRProcessingLock(redisClient, params.lockKey, params.lockToken);
+        await releaseLock();
         throw new DelayedError();
     }
     const replacementTaskId = await schedulePRCommentRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: params.pickedUpComments,
         delay: 60_000, reason: blocked, correlatedLogger,
     });
-    await releasePRProcessingLock(redisClient, params.lockKey, params.lockToken);
+    await releaseLock();
     return { status: 'rescheduled', reason: blocked, replacementTaskId };
 }
 
@@ -418,7 +422,11 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
  * list, exactly as for a job that finds the pull request closed later on, and
  * the hold itself is released once this job has let go of the PR lease.
  */
-async function endWaitOnClosedPullRequest(params: PredecessorHandoffGateParams, blocked: string): Promise<JobResult | undefined> {
+async function endWaitOnClosedPullRequest(
+    params: PredecessorHandoffGateParams,
+    blocked: string,
+    releaseLock: () => Promise<boolean>,
+): Promise<JobResult | undefined> {
     const { ref, redisClient, correlatedLogger } = params;
     let closure: PullRequestClosure | null = null;
     try {
@@ -427,7 +435,7 @@ async function endWaitOnClosedPullRequest(params: PredecessorHandoffGateParams, 
         correlatedLogger.warn({ error: (error as Error).message }, 'Could not read the pull request state while blocked by a predecessor; waiting');
     }
     if (!closure) return undefined;
-    await releasePRProcessingLock(redisClient, params.lockKey, params.lockToken);
+    await releaseLock();
     const release = await (params.releaseClosedHold ?? releaseHeldHandoffOfClosedPullRequest)(ref, closure, { redis: redisClient as never });
     correlatedLogger.info({ pullRequestNumber: ref.pullRequestNumber, closure, blocked, holdReleased: release.released, releaseReason: release.reason },
         'Pull request is closed; ending the follow-up instead of waiting behind its predecessor');

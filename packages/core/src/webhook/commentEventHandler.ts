@@ -1,3 +1,4 @@
+import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 /* eslint-disable max-lines */
@@ -78,6 +79,7 @@ export interface CommentEventConfig {
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN?: string;
     processCommentEvent?: typeof processCommentEvent;
+    readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
     /** Receipt identity supplied by an authenticated API submission. */
     jobId?: string;
     /** Called immediately before a durable queue or batch write. */
@@ -153,86 +155,79 @@ function getCommentEventDetails(
     return null;
 }
 
-export async function handleCommentDeleted(payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
-    const { redisClient } = config;
-    const correlatedLogger = logger.withCorrelation(correlationId);
-    const owner = payload.repository.owner.login;
-    const repo = payload.repository.name;
-    const repoFullName = `${owner}/${repo}`;
+const WITHDRAW_PENDING_COMMENT_SCRIPT = `
+local comments = redis.call('lrange', KEYS[1], 0, -1)
+for _, value in ipairs(comments) do
+    local ok, comment = pcall(cjson.decode, value)
+    if ok and type(comment) == 'table' and comment.id == tonumber(ARGV[1]) and comment.type == ARGV[2] then
+        redis.call('lrem', KEYS[1], 0, value)
+    end
+end
+`;
 
-    let prNumber: number, commentId: number;
-    if (eventType === 'issue_comment') {
-        const issuePayload = payload as IssueCommentEvent;
-        if (!issuePayload.issue.pull_request) { correlatedLogger.debug({ repository: repoFullName }, 'Issue comment is not on a PR, skipping'); return; }
-        prNumber = issuePayload.issue.number;
-        commentId = issuePayload.comment.id;
-    } else if (eventType === 'pull_request_review_comment') {
-        const prPayload = payload as PullRequestReviewCommentEvent;
-        prNumber = prPayload.pull_request.number;
-        commentId = prPayload.comment.id;
-    } else { correlatedLogger.warn({ eventType }, 'Unknown event type for comment deletion'); return; }
+async function withdrawCommentWork(
+    { owner, repo, prNumber, eventType, commentId }: CommentContext & { commentId: number },
+    reason: 'comment_deleted' | 'comment_edited', redisClient: Redis,
+    correlatedLogger: ReturnType<typeof logger.withCorrelation>,
+): Promise<void> {
+    const commentType = eventType === 'issue_comment' ? 'issue' : 'review';
+    await redisClient.eval(WITHDRAW_PENDING_COMMENT_SCRIPT, 1, getPendingPrCommentsKey(owner, repo, prNumber), String(commentId), commentType);
+    // Take one queue snapshot. A job can move between any of these states as
+    // readiness changes, and separate reads can miss it during that transition.
+    const queue = await getIssueQueue();
+    const jobs = await queue.getJobs(['active', 'waiting', 'delayed', 'prioritized', 'waiting-children']) as Job<PRJobData>[];
+    const withdrawals = await Promise.allSettled(jobs.map(async job => {
+        if (job.name !== 'processPullRequestComment'
+            || job.data.pullRequestNumber !== prNumber || job.data.repoOwner !== owner || job.data.repoName !== repo) return;
 
-    correlatedLogger.info({ repository: repoFullName, pullRequestNumber: prNumber, commentId }, 'Comment deleted, aborting any active jobs for this PR');
-    const allJobs = await getExistingPRCommentJobs(prNumber, owner, repo);
+        const matches = job.data.comments
+            ? job.data.comments.some(comment => comment.id === commentId && comment.type === commentType)
+            : commentType === 'issue' && job.data.commentId === commentId;
+        if (!matches) return;
 
-    for (const job of allJobs) {
-        const jobCommentIds = job.data.comments?.map(c => c.id) || [];
-        if (jobCommentIds.includes(commentId)) {
-            correlatedLogger.info({ jobId: job.id, pullRequestNumber: prNumber, repository: repoFullName }, 'Aborting job due to comment deletion');
-            const taskId = job.id ?? `${owner}-${repo}-${prNumber}`;
-            await redisClient.set(`worker:abort:${taskId}`, JSON.stringify({ timestamp: new Date().toISOString(), reason: 'comment_deleted', commentId }), 'EX', 3600);
-            await job.remove();
-            correlatedLogger.info({ jobId: job.id, taskId }, 'Job aborted and removed from queue');
-        }
-    }
+        correlatedLogger.info({ jobId: job.id, pullRequestNumber: prNumber, commentId, reason }, 'Withdrawing queued PR comment work');
+        const taskId = job.id ?? `${owner}-${repo}-${prNumber}`;
+        await redisClient.set(`worker:abort:${taskId}`, JSON.stringify({ timestamp: new Date().toISOString(), reason, commentId }), 'EX', 3600);
+        // If a worker locked the job, leave the abort signal and fail the
+        // delivery so the removal can be retried.
+        await job.remove();
+    }));
+    const failed = withdrawals.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     await redisClient.del(`pr-comment-processed:${owner}:${repo}:${prNumber}:${commentId}`);
 }
 
-export async function handleCommentEdited(payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
-    const { redisClient, processCommentEvent: processCommentEventFn } = config;
+export async function handleCommentDeleted(payload: CommentPayload, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     const owner = payload.repository.owner.login;
     const repo = payload.repository.name;
-    const repoFullName = `${owner}/${repo}`;
+    const details = getCommentEventDetails(payload, eventType, `${owner}/${repo}`, correlatedLogger);
+    if (!details) return;
+    await withdrawCommentWork({ owner, repo, prNumber: details.prNumber, eventType, commentId: details.comment.id },
+        'comment_deleted', config.redisClient, correlatedLogger);
+}
 
-    let prNumber: number, commentId: number;
-    if (eventType === 'issue_comment') {
-        const issuePayload = payload as IssueCommentEvent;
-        if (!issuePayload.issue.pull_request) { correlatedLogger.debug({ repository: repoFullName }, 'Issue comment is not on a PR, skipping'); return; }
-        prNumber = issuePayload.issue.number;
-        commentId = issuePayload.comment.id;
-    } else if (eventType === 'pull_request_review_comment') {
-        const prPayload = payload as PullRequestReviewCommentEvent;
-        prNumber = prPayload.pull_request.number;
-        commentId = prPayload.comment.id;
-    } else { correlatedLogger.warn({ eventType }, 'Unknown event type for comment edit'); return; }
+export async function handleCommentEdited(payload: CommentPayload, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
+    const correlatedLogger = logger.withCorrelation(correlationId);
+    const owner = payload.repository.owner.login;
+    const repo = payload.repository.name;
+    const details = getCommentEventDetails(payload, eventType, `${owner}/${repo}`, correlatedLogger);
+    if (!details) return;
+    const { prNumber, comment } = details;
 
     // ProPR adds later failing checks of the same head to its CI-failure
     // comment; the follow-up already requested for that commit keeps running.
-    if (getSystemBotUsernames().has(payload.comment.user?.login ?? '') && isCiFailureFollowupComment(payload.comment.body)) {
-        correlatedLogger.info({ pullRequestNumber: prNumber, commentId }, 'ProPR listed another failed check on its CI-failure comment; no new follow-up');
+    if (getSystemBotUsernames().has(comment.user?.login ?? '') && isCiFailureFollowupComment(comment.body)) {
+        correlatedLogger.info({ pullRequestNumber: prNumber, commentId: comment.id }, 'ProPR listed another failed check on its CI-failure comment; no new follow-up');
         return;
     }
 
-    correlatedLogger.info({ repository: repoFullName, pullRequestNumber: prNumber, commentId }, 'Comment edited, restarting any active jobs for this PR');
-    const allJobs = await getExistingPRCommentJobs(prNumber, owner, repo);
-
-    let foundJob: Job<PRJobData> | null = null;
-    for (const job of allJobs) {
-        const jobCommentIds = job.data.comments?.map(c => c.id) || [];
-        if (jobCommentIds.includes(commentId)) { foundJob = job; break; }
-    }
-
-    if (foundJob) {
-        correlatedLogger.info({ jobId: foundJob.id, pullRequestNumber: prNumber, repository: repoFullName }, 'Aborting existing job due to comment edit');
-        const taskId = foundJob.id ?? `${owner}-${repo}-${prNumber}`;
-        await redisClient.set(`worker:abort:${taskId}`, JSON.stringify({ timestamp: new Date().toISOString(), reason: 'comment_edited', commentId }), 'EX', 3600);
-        await foundJob.remove();
-    }
-
-    await redisClient.del(`pr-comment-processed:${owner}:${repo}:${prNumber}:${commentId}`);
-    correlatedLogger.info({ pullRequestNumber: prNumber, repository: repoFullName, commentId }, 'Reprocessing edited comment');
-    if (processCommentEventFn) await processCommentEventFn(payload, eventType, correlationId, config);
+    await withdrawCommentWork({ owner, repo, prNumber, eventType, commentId: comment.id },
+        'comment_edited', config.redisClient, correlatedLogger);
+    // The edit withdraws the old request even during a pause. Admitting the
+    // replacement requires readiness, including after the queue cleanup above.
+    if (await config.readIntakeBlocker?.()) return;
+    await config.processCommentEvent?.(payload, eventType, correlationId, config);
 }
 
 interface SlashCommandComment { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }
@@ -967,7 +962,8 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         configuredBotUsernames,
     );
 
-    const filterResult = filterCommentByAuthor(commentAuthor, comment.user.type ?? null, correlationId);
+    const authorType = comment.user.type ?? null;
+    const filterResult = filterCommentByAuthor(commentAuthor, authorType, correlationId);
     if (shouldFilterSystemComment(filterResult.shouldFilter, isSystemUltrafixComment, isSystemCiFollowupComment)) {
         return { status: 'ignored', reason: 'filtered_author' };
     }
@@ -995,9 +991,14 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'author_not_assigned' };
     }
 
+    const skipIfPaused = async (): Promise<DeliveryDisposition | null> => {
+        const blocker = await config.readIntakeBlocker?.();
+        return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
+    };
+
     // Parse slash commands (/review, /fix, /merge, /switch, /use) before generic follow-up logic
     if (parsedCommand) {
-        return processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
+        return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
     }
 
     // After the built-ins: a command an enabled plugin contributes for this repository.
@@ -1012,11 +1013,14 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const hasProcessingLabel = await prHasProcessingLabel(prLabels);
 
     // Check trigger: PR must have a processing label OR comment must contain trigger keyword
-    const triggerResult = checkCommentTrigger(comment.body, correlationId);
+    const triggerResult = checkCommentTrigger(comment.body, correlationId, config.PR_FOLLOWUP_TRIGGER_KEYWORDS);
     if (isMissingCommentTrigger(hasProcessingLabel, triggerResult.isTriggered, isSystemCiFollowupComment)) {
         correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id }, 'PR does not have processing label and comment does not contain trigger keyword, skipping');
         return { status: 'ignored', reason: 'no_comment_trigger' };
     }
+
+    const skipped = await skipIfPaused();
+    if (skipped) return skipped;
 
     // Gate only comments that would start work, so ordinary discussion on a
     // pull request costs no GitHub call and draws no notice.
@@ -1038,11 +1042,11 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     if (existingJob) {
         await storeCommentForBatch(comment, commentAuthor, { eventType, prNumber, owner, repo }, { ...config, correlationId } as StoreCommentConfig);
         correlatedLogger.info({ pullRequestNumber: prNumber, repository: repoFullName, commentId: comment.id }, 'A job for this PR is already active or waiting, stored comment for batch processing');
-        return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, comment.user.type ?? null, configuredBotUsernames));
+        return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
     }
 
     await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
-    return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, comment.user.type ?? null, configuredBotUsernames));
+    return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
 }
 
 async function checkExistingJob(prNumber: number, owner: string, repo: string): Promise<boolean> {

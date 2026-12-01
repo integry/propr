@@ -1,6 +1,8 @@
 import type { Logger } from 'pino';
 import {
     getEpicExecutionQueue,
+    getBotUsername,
+    getFollowupKeywords,
     findIssueSubmission,
     findPlanIssueByRepoAndNumber,
     gateAutoMergeArming,
@@ -170,10 +172,7 @@ function buildSystemUltrafixComment(goal: number | null, maxCycles: number | nul
 function createCommentConfig(): CommentEventConfig {
     return {
         redisClient,
-        PR_FOLLOWUP_TRIGGER_KEYWORDS: (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS || '')
-            .split(',')
-            .map((keyword) => keyword.trim())
-            .filter(Boolean),
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN: process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$',
     };
 }
@@ -198,7 +197,7 @@ export async function triggerSystemUltrafix(options: {
         body,
     });
 
-    const botLogin = process.env.GITHUB_BOT_USERNAME || response.data.user?.login || 'propr-dev[bot]';
+    const botLogin = response.data.user?.login || getBotUsername() || 'propr-dev[bot]';
     const syntheticPayload = {
         action: 'created',
         repository: {

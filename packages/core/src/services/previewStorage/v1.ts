@@ -42,6 +42,7 @@ export interface ManagedPreviewOriginalInput extends PreviewAssetMetadataV1 {
   /** Replayable staged regular file. Keep it available and unchanged until this call settles. */
   filePath: string;
   contentType: string;
+  inline?: true;
 }
 
 function matchesMetadata(left: PreviewAssetMetadataV1, right: PreviewAssetMetadataV1): boolean {
@@ -166,10 +167,11 @@ export class ManagedPreviewStorageClientV1 {
     throw new PreviewStorageError(fallback);
   }
 
-  private async finalizeUpload(original: PreviewUploadRequestV1, upload: PreviewUploadV1): Promise<PreviewArtifactV1> {
+  private async finalizeUpload(original: PreviewUploadRequestV1, upload: PreviewUploadV1, inline?: true): Promise<PreviewArtifactV1> {
     const finalize: PreviewFinalizeRequestV1 = {
       version: 1, objectKey: upload.objectKey, sizeBytes: original.sizeBytes,
       contentType: original.contentType, sha256: original.sha256,
+      ...(inline === true ? { inline } : {}),
     };
     const finalized = await this.relay(`/v1/preview-artifacts/${upload.artifactId}/finalize`, 'POST', finalize);
     await this.checkResponse(finalized, 'finalize_failed');
@@ -177,6 +179,7 @@ export class ManagedPreviewStorageClientV1 {
     if (!artifact || artifact.artifactId !== upload.artifactId
       || !matches(original, artifact) || !matchesMetadata(original, artifact)
       || Date.parse(artifact.retentionExpiresAt) <= Date.now()) throw new PreviewStorageError('object_mismatch');
+    if (inline !== true) delete artifact.inlineUrl;
     return artifact;
   }
 
@@ -232,7 +235,7 @@ export class ManagedPreviewStorageClientV1 {
       const current = await file.stat();
       if (!verified || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs
         || current.ctimeMs !== initial.ctimeMs) throw new PreviewStorageError('object_mismatch');
-      const artifact = await this.finalizeUpload(original, upload);
+      const artifact = await this.finalizeUpload(original, upload, input.inline);
       return { stored: true, artifact };
     } catch (error) {
       return { stored: false, code: error instanceof PreviewStorageError ? error.code : 'invalid_contract' };

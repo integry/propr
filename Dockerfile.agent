@@ -37,6 +37,8 @@ ARG BASH_VERSION_PREFIX=5.2.15-2
 ARG BUILD_ESSENTIAL_VERSION_PREFIX=12.
 ARG CA_CERTIFICATES_VERSION_PREFIX=20230311+deb12u
 ARG CURL_VERSION_PREFIX=7.88.1-10+deb12u
+ARG FONTCONFIG_VERSION_PREFIX=2.14.1-4
+ARG FONTS_DEJAVU_CORE_VERSION_PREFIX=2.37-6
 # gh comes from GitHub's own apt repo, which only serves recent releases, so its
 # install falls back to the latest available version when this prefix no longer
 # matches. That trades strict reproducibility for not breaking every build on a
@@ -86,6 +88,8 @@ RUN set -eu; \
     && apt-get update \
     && bash_apt="$(apt_version_arg bash "$BASH_VERSION_PREFIX")" \
     && build_essential_apt="$(apt_version_arg build-essential "$BUILD_ESSENTIAL_VERSION_PREFIX")" \
+    && fontconfig_apt="$(apt_version_arg fontconfig "$FONTCONFIG_VERSION_PREFIX")" \
+    && fonts_dejavu_core_apt="$(apt_version_arg fonts-dejavu-core "$FONTS_DEJAVU_CORE_VERSION_PREFIX")" \
     && gh_apt="$(apt_version_arg gh "$GH_VERSION_PREFIX" true)" \
     && git_apt="$(apt_version_arg git "$GIT_VERSION_PREFIX")" \
     && gosu_apt="$(apt_version_arg gosu "$GOSU_VERSION_PREFIX")" \
@@ -96,6 +100,8 @@ RUN set -eu; \
     && apt-get install -y --allow-downgrades --no-install-recommends \
         "$bash_apt" \
         "$build_essential_apt" \
+        "$fontconfig_apt" \
+        "$fonts_dejavu_core_apt" \
         "$gh_apt" \
         "$git_apt" \
         "$gosu_apt" \

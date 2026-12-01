@@ -4,7 +4,7 @@ import { prepareApiFollowup } from '../../core/src/webhook/commentEventHandler.j
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
-import { issueQueue, getAuthenticatedOctokit, generateCorrelationId, logger, dispatchPostedFollowup } from '@propr/core';
+import { issueQueue, getAuthenticatedOctokit, getFollowupKeywords, generateCorrelationId, logger, dispatchPostedFollowup } from '@propr/core';
 import { followupTargetsPullRequest, resolveFollowupThread, type FollowupTaskRecord } from './followupThread.js';
 import { validateTaskId, validateStringLength } from './validation.js';
 import { postIssueFollowup, type IssueFollowupDeps } from './taskIssueFollowup.js';
@@ -161,7 +161,7 @@ async function resolveFollowupContext(deps: TaskFollowupDeps, input: { taskId: s
 
 function followupDispatchConfig() {
   return {
-    PR_FOLLOWUP_TRIGGER_KEYWORDS: (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS ?? '').split(',').map(k => k.trim()).filter(Boolean),
+    PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
     MODEL_LABEL_PATTERN: process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$',
   };
 }

@@ -1,5 +1,6 @@
 import logger from '../../utils/logger.js';
 import { LiveOutputLog } from '../../agents/impl/utils/liveOutputLog.js';
+import { stampOutputReceipt } from './dockerSessionOutput.js';
 import { buildLiveOutputSnapshot } from './dockerLiveOutputSnapshot.js';
 import type { DockerCommandOptions } from './dockerExecutor.js';
 
@@ -19,13 +20,17 @@ export interface LiveOutputStreaming { stdout(chunk: string): void; stderr(chunk
  * messages) publish that snapshot in place of the previous one instead.
  */
 export function startLiveOutputStreaming(
-    options: Pick<DockerCommandOptions, 'taskId' | 'streamToRedis' | 'streamStderrToRedis' | 'streamExtraOutput' | 'stripAnsi'> & { onOverflow: (error: Error) => void; onActivity?: () => void; onTranscriptRecord?: (record: string) => void },
+    options: Pick<DockerCommandOptions, 'taskId' | 'streamToRedis' | 'streamStderrToRedis' | 'streamExtraOutput' | 'stripAnsi' | 'diagnostics' | 'agentRun'> & { onOverflow: (error: Error) => void; onActivity?: () => void; onTranscriptRecord?: (record: string) => void },
     readStdout: () => string,
     readStderr: () => string,
 ): LiveOutputStreaming | null {
     const { taskId, streamToRedis, streamStderrToRedis, streamExtraOutput, stripAnsi, onOverflow, onActivity, onTranscriptRecord } = options;
     if (!streamToRedis || !taskId) return null;
-    const log = new LiveOutputLog(taskId, { reset: true, onOverflow, ...(stripAnsi ? { transformRecord: stripAnsiCodes } : {}) });
+    const provider = options.agentRun?.spec.profile.agentType ?? options.diagnostics?.provider;
+    const stamp = provider === 'pi' || provider === 'claude';
+    const log = new LiveOutputLog(taskId, { reset: true, onOverflow,
+        transformRecord: stamp ? line => stampOutputReceipt(stripAnsi ? stripAnsiCodes(line) : line) : stripAnsi ? stripAnsiCodes : undefined,
+    });
     if (!streamExtraOutput) {
         return { stdout: chunk => log.append(chunk, 'stdout'), stderr: chunk => { if (streamStderrToRedis) log.append(chunk, 'stderr'); }, close: () => log.close() };
     }

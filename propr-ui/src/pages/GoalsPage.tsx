@@ -1,3 +1,5 @@
+import { useAgentExecutionCapabilities } from '../hooks/useAgentExecutionCapabilities';
+import { ActiveRuntimeNotes, RuntimeCapabilityNote } from '../components/AgentExecutionRuntime';
 import { formatRelativeTime } from '../utils/dateFormat';
 import TextareaAutosize from 'react-textarea-autosize';
 import { CreationDialog } from '../components/CreationDialog';
@@ -24,7 +26,7 @@ import TodoList from '../components/TaskDetails/TodoList';
 import ExecutionEventLog from '../components/TaskDetails/ExecutionEventLog';
 import ThinkingLog from '../components/TaskDetails/ThinkingLog';
 import { useThinkingLog } from '../components/TaskDetails/useThinkingLog';
-import { GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
+import { runtimeLabel, runtimeNames, runtimeForAgent, GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
 import VisualPreviewGallery from '../components/VisualPreviewGallery';
 import { RepositorySelector, type RepoOption } from '../components/RepositorySelector';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
@@ -310,6 +312,9 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
   const submitting = submission !== null;
   const [rechecking, setRechecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const runtimeData = useAgentExecutionCapabilities();
+  const goalRuntime = runtimeForAgent(runtimeData, agentId);
+  const unsupportedRuntime = goalRuntime?.goals === false;
   const selectedAgent = agents.find(agent => agent.agentId === agentId);
   const objectiveCharacters = objectiveLength(objective, selectedAgent?.agentType);
   const objectiveLimitProvider = OBJECTIVE_LIMIT_PROVIDERS[selectedAgent?.agentType ?? ''];
@@ -317,7 +322,12 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
   const objectiveTooLong = objectiveMaxCharacters !== null
     && objectiveCharacters > objectiveMaxCharacters;
   const unsupportedAgents = agents.filter(agent => !agent.goalCapable);
-  const showRuntimeDiagnostics = agents.length > 0 && unsupportedAgents.length === agents.length;
+  const noGoalRuntime = runtimeData && !runtimeData.runtimes.some(runtime => runtime.goals && runtimeData.activeRuntimes.includes(runtime.runtime));
+  const showRuntimeDiagnostics = !noGoalRuntime && agents.length > 0 && unsupportedAgents.length === agents.length;
+  const unavailableRuntimeNames = [...new Set(unsupportedAgents.flatMap(agent => {
+    const runtime = runtimeForAgent(runtimeData, agent.agentId);
+    return runtime && !runtime.goals ? [runtime.runtime] : [];
+  }))];
   const repositoryOptions = useDecoratedRepoOptions(useMemo<RepoOption[]>(() => repositories.map(repo => ({
     name: repo.name,
     enabled: repo.enabled,
@@ -359,7 +369,7 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
 
   const canSave = !isDemoMode && !submitting && Boolean(repository && agentId && model);
   const submit = async (draft: boolean) => {
-    if (!canSave) return;
+    if (!canSave || (!draft && (noGoalRuntime || unsupportedRuntime))) return;
     if (!draft && objectiveTooLong) {
       setError(`Prompt exceeds this coding agent's ${objectiveMaxCharacters?.toLocaleString('en-US')} character limit.`);
       return;
@@ -400,6 +410,9 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
       <div className="min-h-24 flex-1 overflow-y-auto px-5 py-5 sm:px-7">
       {isDemoMode && <p className="mb-4 border-l-2 border-amber-400 bg-amber-50 p-3 text-sm text-amber-800">Demo mode is read-only. You can inspect existing goals, but cannot start a new one.</p>}
       {error && <p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
+      {(noGoalRuntime || unsupportedRuntime) && <RuntimeCapabilityNote className="mb-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
+        Unavailable on {runtimeNames(unsupportedRuntime ? [goalRuntime.runtime] : runtimeData?.activeRuntimes ?? [])}. Goals need Docker with a bind-mounted workspace.
+      </RuntimeCapabilityNote>}
       {showRuntimeDiagnostics && <div className="mb-3 border-l-2 border-amber-400 bg-amber-50 p-3 text-sm text-amber-800">
         <p>No configured coding-agent runtime currently supports goals.</p>
         <ul className="mt-2 list-disc space-y-1 pl-5">
@@ -434,7 +447,7 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
         <label className="text-sm font-medium text-slate-700">Agent
           <select aria-label="Agent" value={agentId} onChange={event => { markDirty(); setAgentId(event.target.value); }} className="mt-1 w-full rounded-md border border-slate-300 p-2" required>
-            {agents.map(agent => <option key={agent.agentId} value={agent.agentId} disabled={!agent.goalCapable}>{capabilityAgentLabel(agent, agents)}{agent.goalCapable ? '' : ' — unsupported'}</option>)}
+            {agents.map(agent => <option key={agent.agentId} value={agent.agentId} disabled={!agent.goalCapable || runtimeForAgent(runtimeData, agent.agentId)?.goals === false} title={agent.reason}>{capabilityAgentLabel(agent, agents)}{agent.goalCapable ? '' : ' — unsupported'}</option>)}
           </select>
         </label>
         <label className="text-sm font-medium text-slate-700">Model
@@ -442,6 +455,9 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
             {(selectedAgent?.models || []).map(item => <option key={item} value={item}>{getModelDisplayName(item)}</option>)}
           </select>
         </label>
+        {!noGoalRuntime && !unsupportedRuntime && unavailableRuntimeNames.length > 0 && <RuntimeCapabilityNote className="sm:col-span-2">
+          Unavailable on {runtimeNames(unavailableRuntimeNames)}. Goals need Docker with a bind-mounted workspace.
+        </RuntimeCapabilityNote>}
         <label className="text-sm font-medium text-slate-700 sm:col-span-2">Maximum parallel tasks (optional)
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-2">
           <input aria-label="Maximum parallel tasks" aria-describedby="goal-parallelism-help" type="number" min={MIN_GOAL_PARALLEL_TASKS} max={MAX_GOAL_PARALLEL_TASKS} value={parallelism} onChange={event => { markDirty(); setParallelism(event.target.value); }} className="w-32 rounded-md border border-slate-300 p-2" />
@@ -485,7 +501,7 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
       <div data-creation-actions className="flex flex-none flex-wrap justify-end gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4 sm:px-7">
         <button type="button" onClick={onCancel} disabled={submitting} className={`${buttonClass} mr-auto min-h-11 px-4 text-slate-700 hover:bg-slate-100`}>Cancel</button>
         <button type="button" onClick={() => void submit(true)} disabled={!canSave} className={`${buttonClass} min-h-11 border border-slate-300 px-4 text-slate-700 hover:bg-slate-100`}>{submission === 'draft' ? 'Saving…' : 'Save draft'}</button>
-        <button type="submit" disabled={!canSave || objectiveTooLong || !objective.trim() || !selectedAgent?.goalCapable} title={isDemoMode ? 'Demo mode is read-only' : undefined} className={`${buttonClass} min-h-11 px-4 bg-teal-600 text-white hover:bg-teal-700`}>{submission === 'start' ? 'Starting…' : 'Start goal'}</button>
+        <button type="submit" disabled={!canSave || objectiveTooLong || !objective.trim() || !selectedAgent?.goalCapable || noGoalRuntime || unsupportedRuntime} title={isDemoMode ? 'Demo mode is read-only' : undefined} className={`${buttonClass} min-h-11 px-4 bg-teal-600 text-white hover:bg-teal-700`}>{submission === 'start' ? 'Starting…' : 'Start goal'}</button>
       </div>
     </form>
   );
@@ -762,6 +778,7 @@ function GoalList() {
       </div>}
     />
     <section aria-labelledby="goals-title" className="min-h-0 flex-1 overflow-auto pb-6">
+      <ActiveRuntimeNotes feature="goals" className="mx-4 my-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 sm:mx-6" />
       {error && <p role="alert" className="mx-4 my-3 border-l-2 border-red-500 bg-red-50 p-3 text-sm text-red-700 sm:mx-6">{error}</p>}
       {hasSuccessfulRead && <span className="sr-only">{visibleGoals.length} of {goals.length}</span>}
       {!hasSuccessfulRead && (initialLoading || refreshing)
@@ -851,6 +868,9 @@ function GoalDetails({ goalId }: { goalId: string }) {
   }, [goalResource.data]);
   const agentId = goalResource.data?.goal.agent.id;
   const requestedModel = goalResource.data?.goal.requestedModel;
+  const draftRuntimeData = useAgentExecutionCapabilities(draft);
+  const draftRuntime = runtimeForAgent(draftRuntimeData, agentId);
+  const draftRuntimeBlocked = draftRuntime?.goals === false;
   useEffect(() => {
     // The model list belongs to the agent, not to the goal's current state, so
     // it is read once rather than alongside every refresh of the goal.
@@ -952,7 +972,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
     .map(artifact => artifact as { type?: string; number?: number; url?: string })
     .filter(artifact => Boolean(artifact.url));
   const headerActions = [
-    canEditDraft && <button key="start-draft" disabled={busy || draftChanged || !goal.objective.trim()} onClick={() => void act(() => startGoalDraft(goal.id))} className={`${buttonClass} bg-teal-600 text-white hover:bg-teal-700`}><CirclePlay className="h-4 w-4" />Start goal</button>,
+    canEditDraft && <button key="start-draft" disabled={busy || draftChanged || !goal.objective.trim() || draftRuntimeBlocked} onClick={() => void act(() => startGoalDraft(goal.id))} className={`${buttonClass} bg-teal-600 text-white hover:bg-teal-700`}><CirclePlay className="h-4 w-4" />Start goal</button>,
     goal.desiredState === 'running' && canMutate && <button key="pause" disabled={busy} onClick={() => act(() => pauseGoal(goal.id))} className={`${buttonClass} border border-amber-300 text-amber-800 hover:bg-amber-50`}><CirclePause className="h-4 w-4" />Pause</button>,
     goal.desiredState === 'paused' && canMutate && <button key="resume" disabled={busy} onClick={() => act(() => resumeGoal(goal.id))} className={`${buttonClass} border border-green-300 text-green-800 hover:bg-green-50`}><CirclePlay className="h-4 w-4" />{goal.pausePending ? 'Resume after safe boundary' : 'Resume'}</button>,
     canContinue && <button key="continue" disabled={busy} onClick={() => void reopen()} className={`${buttonClass} border border-green-300 text-green-800 hover:bg-green-50`}><RotateCcw className="h-4 w-4" />Continue goal</button>,
@@ -1034,6 +1054,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
       <main aria-label={draft ? 'Goal draft' : 'Goal monitor'} className="min-w-0 bg-white px-4 py-6 sm:px-6 lg:px-8">
         <section aria-labelledby="goal-context-heading">
           <h2 id="goal-context-heading" className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Context</h2>
+          {draftRuntimeBlocked && <RuntimeCapabilityNote>Unavailable on {runtimeLabel(draftRuntime.runtime)}. Goals need Docker with a bind-mounted workspace.</RuntimeCapabilityNote>}
           {canEditDraft ? <form className="max-w-3xl border-b border-slate-200 py-4" onSubmit={event => {
             event.preventDefault();
             if (!draftChanged || draftObjective === null || busy) return;

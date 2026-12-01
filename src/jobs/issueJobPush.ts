@@ -18,24 +18,24 @@ export interface ImplementationPushOptions {
 
 /** A rejected final push runs the salvage ladder so the agent's commits survive the
  * worktree cleanup; it then rethrows a PushFailedError describing the recovery. */
-export async function pushImplementationBranch(options: ImplementationPushOptions): Promise<void> {
+export async function pushImplementationBranch(options: ImplementationPushOptions) {
     const { octokit, issueRef, worktreeInfo, repoUrl, taskId, stateManager, correlatedLogger } = options;
     const { worktreePath, branchName } = worktreeInfo;
     try {
         // The token captured before agent execution may have expired while it worked; a
         // failure to obtain a new one must reach the salvage ladder like a rejected push.
         const { token } = await octokit.auth({ type: 'installation' }) as GitHubToken;
-        await pushBranch(worktreePath, branchName, { repoUrl, authToken: token });
+        return await pushBranch(worktreePath, branchName, { repoUrl, authToken: token });
     } catch (error) {
         const salvageTaskId = taskId || `${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}`;
-        await salvageFailedPush({
+        return salvageFailedPush({
             taskId: salvageTaskId, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
             branchName, worktreePath, error,
             onEvent: taskId && stateManager ? recordPushSalvageEvent(stateManager, taskId, correlatedLogger) : undefined,
             operations: createWorktreePushSalvageOperations({
                 worktreePath, taskId: salvageTaskId, branchName, repoUrl,
                 refreshToken: async () => (await octokit.auth({ type: 'installation', refresh: true }) as GitHubToken).token,
-                retryPush: async freshToken => { await pushBranch(worktreePath, branchName, { repoUrl, authToken: freshToken }); },
+                retryPush: freshToken => pushBranch(worktreePath, branchName, { repoUrl, authToken: freshToken }),
             }),
         });
     }

@@ -5,8 +5,11 @@ import {
   NotificationService,
   type CreateNotificationEventInput,
   type NotificationRecipient,
+  type SystemFailureTransitionInput,
 } from '@propr/core';
 import {
+  AGENT_RUNTIME_CAPABILITIES,
+  agentRuntimeLabel,
   formatTaskTerminalReason,
   normalizeISO8601Timestamp,
   NOTIFICATION_UPDATE,
@@ -74,6 +77,7 @@ type NotificationEventWriter = Pick<NotificationService,
   | 'createPullRequestAttentionNotificationEvent'
   | 'createSourceActivityNotificationEvent'
   | 'reconcileSystemFailureTransition'
+  | 'reconcileSystemFailureSnapshot'
   | 'dismissSystemFailureNotifications'>;
 
 /** A notification change published for exactly one recipient. */
@@ -105,7 +109,17 @@ export interface NotificationProjectionOptions {
 
 export interface SystemHealthSnapshot {
   timestamp: string;
+  agentAuthObservedAt?: string;
   [component: string]: unknown;
+}
+
+interface SystemComponentObservation {
+  component: string;
+  status: string;
+  healthy: boolean;
+  title?: string;
+  body?: string;
+  metadata?: JsonObject;
 }
 
 interface TaskContext {
@@ -171,6 +185,7 @@ interface ConnectSeatLimitBlock {
 }
 
 const CONNECT_SEAT_LIMIT_COMPONENT = 'propr-connect-seat-limit';
+const AGENT_AUTH_COMPONENT_PREFIX = 'agent-auth:';
 
 const SYSTEM_HEALTH_RULES: Readonly<Record<string, ReadonlySet<string>>> = {
   api: new Set(['healthy']),
@@ -179,11 +194,6 @@ const SYSTEM_HEALTH_RULES: Readonly<Record<string, ReadonlySet<string>>> = {
   worker: new Set(['running']),
   githubAuth: new Set(['connected']),
   githubEventIntakeStatus: new Set(['connected', 'active']),
-  // Claude auth is healthy both when an enabled Claude agent can authenticate
-  // and when no enabled Claude agent makes that provider applicable. Treating
-  // not_applicable as healthy also drives the normal reconciliation path that
-  // dismisses stale Claude failure cards without creating a recovery event.
-  claudeAuth: new Set(['connected', 'not_applicable']),
   indexing: new Set(['idle', 'active', 'queued']),
 };
 
@@ -228,14 +238,14 @@ function parseJsonObject(value: unknown): Record<string, unknown> {
   }
 }
 
-function compactDisplayText(value: unknown): string | undefined {
+function compactDisplayText(value: unknown, maxLength = 320): string | undefined {
   if (typeof value !== 'string') return undefined;
   const normalized = value.replace(/\s+/g, ' ').trim();
   if (!normalized) return undefined;
   const characters = Array.from(normalized);
-  return characters.length <= 320
+  return characters.length <= maxLength
     ? normalized
-    : `${characters.slice(0, 319).join('')}…`;
+    : `${characters.slice(0, maxLength - 1).join('')}…`;
 }
 
 function cleanTaskDescription(value: unknown): string | undefined {
@@ -857,25 +867,85 @@ export class NotificationProjectionService {
       if (typeof rawStatus !== 'string') continue;
       const status = compactDisplayText(rawStatus) ?? 'unknown';
       const healthy = healthyValues.has(rawStatus);
-      await this.notifications.reconcileSystemFailureTransition({
-        component,
-        status,
-        healthy,
-        snapshotAt,
-        eventFor: (status, failureStartedAt) => ({
-          deduplicationKey: stableKey(
-            'system-failure', component, status, failureStartedAt,
-          ),
-          kind: 'system_failure',
-          severity: 'error',
-          target: { type: 'system_failure', component },
-          title: `System component unhealthy: ${component}`,
-          body: `${component} reported “${status}”; administrator attention may be required.`,
-          actions: ['dismiss'],
-          occurredAt: failureStartedAt,
-        }),
+      await this.reconcileSystemComponent({
+        component, status, healthy, snapshotAt,
       }, recipients);
     }
+
+    // Retire cards from the old provider-wide signal using its original
+    // deduplication key so existing receipts are dismissed during upgrade.
+    if (typeof snapshot.claudeAuth === 'string') {
+      await this.reconcileSystemComponent({
+        component: 'claudeAuth', status: 'not_applicable', healthy: true, snapshotAt,
+      }, recipients);
+    }
+    if (Array.isArray(snapshot.agentAuth)) {
+      const observedAt = snapshot.agentAuthObservedAt === undefined
+        ? snapshotAt
+        : normalizeISO8601Timestamp(snapshot.agentAuthObservedAt);
+      await this.projectAgentAuth(snapshot.agentAuth, observedAt, recipients);
+    }
+  }
+
+  private async projectAgentAuth(
+    agents: unknown[], snapshotAt: string, recipients: readonly NotificationRecipient[],
+  ): Promise<void> {
+    const activeComponents = new Set<string>();
+    const transitions: Omit<SystemFailureTransitionInput, 'snapshotAt'>[] = [];
+    for (const agent of agents) {
+      if (!agent || typeof agent !== 'object') continue;
+      const { id, alias, type, status } = agent as Record<string, unknown>;
+      if (typeof id !== 'string' || !id
+        || typeof type !== 'string' || !Object.hasOwn(AGENT_RUNTIME_CAPABILITIES, type)) continue;
+      const component = AGENT_AUTH_COMPONENT_PREFIX + stableKey('agent', id);
+      activeComponents.add(component);
+      if (status !== 'expired' && status !== 'ready' && status !== 'not_signed_in') continue;
+      const provider = agentRuntimeLabel(type);
+      // Leave space for the provider and message within the title's UTF-8 limit.
+      const name = `${provider} agent “${compactDisplayText(alias, 48) ?? provider}”`;
+      transitions.push(this.systemComponentTransition({
+        component, status, healthy: status !== 'expired',
+        title: `${name} needs sign-in`,
+        body: `The login for ${name} has expired. Sign in again in agent settings.`,
+        metadata: { componentLabel: 'Agent sign-in' },
+      }));
+    }
+
+    await this.notifications.reconcileSystemFailureSnapshot({
+      componentPrefix: AGENT_AUTH_COMPONENT_PREFIX, snapshotAt, activeComponents, transitions,
+      retire: component => this.systemComponentTransition({
+        component, status: 'not_applicable', healthy: true,
+      }),
+    }, recipients);
+  }
+
+  private async reconcileSystemComponent(
+    input: SystemComponentObservation & { snapshotAt: string },
+    recipients: readonly NotificationRecipient[],
+  ): Promise<void> {
+    await this.notifications.reconcileSystemFailureTransition({
+      ...this.systemComponentTransition(input), snapshotAt: input.snapshotAt,
+    }, recipients);
+  }
+
+  private systemComponentTransition(
+    input: SystemComponentObservation,
+  ): Omit<SystemFailureTransitionInput, 'snapshotAt'> {
+    const { component } = input;
+    return {
+      component, status: input.status, healthy: input.healthy,
+      eventFor: (status, failureStartedAt) => ({
+        deduplicationKey: stableKey('system-failure', component, status, failureStartedAt),
+        kind: 'system_failure',
+        severity: 'error',
+        target: { type: 'system_failure', component },
+        title: input.title ?? `System component unhealthy: ${component}`,
+        body: input.body ?? `${component} reported “${status}”; administrator attention may be required.`,
+        metadata: input.metadata,
+        actions: ['dismiss'],
+        occurredAt: failureStartedAt,
+      }),
+    };
   }
 
   /**

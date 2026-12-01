@@ -1,5 +1,7 @@
+import { RuntimeCapabilityNote } from '../../../components/AgentExecutionRuntime';
+import { useAgentExecutionCapabilities } from '../../../hooks/useAgentExecutionCapabilities';
 import { useState } from 'react';
-import { EXTENSION_LIBRARY_LIMITS, type ExtensionLibraryServer } from '@propr/shared';
+import { runtimeNames, EXTENSION_LIBRARY_LIMITS, type ExtensionLibraryServer } from '@propr/shared';
 import { ExtensionItemRow } from './ExtensionItemRow';
 import { ExtensionServerForm } from './ExtensionServerForm';
 import { ManagedServerForm } from './ExtensionManagedItem';
@@ -14,7 +16,10 @@ import type { ExtensionLibraryState } from './useExtensionLibrary';
 export function ExtensionServersList({ state }: { state: ExtensionLibraryState }) {
   /** The open form and, when editing, the saved server it was opened on. */
   const [editing, setEditing] = useState<{ opened?: ExtensionLibraryServer } | null>(null);
+  const runtimeData = useAgentExecutionCapabilities();
   const library = state.library!;
+  const catalogStdioUnsupported = runtimeData?.runtimes.filter(runtime =>
+    runtimeData.activeRuntimes.includes(runtime.runtime) && !runtime.extensions.catalogMcp).map(runtime => runtime.runtime) ?? [];
   const servers = library.servers;
   const full = servers.length >= EXTENSION_LIBRARY_LIMITS.servers;
   const excess = runLimitExcess(servers, state.choices, RUN_LIMITS.servers);
@@ -57,6 +62,9 @@ export function ExtensionServersList({ state }: { state: ExtensionLibraryState }
             onToggle={enabled => void state.toggle(serverRef(server), server.name, enabled)}
             onEdit={() => setEditing({ opened: server })}
             onRemove={() => void state.remove(serverRef(server), server.name)}>
+            {server.kind === 'catalog' && catalogStdioUnsupported.length > 0 && state.catalog.some(entry =>
+              entry.id === server.catalogId && entry.digest === server.digest && entry.transport === 'stdio') &&
+              <RuntimeCapabilityNote>Unavailable on {runtimeNames(catalogStdioUnsupported)}. Preinstalled stdio servers need Docker.</RuntimeCapabilityNote>}
             {server.kind === 'https' && server.authentication === 'oauth' && (
               <ExtensionOAuthConnection name={server.name} status={ownEntry(state.oauth.connections, server.name)} redirectUri={state.oauth.redirectUri}
                 busy={state.isOAuthBusy(server.name) || editing !== null}

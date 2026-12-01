@@ -67,6 +67,7 @@ The full-screen wizard requires an interactive terminal. Over SSH or in shells w
 - `propr init stack [--root <dir>]` creates `data/`, `logs/`, `repos/`, writes `.env` from the bundled template, and auto-detects agent credential directories on the host (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/opencode`, `~/.vibe`, `~/.pi/agent`).
 - `propr check` reports the detected [GitHub auth mode](../operations/github-auth.md) (own App, relay, or demo) and flags missing or placeholder configuration before anything starts. `--verify` additionally verifies GitHub App access (minting an installation token) and runs an image/CLI smoke test per agent. GitHub transport failures are warnings.
 - `propr start --no-tui` starts without the interactive dashboard (for scripts/CI); `--no-pull` skips image pulls; `--restart` recreates running services.
+- `propr start --profile minimal` starts the slim control plane — Redis plus one all-in-one container whose API also serves the Web UI — instead of the default multi-container `full` profile. `PROPR_PROFILE` in the stack `.env` sets the same choice persistently. See [Control-plane footprint](../tutorials/setup.md#control-plane-footprint).
 - `propr tank [bundled|external|off] [--url <url>]` configures [Agent Tank](../operations/agent-tank.md) LLM usage tracking on a running stack (omit the mode to print the current one). `bundled` runs Agent Tank inside the agent image with nothing to install; `external` needs `--url` pointing at a daemon you run. `on` remains a deprecated alias for `external`.
 
 ### Agent Skill
@@ -162,6 +163,10 @@ The hosted ProPR UI at `https://app.propr.dev` can drive a locally-running stack
 | `propr connect status --json --root <explicit-root>` | Emit the bounded secret-free desktop discovery contract and verify that the remote API origin and public stack identity match |
 
 Architecture, the full configuration, enablement semantics, verification, and troubleshooting live on the dedicated [Hosted UI Tunnel](../operations/hosted-ui-tunnel.md) page — including the two facts that catch operators most often: `PROPR_UI_TUNNEL_TOKEN` is a live Cloudflare credential to keep out of source control and logs, and enabling the tunnel on an already-running stack requires `propr start --restart` (or `propr tunnel setup --start`) before OAuth redirects and cookies use the hosted URLs.
+
+## Deploy to Fly
+
+`propr deploy fly --app <name>` runs the control plane (the all-in-one app container plus Redis) on one Fly Machine, with SQLite and Redis on a volume. It uses flyctl when installed, or the Fly Machines API with `--token`/`FLY_API_TOKEN`. It sets secrets from the stack `.env`, enrolls the GitHub relay (and ProPR Connect with `--tunnel-token`/`--tunnel-url`), and deploys the manifest's `propr/app` image directly. Agents are meant to run on Sprites by default, but this release only runs Docker agents, so the command refuses Sprites and Fly Machines and needs `--legacy-docker`. Browsers sign in through ProPR Connect (the tunnel flags) or a GitHub OAuth client in the stack `.env`; without either the command stops before creating anything. The Machine runs always on: this release cannot stop an idle Machine, so `--idle-shutdown` is refused too. `--legacy-docker` runs a Docker daemon in the Machine and keeps Docker images on a persistent root filesystem (`--rootfs-size`, default 20 GB), so the volume stays at 1 GB and fits the Fly Free plan, and `--dry-run` only writes `fly.toml` and the machine config. See [Deploy to Fly](../operations/deploy-fly.md).
 
 ## Connect and Authenticate
 
@@ -613,7 +618,7 @@ Settings keys:
 |-----|-------------|
 | `default_agent_alias` | Alias of the default implementation agent |
 | `worker_concurrency` | Number of concurrent workers for processing tasks |
-| `max_provider_replacements` | Replacement attempts after a run ends with a transient provider failure (0 disables, max 10; overrides `MAX_PROVIDER_REPLACEMENTS`, default 2) |
+| `max_provider_replacements` | Replacement attempts after a run ends with a transient provider failure (0 disables, max 10, default 2) |
 | `github_user_whitelist` | GitHub usernames allowed to use the system |
 | `analysis_model_fast` | Used by `/review` to gather repository context before the review |
 | `planner_context_model` | Model for planner context generation |
@@ -644,9 +649,9 @@ Settings keys:
 | `agent_run_usage_pause_percent` | Defer or skip unattended agent runs at or above this % of provider subscription usage (50–100, default 90) |
 | `automation_unproductive_run_threshold` | Consecutive unproductive scheduled automation runs before the owner is notified (1–50, default 3) |
 | `agent_degenerate_output_limit` | Consecutive whitespace-only deltas that stop a run (0 disables; `default` restores `AGENT_DEGENERATE_OUTPUT_LIMIT`) |
-| `agent_network_mode` | Agent container network, `open` or `restricted` (`default` restores `AGENT_NETWORK_MODE`). See [Restricted Network Mode](./execution-safety.md#restricted-network-mode). |
+| `agent_network_mode` | Agent container network, `open` or `restricted` `default` restores the built-in default. See [Restricted Network Mode](./execution-safety.md#restricted-network-mode). |
 | `agent_network_mode_enforced` | With restricted mode, stop repositories choosing `open` (`true`/`false`; `default` restores `AGENT_NETWORK_MODE_ENFORCED`) |
-| `agent_network_allow` | Comma-separated hosts every restricted run may reach (`default` restores `AGENT_NETWORK_ALLOW`) |
+| `agent_network_allow` | Comma-separated hosts every restricted run may reach `default` restores the built-in default |
 | `agent_network_ignore_repository_allow` | With enforced restricted mode, ignore hosts repositories add in `network.allow` (`true`/`false`; `default` restores `AGENT_NETWORK_IGNORE_REPOSITORY_ALLOW`) |
 | `token_outlier_multiplier` | [Token alert](../operations/metrics.md#token-outlier-alerts) when a run uses more than this multiple of its baseline median tokens (1.5–100, default 4) |
 | `token_outlier_min_tokens` | Runs at or below this many total tokens never raise a token alert (default 500000) |

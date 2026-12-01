@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { AGENT_DEFAULTS, AGENT_MODELS, type AgentType } from '@propr/shared';
+import type { AgentConfig } from '../src/api/proprTypes';
 
 const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const).map(type => ({
   id: `${type}-config`,
@@ -11,6 +12,22 @@ const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const)
   supportedModels: AGENT_MODELS[type].map(model => model.id),
   defaultModel: type === 'claude' ? 'claude-opus-5-5' : type === 'codex' ? 'gpt-6.1-sol' : AGENT_MODELS[type][0].id,
 }));
+
+function configurationResponses(configuredAgents: AgentConfig[]): Record<string, unknown> {
+  return {
+    '/api/auth/demo-mode': { demoMode: false },
+    '/api/auth/user': {
+      id: 'configuration-fixture', login: 'configuration-fixture', username: 'configuration-fixture',
+      displayName: 'Configuration Fixture', email: null, avatarUrl: null, role: 'admin',
+      permissions: ['instance.manage_agents'], authorizationSource: 'local',
+    },
+    '/api/config/agents': { agents: configuredAgents },
+    '/api/config/synthetic-agents': { synthetic_agents: [] },
+    '/api/config/agent-tank/status': { available: false },
+    '/api/notifications/unread-count': { unreadCount: 0 },
+    '/api/notifications': { notifications: [], unreadCount: 0, nextCursor: null },
+  };
+}
 
 async function expectHeaderRails(configuration: Locator) {
   const headers = configuration.locator('.coding-agent-header');
@@ -29,6 +46,74 @@ async function expectHeaderRails(configuration: Locator) {
   }
   await expect(configuration.getByText('Inactive', { exact: true })).toBeVisible();
 }
+
+test('Pi shows model readiness after logging in to a provider other than the default', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const pi = {
+    id: 'pi-config', type: 'pi', alias: 'pi', enabled: true, runtime: 'sprites',
+    dockerImage: 'propr/agent:test', configPath: '~/.propr/agent-credentials/pi-config/.pi/agent',
+    supportedModels: AGENT_DEFAULTS.pi.defaultModels, defaultModel: AGENT_DEFAULTS.pi.defaultModels[0],
+  } satisfies AgentConfig;
+  let signedIn = false;
+  const responses = configurationResponses([pi]);
+  await page.route('**/api/**', async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/agents/pi-config/health') {
+      return route.fulfill({ json: {
+        agentId: pi.id, status: 'error', model: pi.defaultModel, errorCode: 'auth_required',
+        error: signedIn ? 'Credentials are available for another Pi provider.' : 'No login is stored for this agent.',
+        credentials: {
+          status: 'not_ready', provider: 'anthropic',
+          reason: signedIn ? 'different_provider_configured' : 'credentials_not_configured',
+          providerStatuses: { anthropic: 'not_ready', 'openai-codex': signedIn ? 'ready' : 'not_ready', google: 'not_ready', openrouter: 'not_ready' },
+        },
+      } });
+    }
+    if (pathname === '/api/agents/pi-config/login-sessions') {
+      expect(route.request().postDataJSON()).toEqual({ provider: 'openai-codex' });
+      signedIn = true;
+      return route.fulfill({ json: {
+        id: 'fixture-login', agentId: pi.id, agentAlias: pi.alias, agentType: pi.type, provider: 'openai-codex',
+        status: 'succeeded', output: 'Saved 1 credential file to this agent’s credential store.',
+        createdAt: new Date().toISOString(),
+      } });
+    }
+    return route.fulfill(pathname in responses
+      ? { json: responses[pathname] }
+      : { status: 503, json: { error: 'Unavailable in configuration fixture' } });
+  });
+
+  await page.goto('/ai-agents');
+  const card = page.getByTestId('ai-agents-configuration-pane').locator('.coding-agent-card');
+  const alert = card.getByRole('alert');
+  await expect(alert).toContainText('Not signed in');
+  await card.getByRole('button', { name: 'Log in', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const provider = dialog.getByRole('combobox', { name: 'Provider' });
+  await expect(provider).toHaveValue('anthropic');
+  await expect(dialog.getByText('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await page.mouse.move(0, 0);
+    await dialog.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-login-provider.png' });
+  }
+  await provider.selectOption('openai-codex');
+  await expect(dialog.getByText('Unlocks Pi GPT-6.2 Astra.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Start login' }).click();
+  await expect(dialog.getByText('Authenticated', { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+
+  await expect(alert).toContainText('Default model needs login');
+  await expect(alert).toContainText('Credentials are available for OpenAI (ChatGPT subscription).');
+  await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
+  await card.getByRole('button', { name: 'Expand pi models' }).click();
+  await expect(card.getByRole('button', { name: /Select Pi GPT-6.2 Astra.*Ready/ })).toBeEnabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5.*Needs login/ })).toBeVisible();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Sonnet 5.5.*Needs login/ })).toBeVisible();
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await page.mouse.move(0, 0);
+    await card.screenshot({ animations: 'disabled', path: '../.propr/previews/pi-model-readiness.png' });
+  }
+});
 
 /**
  * Adds a temporary, visually hidden textarea outside the app, runs `action` against it and always removes it,
@@ -86,21 +171,9 @@ for (const viewport of [
     // Only Chromium gates the click-driven writeText behind a grant; WebKit rejects `clipboard-write` as an
     // unknown permission and already allows writes from a user click.
     if (browserName === 'chromium') await context.grantPermissions(['clipboard-write']);
+    const responses = configurationResponses(agents);
     await page.route('**/api/**', async route => {
       const pathname = new URL(route.request().url()).pathname;
-      const responses: Record<string, unknown> = {
-        '/api/auth/demo-mode': { demoMode: false },
-        '/api/auth/user': {
-          id: 'configuration-fixture', login: 'configuration-fixture', username: 'configuration-fixture',
-          displayName: 'Configuration Fixture', email: null, avatarUrl: null, role: 'admin',
-          permissions: ['instance.manage_agents'], authorizationSource: 'local',
-        },
-        '/api/config/agents': { agents },
-        '/api/config/synthetic-agents': { synthetic_agents: [] },
-        '/api/config/agent-tank/status': { available: false },
-        '/api/notifications/unread-count': { unreadCount: 0 },
-        '/api/notifications': { notifications: [], unreadCount: 0, nextCursor: null },
-      };
       if (/\/api\/agents\/[^/]+\/health$/.test(pathname)) return route.fulfill({ json: { agentId: pathname.split('/')[3], status: 'ready', model: 'fixture-model' } });
       if (pathname in responses) return route.fulfill({ json: responses[pathname] });
       return route.fulfill({ status: 503, json: { error: 'Unavailable in configuration fixture' } });
@@ -209,20 +282,10 @@ for (const viewport of [
         } });
       }
       const responses: Record<string, unknown> = {
-        '/api/auth/demo-mode': { demoMode: false },
-        '/api/auth/user': {
-          id: 'configuration-fixture', login: 'configuration-fixture', username: 'configuration-fixture',
-          displayName: 'Configuration Fixture', email: null, avatarUrl: null, role: 'admin',
-          permissions: ['instance.manage_agents'], authorizationSource: 'local',
-        },
-        '/api/config/agents': { agents },
-        '/api/config/synthetic-agents': { synthetic_agents: [] },
-        '/api/config/agent-tank/status': { available: false },
+        ...configurationResponses(agents),
         '/api/config/agent-tank/usage': { enabled: true, agents: {
           antigravity: { name: 'antigravity', usage: { models: [{ model: 'Gemini Flash', percentUsed: 100, resetsIn: '2h' }] } },
         } },
-        '/api/notifications/unread-count': { unreadCount: 0 },
-        '/api/notifications': { notifications: [], unreadCount: 0, nextCursor: null },
         '/api/agents/codex-config/login-sessions': {
           id: 'fixture-login', agentId: 'codex-config', agentAlias: 'codex', agentType: 'codex',
           status: 'succeeded', output: 'Login completed.', createdAt: new Date().toISOString(),
@@ -310,17 +373,7 @@ for (const viewport of [
         return;
       }
       const responses: Record<string, unknown> = {
-        '/api/auth/demo-mode': { demoMode: false },
-        '/api/auth/user': {
-          id: 'configuration-fixture', login: 'configuration-fixture', username: 'configuration-fixture',
-          displayName: 'Configuration Fixture', email: null, avatarUrl: null, role: 'admin',
-          permissions: ['instance.manage_agents'], authorizationSource: 'local',
-        },
-        '/api/config/agents': { agents: [codex] },
-        '/api/config/synthetic-agents': { synthetic_agents: [] },
-        '/api/config/agent-tank/status': { available: false },
-        '/api/notifications/unread-count': { unreadCount: 0 },
-        '/api/notifications': { notifications: [], unreadCount: 0, nextCursor: null },
+        ...configurationResponses([codex]),
         '/api/agents/codex-config/login-sessions': {
           id: 'fixture-login', agentId: 'codex-config', agentAlias: 'codex', agentType: 'codex',
           status: 'succeeded', output: 'Login completed.', createdAt: new Date().toISOString(),

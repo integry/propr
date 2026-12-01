@@ -41,6 +41,10 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticate
   },
 }) } });
 await mock.module('../src/config/configManager.js', { namedExports: { loadPrLabel: async () => 'propr' } });
+await mock.module('../src/daemon/configLoader.js', { namedExports: {
+  getBotUsername: () => undefined,
+  getPrimaryProcessingLabels: () => ['AI'],
+} });
 await mock.module('../src/webhook/planIssueTrackingHelpers.js', { namedExports: { checkAndMigrateRepositoryFromWebhook: async () => undefined } });
 await mock.module('../src/services/notificationService.js', { namedExports: { notificationService: {
   markPullRequestMergedAndDismissNotifications: async () => undefined,

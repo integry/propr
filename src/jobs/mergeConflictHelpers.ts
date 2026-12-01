@@ -1,4 +1,4 @@
-import { formatCommitSubject, stripStatusSlot } from '@propr/shared';
+import { formatCommitSubject, REPOSITORY_RELATIVE_SUMMARY_PATHS, rewriteWorkspaceLinks, stripStatusSlot, type WorkspaceLinkContext } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { WorktreeInfo } from '@propr/core';
 import type { AutoResolveContext } from '@propr/core';
@@ -71,6 +71,7 @@ ${hasKnownConflicts ? `**Known Conflicted Files:**\n${fileList}\n` : ''}
 **CRITICAL INSTRUCTIONS:**
 - Work in /home/node/workspace, the writable repository mount inside your container. Use this directory for all file edits and verification commands.
 - DO NOT commit your changes - the system will handle the commit for you.
+- ${REPOSITORY_RELATIVE_SUMMARY_PATHS}
 - Do not inspect or repair .git permissions. In your final response, do not mention that changes are uncommitted or that you did not create a commit; ProPR creates and reports the commit after you finish.
 - DO NOT create a new pull request.
 - The repository is ${repoOwner}/${repoName}.
@@ -121,6 +122,7 @@ export function buildMergeConflictComment(options: {
     headBranch: string;
     conflictedFiles?: string[];
     resolutionSummary?: string | null;
+    workspaceLinks?: WorkspaceLinkContext;
     model?: string;
     executionTimeMs?: number;
     taskUrl?: string;
@@ -160,7 +162,7 @@ export function buildMergeConflictComment(options: {
         comment += '\n\n';
     }
 
-    const publishableSummary = sanitizeAgentReport(resolutionSummary);
+    const publishableSummary = rewriteWorkspaceLinks(sanitizeAgentReport(resolutionSummary), options.workspaceLinks);
     if (publishableSummary) {
         comment += `### Resolution Summary\n\n${publishableSummary}\n\n`;
     } else {

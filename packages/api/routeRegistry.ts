@@ -1,3 +1,4 @@
+import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import type { Express, RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
 import type { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
@@ -8,6 +9,7 @@ import { SUMMARY_PATH_ROUTE_PATH, SUMMARY_TREE_ROUTE_PATH } from './routes/summa
 import { createTaskDeleteRouteEntries } from './taskDeleteRouteRegistry.js';
 import { createIntegrationSignalRouteEntries, type IntegrationSignalRouteDeps } from './integrationSignalRouteRegistry.js';
 import { createEpicQueueRouteEntries } from './epicQueueRouteRegistry.js';
+import { createAgentLoginRouteEntries } from './agentLoginRouteRegistry.js';
 import {
   requireAgentTankUsageAccess, requireManageAgents, requireManageMembers,
   requireManageRuntime, requireManageSettings,
@@ -65,6 +67,7 @@ interface OperationalRouteDeps extends IntegrationSignalRouteDeps {
   taskHistoryRoutes: ReturnType<typeof routes.createTaskHistoryRoutes>;
   taskRoutes: ReturnType<typeof routes.createTaskRoutes>;
   taskSubmissionRoutes: ReturnType<typeof createTaskSubmissionRoutes>;
+  agentExecutionCapabilityRoutes: ReturnType<typeof createAgentExecutionCapabilityRoutes>;
   usageTipsRoutes: ReturnType<typeof createUsageTipsRoutes>;
   userRepoPreferencesRoutes: ReturnType<typeof routes.createUserRepoPreferencesRoutes>;
   voiceRoutes: ReturnType<typeof routes.createVoiceRoutes>;
@@ -156,10 +159,7 @@ export function createManagementRouteEntries({
     ['post', '/api/agent-runtime/packages/apply', requireManageRuntime, agentRuntimeRoutes.applyRuntimePackages],
     ['post', '/api/agent-runtime/packages/verify', requireManageRuntime, agentRuntimeRoutes.verifyRuntimePackages],
 
-    ['post', '/api/agents/:agentId/login-sessions', requireManageAgents, agentLoginRoutes.startLogin],
-    ['get', '/api/agents/:agentId/login-sessions/:sessionId', requireManageAgents, agentLoginRoutes.getLogin],
-    ['post', '/api/agents/:agentId/login-sessions/:sessionId/input', requireManageAgents, agentLoginRoutes.sendInput],
-    ['delete', '/api/agents/:agentId/login-sessions/:sessionId', requireManageAgents, agentLoginRoutes.cancelLogin],
+    ...createAgentLoginRouteEntries(agentLoginRoutes, requireManageAgents),
 
     ['get', '/api/agents/versions/:agentType', requireManageAgents, agentVersionRoutes.getVersions],
     ['post', '/api/agents/:agentId/build-image', requireManageAgents, agentVersionRoutes.buildImage],
@@ -178,8 +178,6 @@ export function createManagementRouteEntries({
  */
 export function createOperationalRouteEntries(deps: OperationalRouteDeps): RouteEntry[] {
   const {
-    activeWorkRoutes,
-    agentRunAdmissionRoutes,
     automationDefinitionRoutes,
     dashboardRoutes,
     dockerRoutes,
@@ -216,7 +214,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     attachmentUpload, automationDefinitionAttachmentUpload,
   } = deps;
   return [
-    ['get', '/api/desktop/active-work', activeWorkRoutes.getActiveWork],
+    ['get', '/api/desktop/active-work', deps.activeWorkRoutes.getActiveWork],
     ['post', '/api/task-submissions', taskSubmissionUpload, taskSubmissionRoutes.submit],
     ['get', '/api/task-submission-extensions', taskSubmissionRoutes.extensions],
     ['get', '/api/task-submissions/:key', taskSubmissionRoutes.get],
@@ -303,7 +301,9 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     ['put', '/api/task/:taskId/assignees', taskAssignmentRoutes.putAssignees],
     ['get', '/api/task/:taskId/assignable-users', taskAssignmentRoutes.getAssignableUsers],
     ['get', '/api/queue/stats', queueRoutes.getQueueStats],
-    ['get', '/api/agent-run-admission', agentRunAdmissionRoutes.getAgentRunAdmission],
+    ['get', '/api/agent-run-admission', deps.agentRunAdmissionRoutes.getAgentRunAdmission],
+    ['get', '/api/agent-runtime-capabilities', deps.agentExecutionCapabilityRoutes.get],
+    ['post', '/api/agent-runtime-capabilities/dismiss-fly-beta', deps.agentExecutionCapabilityRoutes.dismiss],
     ['get', '/api/activity', queueRoutes.getActivity],
     ['get', '/api/metrics', queueRoutes.getMetrics],
     ['get', '/api/llm-metrics', llmMetricsRoutes.getSummary],

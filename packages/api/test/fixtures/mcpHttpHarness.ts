@@ -52,6 +52,9 @@ export async function startMcpHttpHarness(options: { upstream?: (request: Reques
     MCP_ENCRYPTION_KEY: randomBytes(32).toString('base64'), GITHUB_USER_WHITELIST: 'alpha-user,beta-user',
   });
   const core = await import('@propr/core');
+  await core.runMigrations();
+  await core.bootstrapEnvironmentSettings();
+  await core.loadSettingsFromConfig();
   const configured = ['acme/alpha', 'acme/beta'].map(name => ({ name, enabled: true, baseBranch: 'main' }));
   const boundary = mock.module('@propr/core', { namedExports: { ...core, loadMonitoredReposRaw: async () => configured } });
   const { mountMcp } = await import('../../mcp/server.js');
@@ -110,6 +113,7 @@ export async function startMcpHttpHarness(options: { upstream?: (request: Reques
     fetchMock.mock.restore();
     boundary.restore();
     await db.destroy();
+    await core.closeConnection();
     for (const key of ENV_KEYS) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; }
     await rm(root, { recursive: true, force: true });
   };

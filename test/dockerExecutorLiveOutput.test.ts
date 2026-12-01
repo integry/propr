@@ -18,7 +18,7 @@ class FakeRedis {
     async quit() { return 'OK'; }
     disconnect() {}
 }
-mock.module('ioredis', { namedExports: { Redis: FakeRedis, default: FakeRedis } });
+mock.module('ioredis', { namedExports: { Redis: FakeRedis } });
 // The executor prefers a host `docker` at these fixed paths over PATH; hide them
 // so the stand-in `docker` each spend-cap test puts on PATH is the one that runs.
 const hostDockerPaths = new Set(['/usr/bin/docker', '/usr/local/bin/docker', '/bin/docker']);
@@ -58,6 +58,22 @@ test('a streamed execution drops a newline-free record past the bound instead of
         })();`;
     await executeDockerCommand(process.execPath, ['-e', script], { taskId: 'docker-oversized', streamToRedis: true, timeout: 10_000 });
     assert.deepEqual(writes.join('').split('\n'), ['before', 'after', '']);
+});
+
+test('the local executor stamps both the live and retained Pi records on receipt', async () => {
+    writes.length = 0;
+    const message = { role: 'assistant', timestamp: 1000, content: [{ type: 'text', text: 'Done.' }] };
+    const output = JSON.stringify({ type: 'message_end', message });
+    const start = Date.now();
+    const result = await executeDockerCommand(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(output)})`], {
+        taskId: 'docker-pi-receipt-time', streamToRedis: true,
+        diagnostics: { provider: 'pi', agent: 'pi' },
+    });
+    for (const json of [result.stdout, writes.join('')]) {
+        const record = JSON.parse(json);
+        assert.ok(Date.parse(record.proprReceivedAt) >= start);
+        assert.deepEqual(record.message, message);
+    }
 });
 
 test('a Redis backlog overflow leaves the running execution successful', async () => {

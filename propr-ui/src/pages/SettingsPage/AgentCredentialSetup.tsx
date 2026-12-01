@@ -58,6 +58,13 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = ({
               {type === 'antigravity' && <> {ANTIGRAVITY_MANAGED_LOGIN_HINT}</>}
             </div>
           )}
+          {credentialSetup === 'paste' && (
+            <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900">
+              ProPR will keep this account isolated at{' '}
+              <code className="break-all font-mono">{configPath}</code> and write the pasted credential there. It works on
+              Docker, Sprites and Fly Machines, without an interactive login.
+            </div>
+          )}
           {credentialSetup === 'apiKey' && (
             <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900">
               Pi will use the API keys below. You can still log in later; that login is kept at{' '}
