@@ -19,7 +19,9 @@ function bytes(value: number): string {
   return `${value} bytes`;
 }
 
-export default function ManagedPreviewStorageSection() {
+export default function ManagedPreviewStorageSection({ onInlineAvailabilityChange }: {
+  onInlineAvailabilityChange?: (configured: boolean) => void;
+} = {}) {
   const [status, setStatus] = useState<ManagedPreviewStorageStatus | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   useEffect(() => {
@@ -32,11 +34,15 @@ export default function ManagedPreviewStorageSection() {
     try { setStatus(await getManagedPreviewStorageStatus()); }
     finally { setRefreshing(false); }
   };
+  const inlineConfigured = Boolean(status?.enabled && status.effective?.inlineDerivativeSupported);
+  useEffect(() => onInlineAvailabilityChange?.(inlineConfigured), [inlineConfigured, onInlineAvailabilityChange]);
   const values = status?.effective ?? PREVIEW_STORAGE_V1_DEFAULTS;
   return (
     <SettingsSection
       title="Managed preview storage"
-      description={status ? descriptions[status.state] : 'Checking ProPR Connect storage availability…'}
+      description={inlineConfigured
+        ? 'ProPR Connect stores authenticated full-size originals and serves inline images where repository settings allow.'
+        : status ? descriptions[status.state] : 'Checking ProPR Connect storage availability…'}
       status={
         <SettingsStatus tone={status ? tones[status.state] : 'pending'} role="status">
           {status ? labels[status.state] : 'Loading…'}

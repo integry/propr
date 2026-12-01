@@ -28,6 +28,10 @@ interface StorageDependencies {
   createClient?: () => { uploadOriginal(input: ManagedPreviewOriginalInput): Promise<ManagedPreviewUploadResult> };
 }
 
+export function createVisualPreviewStorageClient() {
+  return createManagedPreviewStorageClient(async () => (await issueQueue.client).get(ROUTING_STATUS_REDIS_KEY));
+}
+
 /** Store independently of GitHub publication. Only finalized, trusted viewer metadata leaves this boundary. */
 export async function storeManagedVisualPreviewOriginals(
   evidence: VisualPreviewEvidence,
@@ -38,7 +42,7 @@ export async function storeManagedVisualPreviewOriginals(
   let client: ReturnType<NonNullable<StorageDependencies['createClient']>>;
   try {
     client = dependencies.createClient?.()
-      ?? createManagedPreviewStorageClient(async () => (await issueQueue.client).get(ROUTING_STATUS_REDIS_KEY));
+      ?? createVisualPreviewStorageClient();
   } catch {
     return evidence.assets.map((asset, assetIndex) => ({
       version: 1, assetIndex, relativePath: asset.relativePath, stored: false, code: 'unavailable',

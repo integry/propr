@@ -1,9 +1,10 @@
 import {
-    normalizeGitHubAttachmentPlanOverride,
+    isConnectInlinePreviewPolicy, normalizeGitHubAttachmentPlanOverride,
     ROUTING_STATUS_REDIS_KEY,
     type GitHubAttachmentCapacity,
     type GitHubAttachmentPlanOverride,
     type ManagedPreviewStorageStatus,
+    type ConnectInlinePreviewPolicy,
     type VisualPreviewOriginalCapability
 } from '@propr/shared';
 import { getIssueQueue } from '../queue/taskQueue.js';
@@ -70,6 +71,7 @@ export type VisualPreviewType = 'image' | 'video';
 
 export interface VisualPreviewSettings {
     githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+    connectInlinePreview?: ConnectInlinePreviewPolicy;
     /** Computed at runtime; never trusted from stored settings. */
     githubAttachmentCapacity?: GitHubAttachmentCapacity;
     /** Trusted runtime capability supplied by managed storage; never persisted or accepted from repository settings. */
@@ -95,6 +97,7 @@ export function normalizeStoredVisualPreviewSettings(value: unknown): VisualPrev
     return {
         enabled: candidate.enabled === true,
         ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: normalizeGitHubAttachmentPlanOverride(candidate.githubAttachmentPlan) } : {}),
+    ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
         types: types.length > 0 ? types : ['image'],
         ...(instructions ? { instructions } : {})
     };

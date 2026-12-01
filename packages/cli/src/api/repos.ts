@@ -1,4 +1,4 @@
-import type { GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 /**
  * Repository Configuration API
  *
@@ -232,6 +232,7 @@ export interface MonitoredRepo {
 
 export interface VisualPreviewSettings {
   githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+  connectInlinePreview?: ConnectInlinePreviewPolicy;
   githubAttachmentCapacity?: GitHubAttachmentCapacity;
   enabled: boolean;
   types: Array<'image' | 'video'>;
@@ -522,6 +523,7 @@ export async function updateRepo(
       visualPreview: {
         ...((updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan) !== undefined
           ? { githubAttachmentPlan: updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan } : {}),
+        connectInlinePreview: updates.visualPreview.connectInlinePreview ?? existingRepo.visualPreview?.connectInlinePreview,
         enabled: updates.visualPreview.enabled ?? existingRepo.visualPreview?.enabled ?? false,
         types: updates.visualPreview.types ?? existingRepo.visualPreview?.types ?? ['image'],
         ...(updatedInstructions ? { instructions: updatedInstructions } : {})

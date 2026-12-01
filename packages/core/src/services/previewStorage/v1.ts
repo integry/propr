@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { open, type FileHandle } from 'node:fs/promises';
 import { Readable } from 'node:stream';
+import sharp from 'sharp';
 import {
+  PREVIEW_INLINE_CONTENT_TYPE, PREVIEW_INLINE_MAX_BYTES, parsePreviewInlineDerivativeV1, supportsPreviewInlineDerivative,
   parsePreviewStorageStatusV1, parsePreviewUploadV1, parsePreviewArtifactV1, validateRoutingUrl,
   parsePreviewUploadRequestV1, sanitizePreviewDisplayFilename, type PreviewAssetMetadataV1,
   type ManagedPreviewStorageStatus, type PreviewArtifactV1, type PreviewObjectV1,
@@ -122,6 +124,22 @@ async function prepareOriginal(file: FileHandle, input: ManagedPreviewOriginalIn
   return { initial, original };
 }
 
+async function hasRasterImageSignature(filePath: string, contentType: string): Promise<boolean> {
+  const file = await open(filePath, 'r');
+  try {
+    const header = Buffer.alloc(12);
+    const { bytesRead } = await file.read(header);
+    if (bytesRead < header.length) return false;
+    switch (contentType) {
+      case 'image/png': return header.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
+      case 'image/jpeg': return header.subarray(0, 3).toString('hex') === 'ffd8ff';
+      case 'image/gif': return ['GIF87a', 'GIF89a'].includes(header.toString('ascii', 0, 6));
+      case 'image/webp': return header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP';
+      default: return false;
+    }
+  } finally { await file.close(); }
+}
+
 /** Isolated v1 transport; no billing decisions, no cached entitlement, no automatic mutation retries. */
 export class ManagedPreviewStorageClientV1 {
   private readonly fetchImpl: typeof fetch;
@@ -129,7 +147,7 @@ export class ManagedPreviewStorageClientV1 {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private async relay(endpoint: string, method = 'GET', body?: unknown): Promise<Response> {
+  private async relay(endpoint: string, method = 'GET', body?: unknown, contentType = 'application/json'): Promise<Response> {
     try {
       if (validateRoutingUrl(this.options.routingUrl) || !this.options.relayToken) throw new PreviewStorageError('unavailable');
       const base = new URL(this.options.routingUrl);
@@ -137,8 +155,8 @@ export class ManagedPreviewStorageClientV1 {
       base.protocol = base.protocol === 'wss:' ? 'https:' : base.protocol === 'ws:' ? 'http:' : base.protocol;
       return await this.fetchImpl(new URL(endpoint, base), {
         method, redirect: 'error', signal: AbortSignal.timeout(10_000),
-        headers: { authorization: `Bearer ${this.options.relayToken}`, 'content-type': 'application/json' },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: { authorization: `Bearer ${this.options.relayToken}`, 'content-type': contentType },
+        ...(body === undefined ? {} : { body: body instanceof Uint8Array ? body : JSON.stringify(body) }),
       });
     } catch { throw new PreviewStorageError('unavailable'); }
   }
@@ -237,6 +255,30 @@ export class ManagedPreviewStorageClientV1 {
     } catch (error) {
       return { stored: false, code: error instanceof PreviewStorageError ? error.code : 'invalid_contract' };
     } finally { await file?.close().catch(() => {}); }
+  }
+
+  /** Publish a bounded raster derivative only after the caller has opted in for this repository. */
+  async uploadInlineDerivative(artifact: PreviewArtifactV1, filePath: string): Promise<string | undefined> {
+    try {
+      const ready = parsePreviewArtifactV1(artifact, this.options.trustedConnectOrigin);
+      if (!ready || !supportsPreviewInlineDerivative(ready.contentType)
+        || Date.parse(ready.retentionExpiresAt) <= Date.now()) return undefined;
+      const status = await this.getStatus();
+      if (!status.enabled || !status.effective?.inlineDerivativeSupported
+        || !await hasRasterImageSignature(filePath, ready.contentType)) return undefined;
+
+      // sharp decodes one frame by default and strips source metadata from the derivative.
+      for (const width of [1280, 960, 640]) {
+        const image = await sharp(filePath, { limitInputPixels: 4096 * 4096 })
+          .autoOrient().resize(width, width, { fit: 'inside', withoutEnlargement: true })
+          .webp({ quality: 75 }).toBuffer();
+        if (image.byteLength > PREVIEW_INLINE_MAX_BYTES) continue;
+        const response = await this.relay(`/v1/preview-artifacts/${ready.artifactId}/inline`, 'POST', image, PREVIEW_INLINE_CONTENT_TYPE);
+        await this.checkResponse(response, 'upload_failed');
+        return parsePreviewInlineDerivativeV1(await response.json(), ready.artifactId, this.options.trustedConnectOrigin);
+      }
+    } catch { /* A derivative failure leaves the authenticated original available. */ }
+    return undefined;
   }
 
   async deleteArtifact(artifactId: string): Promise<void> {

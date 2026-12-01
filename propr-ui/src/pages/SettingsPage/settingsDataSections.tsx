@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
@@ -23,18 +24,23 @@ export function agentExtensionSections(): SettingsNavigationSection[] {
   ];
 }
 
+function VisualPreviewUploadSettings() {
+  const [connectInlineConfigured, setConnectInlineConfigured] = useState(false);
+  return (
+    <div className="space-y-10">
+      <VisualPreviewAuthSection connectInlineConfigured={connectInlineConfigured} />
+      <ManagedPreviewStorageSection onInlineAvailabilityChange={setConnectInlineConfigured} />
+    </div>
+  );
+}
+
 export function settingsDataSections(): SettingsNavigationSection[] {
   return [
     {
       id: 'visual-preview-uploads',
       category: 'integrations',
       searchText: 'visual preview upload screenshots videos GitHub login personal access token PAT credential authentication connect managed storage quota retention Plus originals',
-      content: (
-        <div className="space-y-10">
-          <VisualPreviewAuthSection />
-          <ManagedPreviewStorageSection />
-        </div>
-      )
+      content: <VisualPreviewUploadSettings />,
     },
   ];
 }

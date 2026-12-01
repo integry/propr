@@ -1,4 +1,4 @@
-import { normalizeGitHubAttachmentPlanOverride } from '@propr/shared';
+import { isConnectInlinePreviewPolicy, normalizeGitHubAttachmentPlanOverride } from '@propr/shared';
 import { randomUUID } from 'crypto';
 import type { RepoToMonitor, VisualPreviewSettings, VisualPreviewType } from '@propr/core';
 import { normalizeOptionalBranchName } from './branchNameValidation.js';
@@ -26,6 +26,7 @@ function normalizeStoredVisualPreviewSettings(value: unknown): VisualPreviewSett
   return {
     enabled: candidate.enabled === true,
     ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: normalizeGitHubAttachmentPlanOverride(candidate.githubAttachmentPlan) } : {}),
+    ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
     types: types.length > 0 ? types : ['image'],
     ...(instructions ? { instructions } : {})
   };
@@ -235,6 +236,11 @@ export function preserveRepoVisualPreview(
 ): RepoToMonitor[] {
   const explicitByRepository = new Map<string, VisualPreviewSettings>();
   const changedByRepository = new Map<string, VisualPreviewSettings>();
+  const inlinePolicyEdits = new Map<string, NonNullable<VisualPreviewSettings['connectInlinePreview']>>();
+  const previousInlinePolicies = new Map(previousRepos.flatMap(repo => {
+    const policy = repo.visualPreview?.connectInlinePreview;
+    return isConnectInlinePreviewPolicy(policy) ? [[repo.name.trim().toLowerCase(), policy] as const] : [];
+  }));
   normalizedRepos.forEach((repo, index) => {
     const incoming = incomingRepos[index] as Partial<RepoToMonitor>;
     if (incoming.visualPreview !== undefined) {
@@ -242,6 +248,9 @@ export function preserveRepoVisualPreview(
       const normalized = normalizeStoredVisualPreviewSettings(repo.visualPreview);
       if (!explicitByRepository.has(repositoryKey)) explicitByRepository.set(repositoryKey, normalized);
       const previous = previousRepos.find(candidate => candidate.id === repo.id);
+      if (normalized.connectInlinePreview && normalized.connectInlinePreview !== (previous?.visualPreview?.connectInlinePreview ?? 'auto')) {
+        inlinePolicyEdits.set(repositoryKey, normalized.connectInlinePreview);
+      }
       if (!visualPreviewSettingsEqual(normalized, normalizeStoredVisualPreviewSettings(previous?.visualPreview))) {
         changedByRepository.set(repositoryKey, normalized);
       }
@@ -250,21 +259,19 @@ export function preserveRepoVisualPreview(
 
   return normalizedRepos.map(repo => {
     const repositoryKey = repo.name.trim().toLowerCase();
-    const changed = changedByRepository.get(repositoryKey);
-    if (changed) return { ...repo, visualPreview: changed };
-
     const previousMatches = previousRepos.filter(
       candidate => candidate.name.trim().toLowerCase() === repositoryKey
     );
-    if (previousMatches.length > 0) {
-      const configured = previousMatches.find(
-        candidate => normalizeStoredVisualPreviewSettings(candidate.visualPreview).enabled
-      ) ?? previousMatches.find(candidate => candidate.visualPreview !== undefined);
-      return { ...repo, visualPreview: normalizeStoredVisualPreviewSettings(configured?.visualPreview) };
-    }
-
-    const explicit = explicitByRepository.get(repositoryKey);
-    return { ...repo, visualPreview: explicit ?? normalizeStoredVisualPreviewSettings(repo.visualPreview) };
+    const configured = previousMatches.find(
+      candidate => normalizeStoredVisualPreviewSettings(candidate.visualPreview).enabled
+    ) ?? previousMatches.find(candidate => candidate.visualPreview !== undefined);
+    const visualPreview = changedByRepository.get(repositoryKey)
+      ?? (previousMatches.length ? normalizeStoredVisualPreviewSettings(configured?.visualPreview) : explicitByRepository.get(repositoryKey))
+      ?? normalizeStoredVisualPreviewSettings(repo.visualPreview);
+    // Preserve the policy independently of edits from clients that omit it.
+    const connectInlinePreview = inlinePolicyEdits.get(repositoryKey)
+      ?? previousInlinePolicies.get(repositoryKey) ?? visualPreview.connectInlinePreview;
+    return { ...repo, visualPreview: { ...visualPreview, ...(connectInlinePreview ? { connectInlinePreview } : {}) } };
   });
 }
 
@@ -292,6 +299,9 @@ function normalizeVisualPreview(value: unknown, repoName: string): ValidationRes
   if (candidate.githubAttachmentPlan !== undefined && !['auto', 'free', 'paid'].includes(candidate.githubAttachmentPlan)) {
     return failure(`Invalid visualPreview.githubAttachmentPlan for ${repoName}: supported values are auto, free, and paid`);
   }
+  if (candidate.connectInlinePreview !== undefined && !isConnectInlinePreviewPolicy(candidate.connectInlinePreview)) {
+    return failure(`Invalid visualPreview.connectInlinePreview for ${repoName}: supported values are auto, public, and originals-only`);
+  }
   const types = normalizeVisualPreviewTypes(candidate.types, repoName);
   if (!types.ok) return types;
   if (candidate.enabled && types.value.length === 0) {
@@ -308,6 +318,7 @@ function normalizeVisualPreview(value: unknown, repoName: string): ValidationRes
   return success({
     enabled: candidate.enabled,
     ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: candidate.githubAttachmentPlan } : {}),
+    ...(candidate.connectInlinePreview !== undefined ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
     types: types.value.length > 0 ? types.value : ['image'],
     ...(instructions ? { instructions } : {})
   });

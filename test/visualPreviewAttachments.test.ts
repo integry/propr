@@ -98,6 +98,82 @@ test('publishes a private-safe hybrid image from GitHub and authenticated finali
   assert.equal(publishedBody.includes(fixturePath), false);
 });
 
+const connectArtifact: PreviewArtifactV1 = {
+  version: 1, artifactId: 'original-1', state: 'ready', taskId: 'task-3945', repository: 'integry/propr',
+  pullRequestNumber: 42, displayFilename: 'desktop.png', sizeBytes: 7, contentType: 'image/png',
+  sha256: 'a'.repeat(64), viewerUrl: 'https://connect.example.test/previews/original-1',
+  retentionExpiresAt: '2099-01-01T00:00:00Z',
+};
+const connectInlineUrl = `https://connect.example.test/v1/preview-inline/original-1/${'x'.repeat(43)}`;
+
+for (const scenario of [
+  { title: 'GitHub wins when the attachment uploads', visibility: 'public', attachment: 'success', inline: false },
+  { title: 'Connect serves a public repository without a GitHub token', visibility: 'public', attachment: 'missing', inline: true },
+  { title: 'Connect serves a public repository after a GitHub upload fails', visibility: 'public', attachment: 'failure', inline: true },
+  { title: 'private repository defaults to the authenticated original', visibility: 'private', attachment: 'missing', inline: false },
+  { title: 'internal repository defaults to the authenticated original', visibility: 'internal', attachment: 'missing', inline: false },
+  { title: 'unknown visibility defaults to the authenticated original', visibility: undefined, attachment: 'missing', inline: false },
+  { title: 'private repository can opt in to public links', visibility: 'private', policy: 'public', attachment: 'missing', inline: true },
+  { title: 'public repository can opt out', visibility: 'public', policy: 'originals-only', attachment: 'missing', inline: false },
+  { title: 'unreadable repository settings leave the authenticated original', visibility: 'public', policyUnavailable: true, attachment: 'missing', inline: false },
+  { title: 'a failed derivative leaves the authenticated original', visibility: 'public', attachment: 'missing', derivative: 'failed', inline: false },
+  { title: 'a derivative for a different asset is rejected', visibility: 'public', attachment: 'missing', derivative: 'wrong-asset', inline: false },
+] as const) {
+  test(scenario.title, async t => {
+    const loadConnectInlinePolicy = t.mock.fn(async () => {
+      if ('policyUnavailable' in scenario) throw new Error('test config unavailable');
+      return 'policy' in scenario ? scenario.policy : undefined;
+    });
+    const uploadConnectInline = t.mock.fn(async (artifact: PreviewArtifactV1, filePath: string) => {
+      assert.deepEqual(artifact, connectArtifact);
+      assert.equal(filePath, fixturePath);
+      if ('derivative' in scenario) {
+        if (scenario.derivative === 'failed') throw new Error('test relay failure');
+        return connectInlineUrl.replace('/original-1/', '/original-2/');
+      }
+      return connectInlineUrl;
+    });
+    const githubAttachment = 'https://github.com/user-attachments/assets/asset-id';
+    const uploadAsset = t.mock.fn(async () => {
+      if (scenario.attachment === 'failure') throw new Error('test upload failure');
+      return githubAttachment;
+    });
+    const previousToken = process.env.GITHUB_VISUAL_PREVIEW_TOKEN;
+    delete process.env.GITHUB_VISUAL_PREVIEW_TOKEN;
+    t.after(() => {
+      if (previousToken !== undefined) process.env.GITHUB_VISUAL_PREVIEW_TOKEN = previousToken;
+    });
+    const published = await publishPullRequestCommentVisualPreviews({
+      owner: 'integry', repo: 'propr', pullRequestNumber: 42, taskId: connectArtifact.taskId,
+      startingCommentId: 100, body: 'Follow-up complete', worktreePath: fixtureDirectory, evidence,
+      ...(scenario.attachment === 'missing' ? {} : { authToken: 'gho_mock' }),
+      trustedConnectOrigin: 'https://connect.example.test',
+      storeOriginals: async () => [{
+        version: 1, assetIndex: 0, relativePath: evidence.assets[0].relativePath,
+        stored: true, artifact: connectArtifact,
+      }],
+      loadConnectInlinePolicy, uploadConnectInline, uploadAsset,
+      octokit: {
+        request: async <T>(endpoint: string, input: Record<string, unknown>) => endpoint.startsWith('GET')
+          ? { data: { id: 987, visibility: scenario.visibility } } as T
+          : { data: { body: input.body, html_url: 'https://github.com/comment/100' } } as T,
+      },
+    });
+    assert.ok(published.body.includes(`[Full-size original](${connectArtifact.viewerUrl})`));
+    assert.equal(uploadAsset.mock.callCount(), scenario.attachment === 'missing' ? 0 : 1);
+    assert.equal(published.body.includes(githubAttachment), scenario.attachment === 'success');
+    assert.equal(uploadConnectInline.mock.callCount(), scenario.inline || 'derivative' in scenario ? 1 : 0);
+    assert.equal(published.body.includes(`![Desktop settings](${connectInlineUrl})`), scenario.inline);
+    assert.equal(published.body.includes('Shown from ProPR Connect'), scenario.inline);
+    if (scenario.inline) assert.doesNotMatch(published.body, /Restore preview uploads|Inline preview unavailable/);
+    if ('derivative' in scenario || 'policyUnavailable' in scenario) assert.match(published.body, /Connect could not publish an inline image/);
+    if (uploadConnectInline.mock.callCount() === 0 && scenario.attachment !== 'success' && !('policyUnavailable' in scenario)) {
+      assert.match(published.body, /Connect public image links are disabled/);
+    }
+    assert.doesNotMatch(published.body, /GitHub size limits or upload failure|original-2/);
+  });
+}
+
 test('a visual preview publication keeps the live PR status block, once', async () => {
   const { applyPullRequestStatusBlock, disablePullRequestStatusSync, enablePullRequestStatusSync, extractPullRequestStatusBlock, stripPullRequestStatusBlock } = await import('@propr/core');
   const block = '<!-- propr:pr-status -->\n**ProPR** 🔨 Implementing · updated 09:41 UTC\n<!-- /propr:pr-status -->';
@@ -370,7 +446,7 @@ test('oversized media is not sent to the GitHub attachment uploader', async () =
         return { data: { body: options.body } } as T;
       } },
     });
-    assert.match(publishedBody, /does not fit the resolved GitHub inline limit/);
+    assert.match(publishedBody, /exceeds the GitHub attachment limit/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -430,6 +506,7 @@ test('publishers store and link prepared originals without uploading GitHub-inel
   const network = t.mock.method(globalThis, 'fetch', async () => { assert.fail('must not fetch'); });
   const publishedBodies: string[] = [];
   const request = t.mock.fn(async <T>(endpoint: string, requestOptions: Record<string, unknown>): Promise<T> => {
+    if (endpoint.startsWith('GET /repos/')) return { data: { visibility: 'private' } } as T;
     assert.match(endpoint, /^PATCH /);
     assert.match(String(requestOptions.body), /Inline preview unavailable/);
     assert.doesNotMatch(String(requestOptions.body), /\/tmp\/|\.propr\/previews\//);
@@ -443,6 +520,7 @@ test('publishers store and link prepared originals without uploading GitHub-inel
       body: 'Complete', worktreePath: worktree,
       evidence: { ...prepared.evidence, githubAttachmentCapacity: resolveGitHubAttachmentCapacity(plan) },
       octokit: { request }, uploadAsset, storeOriginals, trustedConnectOrigin: 'https://connect.example.test',
+      loadConnectInlinePolicy: async () => 'originals-only' as const,
     };
     await publishPullRequestVisualPreviews(options);
     await publishPullRequestCommentVisualPreviews(options);
