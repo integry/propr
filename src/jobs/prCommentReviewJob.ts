@@ -11,7 +11,7 @@ import { resolvePrReasoningLevelOverride, updateTaskTitleForPR } from './prComme
 import { buildCombinedComment, fetchOriginalContributionDiscussion } from './prCommentJobUtils.js';
 import { fetchReviewContext, type PRData } from './reviewContextHelpers.js';
 import { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
-import { resolvePullRequestGitTarget } from './prGitTarget.js';
+import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
@@ -344,6 +344,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         const reviewCtx: RunReviewsContext = {
             registry, octokit, pullRequestNumber, repoOwner, repoName,
             taskId, taskUrl, combinedCommentBody, reviewedHead: prData!.data.head.sha,
+            reviewedRepository: pullRequestHeadRepository(prData!.data.head.repo),
             // Prior review prose must never become an expanded Ultrafix objective.
             commentHistory: (job.data.ultrafixMeta ? '' : commentHistory) + originalDiscussion,
             originalTaskSpec,

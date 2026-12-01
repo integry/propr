@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import type { ReasoningLevel } from '@propr/shared';
+import { REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
@@ -178,6 +178,7 @@ ${reviewCommentsSection
 - Treat the original PR objective as immutable context, not as permission to expand the requested work.
 - DO NOT commit your changes - the system will handle the commit for you
 - Do not inspect or repair .git permissions. In your final response, do not mention that changes are uncommitted or that you did not create a commit; ProPR creates and reports the commit after you finish.
+- ${REPOSITORY_RELATIVE_SUMMARY_PATHS}
 - DO NOT create a new pull request
 - The repository is ${repoOwner}/${repoName}
 ${environmentRepairInstructions}
