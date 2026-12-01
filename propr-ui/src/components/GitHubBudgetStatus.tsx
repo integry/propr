@@ -1,5 +1,6 @@
 import type { GitHubRateBudget } from '../api/proprTypes';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
+import { formatDateTime } from '../utils/dateFormat';
 
 export default function GitHubBudgetStatus({ budgets, sharedInstances = 0 }: {
   budgets?: GitHubRateBudget[];
@@ -9,7 +10,7 @@ export default function GitHubBudgetStatus({ budgets, sharedInstances = 0 }: {
   return (
     <>
       {budgets?.map(({ resource, remaining, limit, resetAt }) => (
-        <div key={resource} className="flex items-center justify-between gap-2 text-sm" title={`GitHub budget resets ${new Date(resetAt).toLocaleTimeString()}`}>
+        <div key={resource} className="flex items-center justify-between gap-2 text-sm" title={`GitHub budget resets ${formatDateTime(resetAt)}`}>
           <span className="text-slate-700">GitHub {resource === 'core' ? 'REST' : 'GraphQL'}</span>
           <span className={`font-medium ${remaining < limit * 0.1 ? 'text-amber-700' : 'text-slate-500'}`}>
             {remaining.toLocaleString()} / {limit.toLocaleString()} left
