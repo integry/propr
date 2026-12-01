@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
@@ -71,6 +71,39 @@ describe('Pi model discovery helpers', () => {
 });
 
 describe('AgentConfigModal Pi model discovery', () => {
+  it('uses the current key for defaults even when a refresh returns saved credentials', async () => {
+    let finishRefresh!: (result: PiModelDiscoveryResult) => void;
+    vi.mocked(discoverPiModels).mockResolvedValueOnce(discovery).mockImplementationOnce(
+      () => new Promise(resolve => { finishRefresh = resolve; }),
+    );
+    const agent = { ...piAgent, defaultModel: piAgent.supportedModels[1] };
+    render(<AgentConfigModal agent={agent} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
+    await screen.findByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' });
+    const sonnetKey = screen.getByLabelText(/^ANTHROPIC_API_KEY/);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
+    fireEvent.change(sonnetKey, { target: { value: 'test-anthropic' } });
+    await act(async () => finishRefresh(discovery));
+
+    const anthropic = screen.getByRole('region', { name: 'Anthropic' });
+    const sonnetDefault = within(anthropic).getByRole('radio', { name: 'Set Pi Claude Sonnet 5.5 as default' });
+    expect(sonnetDefault).toBeEnabled();
+    expect(screen.queryByText('Pi Claude Sonnet 5.5 needs a provider login.')).not.toBeInTheDocument();
+
+    const openAI = screen.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    fireEvent.click(within(openAI).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' }));
+    fireEvent.click(sonnetDefault);
+    expect(sonnetDefault).toBeChecked();
+
+    fireEvent.click(within(openAI).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' }));
+    fireEvent.click(within(openAI).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
+    expect(sonnetDefault).toBeChecked();
+
+    // Whitespace no longer provides readiness for the selected provider.
+    fireEvent.change(sonnetKey, { target: { value: '   ' } });
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    expect(within(unavailable).getByRole('radio', { name: 'Set Pi Claude Sonnet 5.5 as default', hidden: true })).toBeDisabled();
+  });
+
   it('groups discovered models, disables unavailable defaults and offers to switch an existing default', async () => {
     vi.mocked(discoverPiModels).mockResolvedValue(discovery);
     const onSave = vi.fn();

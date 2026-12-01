@@ -53,6 +53,16 @@ test('Pi credential status names logged-in providers before models are configure
   });
 });
 
+test('Pi credential status reports all configured key providers even when auth.json is damaged', () => {
+  const pi = { ...agent('pi'), supportedModels: [], envVars: { GEMINI_API_KEY: 'test-gemini', MISTRAL_API_KEY: 'test-mistral' } };
+  const { config } = resolveAgentCredentialStores(pi);
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'auth.json'), '{', { mode: 0o600 });
+
+  const status = readAgentCredentialStatus(pi);
+  assert.deepEqual(status, { agentId: pi.id, credentials: [], loginPresent: true, piProviders: ['google', 'mistral'] });
+});
+
 /** A run of the agent staged now, as the Docker, Sprites and Fly runtimes stage it, and its later write-back. */
 function stageRun(config: AgentConfig, store: 'config' | 'data' = 'config') {
   const canonicalRoot = resolveAgentCredentialStores(config)[store]!;

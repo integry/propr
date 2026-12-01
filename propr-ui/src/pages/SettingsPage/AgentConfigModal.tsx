@@ -31,7 +31,7 @@ import CliVersionSelector from './CliVersionSelector';
 import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import { PiModelEditor } from './PiModelDiscovery';
 import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
-import { envVarsAfterTypeChange, piModelProvider } from './piAgentFieldsUtils';
+import { envVarsAfterTypeChange, isPiModelReady } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
 
 interface AgentConfigModalProps {
@@ -61,6 +61,7 @@ function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, f
 }
 
 const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
+const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
 
 function editAgentFormData(agent: AgentConfig): AgentFormData {
   const { runtime, ...config } = agent;
@@ -111,6 +112,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
   const piAgentId = getPiDiscoveryAgentId(formData, agent);
   const discovery = piDiscovery?.agentId === piAgentId ? piDiscovery : null;
+  const piDefaultReady = pi && isPiModelReady(formData.defaultModel, formData.envVars, discovery?.providers);
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -224,13 +226,23 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       const supportedModels = selected
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
-      const readyModel = supportedModels.find(id => discovery?.providers.includes(piModelProvider(id) ?? ''));
-      const fallback = pi ? (discovery ? readyModel : supportedModels[0])
+      const fallback = pi ? (discovery
+        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, discovery.providers))
+        : supportedModels[0])
         : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
       const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
         ? prev.defaultModel
         : fallback;
       return { ...prev, supportedModels, defaultModel };
+    });
+  };
+
+  const handlePiEnvVarChange = (name: string, value: string) => {
+    setFormData(prev => {
+      const envVars = { ...prev.envVars, [name]: value };
+      const defaultModel = prev.defaultModel
+        ?? prev.supportedModels.find(id => isPiModelReady(id, envVars, discovery?.providers));
+      return { ...prev, envVars, defaultModel };
     });
   };
 
@@ -261,9 +273,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
     if (pi && discovery && formData.supportedModels.length > 0) {
       const currentDefault = formData.defaultModel;
-      const defaultReady = discovery.providers.includes(piModelProvider(currentDefault ?? '') ?? '');
-      if (!currentDefault || (!defaultReady && currentDefault !== agent?.defaultModel)) {
-        newErrors.supportedModels = 'Select a default model from a provider with credentials.';
+      if (!currentDefault || (!piDefaultReady && currentDefault !== agent?.defaultModel)) {
+        newErrors.supportedModels = PI_DEFAULT_CREDENTIALS_ERROR;
       }
     }
     if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
@@ -296,7 +307,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     availableModelIds: formData.type === 'opencode' ? discoveredOpenCodeModels : undefined,
     modelCustomLabels: formData.modelCustomLabels,
     modelReasoningLevels: formData.modelReasoningLevels,
-    errors,
+    errors: piDefaultReady && errors.supportedModels === PI_DEFAULT_CREDENTIALS_ERROR
+      ? { ...errors, supportedModels: '' }
+      : errors,
     onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
     onDefaultModelChange: handleDefaultModelChange,
     onSelectAll: handleSelectAllModels,
@@ -407,7 +420,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               selector={selector}
               envVars={formData.envVars}
               showApiKeys={!modelsOnly}
-              onEnvVarChange={(name, value) => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, [name]: value } }))}
+              onEnvVarChange={handlePiEnvVarChange}
               onAddModel={modelId => updateModelSelection(modelId, true)}
             />
           )}

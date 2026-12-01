@@ -23,11 +23,13 @@ export function buildPiModelDiscoveryDockerArgs(params: Parameters<typeof buildP
  * local credential store. A custom catalogue or CLI version needs Pi itself.
  */
 export async function discoverStoredPiModels(config: AgentConfig, configPath: string | undefined): Promise<PiDiscoveredModel[] | undefined> {
+    const [{ getBuiltinModels, getBuiltinProviders }, { PI_AI_VERSION }] = await Promise.all([
+        import('@earendil-works/pi-ai/providers/all'),
+        import('@earendil-works/pi-ai'),
+    ]);
     if (configPath && existsSync(join(configPath, 'models.json'))) return undefined;
     const providers = getStoredPiProviders(config);
     if (!providers.length && !Object.keys(config.envVars ?? {}).length) return [];
-    const { getBuiltinModels, getBuiltinProviders } = await import('@earendil-works/pi-ai/providers/all');
-    const { PI_AI_VERSION } = await import('@earendil-works/pi-ai');
     const version = config.cliVersionResolved || config.cliVersion;
     if (version && version !== PI_AI_VERSION) return undefined;
     const available = getBuiltinProviders().filter(provider => providers.includes(provider));

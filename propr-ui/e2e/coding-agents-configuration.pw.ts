@@ -233,6 +233,59 @@ test('Pi shows model readiness after logging in to a provider other than the def
   expect(saved()?.defaultModel).toBe(piAstra);
 });
 
+test('a Pi agent using existing config saves its first model with a key entered in the editor', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  const pi = {
+    id: 'pi-config', type: 'pi', alias: 'pi', enabled: true, dockerImage: 'propr/agent:test',
+    configPath: '~/.pi/agent', supportedModels: [],
+  } satisfies AgentConfig;
+  let saved: AgentConfig | undefined;
+  await mockConfiguration(page, [pi], (route, { pathname }) => {
+    if (pathname === '/api/config/agents' && route.request().method() === 'POST') {
+      [saved] = route.request().postDataJSON().agents;
+      return route.fulfill({ json: { agents: [saved] } });
+    }
+    if (pathname === `/api/agents/${pi.id}/discovered-models`) {
+      const { catalog, ...response } = piDiscoveryResponse(pi);
+      return route.fulfill({ json: {
+        ...response, providers: [], models: [], catalog: catalog.map(model => ({ ...model, credentialed: false })),
+      } });
+    }
+  });
+
+  const configuration = await openConfiguration(page);
+  await configuration.getByRole('button', { name: 'More actions for pi' }).click();
+  await configuration.getByRole('menuitem', { name: 'Edit path' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(editor.getByText('Log in to a provider to discover its models.')).toBeVisible();
+  await editor.getByRole('combobox', { name: 'Pi model provider' }).selectOption('google');
+  await editor.getByLabel('Pi model', { exact: true }).fill('Pi Gemini 4 Argon');
+  await editor.getByRole('button', { name: 'Add', exact: true }).click();
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(editor.getByText('Select a default model from a provider with credentials.')).toBeVisible();
+
+  await editor.getByRole('textbox', { name: /^GEMINI_API_KEY/ }).fill(' fixture-gemini-key ');
+  const google = editor.getByRole('region', { name: 'Google Gemini' });
+  const defaultRadio = google.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' });
+  await expect(defaultRadio).toBeChecked();
+  await expect(defaultRadio).toBeEnabled();
+  await editor.getByRole('textbox', { name: /^GEMINI_API_KEY/ }).fill(' ');
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  expect(saved).toBeUndefined();
+  await editor.getByRole('textbox', { name: /^GEMINI_API_KEY/ }).fill(' fixture-gemini-key ');
+  await expect(defaultRadio).toBeChecked();
+  await editor.getByRole('button', { name: 'Cancel' }).focus();
+  await capture(page, editor, 'pi-model-default-with-draft-key');
+
+  await editor.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(editor).toHaveCount(0);
+  expect(saved).toMatchObject({
+    defaultModel: 'pi-google/gemini-4-argon',
+    supportedModels: ['pi-google/gemini-4-argon'],
+    envVars: { GEMINI_API_KEY: 'fixture-gemini-key' },
+  });
+});
+
 // Use keyboard paste because WebKit rejects navigator.clipboard.readText() from automation.
 async function readClipboard(page: Page, seed?: string) {
   await page.evaluate(() => {

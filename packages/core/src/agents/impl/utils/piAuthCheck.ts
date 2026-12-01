@@ -95,16 +95,22 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
         const name = getPiProviderApiKeyEnv(id);
         return name && env[name];
     };
-    const modelProviders = [...new Set([...getPiLoginProviders(config.supportedModels, config.defaultModel),
-        ...PI_PROVIDERS.filter(({ id }) => nonEmpty(envKey(id))).map(({ id }) => id)])];
+    const keyedProviders = PI_PROVIDERS.filter(({ id }) => nonEmpty(envKey(id))).map(({ id }) => id);
+    const modelProviders = [...new Set([...getPiLoginProviders(config.supportedModels, config.defaultModel), ...keyedProviders])];
     const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal, envKey(provider),
         modelProviders.map(id => [id, nonEmpty(envKey(id))])]))
         .update(content ?? '').digest('hex');
     const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, id => nonEmpty(envKey(id)));
-    if (!result.providerStatuses && nonEmpty(envKey(provider))) {
-        return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
-    }
-    return { fingerprint, result };
+    if (result.providerStatuses || !keyedProviders.length) return { fingerprint, result };
+
+    // Refusing the store does not affect credentials Pi receives through its environment.
+    const providerStatuses = { [provider]: result.status, ...Object.fromEntries(keyedProviders.map(id => [id, 'ready' as const])) };
+    return {
+        fingerprint,
+        result: keyedProviders.includes(provider)
+            ? { status: 'ready', provider, authType: 'api_key', providerStatuses }
+            : { ...result, providerStatuses },
+    };
 }
 
 /** Provider IDs with a stored login or configured API key. No CLI run is needed. */

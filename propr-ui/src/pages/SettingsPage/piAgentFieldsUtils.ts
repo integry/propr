@@ -106,3 +106,14 @@ export function groupPiDiscoveredModels<T extends { provider: string; id: string
 export function piModelProvider(modelId: string): string | undefined {
   return getPiLoginProviders([modelId])[0];
 }
+
+export function isPiModelReady(
+  modelId: string | undefined,
+  envVars: Record<string, string> | undefined,
+  discoveredProviders: readonly string[] = [],
+): boolean {
+  const provider = modelId && piModelProvider(modelId);
+  if (!provider) return false;
+  const keyName = getPiProviderApiKeyEnv(provider);
+  return discoveredProviders.includes(provider) || Boolean(keyName && envVars?.[keyName]?.trim());
+}

@@ -4,8 +4,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PI_AI_VERSION } from '@earendil-works/pi-ai';
 import { clearDiscoveredModelInfo, getModelInfoWithAntigravityCompatibility, parsePiListModelsOutput, parsePiTokenCount } from '@propr/shared';
 import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
+import { checkStoredPiCredentials } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
 import { buildPiDiscoveredModelInfo, buildPiModelDiscoveryDockerArgs, registerPiDiscoveredModels, runPiModelDiscovery } from '../packages/core/src/agents/impl/utils/piModelDiscovery.js';
 import { getModelHardLimit } from '../packages/core/src/config/modelLimits.js';
 import { getModelName, getModelShortName } from '../packages/core/src/config/modelAliases.js';
@@ -93,6 +95,41 @@ describe('Pi model discovery on remote runtimes', () => {
             }
         });
     }
+
+    test('lists all keyed providers after a damaged store is refused', async t => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const authFile = path.join(dir, 'auth.json');
+        fs.writeFileSync(authFile, '{', { mode: 0o600 });
+        const config = piConfig({
+            runtime: 'sprites', cliVersionResolved: PI_AI_VERSION, configPath: dir,
+            envVars: { ANTHROPIC_API_KEY: 'test-anthropic', GEMINI_API_KEY: 'test-gemini', OPENAI_API_KEY: ' ' },
+        });
+
+        const models = await new PiAgent(config).discoverModels();
+        assert.deepEqual([...new Set(models.map(model => model.provider))], ['anthropic', 'google']);
+        assert.equal(checkStoredPiCredentials(config, 'pi-google/gemini-4-argon').status, 'ready');
+        const subscription = checkStoredPiCredentials(config, 'pi-openai-codex/gpt-6.2-astra');
+        assert.equal(subscription.status, 'invalid');
+        assert.equal(subscription.reason, 'auth_store_invalid');
+        assert.deepEqual(subscription.providerStatuses, { 'openai-codex': 'invalid', anthropic: 'ready', google: 'ready' });
+        assert.equal(fs.readFileSync(authFile, 'utf8'), '{');
+    });
+
+    test('reads the auth store after loading the pinned catalog', async t => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const authFile = path.join(dir, 'auth.json');
+        fs.writeFileSync(authFile, JSON.stringify({
+            'openai-codex': { type: 'oauth', access: 'test-access' },
+        }), { mode: 0o600 });
+        const config = piConfig({ runtime: 'fly-machines', configPath: dir, envVars: { GEMINI_API_KEY: 'test-gemini' } });
+
+        const pending = new PiAgent(config).discoverModels();
+        fs.writeFileSync(authFile, '{');
+
+        assert.deepEqual([...new Set((await pending).map(model => model.provider))], ['google']);
+    });
 });
 
 describe('buildPiModelDiscoveryDockerArgs', () => {
