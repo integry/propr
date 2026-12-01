@@ -148,7 +148,7 @@ function PlansBadge({ name, count }: { name: string; count: number }) {
 function getNavigationItemClassName(desktop: boolean, active: boolean): string {
   const dimensions = desktop
     ? 'mx-2 rounded-[6px] border-0 px-2 py-1.5 tracking-tight'
-    : 'border-l-4 px-4 py-2';
+    : 'border-l-4 px-4 py-2 lg:[@media(max-height:48rem)]:py-1.5';
   if (active) {
     return `${dimensions} ${desktop
       ? 'bg-black/5 font-normal text-slate-900'
