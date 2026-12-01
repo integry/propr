@@ -6,7 +6,7 @@ import {
   EXTENSION_LIMITS, extensionPackageBinSchema, extensionPackageIntegritySchema, extensionPackageNameSchema, extensionPackageVersionSchema,
   type ExtensionPackageResolution,
 } from '@propr/shared';
-import { pinnedLookup, resolveExtensionEndpoint } from './endpointPolicy.js';
+import { resolveExtensionEndpoint } from './endpointPolicy.js';
 import { ExtensionError } from './extensionErrors.js';
 
 /** The public npm registry. Private registries and registry credentials are out of scope. */
@@ -34,23 +34,35 @@ type RegistryVetting = (endpoint: string) => Promise<{ address: string; family: 
 
 /**
  * One bounded GET without redirects, cookies or credentials. The public
- * registry is dialled only at its vetted address. `vet` is the public-address
- * check; it is replaceable only so tests can point the pinned dial at a local
- * server.
+ * registry is dialled only at its vetted address, with the original HTTP Host
+ * and TLS identity. An operator mirror supplies its own trusted destination.
+ * `vet` is replaceable so tests can point the dial at a local server.
  */
-export async function registryGet(target: string, operator: boolean, vet: RegistryVetting = endpoint => resolveExtensionEndpoint(endpoint), range?: string): Promise<{ status: number; body: Buffer }> {
+export async function registryGet(target: string, operatorRegistry: string | false, vet: RegistryVetting = endpoint => resolveExtensionEndpoint(endpoint), range?: string): Promise<{ status: number; body: Buffer }> {
   const url = new URL(target);
-  let options: https.RequestOptions = {};
-  if (!operator) {
+  let destination: URL;
+  let servername: string | undefined;
+  let host: string;
+  if (operatorRegistry) {
+    destination = new URL(operatorRegistry);
+    host = destination.host;
+  } else {
     // The public registry is HTTPS on 443 and must resolve to public addresses only.
     const { address, family } = await vet(`${url.origin}${url.pathname}`);
-    const host = url.hostname.replace(/^\[|\]$/g, '');
-    options = { servername: isIP(host) ? undefined : host, lookup: pinnedLookup(address, family) };
+    const protocol = url.protocol === 'http:' ? 'http:' : 'https:';
+    destination = new URL(`${protocol}//${family === 6 ? `[${address}]` : address}`);
+    destination.port = url.port;
+    host = url.host;
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    servername = isIP(hostname) ? undefined : hostname;
   }
-  const transport = url.protocol === 'http:' ? http : https;
+  const transport = destination.protocol === 'http:' ? http : https;
   return new Promise((resolve, reject) => {
     const unavailable = () => reject(new ExtensionError(502, 'Package registry unavailable'));
-    const request = transport.request(url, { ...options, method: 'GET', agent: false, headers: range ? { Range: range } : { Accept: 'application/json' } }, response => {
+    const request = transport.request(destination, {
+      path: url.pathname + url.search, servername, method: 'GET', agent: false,
+      headers: { Host: host, ...(range ? { Range: range } : { Accept: 'application/json' }) },
+    }, response => {
       const chunks: Buffer[] = []; let bytes = 0;
       response.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > MANIFEST_BYTES) { response.destroy(); unavailable(); } else chunks.push(chunk); });
       response.on('error', unavailable);
@@ -106,7 +118,7 @@ export async function resolveNpmPackage(input: { package: unknown; version: unkn
   if (!version.success) throw new ExtensionError(400, 'Enter an exact version such as 1.2.3; ranges and tags are not accepted');
   if (input.bin !== undefined && !extensionPackageBinSchema.safeParse(input.bin).success) throw new ExtensionError(400, 'Invalid executable name');
   const registry = npmRegistryUrl(environment);
-  const response = await registryGet(`${registry.url}/${name.data}/${version.data}`, registry.operator);
+  const response = await registryGet(`${registry.url}/${name.data}/${version.data}`, registry.operator ? registry.url : false);
   if (response.status === 404) throw new ExtensionError(404, `${name.data}@${version.data} was not found in the npm registry`);
   if (response.status !== 200) throw new ExtensionError(502, 'Package registry unavailable');
   let manifest: { name?: unknown; version?: unknown; dist?: { integrity?: unknown }; bin?: unknown; scripts?: Record<string, unknown>; gypfile?: unknown };
