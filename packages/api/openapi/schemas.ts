@@ -138,9 +138,7 @@ export const DesktopPairingCancellation = component('DesktopPairingCancellation'
 }), 'The provisional instance token was revoked.');
 
 export const AuthenticatedUser = component('AuthenticatedUser', z.object({
-  id: z.string(),
-  login: z.string(),
-  username: z.string(),
+  id: z.string(), login: z.string(), username: z.string(),
   displayName: z.string().nullable().optional(),
   email: z.string().nullable().optional(),
   avatarUrl: z.string().nullable().optional(),
@@ -283,8 +281,7 @@ export const TaskReviewResult = component('TaskReviewResult', TaskFollowupResult
 }), 'Idempotent review receipt. Only queued or batched confirms acceptance; unknown requires inspection.');
 
 export const TaskSubject = component('TaskSubject', z.object({
-  owner: z.string(),
-  repo: z.string(),
+  owner: z.string(), repo: z.string(),
   number: z.number().int().describe('Issue or pull request number.'),
   kind: z.enum(['issue', 'pull_request']),
 }), 'The GitHub issue or pull request a task is assigned through.');

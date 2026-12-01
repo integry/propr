@@ -9,17 +9,13 @@ import { sealExtensionSecrets, unsealExtensionSecrets } from './privateSecrets.j
 import { validateSkillFiles, type SkillFile } from './skillBundles.js';
 import { extensionResolutionReason, type ExtensionResolutionEvent } from './extensionRunResolution.js';
 import { discardStaleOAuthConnections, withOAuthStates } from './extensionOAuthState.js';
-import {
-  bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses,
-} from './extensionCredentials.js';
+import { bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses } from './extensionCredentials.js';
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements } from './extensionPackageLibrary.js';
 import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
 /** `reason`, when set, is short and secret-free (why an upstream could not be reached) and is returned with the error. */
-export class ExtensionError extends BaseExtensionError {
-  constructor(status: number, message: string, readonly reason?: string) { super(status, message); }
-}
+export class ExtensionError extends BaseExtensionError { constructor(status: number, message: string, readonly reason?: string) { super(status, message); } }
 /** Grant tokens are 256 random bits, not passwords: a fast digest is the right lookup key (a slow KDF would add per-call latency, not strength). */
 export const extensionTokenHash = (token: string) => hash('sha256', token, 'hex');
 /** Authenticated binding of sealed library credentials: they open only for that instance and the revision that sealed them. */
