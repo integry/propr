@@ -13,6 +13,8 @@ const codex: AgentConfig = {
   dockerImage: 'propr/agent:test', configPath: '/tmp/codex', supportedModels: [],
 };
 
+const openPolicy = { mode: 'open' as const, enforced: false, allow: [], ignoreRepositoryAllow: false };
+
 test('the beta condition uses the deployment or any configured remote runtime', () => {
   assert.equal(buildAgentExecutionCapabilities([codex], 'docker', {}).flyBeta, false);
   assert.equal(buildAgentExecutionCapabilities([codex], 'docker', { FLY_APP_NAME: 'fixture' }).flyBeta, true);
@@ -21,6 +23,33 @@ test('the beta condition uses the deployment or any configured remote runtime', 
   assert.equal(summary.flyBeta, true);
   assert.deepEqual(summary.activeRuntimes, ['docker']);
   assert.equal(summary.agents[1]?.runtime, 'fly-machines');
+});
+
+test('agent capabilities use the current instance policy for Sprites MCP guidance', async () => {
+  let mode: 'open' | 'restricted' = 'open';
+  const routes = createAgentExecutionCapabilityRoutes({
+    load: async () => [{ ...codex, runtime: 'sprites' }],
+    defaultRuntime: async () => 'docker',
+    loadPolicy: async () => ({ ...openPolicy, mode }),
+    readDismissal: async () => false,
+    environment: { PROPR_SPRITES_MCP_URL: 'http://propr.example.com/api/mcp' },
+  });
+  const request = { user: { id: 'user-a' } } as Request;
+  let payload: AgentExecutionCapabilities | undefined;
+  const response = {
+    setHeader() {},
+    json(value: AgentExecutionCapabilities) { payload = value; },
+  } as unknown as Response;
+  const getGuidance = async () => {
+    await routes.get(request, response);
+    assert.ok(payload);
+    assert.deepEqual(payload.activeRuntimes, ['sprites']);
+    return payload.runtimes.find(runtime => runtime.runtime === 'sprites')?.mcpUnavailable;
+  };
+
+  assert.equal(await getGuidance(), undefined);
+  mode = 'restricted';
+  assert.equal(await getGuidance(), 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.');
 });
 
 test('Fly.io beta dismissal is persisted per authenticated caller', async () => {
@@ -34,6 +63,7 @@ test('Fly.io beta dismissal is persisted per authenticated caller', async () => 
     const routes = () => createAgentExecutionCapabilityRoutes({
       load: async () => [codex],
       defaultRuntime: async () => 'fly-machines',
+      loadPolicy: async () => openPolicy,
       readDismissal: key => getConfigWithClient(key, false, database, true),
       saveDismissal: key => saveConfig(key, true, database),
     });

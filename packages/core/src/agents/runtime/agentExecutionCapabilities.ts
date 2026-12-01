@@ -2,16 +2,45 @@ import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, isBetaAgentRuntime, type A
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
+import type { AgentNetworkMode } from '../../network/networkPolicy.js';
 import type { AgentConfig } from '../types.js';
+import { agentRunMcpRuntimeEndpoint, planAgentRunMcpTransport } from './agentRunMcpTransport.js';
 import { runtimeExtensionCapabilities } from './extensionCapabilities.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { getAgentRuntime, nativeGoalRuntimeRefusal, registeredAgentRuntimes, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
 import { REMOTE_AGENT_TYPES } from './remoteRunMounts.js';
 import { AGENT_RUNTIME_ENV, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName } from './runtimeSelection.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersion } from './sprites/spritesCliVersions.js';
+import { spritesMcpForwardEnabled, spritesMcpForwardTarget, spritesMcpTransportPreference } from './sprites/spritesMcpForwardConfig.js';
 
-export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.ProcessEnv = process.env): AgentExecutionRuntimeCapability {
-    const runtime = getAgentRuntime({ runtime: kind });
+function agentRunMcpSetup(
+    runtime: ReturnType<typeof getAgentRuntime>, environment: NodeJS.ProcessEnv, networkMode: AgentNetworkMode,
+): string | undefined {
+    if (planAgentRunMcpTransport(runtime, environment, networkMode).transport !== 'unavailable') return undefined;
+    if (runtime.kind === FLY_MACHINES_AGENT_RUNTIME) {
+        return 'Set PROPR_FLY_MCP_URL to an MCP URL the Machines can reach.';
+    }
+    if (runtime.kind !== SPRITES_AGENT_RUNTIME) return 'Configure an MCP URL the runtime can reach.';
+
+    const preference = spritesMcpTransportPreference(environment);
+    if (typeof preference !== 'string') return 'Set PROPR_SPRITES_MCP_TRANSPORT=auto.';
+    const forward = spritesMcpForwardEnabled(environment);
+    if (typeof forward !== 'boolean' || (!forward && preference === 'forward')) {
+        return 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access.';
+    }
+    const publicUrl = 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+    if (preference === 'auto' && agentRunMcpRuntimeEndpoint(runtime.kind, environment)) return publicUrl;
+    if (!forward) return 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access, or set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+    if (preference === 'forward') return 'Set PROPR_INTERNAL_API_URL to the worker’s internal HTTP API URL.';
+    return 'reason' in spritesMcpForwardTarget(environment)
+        ? `${publicUrl} For automatic access, set PROPR_INTERNAL_API_URL to the worker’s internal HTTP API URL.`
+        : publicUrl;
+}
+
+export function describeAgentExecutionRuntime(
+    kind: string, environment: NodeJS.ProcessEnv = process.env, networkMode: AgentNetworkMode = 'open',
+): AgentExecutionRuntimeCapability {
+    const runtime = getAgentRuntime({ runtime: kind }, environment);
     const capabilities = runtime.capabilities;
     const workspaceTransports: AgentExecutionRuntimeCapability['workspaceTransports'] = runtimeWorkspaceTransports(capabilities);
     const bindMounts = capabilities.supportsBindMounts;
@@ -31,6 +60,7 @@ export function describeAgentExecutionRuntime(kind: string, environment: NodeJS.
         mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,
         mcpReachableUrl: runtimeSupportsMcpReachableUrl(capabilities),
         mcpReverseForward: capabilities.supportsMcpReverseForward === true,
+        mcpUnavailable: agentRunMcpSetup(runtime, environment, networkMode),
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
@@ -46,8 +76,9 @@ export function goalRuntimeRefusal(kind: string): string | undefined {
 
 export function buildAgentExecutionCapabilities(
     configs: readonly AgentConfig[], defaultRuntime: string, environment: NodeJS.ProcessEnv = process.env,
+    networkMode: AgentNetworkMode = 'open',
 ): Omit<AgentExecutionCapabilities, 'flyBetaDismissed'> {
-    const runtimes = registeredAgentRuntimes().map(kind => describeAgentExecutionRuntime(kind, environment));
+    const runtimes = registeredAgentRuntimes().map(kind => describeAgentExecutionRuntime(kind, environment, networkMode));
     const runtimeEnvironment = { [AGENT_RUNTIME_ENV]: defaultRuntime };
     const agents = configs.map(config => {
         const runtime = selectedAgentRuntimeName(config, runtimeEnvironment);

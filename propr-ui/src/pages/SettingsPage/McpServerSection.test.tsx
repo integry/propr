@@ -47,6 +47,7 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
     expect(screen.queryByLabelText('Enable MCP server')).toBeNull();
     expect(screen.getByRole('status')).toHaveTextContent('Connected');
     expect(screen.getByText('https://mcp.propr.dev/mcp')).toBeInTheDocument();
+    expect(screen.getByText('Reachable from the internet at https://mcp.propr.dev/mcp. Clients sign in with OAuth.')).toBeVisible();
     expect(screen.queryByText('View connected apps →')).toBeNull();
   });
 
@@ -84,5 +85,31 @@ describe('McpServerSection in hosted UI tunnel mode', () => {
     expect(screen.getByText(/MCP_CONNECT_TRUST=false turns off MCP through ProPR Connect, and this setting cannot override it/)).toBeInTheDocument();
     expect(screen.queryByText(/no extra setup/)).toBeNull();
     expect(screen.queryByText('https://mcp.propr.dev/mcp')).toBeNull();
+  });
+});
+
+describe('McpServerSection external access', () => {
+  test('shows the OAuth connection status for an enabled Fly instance', async () => {
+    const response = tunnelResponse();
+    api.getMcpAdminSettings.mockResolvedValue({
+      ...response,
+      status: { enabled: true, operatorForced: 'on', resource: 'https://propr-example.fly.dev/api/mcp', scopeCeiling: ['read'] },
+    });
+    render(<McpServerSection />);
+
+    expect(await screen.findByText('Reachable from the internet at https://propr-example.fly.dev/api/mcp. Clients sign in with OAuth.')).toBeVisible();
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+  });
+
+  test('explains why clients cannot connect without a public HTTPS URL', async () => {
+    const response = tunnelResponse();
+    api.getMcpAdminSettings.mockResolvedValue({
+      ...response,
+      status: { enabled: false, missingHttpsOrigin: true, scopeCeiling: ['read'] },
+    });
+    render(<McpServerSection />);
+
+    expect(await screen.findByText(/External clients can’t connect because this instance has no public HTTPS URL/)).toBeVisible();
+    expect(screen.queryByText('Connection URL')).not.toBeInTheDocument();
   });
 });

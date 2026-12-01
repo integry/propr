@@ -32,7 +32,6 @@ describe('runtime capability notes', () => {
     ['goals', /Goals need Docker with a bind-mounted workspace/],
     ['network', /Fly Machines refuses restricted-network runs/],
     ['repository-network', /Set the repository’s network mode in .propr\/workflow.yml/],
-    ['mcp', /Fly Machines cannot join the private Docker network/],
   ] as const)('shows the %s reason on Fly Machines and has no note on Docker', (feature, reason) => {
     vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(fly));
     const view = render(<ActiveRuntimeNotes feature={feature} />);
@@ -41,6 +40,24 @@ describe('runtime capability notes', () => {
     vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(docker));
     view.rerender(<ActiveRuntimeNotes feature={feature} />);
     expect(screen.queryByRole('note')).not.toBeInTheDocument();
+  });
+
+  it('only shows agent MCP guidance for active runtimes that cannot reach MCP', () => {
+    const sprites = { ...fly, runtime: 'sprites', mcpReverseForward: true };
+    const unavailableFly = { ...fly, mcpUnavailable: 'Set PROPR_FLY_MCP_URL to an MCP URL the Machines can reach.' };
+    vi.mocked(useAgentExecutionCapabilities).mockReturnValue({ ...summary(sprites), runtimes: [sprites, unavailableFly] });
+    const view = render(<ActiveRuntimeNotes feature="mcp" />);
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+
+    vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary({
+      ...sprites, mcpUnavailable: 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access.',
+    }));
+    view.rerender(<ActiveRuntimeNotes feature="mcp" />);
+    expect(screen.getByRole('note')).toHaveTextContent(/Agent runs on Sprites can’t reach ProPR MCP.*PROPR_SPRITES_MCP_FORWARD=1/);
+
+    vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(unavailableFly));
+    view.rerender(<ActiveRuntimeNotes feature="mcp" />);
+    expect(screen.getByRole('note')).toHaveTextContent(/Agent runs on Fly Machines can’t reach ProPR MCP.*PROPR_FLY_MCP_URL/);
   });
 
   it('shows the Sprites DNS allowlist, and shows a package hint only if the descriptor refuses packages', () => {

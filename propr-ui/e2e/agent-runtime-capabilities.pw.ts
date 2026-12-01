@@ -30,9 +30,10 @@ const agent = {
 
 async function runtimeFixture(page: Page, runtime: AgentExecutionRuntimeCapability) {
   const response: AgentExecutionCapabilities = {
-    defaultRuntime: runtime.runtime, activeRuntimes: [runtime.runtime], runtimes: [docker, sprites, fly],
+    defaultRuntime: runtime.runtime, activeRuntimes: [runtime.runtime],
+    runtimes: [docker, sprites, fly].map(descriptor => descriptor.runtime === runtime.runtime ? runtime : descriptor),
     agents: [{ id: agent.id, alias: agent.alias, runtime: runtime.runtime, typeSupported: true, pinnedCliVersion: '0.171.0' }],
-    flyBeta: runtime !== docker, flyBetaDismissed: false,
+    flyBeta: runtime.runtime !== 'docker', flyBetaDismissed: false,
   };
   await page.route('**/api/agent-runtime-capabilities', route => route.fulfill({ json: response }));
   await page.route('**/api/agent-runtime-capabilities/dismiss-fly-beta', route => {
@@ -46,6 +47,75 @@ async function runtimeFixture(page: Page, runtime: AgentExecutionRuntimeCapabili
     role: 'admin', permissions: ['instance.manage_agents', 'instance.manage_settings'], authorizationSource: 'local',
   } }));
 }
+
+test('MCP settings on Fly with Sprites shows the public OAuth endpoint', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, sprites);
+  const origin = 'https://propr-example.fly.dev';
+  await page.route('**/api/admin/mcp', route => route.fulfill({ json: {
+    status: { enabled: true, operatorForced: 'on', origin, resource: `${origin}/api/mcp`, scopeCeiling: ['read'] },
+    settings: { enabled: false, connectEnabled: false, scopeCeiling: ['read'] },
+    scopes: ['read'],
+  } }));
+  await page.goto('/settings');
+  await page.getByRole('tab', { name: 'Integrations & MCP' }).click();
+  const card = page.getByRole('region', { name: 'MCP server', exact: true });
+  await expect(card.getByText(`Reachable from the internet at ${origin}/api/mcp. Clients sign in with OAuth.`)).toBeVisible();
+  await expect(card.getByRole('note')).toHaveCount(0);
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await card.screenshot({ animations: 'disabled', path: '../.propr/previews/mcp-public-fly.png' });
+  }
+});
+
+for (const [runtime, guidance] of [
+  [sprites, 'Set PROPR_SPRITES_MCP_FORWARD=1 to enable automatic access, or set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.'],
+  [fly, 'Set PROPR_FLY_MCP_URL to an MCP URL the Machines can reach.'],
+] as const) {
+  test(`MCP setup guidance on ${runtime.runtime} appears with agent configuration`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await installSettingsFixture(page);
+    await runtimeFixture(page, { ...runtime, mcpUnavailable: guidance });
+    await page.route('**/api/admin/mcp', route => route.fulfill({ json: {
+      status: { enabled: false, missingHttpsOrigin: true, scopeCeiling: ['read'] },
+      settings: { enabled: false, connectEnabled: false, scopeCeiling: ['read'] },
+      scopes: ['read'],
+    } }));
+    await page.goto('/settings');
+    await page.getByRole('tab', { name: 'Integrations & MCP' }).click();
+    const card = page.getByRole('region', { name: 'MCP server', exact: true });
+    await expect(card.getByText(/External clients can’t connect because this instance has no public HTTPS URL/)).toBeVisible();
+    await expect(card.getByRole('note')).toHaveCount(0);
+    if (process.env.PROPR_CAPTURE_PREVIEWS && runtime === sprites) {
+      await mkdir('../.propr/previews', { recursive: true });
+      await card.screenshot({ animations: 'disabled', path: '../.propr/previews/mcp-no-public-url.png' });
+    }
+
+    await page.goto('/ai-agents');
+    const warning = page.getByRole('note').filter({ hasText: guidance });
+    await expect(warning).toContainText(`Agent runs on ${runtimeLabel(runtime.runtime)} can’t reach ProPR MCP.`);
+    if (process.env.PROPR_CAPTURE_PREVIEWS) {
+      await mkdir('../.propr/previews', { recursive: true });
+      await warning.screenshot({ animations: 'disabled', path: `../.propr/previews/mcp-agent-${runtime.runtime}.png` });
+    }
+  });
+}
+
+test('restricted Sprites with an HTTP MCP endpoint show HTTPS guidance in agent configuration', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installSettingsFixture(page);
+  const guidance = 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+  await runtimeFixture(page, { ...sprites, mcpUnavailable: guidance });
+  await page.goto('/ai-agents');
+
+  const warning = page.getByRole('note').filter({ hasText: guidance });
+  await expect(warning).toContainText('Agent runs on Sprites can’t reach ProPR MCP.');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await warning.screenshot({ animations: 'disabled', path: '../.propr/previews/mcp-agent-sprites-restricted.png' });
+  }
+});
 
 for (const runtime of [sprites, fly]) {
   test(`The repository-free playground is available on ${runtime.runtime}`, async ({ page }) => {
