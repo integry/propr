@@ -48,8 +48,8 @@ export function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
         error: response.error,
         terminationReason: response.terminationReason,
         tokenUsage: response.tokenUsage,
-        usageMetrics: response.usageMetrics ?? undefined,
-        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
+        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd }),
+        usageMetrics: response.usageMetrics ?? undefined
     };
 }
 
