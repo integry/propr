@@ -25,6 +25,8 @@ export interface ConnectAccountStatus {
     plan: 'community' | 'plus';
     hasPlusAccess: boolean;
     activeSeats: number;
+    /** Distinct ProPR instances attached to this installation, when Connect reports it. */
+    activeInstances?: number;
     allowedSeats: number;
     seatsRemaining: number;
     billingCycleResetAt: string;
@@ -86,6 +88,7 @@ export function parseConnectAccountStatus(frame: RoutingFrame): ConnectAccountSt
         plan: frame.plan as 'community' | 'plus',
         hasPlusAccess: frame.hasPlusAccess as boolean,
         activeSeats: frame.activeSeats as number,
+        ...(isNonNegativeSafeInteger(frame.activeInstances) ? { activeInstances: frame.activeInstances } : {}),
         allowedSeats: frame.allowedSeats as number,
         seatsRemaining: frame.seatsRemaining as number,
         billingCycleResetAt: frame.billingCycleResetAt as string,

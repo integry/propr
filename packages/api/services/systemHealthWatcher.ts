@@ -31,6 +31,7 @@ const HEALTH_FIELDS = [
   'spritePool',
   'githubAuth',
   'githubAuthMode',
+  'githubRateBudgets',
   'githubEventIntake',
   'githubEventIntakeStatus',
   'claudeAuth',
@@ -103,6 +104,7 @@ export function healthFingerprint(snapshot: StatusSnapshot): string {
     workers: workerFingerprint(snapshot.workers),
     agents: agentFingerprint(snapshot.agents),
     warnings: warningFingerprint(snapshot.warnings),
+    sharedGitHubInstances: (snapshot.connectAccount as { activeInstances?: number } | undefined)?.activeInstances ?? null,
   });
 }
 

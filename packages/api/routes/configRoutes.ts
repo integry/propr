@@ -4,8 +4,8 @@ import { assertConfigRevision, configRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
-import { DEFAULT_INSTRUCTIONS, RepoToMonitor } from '@propr/core';
-import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore } from './configHelpers.js';
+import { DEFAULT_INSTRUCTIONS, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
+import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
@@ -78,10 +78,10 @@ function createJsonGetHandler<T>(load: () => Promise<T>, body: (value: T) => Rec
   };
 }
 export function createConfigRoutes(deps: ConfigRoutesDeps) {
-  const { redisClient } = deps;
+  const { redisClient, database = configManager.db } = deps;
   const configStore = resolveConfigStore(deps.configStore);
-  const database = deps.database ?? configManager.db;
   const publishConfigUpdate = async (subtype: string): Promise<void> => {
+    invalidateConfigReadCache();
     try {
       await redisClient.publish(CONFIG_EVENT_CHANNEL, JSON.stringify({ type: 'config_update', subtype, timestamp: Date.now() }));
     } catch (error) {
@@ -192,7 +192,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       validatedRepos.push(normalized.value);
     }
     const result = await withConfigLock(redisClient, 'config:repos:lock', async lock => {
-      const previousRepos = await configStore.loadMonitoredReposRaw();
+      const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true });
       assertConfigRevision(expectedRevision, previousRepos);
       let processedRepos: RepoToMonitor[];
       if (addOnly) {
@@ -337,7 +337,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
 
     const result = await withConfigLock(redisClient, SETTINGS_CONFIG_LOCK_KEY, async lock => {
       if (bodyValidation.value.expectedRevision !== undefined && 'github_user_whitelist' in settingsValidation.value) {
-        const current = await configStore.loadSettings();
+        const current = await loadPersistedSettingsRecord(configStore);
         assertConfigRevision(bodyValidation.value.expectedRevision, configManager.configuredGithubUserWhitelist(current));
       }
       await validateDefaultAgentSetting(settingsValidation.value, configStore);

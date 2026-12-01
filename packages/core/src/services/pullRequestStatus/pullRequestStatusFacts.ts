@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -5,17 +6,14 @@ import { summarizeCheckSignals } from '../../webhook/checkRunHelpers.js';
 import { isNonBlockingCheck } from '../../webhook/nonBlockingChecks.js';
 import { EPIC_BRANCH_PATTERN } from '../epicPRService.js';
 import { latestReviewRound, loadPullRequestScoreHistory } from '../reviewScoreStore.js';
+import { throwIfStatusReadsDeferred } from './pullRequestStatusRateBudget.js';
 import { headChecksWaitMs } from './pullRequestStatusCheckWait.js';
 import { failedStatusCheckRuns, loadCiRunnerProblemFact, loadCiSuspensionFact, type FailedStatusCheckRun, type ListedCheckRunDetails } from './pullRequestStatusCiNotes.js';
 import { loadEpicStatusFacts } from './pullRequestStatusEpicFacts.js';
 import {
-    computePullRequestStatus,
-    TERMINAL_TASK_STATES,
-    type PullRequestStatus,
-    type PullRequestStatusChecks,
-    type PullRequestStatusFacts,
-    type PullRequestStatusTask,
-    type PullRequestStatusUltrafix,
+    computePullRequestStatus, TERMINAL_TASK_STATES,
+    type PullRequestStatus, type PullRequestStatusChecks, type PullRequestStatusFacts,
+    type PullRequestStatusTask, type PullRequestStatusUltrafix,
 } from './pullRequestStatus.js';
 
 /** The slice of Octokit the status reads use, so MCP can pass the caller's own credential. */
@@ -399,6 +397,7 @@ async function cancelledCheckRuns(
         try {
             workflows = await workflowsOf(wanted);
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) throw error;
             logger.warn({ error: (error as Error).message }, 'Could not read the workflow runs of a head; a cancelled check counts as unreplaced');
         }
     }
@@ -433,6 +432,7 @@ async function readPullRequestStatusChecks(
         loadLegacyStatuses(sources.github, owner, repo, ref),
         sources.loadNonBlockingChecks(owner, repo),
     ]);
+    throwIfStatusReadsDeferred(runs, statuses);
     const listedRuns = runs.status === 'fulfilled' ? runs.value.runs : [];
     const patternList = patterns.status === 'fulfilled' ? patterns.value : [];
     const legacy = classifyLegacyStatuses(statuses.status === 'fulfilled' ? statuses.value : null, patternList);
@@ -444,9 +444,8 @@ async function readPullRequestStatusChecks(
     const runPending = summary.blockingPending?.length ?? 0;
     const skipped = checkRuns.filter(run => run.status === 'completed' && run.conclusion === 'skipped' && !isNonBlockingCheck(run.name, patternList)).length;
     const failedNames = [...runFailed, ...legacy.failed];
-    const complete = runs.status === 'fulfilled' && runs.value.complete && statuses.status === 'fulfilled' && statuses.value.complete;
     const checks: PullRequestStatusChecks = {
-        complete,
+        complete: runs.status === 'fulfilled' && runs.value.complete && statuses.status === 'fulfilled' && statuses.value.complete,
         reported: (runs.status === 'fulfilled' && runs.value.total > 0) || (statuses.status === 'fulfilled' && statuses.value.total > 0),
         readFailed: runs.status === 'rejected' || statuses.status === 'rejected',
         passed: Math.max(0, summary.count - (summary.nonBlockingCount ?? 0) - runFailed.length - runPending - skipped) + legacy.passed,
@@ -566,6 +565,7 @@ export async function removeLeftoverUltrafixLabel(
         logger.info({ repository, prNumber }, 'Removed the leftover ultrafix label from a closed pull request');
         return true;
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         // Already gone: someone removed it meanwhile.
         if ((error as { status?: number }).status === 404) return false;
         logger.warn({ repository, prNumber, error: (error as Error).message }, 'Could not remove the leftover ultrafix label from a closed pull request');

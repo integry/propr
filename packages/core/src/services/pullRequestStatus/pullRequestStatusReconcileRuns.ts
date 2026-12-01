@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import logger from '../../utils/logger.js';
 import type {
     PullRequestListCursor,
@@ -58,7 +59,7 @@ function runBackfill(runner: PullRequestStatusReconcileRunner, attempt: number, 
         })
         .then(result => {
             if (!runner.enabled() || started !== generation) return;
-            if (result && result.remaining.length > 0) armBackfill(runner, 0, result.remaining, result.resumeAfterMs);
+            if (result && result.remaining.length > 0) armBackfill(runner, 0, result.remaining, Math.max(result.resumeAfterMs, (result.deferredUntil ?? 0) - Date.now()));
             const failed = result ? result.failed : work;
             const delay = runner.retryDelaysMs()[attempt];
             if ((failed && failed.length === 0) || delay === undefined) return;
@@ -87,6 +88,7 @@ interface BaseListing {
     from: PullRequestListCursor | null;
     /** Failed listings of the next batch so far. */
     attempts: number;
+    deferredUntil?: number;
     /** A newer tip arrived after this pass scheduled pull requests for an older one. */
     again: boolean;
     timer: NodeJS.Timeout | null;
@@ -117,9 +119,14 @@ function nextBaseBatch(listing: BaseListing, result: PullRequestStatusBasePushRe
 function runBaseListing(runner: PullRequestStatusReconcileRunner, push: BasePush, listing: BaseListing): void {
     listing.timer = null;
     listing.running = true;
+    listing.deferredUntil = undefined;
     const { repository, branch } = push;
     void runner.refreshForBasePush({ repository, branch, sha: listing.sha, from: listing.from })
         .then(result => nextBaseBatch(listing, result), error => {
+            if (error instanceof GitHubRateLimitError) {
+                listing.deferredUntil = error.retryAt;
+                return Math.max(runner.debounceMs, error.retryAt - Date.now());
+            }
             // A failed listing settles nothing; retry the batch on the bounded schedule.
             const delay = runner.retryDelaysMs()[listing.attempts];
             logger.warn({ repository, branch, error: (error as Error).message, retrying: delay !== undefined },
@@ -153,10 +160,10 @@ export function schedulePullRequestStatusBaseListing(
     listing.sha = sha;
     // A batch from the start that has not run yet reads for the new tip anyway.
     if (listing.running || listing.from !== null) listing.again = true;
-    // A new push does not wait for the retry of a failed listing.
+    // A new push can advance a failed listing retry, subject to the budget deadline.
     if (listing.attempts > 0) {
         listing.attempts = 0;
-        if (!listing.running) armBaseListing(runner, target, listing, runner.debounceMs);
+        if (!listing.running && listing.deferredUntil === undefined) armBaseListing(runner, target, listing, runner.debounceMs);
     }
 }
 
@@ -167,4 +174,39 @@ export function stopPullRequestStatusReconcileRuns(): void {
     backfillTimers.clear();
     for (const listing of baseListings.values()) if (listing.timer) clearTimeout(listing.timer);
     baseListings.clear();
+}
+
+interface StatusLookup {
+    debounceMs: number;
+    lookup: () => Promise<number[]>;
+    schedule: (prNumber: number) => void;
+    onError: (error: unknown) => void;
+}
+
+/** Coalesce a status target lookup while waiting, reading or deferred by the budget. */
+export function schedulePullRequestStatusLookup(
+    lookups: Map<string, NodeJS.Timeout>, key: string, { debounceMs, lookup, schedule, onError }: StatusLookup,
+): void {
+    if (lookups.has(key)) return;
+    const arm = (delayMs: number): void => {
+        const timer = setTimeout(() => {
+            // Keep the entry during the lookup so shutdown can revoke this attempt.
+            void lookup().then(numbers => {
+                if (lookups.get(key) !== timer) return;
+                lookups.delete(key);
+                for (const number of numbers) schedule(number);
+            }, error => {
+                if (lookups.get(key) !== timer) return;
+                if (error instanceof GitHubRateLimitError) {
+                    arm(Math.max(debounceMs, error.retryAt - Date.now()));
+                    return;
+                }
+                lookups.delete(key);
+                onError(error);
+            });
+        }, delayMs);
+        timer.unref?.();
+        lookups.set(key, timer);
+    };
+    arm(debounceMs);
 }

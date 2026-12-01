@@ -7,6 +7,9 @@ import type { PullRequestStatusScheduleOptions } from '../src/services/pullReque
 
 process.env.PROPR_DEMO_MODE = 'true';
 
+const { GitHubRateLimitError } = await import('../src/auth/githubRateLimit.js');
+const { createEpicSyncRunner } = await import('../src/services/pullRequestStatus/pullRequestStatusEpicSync.js');
+const { schedulePullRequestStatusBaseListing, stopPullRequestStatusReconcileRuns } = await import('../src/services/pullRequestStatus/pullRequestStatusReconcileRuns.js');
 const { closeConnection } = await import('../src/db/connection.js');
 const { PR_STATUS_BLOCK_START, extractPullRequestStatusBlock, stripPullRequestStatusBlock } = await import('../src/services/pullRequestStatus/pullRequestStatusBlock.js');
 const {
@@ -701,6 +704,153 @@ test('a commit status change refreshes the pull requests of its commit', async (
     assert.deepEqual(lookups, ['abc1234'], 'a burst of status events for one commit is one lookup');
 });
 
+test('a throttled commit lookup waits for reset and coalesces signals while in flight and deferred', async context => {
+    await addTask('issue', 'completed');
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const retryAt = Date.now() + 10_000;
+    const deferral = Promise.withResolvers<number[]>();
+    const lookupTimes: number[] = [];
+    enablePullRequestStatusSync({
+        ...deps(),
+        findPullRequestsForCommit: async () => {
+            lookupTimes.push(Date.now());
+            return lookupTimes.length === 1 ? deferral.promise : [PR];
+        },
+    });
+    try {
+        signalPullRequestStatusFromWebhook({ repository: { full_name: REPOSITORY }, sha: 'abc1234' }, 'status');
+        context.mock.timers.tick(1_000);
+        requestPullRequestStatusSyncForCommit(REPOSITORY.toUpperCase(), 'ABC1234');
+        const firstLookupAt = Date.now();
+        context.mock.timers.tick(1_000);
+        assert.deepEqual(lookupTimes, [firstLookupAt]);
+
+        deferral.reject(new GitHubRateLimitError(retryAt));
+        await new Promise(setImmediate);
+        requestPullRequestStatusSyncForCommit(REPOSITORY, 'abc1234');
+        context.mock.timers.tick(retryAt - Date.now() - 1);
+        assert.deepEqual(lookupTimes, [firstLookupAt]);
+
+        context.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.deepEqual(lookupTimes, [firstLookupAt, retryAt]);
+        context.mock.timers.tick(1_000);
+        await new Promise(setImmediate);
+        assert.match(statusLine(), /✅ Ready/);
+    } finally {
+        disablePullRequestStatusSync();
+    }
+});
+
+test('a commit lookup completing after disable cannot schedule work in a new runtime', async context => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const lookup = Promise.withResolvers<number[]>();
+    enablePullRequestStatusSync({ ...deps(), findPullRequestsForCommit: () => lookup.promise });
+    try {
+        requestPullRequestStatusSyncForCommit(REPOSITORY, 'abc1234');
+        context.mock.timers.tick(1_000);
+        disablePullRequestStatusSync();
+        enablePullRequestStatusSync(deps());
+        lookup.resolve([PR]);
+        await new Promise(setImmediate);
+        context.mock.timers.tick(1_000);
+        await new Promise(setImmediate);
+        assert.equal(github.calls.length, 0);
+    } finally {
+        disablePullRequestStatusSync();
+    }
+});
+
+test('a throttled status check read keeps a scheduled refresh pending until reset', async context => {
+    await addTask('issue', 'completed');
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const retryAt = Date.now() + 10_000;
+    const request = github.request.bind(github);
+    const checkReadTimes: number[] = [];
+    github.request = async (route, params) => {
+        if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/status') {
+            checkReadTimes.push(Date.now());
+            if (Date.now() < retryAt) throw new GitHubRateLimitError(retryAt);
+        }
+        return request(route, params);
+    };
+    enablePullRequestStatusSync(deps());
+    try {
+        requestPullRequestStatusSync(REPOSITORY, PR);
+        context.mock.timers.tick(1_000);
+        await new Promise(setImmediate);
+        assert.equal(github.patches.length, 0);
+        context.mock.timers.tick(retryAt - Date.now() - 1);
+        assert.equal(checkReadTimes.length, 1);
+        context.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.equal(checkReadTimes[1], retryAt);
+        assert.match(statusLine(), /✅ Ready/);
+    } finally {
+        disablePullRequestStatusSync();
+    }
+});
+
+test('an epic status lookup retries after the budget reset', async context => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const retryAt = Date.now() + 10_000;
+    const request = github.request.bind(github);
+    github.request = async (route, params) => {
+        if (route === 'GET /repos/{owner}/{repo}/pulls') {
+            if (Date.now() < retryAt) throw new GitHubRateLimitError(retryAt);
+            return { data: [{ number: PR, head: { ref: EPIC_BRANCH } }] };
+        }
+        return request(route, params);
+    };
+    const scheduled: number[] = [];
+    const runner = createEpicSyncRunner({ db: database, github: async () => github, enabled: () => true, schedule: (_repository, number) => scheduled.push(number) });
+    try {
+        runner.forBranch(REPOSITORY, EPIC_BRANCH);
+        context.mock.timers.tick(1_000);
+        await new Promise(setImmediate);
+        runner.forBranch(REPOSITORY, EPIC_BRANCH);
+        context.mock.timers.tick(retryAt - Date.now() - 1);
+        assert.deepEqual(scheduled, []);
+        context.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.deepEqual(scheduled, [PR]);
+    } finally {
+        runner.stop();
+    }
+});
+
+test('a new base push keeps an existing rate-limit deadline after an earlier listing failure', async context => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const retryAt = Date.now() + 10_000;
+    const listedTips: string[] = [];
+    const runner = {
+        enabled: () => true, debounceMs: 100, retryDelaysMs: () => [100], backfill: async () => { throw new Error('not used'); },
+        refreshForBasePush: async ({ sha }: { sha: string }) => {
+            listedTips.push(sha);
+            if (listedTips.length === 1) throw new Error('temporary listing failure');
+            if (Date.now() < retryAt) throw new GitHubRateLimitError(retryAt);
+            return { scheduled: [], next: null, resumeAfterMs: 0 };
+        },
+    };
+    const push = { repository: REPOSITORY, branch: 'main', sha: 'old-tip' };
+    try {
+        schedulePullRequestStatusBaseListing(runner, push);
+        context.mock.timers.tick(100);
+        await new Promise(setImmediate);
+        context.mock.timers.tick(100);
+        await new Promise(setImmediate);
+        assert.deepEqual(listedTips, ['old-tip', 'old-tip']);
+        schedulePullRequestStatusBaseListing(runner, { ...push, sha: 'new-tip' });
+        context.mock.timers.tick(retryAt - Date.now() - 1);
+        assert.deepEqual(listedTips, ['old-tip', 'old-tip']);
+        context.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.deepEqual(listedTips, ['old-tip', 'old-tip', 'new-tip']);
+    } finally {
+        stopPullRequestStatusReconcileRuns();
+    }
+});
+
 test('the block a pull request was created with is confirmed without a PATCH, then kept up to date', async () => {
     const initial = await initialBlock();
     github.pull.body = `${initial}\n\n${HUMAN_BODY}`;
@@ -936,6 +1086,40 @@ test('a status writer whose lock was taken over does not overwrite the newer bod
     } finally {
         restoreLock();
     }
+});
+
+test('a status writer rechecks its body lease after recording provenance', async () => {
+    await addTask('issue', 'completed');
+    const set = redis.set.bind(redis);
+    redis.set = async (key, value, ...args) => {
+        if (key.startsWith('propr:pr-status:written:')) await redis.del(LOCK_KEY);
+        return set(key, value, ...args);
+    };
+    await assert.rejects(sync(), PullRequestBodyLockLostError);
+    assert.equal(github.patches.length, 0);
+});
+
+test('a throttled body write does not start the check-progress coalescing window', async () => {
+    await addTask('issue', 'completed');
+    github.checkRuns = [{ name: 'one', status: 'queued', conclusion: null }, { name: 'two', status: 'queued', conclusion: null }];
+    assert.equal(await sync(), 'updated');
+    github.checkRuns[0] = { name: 'one', status: 'completed', conclusion: 'success' };
+    clock = new Date(clock.getTime() + 31_000);
+
+    const request = github.request.bind(github);
+    const deferral = new GitHubRateLimitError(Date.now() + 1_000);
+    github.request = async (route, params) => {
+        if (route === 'PATCH /repos/{owner}/{repo}/pulls/{pull_number}') throw deferral;
+        return request(route, params);
+    };
+    await assert.rejects(syncPullRequestStatus(REPOSITORY, PR, deps()), error => error === deferral);
+    assert.equal(github.patches.length, 1);
+
+    // Retry inside the coalescing window of the rejected PATCH.
+    clock = new Date(clock.getTime() + 1_000);
+    github.request = request;
+    assert.equal(await syncPullRequestStatus(REPOSITORY, PR, deps()), 'updated');
+    assert.equal(github.patches.length, 2);
 });
 
 test('a lease that lapses while renewals fail is not written through', async () => {

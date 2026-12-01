@@ -154,7 +154,7 @@ async function resolveChatAgent(registry: AgentRegistry, agentIdOrAlias: string)
   agent = findRegisteredAgent();
   if (agent) return agent;
 
-  const savedAgent = (await loadAgents()).find(config =>
+  const savedAgent = (await loadAgents({ fresh: true })).find(config =>
     config.enabled && (config.id === agentIdOrAlias || config.alias === agentIdOrAlias)
   );
   return savedAgent ? registry.createAgentFromConfig(savedAgent) : undefined;

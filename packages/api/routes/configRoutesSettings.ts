@@ -1,6 +1,6 @@
 import { db } from '@propr/core';
 import * as configManager from '@propr/core';
-import { extractSettingSaves, ConfigRouteError, upsertConfigValue, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext, type SettingSaveName } from './configHelpers.js';
+import { extractSettingSaves, ConfigRouteError, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext, type SettingSaveName } from './configHelpers.js';
 import { AGENT_NETWORK_SETTING_NAMES, AGENT_WATCHDOG_SETTING_NAMES } from './configSettings.js';
 import type { Knex } from 'knex';
 import {
@@ -142,7 +142,7 @@ async function persistSettingsAtomically({
 
     if (mergedSettings !== null) {
       try {
-        await upsertConfigValue(transaction, 'settings', mergedSettings);
+        await configManager.saveConfig('settings', mergedSettings, transaction);
       } catch (saveError) {
         console.error('Settings save failed for general settings:', saveError);
         throw new ConfigRouteError(500, {
@@ -153,7 +153,7 @@ async function persistSettingsAtomically({
 
     for (const name of specializedNames) {
       try {
-        await upsertConfigValue(transaction, name, normalizedSpecializedSettings[name]);
+        await configManager.saveConfig(name, normalizedSpecializedSettings[name], transaction);
       } catch (saveError) {
         console.error(`Settings save failed for "${name}":`, saveError);
         throw new ConfigRouteError(500, {

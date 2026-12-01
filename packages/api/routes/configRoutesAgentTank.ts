@@ -93,7 +93,7 @@ export function createAgentTankRoutes() {
       // has no URL to send), so switching modes back and forth is lossless.
       const resolvedUrl = typeof url === 'string' && url.trim()
         ? url.trim()
-        : (await configManager.loadAgentTankSettings()).url;
+        : (await configManager.loadAgentTankSettings({ fresh: true })).url;
       await configManager.saveAgentTankSettings({ mode: resolvedMode, url: resolvedUrl });
       res.json({ success: true });
       // Enabling, disabling or repointing the integration changes what every

@@ -49,6 +49,8 @@ export interface SystemHealth {
   workers: string;
   redis: string;
   githubAuth: string;
+  githubRateBudgets?: SystemStatus['githubRateBudgets'];
+  githubSharedInstances?: number;
   claudeAuth: string;
   indexing: string;
   githubEventIntake: string;
@@ -246,6 +248,8 @@ export function buildSystemHealth(status: SystemStatus): SystemHealth {
     workers,
     redis: status.redis,
     githubAuth: status.githubAuth,
+    githubRateBudgets: status.githubRateBudgets,
+    githubSharedInstances: status.connectAccount?.activeInstances,
     claudeAuth: status.claudeAuth,
     indexing: status.indexing,
     githubEventIntake: status.githubEventIntake || 'Unknown',

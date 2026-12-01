@@ -1,6 +1,5 @@
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
-import type { Knex } from 'knex';
 import { TOKEN_OUTLIER_SETTING_NAMES } from '@propr/shared';
 export { validateAgentsConfig, normalizeAgentsConfig } from './configAgentValidation.js';
 export { extractSettingSaves, type LabeledSaveDescriptor, type SettingSaveName } from './configSettings.js';
@@ -58,8 +57,6 @@ export class ConfigRouteError extends Error {
   }
 }
 export function resolveConfigStore(overrides?: Partial<typeof configManager>): typeof configManager {
-  // Preserve the production namespace identity so raw persisted settings can
-  // bypass the filtered public settings projection without losing unknown keys.
   return overrides ? { ...configManager, ...overrides } : configManager;
 }
 const EXTEND_LOCK_SCRIPT = `if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -150,23 +147,6 @@ async function releaseLock(redisClient: RedisClientType, lockKey: string, lockVa
   }
   console.warn(`Atomic config lock release is unavailable for ${lockKey}; Redis client should support eval or watch/multi, otherwise the TTL will expire naturally`);
 }
-export async function upsertConfigValue(trx: Knex.Transaction, key: string, value: unknown): Promise<void> {
-  const jsonValue = JSON.stringify(value);
-  const transactionFunctions = (trx as Knex.Transaction & { fn?: { now?: () => unknown } }).fn;
-  const now = (): unknown => transactionFunctions?.now?.() ?? new Date();
-  await trx('system_configs')
-    .insert({
-      key,
-      value: jsonValue,
-      updated_at: now(),
-      created_at: now()
-    })
-    .onConflict('key')
-    .merge({
-      value: jsonValue,
-      updated_at: now()
-    });
-}
 export function buildMergedSettings(previousSettings: Record<string, unknown>, settingsPatch: Record<string, unknown> | null): Record<string, unknown> | null {
   if (!settingsPatch) {
     return null;
@@ -193,10 +173,7 @@ export async function loadPersistedSettingsRecord(configStore: {
   if (typeof configStore.loadSettingsRecord === 'function') {
     return configStore.loadSettingsRecord();
   }
-  if (configStore === configManager) {
-    return configManager.getConfig<Record<string, unknown>>('settings', {});
-  }
-  const settings = await configStore.loadSettings();
+  const settings = await configStore.loadSettings({ fresh: true });
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
     return {};
   }
