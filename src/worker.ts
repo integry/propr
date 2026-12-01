@@ -8,7 +8,7 @@ import { DelayedError, Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
 import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
-import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo, publishAgentIntakeReadiness, type AgentIntakeReadiness } from '@propr/core';
+import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo } from '@propr/core';
 import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig, bootstrapEnvironmentSettings, detectBotUsername } from '@propr/core';
 import { setUltrafixDeps, startIdleShutdownListener, validateAttachmentBaseUrlConfig } from '@propr/core';
 import {
@@ -35,7 +35,7 @@ import { processAgentActionJob } from './jobs/processAgentActionJob.js';
 import { createConfiguredMainWorker, type MainWorker } from './workerFactory.js';
 import { resolveWorkerConcurrency } from './workerConcurrency.js';
 import { attachPRCommentTaskStateFinalizers, type PRCommentTaskStateFinalizers } from './jobs/prCommentTaskStateFinalizers.js';
-import { checkWorkerIntakeReadiness } from './workerIntakeReadiness.js';
+import { startWorkerIntakeReadiness } from './workerIntakeReadiness.js';
 import { startWorkerTaskStateRecovery } from './workerTaskStateRecovery.js';
 import { ultrafixFailedStepFinalizerOptions } from './jobs/ultrafixFailedStepFinalizer.js';
 import { getTaskReplacementService } from './taskReplacement/index.js';
@@ -269,30 +269,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         retryStrategy: (times: number) => Math.min(times * 50, 2000)
     });
 
-    let mainWorkerStarted = false;
-    let intakeReadiness: AgentIntakeReadiness = 'worker_unavailable';
-    let intakeReadinessExpiresAt = 0;
-    let readinessCheck: Promise<void> | undefined;
-    let closing = false;
-    const publishIntakeReadiness = (): void => {
-        if (closing || readinessCheck) return;
-        readinessCheck = checkWorkerIntakeReadiness(AgentRegistry.getInstance())
-            .catch(error => {
-                logger.warn({ error: (error as Error).message }, 'Could not check worker agent readiness');
-                return 'worker_unavailable' as const;
-            })
-            .then(async readiness => {
-                if (!closing) {
-                    intakeReadiness = readiness === 'ready' && !mainWorkerStarted ? 'worker_unavailable' : readiness;
-                    await publishAgentIntakeReadiness(heartbeatRedis, workerId, intakeReadiness);
-                    intakeReadinessExpiresAt = Date.now() + 90_000;
-                }
-            })
-            .catch(error => logger.warn({ error: (error as Error).message }, 'Could not publish worker agent readiness'))
-            .finally(() => { readinessCheck = undefined; });
-    };
-    publishIntakeReadiness();
-    const intakeReadinessInterval = setInterval(publishIntakeReadiness, 30000);
+    const intakeReadiness = startWorkerIntakeReadiness(heartbeatRedis, workerId);
 
     // Do not advertise or claim task capacity while an image is still building.
     let preparedRegistry: Awaited<ReturnType<typeof prepareAgentRegistryAtStartup>>;
@@ -300,10 +277,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         preparedRegistry = await prepareAgentRegistryAtStartup({ signal: options.signal });
     } catch (error) {
         // Aborted by shutdown: nothing else has started yet, so close what has.
-        closing = true;
-        clearInterval(intakeReadinessInterval);
         await Promise.allSettled([runtimeBuildWorker.close(), agentImagePreparationWorker.close(), agentImagePreparationQueue.close(),
-            publishAgentIntakeReadiness(heartbeatRedis, workerId, null).finally(() => heartbeatRedis.quit())]);
+            intakeReadiness.close().finally(() => heartbeatRedis.quit())]);
         throw error;
     }
     const agentImageWatchdog = startAgentImageWatchdog(preparedRegistry);
@@ -373,7 +348,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 // Handle agent config updates by refreshing the registry
                 if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
-                    publishIntakeReadiness();
+                    intakeReadiness.refresh();
                 }
 
                 if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
@@ -408,7 +383,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             processGoalJob, processAgentRunJob, processAgentActionJob,
         },
         beforeProcess: async job => {
-            if ((intakeReadiness !== 'ready' || Date.now() >= intakeReadinessExpiresAt)
+            if (!intakeReadiness.isReady()
                 && ['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name)) {
                 await job.moveToDelayed(Date.now() + 30_000, job.token);
                 throw new DelayedError();
@@ -420,8 +395,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             taskStateFinalizers = attachPRCommentTaskStateFinalizers(configuredWorker, stateManager, ultrafixFailedStepFinalizerOptions);
         },
     });
-    mainWorkerStarted = true;
-    publishIntakeReadiness();
+    intakeReadiness.markMainWorkerStarted();
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
@@ -440,10 +414,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     enforceInstanceNetworkPolicyOutsideRuns();
 
     const close = async (): Promise<void> => {
-        closing = true;
         clearInterval(heartbeatInterval);
-        clearInterval(intakeReadinessInterval);
-        const stopAdvertisingReadiness = publishAgentIntakeReadiness(heartbeatRedis, workerId, null)
+        const stopAdvertisingReadiness = intakeReadiness.close()
             .catch(error => logger.warn({ error }, 'Could not clear worker agent readiness'));
         // Before draining jobs: an image build would otherwise run on (or keep
         // waiting for the slot) until the stop timeout kills the process and

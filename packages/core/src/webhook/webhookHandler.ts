@@ -17,10 +17,8 @@ import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate
 import { classifyPullRequestStatusEdit, signalPullRequestStatusFromWebhook } from './pullRequestStatusWebhook.js';
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
 import {
-    getRepositoryFullName, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isIssueCommentCreatedEvent,
-    isIssueCommentDeletedEvent, isIssueCommentEditedEvent, isPullRequestReviewCommentEvent,
-    isPullRequestReviewCommentCreatedEvent, isPullRequestReviewCommentDeletedEvent,
-    isPullRequestReviewCommentEditedEvent, isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent,
+    getRepositoryFullName, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
+    isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent,
 } from './webhookPayloadGuards.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
@@ -231,8 +229,9 @@ async function clearStateForCurrentUltrafixLabelRemoval(
     return result === 'cleared';
 }
 
-async function handleIssueCommentEvent(
-    payload: IssueCommentEvent,
+async function handlePullRequestComment(
+    payload: IssueCommentEvent | PullRequestReviewCommentEvent,
+    eventType: CommentEventType,
     correlationId: string,
     blocker?: AgentIntakeBlocker,
 ): Promise<DeliveryDisposition> {
@@ -240,41 +239,23 @@ async function handleIssueCommentEvent(
         throw new Error('Comment handlers not initialized');
     }
 
-    const hasPullRequest = 'pull_request' in payload.issue && payload.issue.pull_request;
-
-    if (isIssueCommentCreatedEvent(payload) && hasPullRequest) {
-        return normalizeDisposition(await processCommentEvent(payload, 'issue_comment', correlationId, blocker));
-    } else if (isIssueCommentDeletedEvent(payload) && hasPullRequest) {
-        await handleCommentDeleted(payload, 'issue_comment', correlationId);
+    if (payload.action === 'created') {
+        return normalizeDisposition(await processCommentEvent(payload, eventType, correlationId, blocker));
+    } else if (payload.action === 'deleted') {
+        await handleCommentDeleted(payload, eventType, correlationId);
         return ACCEPTED_NO_SEAT_DISPOSITION;
-    } else if (isIssueCommentEditedEvent(payload) && hasPullRequest) {
-        await handleCommentEdited(payload, 'issue_comment', correlationId);
+    } else if (payload.action === 'edited') {
+        await handleCommentEdited(payload, eventType, correlationId);
         return ACCEPTED_NO_SEAT_DISPOSITION;
     }
 
-    return { status: 'ignored', reason: hasPullRequest ? 'unsupported_comment_action' : 'not_pull_request_comment' };
+    const reason = eventType === 'issue_comment' ? 'unsupported_comment_action' : 'unsupported_review_comment_action';
+    return { status: 'ignored', reason };
 }
 
-async function handlePullRequestReviewCommentEvent(
-    payload: PullRequestReviewCommentEvent,
-    correlationId: string,
-    blocker?: AgentIntakeBlocker,
-): Promise<DeliveryDisposition> {
-    if (!processCommentEvent || !handleCommentDeleted || !handleCommentEdited) {
-        throw new Error('Comment handlers not initialized');
-    }
-
-    if (isPullRequestReviewCommentCreatedEvent(payload)) {
-        return normalizeDisposition(await processCommentEvent(payload, 'pull_request_review_comment', correlationId, blocker));
-    } else if (isPullRequestReviewCommentDeletedEvent(payload)) {
-        await handleCommentDeleted(payload, 'pull_request_review_comment', correlationId);
-        return ACCEPTED_NO_SEAT_DISPOSITION;
-    } else if (isPullRequestReviewCommentEditedEvent(payload)) {
-        await handleCommentEdited(payload, 'pull_request_review_comment', correlationId);
-        return ACCEPTED_NO_SEAT_DISPOSITION;
-    }
-
-    return { status: 'ignored', reason: 'unsupported_review_comment_action' };
+async function handleIssueComment(payload: IssueCommentEvent, correlationId: string, blocker?: AgentIntakeBlocker): Promise<DeliveryDisposition> {
+    if (!('pull_request' in payload.issue && payload.issue.pull_request)) return { status: 'ignored', reason: 'not_pull_request_comment' };
+    return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
 }
 
 /**
@@ -322,9 +303,9 @@ async function processStandardWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    correlatedLogger: ReturnType<typeof logger.withCorrelation>,
     blocker?: AgentIntakeBlocker,
 ): Promise<DeliveryDisposition> {
+    const correlatedLogger = logger.withCorrelation(correlationId);
     assertWebhookHandlerInitialized(correlatedLogger);
 
     switch (eventType) {
@@ -332,7 +313,7 @@ async function processStandardWebhookEvent(
             if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId);
             break;
         case 'issue_comment':
-            if (isIssueCommentEvent(payload)) return await handleIssueCommentEvent(payload, correlationId, blocker);
+            if (isIssueCommentEvent(payload)) return await handleIssueComment(payload, correlationId, blocker);
             break;
         case 'pull_request':
             if (isPullRequestEvent(payload)) {
@@ -341,7 +322,7 @@ async function processStandardWebhookEvent(
             }
             break;
         case 'pull_request_review_comment':
-            if (isPullRequestReviewCommentEvent(payload)) return await handlePullRequestReviewCommentEvent(payload, correlationId, blocker);
+            if (isPullRequestReviewCommentEvent(payload)) return await handlePullRequestComment(payload, eventType, correlationId, blocker);
             break;
         case 'check_run':
             if (isCheckRunEvent(payload)) {
@@ -410,6 +391,44 @@ function startConflictDetection(payload: unknown, eventType: WebhookEventType, c
     });
 }
 
+async function waitForIntentWithdrawal(
+    cancellation: Promise<void>, repository: string | null, correlatedLogger: ReturnType<typeof logger.withCorrelation>,
+): Promise<void> {
+    const observed = cancellation.catch(error => {
+        correlatedLogger.warn({ error }, 'Intent withdrawal failed; continuing webhook handlers, polling will retry cancellation');
+    });
+    let waitTimer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+        observed.then(() => false),
+        new Promise<boolean>(resolve => { waitTimer = setTimeout(() => resolve(true), INTENT_WITHDRAWAL_CANCELLATION_WAIT_MS); }),
+    ]);
+    clearTimeout(waitTimer);
+    if (timedOut) {
+        correlatedLogger.warn({ repository, waitMs: INTENT_WITHDRAWAL_CANCELLATION_WAIT_MS },
+            'Intent withdrawal exceeded delivery budget; remaining cancellation work continues in the background');
+    }
+}
+
+async function processPausedWebhookEvent(payload: unknown, eventType: WebhookEventType, correlationId: string, blocker: AgentIntakeBlocker): Promise<DeliveryDisposition> {
+    // Record eligible triggers before any handler can restore labels, post
+    // a follow-up, or begin a GitHub-side transition.
+    if (eventType === 'issues' && isIssuesEvent(payload) && isIssuesLabeledEvent(payload) && !payload.issue.pull_request
+        && payload.issue.state !== 'closed' && isAuthorizedIssueTriggerActor(payload.sender?.login)) {
+        const triggers = await loadPrimaryProcessingLabels();
+        const labels = payload.issue.labels?.map(label => typeof label === 'string' ? label : label.name) ?? [];
+        if (triggers.some(trigger => labels.includes(trigger))
+            && !triggers.some(trigger => labels.includes(`${trigger}-done`))) {
+            return skipAgentIntake(webhookRedisClient ?? getUltrafixStateRedis(),
+                { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
+        }
+    }
+    if ((eventType === 'issue_comment' && isIssueCommentEvent(payload) && payload.action === 'created')
+        || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload) && payload.action === 'created')) {
+        return processStandardWebhookEvent(payload, eventType, correlationId, blocker);
+    }
+    return { status: 'ignored', reason: blocker };
+}
+
 /**
  * @param deliveryId - GitHub's `X-GitHub-Delivery` id. A redelivery carries the
  * same id, so the change journal uses it to tell a redelivered event from a new
@@ -436,39 +455,8 @@ export async function processWebhookEvent(
     }
 
     const blocker = await readIntakeBlocker?.();
-    const cancellation = handleIntentWithdrawal(payload, eventType, Boolean(blocker)).catch(error => {
-        correlatedLogger.warn({ error }, 'Intent withdrawal failed; continuing webhook handlers, polling will retry cancellation');
-    });
-    let waitTimer: NodeJS.Timeout | undefined;
-    const timedOut = await Promise.race([
-        cancellation.then(() => false),
-        new Promise<boolean>(resolve => { waitTimer = setTimeout(() => resolve(true), INTENT_WITHDRAWAL_CANCELLATION_WAIT_MS); }),
-    ]);
-    clearTimeout(waitTimer);
-    if (timedOut) {
-        correlatedLogger.warn({ repository, waitMs: INTENT_WITHDRAWAL_CANCELLATION_WAIT_MS },
-            'Intent withdrawal exceeded delivery budget; remaining cancellation work continues in the background');
-    }
-
-    if (blocker) {
-        // Record eligible triggers before any handler can restore labels, post
-        // a follow-up, or begin a GitHub-side transition.
-        if (eventType === 'issues' && isIssuesEvent(payload) && isIssuesLabeledEvent(payload) && !payload.issue.pull_request
-            && payload.issue.state !== 'closed' && isAuthorizedIssueTriggerActor(payload.sender?.login)) {
-            const triggers = await loadPrimaryProcessingLabels();
-            const labels = payload.issue.labels?.map(label => typeof label === 'string' ? label : label.name) ?? [];
-            if (triggers.some(trigger => labels.includes(trigger))
-                && !triggers.some(trigger => labels.includes(`${trigger}-done`))) {
-                return skipAgentIntake(webhookRedisClient ?? getUltrafixStateRedis(),
-                    { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
-            }
-        }
-        if ((eventType === 'issue_comment' && isIssueCommentEvent(payload) && isIssueCommentCreatedEvent(payload))
-            || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload) && isPullRequestReviewCommentCreatedEvent(payload))) {
-            return processStandardWebhookEvent(payload, eventType, correlationId, correlatedLogger, blocker);
-        }
-        return { status: 'ignored', reason: blocker };
-    }
+    await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker)), repository, correlatedLogger);
+    if (blocker) return processPausedWebhookEvent(payload, eventType, correlationId, blocker);
 
     // An edit confined to the status block is no work for any handler. ProPR's
     // own update needs nothing more; someone else's (the block deleted or
@@ -506,5 +494,5 @@ export async function processWebhookEvent(
     startConflictDetection(payload, eventType, correlationId, correlatedLogger);
 
     // 8. Standard Local Processing; 9. then a plan issue refines only while a PR comment left follow-up work
-    return await processStandardWebhookEvent(payload, eventType, correlationId, correlatedLogger).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
+    return await processStandardWebhookEvent(payload, eventType, correlationId).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
 }

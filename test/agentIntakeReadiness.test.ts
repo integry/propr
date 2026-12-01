@@ -101,7 +101,7 @@ for (const [reason, override] of Object.entries(cases)) {
         const delivery = { repository, action: 'labeled', label, sender: issue.user,
             issue: { ...issue, labels: [label, { name: 'AI-cancelled' }] } };
         assert.deepEqual(await processWebhookEvent(delivery, 'issues', 'webhook'), { status: 'ignored', reason });
-        await scanIssueRepository(github as never, repository.full_name, 'poll', redis, readBlocker);
+        await scanIssueRepository(github as never, repository.full_name, 'poll', { redis, readBlocker });
         assert.equal(enqueue.mock.callCount(), 0);
         assert.equal(restore.mock.callCount(), 0);
         assert.ok(github.request.mock.calls.every(({ arguments: [route] }) => route.startsWith('GET ')));
@@ -115,7 +115,9 @@ for (const [reason, override] of Object.entries(cases)) {
             await recoverSkippedIssues(redis);
         } else {
             const skipped = await readSkippedIssuesByRepository(redis);
-            await scanIssueRepository(github as never, repository.full_name, 'poll-ready', redis, readBlocker, skipped.get(repository.full_name));
+            await scanIssueRepository(github as never, repository.full_name, 'poll-ready', {
+                redis, readBlocker, skipped: skipped.get(repository.full_name),
+            });
         }
         assert.equal(enqueue.mock.callCount(), 1);
         assert.deepEqual(issue.labels, [label]);

@@ -209,6 +209,21 @@ const AllClear: React.FC = () => (
   </SectionZeroState>
 );
 
+const IntakePausedNotice: React.FC<{ intake: NonNullable<DashboardAttentionResponse['agentIntake']> }> = ({ intake }) => (
+  <div className="flex items-start gap-2 border-b border-amber-100 bg-amber-50 px-3 py-3 text-sm text-amber-950">
+    <CircleAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+    <div className="min-w-0">
+      <p className="font-medium">GitHub intake paused</p>
+      <p className="mt-1">{intake.message} Check the runtime, credentials, and default model in Settings → Agents.</p>
+      {intake.skipped.length > 0 && (
+        <ul className="mt-2 list-disc space-y-1 break-words pl-4 text-xs">
+          {intake.skipped.map(message => <li key={message}>{message}</li>)}
+        </ul>
+      )}
+    </div>
+  </div>
+);
+
 export const NeedsAttentionPanel: React.FC<DashboardSectionProps> = ({
   repository,
   refreshToken,
@@ -252,40 +267,28 @@ export const NeedsAttentionPanel: React.FC<DashboardSectionProps> = ({
         )}
       </SectionHeading>
 
-      {intake && (
-        <div className="flex items-start gap-2 border-b border-amber-100 bg-amber-50 px-3 py-3 text-sm text-amber-950">
-          <CircleAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-          <div className="min-w-0">
-            <p className="font-medium">GitHub intake paused</p>
-            <p className="mt-1">{intake.message} Check the runtime, credentials, and default model in Settings → Agents.</p>
-            {intake.skipped.length > 0 && (
-              <ul className="mt-2 list-disc space-y-1 break-words pl-4 text-xs">
-                {intake.skipped.map(message => <li key={message}>{message}</li>)}
-              </ul>
-            )}
-          </div>
-        </div>
-      )}
-      {loading && <SectionSkeleton rows={2} label="Loading items that need attention…" />}
-      {!loading && unavailable && (
-        <SectionError message="Unable to load what needs attention" onRetry={reload} />
-      )}
-      {!loading && !unavailable && !intake && items.length === 0 && <AllClear />}
-      {!loading && items.length > 0 && (
-        <ul>
-          {visible.map(item => (
-            <AttentionRow key={item.id} item={item} />
-          ))}
-        </ul>
-      )}
-      {!loading && overflowCount > 0 && (
-        <SectionFooter data-testid="needs-attention-footer">
-          <span className="ml-auto">
-            <SectionFooterButton expanded={showAll} onClick={() => setShowAll(value => !value)}>
-              {showAll ? 'Show fewer' : `Show ${overflowCount} more`}
-            </SectionFooterButton>
-          </span>
-        </SectionFooter>
+      {intake && <IntakePausedNotice intake={intake} />}
+      {loading ? <SectionSkeleton rows={2} label="Loading items that need attention…" /> : (
+        <>
+          {unavailable && <SectionError message="Unable to load what needs attention" onRetry={reload} />}
+          {!unavailable && !intake && items.length === 0 && <AllClear />}
+          {items.length > 0 && (
+            <ul>
+              {visible.map(item => (
+                <AttentionRow key={item.id} item={item} />
+              ))}
+            </ul>
+          )}
+          {overflowCount > 0 && (
+            <SectionFooter data-testid="needs-attention-footer">
+              <span className="ml-auto">
+                <SectionFooterButton expanded={showAll} onClick={() => setShowAll(value => !value)}>
+                  {showAll ? 'Show fewer' : `Show ${overflowCount} more`}
+                </SectionFooterButton>
+              </span>
+            </SectionFooter>
+          )}
+        </>
       )}
     </section>
   );

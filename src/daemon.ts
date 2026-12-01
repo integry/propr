@@ -133,8 +133,9 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
         correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
 
         try {
-            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, redisClient,
-                readBlocker, skipped?.get(repoFullName.toLowerCase()));
+            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, {
+                redis: redisClient, readBlocker, skipped: skipped?.get(repoFullName.toLowerCase()),
+            });
             allDetectedIssues.push(...issues);
 
             if (ENABLE_PR_COMMENT_POLLING) {

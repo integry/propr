@@ -434,11 +434,11 @@ export async function cancelWithdrawnIntent(
         return result;
     }));
     if (target.kind === 'pr') await clearUltrafixLoopState(target.repoOwner, target.repoName, target.number);
+    const needsCleanup = stopped || unrecorded;
     // A failed publish throws and a reopen returns false; both keep the obligation.
-    const excluded = !deferGitHubCleanup && (stopped || unrecorded) && await updateWithdrawnIssueLabels(target, triggers, reason);
+    const excluded = !deferGitHubCleanup && needsCleanup && await updateWithdrawnIssueLabels(target, triggers, reason);
     // A rejected stop may have removed its job before failing, so it keeps the obligation too.
-    const unresolved = unrecorded || results.some(result => result.status === 'rejected');
-    if (excluded || !stopped && !unresolved) await releaseWithdrawalCleanup(cleanup);
+    if (excluded || !needsCleanup && results.every(result => result.status === 'fulfilled')) await releaseWithdrawalCleanup(cleanup);
     const failures = results.filter(result => result.status === 'rejected' || result.value && !result.value.cancellationRecorded && !result.value.notRunning);
     if (failures.length) throw new Error(`Could not record ${failures.length} intent cancellation(s)`);
 }

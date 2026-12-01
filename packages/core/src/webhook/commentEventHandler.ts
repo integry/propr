@@ -882,7 +882,8 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         configuredBotUsernames,
     );
 
-    const filterResult = filterCommentByAuthor(commentAuthor, comment.user.type ?? null, correlationId);
+    const authorType = comment.user.type ?? null;
+    const filterResult = filterCommentByAuthor(commentAuthor, authorType, correlationId);
     if (shouldFilterSystemComment(filterResult.shouldFilter, isSystemUltrafixComment, isSystemCiFollowupComment)) {
         return { status: 'ignored', reason: 'filtered_author' };
     }
@@ -954,11 +955,11 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     if (existingJob) {
         await storeCommentForBatch(comment, commentAuthor, { eventType, prNumber, owner, repo }, { ...config, correlationId } as StoreCommentConfig);
         correlatedLogger.info({ pullRequestNumber: prNumber, repository: repoFullName, commentId: comment.id }, 'A job for this PR is already active or waiting, stored comment for batch processing');
-        return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, comment.user.type ?? null, configuredBotUsernames));
+        return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
     }
 
     await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
-    return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, comment.user.type ?? null, configuredBotUsernames));
+    return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
 }
 
 async function checkExistingJob(prNumber: number, owner: string, repo: string): Promise<boolean> {

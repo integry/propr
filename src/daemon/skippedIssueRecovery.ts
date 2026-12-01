@@ -19,10 +19,12 @@ export async function scanIssueRepository(
     octokit: Parameters<typeof fetchIssuesForRepo>[0],
     repository: string,
     correlationId: string,
-    redis: Redis,
-    readBlocker: () => Promise<AgentIntakeBlocker | null>,
-    skipped?: ReadonlyMap<number, string[]>,
-    onlySkipped = false,
+    { redis, readBlocker, skipped, onlySkipped = false }: {
+        redis: Redis;
+        readBlocker: () => Promise<AgentIntakeBlocker | null>;
+        skipped?: ReadonlyMap<number, string[]>;
+        onlySkipped?: boolean;
+    },
 ): ReturnType<typeof fetchIssuesForRepo> {
     const clear = (numbers: number[]) =>
         clearAgentIntakeIssueSkips(redis, numbers.flatMap(number => skipped?.get(number) ?? []));
@@ -49,7 +51,9 @@ export async function recoverSkippedIssues(redis: Redis): Promise<void> {
     const octokit = await getAuthenticatedOctokit();
     const correlationId = generateCorrelationId();
     for (const repository of repos) {
-        await scanIssueRepository(octokit, repository, correlationId, redis, readBlocker, skipped.get(repository.toLowerCase()), true);
+        await scanIssueRepository(octokit, repository, correlationId, {
+            redis, readBlocker, skipped: skipped.get(repository.toLowerCase()), onlySkipped: true,
+        });
     }
 }
 

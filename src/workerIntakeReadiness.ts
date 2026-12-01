@@ -1,6 +1,8 @@
+import type { Redis } from 'ioredis';
 import {
     AgentRegistry, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
-    loadAgents, loadSettings, loadSyntheticAgents, resolveAgentRuntimeKind, type AgentConfig, type AgentIntakeReadiness,
+    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRuntimeKind,
+    type AgentConfig, type AgentIntakeReadiness,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
 import { probeDockerApi } from './workerDockerReadiness.js';
@@ -86,4 +88,45 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
     });
     return readiness === 'ready' && registry.getOperationalStatus().unifiedAgentImage.status !== 'ready'
         ? 'worker_unavailable' : readiness;
+}
+
+export function startWorkerIntakeReadiness(redis: Redis, workerId: string) {
+    let mainWorkerStarted = false;
+    let readiness: AgentIntakeReadiness = 'worker_unavailable';
+    let expiresAt = 0;
+    let checking: Promise<void> | undefined;
+    let closing = false;
+
+    const refresh = (): void => {
+        if (closing || checking) return;
+        checking = checkWorkerIntakeReadiness(AgentRegistry.getInstance())
+            .catch(error => {
+                logger.warn({ error: (error as Error).message }, 'Could not check worker agent readiness');
+                return 'worker_unavailable' as const;
+            })
+            .then(async checkedReadiness => {
+                if (closing) return;
+                readiness = checkedReadiness === 'ready' && !mainWorkerStarted ? 'worker_unavailable' : checkedReadiness;
+                await publishAgentIntakeReadiness(redis, workerId, readiness);
+                expiresAt = Date.now() + 90_000;
+            })
+            .catch(error => logger.warn({ error: (error as Error).message }, 'Could not publish worker agent readiness'))
+            .finally(() => { checking = undefined; });
+    };
+    refresh();
+    const interval = setInterval(refresh, 30_000);
+
+    return {
+        refresh,
+        markMainWorkerStarted() {
+            mainWorkerStarted = true;
+            refresh();
+        },
+        isReady: () => readiness === 'ready' && Date.now() < expiresAt,
+        close() {
+            closing = true;
+            clearInterval(interval);
+            return publishAgentIntakeReadiness(redis, workerId, null);
+        },
+    };
 }
