@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { Command } from "commander";
 import { ApiClient } from "../api/client.js";
 import { InvalidApiResponseError, INVALID_API_RESPONSE_MESSAGE } from "../api/errors.js";
@@ -81,30 +82,39 @@ function stubClient(): ApiClient {
 
 // 1. events wait --follow --timeout 0
 
-test("events wait --follow --timeout 0 against an immediate stub starts waits at least one second apart", async () => {
+test("events wait --follow --timeout 0 against an immediate stub starts waits at least one second apart", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
   const starts: number[] = [];
   globalThis.fetch = (async () => {
     starts.push(Date.now());
+    // Let the test regain control if the follow loop loses its pause.
+    if (starts.length === 3) process.emit("SIGINT");
     return json({ events: [], cursor: "rec1.c", truncated: false, outcome: "timeout", waitedMs: 0, timeoutSeconds: 0 });
   }) as typeof fetch;
   console.log = () => {};
   console.error = () => {};
-  const stop = setTimeout(() => process.emit("SIGINT"), 2_500);
+  const command = runEventsCommand(
+    { project: "a/b", follow: true, timeout: "0", afterCursor: "rec1.start" },
+    true,
+    { client: stubClient(), configManager: {} as ConfigManager },
+  );
+  let exitCode: number;
   try {
-    const code = await runEventsCommand(
-      { project: "a/b", follow: true, timeout: "0", afterCursor: "rec1.start" },
-      true,
-      { client: stubClient(), configManager: {} as ConfigManager },
-    );
-    assert.equal(code, 130);
+    await setImmediate();
+    assert.deepEqual(starts, [0]);
+
+    t.mock.timers.tick(999);
+    await setImmediate();
+    assert.deepEqual(starts, [0]);
+
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.deepEqual(starts, [0, 1000]);
   } finally {
-    clearTimeout(stop);
+    process.emit("SIGINT");
+    exitCode = await command;
   }
-  // Without the pause this loop sent >1000 requests in this window.
-  assert.ok(starts.length >= 2 && starts.length <= 3, `expected 2-3 waits in 2.5 s, got ${starts.length}`);
-  for (let i = 1; i < starts.length; i++) {
-    assert.ok(starts[i] - starts[i - 1] >= 990, `waits ${i - 1} and ${i} were ${starts[i] - starts[i - 1]} ms apart`);
-  }
+  assert.equal(exitCode, 130);
 });
 
 // 2. task get <unknown>
