@@ -13,6 +13,7 @@ const loadAccessManagementPage = preloadable(() => import('./pages/AccessManagem
 const loadAnalyticsPage = preloadable(() => import('./pages/AnalyticsPage'));
 const loadDashboard = preloadable(() => import('./components/Dashboard'));
 const loadLlmLogsPage = preloadable(() => import('./pages/LlmLogsPage'));
+const loadConnectAgentPage = preloadable(() => import('./pages/ConnectAgentPage'));
 const loadMcpLogsPage = preloadable(() => import('./pages/McpLogsPage'));
 const loadInboxPage = preloadable(() => import('./pages/InboxPage'));
 const loadLoginPage = preloadable(() => import('./pages/LoginPage'));
@@ -32,6 +33,7 @@ export const AccessManagementPage = lazy(loadAccessManagementPage);
 export const AnalyticsPage = lazy(loadAnalyticsPage);
 export const Dashboard = lazy(loadDashboard);
 export const LlmLogsPage = lazy(loadLlmLogsPage);
+export const ConnectAgentPage = lazy(loadConnectAgentPage);
 export const McpLogsPage = lazy(loadMcpLogsPage);
 export const InboxPage = lazy(loadInboxPage);
 export const LoginPage = lazy(loadLoginPage);
@@ -66,6 +68,7 @@ const initialRouteChunks: Array<{
   { matches: pathname => pathname === '/admin/members', load: loadAccessManagementPage },
   { matches: pathname => pathname.startsWith('/summaries/'), load: loadSummaryBrowserPage },
   { matches: pathname => pathname === '/llm-logs', load: loadLlmLogsPage },
+  { matches: pathname => pathname === '/connect-agent', load: loadConnectAgentPage },
   { matches: pathname => pathname === '/mcp-logs', load: loadMcpLogsPage },
   { matches: pathname => pathname === '/analytics', load: loadAnalyticsPage },
 ];

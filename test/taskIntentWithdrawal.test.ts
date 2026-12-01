@@ -94,6 +94,24 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     return { data: tracker };
 } }) } });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'] } });
+await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
+    getBotUsername: () => undefined,
+    getUserWhitelist: () => [],
+    getPrimaryProcessingLabels: () => ['AI', 'build'],
+    loadPrimaryProcessingLabelsFromConfig: async () => {},
+} });
+const { default: withRetry, ...retryHandler } = await import('../packages/core/src/utils/retryHandler.js');
+await mock.module('../packages/core/src/utils/retryHandler.js', {
+    defaultExport: withRetry,
+    namedExports: {
+        ...retryHandler,
+        // Keep the real retry decisions and yield between attempts without waiting seconds on fake GitHub.
+        retryConfigs: {
+            ...retryHandler.retryConfigs,
+            githubApi: { ...retryHandler.retryConfigs.githubApi, baseDelay: 1, jitter: false },
+        },
+    },
+});
 // Completed task history rows returned to sibling-PR lookups.
 const completedTaskRows: Array<{ initial_job_data: string; metadata: string }> = [];
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => {
@@ -782,9 +800,6 @@ test('user-stop cleanup preserves a sibling that starts during retry backoff', a
 });
 
 
-await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
-    getPrimaryProcessingLabels: () => ['AI', 'build'], loadPrimaryProcessingLabelsFromConfig: async () => {},
-} });
 const { fetchIssuesForRepo, processDetectedIssue: admitDetectedIssue } = await import('../packages/core/src/daemon/issueDetection.js');
 const pollingOctokit = {
     paginate: async (_endpoint: string, params: any) => tracker.state === 'open' && tracker.labels.includes(params.labels) ? [{

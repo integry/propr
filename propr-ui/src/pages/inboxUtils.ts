@@ -173,9 +173,9 @@ export function notificationKindLabel(notification: Notification): string {
 }
 
 export function notificationRepository(notification: Notification): string {
-  return notification.target.type === 'system_failure'
-    ? `System · ${notification.target.component}`
-    : notification.target.repository;
+  if (notification.target.type !== 'system_failure') return notification.target.repository;
+  const label = notification.metadata?.componentLabel;
+  return `System · ${typeof label === 'string' && label.trim() ? label : notification.target.component}`;
 }
 
 export interface NotificationFollowupCommand {

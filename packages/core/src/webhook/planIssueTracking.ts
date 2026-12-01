@@ -1,3 +1,4 @@
+import { getBotUsername, getPrimaryProcessingLabels } from '../daemon/configLoader.js';
 import logger from '../utils/logger.js';
 import { stripStatusSlot } from '@propr/shared';
 import {
@@ -59,7 +60,7 @@ export async function handlePlanIssueStatusUpdate(
                 newStatus = PlanIssueStatus.CLOSED;
             }
         } else if (payload.action === 'labeled') {
-            const processingLabels = (process.env.PRIMARY_PROCESSING_LABELS || 'AI').split(',').map(l => l.trim());
+            const processingLabels = getPrimaryProcessingLabels();
             const hasProcessingLabel = labels.some(label => processingLabels.includes(label));
             if (hasProcessingLabel && planIssue.status === PlanIssueStatus.PENDING) {
                 newStatus = PlanIssueStatus.PROCESSING;
@@ -413,7 +414,7 @@ function followUpCommentPullRequest(
     eventType: CommentEventType
 ): number | null {
     if (payload.action !== 'created') return null;
-    const botUsername = process.env.GITHUB_BOT_USERNAME || 'propr-dev[bot]';
+    const botUsername = getBotUsername() || 'propr-dev[bot]';
     if (payload.comment.user?.login === botUsername) return null;
     if (eventType === 'pull_request_review_comment') {
         return (payload as PullRequestReviewCommentEvent).pull_request.number;

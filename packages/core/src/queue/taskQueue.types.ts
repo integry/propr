@@ -2,6 +2,7 @@
 import type { Job } from 'bullmq';
 import type { ConversationStep, TokenUsage } from '../utils/llmMetrics.types.js';
 import type { SubscriptionUsageMetrics } from '../utils/github/formatSubscriptionUsage.js';
+import type { AgentRunComputeUsage } from '../agents/runtime/computeUsage.js';
 import type { CommandMeta, UltrafixCommandMeta } from '../webhook/slashCommandParser.js';
 import type { ReasoningLevel } from '@propr/shared';
 import type { ResolvedRepositoryWorkflow } from '../workflow/repositoryWorkflow.js';
@@ -148,7 +149,7 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     ultrafixMeta?: UltrafixCommandMeta;
     /** Reasoning level override resolved from PR or linked issue level-* labels. */
     reasoningLevel?: ReasoningLevel;
-    /** Internal lease token persisted across BullMQ redelivery of this same job. */
+    /** Internal PR lease token for the most recent execution of this job. */
     prProcessingLockToken?: string;
     /** Times this job has waited in place for another job's PR processing lock; drives the backoff. */
     prLockWaitAttempts?: number;
@@ -158,6 +159,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     containerCollisionTaskId?: string;
     /** Every preceding task whose live container a recovery job must wait for. */
     containerCollisionTaskIds?: string[];
+    /** Consecutive unavailable remote liveness checks that deferred this follow-up. */
+    remoteLivenessUnavailableAttempts?: number;
 }
 
 export interface UnprocessedComment {
@@ -318,6 +321,8 @@ export interface ClaudeResult {
     terminationReason?: 'timeout' | 'max_turns' | 'cost_cap' | 'stalled' | 'degenerate_output' | 'runtime_crash';
     tokenUsage?: TokenUsage;
     usageMetrics?: SubscriptionUsageMetrics | null;
+    /** What the agent's sandbox consumed (wall time, CPU, memory, compute cost). */
+    computeUsage?: AgentRunComputeUsage | null;
 }
 
 export interface JobResult {

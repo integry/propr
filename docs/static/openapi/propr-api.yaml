@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 331
-    documented: 91
-    undocumented: 240
+    total: 350
+    documented: 102
+    undocumented: 248
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -399,6 +399,81 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_runtime
       x-legacy-error: true
+  /api/admin/idle-shutdown:
+    get:
+      operationId: getIdleShutdownSettings
+      summary: Read the idle shutdown setting and what keeps the instance awake
+      description: |-
+        Off by default. The environment (`PROPR_IDLE_SHUTDOWN`, `PROPR_IDLE_SHUTDOWN_AFTER`) wins over the instance setting. See docs/operations/idle-shutdown.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The effective setting and the daemon's latest status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdleShutdownSettings"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+    put:
+      operationId: updateIdleShutdownSettings
+      summary: Turn idle shutdown on or off and set the idle window
+      description: |-
+        The daemon applies the change on its next check (within 30 seconds).
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IdleShutdownSettingsRequest"
+      responses:
+        "200":
+          description: The saved setting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdleShutdownSettings"
+        "400":
+          description: The body is not `{ enabled, after? }` or `after` is not a duration between 1m and 24h.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: The setting is pinned by the environment; code `ENVIRONMENT_MANAGED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
   /api/admin/mcp:
     get:
       operationId: getApiAdminMcp
@@ -693,6 +768,156 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_members
       x-undocumented: true
+      x-legacy-error: true
+  /api/admin/sprites:
+    get:
+      operationId: listInstanceSprites
+      summary: List the Sprites this instance created
+      description: |-
+        Sprites belong to the Sprites organization, not the Fly app, so they outlive a deleted app. Lists Sprites named `propr-<marker>-*` with the instance's Sprites token.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "The instance's Sprites; `configured: false` without a Sprites token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstanceSprites"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "502":
+          description: The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/capacity:
+    put:
+      operationId: updateSpriteCapacity
+      summary: Set the instance Sprite task pool size
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpriteCapacityRequest"
+      responses:
+        "200":
+          description: The saved task pool size and current worker concurrency.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpriteCapacity"
+        "400":
+          description: The pool size must leave one Sprite available for logins.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: No Sprites token is configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The pool size could not be saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/remove:
+    post:
+      operationId: removeInstanceSprites
+      summary: Remove all Sprites of this instance
+      description: |-
+        Run before deleting the deployment. Deletes nothing when the current count differs from the confirmed one, while a Sprite runs an agent, or when that activity cannot be read.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InstanceSpritesRemoveRequest"
+      responses:
+        "200":
+          description: Every Sprite was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstanceSpritesRemoved"
+        "400":
+          description: The body is not `{ count }` with a positive integer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Code `COUNT_CHANGED` (with the current `count`), `SPRITES_BUSY` or `SPRITES_NOT_CONFIGURED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: Some Sprites could not be deleted (`PARTIAL_FAILURE`, with `failed`), or the Sprites API failed (`SPRITES_UNAVAILABLE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
       x-legacy-error: true
   /api/agent-definitions:
     get:
@@ -1125,6 +1350,50 @@ paths:
       x-propr-auth: member
       x-undocumented: true
       x-legacy-error: true
+  /api/agent-runtime-capabilities:
+    get:
+      operationId: getAgentRuntimeCapabilities
+      summary: Get agent execution runtime capabilities
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Runtime capabilities and Fly.io beta notice state for the caller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentExecutionCapabilitySummary"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/agent-runtime-capabilities/dismiss-fly-beta:
+    post:
+      operationId: dismissFlyBetaNotice
+      summary: Dismiss the Fly.io beta notice for the caller
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The dismissal was saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
   /api/agent-runtime/packages:
     get:
       operationId: getApiAgentRuntimePackages
@@ -1399,6 +1668,106 @@ paths:
         - bearerAuth: []
       parameters:
         - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/credentials:
+    get:
+      operationId: getApiAgentsAgentIdCredentials
+      summary: GET /api/agents/{agentId}/credentials
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+    put:
+      operationId: putApiAgentsAgentIdCredentials
+      summary: PUT /api/agents/{agentId}/credentials
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-undocumented: true
+      x-legacy-error: true
+  /api/agents/{agentId}/credentials/{kind}:
+    delete:
+      operationId: deleteApiAgentsAgentIdCredentialsKind
+      summary: DELETE /api/agents/{agentId}/credentials/{kind}
+      description: |-
+        This route is registered but not documented yet.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: kind
           in: path
           required: true
           schema:
@@ -1768,6 +2137,54 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
       x-legacy-error: true
+  /api/auth/device/cancel:
+    post:
+      operationId: postApiAuthDeviceCancel
+      summary: POST /api/auth/device/cancel
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/device/poll:
+    post:
+      operationId: postApiAuthDevicePoll
+      summary: POST /api/auth/device/poll
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/device/start:
+    post:
+      operationId: postApiAuthDeviceStart
+      summary: POST /api/auth/device/start
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
   /api/auth/github:
     get:
       operationId: startGitHubLogin
@@ -1809,6 +2226,54 @@ paths:
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
+      x-legacy-error: true
+  /api/auth/reauth-reason:
+    get:
+      operationId: getApiAuthReauthReason
+      summary: GET /api/auth/reauth-reason
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/reauth-reason/clear:
+    post:
+      operationId: postApiAuthReauthReasonClear
+      summary: POST /api/auth/reauth-reason/clear
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
+      x-legacy-error: true
+  /api/auth/sign-in-method:
+    get:
+      operationId: getApiAuthSignInMethod
+      summary: GET /api/auth/sign-in-method
+      description: This route is registered but not documented yet.
+      tags:
+        - Authentication
+      security: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-undocumented: true
       x-legacy-error: true
   /api/auth/user:
     get:
@@ -3767,7 +4232,7 @@ paths:
             type: string
       requestBody:
         required: true
-        description: JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call.
+        description: JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call. The gateway holds any upstream MCP session; no session id reaches the caller.
         content:
           application/json:
             schema:
@@ -4968,7 +5433,7 @@ paths:
               $ref: "#/components/schemas/JsonObject"
       responses:
         "200":
-          description: Tool names only.
+          description: Tool names and the session mode the upstream chose (stateful, stateless or null). A stateful upstream session is ended after listing.
           content:
             application/json:
               schema:
@@ -5001,7 +5466,7 @@ paths:
               $ref: "#/components/schemas/JsonObject"
       responses:
         "200":
-          description: Server names and reachable booleans only.
+          description: "Per server: name, reachable boolean, status, the session mode the upstream chose (stateful or stateless; null when not reached) and the configured authentication. An unavailable server also has a short reason (an HTTP status, a timeout, `OAuth not connected`, `token refresh failed`), never upstream content or credentials."
           content:
             application/json:
               schema:
@@ -5014,6 +5479,28 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/mcp/setup:
+    get:
+      operationId: getMcpSetup
+      summary: Read MCP connection status and the current user’s connected apps
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Secret-free MCP resource and status, with a preview of the caller’s active direct OAuth grants. ProPR Connect manages its grants separately.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpSetup"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
       x-legacy-error: true
   /api/instance/storage/v1/capabilities:
     get:
@@ -6087,23 +6574,38 @@ paths:
       x-undocumented: true
       x-legacy-error: true
     post:
-      operationId: postApiPlannerDrafts
-      summary: POST /api/planner/drafts
-      description: This route is registered but not documented yet.
+      operationId: createPlannerDraft
+      summary: Create a plan draft
+      description: For imports, supply pasted source text in prompt and/or upload text attachments to the draft before starting generation. Set the target branch and generation model when starting generation.
       tags:
         - Planner
       security:
         - sessionCookie: []
         - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlannerDraftRequest"
       responses:
-        "200":
-          description: Success. The response body is not documented yet.
+        "201":
+          description: The draft was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedPlannerDraft"
+        "400":
+          description: The draft input was invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/repositories:
     get:
@@ -9535,6 +10037,25 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
       x-legacy-error: true
+  /config.js:
+    get:
+      operationId: getServedUiConfig
+      summary: Get the runtime config script of the API-served UI
+      description: Registered only when the API serves the built dashboard UI (`PROPR_SERVE_UI=1` or `PROPR_UI_DIST_DIR`, always on in all-in-one mode). Generated at startup, never cached; sets the browser-visible API base URL. See the Slim Control Plane section of the configuration reference.
+      tags:
+        - System
+      security: []
+      responses:
+        "200":
+          description: A script assigning `window.__PROPR_CONFIG__`.
+          content:
+            application/javascript:
+              schema:
+                type: string
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
   /health:
     get:
       operationId: getHealth
@@ -9743,6 +10264,25 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: public
       x-legacy-error: true
+  /wake:
+    post:
+      operationId: wakeInstance
+      summary: Wake ping for an instance that stops when idle
+      description: "Public and side-effect free: reaching the process is the point (on Fly the request starts the Machine). Records `connect_ping` as the wake source."
+      tags:
+        - System
+      security: []
+      responses:
+        "202":
+          description: The instance is running.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdleWakeAccepted"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
   /webhook:
     post:
       operationId: receiveGitHubWebhook
@@ -9791,6 +10331,134 @@ paths:
       x-legacy-error: true
 components:
   schemas:
+    AgentExecutionCapabilitySummary:
+      type: object
+      properties:
+        defaultRuntime:
+          type: string
+        activeRuntimes:
+          type: array
+          items:
+            type: string
+        runtimes:
+          type: array
+          items:
+            type: object
+            properties:
+              runtime:
+                type: string
+              bindMounts:
+                type: boolean
+              goals:
+                type: boolean
+              playgroundWithoutRepository:
+                type: boolean
+              restrictedNetwork:
+                type: string
+                enum:
+                  - proxy
+                  - dns-allowlist
+                  - supported
+                  - refused
+              runtimePackages:
+                type: boolean
+              mcpPrivateNetwork:
+                type: boolean
+              mcpReachableUrl:
+                type: boolean
+              mcpReverseForward:
+                type: boolean
+              mcpUnavailable:
+                description: Configuration guidance when agent runs cannot reach ProPR MCP.
+                type: string
+              reattach:
+                type: boolean
+              workspaceTransports:
+                type: array
+                items:
+                  type: string
+                  enum:
+                    - bind
+                    - clone
+                    - none
+              extensions:
+                type: object
+                properties:
+                  skills:
+                    type: boolean
+                  remoteMcp:
+                    type: boolean
+                  packageMcp:
+                    type: boolean
+                  catalogMcp:
+                    type: boolean
+                required:
+                  - skills
+                  - remoteMcp
+                  - packageMcp
+                  - catalogMcp
+                additionalProperties: false
+              agentTypes:
+                type: array
+                items:
+                  type: string
+              cliVersion:
+                type: string
+                enum:
+                  - selectable
+                  - pinned
+                  - image
+            required:
+              - runtime
+              - bindMounts
+              - goals
+              - playgroundWithoutRepository
+              - restrictedNetwork
+              - runtimePackages
+              - mcpPrivateNetwork
+              - mcpReachableUrl
+              - mcpReverseForward
+              - reattach
+              - workspaceTransports
+              - extensions
+              - agentTypes
+              - cliVersion
+            additionalProperties: false
+        agents:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              alias:
+                type: string
+              runtime:
+                type: string
+              typeSupported:
+                type: boolean
+              cliVersionRefusal:
+                type: string
+              pinnedCliVersion:
+                type: string
+            required:
+              - id
+              - alias
+              - runtime
+            additionalProperties: false
+        flyBeta:
+          type: boolean
+        flyBetaDismissed:
+          type: boolean
+      required:
+        - defaultRuntime
+        - activeRuntimes
+        - runtimes
+        - agents
+        - flyBeta
+        - flyBetaDismissed
+      additionalProperties: false
+      description: Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller.
     AgentRunAdmissionAgent:
       type: object
       properties:
@@ -9983,6 +10651,35 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AgentRunAdmissionAgent"
+        spritePool:
+          type: object
+          properties:
+            cap:
+              type: integer
+              minimum: 0
+            inUse:
+              type: integer
+              minimum: 0
+            idle:
+              type: integer
+              minimum: 0
+            provisioning:
+              type: integer
+              minimum: 0
+            orphansDeleted:
+              type: integer
+              minimum: 0
+            awaitingCleanup:
+              type: integer
+              minimum: 0
+          required:
+            - cap
+            - inUse
+            - idle
+            - provisioning
+            - orphansDeleted
+            - awaitingCleanup
+          additionalProperties: false
         queueWorkers:
           type: object
           properties:
@@ -10045,6 +10742,13 @@ components:
             - label
             - repositories
           additionalProperties: false
+        runtime:
+          anyOf:
+            - $ref: "#/components/schemas/AgentRunAdmissionRuntime"
+            - type: "null"
+          description: Null when the runtime selection could not be resolved; see `runtimeUnavailable`.
+        runtimeUnavailable:
+          type: string
         subscriptionUsage:
           type: string
           description: Subscription usage is reported elsewhere; this says where.
@@ -10054,9 +10758,125 @@ components:
         - agents
         - queueWorkers
         - repositoryWorkflowSlots
+        - runtime
         - subscriptionUsage
       additionalProperties: false
       description: What physical agent-run admission enforces, globally and per agent, with the other limits a scheduler must respect.
+    AgentRunAdmissionRuntime:
+      type: object
+      properties:
+        runtime:
+          type: string
+          description: Default agent runtime (an agent's own `runtime` setting can select another, checked the same way at launch).
+        selectedBy:
+          type: string
+          enum:
+            - PROPR_AGENT_RUNTIME
+            - default
+        registered:
+          type: array
+          items:
+            type: string
+          description: Runtimes this process can launch.
+        capabilities:
+          type: object
+          properties:
+            bindMounts:
+              type: boolean
+            restrictedNetwork:
+              type: boolean
+              description: Outbound traffic can be confined to the run's host/port allowlist.
+            mcpPrivateNetwork:
+              type: boolean
+              description: Runs can join the private network that reaches ProPR MCP.
+            mcpReachableUrl:
+              type: boolean
+              description: Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking).
+            reattach:
+              type: boolean
+          required:
+            - bindMounts
+            - restrictedNetwork
+            - mcpPrivateNetwork
+            - mcpReachableUrl
+            - reattach
+          additionalProperties: false
+        network:
+          type: object
+          properties:
+            instanceMode:
+              anyOf:
+                - type: string
+                  enum:
+                    - open
+                    - restricted
+                - type: "null"
+              description: Instance network mode; null when the policy could not be read (runs then fail closed).
+            enforced:
+              type:
+                - boolean
+                - "null"
+            restrictedRuns:
+              type: string
+              enum:
+                - enforced
+                - refused
+              description: "enforced: restricted runs are confined; refused: admission refuses them before launch instead of running them open."
+            enforcement:
+              anyOf:
+                - type: object
+                  properties:
+                    method:
+                      type: string
+                    description:
+                      type: string
+                  required:
+                    - method
+                    - description
+                  additionalProperties: false
+                - type: "null"
+              description: How the runtime confines restricted runs.
+            refusal:
+              description: The error a restricted run gets on this runtime.
+              type: string
+            refusingRuns:
+              type: boolean
+              description: "The instance mode is restricted and enforced, and this runtime cannot enforce it: runs are being refused now. False for a restricted default that is not enforced: only runs whose effective policy remains restricted are refused."
+            unavailable:
+              type: string
+          required:
+            - instanceMode
+            - enforced
+            - restrictedRuns
+            - enforcement
+            - refusingRuns
+          additionalProperties: false
+        mcp:
+          type: object
+          properties:
+            transport:
+              type: string
+              enum:
+                - private-network
+                - reachable-url
+                - ssh-reverse-forward
+                - unavailable
+              description: How runs granted ProPR MCP reach it on this runtime.
+            reason:
+              type: string
+          required:
+            - transport
+            - reason
+          additionalProperties: false
+      required:
+        - runtime
+        - selectedBy
+        - registered
+        - capabilities
+        - network
+        - mcp
+      additionalProperties: false
+      description: What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks.
     AgentRunAdmissionStateCounts:
       type: object
       properties:
@@ -10450,6 +11270,58 @@ components:
         - cost_usd
       additionalProperties: false
       description: One group of recorded executions.
+    CreatePlannerDraftRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+          description: Target repository in owner/repo format.
+        prompt:
+          description: Request for generation or pasted source text for an import. Omit for an attachment-only import.
+          type: string
+        mode:
+          description: Defaults to generate. Import converts the source without reading repository code.
+          type: string
+          enum:
+            - generate
+            - import
+        todoIds:
+          description: To-do IDs to link to the draft.
+          type: array
+          items:
+            type: string
+      required:
+        - repository
+      additionalProperties: false
+    CreatedPlannerDraft:
+      type: object
+      properties:
+        draft_id:
+          type: string
+        repository:
+          type: string
+        initial_prompt:
+          type:
+            - string
+            - "null"
+        name:
+          type: string
+        status:
+          type: string
+          const: draft
+        context_config:
+          description: Serialized draft configuration, including mode when specified.
+          type:
+            - string
+            - "null"
+      required:
+        - draft_id
+        - repository
+        - initial_prompt
+        - name
+        - status
+        - context_config
+      additionalProperties: {}
     DemoModeStatus:
       type: object
       properties:
@@ -11869,6 +12741,229 @@ components:
         - status
       additionalProperties: false
       description: Liveness probe result.
+    IdleShutdownSettings:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: Effective switch. Off unless an operator turns it on.
+        afterMs:
+          type: integer
+        after:
+          type: string
+          description: The window in `.env` form, for example `15m`.
+        source:
+          type: string
+          enum:
+            - environment
+            - settings
+            - default
+        environmentManaged:
+          type: boolean
+          description: "`PROPR_IDLE_SHUTDOWN` or `PROPR_IDLE_SHUTDOWN_AFTER` is set, so the setting cannot be changed here."
+        environment:
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties:
+            type:
+              - string
+              - "null"
+        warnings:
+          type: array
+          items:
+            type: string
+        status:
+          anyOf:
+            - $ref: "#/components/schemas/IdleShutdownStatus"
+            - type: "null"
+          description: Null until the daemon has published a status.
+      required:
+        - enabled
+        - afterMs
+        - after
+        - source
+        - environmentManaged
+        - environment
+        - warnings
+        - status
+      additionalProperties: false
+      description: Idle shutdown setting and live status.
+    IdleShutdownSettingsRequest:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        after:
+          description: Duration between `1m` and `24h`, for example `15m` or `1h30m`. Keeps the saved value when omitted.
+          type: string
+      required:
+        - enabled
+      additionalProperties: false
+      description: Change the idle shutdown instance setting.
+    IdleShutdownStatus:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        afterMs:
+          type: integer
+        source:
+          type: string
+          enum:
+            - environment
+            - settings
+            - default
+        idle:
+          type: boolean
+          description: Whether every signal is quiet and nothing is due within the window.
+        idleSince:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        shutdownAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the instance stops if nothing changes; null while not idle or when disabled.
+        blockers:
+          type: array
+          items:
+            type: object
+            properties:
+              signal:
+                type: string
+                enum:
+                  - queue_jobs
+                  - agent_runs
+                  - ui_sessions
+                  - mcp_requests
+                  - http_requests
+                  - followup_handoffs
+                  - connect_deliveries
+                  - goals
+                  - ultrafix_loops
+                  - scheduled_work
+                  - separate_processes
+                  - unavailable
+              detail:
+                type: string
+            required:
+              - signal
+              - detail
+            additionalProperties: false
+          description: What keeps the instance awake right now.
+        nextDueAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: "Next due time of scheduled work: the wake hint published before an idle exit."
+        checkedAt:
+          type: string
+          format: date-time
+        lastShutdown:
+          anyOf:
+            - type: object
+              properties:
+                shutdownAt:
+                  type: string
+                  format: date-time
+                reason:
+                  type: string
+                idleForMs:
+                  type: number
+                nextDueAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+              required:
+                - shutdownAt
+                - reason
+                - idleForMs
+                - nextDueAt
+              additionalProperties: false
+            - type: "null"
+        lastWake:
+          anyOf:
+            - type: object
+              properties:
+                webhookRecovery:
+                  type: object
+                  properties:
+                    scanned:
+                      type: integer
+                    failed:
+                      type: integer
+                    redelivered:
+                      type: integer
+                    skipped:
+                      type: integer
+                    error:
+                      type: string
+                  required:
+                    - scanned
+                    - failed
+                    - redelivered
+                    - skipped
+                  additionalProperties: false
+                wokeAt:
+                  type: string
+                  format: date-time
+                source:
+                  type: string
+                  enum:
+                    - http
+                    - connect_ping
+                    - schedule
+                    - unknown
+                coldStartMs:
+                  type: number
+                  description: Process start to daemon ready.
+                sleptMs:
+                  type:
+                    - number
+                    - "null"
+                shutdownAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+              required:
+                - wokeAt
+                - source
+                - coldStartMs
+                - sleptMs
+                - shutdownAt
+              additionalProperties: false
+            - type: "null"
+      required:
+        - enabled
+        - afterMs
+        - source
+        - idle
+        - idleSince
+        - shutdownAt
+        - blockers
+        - nextDueAt
+        - checkedAt
+        - lastShutdown
+        - lastWake
+      additionalProperties: {}
+      description: The daemon's idle detector status, refreshed every 30 seconds.
+    IdleWakeAccepted:
+      type: object
+      properties:
+        status:
+          type: string
+          const: awake
+      required:
+        - status
+      additionalProperties: false
+      description: The instance is running.
     InstanceDatabaseExport:
       type: object
       properties:
@@ -12012,6 +13107,80 @@ components:
         - lastUseAt
         - repositories
       additionalProperties: false
+    InstanceSprites:
+      type: object
+      properties:
+        configured:
+          type: boolean
+          description: A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.
+        prefix:
+          description: Name prefix of this instance's Sprites; null until the agent pool has a marker.
+          type:
+            - string
+            - "null"
+        count:
+          type: integer
+        busy:
+          type: integer
+          description: Pool Sprites running an agent or being provisioned; these block removal.
+        capacity:
+          $ref: "#/components/schemas/SpriteCapacity"
+        sprites:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+                description: Starts with the instance prefix `propr-<marker>-`.
+              status:
+                type:
+                  - string
+                  - "null"
+              createdAt:
+                anyOf:
+                  - type: string
+                    format: date-time
+                  - type: "null"
+            required:
+              - name
+              - status
+              - createdAt
+            additionalProperties: false
+      required:
+        - configured
+        - prefix
+        - count
+        - busy
+        - sprites
+      additionalProperties: false
+      description: The Sprites this instance created, from the Sprites organization of its token.
+    InstanceSpritesRemoveRequest:
+      type: object
+      properties:
+        count:
+          type: integer
+          minimum: 1
+          description: The number of Sprites the administrator confirmed.
+      required:
+        - count
+      additionalProperties: false
+      description: Remove every Sprite of this instance.
+    InstanceSpritesRemoved:
+      type: object
+      properties:
+        deleted:
+          type: integer
+        failed:
+          type: array
+          items:
+            type: string
+          description: Names that could not be deleted.
+      required:
+        - deleted
+        - failed
+      additionalProperties: {}
+      description: Result of removing this instance's Sprites.
     InstanceStorageCapabilities:
       type: object
       properties:
@@ -12452,6 +13621,55 @@ components:
         - error
       additionalProperties: {}
       description: "The ad-hoc error shape most existing routes return. Operations that use it carry `x-legacy-error: true`."
+    McpSetup:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        resource:
+          type: string
+          format: uri
+        reachability:
+          type: string
+          enum:
+            - public
+            - local-only
+            - connect-pending
+        managedByConnect:
+          type: boolean
+        connectedAppsUrl:
+          anyOf:
+            - type: string
+              format: uri
+            - type: "null"
+        moreApps:
+          type: boolean
+        apps:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              lastUsedAt:
+                anyOf:
+                  - type: string
+                    format: date-time
+                  - type: "null"
+            required:
+              - id
+              - name
+            additionalProperties: false
+      required:
+        - enabled
+        - reachability
+        - managedByConnect
+        - connectedAppsUrl
+        - moreApps
+        - apps
+      additionalProperties: false
     NotificationUnreadCount:
       type: object
       properties:
@@ -12758,6 +13976,34 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    SpriteCapacity:
+      type: object
+      properties:
+        poolSize:
+          type: integer
+          exclusiveMinimum: 0
+        maxPoolSize:
+          type: integer
+          exclusiveMinimum: 0
+        workerConcurrency:
+          type: integer
+          exclusiveMinimum: 0
+      required:
+        - poolSize
+        - maxPoolSize
+        - workerConcurrency
+      additionalProperties: false
+      description: Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login.
+    SpriteCapacityRequest:
+      type: object
+      properties:
+        poolSize:
+          type: integer
+          exclusiveMinimum: 0
+      required:
+        - poolSize
+      additionalProperties: false
+      description: New maximum number of task Sprites.
     TaskAssignees:
       type: object
       properties:
@@ -13282,6 +14528,27 @@ components:
             required:
               - name
             additionalProperties: false
+        runtimeHints:
+          type: object
+          properties:
+            runtime:
+              type: string
+            restrictedNetwork:
+              type: string
+              enum:
+                - refused
+                - dns-allowlist
+            droppedExtensions:
+              type: array
+              items:
+                type: string
+            droppedCatalogStdio:
+              type: array
+              items:
+                type: string
+          required:
+            - runtime
+          additionalProperties: false
         unsupported:
           description: Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent.
           type: object

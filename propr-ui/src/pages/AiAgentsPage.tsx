@@ -1,3 +1,4 @@
+import { ActiveRuntimeNotes, FlyBetaNotice } from '../components/AgentExecutionRuntime';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageSquare, Settings } from 'lucide-react';
 import type { SyntheticAgentConfig } from '@propr/shared';
@@ -248,6 +249,8 @@ const AiAgentsPage: React.FC = () => {
 
   const renderConfiguration = (layout: ConfigurationLayout) => (
     <>
+      <FlyBetaNotice />
+      <ActiveRuntimeNotes feature="mcp" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2" />
       <div className="mb-4 flex rounded-md bg-slate-100 p-1 text-xs font-medium">
         <button type="button" onClick={() => setConfigView('direct')} className={`flex-1 rounded px-2 py-1.5 ${configView === 'direct' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'}`}>Direct agents</button>
         <button type="button" onClick={() => setConfigView('synthetic')} className={`flex-1 rounded px-2 py-1.5 ${configView === 'synthetic' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'}`}>Synthetic Pools</button>

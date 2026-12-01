@@ -6,7 +6,7 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DEFAULT_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, type AcceptanceCriterion } from '@propr/shared';
+import { DEFAULT_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
@@ -208,6 +208,7 @@ Before writing the response, silently perform a PR-scoped validation pass:
 Do not print this validation pass or turn it into a generic checklist. Report only verified results in the four required sections.
 
 ## Overall Evaluation
+${REPOSITORY_RELATIVE_SUMMARY_PATHS}
 Provide a concise summary of the PR's purpose, approach, and overall quality. State whether the PR is ready to merge, needs minor changes, or needs significant rework. Explicitly acknowledge verified strengths in the changed implementation using one to three observations in this shape:
 
 ✅ **Short title** — Specific evidence of what the PR implements correctly or especially well.

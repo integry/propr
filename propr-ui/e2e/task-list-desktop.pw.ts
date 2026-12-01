@@ -321,13 +321,14 @@ test('1920px opens a task beside the list and steps through rows from the keyboa
   // Stepping starts from the row the open run belongs to.
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
 
+  // The URL can update before React applies the selection used by the next keypress.
   await page.keyboard.press('j');
-  await expect(page).toHaveURL(/task=pr-2661-run-0/);
+  await expect(selectedCard.locator('a[href="/tasks/pr-2661-run-0"]')).toBeVisible();
   await page.keyboard.press('ArrowDown');
-  await expect(page).toHaveURL(/task=pr-2663-run-0/);
+  await expect(selectedCard.locator('a[href="/tasks/pr-2663-run-0"]')).toBeVisible();
   await page.keyboard.press('k');
-  await expect(page).toHaveURL(/task=pr-2661-run-0/);
-  await expect(page).toHaveURL(/repository=integry%2Fpropr/);
+  await expect(selectedCard.locator('a[href="/tasks/pr-2661-run-0"]')).toBeVisible();
+  await expect(page).toHaveURL(/\/tasks\?repository=integry%2Fpropr&task=pr-2661-run-0$/);
 
   // Typing in the search box is typing, not triage.
   const search = page.getByPlaceholder('Search tasks...');

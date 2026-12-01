@@ -6,7 +6,9 @@ import {
     inspectTaskContainerLivenessForTask,
     issueQueue,
     TaskStates,
+    type AgentRunLiveness,
     type CommentJobData,
+    type ProviderAgentRuntime,
     type TaskContainerInspection,
     type TaskStateData,
     type UnprocessedComment,
@@ -17,7 +19,30 @@ import { restorePendingComments } from './prPendingComments.js';
 export interface PRCommentContainerCollision {
     taskId: string;
     inspection: TaskContainerInspection;
-    source: 'exact-label' | 'legacy-name';
+    source: 'exact-label' | 'legacy-name' | 'runtime';
+    runtime?: string;
+}
+
+async function inspectRemoteTaskCollision(
+    runtime: ProviderAgentRuntime,
+    taskIds: string[],
+): Promise<PRCommentContainerCollision | null> {
+    if (!runtime.inspectTaskLiveness) return null;
+    let unavailable: PRCommentContainerCollision | null = null;
+    for (const taskId of taskIds) {
+        let liveness: AgentRunLiveness;
+        try {
+            liveness = await runtime.inspectTaskLiveness(taskId);
+        } catch {
+            liveness = 'unavailable';
+        }
+        if (liveness === 'running' || liveness === 'unavailable') {
+            const collision = { taskId, inspection: { liveness, container: null }, source: 'runtime', runtime: runtime.kind } as const;
+            if (liveness === 'running') return collision;
+            unavailable ??= collision;
+        }
+    }
+    return unavailable;
 }
 
 /** Only collision-owned cancellation may create a replacement automatically. */
@@ -32,11 +57,22 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
     return state.lastError?.message.includes('agent_container_already_running') === true;
 }
 
-/** Fail-closed collision check for the current task and any recovery ancestor. */
+/** Check the selected runtime for collisions with the current task and any recovery ancestor. */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
+    getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
 ): Promise<PRCommentContainerCollision | null> {
-    for (const taskId of [...new Set(taskIds)]) {
+    const uniqueTaskIds = [...new Set(taskIds)];
+    const firstTaskId = uniqueTaskIds[0];
+    if (!firstTaskId) return null;
+    let runtime: ProviderAgentRuntime;
+    try {
+        runtime = await getRuntime();
+    } catch {
+        return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+    }
+    if (runtime.kind !== 'docker') return inspectRemoteTaskCollision(runtime, uniqueTaskIds);
+    for (const taskId of uniqueTaskIds) {
         const inspection = await inspectTaskContainerLivenessForTask(taskId);
         if (inspection.liveness === 'running' || inspection.liveness === 'unavailable') {
             return { taskId, inspection, source: 'exact-label' };
@@ -68,6 +104,7 @@ interface ScheduleRecoveryParams {
     correlatedLogger: Logger;
     containerCollisionTaskId?: string;
     containerCollisionTaskIds?: string[];
+    remoteLivenessUnavailableAttempts?: number;
 }
 
 async function recordRecoveryLink(
@@ -119,6 +156,9 @@ export async function schedulePRCommentRecovery(
     delete recoveryData.prProcessingLockToken;
     delete recoveryData.prLockWaitAttempts;
     delete recoveryData.predecessorWaitAttempts;
+    const remoteLivenessUnavailableAttempts = params.remoteLivenessUnavailableAttempts ?? job.data.remoteLivenessUnavailableAttempts;
+    if (remoteLivenessUnavailableAttempts) recoveryData.remoteLivenessUnavailableAttempts = remoteLivenessUnavailableAttempts;
+    else delete recoveryData.remoteLivenessUnavailableAttempts;
     const recoveryJob = await issueQueue.add(job.name, {
         ...recoveryData,
         ...(params.containerCollisionTaskId
@@ -141,7 +181,6 @@ interface PreExecutionRecoveryParams {
     redisClient: Redis;
     pickedUpComments: UnprocessedComment[];
     correlatedLogger: Logger;
-    releaseLock: () => Promise<unknown>;
 }
 
 export interface PreExecutionRecoveryDecision {
@@ -149,13 +188,9 @@ export interface PreExecutionRecoveryDecision {
     result?: { status: string; reason: string; replacementTaskId?: string };
 }
 
-type CancellationRecoveryParams = Omit<PreExecutionRecoveryParams, 'releaseLock'> & {
-    releaseLock?: () => Promise<unknown>;
-};
-
 /** Preserve a latest explicit user cancellation before any replacement is queued. */
 export async function evaluatePRCommentCancellation(
-    params: CancellationRecoveryParams,
+    params: PreExecutionRecoveryParams,
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, stateManager, redisClient, pickedUpComments, correlatedLogger } = params;
     const preexistingState = await stateManager.getTaskState(taskId);
@@ -164,16 +199,12 @@ export async function evaluatePRCommentCancellation(
         return { preexistingState };
     }
 
-    try {
-        await restorePendingComments(pickedUpComments, {
-            repoOwner: job.data.repoOwner,
-            repoName: job.data.repoName,
-            pullRequestNumber: job.data.pullRequestNumber,
-            redisClient,
-        });
-    } finally {
-        await params.releaseLock?.();
-    }
+    await restorePendingComments(pickedUpComments, {
+        repoOwner: job.data.repoOwner,
+        repoName: job.data.repoName,
+        pullRequestNumber: job.data.pullRequestNumber,
+        redisClient,
+    });
     correlatedLogger.info({ taskId }, 'Task was already cancelled; preserving terminal state and not starting a recovery agent');
     return { preexistingState, result: { status: 'cancelled', reason: 'task_already_cancelled' } };
 }
@@ -235,7 +266,7 @@ export async function delayPRCommentJobInPlace(
  * leaving a cancelled task behind every retry.
  */
 export async function handlePRCommentLockContention(
-    params: CancellationRecoveryParams,
+    params: PreExecutionRecoveryParams,
 ): Promise<{ status: string; reason: string; replacementTaskId?: string }> {
     const cancellationDecision = await evaluatePRCommentCancellation(params);
     if (cancellationDecision.result) return cancellationDecision.result;
@@ -252,27 +283,11 @@ export async function handlePRCommentLockContention(
     return { status: 'rescheduled', reason: 'pr_locked_by_other_job', replacementTaskId };
 }
 
-async function scheduleRecoveryAndRelease(
-    params: PreExecutionRecoveryParams,
-    options: {
-        delay: number;
-        reason: string;
-        containerCollisionTaskId?: string;
-        containerCollisionTaskIds?: string[];
-        preserveLock?: boolean;
-    },
-): Promise<string | undefined> {
-    const { preserveLock, ...recoveryOptions } = options;
-    try {
-        return await schedulePRCommentRecovery({ ...params, ...recoveryOptions });
-    } finally {
-        if (!preserveLock) await params.releaseLock();
-    }
-}
+const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
-    params: PreExecutionRecoveryParams,
+    params: PreExecutionRecoveryParams & { getRuntime?: () => Promise<ProviderAgentRuntime> },
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, correlatedLogger } = params;
     const cancellationDecision = await evaluatePRCommentCancellation(params);
@@ -284,28 +299,53 @@ export async function evaluatePRCommentPreExecutionRecovery(
         ...(job.data.containerCollisionTaskIds ?? []),
         ...(job.data.containerCollisionTaskId ? [job.data.containerCollisionTaskId] : []),
     ])];
-    const collision = await inspectPRCommentContainerCollision([taskId, ...collisionAncestorTaskIds]);
-    if (collision) {
+    const collision = await inspectPRCommentContainerCollision([taskId, ...collisionAncestorTaskIds], params.getRuntime);
+    const remoteLivenessUnavailable = collision?.runtime !== undefined && collision.inspection.liveness === 'unavailable';
+    const previousUnavailableAttempts = job.data.remoteLivenessUnavailableAttempts ?? 0;
+    if (collision && remoteLivenessUnavailable && previousUnavailableAttempts >= MAX_REMOTE_LIVENESS_DEFERRALS) {
+        correlatedLogger.warn({
+            taskId,
+            collisionTaskId: collision.taskId,
+            runtime: collision.runtime,
+            remoteLivenessUnavailableAttempts: previousUnavailableAttempts,
+        }, 'Remote agent liveness is still unavailable after three deferrals. Continuing follow-up recovery.');
+    } else if (collision) {
+        const remoteLivenessUnavailableAttempts = remoteLivenessUnavailable ? previousUnavailableAttempts + 1 : 0;
         correlatedLogger.warn({
             taskId,
             collisionTaskId: collision.taskId,
             liveness: collision.inspection.liveness,
             inspectionSource: collision.source,
+            runtime: collision.runtime,
+            remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? remoteLivenessUnavailableAttempts : undefined,
             containerId: collision.inspection.container?.id,
             containerName: collision.inspection.container?.name,
         }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
-        const replacementTaskId = await scheduleRecoveryAndRelease(params, {
+        const replacementTaskId = await schedulePRCommentRecovery({
+            ...params,
             delay: 60000,
             reason: 'agent_container_already_running',
             containerCollisionTaskId: job.data.containerCollisionTaskId ?? collision.taskId,
             containerCollisionTaskIds: [...new Set([...collisionAncestorTaskIds, collision.taskId])],
-            preserveLock: collision.taskId === taskId,
+            remoteLivenessUnavailableAttempts,
         });
         return { preexistingState, result: { status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId } };
     }
 
+    if (!collision && previousUnavailableAttempts > 0) {
+        const updatedData = { ...job.data };
+        delete updatedData.remoteLivenessUnavailableAttempts;
+        try {
+            await job.updateData(updatedData);
+        } catch (error) {
+            await restorePendingComments(params.pickedUpComments, { ...job.data, redisClient: params.redisClient });
+            throw error;
+        }
+    }
+
     if (collisionCancellation) {
-        const replacementTaskId = await scheduleRecoveryAndRelease(params, {
+        const replacementTaskId = await schedulePRCommentRecovery({
+            ...params,
             delay: 3000,
             reason: 'cancelled_collision_attempt_recovery',
         });

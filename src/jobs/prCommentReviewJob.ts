@@ -1,7 +1,7 @@
-import { formatTaskTerminalReason } from '@propr/shared';
+import { formatGitHubActor, formatTaskTerminalReason } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
-import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
+import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
 import { prepareRepositoryWorkflow } from './repositoryWorkflow.js';
 import { runWithNetworkPolicy } from './networkEgress.js';
 import { applyWorkflowCostCap } from './runCostCap.js';
@@ -11,7 +11,7 @@ import { resolvePrReasoningLevelOverride, updateTaskTitleForPR } from './prComme
 import { buildCombinedComment, fetchOriginalContributionDiscussion } from './prCommentJobUtils.js';
 import { fetchReviewContext, type PRData } from './reviewContextHelpers.js';
 import { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
-import { resolvePullRequestGitTarget } from './prGitTarget.js';
+import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
@@ -206,7 +206,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     llm = resolvedLlm;
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(state.octokit, prData!, context);
     const { combinedCommentBody, commentAuthors } = buildCombinedComment(state.unprocessedComments);
-    state.authorsText = commentAuthors.map(a => `@${a}`).join(', ');
+    state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
     const taskUrl = taskPageUrl(taskId);
 
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {
@@ -299,7 +299,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
     // Completion evidence counts only from the identity that posted it, as for review record numbers.
-    const { requests: followupRequests, unverified: unverifiedFollowups } = collectFollowupRequestEvidence(allComments, startingWorkComment.data.user?.login ?? process.env.GITHUB_BOT_USERNAME);
+    const { requests: followupRequests, unverified: unverifiedFollowups } = collectFollowupRequestEvidence(allComments, startingWorkComment.data.user?.login ?? getBotUsername());
     if (followupRequests.length > 0) {
         correlatedLogger.info({ pullRequestNumber, commentIds: followupRequests.map(request => request.commentId) }, 'Including authorized follow-up requests in the review objective');
     }
@@ -344,6 +344,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         const reviewCtx: RunReviewsContext = {
             registry, octokit, pullRequestNumber, repoOwner, repoName,
             taskId, taskUrl, combinedCommentBody, reviewedHead: prData!.data.head.sha,
+            reviewedRepository: pullRequestHeadRepository(prData!.data.head.repo),
             // Prior review prose must never become an expanded Ultrafix objective.
             commentHistory: (job.data.ultrafixMeta ? '' : commentHistory) + originalDiscussion,
             originalTaskSpec,

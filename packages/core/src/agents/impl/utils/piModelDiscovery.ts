@@ -1,45 +1,80 @@
-import fs from 'fs';
 import { buildDynamicLlmLabel, formatPiTokenCount, parsePiListModelsOutput, piDiscoveredModelId, registerDiscoveredModelInfo, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
+import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
 import type { AgentConfig } from '../../types.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
-import { forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SOURCE_DIR, type PiDockerInvocation } from './piDockerArgsBuilder.js';
-import { createContainerExecutionId } from './containerExecutionId.js';
-import { runDockerForPiAuthCheck, type PiAuthCheckRunner } from './piAuthCheck.js';
+import { buildPiProbeRunSpec, forwardablePiEnvVars, PI_NO_WRITE_BACK_ENV, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
+import { getConfiguredPiEnvKeys, resolvePiConfigPath, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
 
-/** Tells pi-entrypoint.sh to skip the post-run OAuth write-back. */
-export const PI_NO_WRITE_BACK_ENV = 'PROPR_PI_NO_WRITE_BACK';
+export { PI_NO_WRITE_BACK_ENV } from './piDockerArgsBuilder.js';
 
-/**
- * `docker run` arguments for `pi --list-models`, scoped to the agent's own
- * credentials. Pi lists models for providers with configured credentials from
- * its bundled catalog (`PI_OFFLINE=1`, the entrypoint default), so the run
- * needs no network. The host Pi dir is mounted read-only and the entrypoint's
- * write-back is switched off: Pi runs as node on a disposable copy, and
- * nothing it does there (a token refresh included) reaches the host.
- */
-export function buildPiModelDiscoveryDockerArgs(params: { config: AgentConfig; configPath?: string; taskId?: string }): PiDockerInvocation {
-    const { config, configPath } = params;
-    const secretEnv = forwardablePiEnvVars(config.envVars);
-    const configMountArgs = configPath && fs.existsSync(configPath) ? ['-v', `${configPath}:${PI_CONTAINER_SOURCE_DIR}:ro`] : [];
-    const containerName = `${(config.alias || 'pi').replace(/[^a-zA-Z0-9_.-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 64) || 'pi'}-list-models-${createContainerExecutionId(params.taskId)}`;
-    return {
-        args: [
-            // Root only long enough for the entrypoint to import the read-only
-            // credentials; Pi itself runs as node (su-exec in pi-entrypoint.sh).
-            'run', '--pull=never', '--rm', '-i', '--name', containerName.slice(0, 128), '--security-opt', 'no-new-privileges', '--network', 'none', '--user', '0:0',
-            ...configMountArgs,
-            '-e', 'PROPR_AGENT_TYPE=pi',
-            '-e', `PROPR_PI_SOURCE_DIR=${PI_CONTAINER_SOURCE_DIR}`,
-            '-e', `PROPR_PI_RUNTIME_HOME=${PI_CONTAINER_RUNTIME_HOME}`,
-            '-e', `${PI_NO_WRITE_BACK_ENV}=1`,
-            '-e', 'PI_OFFLINE=1',
-            ...Object.keys(secretEnv).flatMap(name => ['-e', name]),
-            config.dockerImage,
-            'pi', '--list-models',
-        ],
-        secretEnv,
-        configEnv: {},
-    };
+/** Pi lists models from its offline catalog and the agent's read-only credentials. */
+export function buildPiModelDiscoveryRunSpec(params: { config: AgentConfig; configPath?: string; taskId?: string }): PiRunInvocation {
+    return buildPiProbeRunSpec(params, 'list-models', ['pi', '--list-models'], { [PI_NO_WRITE_BACK_ENV]: '1', PI_OFFLINE: '1' });
+}
+
+export function buildPiModelDiscoveryDockerArgs(params: Parameters<typeof buildPiModelDiscoveryRunSpec>[0]): PiDockerInvocation & PiRunInvocation {
+    const invocation = buildPiModelDiscoveryRunSpec(params);
+    return { ...invocation, ...renderPiDockerInvocation(invocation) };
+}
+
+export interface PiDiscoveryEnvKeys {
+    names: string[];
+    /** Interpolated keys require every referenced variable. Built-in aliases are alternatives. */
+    requireAll?: true;
+}
+
+function configObject(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function readPiDiscoveryConfig(configPath: string | undefined, file: 'auth.json' | 'models.json', maxBytes: number) {
+    if (!configPath) return {};
+    try {
+        const content = readRegularFileInside(configPath, file, maxBytes);
+        if (!content || content === 'oversized') return {};
+        const json = content.content.toString('utf8').replace(/^\uFEFF/, '');
+        // Pi's models.json accepts comments. Preserve quoted strings while removing them.
+        return configObject(JSON.parse(file === 'models.json'
+            ? json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, token => token.startsWith('"') ? token : ' ')
+            : json));
+    } catch {
+        return {};
+    }
+}
+
+function configuredEnvKeys(value: string, env: Record<string, string>, overrides: unknown): string[] {
+    if (value.startsWith('!')) return [];
+    const scoped = configObject(overrides);
+    const references = value.matchAll(/\$[$!]|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g);
+    return [...new Set([...references].map(([, braced, bare]) => braced ?? bare)
+        .filter(name => name && Object.hasOwn(env, name) && env[name].trim() && !scoped[name]))];
+}
+
+/** Saved environment keys a listed provider uses. Values stay on the server. */
+export async function getPiDiscoveryProviderEnvKeys(config: AgentConfig, providers: readonly string[]): Promise<Record<string, PiDiscoveryEnvKeys>> {
+    const env = forwardablePiEnvVars(config.envVars);
+    if (!providers.length || !Object.keys(env).length) return {};
+    const { getBuiltinProviders } = await import('@earendil-works/pi-ai/providers/all');
+    const builtins = new Set<string>(getBuiltinProviders());
+    const configPath = resolvePiConfigPath(config);
+    const auth = readPiDiscoveryConfig(configPath, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES);
+    const custom = configObject(readPiDiscoveryConfig(configPath, 'models.json', 8 * 1024 * 1024).providers);
+    return Object.fromEntries(providers.flatMap(provider => {
+        const credential = configObject(auth[provider]);
+        if (credential.type === 'oauth' && typeof credential.access === 'string'
+            && typeof credential.refresh === 'string' && typeof credential.expires === 'number'
+            && (credential.access.trim() || credential.refresh.trim())) return [];
+        const settings = configObject(custom[provider]);
+        const storedKey = credential.type === 'api_key' && typeof credential.key === 'string' && credential.key.trim()
+            ? credential.key : undefined;
+        const key = storedKey ?? settings.apiKey;
+        if (typeof key === 'string') {
+            const names = configuredEnvKeys(key, env, storedKey ? credential.env : undefined);
+            return names.length ? [[provider, { names, requireAll: true }]] : [];
+        }
+        const names = builtins.has(provider) ? getConfiguredPiEnvKeys(provider, env) : [];
+        return names.length ? [[provider, { names }]] : [];
+    }));
 }
 
 /** The last lines of stderr, credential values redacted, for an error message. */
@@ -54,8 +89,8 @@ function stderrDetail(stderr: string, secretEnv: Record<string, string>): string
  * Runs the discovery. Pi's listing is the only accepted result: a non-zero
  * exit is a docker or entrypoint failure, reported with redacted stderr.
  */
-export async function runPiModelDiscovery(invocation: PiDockerInvocation, options: { timeoutMs?: number; run?: PiAuthCheckRunner } = {}): Promise<PiDiscoveredModel[]> {
-    const { stdout, stderr, exitCode } = await (options.run ?? runDockerForPiAuthCheck)(invocation.args, invocation.secretEnv, options.timeoutMs ?? 60_000);
+export async function runPiModelDiscovery(invocation: PiRunInvocation | PiDockerInvocation, options: PiProbeOptions = {}): Promise<PiDiscoveredModel[]> {
+    const { stdout, stderr, exitCode } = await runPiProbe(invocation, options);
     if (exitCode !== 0) {
         throw new Error(`pi --list-models could not run (exit code ${exitCode ?? 'none'}): ${stderrDetail(stderr, invocation.secretEnv)}`);
     }

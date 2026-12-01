@@ -3,9 +3,9 @@
  * completion comments. Bounded, and every repository- or agent-controlled
  * string is a code span (paths, dependency names, validation commands,
  * acceptance criteria) or, for the agent's evidence, escaped text whose own
- * inline code spans stay code spans.
+ * inline code spans stay code spans and workspace citations can link to the PR head.
  */
-import { ACCEPTANCE_CRITERION_STATUS_LABEL, type AcceptanceCriterionStatus } from '@propr/shared';
+import { ACCEPTANCE_CRITERION_STATUS_LABEL, rewriteWorkspaceLinks, type AcceptanceCriterionStatus, type WorkspaceLinkContext } from '@propr/shared';
 import { describeRepositoryValidationStatus } from './repositoryValidationResult.js';
 import { REVIEW_RISK_TIERS, type ReviewDigest, type ReviewDigestFile, type ReviewRiskReason, type ReviewRiskTier } from './reviewDigest.js';
 import { redactSecrets } from '../utils/secretRedaction.js';
@@ -158,25 +158,27 @@ function validationSection(digest: ReviewDigest): string[] {
 
 const STATUS_MARK: Record<AcceptanceCriterionStatus, string> = { met: '✅', not_met: '❌', not_applicable: '➖', not_addressed: '⚠️' };
 
-function acceptanceSection(digest: ReviewDigest): string[] {
+function acceptanceSection(digest: ReviewDigest, links?: WorkspaceLinkContext): string[] {
     const results = digest.acceptanceCriteria;
     if (!results?.length) return [];
     const met = results.filter(result => result.status === 'met').length;
     const lines = results.map(result => {
-        const evidence = result.evidence ? ` — ${inlineMarkdown(result.evidence)}` : '';
+        const evidence = result.evidence
+            ? ` — ${links ? rewriteWorkspaceLinks(result.evidence, links, inlineMarkdown) : inlineMarkdown(result.evidence)}`
+            : '';
         return `- ${STATUS_MARK[result.status]} **${result.id}** (${ACCEPTANCE_CRITERION_STATUS_LABEL[result.status]}): ${codeSpan(result.text)}${evidence}`;
     });
     return [`**Acceptance criteria** (${met} of ${results.length} met, as stated by the agent)`, '', ...lines, ''];
 }
 
 /** The digest section, ending in a blank line like the other completion parts; empty without a digest. */
-export function renderReviewDigest(digest: ReviewDigest | null | undefined): string {
+export function renderReviewDigest(digest: ReviewDigest | null | undefined, links?: WorkspaceLinkContext): string {
     if (!digest) return '';
     const { files, linesAdded, linesRemoved } = digest.size;
     const lines = [
         '### Review digest',
         '',
-        ...acceptanceSection(digest),
+        ...acceptanceSection(digest, links),
         ...riskSection(digest),
         ...validationSection(digest),
         '',

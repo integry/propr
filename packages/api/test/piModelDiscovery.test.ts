@@ -47,6 +47,7 @@ describe('Pi model discovery service', () => {
     const result = (await discovery('pi-1'))!;
     assert.equal(result.cached, false);
     assert.deepEqual(result.providers, ['openai-codex', 'openrouter']);
+    assert.deepEqual(result.providerEnvKeys, { openrouter: { names: ['OPENROUTER_API_KEY'] } });
     const luna = result.models.find(model => model.model === 'gpt-6-luna')!;
     assert.equal(luna.id, 'pi-openai-codex/gpt-6-luna');
     assert.equal(luna.githubLabel, 'llm-pi~pi-openai-codex/gpt-6-luna');
@@ -60,6 +61,66 @@ describe('Pi model discovery service', () => {
     const long = result.models.find(model => model.provider === 'openrouter')!;
     assert.ok(long.githubLabel.length <= 50);
     assert.match(long.githubLabel, /^llm-pi~.+-[0-9a-z]+$/);
+  });
+
+  test('reports only names of provider keys needed from the agent environment', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-discovery-key-sources-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const auth = path.join(dir, 'auth.json');
+    const baseAuth = {
+      google: { type: 'api_key', key: '$GEMINI_API_KEY' },
+      openrouter: { type: 'api_key', key: 'test-stored-openrouter' },
+    };
+    fs.writeFileSync(auth, JSON.stringify(baseAuth));
+    fs.writeFileSync(path.join(dir, 'models.json'), '{ /* test fixture */ "providers": { "custom": { "apiKey": "$CUSTOM_API_KEY.${CUSTOM_TOKEN}" } } }');
+    const config = {
+      ...pi,
+      configPath: dir,
+      envVars: {
+        ...pi.envVars,
+        GEMINI_API_KEY: 'test-env-google',
+        CUSTOM_API_KEY: 'test-env-custom',
+        CUSTOM_TOKEN: 'test-env-token',
+        FIREWORKS_API_KEY: 'test-env-fireworks',
+      },
+    };
+    const extraModels = ['google', 'custom', 'fireworks'].map(provider => ({ ...listed[0], provider }));
+    const h = harness({
+      agents: [config],
+      state: () => piCredentialState(config),
+      discover: async () => [...listed, ...extraModels],
+    });
+
+    const result = (await h.discovery(pi.id))!;
+    const expected = {
+      custom: { names: ['CUSTOM_API_KEY', 'CUSTOM_TOKEN'], requireAll: true },
+      fireworks: { names: ['FIREWORKS_API_KEY'] },
+      google: { names: ['GEMINI_API_KEY'], requireAll: true },
+    };
+    assert.deepEqual(result.providerEnvKeys, expected);
+    assert.deepEqual((await h.discovery(pi.id))?.providerEnvKeys, expected);
+    assert.equal(h.runs(), 1);
+    fs.writeFileSync(auth, JSON.stringify({ google: baseAuth.google }));
+    assert.deepEqual((await h.discovery(pi.id))?.providerEnvKeys, {
+      ...expected, openrouter: { names: ['OPENROUTER_API_KEY'] },
+    });
+  });
+
+  test('a login removed during discovery does not supply independent credential evidence', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-discovery-pending-login-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const auth = path.join(dir, 'auth.json');
+    fs.writeFileSync(auth, '{"openrouter":{"type":"api_key","key":"test-stored-openrouter"}}');
+    let finish!: (models: PiDiscoveredModel[]) => void;
+    const h = harness({
+      agents: [{ ...pi, configPath: dir }],
+      discover: () => new Promise(resolve => { finish = resolve; }),
+    });
+    const pending = h.discovery(pi.id);
+    await new Promise(resolve => setImmediate(resolve));
+    fs.unlinkSync(auth);
+    finish(listed);
+    assert.deepEqual((await pending)?.providerEnvKeys, { openrouter: { names: ['OPENROUTER_API_KEY'] } });
   });
 
   test('flags catalog and configured models whose provider has no credentials', async () => {
@@ -95,6 +156,22 @@ describe('Pi model discovery service', () => {
     h.advance(2_000);
     assert.equal((await h.discovery('pi-1'))!.cached, false, 'the TTL expires the cache');
     assert.equal(h.runs(), 4);
+  });
+
+  test('discovery uses the effective runtime and refreshes the catalog when it changes', async () => {
+    let runtime = 'sprites';
+    const launched: Array<string | undefined> = [];
+    const discover = createPiModelDiscovery({
+      loadAgents: async () => [pi],
+      resolveRuntime: async () => runtime,
+      createAgent: config => ({ discoverModels: async () => { launched.push(config.runtime); return listed; } }),
+    });
+
+    assert.deepEqual((await discover(pi.id))?.providers, ['openai-codex', 'openrouter']);
+    assert.equal((await discover(pi.id))?.cached, true);
+    runtime = 'fly-machines';
+    assert.equal((await discover(pi.id))?.cached, false);
+    assert.deepEqual(launched, ['sprites', 'fly-machines']);
   });
 
   test('a cached listing serves labels and catalog notices for the current alias and models', async () => {

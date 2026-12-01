@@ -1,6 +1,6 @@
 import { repositoryListStyles, type RepositoryOption } from '@propr/shared/dist/repositoryPresentation.js';
 import { loadConsentRepositories, renderConsentRepositories } from './repositoryConsent.js';
-import express, { type Express, type Request, type Response } from 'express';
+import express, { type Router, type Request, type Response } from 'express';
 import { Octokit } from '@octokit/core';
 import { loadMonitoredReposRaw } from '@propr/core';
 import { isUserWhitelisted } from '../userWhitelist.js';
@@ -128,7 +128,12 @@ const GRANT_SCAN_LIMIT = 5_000;
  * reading and never count towards the page: a page is short only when it is
  * the last one, or when the scan limit was reached (then `next` continues it).
  */
-export async function loadConnectedAppsPage(oauth: Pick<McpOAuthProvider, 'store'>, ownerId: string, cursor: string, now = Date.now()): Promise<{ grants: McpGrant[]; next: string | null }> {
+export async function loadConnectedAppsPage(
+  oauth: Pick<McpOAuthProvider, 'store'>,
+  ownerId: string,
+  cursor: string,
+  { now = Date.now(), include = () => true }: { now?: number; include?: (grant: McpGrant) => boolean } = {},
+): Promise<{ grants: McpGrant[]; next: string | null }> {
   const grants: McpGrant[] = [];
   let after = cursor;
   let lastListed = cursor;
@@ -136,7 +141,7 @@ export async function loadConnectedAppsPage(oauth: Pick<McpOAuthProvider, 'store
     const rows: Array<{ id: string; value: string }> = await oauth.store.db('mcp_records').where({ kind: 'grant', owner_id: ownerId }).where('id', '>', after).orderBy('id').limit(GRANT_SCAN_BATCH).select('id', 'value');
     for (const row of rows) {
       const grant = oauth.store.unseal<McpGrant>(row.value);
-      if (grant.ownerId !== ownerId || grant.revoked || grant.expiresAt <= now) continue;
+      if (grant.ownerId !== ownerId || grant.revoked || grant.expiresAt <= now || !include(grant)) continue;
       // One more active grant than the page holds proves another page exists.
       if (grants.length === CONNECTED_APPS_PAGE_SIZE) return { grants, next: lastListed };
       grants.push(grant);
@@ -209,7 +214,7 @@ export function renderConnectedApp(grant: McpGrant, csrfField: string, activity?
 /** The session's GitHub token was rejected (revoked or expired); only a fresh browser sign-in can replace it. */
 export class GitHubReauthRequired extends Error {}
 
-export function mountMcpBrowser(app: Express, oauth: McpOAuthProvider, overrides: { accessibleRepositories?: (user: GitHubUser) => Promise<string[]>; repositoryPresentation?: (names: string[], userId: string) => Promise<RepositoryOption[]> } = {}): void {
+export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides: { accessibleRepositories?: (user: GitHubUser) => Promise<string[]>; repositoryPresentation?: (names: string[], userId: string) => Promise<RepositoryOption[]> } = {}): void {
   // A consent form POST cannot be replayed after sign-in, so it returns to the consent page instead.
   const loginUrl = (req: Request): string => {
     const target = req.method === 'POST' && req.path === '/consent' && typeof req.body?.request === 'string'

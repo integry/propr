@@ -13,7 +13,7 @@ export function readRunChanges(worktreePath: string, diffBase: string): Promise<
 
 /** The `review.digest` timeline event for one run's digest. */
 export function reviewDigestEvent(digest: ReviewDigest): { reason: string; metadata: Record<string, unknown> } {
-    return { reason: summarizeReviewDigest(digest), metadata: { event: 'review.digest', reviewDigest: digest } };
+    return { reason: summarizeReviewDigest(digest), metadata: { event: 'review.digest', description: 'Review Digest Prepared', reviewDigest: digest } };
 }
 
 /**

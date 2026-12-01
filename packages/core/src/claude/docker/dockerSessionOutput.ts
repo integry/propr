@@ -24,6 +24,13 @@ function resolveSessionId(message: JsonLineMessage): string | undefined {
     return message.conversation_id || message.init?.conversation_id;
 }
 
+/** Annotate a provider record without replacing its original timestamp or changing its identity. */
+export function stampOutputReceipt(line: string): string {
+    const end = line.trimEnd().length - 1;
+    if (!/^\s*\{\s*"type"\s*:/.test(line) || line[end] !== '}') return line;
+    return line.slice(0, end) + `,"proprReceivedAt":"${new Date().toISOString()}"` + line.slice(end);
+}
+
 export function inspectSessionMessageLine(
     line: string,
     timestamp: string,
@@ -35,7 +42,7 @@ export function inspectSessionMessageLine(
         if (message.type === 'assistant' || message.type === 'user') {
             const messageId = message.message?.id
                 || `${message.type}-${JSON.stringify(message).substring(0, 100)}`;
-            context.messageTimestamps.set(messageId, timestamp);
+            if (!context.messageTimestamps.has(messageId)) context.messageTimestamps.set(messageId, timestamp);
         }
         const detectedSessionId = context.sessionIdFromLine ? context.sessionIdFromLine(line) : resolveSessionId(message);
         if (!context.state.sessionIdDetected && context.onSessionId && detectedSessionId) {

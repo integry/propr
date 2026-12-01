@@ -253,6 +253,71 @@ test('Pi rechecks readiness when the default provider changes during the credent
   assert.deepEqual(checkedModels, [anthropic, openrouter]);
 });
 
+test('remote Pi readiness reports credentials by provider and only an explicit recheck runs Pi', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-remote-health-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const model = 'pi-anthropic/claude-opus-5-5';
+  const astra = 'pi-openai-codex/gpt-6.2-astra';
+  let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', configPath: dir, defaultModel: model, supportedModels: [model, astra] };
+  const auth = path.join(dir, 'auth.json');
+  for (const runtime of ['sprites', 'fly-machines'] as const) {
+    const checks: string[] = [];
+    const check = createAgentHealthCheck({
+      loadAgents: async () => [pi],
+      remoteReadiness: async () => ({ runtime, ready: true }),
+      createAgent: effective => {
+        assert.equal(effective.runtime, runtime);
+        return { analyze: async () => { throw new Error('Unexpected prompt'); },
+          checkCredentials: async model => {
+            checks.push(model);
+            return { status: 'ready', provider: 'anthropic', checkedProvider: 'anthropic' };
+          } };
+      },
+    });
+    fs.rmSync(auth, { force: true });
+    const missing = await check(pi.id);
+    assert.match(missing?.error ?? '', /No login is stored/);
+    assert.deepEqual(missing?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'credentials_not_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'not_ready' },
+    });
+    fs.writeFileSync(auth, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 60_000, accountId: 'test-account' },
+    }));
+    const other = await check(pi.id);
+    assert.equal(other?.status, 'error');
+    assert.match(other?.error ?? '', /Credentials are available for another Pi provider/);
+    assert.deepEqual(other?.credentials, {
+      status: 'not_ready', provider: 'anthropic', reason: 'different_provider_configured',
+      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'ready' },
+    });
+    for (const [content, status] of [
+      ['', 'not_ready'],
+      ['{"anthropic":{}}', 'invalid'],
+      ['{"anthropic":', 'invalid'],
+    ]) {
+      fs.writeFileSync(auth, content);
+      assert.equal((await check(pi.id))?.credentials?.status, status);
+    }
+    fs.writeFileSync(auth, '{"anthropic":{"type":"oauth","access":"a","refresh":"r"}}');
+    const ready = await check(pi.id);
+    assert.equal(ready?.status, 'ready');
+    assert.deepEqual(ready?.credentials, {
+      status: 'ready', provider: 'anthropic',
+      providerStatuses: { anthropic: 'ready', 'openai-codex': 'not_ready' },
+    });
+    pi = { ...pi, envVars: { ANTHROPIC_API_KEY: 'configured-key' } };
+    fs.rmSync(auth);
+    assert.equal((await check(pi.id))?.status, 'ready');
+    pi = { ...pi, envVars: undefined };
+    assert.deepEqual(checks, []);
+    const refreshed = await check(pi.id, true);
+    assert.equal(refreshed?.status, 'ready');
+    assert.equal(refreshed?.credentials?.checkedProvider, 'anthropic');
+    assert.deepEqual(checks, [model]);
+  }
+});
+
 test('an unreadable login is not ready with its actionable reason, without a provider call', async () => {
   const reason = "agy stores its login in the OS keyring on desktops, which ProPR containers can't read. Sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`, or use ProPR's managed login.";
   const antigravity: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: '~/.gemini', supportedModels: ['antigravity-gemini-3.8-flash'], defaultModel: 'antigravity-gemini-3.8-flash' };

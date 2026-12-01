@@ -1,3 +1,4 @@
+import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
   EpicQueueSkipRequest, PlanIssuesQuery } from './schemasPlanQueue.js';
 import type { RouteDoc } from './types.js';
@@ -11,6 +12,17 @@ const refusals = {
 };
 
 export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
+  'POST /api/planner/drafts': {
+    operationId: 'createPlannerDraft',
+    summary: 'Create a plan draft',
+    description: 'For imports, supply pasted source text in prompt and/or upload text attachments to the draft before starting generation. Set the target branch and generation model when starting generation.',
+    tags: ['Planner'],
+    requestBody: { schema: CreatePlannerDraftRequest },
+    responses: {
+      201: { description: 'The draft was created.', schema: CreatedPlannerDraft },
+      400: { description: 'The draft input was invalid.' },
+    },
+  },
   'GET /api/planner/drafts/:id/issues': {
     operationId: 'getApiPlannerDraftsIdIssues',
     summary: 'List the issues of a plan',

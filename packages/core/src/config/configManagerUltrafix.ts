@@ -129,16 +129,9 @@ export async function saveDefaultMaxCostUsd(amount: number): Promise<boolean> {
 
 /**
  * How long an Ultrafix review may stay deferred waiting for CI before the loop
- * stops with "CI did not settle". The ULTRAFIX_CI_WAIT_TIMEOUT_MS environment
- * variable overrides the stored instance setting.
+ * stops with "CI did not settle".
  */
 export async function loadUltrafixCiWaitTimeoutMs(): Promise<number> {
-    const fromEnv = process.env.ULTRAFIX_CI_WAIT_TIMEOUT_MS;
-    if (fromEnv !== undefined && fromEnv.trim() !== '') {
-        const parsed = Number(fromEnv);
-        if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
-        logger.warn({ ULTRAFIX_CI_WAIT_TIMEOUT_MS: fromEnv }, 'Invalid ULTRAFIX_CI_WAIT_TIMEOUT_MS, ignoring');
-    }
     const timeout = await getConfig<number>('ultrafix_ci_wait_timeout_ms', DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS);
     if (typeof timeout !== 'number' || !Number.isSafeInteger(timeout) || timeout < 1) {
         logger.warn({ stored_value: timeout }, 'Invalid ultrafix_ci_wait_timeout_ms in DB, using default');

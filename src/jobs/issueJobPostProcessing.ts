@@ -261,7 +261,8 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         }
 
         step = 'push';
-        await pushImplementationBranch(options);
+        const pushed = await pushImplementationBranch(options);
+        if (pushed?.commitHash) commitResult.commitHash = pushed.commitHash;
         step = 'pull_request';
 
         correlatedLogger.debug('Waiting for branch propagation...');

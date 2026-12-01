@@ -43,7 +43,10 @@ export function useDraftCreation({ selectedRepo, config, localFiles, ensureDraft
   const isStartingRef = useRef(false);
   const claimHistoryEntry = useHistoryEntryOwnership();
   return useCallback(async () => {
-    if (!selectedRepo || !config.prompt.trim()) return void setError('Please select a repository and enter a prompt');
+    const importing = config.mode === 'import';
+    if (!selectedRepo || (!config.prompt.trim() && !(importing && localFiles.length))) {
+      return void setError(importing ? 'Select a repository and paste or attach a plan' : 'Please select a repository and enter a prompt');
+    }
     if (!config.baseBranch) return void setError('Please wait for the repository branch to finish loading');
     if (isStartingRef.current) return;
     isStartingRef.current = true;
@@ -53,8 +56,9 @@ export function useDraftCreation({ selectedRepo, config, localFiles, ensureDraft
     try {
       const draft = await ensureDraftCreated();
       if (!draft) throw new Error('Failed to create draft');
-      const prompt = config.prompt.trim();
-      if ((draft.initial_prompt ?? '').trim() !== prompt) await flushPrompt(draft.draft_id, prompt);
+      const prompt = importing ? config.prompt : config.prompt.trim();
+      const savedPrompt = draft.initial_prompt ?? '';
+      if ((importing ? savedPrompt : savedPrompt.trim()) !== prompt) await flushPrompt(draft.draft_id, prompt);
       const baseBranchPersistenceWarning = await syncDraftSetup(draft, config);
       await uploadPendingLocalFiles(draft.draft_id, localFiles);
       const generation = await generatePlan(draft.draft_id, buildGenerationPayload(config));

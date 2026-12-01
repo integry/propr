@@ -15,6 +15,7 @@ export interface ManagedVisualPreviewContext {
   taskId: string;
   repository: string;
   pullRequestNumber?: number;
+  inlineAssetIndexes?: ReadonlySet<number>;
 }
 
 /** One result per input asset, in input order. Index also disambiguates duplicate paths. */
@@ -28,17 +29,21 @@ interface StorageDependencies {
   createClient?: () => { uploadOriginal(input: ManagedPreviewOriginalInput): Promise<ManagedPreviewUploadResult> };
 }
 
-/** Store independently of GitHub publication. Only finalized, trusted viewer metadata leaves this boundary. */
+function createVisualPreviewStorageClient() {
+  return createManagedPreviewStorageClient(async () => (await issueQueue.client).get(ROUTING_STATUS_REDIS_KEY));
+}
+
+/** Store originals even when GitHub publication is unavailable. */
 export async function storeManagedVisualPreviewOriginals(
   evidence: VisualPreviewEvidence,
-  context: ManagedVisualPreviewContext,
+  { inlineAssetIndexes, ...context }: ManagedVisualPreviewContext,
   dependencies: StorageDependencies = {},
 ): Promise<ManagedVisualPreviewAssetResult[]> {
   const results: ManagedVisualPreviewAssetResult[] = [];
   let client: ReturnType<NonNullable<StorageDependencies['createClient']>>;
   try {
     client = dependencies.createClient?.()
-      ?? createManagedPreviewStorageClient(async () => (await issueQueue.client).get(ROUTING_STATUS_REDIS_KEY));
+      ?? createVisualPreviewStorageClient();
   } catch {
     return evidence.assets.map((asset, assetIndex) => ({
       version: 1, assetIndex, relativePath: asset.relativePath, stored: false, code: 'unavailable',
@@ -52,6 +57,7 @@ export async function storeManagedVisualPreviewOriginals(
         ? await client.uploadOriginal({
           filePath: asset.absolutePath, contentType, ...context,
           displayFilename: path.basename(asset.relativePath),
+          ...(inlineAssetIndexes?.has(assetIndex) ? { inline: true } : {}),
         })
         : { stored: false, code: 'content_type_not_allowed' };
     } catch {

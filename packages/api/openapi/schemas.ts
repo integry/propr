@@ -35,14 +35,25 @@ export const LegacyError = component('LegacyError', z.object({
   message: z.string().optional().describe('Longer explanation, present on some authentication errors.'),
 }).loose(), 'The ad-hoc error shape most existing routes return. Operations that use it carry `x-legacy-error: true`.');
 
-export const Health = component('Health', z.object({
-  status: z.literal('ok'),
-}), 'Liveness probe result.');
+export const CreatePlannerDraftRequest = component('CreatePlannerDraftRequest', z.object({
+  repository: z.string().describe('Target repository in owner/repo format.'),
+  prompt: z.string().optional().describe('Request for generation or pasted source text for an import. Omit for an attachment-only import.'),
+  mode: z.enum(['generate', 'import']).optional().describe('Defaults to generate. Import converts the source without reading repository code.'),
+  todoIds: z.array(z.string()).optional().describe('To-do IDs to link to the draft.'),
+}));
+
+export const CreatedPlannerDraft = component('CreatedPlannerDraft', z.object({
+  draft_id: z.string(), repository: z.string(),
+  initial_prompt: z.string().nullable(),
+  name: z.string(), status: z.literal('draft'),
+  context_config: z.string().nullable().describe('Serialized draft configuration, including mode when specified.'),
+}).loose());
+
+export const Health = component('Health', z.object({ status: z.literal('ok') }), 'Liveness probe result.');
 
 export const DesktopAuthenticationCapabilities = component('DesktopAuthenticationCapabilities', z.object({
   protocolVersion: z.literal(2),
-  browserPairing: z.boolean(),
-  instanceBearerTokens: z.boolean(),
+  browserPairing: z.boolean(), instanceBearerTokens: z.boolean(),
   socketIoBearerAuthentication: z.boolean(),
 }));
 
@@ -138,9 +149,7 @@ export const AuthenticatedUser = component('AuthenticatedUser', z.object({
   authorizationSource: z.enum(['bootstrap', 'local', 'managed', 'implicit', 'demo']),
 }), 'The signed-in GitHub user and their instance role.');
 
-export const DemoModeStatus = component('DemoModeStatus', z.object({
-  demoMode: z.boolean(),
-}));
+export const DemoModeStatus = component('DemoModeStatus', z.object({ demoMode: z.boolean() }));
 
 export const AttributedUser = component('AttributedUser', z.object({
   id: z.string().describe('Stable GitHub numeric user id.'),
@@ -180,8 +189,7 @@ export const TaskSummary = component('TaskSummary', z.object({
 export const TaskPage = component('TaskPage', z.object({
   tasks: z.array(TaskSummary),
   total: z.number().int().describe('Matching runs, or matching tasks with `groupBy=task`.'),
-  offset: z.number().int(),
-  limit: z.number().int(),
+  offset: z.number().int(), limit: z.number().int(),
   totalRuns: z.number().int().optional().describe('With `groupBy=task`: matching runs across all tasks.'),
 }), 'A page of task runs.');
 
@@ -224,7 +232,7 @@ export const TaskSubmissionRequest = component('TaskSubmissionRequest', z.object
 }), 'A request to open a GitHub issue and start an implementation run for it.');
 
 export const TaskSubmissionExtensions = component('TaskSubmissionExtensions', z.object({ qualified: z.boolean().describe('False when the agent\'s runtime does not use extensions (the runtime capability map enables Claude, Codex, Antigravity, Vibe, OpenCode 2.x and Pi).'), revision: z.number().int().describe('Current library revision; tasks resolve the library again at launch.'),
-  servers: z.array(z.object({ name: z.string(), capability: z.enum(['read', 'write']) })).describe('MCP servers that would apply. Write servers apply only with `extensionAllowWrite`.'), skills: z.array(z.object({ name: z.string() })), unsupported: z.object({ agentAlias: z.string(), runtime: z.string() }).optional().describe('Present when the agent\'s runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent.') }), 'Library items that would apply automatically to a task for this repository and agent.');
+  servers: z.array(z.object({ name: z.string(), capability: z.enum(['read', 'write']) })).describe('MCP servers that would apply. Write servers apply only with `extensionAllowWrite`.'), skills: z.array(z.object({ name: z.string() })), runtimeHints: z.object({ runtime: z.string(), restrictedNetwork: z.enum(['refused', 'dns-allowlist']).optional(), droppedExtensions: z.array(z.string()).optional(), droppedCatalogStdio: z.array(z.string()).optional() }).optional(), unsupported: z.object({ agentAlias: z.string(), runtime: z.string() }).optional().describe('Present when the agent\'s runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent.') }), 'Library items that would apply automatically to a task for this repository and agent.');
 export const TaskSubmission = component('TaskSubmission', z.object({
   id: z.string(),
   state: z.enum(['prepared', 'creating', 'issue_created', 'queued', 'failed']),
@@ -301,9 +309,7 @@ export const AssignableUsers = component('AssignableUsers', z.object({
   truncated: z.boolean().describe('True when the repository has more assignable users than were listed.'),
 }), 'Users that can be assigned to issues and pull requests of a repository.');
 
-export const NotificationUnreadCount = component('NotificationUnreadCount', z.object({
-  unreadCount: z.number().int().min(0),
-}));
+export const NotificationUnreadCount = component('NotificationUnreadCount', z.object({ unreadCount: z.number().int().min(0) }));
 
 /** Generic JSON object for documented routes whose body is not modelled yet. */
 export const JsonObject = component('JsonObject', z.object({}).loose(), 'A JSON object whose fields are not documented yet.');
@@ -414,13 +420,9 @@ export const FollowupHandoffStatus = component('FollowupHandoffStatus', z.object
   updatedAt: z.number().describe('Unix milliseconds of the last durable update.'),
 }), 'Operator-facing status of one durable follow-up publication handoff.');
 
-export const FollowupHandoffList = component('FollowupHandoffList', z.object({
-  handoffs: z.array(FollowupHandoffStatus),
-}));
+export const FollowupHandoffList = component('FollowupHandoffList', z.object({ handoffs: z.array(FollowupHandoffStatus) }));
 
-export const FollowupHandoffDetail = component('FollowupHandoffDetail', z.object({
-  status: FollowupHandoffStatus,
-}));
+export const FollowupHandoffDetail = component('FollowupHandoffDetail', z.object({ status: FollowupHandoffStatus }));
 
 export const FollowupHandoffRecoverySummary = component('FollowupHandoffRecoverySummary', z.object({
   inspected: z.number().int().nonnegative(),

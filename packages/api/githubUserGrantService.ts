@@ -2,12 +2,21 @@ import type { Knex } from 'knex';
 import { db, issueOAuthGrantRevision, type VisualPreviewOAuthCredentialGrant } from '@propr/core';
 import type { GitHubUser } from './authTypes.js';
 import { ConnectGrantRenewer, isRelayRenewable, type RenewableGrantRow } from './connectGrantRenewer.js';
+import {
+  DEVICE_SIGN_IN_EXPIRED,
+  RelayRefreshHttpError,
+  deviceRefreshRequiresReauth,
+  isDeviceGrant,
+} from './deviceGrantRenewal.js';
+import { requestGrantRefresh } from './githubRefreshRequest.js';
 import { decryptToken, encryptToken } from './githubUserGrantCrypto.js';
+import { GitHubRefreshBackoff } from './githubRefreshBackoff.js';
 import { visualPreviewOAuthCredentialService } from './services/visualPreviewOAuth.js';
 
 const REFRESH_BUFFER_MS = 5 * 60_000;
-const REFRESH_TIMEOUT_MS = 20_000;
 const USER_TOKEN_PATTERN = /^(?:gho_|ghu_|ghp_|github_pat_)/;
+
+type GrantCredentials = Pick<GitHubUser, 'accessToken' | 'refreshToken' | 'tokenExpiresAt' | 'refreshTokenExpiresAt'>;
 
 interface GrantRow extends RenewableGrantRow {
   github_user_id: string;
@@ -23,14 +32,6 @@ interface GrantRow extends RenewableGrantRow {
   login_revision: number | string;
   created_at: string;
   updated_at: string;
-}
-
-interface RefreshResponse {
-  access_token?: string;
-  refresh_token?: string;
-  expires_in?: number;
-  refresh_token_expires_in?: number;
-  error?: string;
 }
 
 export type GitHubUserGrantResolution =
@@ -74,7 +75,8 @@ function reauthRequired(row: Pick<GrantRow, 'last_error_code'>): GitHubUserGrant
 }
 
 export class GitHubUserGrantService {
-  private readonly refreshes = new Map<string, Promise<'refreshed' | 'reauth_required' | 'temporarily_unavailable'>>();
+  private readonly refreshes = new Map<string, { forced: boolean; promise: Promise<GitHubUserGrantResolution> }>();
+  private readonly backoff = new GitHubRefreshBackoff();
   private readonly renewer: ConnectGrantRenewer;
 
   constructor(
@@ -89,17 +91,11 @@ export class GitHubUserGrantService {
   async capture(user: GitHubUser, grantRevision = issueOAuthGrantRevision()): Promise<boolean> {
     if (!user.accessToken || !user.oauthSource) return false;
     if (!await this.database.schema.hasTable('github_user_grants')) return false;
-    const accessToken = assertUserToken(user.accessToken);
     const values = {
       github_user_id: user.id,
       github_username: user.username,
       source: user.oauthSource,
-      access_token_encrypted: encryptToken(accessToken, this.environment),
-      refresh_token_encrypted: user.refreshToken
-        ? encryptToken(user.refreshToken.trim(), this.environment)
-        : null,
-      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
-      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+      ...this.credentialColumns(user),
       status: 'active' as const,
       last_error_code: null,
       grant_revision: grantRevision,
@@ -129,10 +125,8 @@ export class GitHubUserGrantService {
         const currentRefreshToken = existing.refresh_token_encrypted
           ? decryptToken(existing.refresh_token_encrypted, this.environment)
           : undefined;
-        if (
-          currentAccessToken !== expected.accessToken
-          || currentRefreshToken !== expected.refreshToken
-        ) return false;
+        if (currentAccessToken !== expected.accessToken
+          || currentRefreshToken !== expected.refreshToken) return false;
       } catch {
         return false;
       }
@@ -142,13 +136,41 @@ export class GitHubUserGrantService {
 
   async resolve(githubUserId: string, forceRefresh = false): Promise<GitHubUserGrantResolution> {
     if (!await this.database.schema.hasTable('github_user_grants')) return { status: 'missing' };
-    let row = await this.database<GrantRow>('github_user_grants')
+    const row = await this.database<GrantRow>('github_user_grants')
       .where({ github_user_id: githubUserId })
       .first();
     if (!row) return { status: 'missing' };
 
+    const key = `${githubUserId}:${row.grant_revision}:${row.status}`;
+    if (this.backoff.isWaiting(key)) return this.resolveDuringBackoff(row, forceRefresh);
+    const pending = this.refreshes.get(key);
+    if (pending) {
+      const result = await pending.promise;
+      if (!forceRefresh || pending.forced || result.status !== 'active') return result;
+      const original = await this.resolutionFromRow(row);
+      // A forced caller still needs renewal if the proactive caller returned
+      // the original credential without rotating it.
+      return original.status === 'active' && original.accessToken === result.accessToken
+        ? this.resolve(githubUserId, true)
+        : result;
+    }
+
+    const promise = this.resolveGrant(row, forceRefresh, key).finally(() => this.refreshes.delete(key));
+    this.refreshes.set(key, { forced: forceRefresh, promise });
+    return promise;
+  }
+
+  private async resolveGrant(row: GrantRow, forceRefresh: boolean, key: string): Promise<GitHubUserGrantResolution> {
+    const githubUserId = row.github_user_id;
     const sharedResolution = await this.resolveSharedGrant(row, forceRefresh);
-    if (sharedResolution) return sharedResolution;
+    if (sharedResolution) {
+      if (sharedResolution.status === 'temporarily_unavailable') {
+        this.backoff.recordFailure(key);
+        return this.resolveDuringBackoff(row, forceRefresh);
+      }
+      this.backoff.clear(key);
+      return sharedResolution;
+    }
     if (row.status !== 'active') return reauthRequired(row);
     if (isRelayRenewable(row)) {
       const current = await this.renewer.renewIfDue(row, forceRefresh);
@@ -164,32 +186,38 @@ export class GitHubUserGrantService {
         if (marked) return { status: 'reauth_required', reason: 'missing_refresh_token' };
         return this.resolveCurrentRow(githubUserId);
       }
-      const refreshed = await this.refreshOnce(row);
+      const refreshed = await this.refresh(row);
+      if (refreshed === 'temporarily_unavailable') {
+        this.backoff.recordFailure(key);
+        return this.resolveDuringBackoff(row, forceRefresh);
+      }
+      this.backoff.clear(key);
+      if (refreshed === 'reauth_required' && isDeviceGrant(row)) {
+        return { status: 'reauth_required', reason: DEVICE_SIGN_IN_EXPIRED };
+      }
       if (refreshed !== 'refreshed') return { status: refreshed };
-      row = await this.database<GrantRow>('github_user_grants')
-        .where({ github_user_id: githubUserId })
-        .first();
-      if (!row) return { status: 'reauth_required' };
-      if (row.status !== 'active') return reauthRequired(row);
+      return this.resolveCurrentRow(githubUserId);
     }
 
     return this.resolutionFromRow(row);
   }
 
-
-  private async refreshOnce(row: GrantRow): Promise<'refreshed' | 'reauth_required' | 'temporarily_unavailable'> {
-    const existing = this.refreshes.get(row.github_user_id);
-    if (existing) return existing;
-    const pending = this.refresh(row).finally(() => this.refreshes.delete(row.github_user_id));
-    this.refreshes.set(row.github_user_id, pending);
-    return pending;
+  private async resolveDuringBackoff(row: GrantRow, forceRefresh: boolean): Promise<GitHubUserGrantResolution> {
+    const expiresAt = timestamp(row.access_token_expires_at_ms);
+    if (row.status === 'active' && !forceRefresh && (expiresAt === undefined || expiresAt > Date.now())) {
+      return this.resolutionFromRow(row);
+    }
+    return { status: 'temporarily_unavailable' };
   }
 
   private async refresh(row: GrantRow): Promise<'refreshed' | 'reauth_required' | 'temporarily_unavailable'> {
     try {
       const refreshToken = decryptToken(row.refresh_token_encrypted!, this.environment);
-      const response = await this.requestRefresh(row.source, refreshToken);
+      const response = await requestGrantRefresh(this.fetchImpl, this.environment, row.source, refreshToken);
       if (response.error) {
+        if (isDeviceGrant(row) && deviceRefreshRequiresReauth({ error: response.error })) {
+          return this.markDeviceReauthRequired(row, { error: response.error });
+        }
         if (isUnrecoverableRefreshError(response.error)) {
           const marked = await this.markReauthRequiredIfCurrent(row, response.error);
           return marked ? 'reauth_required' : 'refreshed';
@@ -199,12 +227,7 @@ export class GitHubUserGrantService {
       if (!response.access_token) return 'temporarily_unavailable';
       const now = Date.now();
       await this.storeIfCurrent(row, {
-        id: row.github_user_id,
-        login: row.github_username,
         username: row.github_username,
-        displayName: row.github_username,
-        email: null,
-        avatarUrl: null,
         oauthSource: row.source,
         accessToken: response.access_token,
         refreshToken: response.refresh_token || refreshToken,
@@ -215,40 +238,51 @@ export class GitHubUserGrantService {
       });
       return 'refreshed';
     } catch (error) {
+      if (error instanceof RelayRefreshHttpError && isDeviceGrant(row) && deviceRefreshRequiresReauth(error)) {
+        return this.markDeviceReauthRequired(row, error);
+      }
       console.warn('GitHub user grant refresh failed:', (error as Error).message);
       return 'temporarily_unavailable';
     }
   }
 
+  /** The relay can never renew this device grant: the user signs in again. */
+  private async markDeviceReauthRequired(
+    row: GrantRow,
+    failure: { status?: number; error?: string },
+  ): Promise<'reauth_required' | 'refreshed'> {
+    const reason = [failure.status === undefined ? undefined : `HTTP ${failure.status}`, failure.error]
+      .filter(Boolean)
+      .join(' ');
+    console.warn(`Device sign-in grant for ${row.github_username} cannot be renewed `
+      + `(${reason}); a new sign-in is required`);
+    const marked = await this.markReauthRequiredIfCurrent(row, DEVICE_SIGN_IN_EXPIRED);
+    // Not marked: a newer sign-in or renewal replaced this credential.
+    return marked ? 'reauth_required' : 'refreshed';
+  }
+
   private currentRowQuery(row: GrantRow) {
-    let query = this.database<GrantRow>('github_user_grants')
+    const query = this.database<GrantRow>('github_user_grants')
       .where({
         github_user_id: row.github_user_id,
         access_token_encrypted: row.access_token_encrypted,
         status: row.status,
       });
-    query = row.refresh_token_encrypted === null
+    return row.refresh_token_encrypted === null
       ? query.whereNull('refresh_token_encrypted')
       : query.andWhere({ refresh_token_encrypted: row.refresh_token_encrypted });
-    return query;
   }
 
   private async storeIfCurrent(
     row: GrantRow,
-    user: GitHubUser,
+    user: GrantCredentials & Pick<GitHubUser, 'username' | 'oauthSource'>,
     grantRevision = issueOAuthGrantRevision(row.grant_revision),
     loginRevision = Number(row.login_revision),
   ): Promise<boolean> {
-    const accessToken = assertUserToken(user.accessToken || '');
     const values = {
       github_username: user.username,
       source: user.oauthSource || row.source,
-      access_token_encrypted: encryptToken(accessToken, this.environment),
-      refresh_token_encrypted: user.refreshToken
-        ? encryptToken(user.refreshToken.trim(), this.environment)
-        : null,
-      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
-      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+      ...this.credentialColumns(user),
       status: 'active' as const,
       last_error_code: null,
       grant_revision: grantRevision,
@@ -256,6 +290,15 @@ export class GitHubUserGrantService {
       updated_at: this.database.fn.now(),
     };
     return Number(await this.currentRowQuery(row).update(values)) === 1;
+  }
+
+  private credentialColumns(user: GrantCredentials) {
+    return {
+      access_token_encrypted: encryptToken(assertUserToken(user.accessToken || ''), this.environment),
+      refresh_token_encrypted: user.refreshToken ? encryptToken(user.refreshToken.trim(), this.environment) : null,
+      access_token_expires_at_ms: user.tokenExpiresAt ?? null,
+      refresh_token_expires_at_ms: user.refreshTokenExpiresAt ?? null,
+    };
   }
 
   private async markReauthRequiredIfCurrent(row: GrantRow, errorCode: string): Promise<boolean> {
@@ -323,12 +366,7 @@ export class GitHubUserGrantService {
       const sharedRevision = Number(shared.grantRevision);
       if (!this.isSharedGrantNewer(row, shared)) return null;
       const stored = await this.storeIfCurrent(row, {
-        id: row.github_user_id,
-        login: row.github_username,
         username: row.github_username,
-        displayName: row.github_username,
-        email: null,
-        avatarUrl: null,
         oauthSource: row.source,
         accessToken: shared.accessToken,
         refreshToken: shared.refreshToken,
@@ -346,10 +384,7 @@ export class GitHubUserGrantService {
         : this.resolveCurrentRow(row.github_user_id);
     } catch (error) {
       console.warn('Shared GitHub OAuth grant refresh failed:', (error as Error).message);
-      const expiresAt = timestamp(row.access_token_expires_at_ms);
-      return !forceRefresh && expiresAt !== undefined && expiresAt > Date.now()
-        ? null
-        : { status: 'temporarily_unavailable' };
+      return { status: 'temporarily_unavailable' };
     }
   }
 
@@ -385,34 +420,6 @@ export class GitHubUserGrantService {
       : sharedLoginRevision > durableLoginRevision;
   }
 
-  private async requestRefresh(source: GrantRow['source'], refreshToken: string): Promise<RefreshResponse> {
-    let endpoint: string;
-    let headers: Record<string, string> = { accept: 'application/json', 'content-type': 'application/json' };
-    let body: Record<string, string>;
-    if (source === 'connect') {
-      const relayUrl = this.environment.PROPR_GH_RELAY_URL?.trim().replace(/\/+$/, '');
-      const relayToken = this.environment.PROPR_GH_RELAY_TOKEN?.trim();
-      if (!relayUrl || !relayToken) throw new Error('ProPR Connect credentials are unavailable for GitHub reauthorization');
-      const refreshUrl = new URL(`${relayUrl}/auth/instance-grants/refresh`);
-      if (refreshUrl.protocol !== 'https:' && refreshUrl.hostname !== 'localhost' && refreshUrl.hostname !== '127.0.0.1') {
-        throw new Error('PROPR_GH_RELAY_URL must use HTTPS');
-      }
-      endpoint = refreshUrl.toString();
-      headers = { ...headers, authorization: `Bearer ${relayToken}` };
-      body = { refresh_token: refreshToken };
-    } else {
-      const clientId = this.environment.GH_OAUTH_CLIENT_ID?.trim();
-      const clientSecret = this.environment.GH_OAUTH_CLIENT_SECRET?.trim();
-      if (!clientId || !clientSecret) throw new Error('GitHub OAuth client credentials are unavailable for token refresh');
-      endpoint = 'https://github.com/login/oauth/access_token';
-      body = { client_id: clientId, client_secret: clientSecret, grant_type: 'refresh_token', refresh_token: refreshToken };
-    }
-    const response = await this.fetchImpl(endpoint, {
-      method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
-    });
-    if (!response.ok) throw new Error(`GitHub user grant refresh failed with HTTP ${response.status}`);
-    return response.json() as Promise<RefreshResponse>;
-  }
 }
 
 export const githubUserGrantService = new GitHubUserGrantService(

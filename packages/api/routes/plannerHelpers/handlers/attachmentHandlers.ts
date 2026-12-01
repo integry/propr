@@ -4,7 +4,7 @@
 
 import type { Response } from 'express';
 import type { FlatRequest as Request } from '../../../requestTypes.js';
-import { AttachmentService } from '@propr/core';
+import { AttachmentService, parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
 import type { MulterFile } from '@propr/core';
 import type { OwnershipResult } from '../types.js';
 import { validateUUID } from '../../validation.js';
@@ -80,11 +80,12 @@ export function createUploadAttachmentHandler(deps: UploadAttachmentDeps) {
         return;
       }
 
-      const ownership = await deps.verifyOwnership(req.params.id, req.user!.id);
+      const ownership = await deps.verifyOwnership(req.params.id, req.user!.id, ['context_config']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const attachment = await AttachmentService.processUpload(req.file as MulterFile, req.params.id, {
         tempRoot: deps.tempRoot,
+        planImport: parseExistingContextConfig(ownership.draft?.context_config as TaskDraftConfig | string | null)?.mode === 'import',
       });
       res.json(attachment);
     } catch (error) {

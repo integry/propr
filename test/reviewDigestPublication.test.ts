@@ -106,6 +106,22 @@ test('the digest lists the issue acceptance criteria with the agent statement fo
     });
 });
 
+test('publishes file citations at the implementation head in the summary, template and digest', async () => {
+    await withRepository(async ({ directory, base }) => {
+        const octokit = pullRequestOctokit({
+            '.propr/pr-template.md': '## summary\n{{summary}}\n\n## digest\n{{digest}}',
+        });
+        const citation = '[implementation](/home/node/workspace/app.js#L1)';
+        const body = await publish(octokit, directory, {
+            diffBase: base, issueBody: '## Acceptance criteria\n\n- Pads the value',
+        }, `Updated ${citation}.\n\nAcceptance criteria:\n- AC1: met — [worktree file](${directory}/app.js#L1)\n`);
+        assert.ok(body.includes('Updated [implementation](https://github.com/acme/app/blob/abcdef1234567/app.js#L1).'), body);
+        assert.ok(body.includes('— [worktree file](https://github.com/acme/app/blob/abcdef1234567/app.js#L1)'), body);
+        assert.ok(!body.includes('/home/node/workspace'), body);
+        assert.ok(!body.includes(directory), body);
+    });
+});
+
 test('without a pinned starting commit or a diff the description has no digest', async () => {
     await withRepository(async ({ directory, commit }) => {
         assert.ok(!(await publish(pullRequestOctokit(), directory, {})).includes('Review digest'));
@@ -151,13 +167,13 @@ test('a follow-up completion comment shows the digest of its commit after the su
 test('the digest is recorded as one task_history metadata event without changing the task state', async () => {
     const digest = buildReviewDigest([{ path: 'src/a.ts', linesAdded: 2, linesRemoved: 1 }], validation)!;
     const inserted: Array<Record<string, unknown>> = [];
-    await recordReviewDigestEvent('task-1', digest, logger, { database: fakeDatabase(inserted), currentState: async () => 'post_processing' });
+    await recordReviewDigestEvent('task-1', digest, logger, { database: fakeDatabase(inserted), currentState: async () => 'claude_execution' });
     assert.equal(inserted.length, 1);
     assert.equal(inserted[0].table, 'task_history');
-    assert.equal(inserted[0].state, 'post_processing');
+    assert.equal(inserted[0].state, 'claude_execution');
     assert.equal(inserted[0].reason, 'Review digest: 1 file (+2/−1): 0 high, 1 normal, 0 low risk; validation passed');
-    assert.deepEqual(JSON.parse(String(inserted[0].metadata)), { event: 'review.digest', reviewDigest: JSON.parse(JSON.stringify(digest)) });
-    assert.deepEqual(reviewDigestEvent(digest).metadata, { event: 'review.digest', reviewDigest: digest });
+    assert.deepEqual(JSON.parse(String(inserted[0].metadata)), { event: 'review.digest', description: 'Review Digest Prepared', reviewDigest: JSON.parse(JSON.stringify(digest)) });
+    assert.deepEqual(reviewDigestEvent(digest).metadata, { event: 'review.digest', description: 'Review Digest Prepared', reviewDigest: digest });
     const withCriteria = buildReviewDigest([{ path: 'src/a.ts', linesAdded: 2, linesRemoved: 1 }], validation, {}, {
         criteria: [{ id: 'AC1', text: 'Adds a' }, { id: 'AC2', text: 'Tests a' }], agentReport: '- AC1: met — `src/a.ts`',
     })!;

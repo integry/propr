@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { closeConnection, VISUAL_PREVIEW_SLOT } from '@propr/core';
 import type { ClaudeCodeResponse, UnprocessedComment } from '@propr/core';
+import { formatGitHubActor } from '@propr/shared';
 import { buildCompletionComment } from '../src/jobs/prCompletionComment.js';
 import { buildCommitMessage } from '../src/jobs/prCommentJobUtils.js';
 
@@ -57,9 +58,16 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         body: '/fix',
         author: 'integry',
         createdAt: new Date().toISOString(),
+    }, {
+        id: 5700144816,
+        body: '/fix',
+        author: 'propr-dev[bot]',
+        createdAt: new Date().toISOString(),
     }];
+    const authorsText = comments.map(comment => formatGitHubActor(comment.author)).join(', ');
     const summary = [
         'Implemented F2–F5 only.',
+        'Updated [example](/home/node/workspace/src/example.ts#L5-L8) and checked [logs](/tmp/run.log).',
         '',
         'Validation: 61 focused tests passed.',
         'No commits or preview files created.',
@@ -82,17 +90,22 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         pullRequestNumber: 2435,
         claudeResult: result,
         llm: 'gpt-6-astra',
-        authorsText: '@integry',
+        authorsText,
     });
     const comment = await buildCompletionComment({ commitHash: '8ce976cca544' }, comments, {
         changesSummary: summary,
         commitMessage,
         llm: 'gpt-6-astra',
-        authorsText: '@integry',
+        authorsText,
+        workspaceLinks: { repoOwner: 'contributor', repoName: 'fork', headSha: '8ce976cca544' },
     }, result);
 
     assert.match(comment, /Applied the requested follow-up changes.*8ce976c/);
+    assert.ok(comment.includes('- Comment 1 by @integry (ID: 5700144815✓)'));
+    assert.ok(comment.includes('- Comment 2 by [propr-dev](https://github.com/apps/propr-dev) (ID: 5700144816✓)'));
+    assert.ok(comment.includes('* **Requested By:** @integry, [propr-dev](https://github.com/apps/propr-dev)'));
     assert.match(comment, /Implemented F2–F5 only/);
+    assert.ok(comment.includes('[example](https://github.com/contributor/fork/blob/8ce976cca544/src/example.ts#L5-L8) and checked `logs`.'));
     assert.match(comment, /61 focused tests passed/);
     assert.doesNotMatch(commitMessage, /No commits|uncommitted/i);
     assert.doesNotMatch(comment, /No commits|uncommitted/i);

@@ -26,13 +26,13 @@ import {
     getCurrentPRHead,
     getCheckRunsStatusForRepo,
     AgentRegistry,
-    sweepConflictedPullRequests,
-    getMergeConflictSweepIntervalMs,
     enableConfigReadCache,
     invalidateConfigReadCache,
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
-    runMigrations
+    runMigrations,
+    readAgentIntakeBlocker,
+    type AgentIntakeBlocker,
 } from '@propr/core';
 import type { CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
 import { pollForPullRequestComments } from './polling/prCommentPolling.js';
@@ -43,6 +43,7 @@ import {
     monitoredRepositoryFilter,
     getBotUsername,
     getUserWhitelist,
+    getFollowupKeywords,
     getPrimaryProcessingLabels,
     loadSettingsFromConfig
 } from '@propr/core';
@@ -55,14 +56,18 @@ import { scheduleAgentRunSweeps } from './agentRunScheduler.js';
 import { scheduleUltrafixResumeSweep } from './daemon/ultrafixResumeSweep.js';
 import { scheduleEpicMergeProgressRetrySweep } from './daemon/epicMergeProgressRetrySweep.js';
 import { scheduleNoChangeCompletionRecoverySweep } from './daemon/noChangeCompletionRecoverySweep.js';
-import { scheduleAutoMergeSweep } from './daemon/autoMergeSweep.js';
+import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoMergeSweep.js';
+import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
+import { createDaemonWorkProducers } from './daemon/workProducers.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
 import { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
 import type { DetectedIssue } from './daemon/issueDetection.js';
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher, type RoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
+import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
+import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
 process.on('uncaughtException', (error: Error) => {
     logger.fatal({ error: error.message, stack: error.stack }, 'Uncaught exception in daemon');
@@ -83,9 +88,7 @@ const redisClient = new Redis({
 
 const POLLING_INTERVAL_MS = parseInt(process.env.POLLING_INTERVAL_MS || '60000', 10);
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
-const DEFAULT_MODEL_NAME = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel();
 const GITHUB_USER_BLACKLIST = (process.env.GITHUB_USER_BLACKLIST || '').split(',').filter(u => u);
-const PR_FOLLOWUP_TRIGGER_KEYWORDS = (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS !== undefined ? process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS : '').split(',').filter(k => k.trim()).map(k => k.trim());
 const ENABLE_PR_COMMENT_POLLING = process.env.ENABLE_PR_COMMENT_POLLING === undefined
     ? true
     : parseTruthyEnvValue(process.env.ENABLE_PR_COMMENT_POLLING);
@@ -93,13 +96,13 @@ const ENABLE_PR_COMMENT_POLLING = process.env.ENABLE_PR_COMMENT_POLLING === unde
 // Redis channel for real-time config update notifications
 const CONFIG_EVENT_CHANNEL = 'system:config:events';
 
-function getCommentConfig(): CommentEventConfig {
+function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
     return {
         redisClient,
-        PR_FOLLOWUP_TRIGGER_KEYWORDS,
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeBlocker(redisClient),
+        processCommentEvent,
     };
 }
 
@@ -124,26 +127,27 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
 
     const allDetectedIssues: DetectedIssue[] = [];
     const repos = getRepos();
-    await reconcileTaskIntentsSafely(redisClient, repos);
+    const intakeBlocker = await readAgentIntakeBlocker(redisClient);
+    const readBlocker = () => intakeBlocker ? Promise.resolve(intakeBlocker) : readAgentIntakeBlocker(redisClient);
+    const skipped = intakeBlocker ? undefined : await readSkippedIssuesByRepository(redisClient);
+    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
 
     for (const repoFullName of repos) {
         correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
 
         try {
-            const issues = await fetchIssuesForRepo(octokit, repoFullName, correlationId);
-
-            if (issues.length > 0) {
-                for (const issue of issues) {
-                    await processDetectedIssue(issue, correlationId, redisClient);
-                    allDetectedIssues.push(issue);
-                }
-            }
+            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, {
+                redis: redisClient, readBlocker, skipped: skipped?.get(repoFullName.toLowerCase()),
+            });
+            allDetectedIssues.push(...issues);
 
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
-                    PR_FOLLOWUP_TRIGGER_KEYWORDS,
-                    MODEL_LABEL_PATTERN
+                    GITHUB_BOT_USERNAME: getBotUsername(),
+                    PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
+                    MODEL_LABEL_PATTERN,
+                    readIntakeBlocker: readBlocker,
                 });
             }
 
@@ -158,27 +162,6 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
     }, 'Polling cycle completed');
 
     return allDetectedIssues;
-}
-
-// Safety net for merge-conflict auto-resolution: polling intake never sees push
-// events, and webhook deliveries can be missed. Only repositories whose effective
-// setting is on cost GitHub calls.
-function scheduleMergeConflictSweep(intakeMode: string): NodeJS.Timeout {
-    const intervalMs = getMergeConflictSweepIntervalMs(intakeMode);
-    let running = false;
-    const sweep = async (): Promise<void> => {
-        if (running) return;
-        running = true;
-        try {
-            await sweepConflictedPullRequests({ repositories: getRepos(), redisClient });
-        } catch (error) {
-            logger.error({ error: (error as Error).message }, 'Merge conflict sweep failed');
-        } finally {
-            running = false;
-        }
-    };
-    logger.info({ intakeMode, intervalMs }, 'Scheduled merge conflict sweep');
-    return setInterval(() => { void sweep(); }, intervalMs);
 }
 
 interface DaemonOptions {
@@ -204,7 +187,28 @@ function schedulePushRescueSweep(): NodeJS.Timeout {
     return setInterval(() => { void sweepPushRescues(); }, PUSH_RESCUE_SWEEP_INTERVAL_MS);
 }
 
-async function startDaemon(options: DaemonOptions = {}): Promise<void> {
+export interface StartedDaemon {
+    /** Stops intake, sweeps and the daemon's Redis clients. Never exits the process. */
+    close(): Promise<void>;
+}
+
+export interface DaemonStartOptions extends DaemonOptions {
+    /** Install the standalone SIGINT/SIGTERM handlers that close and exit (default true). */
+    installSignalHandlers?: boolean;
+    /**
+     * Close the process-wide task queue connection on close (default true). A
+     * composed process (all-in-one) keeps it open until its worker has drained.
+     */
+    closeSharedQueue?: boolean;
+    /**
+     * Composed process (all-in-one): an idle shutdown ends in this coordinated close of every component, exiting with
+     * at least `exitCode`, and with at least 1 when it is still running at `exitBy` (the wake arranged for scheduled work).
+     * Given, idle shutdown can stop the instance; a standalone daemon reports that it needs the composed process.
+     */
+    idleShutdownStop?: (exitCode?: number, options?: { exitBy?: number | null; activitySince?: number | null }) => void;
+}
+
+async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDaemon> {
     // No config, queue, or event intake may start against a partially migrated schema.
     await runMigrations();
 
@@ -227,15 +231,20 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
         const log = logger.withCorrelation(generateCorrelationId());
         await resumeDeferredContinuation({ owner, repo, pr: prNumber }, redisClient, log as unknown as Logger);
     });
+    // The sweeps that queue work, create runs or act on GitHub: an idle drain pauses them before its last check.
+    const producers = createDaemonWorkProducers(logger);
     // Retry obligations and deferred reviews are swept here too, so a daemon
     // without the API server and with polling off does not wait for a webhook.
-    const ultrafixResumeSweepInterval = scheduleUltrafixResumeSweep(redisClient);
-    const epicMergeProgressRetryInterval = scheduleEpicMergeProgressRetrySweep();
-    const noChangeCompletionRecoveryInterval = scheduleNoChangeCompletionRecoverySweep(redisClient);
-    const autoMergeSweepInterval = scheduleAutoMergeSweep();
+    const canAdmitWork = async () => !await readAgentIntakeBlocker(redisClient);
+    producers.add('Ultrafix resume sweep', () => scheduleUltrafixResumeSweep(redisClient, { canResume: canAdmitWork }));
+    producers.add('epic merge progress retry sweep', () => scheduleEpicMergeProgressRetrySweep());
+    producers.add('no-change completion recovery sweep', () => scheduleNoChangeCompletionRecoverySweep(redisClient));
+    producers.add('auto-merge sweep', () => scheduleAutoMergeSweep(undefined, async () => {
+        if (await canAdmitWork()) await sweepAutoMergeCandidates();
+    }));
 
     const repos = getRepos();
-    await reconcileTaskIntentsSafely(redisClient, repos);
+    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(await readAgentIntakeBlocker(redisClient)));
 
     if (repos.length === 0) {
         logger.warn('No repositories configured yet. The daemon will stay active and reload repositories added through setup or Settings.');
@@ -284,14 +293,13 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
     const worktreeSweepInterval = scheduleWorktreeSweep();
     // Fires scheduled agents, retries runs the cost gate deferred, fails runs
     // whose worker stopped, and revokes leftover run-scoped MCP grants.
-    const stopAgentRunSweeps = scheduleAgentRunSweeps();
+    producers.add('agent run sweeps', () => scheduleAgentRunSweeps());
     const stopManagedDiagnostics = scheduleManagedDiagnostics();
 
     let intervalId: NodeJS.Timeout | null = null;
     let routingService: RoutingWebSocketIntakeService | null = null;
     let routingStatusPublisher: RoutingStatusPublisher | null = null;
 
-    const commentConfig = getCommentConfig();
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const GITHUB_BOT_USERNAME = getBotUsername();
     const GITHUB_USER_WHITELIST = getUserWhitelist();
@@ -336,11 +344,11 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
         repositories: repos,
         primaryProcessingLabels: primaryProcessingLabels,
         modelLabelPattern: MODEL_LABEL_PATTERN,
-        defaultModelName: DEFAULT_MODEL_NAME,
+        defaultModelName: getDefaultModel(),
         botUsername: GITHUB_BOT_USERNAME || 'not configured',
         userWhitelist: GITHUB_USER_WHITELIST.length > 0 ? GITHUB_USER_WHITELIST : '',
         userBlacklist: GITHUB_USER_BLACKLIST.length > 0 ? GITHUB_USER_BLACKLIST : 'no users blocked',
-        prFollowupTriggerKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS.length > 0 ? PR_FOLLOWUP_TRIGGER_KEYWORDS : 'any comment triggers',
+        prFollowupTriggerKeywords: getFollowupKeywords(),
         resetPerformed: !!options.reset
     };
 
@@ -351,9 +359,10 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
     const initSharedWebhookHandler = async (): Promise<void> => {
         await initializeWebhookHandler({
             issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
-            commentProcessor: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => processCommentEvent(payload, eventType, correlationId, commentConfig),
-            commentDeletedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentDeleted(payload, eventType, correlationId, commentConfig),
-            commentEditedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentEdited(payload, eventType, correlationId, commentConfig),
+            commentProcessor: processCommentEventWrapper,
+            readIntakeBlocker: () => readAgentIntakeBlocker(redisClient),
+            commentDeletedHandler: handleCommentDeletedWrapper,
+            commentEditedHandler: handleCommentEditedWrapper,
             redisClient,
             repositoryFilter: monitoredRepositoryFilter,
         });
@@ -456,46 +465,68 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
     intervalId = intakeStartup.intervalId;
-    const mergeConflictSweepInterval = scheduleMergeConflictSweep(EVENT_INTAKE_MODE);
+    if (EVENT_INTAKE_MODE !== 'polling') {
+        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
+    }
+    producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
     routingService = intakeStartup.routingService;
     routingStatusPublisher = intakeStartup.routingStatusPublisher;
 
+    // In all-in-one the API is listening before the daemon starts. Finish direct
+    // recovery before arming idle shutdown so a long batch cannot itself be drained.
+    const recovery = recoverFromIdleWake({ redis: redisClient, routingService, intakeMode: EVENT_INTAKE_MODE, processStartedAt: performance.timeOrigin })
+        .catch((error: unknown) => logger.warn({ error: (error as Error).message }, 'Idle wake recovery failed'));
+    let closing = false;
+    let idleShutdown: DaemonIdleShutdown | null = null;
     const close = async (): Promise<void> => {
+        closing = true;
+        await idleShutdown?.stop();
         if (intervalId) clearInterval(intervalId);
         clearInterval(configReloadInterval);
-        clearInterval(ultrafixResumeSweepInterval);
-        for (const interval of [heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval, epicMergeProgressRetryInterval,
-            noChangeCompletionRecoveryInterval, autoMergeSweepInterval, mergeConflictSweepInterval]) if (interval) clearInterval(interval);
+        for (const interval of [heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval]) if (interval) clearInterval(interval);
         stopManagedDiagnostics();
-        await stopAgentRunSweeps();
+        await producers.stop();
         // Stop the routing service first so it can drain in-flight deliveries and
         // send their ACKs while the connection is still up, THEN stop the publisher
         // (which clears the published routing state). Clearing first would report the
         // routing path as down in Redis while it is still actively draining.
-        if (routingService) {
-            await routingService.stop();
-        }
+        if (routingService) await routingService.stop();
         if (routingStatusPublisher) await routingStatusPublisher.stop();
         await subscriberRedis.quit();
         await heartbeatRedis.quit();
         await redisClient.quit();
-        await shutdownQueue();
+        if (options.closeSharedQueue !== false) await shutdownQueue();
     };
-    const shutdown = async (signal: string): Promise<void> => {
-        logger.info(`Received ${signal}, shutting down gracefully...`);
-        await close();
-        process.exit(0);
-    };
-    process.on('SIGINT', () => { void shutdown('SIGINT'); });
-    process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+    // Composed (all-in-one), an idle stop closes every component together. Standalone, idle shutdown only reports
+    // its status: separate processes could not all be started again if a stop were called off, so it never stops.
+    if (options.installSignalHandlers !== false || options.idleShutdownStop) {
+        const startIdleController = () => {
+            if (closing) return;
+            idleShutdown = startDaemonIdleShutdown({ redis: redisClient, intakeMode: EVENT_INTAKE_MODE,
+                getRoutingService: () => routingService, producers, close, stopProcess: options.idleShutdownStop });
+        };
+        if (EVENT_INTAKE_MODE === 'direct_webhook') void recovery.then(startIdleController);
+        else startIdleController();
+    }
+    if (options.installSignalHandlers !== false) {
+        const shutdown = async (signal: string): Promise<void> => {
+            logger.info(`Received ${signal}, shutting down gracefully...`);
+            await close();
+            process.exit(0);
+        };
+        process.on('SIGINT', () => { void shutdown('SIGINT'); });
+        process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+    }
+    return { close };
 }
 
-const processCommentEventWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void | DeliveryDisposition> =>
-    processCommentEvent(payload, eventType, correlationId, getCommentConfig());
+const processCommentEventWrapper = (
+    payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker,
+): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
     handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
-    handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+    handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export {
     fetchIssuesForRepo,

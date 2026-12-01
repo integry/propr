@@ -39,6 +39,27 @@ test('repository config accepts visual preview types and trims instructions', ()
   }
 });
 
+test('preserves one repository-wide Connect inline policy across older clients and explicit edits', () => {
+  const preview = { enabled: true, types: ['image' as const] };
+  const saved = ['main', 'release'].map(id => ({
+    id, name: 'integry/propr', baseBranch: id, enabled: true,
+    visualPreview: { ...preview, connectInlinePreview: 'originals-only' as const },
+  }));
+  const incoming = [
+    { ...saved[0], visualPreview: { ...preview, instructions: 'Capture the dialog.' } },
+    { ...saved[1], visualPreview: preview },
+  ];
+  const updated = preserveRepoSettings(saved, incoming, incoming);
+  assert.deepEqual(updated.map(repo => repo.visualPreview?.connectInlinePreview), ['originals-only', 'originals-only']);
+  assert.ok(updated.every(repo => repo.visualPreview?.instructions === 'Capture the dialog.'));
+
+  const reset = [{ ...updated[0], visualPreview: { ...preview, connectInlinePreview: 'auto' as const } }, incoming[1]];
+  assert.deepEqual(preserveRepoSettings(updated, reset, reset).map(repo => repo.visualPreview?.connectInlinePreview), ['auto', 'auto']);
+
+  const invalid = normalizeRepoConfig({ ...saved[0], visualPreview: { ...preview, connectInlinePreview: true } });
+  assert.equal(invalid.ok, false);
+});
+
 test('repository config defaults omitted visual preview types', () => {
   const normalized = normalizeRepoConfig({
     id: 'repo-1',

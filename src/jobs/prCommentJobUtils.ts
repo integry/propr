@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import type { ReasoningLevel } from '@propr/shared';
+import { formatGitHubActor, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
@@ -48,12 +48,12 @@ export function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
         error: response.error,
         terminationReason: response.terminationReason,
         tokenUsage: response.tokenUsage,
-        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd }),
-        usageMetrics: response.usageMetrics ?? undefined
+        usageMetrics: response.usageMetrics ?? undefined,
+        computeUsage: response.computeUsage,
+        ...(response.providerCostUsd !== undefined && { providerCostUsd: response.providerCostUsd })
     };
 }
 
-const DEFAULT_MODEL_NAME: string | null = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel() || null;
 const REQUEUE_BUFFER_MS = parseInt(process.env.REQUEUE_BUFFER_MS || String(5 * 60 * 1000), 10);
 const REQUEUE_JITTER_MS = parseInt(process.env.REQUEUE_JITTER_MS || String(2 * 60 * 1000), 10);
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
@@ -83,7 +83,7 @@ export function buildCombinedComment(unprocessedComments: UnprocessedComment[]):
         combinedBodyHtml = unprocessedComments[0].body_html;
         commentAuthors = [unprocessedComments[0].author];
     } else {
-        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by @${comment.author}):\n${comment.body}`).join('\n\n---\n\n');
+        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
         // Combine HTML content too (for signed image URLs)
         const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
         combinedBodyHtml = htmlParts.length > 0 ? htmlParts.join('\n') : undefined;
@@ -140,7 +140,7 @@ export function buildCommitMessage(options: CommitMessageOptions): string {
     const commentReferences = unprocessedComments.map(c => `Comment by: @${c.author} (ID: ${c.id})`).join('\n');
     const terminationReason = resolveAgentTerminationReason(claudeResult);
     const partialExecutionNote = terminationReason ? `\n\nPartial execution: ${describeAgentTermination(terminationReason)}` : '';
-    const modelId = claudeResult.model || llm || DEFAULT_MODEL_NAME;
+    const modelId = claudeResult.model || llm || getDefaultModel();
     const references = `PR: #${pullRequestNumber}\n${commentReferences}\nModel: ${modelId ? getModelName(modelId) : 'unconfigured'}${partialExecutionNote}`;
     const body = `${publishableSummary || `Implemented changes requested by ${authorsText}`}\n\n${references}`;
     // No published summary means nothing to describe: the subject is the PR title.
@@ -178,6 +178,7 @@ ${reviewCommentsSection
 - Treat the original PR objective as immutable context, not as permission to expand the requested work.
 - DO NOT commit your changes - the system will handle the commit for you
 - Do not inspect or repair .git permissions. In your final response, do not mention that changes are uncommitted or that you did not create a commit; ProPR creates and reports the commit after you finish.
+- ${REPOSITORY_RELATIVE_SUMMARY_PATHS}
 - DO NOT create a new pull request
 - The repository is ${repoOwner}/${repoName}
 ${environmentRepairInstructions}
@@ -363,8 +364,8 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
 export interface CleanupOptions {
     /** False when the attempt failed before publishing its work. */
     success?: boolean;
-    /** Keep renewal active through slow deletion, then drain it before releasing. */
-    beforeReleaseLock?: () => Promise<void>;
+    /** Releases the lease after cleanup, including stopping any renewal. */
+    releaseLock?: () => Promise<boolean>;
     /** Capacity deferral keeps pending work on the same delayed job. */
     skipPendingCommentFollowup?: boolean;
     stateManager: WorkerStateManager; lockKey: string; lockToken: string;
@@ -401,8 +402,8 @@ export async function cleanupJob(options: CleanupOptions): Promise<void> {
         }
     }
 
-    await options.beforeReleaseLock?.();
-    if (await releasePRProcessingLock(redisClient, lockKey, lockToken)) {
+    const releaseLock = options.releaseLock ?? (() => releasePRProcessingLock(redisClient, lockKey, lockToken));
+    if (await releaseLock()) {
         correlatedLogger.debug('Released PR processing lock');
     }
 

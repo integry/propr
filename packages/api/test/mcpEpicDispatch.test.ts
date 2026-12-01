@@ -496,6 +496,46 @@ test('UI initiated epic runs every remaining issue through the queue and finaliz
   assert.equal(labelCalls.filter(call => call.number === 999).length, 1);
 });
 
+test('a sparse imported plan publishes and executes as an epic', async () => {
+  const plan = [
+    { id: 'first', title: 'Add export command', body: '', implementation: '', dependsOn: [] },
+    { id: 'second', title: 'Document export command', body: 'After #1', implementation: '', dependsOn: ['first'] },
+  ];
+  await database('plan_issues').where({ draft_id: planId }).delete();
+  await database('task_drafts').where({ draft_id: planId }).update({
+    status: 'review', plan_json: JSON.stringify(plan), context_config: JSON.stringify({ mode: 'import', baseBranch: 'main' }),
+  });
+  const revision = (await database('task_drafts').where({ draft_id: planId }).first()).mcp_revision;
+  const publish = tools.find(tool => tool.name === 'publish_plan')!;
+  const titles: string[] = [];
+  const publisher = { ...principal, github: {
+    request: async (route: string, input: { title: string; body: string }) => {
+      if (route.endsWith('/dependencies/blocked_by')) return { data: [] };
+      assert.equal(route, 'POST /repos/{owner}/{repo}/issues');
+      assert.doesNotMatch(input.body, /## Implementation|Acceptance Criteria/);
+      const number = 10 * titles.push(input.title);
+      return { data: { number, id: number * 100, html_url: `https://github.com/acme/repo/issues/${number}`, title: input.title } };
+    },
+  } };
+  await publish.run({ principal: publisher, operationId: 'publish-import', args: publish.schema.parse({
+    repository, planId, expectedRevision: revision, idempotencyKey: 'publish-import',
+  }) } as never);
+  assert.deepEqual(titles, plan.map(item => item.title));
+  const published = await database('task_drafts').where({ draft_id: planId }).first();
+  assert.equal(published.status, 'executed');
+  assert.equal(JSON.parse(published.context_config).mode, 'import');
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+
+  epicPR = { number: 999, labels: [] };
+  assert.equal((await startFromUI(10, true)).status, 200);
+  assert.deepEqual((await core.getEpicExecutionQueue(planId))?.issues, [10, 20]);
+  for (const number of [10, 20]) {
+    await completePlanIssue(number);
+    await core.startEpicQueueHead(planId);
+  }
+  assert.equal((await core.getEpicExecutionQueue(planId))?.status, 'completed');
+});
+
 test('a completed MCP subset stays idle until the UI queues and completes the remainder', async () => {
   epicPR = { number: 999, labels: [] };
   await database('plan_issues').where({ draft_id: planId }).update(models[0]);

@@ -150,7 +150,7 @@ test('fast analysis model describes the review context scout', () => {
   const entry = SETTINGS_CATALOG.find(setting => setting.id === 'models.analysis_model_fast');
   assert.equal(entry?.label, 'Fast analysis model');
   assert.equal(entry?.description, 'Used by /review to gather repository context before the review.');
-  assert.deepEqual(entry?.env, ['ANALYSIS_MODEL_FAST']);
+  assert.equal(entry?.env, undefined);
   assert.ok(!SETTINGS_CATALOG.some(setting => setting.id === 'automation.auto_followup_score_threshold'));
 });
 

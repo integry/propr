@@ -1,3 +1,4 @@
+import { getBotUsername, getFollowupKeywords, getUserWhitelist } from '../daemon/configLoader.js';
 import logger from './logger.js';
 import type { Logger } from 'pino';
 
@@ -36,21 +37,21 @@ export function filterCommentByAuthor(commentAuthor: string, userType: string | 
 
     const correlatedLogger: Logger = correlationId ? logger.withCorrelation(correlationId) : logger as unknown as Logger;
 
-    const GITHUB_BOT_USERNAME = process.env.GITHUB_BOT_USERNAME;
-    const GITHUB_USER_WHITELIST: string[] = (process.env.GITHUB_USER_WHITELIST ?? '').split(',').filter(u => u).map(u => u.trim());
+    const botUsername = getBotUsername();
+    const allowlist = getUserWhitelist();
     const GITHUB_USER_BLACKLIST: string[] = (process.env.GITHUB_USER_BLACKLIST ?? '').split(',').filter(u => u).map(u => u.trim());
 
-    if (GITHUB_USER_WHITELIST.length > 0) {
+    if (allowlist.length > 0) {
         const normalizedAuthor = commentAuthor.replace('[bot]', '');
 
-        if (!GITHUB_USER_WHITELIST.includes(commentAuthor) && !GITHUB_USER_WHITELIST.includes(normalizedAuthor)) {
+        if (!allowlist.includes(commentAuthor) && !allowlist.includes(normalizedAuthor)) {
             correlatedLogger.debug({ commentAuthor }, 'Comment author not in whitelist, skipping');
             return { shouldFilter: true, reason: 'not_in_whitelist' };
         }
         return { shouldFilter: false, reason: null };
     }
 
-    if (GITHUB_BOT_USERNAME && commentAuthor === GITHUB_BOT_USERNAME) {
+    if (botUsername && commentAuthor === botUsername) {
         correlatedLogger.debug({ commentAuthor }, 'Skipping configured bot username');
         return { shouldFilter: true, reason: 'bot_own_comment' };
     }
@@ -79,10 +80,8 @@ export function filterCommentByAuthor(commentAuthor: string, userType: string | 
  * @param correlationId - Correlation ID for logging
  * @returns Object with isTriggered boolean and extractedLlm string or null
  */
-export function checkCommentTrigger(commentBody: string | null | undefined, correlationId: string | null = null): TriggerResult {
+export function checkCommentTrigger(commentBody: string | null | undefined, correlationId: string | null = null, keywords = getFollowupKeywords()): TriggerResult {
     const correlatedLogger: Logger = correlationId ? logger.withCorrelation(correlationId) : logger as unknown as Logger;
-
-    const PR_FOLLOWUP_TRIGGER_KEYWORDS: string[] = (process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS !== undefined ? process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS : '').split(',').filter(k => k.trim()).map(k => k.trim());
 
     if (!commentBody) {
         return { isTriggered: false, extractedLlm: null };
@@ -91,10 +90,10 @@ export function checkCommentTrigger(commentBody: string | null | undefined, corr
     let isTriggered = false;
     let extractedLlm: string | null = null;
 
-    if (PR_FOLLOWUP_TRIGGER_KEYWORDS.length > 0) {
-        isTriggered = PR_FOLLOWUP_TRIGGER_KEYWORDS.some(keyword => commentBody.includes(keyword));
+    if (keywords.length > 0) {
+        isTriggered = keywords.some(keyword => commentBody.includes(keyword));
 
-        for (const keyword of PR_FOLLOWUP_TRIGGER_KEYWORDS) {
+        for (const keyword of keywords) {
             const llmMatch = commentBody.match(new RegExp(`${keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:([\\w.-]+)`));
             if (llmMatch) {
                 extractedLlm = llmMatch[1];
@@ -107,7 +106,7 @@ export function checkCommentTrigger(commentBody: string | null | undefined, corr
 
     if (!isTriggered) {
         correlatedLogger.debug({
-            hasKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS.length > 0
+            hasKeywords: keywords.length > 0
         }, 'Comment does not contain trigger keywords, skipping');
     }
 

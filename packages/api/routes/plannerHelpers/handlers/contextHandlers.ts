@@ -7,6 +7,8 @@ import type { FlatRequest } from '../../../requestTypes.js';
 import { Knex } from 'knex';
 import crypto from 'crypto';
 import {
+  parseExistingContextConfig,
+  type TaskDraftConfig,
   generateContextPreview,
   BranchNotFoundError,
   ContextTokenLimitError,
@@ -129,6 +131,9 @@ export function createPreviewContextHandler(deps: PreviewContextDeps) {
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const draft = ownership.draft!;
+      if (parseExistingContextConfig(draft.context_config as TaskDraftConfig | string | null)?.mode === 'import') {
+        res.status(400).json({ error: 'Plan imports do not use a context preview' }); return;
+      }
       preparationClaimed = claimDraftPreparation(draftId, 'context-preview');
       if (!preparationClaimed) {
         res.status(409).json({ error: 'Another planner operation is still running for this draft' });

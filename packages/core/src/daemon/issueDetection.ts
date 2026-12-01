@@ -13,6 +13,7 @@ import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
 import { hasStaleTriggerLabels, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
+import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 
 export type { DetectedIssue };
@@ -169,7 +170,10 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
     }
 }
 
-export async function processDetectedIssue(issue: DetectedIssue, correlationId: string, redisClient: Redis): Promise<DeliveryDisposition> {
+export async function processDetectedIssue(
+    issue: DetectedIssue, correlationId: string, redisClient: Redis,
+    readBlocker?: () => Promise<AgentIntakeBlocker | null>,
+): Promise<DeliveryDisposition> {
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const repoFullName = `${issue.repoOwner}/${issue.repoName}`;
 
@@ -208,6 +212,11 @@ export async function processDetectedIssue(issue: DetectedIssue, correlationId: 
             ? 'Trigger actor not in whitelist, skipping'
             : 'No triggeredBy on issue — skipping (fail closed). Check that all DetectedIssue producers populate triggeredBy.');
         return { status: 'ignored', reason: 'user_not_allowed' };
+    }
+
+    const blocker = await readBlocker?.();
+    if (blocker) {
+        return skipAgentIntake(redisClient, { repository: repoFullName, number: issue.number, kind: 'issue' }, blocker);
     }
 
     // Only a trigger reapplication is renewed intent. Unrelated label events
@@ -346,7 +355,10 @@ export async function processDetectedIssue(issue: DetectedIssue, correlationId: 
     }
 }
 
-export async function fetchIssuesForRepo(octokit: PaginatedOctokitInstance, repoFullName: string, correlationId: string): Promise<DetectedIssue[]> {
+export async function fetchIssuesForRepo(
+    octokit: PaginatedOctokitInstance, repoFullName: string, correlationId: string,
+    recovery?: { issueNumbers: ReadonlySet<number>; includeOtherIssues?: boolean; onNoLongerEligible: (numbers: number[]) => Promise<void> },
+): Promise<DetectedIssue[]> {
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const [owner, repo] = repoFullName.split('/');
 
@@ -381,7 +393,7 @@ export async function fetchIssuesForRepo(octokit: PaginatedOctokitInstance, repo
             }
 
             const filteredIssues = allIssues.filter(issue => {
-                if (issue.pull_request) return false;
+                if (issue.pull_request || (recovery && !recovery.includeOtherIssues && !recovery.issueNumbers.has(issue.number))) return false;
 
                 const labelNames = issue.labels.map(label =>
                     typeof label === 'string' ? label : label.name
@@ -427,6 +439,10 @@ export async function fetchIssuesForRepo(octokit: PaginatedOctokitInstance, repo
         // sequential timeline API calls when many issues match at once.
         const MAX_CONCURRENT_TIMELINE = 5;
         const items = response.data.items;
+        if (recovery) {
+            const eligible = new Set(items.map(item => item.number));
+            await recovery.onNoLongerEligible([...recovery.issueNumbers].filter(number => !eligible.has(number)));
+        }
         for (let i = 0; i < items.length; i += MAX_CONCURRENT_TIMELINE) {
             const batch = items.slice(i, i + MAX_CONCURRENT_TIMELINE);
             const results = await Promise.all(batch.map(async (issue) => {

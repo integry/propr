@@ -21,7 +21,7 @@ export interface ConfigReloadSubscription {
   close(): Promise<void>;
 }
 
-const RELOADABLE_SUBTYPES = ['settings_update', 'repos_update', 'mcp_settings_update'];
+const RELOADABLE_SUBTYPES = ['settings_update', 'repos_update', 'mcp_settings_update', 'followup_keywords_update'];
 
 function parseConfigUpdateSubtype(message: string): string | undefined {
   const event = JSON.parse(message) as { type?: unknown; subtype?: unknown };

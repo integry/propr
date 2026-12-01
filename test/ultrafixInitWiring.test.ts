@@ -22,6 +22,7 @@ await mock.module('@propr/core', {
         setUltrafixCheckRunHook,
         generateCorrelationId: () => 'init-correlation-id',
         logger: { ...logger, withCorrelation: () => logger },
+        readAgentIntakeBlocker: async () => null,
         areAllChecksPassing,
         getCurrentPRHead,
         getCheckRunsStatusForRepo,

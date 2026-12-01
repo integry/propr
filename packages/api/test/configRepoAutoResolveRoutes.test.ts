@@ -16,6 +16,7 @@ after(async () => {
 function createResponse() {
   return {
     statusCode: 200,
+    setHeader() {},
     body: undefined as Record<string, unknown> | undefined,
     status(code: number) {
       this.statusCode = code;
@@ -168,6 +169,7 @@ test('GET repository config returns the merge-conflict override and omits it whe
 
   await routes.getRepos({} as never, response as never);
 
+  assert.equal(response.statusCode, 200);
   const repos = response.body?.repos_to_monitor as RepoToMonitor[];
   assert.equal(repos[0].autoResolveMergeConflicts, false);
   assert.equal('autoResolveMergeConflicts' in repos[1], false);

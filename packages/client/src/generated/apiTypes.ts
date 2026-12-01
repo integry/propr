@@ -7,6 +7,45 @@
  */
 /* eslint-disable */
 
+/** Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller. */
+export interface AgentExecutionCapabilitySummary {
+  defaultRuntime: string;
+  activeRuntimes: string[];
+  runtimes: Array<{
+    runtime: string;
+    bindMounts: boolean;
+    goals: boolean;
+    playgroundWithoutRepository: boolean;
+    restrictedNetwork: "proxy" | "dns-allowlist" | "supported" | "refused";
+    runtimePackages: boolean;
+    mcpPrivateNetwork: boolean;
+    mcpReachableUrl: boolean;
+    mcpReverseForward: boolean;
+    /** Configuration guidance when agent runs cannot reach ProPR MCP. */
+    mcpUnavailable?: string;
+    reattach: boolean;
+    workspaceTransports: Array<"bind" | "clone" | "none">;
+    extensions: {
+      skills: boolean;
+      remoteMcp: boolean;
+      packageMcp: boolean;
+      catalogMcp: boolean;
+    };
+    agentTypes: string[];
+    cliVersion: "selectable" | "pinned" | "image";
+  }>;
+  agents: {
+    id: string;
+    alias: string;
+    runtime: string;
+    typeSupported?: boolean;
+    cliVersionRefusal?: string;
+    pinnedCliVersion?: string;
+  }[];
+  flyBeta: boolean;
+  flyBetaDismissed: boolean;
+}
+
 /** Admission state of one direct agent. */
 export interface AgentRunAdmissionAgent {
   /** Direct agent alias (never a synthetic alias). */
@@ -72,6 +111,14 @@ export interface AgentRunAdmissionReport {
     unavailable?: string;
   };
   agents: AgentRunAdmissionAgent[];
+  spritePool?: {
+    cap: number;
+    inUse: number;
+    idle: number;
+    provisioning: number;
+    orphansDeleted: number;
+    awaitingCleanup: number;
+  };
   queueWorkers: {
     label: string;
     inUse: number | null;
@@ -91,8 +138,52 @@ export interface AgentRunAdmissionReport {
     /** Why repository usage could not be read; `repositories` is then empty and means unknown, not idle. */
     unavailable?: string;
   };
+  /** Null when the runtime selection could not be resolved; see `runtimeUnavailable`. */
+  runtime: AgentRunAdmissionRuntime | null;
+  runtimeUnavailable?: string;
   /** Subscription usage is reported elsewhere; this says where. */
   subscriptionUsage: string;
+}
+
+/** What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks. */
+export interface AgentRunAdmissionRuntime {
+  /** Default agent runtime (an agent's own `runtime` setting can select another, checked the same way at launch). */
+  runtime: string;
+  selectedBy: "PROPR_AGENT_RUNTIME" | "default";
+  /** Runtimes this process can launch. */
+  registered: string[];
+  capabilities: {
+    bindMounts: boolean;
+    /** Outbound traffic can be confined to the run's host/port allowlist. */
+    restrictedNetwork: boolean;
+    /** Runs can join the private network that reaches ProPR MCP. */
+    mcpPrivateNetwork: boolean;
+    /** Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking). */
+    mcpReachableUrl: boolean;
+    reattach: boolean;
+  };
+  network: {
+    /** Instance network mode; null when the policy could not be read (runs then fail closed). */
+    instanceMode: "open" | "restricted" | null;
+    enforced: boolean | null;
+    /** enforced: restricted runs are confined; refused: admission refuses them before launch instead of running them open. */
+    restrictedRuns: "enforced" | "refused";
+    /** How the runtime confines restricted runs. */
+    enforcement: {
+      method: string;
+      description: string;
+    } | null;
+    /** The error a restricted run gets on this runtime. */
+    refusal?: string;
+    /** The instance mode is restricted and enforced, and this runtime cannot enforce it: runs are being refused now. False for a restricted default that is not enforced: only runs whose effective policy remains restricted are refused. */
+    refusingRuns: boolean;
+    unavailable?: string;
+  };
+  mcp: {
+    /** How runs granted ProPR MCP reach it on this runtime. */
+    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable";
+    reason: string;
+  };
 }
 
 /** Admitted executions by state. */
@@ -235,6 +326,28 @@ export interface CostRow {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+}
+
+export interface CreatePlannerDraftRequest {
+  /** Target repository in owner/repo format. */
+  repository: string;
+  /** Request for generation or pasted source text for an import. Omit for an attachment-only import. */
+  prompt?: string;
+  /** Defaults to generate. Import converts the source without reading repository code. */
+  mode?: "generate" | "import";
+  /** To-do IDs to link to the draft. */
+  todoIds?: string[];
+}
+
+export interface CreatedPlannerDraft {
+  draft_id: string;
+  repository: string;
+  initial_prompt: string | null;
+  name: string;
+  status: "draft";
+  /** Serialized draft configuration, including mode when specified. */
+  context_config: string | null;
+  [key: string]: unknown;
 }
 
 export interface DemoModeStatus {
@@ -744,6 +857,78 @@ export interface Health {
   status: "ok";
 }
 
+/** Idle shutdown setting and live status. */
+export interface IdleShutdownSettings {
+  /** Effective switch. Off unless an operator turns it on. */
+  enabled: boolean;
+  afterMs: number;
+  /** The window in `.env` form, for example `15m`. */
+  after: string;
+  source: "environment" | "settings" | "default";
+  /** `PROPR_IDLE_SHUTDOWN` or `PROPR_IDLE_SHUTDOWN_AFTER` is set, so the setting cannot be changed here. */
+  environmentManaged: boolean;
+  environment: {
+    [key: string]: string | null;
+  };
+  warnings: string[];
+  /** Null until the daemon has published a status. */
+  status: IdleShutdownStatus | null;
+}
+
+/** Change the idle shutdown instance setting. */
+export interface IdleShutdownSettingsRequest {
+  enabled: boolean;
+  /** Duration between `1m` and `24h`, for example `15m` or `1h30m`. Keeps the saved value when omitted. */
+  after?: string;
+}
+
+/** The daemon's idle detector status, refreshed every 30 seconds. */
+export interface IdleShutdownStatus {
+  enabled: boolean;
+  afterMs: number;
+  source: "environment" | "settings" | "default";
+  /** Whether every signal is quiet and nothing is due within the window. */
+  idle: boolean;
+  idleSince: string | null;
+  /** When the instance stops if nothing changes; null while not idle or when disabled. */
+  shutdownAt: string | null;
+  /** What keeps the instance awake right now. */
+  blockers: Array<{
+    signal: "queue_jobs" | "agent_runs" | "ui_sessions" | "mcp_requests" | "http_requests" | "followup_handoffs" | "connect_deliveries" | "goals" | "ultrafix_loops" | "scheduled_work" | "separate_processes" | "unavailable";
+    detail: string;
+  }>;
+  /** Next due time of scheduled work: the wake hint published before an idle exit. */
+  nextDueAt: string | null;
+  checkedAt: string;
+  lastShutdown: {
+    shutdownAt: string;
+    reason: string;
+    idleForMs: number;
+    nextDueAt: string | null;
+  } | null;
+  lastWake: {
+    webhookRecovery?: {
+      scanned: number;
+      failed: number;
+      redelivered: number;
+      skipped: number;
+      error?: string;
+    };
+    wokeAt: string;
+    source: "http" | "connect_ping" | "schedule" | "unknown";
+    /** Process start to daemon ready. */
+    coldStartMs: number;
+    sleptMs: number | null;
+    shutdownAt: string | null;
+  } | null;
+  [key: string]: unknown;
+}
+
+/** The instance is running. */
+export interface IdleWakeAccepted {
+  status: "awake";
+}
+
 export interface InstanceDatabaseExport {
   version: 1;
   instanceId: string;
@@ -776,6 +961,38 @@ export interface InstanceRepositoryInventory {
     estimatedBytes: number | null;
     protectedReasons: Array<"partial_generated_cleanup" | "busy" | "unknown_use" | "recent_use" | "unknown_ownership" | "unsafe_path" | "private_work" | "worktrees" | "local_history" | "salvage" | "remote_unavailable" | "unknown_git_state" | "changed" | "unsupported">;
   }>;
+}
+
+/** The Sprites this instance created, from the Sprites organization of its token. */
+export interface InstanceSprites {
+  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  configured: boolean;
+  /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
+  prefix: string | null;
+  count: number;
+  /** Pool Sprites running an agent or being provisioned; these block removal. */
+  busy: number;
+  capacity?: SpriteCapacity;
+  sprites: Array<{
+    /** Starts with the instance prefix `propr-<marker>-`. */
+    name: string;
+    status: string | null;
+    createdAt: string | null;
+  }>;
+}
+
+/** Remove every Sprite of this instance. */
+export interface InstanceSpritesRemoveRequest {
+  /** The number of Sprites the administrator confirmed. */
+  count: number;
+}
+
+/** Result of removing this instance's Sprites. */
+export interface InstanceSpritesRemoved {
+  deleted: number;
+  /** Names that could not be deleted. */
+  failed: string[];
+  [key: string]: unknown;
 }
 
 export interface InstanceStorageCapabilities {
@@ -889,6 +1106,20 @@ export interface LegacyError {
   [key: string]: unknown;
 }
 
+export interface McpSetup {
+  enabled: boolean;
+  resource?: string;
+  reachability: "public" | "local-only" | "connect-pending";
+  managedByConnect: boolean;
+  connectedAppsUrl: string | null;
+  moreApps: boolean;
+  apps: Array<{
+    id: string;
+    name: string;
+    lastUsedAt?: string | null;
+  }>;
+}
+
 export interface NotificationUnreadCount {
   unreadCount: number;
 }
@@ -990,6 +1221,18 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+/** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
+export interface SpriteCapacity {
+  poolSize: number;
+  maxPoolSize: number;
+  workerConcurrency: number;
+}
+
+/** New maximum number of task Sprites. */
+export interface SpriteCapacityRequest {
+  poolSize: number;
 }
 
 /** The assignees of a task's GitHub issue or pull request. */
@@ -1207,6 +1450,12 @@ export interface TaskSubmissionExtensions {
   skills: {
     name: string;
   }[];
+  runtimeHints?: {
+    runtime: string;
+    restrictedNetwork?: "refused" | "dns-allowlist";
+    droppedExtensions?: string[];
+    droppedCatalogStdio?: string[];
+  };
   /** Present when the agent's runtime does not use extensions but library items would otherwise apply; New Task shows a note naming the agent. */
   unsupported?: {
     agentAlias: string;

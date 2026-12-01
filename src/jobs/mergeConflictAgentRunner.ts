@@ -264,6 +264,7 @@ export async function handleMergeWithAgent(options: {
     let comment = buildMergeConflictComment({
         wasCleanMerge,
         commitHash: publishedCommitHash, baseBranch, headBranch: publishedBranchName, conflictedFiles,
+        workspaceLinks: { ...publication.target, headSha: publishedCommitHash, workspacePath: options.worktreeInfo.worktreePath },
         resolutionSummary: claudeResult.summary, model: claudeResult.model || resolvedModel,
         executionTimeMs: claudeResult.executionTime, taskUrl,
     });

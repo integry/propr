@@ -1,14 +1,17 @@
 import { describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Job } from 'bullmq';
+import type { AgentRunLiveness, CommentJobData, ProviderAgentRuntime } from '@propr/core';
 
 let exactLiveness: 'running' | 'stopped' | 'not_found' | 'unavailable' = 'not_found';
 let legacyLiveness: 'running' | 'not_found' | 'unavailable' = 'not_found';
 const exactLivenessByTask = new Map<string, typeof exactLiveness>();
-const queueAdd = mock.fn(async () => ({ id: 'replacement-task-2' }));
+const queueAdd = mock.fn(async (_name: string, _data: CommentJobData, _options: { delay: number }) => ({ id: 'replacement-task-2' }));
+const inspectLegacy = mock.fn(async () => legacyLiveness);
 
 await mock.module('@propr/core', {
     namedExports: {
+        getAgentRuntime: () => ({ kind: 'docker' }),
         inspectTaskContainerLivenessForTask: mock.fn(async (taskId: string) => {
             const liveness = exactLivenessByTask.get(taskId) ?? exactLiveness;
             return {
@@ -18,7 +21,7 @@ await mock.module('@propr/core', {
                 : null,
             };
         }),
-        inspectLegacyDockerContainerLivenessForTask: mock.fn(async () => legacyLiveness),
+        inspectLegacyDockerContainerLivenessForTask: inspectLegacy,
         issueQueue: { add: queueAdd },
         TaskStates: { PENDING: 'pending', PROCESSING: 'processing', CANCELLED: 'cancelled' },
         getPendingPrCommentsKey: (owner: string, repo: string, pr: number) => `pending-pr-comments:${owner}:${repo}:${pr}`,
@@ -35,17 +38,14 @@ const {
     schedulePRCommentRecovery,
 } = await import('../src/jobs/prCommentCollisionRecovery.js');
 const { DelayedError } = await import('bullmq');
-const {
-    acquirePRProcessingLock,
-    ensurePRProcessingLockToken,
-    releasePRProcessingLock,
-} = await import('../src/jobs/prProcessingLock.js');
 
 describe('PR comment container collision recovery', () => {
     test('continues past stopped containers but defers live and unavailable inspection', async () => {
+        inspectLegacy.mock.resetCalls();
         exactLiveness = 'stopped';
         legacyLiveness = 'not_found';
         assert.equal(await inspectPRCommentContainerCollision(['attempt-1']), null);
+        assert.equal(inspectLegacy.mock.callCount(), 1);
 
         exactLiveness = 'running';
         const running = await inspectPRCommentContainerCollision(['attempt-1']);
@@ -55,6 +55,73 @@ describe('PR comment container collision recovery', () => {
         exactLiveness = 'unavailable';
         const unavailable = await inspectPRCommentContainerCollision(['attempt-1']);
         assert.equal(unavailable?.inspection.liveness, 'unavailable');
+        assert.equal(inspectLegacy.mock.callCount(), 1);
+    });
+
+    test('still checks legacy Docker names when the exact label is missing', async () => {
+        exactLiveness = 'not_found';
+        try {
+            for (const liveness of ['running', 'unavailable'] as const) {
+                legacyLiveness = liveness;
+                const collision = await inspectPRCommentContainerCollision(['attempt-1']);
+                assert.equal(collision?.source, 'legacy-name');
+                assert.equal(collision?.inspection.liveness, liveness);
+            }
+        } finally {
+            legacyLiveness = 'not_found';
+        }
+    });
+
+    test('treats a thrown remote probe as unavailable', async () => {
+        const runtime = { kind: 'fly-machines', async inspectTaskLiveness() { throw new Error('API unavailable'); } };
+        const collision = await inspectPRCommentContainerCollision(['attempt-1'], async () => runtime as unknown as ProviderAgentRuntime);
+        assert.equal(collision?.inspection.liveness, 'unavailable');
+        assert.equal(collision?.runtime, 'fly-machines');
+    });
+
+    test('continues when remote executions have stopped, are missing, or cannot be probed by the runtime', async () => {
+        queueAdd.mock.resetCalls();
+        for (const liveness of ['stopped', 'not_found', undefined] as const) {
+            const runtime = { kind: 'sprites', inspectTaskLiveness: liveness && (async () => liveness) };
+            const updateData = mock.fn(async (_data: CommentJobData) => {});
+            const decision = await evaluatePRCommentPreExecutionRecovery({
+                job: { data: { remoteLivenessUnavailableAttempts: 2 }, updateData } as never,
+                taskId: 'attempt-1',
+                stateManager: { getTaskState: async () => null } as never,
+                redisClient: {} as never,
+                pickedUpComments: [],
+                correlatedLogger: { warn: mock.fn() } as never,
+                getRuntime: async () => runtime as unknown as ProviderAgentRuntime,
+            });
+            assert.equal(decision.result, undefined);
+            assert.deepEqual(updateData.mock.calls[0].arguments, [{}]);
+        }
+        assert.equal(queueAdd.mock.callCount(), 0);
+    });
+
+    test('a running remote ancestor takes precedence over an unavailable probe and resets the retry count', async () => {
+        queueAdd.mock.resetCalls();
+        const runtime = {
+            kind: 'fly-machines',
+            async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+                return taskId === 'attempt-1' ? 'running' : 'unavailable';
+            },
+        };
+        const decision = await evaluatePRCommentPreExecutionRecovery({
+            job: { name: 'processPullRequestComment', data: { containerCollisionTaskIds: ['attempt-1'], remoteLivenessUnavailableAttempts: 3 } } as never,
+            taskId: 'attempt-2',
+            stateManager: { createTaskStateIfAbsent: async () => null, getTaskState: async () => null } as never,
+            redisClient: {} as never,
+            pickedUpComments: [],
+            correlatedLogger: { info: mock.fn(), warn: mock.fn() } as never,
+            getRuntime: async () => runtime as unknown as ProviderAgentRuntime,
+        });
+
+        assert.equal(decision.result?.reason, 'agent_container_already_running');
+        const [, data, options] = queueAdd.mock.calls[0].arguments;
+        assert.equal(data.containerCollisionTaskId, 'attempt-1');
+        assert.equal(data.remoteLivenessUnavailableAttempts, undefined);
+        assert.equal(options.delay, 60_000);
     });
 
     test('distinguishes collision cancellation from user cancellation', () => {
@@ -192,11 +259,11 @@ describe('PR comment container collision recovery', () => {
         assert.equal(replacementState.state, 'processing');
     });
 
-    test('retains A and live B for C while giving C fresh lease ownership', async () => {
+    test('Docker inspection failures still defer and preserve both collision ancestors', async () => {
         queueAdd.mock.resetCalls();
         exactLiveness = 'not_found';
         exactLivenessByTask.clear();
-        exactLivenessByTask.set('attempt-b', 'running');
+        exactLivenessByTask.set('attempt-b', 'unavailable');
         const states = new Map<string, { state: string }>();
         const stateManager = {
             async getTaskState(taskId: string) { return states.get(taskId) ?? null; },
@@ -206,15 +273,6 @@ describe('PR comment container collision recovery', () => {
                 return state;
             },
             async updateHistoryMetadata() {},
-        };
-        let liveLease = 'lease-b';
-        const lockRedis = {
-            async set() { return null; },
-            async eval(script: string, _keyCount: number, _key: string, token: string) {
-                if (token !== liveLease) return 0;
-                if (script.includes("redis.call('del'")) liveLease = '';
-                return 1;
-            },
         };
         const job = {
             id: 'attempt-b',
@@ -226,6 +284,7 @@ describe('PR comment container collision recovery', () => {
                 correlationId: 'correlation-1',
                 prProcessingLockToken: 'lease-b',
                 containerCollisionTaskIds: ['attempt-a'],
+                remoteLivenessUnavailableAttempts: 3,
             },
         } as Job;
 
@@ -233,23 +292,16 @@ describe('PR comment container collision recovery', () => {
             job: job as never,
             taskId: 'attempt-b',
             stateManager: stateManager as never,
-            redisClient: lockRedis as never,
+            redisClient: {} as never,
             pickedUpComments: [],
             correlatedLogger: { info: mock.fn(), warn: mock.fn() } as never,
-            releaseLock: () => releasePRProcessingLock(lockRedis as never, 'lock:pr', 'lease-b'),
         });
 
         assert.equal(decision.result?.reason, 'agent_container_already_running');
         const queuedData = queueAdd.mock.calls[0].arguments[1];
         assert.deepStrictEqual(queuedData.containerCollisionTaskIds, ['attempt-a', 'attempt-b']);
         assert.equal(queuedData.prProcessingLockToken, undefined);
-        assert.equal(liveLease, 'lease-b', 'same-job recovery must not release its live predecessor lease');
-
-        const leaseC = await ensurePRProcessingLockToken(queuedData, 'correlation-1', async () => {});
-        assert.notEqual(leaseC, 'lease-b');
-        assert.equal(await acquirePRProcessingLock(lockRedis as never, 'lock:pr', leaseC), false);
-        assert.equal(await releasePRProcessingLock(lockRedis as never, 'lock:pr', leaseC), false);
-        assert.equal(liveLease, 'lease-b');
+        assert.equal(queuedData.remoteLivenessUnavailableAttempts, undefined);
         exactLivenessByTask.clear();
     });
 

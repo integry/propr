@@ -7,6 +7,7 @@ import type { PlannerConfig } from './setupWizardHooks';
 
 type DraftConfigSnapshot = Pick<
   PlannerConfig,
+  | 'mode'
   | 'prompt'
   | 'baseBranch'
   | 'granularity'
@@ -19,8 +20,9 @@ type DraftConfigSnapshot = Pick<
   | 'excludedFiles'
 >;
 
-export type PersistedDraftSettings = Pick<
+export type PersistedDraftSettings = Partial<Pick<
   PlannerConfig,
+  | 'mode'
   | 'baseBranch'
   | 'granularity'
   | 'contextLevel'
@@ -29,7 +31,7 @@ export type PersistedDraftSettings = Pick<
   | 'generationModel'
   | 'manualFiles'
   | 'excludedFiles'
->;
+>>;
 
 type DraftConfigPatch = Partial<DraftConfigSnapshot>;
 
@@ -109,6 +111,7 @@ function isLastPreview(value: unknown): boolean {
 type DraftFieldValidator = (value: unknown) => boolean;
 
 const DRAFT_CONTEXT_FIELD_VALIDATORS = {
+  mode: (value: unknown) => value === 'generate' || value === 'import',
   baseBranch: (value: unknown) => typeof value === 'string',
   granularity: (value: unknown) => typeof value === 'string'
     && ['single', 'balanced', 'granular'].includes(value),
@@ -179,10 +182,11 @@ export function getDraftConfigSnapshot(
 
   const draftConfig = getDraftContextConfig(draft);
   const snapshot: DraftConfigPatch = {
-    prompt: draft.initial_prompt,
+    prompt: draft.initial_prompt ?? '',
     files: ensureArray<PlannerAttachment>(draft.attachments),
   };
 
+  if (hasDraftConfigValue(draftConfig, 'mode')) snapshot.mode = draftConfig.mode;
   if (hasDraftConfigValue(draftConfig, 'baseBranch')) {
     snapshot.baseBranch = draftConfig.baseBranch ?? '';
   }
@@ -221,7 +225,8 @@ export function getHydratedDraftConfigSnapshot(
   const draftConfig = getDraftContextConfig(draft);
 
   return {
-    prompt: draft.initial_prompt,
+    prompt: draft.initial_prompt ?? '',
+    ...(draftConfig?.mode && { mode: draftConfig.mode }),
     baseBranch: draftConfig?.baseBranch ?? '',
     granularity: draftConfig?.granularity ?? 'balanced',
     contextLevel: draftConfig?.contextLevel ?? 50,
@@ -257,6 +262,7 @@ export function matchesDraftConfig(
 export function getPersistedDraftSettings(
   config: PlannerConfig
 ): PersistedDraftSettings {
+  if (config.mode === 'import') return { mode: 'import', baseBranch: config.baseBranch, generationModel: config.generationModel };
   return {
     baseBranch: config.baseBranch,
     granularity: config.granularity,

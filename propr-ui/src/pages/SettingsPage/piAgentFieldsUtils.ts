@@ -6,7 +6,9 @@ import {
   isValidAgentLoginProvider,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
+import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import { getModelDisplayName, humanizeModelId } from '../../utils/modelDisplay';
+import { storedCredentialAgentId, type AgentFormData } from './agentCredentialSetupUtils';
 
 /** `pi-<provider>/<model>`, or undefined when either part is unusable. */
 export function buildPiModelId(provider: string, model: string): string | undefined {
@@ -51,56 +53,16 @@ export function envVarsAfterTypeChange(
   return Object.fromEntries(Object.entries(agent.envVars ?? {}).filter(([name]) => !dropped.has(name)));
 }
 
-/**
- * The env vars a new agent saves under its selected credential setup. Pi's
- * provider keys are entered only for the API-key setup; with a login or an
- * existing config dir they are hidden, and if saved they would still reach the
- * container and override the selected credentials. Other variables stay, and
- * keys typed earlier are kept in the form, so switching back restores them.
- */
-export function envVarsForCredentialSetup(
-  agent: Pick<AgentConfig, 'type' | 'supportedModels' | 'defaultModel' | 'envVars'>,
-  credentialSetup: 'login' | 'existing' | 'apiKey',
-): Record<string, string> {
-  const envVars = agent.envVars ?? {};
-  if (agent.type !== 'pi' || credentialSetup === 'apiKey') return envVars;
-  const dropped = new Set(providerKeyEnvNames('pi', agent));
-  return Object.fromEntries(Object.entries(envVars).filter(([name]) => !dropped.has(name)));
-}
-
 const API_KEY_ENV_NAME = /_(API_KEY|TOKEN)$/;
-
-/**
- * Whether a Pi model can authenticate with the entered keys: its provider's
- * catalog variable is set. A provider outside the catalog accepts any entered
- * key variable, since ProPR does not know which one Pi reads for it; a catalog
- * provider without a key variable (an account-only one) never does.
- */
-export function piModelHasEnteredApiKey(modelId: string, envVars: Record<string, string> | undefined): boolean {
-  const provider = getPiLoginProviders([modelId])[0];
-  if (!provider) return false;
-  const entered = (name: string) => Boolean(envVars?.[name]?.trim());
-  if (!getPiProviderInfo(provider)) return Object.keys(envVars ?? {}).some(name => API_KEY_ENV_NAME.test(name) && entered(name));
-  const keyEnv = getPiProviderApiKeyEnv(provider);
-  return keyEnv !== undefined && entered(keyEnv);
-}
-
-/**
- * The default model a Pi agent set up with API keys saves: the chosen default
- * when its provider has an entered key, else the first selected model whose
- * provider has one. Undefined when no selected model can use the keys.
- */
-export function piApiKeyDefaultModel(
-  agent: Pick<AgentConfig, 'supportedModels' | 'defaultModel' | 'envVars'>,
-): string | undefined {
-  const candidates = agent.defaultModel ? [agent.defaultModel, ...agent.supportedModels] : agent.supportedModels;
-  return candidates.find(model => agent.supportedModels.includes(model) && piModelHasEnteredApiKey(model, agent.envVars));
-}
 
 /** Providers the agent's models use first, then the rest of the catalog. */
 export function piLoginProviderChoices(agent: Pick<AgentConfig, 'supportedModels' | 'defaultModel'>): string[] {
   const fromModels = getPiLoginProviders(agent.supportedModels, agent.defaultModel);
   return [...fromModels, ...PI_PROVIDERS.map(provider => provider.id).filter(id => !fromModels.includes(id))];
+}
+
+export function piProviderLabel(provider: string): string {
+  return getPiProviderInfo(provider)?.label ?? humanizeModelId(provider);
 }
 
 /**
@@ -111,19 +73,7 @@ export function describePiModel(modelId: string): string {
   const match = /^pi-([^/]+)\/(.+)$/.exec(modelId);
   if (!match) return getModelDisplayName(modelId);
   const [, provider, model] = match;
-  const providerLabel = getPiProviderInfo(provider)?.label ?? getModelDisplayName(provider);
-  return `${getModelDisplayName(model)} via ${providerLabel}`;
-}
-
-/**
- * Readable detail for a discovered model ref that its short name does not
- * cover: the vendor path and variant of e.g. an OpenRouter ref
- * (`qwen/qwen3-coder:free` → `Qwen / Qwen3 Coder Free`). Undefined for a bare
- * model name, whose short name already says it all.
- */
-export function describePiDiscoveredModelRef(model: string): string | undefined {
-  if (!/[/:]/.test(model)) return undefined;
-  return model.split('/').filter(Boolean).map(segment => humanizeModelId(segment)).join(' / ');
+  return `${getModelDisplayName(model)} via ${piProviderLabel(provider)}`;
 }
 
 export interface PiDiscoveredProviderGroup<T extends { provider: string; id: string; model: string; name: string }> {
@@ -143,34 +93,101 @@ export function groupPiDiscoveredModels<T extends { provider: string; id: string
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const groups = new Map<string, T[]>();
   for (const model of models) {
-    const label = getPiProviderInfo(model.provider)?.label ?? model.provider;
+    const label = piProviderLabel(model.provider);
     const haystack = `${model.provider} ${label} ${model.model} ${model.name}`.toLowerCase();
     if (!terms.every(term => haystack.includes(term))) continue;
-    groups.set(model.provider, [...(groups.get(model.provider) ?? []), model]);
+    const group = groups.get(model.provider);
+    if (group) group.push(model);
+    else groups.set(model.provider, [model]);
   }
   return [...groups.entries()]
-    .map(([provider, entries]) => ({ provider, label: getPiProviderInfo(provider)?.label ?? provider, models: entries }))
+    .map(([provider, entries]) => ({ provider, label: piProviderLabel(provider), models: entries }))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-/** Notices for configured or catalog Pi models whose provider the agent has no credentials for. */
-export function piNeedsLoginNotices(catalog: readonly { id: string; credentialed: boolean }[] | undefined): Record<string, string> {
-  return Object.fromEntries((catalog ?? []).filter(entry => !entry.credentialed).map(entry => [entry.id, 'needs login']));
+export function piModelProvider(modelId: string): string | undefined {
+  return getPiLoginProviders([modelId])[0];
 }
 
-export interface ModelDetail {
-  /** Context window badge for a model the static catalog does not list. */
-  contextWindow?: string;
-  /** A warning badge, e.g. `needs login`. */
-  notice?: string;
+function getPiProviderEnvKeys(result: PiModelDiscoveryResult | null | undefined, provider: string) {
+  const keys = result?.providerEnvKeys;
+  return keys && Object.prototype.hasOwnProperty.call(keys, provider) ? keys[provider] : undefined;
 }
 
-/** Per-model details from a discovery: Pi's context window and "needs login" for uncredentialed providers. */
-export function piModelDetails(
-  discovery: { models: readonly { id: string; contextWindowLabel: string }[]; catalog: readonly { id: string; credentialed: boolean }[] } | null | undefined,
-): Record<string, ModelDetail> {
-  const details: Record<string, ModelDetail> = {};
-  for (const model of discovery?.models ?? []) if (model.contextWindowLabel) details[model.id] = { contextWindow: model.contextWindowLabel };
-  for (const [id, notice] of Object.entries(piNeedsLoginNotices(discovery?.catalog))) details[id] = { ...details[id], notice };
-  return details;
+export function isPiModelReady(
+  modelId: string | undefined,
+  envVars: Record<string, string> | undefined,
+  savedEnvVars: Record<string, string> | undefined,
+  discovery?: PiModelDiscoveryResult | null,
+): boolean {
+  const provider = modelId && piModelProvider(modelId);
+  if (!provider) return false;
+  const discovered = discovery?.providers.includes(provider) ?? false;
+  const savedKeys = getPiProviderEnvKeys(discovery, provider);
+  const hasKey = (name: string) => Boolean(envVars?.[name]?.trim());
+  if (savedKeys?.requireAll) return discovered && savedKeys.names.every(hasKey);
+  const keyName = getPiProviderApiKeyEnv(provider);
+  if (keyName) {
+    const draftKey = envVars?.[keyName]?.trim();
+    if (draftKey && draftKey !== savedEnvVars?.[keyName]?.trim()) return true;
+  }
+  return discovered && (!savedKeys || savedKeys.names.some(hasKey));
+}
+
+const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
+
+function getPiDefaultModelError(
+  formData: AgentFormData,
+  agent: AgentConfig | null,
+  discovery: PiModelDiscoveryResult | null,
+  removedKeys: string[],
+) {
+  const { defaultModel, envVars, supportedModels } = formData;
+  if ((!supportedModels.length && !defaultModel) || isPiModelReady(defaultModel, envVars, agent?.envVars, discovery)) return;
+  // An unchanged saved Pi default can be kept while credentials are unconfirmed.
+  if (!defaultModel || agent?.type !== 'pi' || defaultModel !== agent.defaultModel) return PI_DEFAULT_CREDENTIALS_ERROR;
+  if (!discovery && removedKeys.length) return PI_DEFAULT_CREDENTIALS_ERROR;
+
+  const provider = piModelProvider(defaultModel);
+  if (!provider) return;
+  const keyName = getPiProviderApiKeyEnv(provider);
+  if (getPiProviderEnvKeys(discovery, provider) || (keyName && removedKeys.includes(keyName))) {
+    return PI_DEFAULT_CREDENTIALS_ERROR;
+  }
+}
+
+export function getPiDiscoveryFormState(
+  formData: AgentFormData,
+  agent: AgentConfig | null,
+  result: PiModelDiscoveryResult | null,
+  errors: Record<string, string>,
+) {
+  const pi = formData.type === 'pi';
+  const agentId = pi && formData.configPath === agent?.configPath
+    ? storedCredentialAgentId(agent, 'pi')
+    : undefined;
+  const removedKeys = pi ? piApiKeyEnvNames([], undefined, agent?.envVars ?? {})
+    .filter(name => agent?.envVars?.[name]?.trim() && !formData.envVars?.[name]?.trim()) : [];
+  // An older server may list providers without reporting the source of their credentials.
+  const discovery = agentId && result?.agentId === agentId && (result.providerEnvKeys || !removedKeys.length)
+    ? result : null;
+  const waitingForKeyEvidence = !discovery && removedKeys.length > 0;
+  const defaultModelError = pi ? getPiDefaultModelError(formData, agent, discovery, removedKeys) : undefined;
+  const modelErrors = !defaultModelError && errors.supportedModels === PI_DEFAULT_CREDENTIALS_ERROR
+    ? { ...errors, supportedModels: '' }
+    : errors;
+  return { agentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors };
+}
+
+export function updatePiApiKey(
+  formData: AgentFormData,
+  name: string,
+  value: string,
+  savedEnvVars: Record<string, string> | undefined,
+  discovery?: PiModelDiscoveryResult | null,
+): AgentFormData {
+  const envVars = { ...formData.envVars, [name]: value };
+  const defaultModel = formData.defaultModel
+    ?? formData.supportedModels.find(id => isPiModelReady(id, envVars, savedEnvVars, discovery));
+  return { ...formData, envVars, defaultModel };
 }
