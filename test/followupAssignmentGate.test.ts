@@ -51,6 +51,7 @@ function assigneeReads(): number {
 // ========== Module mocks ==========
 
 let gateEnabled = false;
+let ignoreKeywords: string[] = [];
 const mockLoadFollowupRequiresAssignment = mock.fn(async () => gateEnabled);
 
 await mock.module('simple-git', { namedExports: { simpleGit: mock.fn(() => ({})), SimpleGit: class {} } });
@@ -116,7 +117,7 @@ await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         ...actualConfigManager,
         loadFollowupRequiresAssignment: mockLoadFollowupRequiresAssignment,
-        loadFollowupIgnoreKeywords: mock.fn(async () => []),
+        loadFollowupIgnoreKeywords: mock.fn(async () => ignoreKeywords),
         hasValidTriggerLabel: mock.fn(async (labels: Array<{ name: string } | string>) => (labels ?? []).some(l => (typeof l === 'string' ? l : l.name) === 'AI')),
     },
 });
@@ -133,7 +134,7 @@ await mock.module('../packages/core/src/utils/commentFilters.js', {
     namedExports: {
         filterCommentByAuthor: mockFilterCommentByAuthor,
         checkCommentTrigger: mockCheckCommentTrigger,
-        checkCommentIgnore: mock.fn(() => ({ shouldIgnore: false })),
+        checkCommentIgnore: actualCommentFilters.checkCommentIgnore,
     },
 });
 
@@ -207,6 +208,8 @@ await mock.module('@propr/core', {
         COMMENT_BATCH_DELAY_MS: 0,
         filterCommentByAuthor: mockFilterCommentByAuthor,
         checkCommentTrigger: mockCheckCommentTrigger,
+        checkCommentIgnore: actualCommentFilters.checkCommentIgnore,
+        loadFollowupIgnoreKeywords: async () => ignoreKeywords,
         extractLlmFromLabels: () => null,
         resolveModelAlias: (model: string) => model,
         hasValidTriggerLabel: async () => true,
@@ -292,6 +295,7 @@ const pullRequest = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: PR };
 
 beforeEach(() => {
     gateEnabled = false;
+    ignoreKeywords = [];
     github.assignees.clear();
     github.failRead = false;
     github.failPost = false;
@@ -687,6 +691,14 @@ describe('pollForPullRequestComments with the assignment gate', () => {
             assert.equal(parentScopeFromCommentJob(queued, queued.comments), copied ? undefined : `goal:${nonce}`);
         });
     }
+
+    test('a status comment with an ignore keyword is never queued; a genuine follow-up from the same account still is', async () => {
+        ignoreKeywords = ['deployment closed**'];
+        const status = { id: 1, body: `**PR ${PR} deployment closed**`, user: ALICE, created_at: '2026-10-09T10:00:00Z' };
+        const followUp = { id: 2, body: 'please also fix the lint errors', user: ALICE, created_at: '2026-10-09T10:01:00Z' };
+        assert.deepEqual(await poll(createMockRedis(), [status]), []);
+        assert.deepEqual(await poll(createMockRedis(), [status, followUp]), [2]);
+    });
 
     test('gate off: queues every comment and adds no assignee read', async () => {
         github.assignees.set(PR, [ALICE]);

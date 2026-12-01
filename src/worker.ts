@@ -1,3 +1,4 @@
+import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
 import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
@@ -268,6 +269,11 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         retryStrategy: (times: number) => Math.min(times * 50, 2000)
     });
+    enableConfigReadCache();
+    setGitHubRateBudgetStorage(
+        key => heartbeatRedis.get(key),
+        (key, value) => heartbeatRedis.eval(WRITE_GITHUB_RATE_WINDOW, 1, key, value),
+    );
 
     const intakeReadiness = startWorkerIntakeReadiness(heartbeatRedis, workerId);
 
@@ -341,6 +347,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     // Handle incoming config update messages
     subscriberRedis.on('message', async (channel, message) => {
         if (channel === CONFIG_EVENT_CHANNEL) {
+            invalidateConfigReadCache();
             try {
                 const event = JSON.parse(message);
                 logger.info({ event }, 'Received config update event');

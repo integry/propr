@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
 import { isProprCreatedPullRequest, type PullRequestStatusGitHub, type PullRequestStatusPull } from './pullRequestStatusFacts.js';
@@ -83,6 +84,7 @@ export interface PullRequestStatusBackfillResult {
     /** Work the batch budget left: repositories not listed yet, and listings cut short. */
     remaining: PullRequestStatusBackfillWork[];
     resumeAfterMs: number;
+    deferredUntil?: number;
 }
 
 type ListedPull = { number: number; head: PullRequestStatusPull['head'] };
@@ -199,7 +201,8 @@ export async function schedulePullRequestStatusBackfill(
     }
     const numbersByRepository: Array<[string, number[]]> = [];
     const failed: PullRequestStatusBackfillWork[] = [];
-    for (const item of batch) {
+    let deferredUntil: number | undefined;
+    for (const [index, item] of batch.entries()) {
         const { repository } = item;
         try {
             const { pulls, next } = await listOpenPullRequests(deps.github, repository, { from: item.from });
@@ -209,6 +212,11 @@ export async function schedulePullRequestStatusBackfill(
                 logger.info({ repository, listed: pulls.length, next }, 'More open pull requests than one status backfill batch reads; the next batch reads on');
             }
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) {
+                deferredUntil = error.retryAt;
+                remaining.unshift(...batch.slice(index));
+                break;
+            }
             failed.push(item);
             logger.warn({ repository, error: (error as Error).message }, 'Failed to list the open pull requests of a repository for the status backfill');
         }
@@ -221,5 +229,5 @@ export async function schedulePullRequestStatusBackfill(
     }
     logger.info({ repositories: batch.length, scheduled: index, failed: failed.length, remaining: remaining.length },
         'Scheduled the status update of open ProPR pull requests');
-    return { repositories: batch.length, scheduled: index, failed, remaining, resumeAfterMs: resumeDelayMs(index, spacing) };
+    return { repositories: batch.length, scheduled: index, failed, remaining, resumeAfterMs: resumeDelayMs(index, spacing), ...(deferredUntil ? { deferredUntil } : {}) };
 }

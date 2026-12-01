@@ -88,7 +88,7 @@ export function commentSeatConsumed(commentAuthor: string, userType: string | nu
 }
 
 /** Whether a login is one of ProPR's own, compared as GitHub does, without case. */
-function isSystemBotLogin(login: string): boolean {
+export function isSystemBotLogin(login: string): boolean {
     const lower = login.toLowerCase();
     return [...getSystemBotUsernames()].some(username => username.toLowerCase() === lower);
 }

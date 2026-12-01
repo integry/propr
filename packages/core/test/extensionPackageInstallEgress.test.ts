@@ -117,6 +117,32 @@ test('the install policy admits only the registry host and port; the public regi
   assert.equal(proxy.stats().allowedConnections, 0);
 });
 
+test('the PyPI install proxy refuses other hosts and refuses non-public DNS addresses', async t => {
+  const policy = packageInstallEgressPolicy({ PROPR_EXTENSION_NPM_REGISTRY: 'http://operator-mirror' }, 'pypi');
+  assert.ok(policy.allowlist.allows('pypi.org', 443));
+  assert.ok(policy.allowlist.allows('files.pythonhosted.org', 443));
+  const lookedUp: string[] = [];
+  const proxy = await startPackageInstallProxy({}, { ecosystem: 'pypi', lookup: async host => {
+    lookedUp.push(host);
+    return host === 'pypi.org'
+      ? [{ address: '10.0.0.7', family: 4 }]
+      : [{ address: '93.184.215.14', family: 4 }, { address: '192.0.2.10', family: 4 }];
+  } });
+  t.after(() => proxy.close());
+  for (const authority of ['pypi.org:443', 'files.pythonhosted.org:443', 'pypi.org:80', 'files.pythonhosted.org.example.test:443', 'registry.npmjs.org:443', '127.0.0.1:443']) {
+    const status = await new Promise<number>((resolve, reject) => {
+      const url = new URL(proxy.url);
+      const request = http.request({ host: url.hostname, port: url.port, method: 'CONNECT', path: authority });
+      request.on('connect', response => { response.socket.destroy(); resolve(response.statusCode ?? 0); });
+      request.on('response', response => { response.resume(); resolve(response.statusCode ?? 0); });
+      request.on('error', reject); request.end();
+    });
+    assert.equal(status, 403, authority);
+  }
+  assert.deepEqual(lookedUp, ['pypi.org', 'files.pythonhosted.org']);
+  assert.equal(proxy.stats().allowedConnections, 0);
+});
+
 test('the lockfile check accepts only registry-resolved dependencies with integrity values', () => {
   const registry = 'http://127.0.0.1:4873';
   const ok = { resolved: `${registry}/a/-/a-1.0.0.tgz`, integrity: 'sha512-x' };

@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import logger from '../../utils/logger.js';
 import type { PullRequestStatusGitHub } from './pullRequestStatusFacts.js';
 
@@ -84,4 +85,14 @@ export function logSkippedForRateBudget(target: { repository: string; prNumber: 
         ...target, remaining: budget.remaining, threshold: lowBudgetThreshold,
         resetAt: budget.resetAt === null ? null : new Date(budget.resetAt).toISOString(), retryInMs,
     }, 'Skipped a check-progress pull request status edit: the GitHub App installation rate limit is low');
+}
+
+/** A throttled read has a retry deadline; partial results cannot settle the refresh. */
+export function throwIfStatusReadsDeferred(...reads: PromiseSettledResult<unknown>[]): void {
+    let deferral: GitHubRateLimitError | undefined;
+    for (const result of reads) {
+        if (result.status === 'rejected' && result.reason instanceof GitHubRateLimitError
+            && (!deferral || result.reason.retryAt > deferral.retryAt)) deferral = result.reason;
+    }
+    if (deferral) throw deferral;
 }

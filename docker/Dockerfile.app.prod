@@ -5,6 +5,8 @@
 # Build from the monorepo root:
 #   docker build -f docker/Dockerfile.app.prod -t propr/app .
 
+ARG UV_VERSION=0.8.17
+
 # --- Stage 0: Web UI bundle ---------------------------------------------------
 # The all-in-one entry (node dist/src/allInOne.js, the launcher's `minimal`
 # profile) serves this bundle from the API on the same origin, so that profile
@@ -37,6 +39,8 @@ RUN npm run build --workspace=packages/shared \
     && npm run build --workspace=packages/client \
     && npm run build --workspace=propr-ui
 
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
 
 # --- Stage 1: builder ---------------------------------------------------------
 FROM node:24-alpine AS builder
@@ -124,13 +128,14 @@ RUN mkdir -p /runtime-plugins \
 
 # --- Stage 2: runtime ---------------------------------------------------------
 FROM node:24-alpine AS runtime
+COPY --from=uv-bin /uv /usr/local/bin/uv
 
 WORKDIR /usr/src/app
 
 ARG GH_VERSION=2.99.0
 ARG TARGETARCH
 
-# Runtime-only packages. No python/make/g++ — native modules were built in stage 1.
+# Runtime-only packages. Python is used by uv for pinned PyPI extensions.
 #   git      — simple-git operations
 #   sudo     — worktree ownership changes
 #   docker-cli — spawning agent containers via mounted docker socket
@@ -141,7 +146,7 @@ ARG TARGETARCH
 #              scripts/fly-launch-entrypoint.sh); every other deployment runs
 #              its own Redis container. Valkey (BSD-3-Clause), because Alpine's
 #              redis package is AGPL/SSPL from Redis 8 on.
-RUN apk add --no-cache git sudo docker-cli curl jq tini util-linux-misc valkey valkey-cli \
+RUN apk add --no-cache git sudo docker-cli curl jq tini util-linux-misc python3 valkey valkey-cli \
     && gh_arch="${TARGETARCH:-amd64}" \
     && case "$gh_arch" in amd64|arm64) ;; *) echo "Unsupported GitHub CLI architecture: $gh_arch" >&2; exit 1 ;; esac \
     && gh_archive="gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \

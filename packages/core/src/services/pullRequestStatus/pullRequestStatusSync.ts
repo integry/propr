@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 import { hasStatusSlot, PR_BODY_MAX_LENGTH, readStatusSlot } from '@propr/shared';
+import { GitHubRateLimitError, withGitHubCaller } from '../../auth/githubRateLimit.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { loadMonitoredRepos } from '../../config/configManager.js';
 import { loadUltrafixRatingGoal } from '../../config/configManagerUltrafix.js';
@@ -35,16 +36,15 @@ import {
 } from './pullRequestStatusReconcile.js';
 import {
     schedulePullRequestStatusBaseListing,
+    schedulePullRequestStatusLookup,
     startPullRequestStatusBackfillRun,
     stopPullRequestStatusReconcileRuns,
     type PullRequestStatusReconcileRunner,
 } from './pullRequestStatusReconcileRuns.js';
 import {
-    applyPullRequestStatusBlock,
+    bodyWithStatus,
     extractPullRequestStatusBlock,
     preservePullRequestStatusBlock,
-    renderCompactPullRequestStatusBlock,
-    renderPullRequestStatusBlock,
     stripPullRequestStatusBlock,
 } from './pullRequestStatusBlock.js';
 import {
@@ -154,7 +154,7 @@ function resolveDeps(overrides: Partial<PullRequestStatusSyncDeps> = {}): Resolv
 
 async function findOpenPullRequestsForCommit(repository: string, sha: string): Promise<number[]> {
     const [owner, repo] = repository.split('/');
-    return (await findPRsForCommitCached(owner, repo, sha)).map(pull => pull.number);
+    return (await findPRsForCommitCached(owner, repo, sha, { deferOnRateLimit: true })).map(pull => pull.number);
 }
 
 // --- Body sync ---
@@ -178,28 +178,13 @@ async function desiredStatus(
 ): Promise<DesiredStatus> {
     const { repository, prNumber, pull } = target;
     if (pull.state !== 'open' || pull.merged) {
-        await removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull);
+        await withGitHubCaller('label_sync', () => removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull), true);
         // Ownership decides only whether a slot left in the title is removed; a title without one is never read for it.
         const isPropr = hasStatusSlot(pull.title) && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
         return { status: null, checksReadFailed: false, isProprPullRequest: isPropr, epic: null, checksAwaitedForMs: null };
     }
     const facts = await loadPullRequestStatusFacts(repository, prNumber, { now: () => deps.now().getTime(), ...deps.sources, github: deps.github }, pull);
     return { status: computePullRequestStatus(facts), checksReadFailed: facts.checks.readFailed === true, isProprPullRequest: facts.isProprPullRequest, epic: facts.epic, checksAwaitedForMs: facts.checksAwaitedForMs ?? null };
-}
-
-/**
- * The body with the status block for `status`, within GitHub's body limit.
- * Text outside the block is never shortened: when the full block does not fit,
- * the compact one is used, and when neither fits the block is left out.
- */
-function bodyWithStatus(current: string, status: PullRequestStatus | null, now: Date, target: { repository: string; prNumber: number }): string {
-    if (!status) return applyPullRequestStatusBlock(current, null);
-    for (const block of [renderPullRequestStatusBlock(status, now), renderCompactPullRequestStatusBlock(status, now)]) {
-        const next = applyPullRequestStatusBlock(current, block);
-        if (next.length <= PR_BODY_MAX_LENGTH) return next;
-    }
-    logger.warn(target, 'The pull request body leaves no room for the status block; it is left out until the body is shorter');
-    return applyPullRequestStatusBlock(current, null);
 }
 
 const earliest = (a: number | null, b: number | null): number | null => a === null ? b : b === null ? a : Math.min(a, b);
@@ -284,7 +269,8 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
         const { body: next, title } = isUndeterminedPullRequestStatus(status)
             ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
             : { body: bodyWithStatus(current, status, deps.now(), { repository, prNumber }), title: await decideTitle(status) };
-        const written = extractPullRequestStatusBlock(next) !== null;
+        const nextBlock = extractPullRequestStatusBlock(next);
+        const written = nextBlock !== null;
         const unchangedResult = written ? 'unchanged' : 'skipped';
         const { bodyChanged, paceInMs } = await decideStatusBodyEdit(deps.redis, { repository, prNumber }, { current, next, renames: title.title !== null, budget: budget() }, deps.now().getTime());
         const read = {
@@ -298,19 +284,21 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
         // since may have changed the body, so this read must not be written.
         await lease.assertHeld();
         // Recorded before the PATCH, so the edited webhook it causes is recognised as ProPR's own however fast it arrives.
-        if (bodyChanged) {
-            await recordPullRequestStatusWrite(deps.redis, repository, prNumber, extractPullRequestStatusBlock(next));
-            await recordStatusEdit(deps.redis, repository, prNumber, deps.now().getTime());
-        }
+        if (bodyChanged) await recordPullRequestStatusWrite(deps.redis, repository, prNumber, nextBlock);
         // The title slot stays pending until GitHub accepts the rename: a rejected one is no slot a person removed.
-        const titleSlot = title.title !== null ? readStatusSlot(title.title) : null;
+        const titleSlot = readStatusSlot(title.title);
         if (title.title !== null) await recordPendingPullRequestTitleSlot(deps.redis, repository, prNumber, titleSlot);
         const [owner, repo] = repository.split('/');
+        // The facts and provenance writes can outlast the lease. Verify ownership before the PATCH.
+        await lease.assertHeld();
         // Body and title change in one write, so one transition costs one edited event.
         await deps.github.request('PATCH /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner, repo, pull_number: prNumber, ...(bodyChanged ? { body: next } : {}), ...(title.title !== null ? { title: title.title } : {}),
         });
+        // A write accepted after the lease lapsed is reconciled from GitHub by the next pass.
+        await lease.assertHeld();
         if (title.title !== null) await recordPullRequestTitleSlot(deps.redis, repository, prNumber, titleSlot);
+        if (bodyChanged) await recordStatusEdit(deps.redis, repository, prNumber, deps.now().getTime());
         logger.debug({ repository, prNumber, removed: bodyChanged && !written, title: title.title !== null }, 'Updated the pull request status');
         return { result: bodyChanged ? (written ? 'updated' : 'removed') : unchangedResult, ...read };
     });
@@ -326,7 +314,7 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
 export async function syncPullRequestStatus(
     repository: string, prNumber: number, overrides: Partial<PullRequestStatusSyncDeps> = {},
 ): Promise<PullRequestStatusSyncResult> {
-    return (await syncPullRequestStatusOnce(repository, prNumber, overrides)).result;
+    return (await withGitHubCaller('pr_status_block', () => syncPullRequestStatusOnce(repository, prNumber, overrides), true)).result;
 }
 
 // --- Scheduling from transitions ---
@@ -344,6 +332,7 @@ interface ScheduledSync {
     timer: NodeJS.Timeout | null;
     /** When the pending timer fires; a request moves it earlier, never later. */
     dueAt: number;
+    deferredUntil?: number;
     running: boolean;
     rerun: boolean;
     /** Refreshes already run for this entry while GitHub had not settled the pull request. */
@@ -381,12 +370,13 @@ function runScheduled(target: ScheduleTarget): void {
     if (!entry) return;
     entry.timer = null;
     entry.running = true;
+    entry.deferredUntil = undefined;
     const awaitedBaseSha = entry.awaitedBaseSha;
     let unsettled = false;
     let titleSettleInMs: number | null = null;
     void (async () => {
         if (pauseWithAgentIntake && await readAgentIntakeBlocker(getUltrafixStateRedis())) return;
-        return syncPullRequestStatusOnce(repository, prNumber, {});
+        return withGitHubCaller('pr_status_block', () => syncPullRequestStatusOnce(repository, prNumber, {}), true);
     })()
         .then(outcome => {
             if (!outcome) return;
@@ -405,6 +395,10 @@ function runScheduled(target: ScheduleTarget): void {
             if (!(outcome.checksReadFailed && entry.awaitsChecks)) entry.awaitsChecks = outcome.checksAwaitedForMs !== null;
         })
         .catch(error => {
+            if (error instanceof GitHubRateLimitError) {
+                entry.deferredUntil = error.retryAt;
+                return;
+            }
             // Another writer took the body lock mid-update, or the pull request
             // kept changing while it was read: re-read and write again.
             if (error instanceof PullRequestBodyLockLostError || error instanceof PullRequestChangedDuringStatusSyncError) entry.rerun = true;
@@ -419,7 +413,12 @@ function runScheduled(target: ScheduleTarget): void {
 function finishScheduled(
     entry: ScheduledSync, target: ScheduleTarget, run: { unsettled: boolean; awaitedBaseSha: string | null; titleSettleInMs: number | null },
 ): void {
+    if (scheduled.get(target.key) !== entry) return;
     entry.running = false;
+    if (entry.deferredUntil) {
+        arm(entry, target, Math.max(DEFAULT_DEBOUNCE_MS, entry.deferredUntil - Date.now()));
+        return;
+    }
     if (!run.unsettled) {
         entry.refreshes = 0;
         entry.reconcile = false;
@@ -466,7 +465,7 @@ function schedulePullRequestStatusSync(repository: string, number: number, optio
         if (!options.reconcile) entry.rerun = true;
         return;
     }
-    const delayMs = DEFAULT_DEBOUNCE_MS + (options.delayMs ?? 0);
+    const delayMs = Math.max(DEFAULT_DEBOUNCE_MS + (options.delayMs ?? 0), (entry.deferredUntil ?? 0) - Date.now());
     if (!entry.timer || Date.now() + delayMs < entry.dueAt) arm(entry, target, delayMs);
 }
 
@@ -484,14 +483,14 @@ async function reconcileDeps(overrides: Partial<PullRequestStatusSyncDeps>): Pro
 export async function refreshPullRequestStatusForBasePush(
     push: { repository: string; branch: string; sha: string; from?: PullRequestListCursor | null }, overrides: Partial<PullRequestStatusSyncDeps> = {},
 ): Promise<PullRequestStatusBasePushResult> {
-    return await schedulePullRequestStatusForBasePush(await reconcileDeps(overrides), push);
+    return await withGitHubCaller('pr_status_block', async () => schedulePullRequestStatusForBasePush(await reconcileDeps(overrides), push), true);
 }
 
 /** Schedules the status update of open ProPR pull requests in the monitored repositories: one batch of `work` (all of them when absent). */
 export async function backfillPullRequestStatus(
     overrides: Partial<PullRequestStatusSyncDeps> = {}, work?: PullRequestStatusBackfillWork[],
 ): Promise<PullRequestStatusBackfillResult> {
-    return await schedulePullRequestStatusBackfill(await reconcileDeps(overrides), work);
+    return await withGitHubCaller('pr_status_block', async () => schedulePullRequestStatusBackfill(await reconcileDeps(overrides), work), true);
 }
 
 /** Runs the enumerations above batch by batch, with this process's maintenance state and retry schedule. */
@@ -525,16 +524,13 @@ export async function resolvePullRequestsForCommitStatus(
 function schedulePullRequestStatusSyncForCommit(repository: string, sha: string): void {
     if (!runtimeEnabled) return;
     const key = `${repository.toLowerCase()}@${sha.toLowerCase()}`;
-    if (commitLookups.has(key)) return;
-    const timer = setTimeout(() => {
-        commitLookups.delete(key);
-        void resolvePullRequestsForCommitStatus(repository, sha)
-            .then(prNumbers => { for (const prNumber of prNumbers) schedulePullRequestStatusSync(repository, prNumber); })
-            .catch(error => logger.warn({ repository, sha, error: (error as Error).message },
-                'Failed to find the pull requests of a commit status change; the next transition updates their status'));
-    }, DEFAULT_DEBOUNCE_MS);
-    timer.unref?.();
-    commitLookups.set(key, timer);
+    schedulePullRequestStatusLookup(commitLookups, key, {
+        debounceMs: DEFAULT_DEBOUNCE_MS,
+        lookup: () => withGitHubCaller('pr_status_block', () => resolvePullRequestsForCommitStatus(repository, sha), true),
+        schedule: prNumber => schedulePullRequestStatusSync(repository, prNumber),
+        onError: error => logger.warn({ repository, sha, error: (error as Error).message },
+            'Failed to find the pull requests of a commit status change; the next transition updates their status'),
+    });
 }
 
 // --- Other body writers ---

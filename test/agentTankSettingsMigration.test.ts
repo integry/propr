@@ -23,10 +23,13 @@ await mock.module('../packages/core/src/utils/logger.js', {
 let storedConfig: unknown;
 let storedKey: string | undefined;
 
+const readStoredConfig = async <T>(_key: string, fallback: T): Promise<T> =>
+    (storedConfig === undefined ? fallback : storedConfig as T);
+
 await mock.module('../packages/core/src/config/configStore.js', {
     namedExports: {
-        getConfig: async <T>(_key: string, fallback: T): Promise<T> =>
-            (storedConfig === undefined ? fallback : storedConfig as T),
+        getConfig: readStoredConfig,
+        getConfigStrict: readStoredConfig,
         saveConfig: async (key: string, value: unknown): Promise<void> => {
             storedKey = key;
             storedConfig = value;

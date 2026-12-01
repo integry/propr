@@ -7,6 +7,7 @@ import { handleError } from '../utils/errorHandler.js';
 import { getIssueQueue, COMMENT_BATCH_DELAY_MS, type CommentJobData, type UnprocessedComment } from '../queue/taskQueue.js';
 import { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from '../utils/commentFilters.js';
 import { loadFollowupIgnoreKeywords, hasValidTriggerLabel } from '../config/configManager.js';
+import { withGitHubCaller } from '../auth/githubRateLimit.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getPendingPrCommentsKey } from '../utils/constants.js';
 import { withRetry } from '../utils/retryHandler.js';
@@ -25,7 +26,7 @@ import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { isCiFailureFollowupComment, stripCiFailureFollowupMarker } from './ciFailureFollowup.js';
-import { commentAuthorMayFollowUp, commentSeatConsumed, getSystemBotUsernames, refuseGatedComment, rememberRefusedComment, wasRefused } from './followupAssignmentGate.js';
+import { commentAuthorMayFollowUp, commentSeatConsumed, getSystemBotUsernames, isSystemBotLogin, refuseGatedComment, rememberRefusedComment, wasRefused } from './followupAssignmentGate.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type MatchedPluginCommand, type PluginCommandRun } from '../plugins/pluginCommands.js';
 import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.js';
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
@@ -197,6 +198,14 @@ async function withdrawCommentWork(
     await redisClient.del(`pr-comment-processed:${owner}:${repo}:${prNumber}:${commentId}`);
 }
 
+function isProprCommentEdit(payload: CommentPayload): boolean {
+    const author = payload.comment.user?.login ?? '';
+    const sender = payload.sender?.login ?? '';
+    const app = 'performed_via_github_app' in payload.comment ? payload.comment.performed_via_github_app : null;
+    const ownApp = app && (String(app.id) === process.env.GH_APP_ID || isSystemBotLogin(`${app.slug}[bot]`));
+    return Boolean(ownApp) || isSystemBotLogin(author) || isSystemBotLogin(sender);
+}
+
 export async function handleCommentDeleted(payload: CommentPayload, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     const owner = payload.repository.owner.login;
@@ -215,10 +224,9 @@ export async function handleCommentEdited(payload: CommentPayload, eventType: Co
     if (!details) return;
     const { prNumber, comment } = details;
 
-    // ProPR adds later failing checks of the same head to its CI-failure
-    // comment; the follow-up already requested for that commit keeps running.
-    if (getSystemBotUsernames().has(comment.user?.login ?? '') && isCiFailureFollowupComment(comment.body)) {
-        correlatedLogger.info({ pullRequestNumber: prNumber, commentId: comment.id }, 'ProPR listed another failed check on its CI-failure comment; no new follow-up');
+    // ProPR's own edits include CI-failure updates for work already requested.
+    if (isProprCommentEdit(payload)) {
+        correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id }, 'Ignoring ProPR comment edit');
         return;
     }
 
@@ -227,7 +235,7 @@ export async function handleCommentEdited(payload: CommentPayload, eventType: Co
     // The edit withdraws the old request even during a pause. Admitting the
     // replacement requires readiness, including after the queue cleanup above.
     if (await config.readIntakeBlocker?.()) return;
-    await config.processCommentEvent?.(payload, eventType, correlationId, config);
+    await withGitHubCaller('edited_comment', () => config.processCommentEvent?.(payload, eventType, correlationId, config));
 }
 
 interface SlashCommandComment { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }

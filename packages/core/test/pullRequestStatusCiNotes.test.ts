@@ -5,6 +5,7 @@ import type { PullRequestStatusFacts } from '../src/services/pullRequestStatus/p
 
 process.env.PROPR_DEMO_MODE = 'true';
 
+const { GitHubRateLimitError } = await import('../src/auth/githubRateLimit.js');
 const { closeConnection } = await import('../src/db/connection.js');
 const { computePullRequestStatus } = await import('../src/services/pullRequestStatus/pullRequestStatus.js');
 const { CI_SUSPENDED_TEXT, renderPullRequestStatusBlock, renderPullRequestStatusLine, runnerProblemText } = await import('../src/services/pullRequestStatus/pullRequestStatusBlock.js');
@@ -249,3 +250,16 @@ test('an unfinished epic shows its own suspension and runner-problem notes after
     // Without either fact the epic line is unchanged.
     assert.equal(line({ epic: unfinished, tasks: [], checks: FAILED_ON_EPIC }), '**ProPR** ⚠️ 1 of 3 issues merged · nothing in progress · updated Nov 19 03:40 UTC');
 });
+
+for (const endpoint of ['annotations', 'actions/jobs'] as const) {
+    test(`runner-problem status defers when the ${endpoint} read is throttled`, async () => {
+        const deferral = new GitHubRateLimitError(Date.now() + 10_000);
+        const github = {
+            request: async (route: string) => {
+                if (route.includes(endpoint)) throw deferral;
+                return { data: [MIRROR_STALL, EXIT] };
+            },
+        };
+        await assert.rejects(loadCiRunnerProblemFact(github, OWNER, REPO, [failedRun(1, 'Validate Changes')]), error => error === deferral);
+    });
+}

@@ -13,6 +13,7 @@ import {
     validateRelayUrl,
 } from '@propr/shared';
 import type { GithubAuthMode, GithubEventIntakeMode } from '@propr/shared';
+import { getInstallationRateMonitor } from './githubRateLimit.js';
 import { createRelayAuth } from './relayAuth.js';
 
 interface InstallationAuth {
@@ -55,6 +56,8 @@ function resolveAuthMode(): GithubAuthMode {
 
 const authMode = resolveAuthMode();
 
+const rateMonitor = getInstallationRateMonitor(installationId);
+
 let privateKey: string | undefined;
 const PaginatedOctokit = Octokit.plugin(paginateRest);
 let appOctokit: InstanceType<typeof PaginatedOctokit> | null = null;
@@ -78,6 +81,7 @@ if (authMode === 'relay') {
         // No network call here — the token is fetched lazily on first use.
         appOctokit = new PaginatedOctokit({
             authStrategy: createRelayAuth,
+            request: { fetch: rateMonitor.fetch },
             auth: { relayUrl, relayToken, installationId },
         });
     }
@@ -95,6 +99,7 @@ if (authMode === 'relay') {
 
             appOctokit = new PaginatedOctokit({
                 authStrategy: createAppAuth,
+                request: { fetch: rateMonitor.fetch },
                 auth: {
                     appId,
                     privateKey,
@@ -116,6 +121,8 @@ if (authMode === 'relay') {
     console.error('  - PROPR_DEMO_MODE=true (no GitHub access).');
     process.exit(1);
 }
+
+if (appOctokit) rateMonitor.attach(appOctokit, authMode === 'app');
 
 // Mode-specific GitHub intake prerequisites. Auth resolution above proves the
 // stack can talk to GitHub; this proves the *resolved intake mode*

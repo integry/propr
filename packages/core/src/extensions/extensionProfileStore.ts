@@ -14,10 +14,11 @@ import {
 } from './extensionCredentials.js';
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements, type ManagedAcknowledgements } from './extensionPackageLibrary.js';
 import { assertManagedItemsUnchanged, isManagedCredential, withManagedMarkers } from './extensionManagedItems.js';
+import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
 /** `reason`, when set, is short and secret-free (why an upstream could not be reached) and is returned with the error. */
-export class ExtensionError extends Error { constructor(readonly status: number, message: string, readonly reason?: string) { super(message); } }
+export class ExtensionError extends BaseExtensionError { constructor(status: number, message: string, readonly reason?: string) { super(status, message); } }
 /** Grant tokens are 256 random bits, not passwords: a fast digest is the right lookup key (a slow KDF would add per-call latency, not strength). */
 export const extensionTokenHash = (token: string) => hash('sha256', token, 'hex');
 /** Authenticated binding of sealed library credentials: they open only for that instance and the revision that sealed them. */
@@ -231,8 +232,10 @@ export class ExtensionLibraryStore {
     if (!replacements || typeof replacements !== 'object' || Array.isArray(replacements) || Object.entries(replacements).some(([name, token]) => !isCredentialKey(parsed.servers, name) || (token !== null && (typeof token !== 'string' || !tokenPattern.test(token))))) throw new ExtensionError(400, 'Invalid secret replacement');
     const acknowledged = parseAcknowledgements(acknowledgedInput, parsed.servers);
     await this.authorize(actor);
-    const saved = (await this.head()).snapshot; parsed = withManagedMarkers(saved, parsed); assertManagedItemsUnchanged(saved, parsed, replacements);
-    // Package versions resolve to the registry's integrity value; nothing is installed or run here.
+    const saved = (await this.head()).snapshot;
+    parsed = withManagedMarkers(saved, parsed);
+    assertManagedItemsUnchanged(saved, parsed, replacements);
+    // Package versions and PyPI dependencies are pinned from the registry before writing the revision.
     parsed = { ...parsed, servers: await pinPackageServers(parsed.servers, saved.servers, this.environment) };
     const catalogSecrets = await this.validateServers(parsed.servers);
     return this.database.transaction(async trx => {
@@ -365,14 +368,13 @@ export class ExtensionLibraryStore {
    * is not skipped and its use still refuses on identity, as before.
    */
   private async withCurrentCatalogSecrets(snapshot: ExtensionLibraryRevision): Promise<ExtensionLibraryRevision> {
-    const catalogServers = snapshot.servers.filter(s => s.kind === 'catalog' && s.enabled);
+    const catalogServers = snapshot.servers.filter(s => s.kind === 'catalog').filter(s => s.enabled);
     if (!catalogServers.length) return snapshot;
     const catalog = this.catalog;
-    let entries: Awaited<ReturnType<OperatorCatalog['entries']>> = [];
-    try { entries = await catalog.entries(); } catch { /* an unavailable catalog refuses when an item is used */ }
+    // An unavailable catalog refuses when an item is used.
+    const entries = await catalog.entries().catch(() => []);
     const secrets = { ...snapshot.secrets };
     for (const server of catalogServers) {
-      if (server.kind !== 'catalog') continue;
       const entry = entries.find(e => e.id === server.catalogId && operatorCatalogDigest(e) === server.digest);
       if (!entry) { delete secrets[server.name]; continue; }
       const values = Object.values(catalog.secrets(entry));
@@ -520,4 +522,4 @@ export class ExtensionLibraryStore {
   }
 }
 /** @deprecated Extension profiles were replaced by the library; use ExtensionLibraryStore. */
-export const ExtensionProfileStore = ExtensionLibraryStore; export type ExtensionProfileStore = ExtensionLibraryStore;
+export { ExtensionLibraryStore as ExtensionProfileStore };

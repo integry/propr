@@ -1,4 +1,8 @@
+ARG UV_VERSION=0.8.17
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
+
 FROM node:24-alpine
+COPY --from=uv-bin /uv /usr/local/bin/uv
 
 ARG GH_VERSION=2.99.0
 ARG TARGETARCH

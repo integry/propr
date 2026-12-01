@@ -5246,7 +5246,7 @@ paths:
   /api/instance/extensions/v1/packages/resolve:
     post:
       operationId: resolveAgentExtensionPackage
-      summary: "Check a local package server: look up an exact npm package version in the registry and report its integrity value and executable. Nothing is downloaded, installed or executed."
+      summary: Check the registry metadata for an exact npm or PyPI version and report its artifact hash and executable.
       description: Requires the `instance.manage_settings` instance permission.
       tags:
         - Configuration
@@ -5255,18 +5255,17 @@ paths:
         - bearerAuth: []
       requestBody:
         required: true
-        description: ecosystem (npm), package, exact version and optional executable name. Ranges and tags are rejected.
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/JsonObject"
+              $ref: "#/components/schemas/ExtensionPackageCheckRequest"
       responses:
         "200":
-          description: Resolved version, SHA-512 integrity value, the executable that will run and every executable the package declares.
+          description: Resolved version, SHA-512 (npm) or SHA-256 (PyPI) integrity, the selected executable and its alternatives.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/JsonObject"
+                $ref: "#/components/schemas/ExtensionPackageCheckResponse"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
@@ -13104,138 +13103,310 @@ components:
                   - agents
                   - autoApply
                 additionalProperties: false
-              - type: object
-                properties:
-                  name:
-                    type: string
-                    pattern: ^[a-z][a-z0-9_-]{0,47}$
-                  enabled:
-                    type: boolean
-                  tools:
-                    maxItems: 64
-                    type: array
-                    items:
-                      type: string
-                      pattern: ^[A-Za-z0-9_.-]{1,128}$
-                  capability:
-                    type: string
-                    enum:
-                      - read
-                      - write
-                  kind:
-                    type: string
-                    const: package
-                  ecosystem:
-                    type: string
-                    enum:
-                      - npm
-                  package:
-                    type: string
-                    maxLength: 214
-                    pattern: ^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$
-                  version:
-                    type: string
-                    maxLength: 256
-                    pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
-                  integrity:
-                    type: string
-                    pattern: ^sha512-[A-Za-z0-9+/]{86}==$
-                  bin:
-                    type: string
-                    pattern: ^[A-Za-z0-9@._-]{1,128}$
-                  args:
-                    default: []
-                    maxItems: 64
-                    type: array
-                    items:
-                      type: string
-                      maxLength: 2048
-                      pattern: ^[^\x00\r\n]*$
-                  env:
-                    default: []
-                    maxItems: 32
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        name:
-                          type: string
-                          pattern: ^[A-Z_][A-Z0-9_]{0,99}$
-                        value:
-                          type: string
-                          maxLength: 4096
-                          pattern: ^[^\x00\r\n]*$
-                      required:
-                        - name
-                        - value
-                      additionalProperties: false
-                  secretEnv:
-                    default: []
-                    maxItems: 16
-                    type: array
-                    items:
-                      type: string
-                      pattern: ^[A-Z_][A-Z0-9_]{0,99}$
-                  repositories:
-                    default: []
-                    maxItems: 256
-                    type: array
-                    items:
-                      type: string
-                      pattern: ^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$
-                  agents:
-                    default: []
-                    maxItems: 64
-                    type: array
-                    items:
-                      type: string
-                      pattern: ^[A-Za-z0-9_-]{1,100}$
-                  autoApply:
-                    default: true
-                    type: boolean
-                  managedBy:
-                    type: object
+              - oneOf:
+                  - type: object
                     properties:
-                      plugin:
-                        type: string
-                        maxLength: 48
-                        pattern: ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$
-                      item:
+                      name:
                         type: string
                         pattern: ^[a-z][a-z0-9_-]{0,47}$
-                      active:
+                      enabled:
                         type: boolean
-                      registrations:
-                        minItems: 1
-                        maxItems: 3
+                      tools:
+                        maxItems: 64
                         type: array
                         items:
                           type: string
-                          enum:
-                            - metadata_document
-                            - dynamic
-                            - preregistered
+                          pattern: ^[A-Za-z0-9_.-]{1,128}$
+                      capability:
+                        type: string
+                        enum:
+                          - read
+                          - write
+                      kind:
+                        type: string
+                        const: package
+                      args:
+                        default: []
+                        maxItems: 64
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 2048
+                          pattern: ^[^\x00\r\n]*$
+                      env:
+                        default: []
+                        maxItems: 32
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            name:
+                              type: string
+                              pattern: ^[A-Z_][A-Z0-9_]{0,99}$
+                            value:
+                              type: string
+                              maxLength: 4096
+                              pattern: ^[^\x00\r\n]*$
+                          required:
+                            - name
+                            - value
+                          additionalProperties: false
+                      secretEnv:
+                        default: []
+                        maxItems: 16
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Z_][A-Z0-9_]{0,99}$
+                      repositories:
+                        default: []
+                        maxItems: 256
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$
+                      agents:
+                        default: []
+                        maxItems: 64
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Za-z0-9_-]{1,100}$
+                      autoApply:
+                        default: true
+                        type: boolean
+                      managedBy:
+                        type: object
+                        properties:
+                          plugin:
+                            type: string
+                            maxLength: 48
+                            pattern: ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$
+                          item:
+                            type: string
+                            pattern: ^[a-z][a-z0-9_-]{0,47}$
+                          active:
+                            type: boolean
+                          registrations:
+                            minItems: 1
+                            maxItems: 3
+                            type: array
+                            items:
+                              type: string
+                              enum:
+                                - metadata_document
+                                - dynamic
+                                - preregistered
+                        required:
+                          - plugin
+                          - item
+                          - active
+                        additionalProperties: false
+                      ecosystem:
+                        type: string
+                        const: npm
+                      package:
+                        type: string
+                        maxLength: 214
+                        pattern: ^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$
+                      version:
+                        type: string
+                        maxLength: 256
+                        pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
+                      bin:
+                        type: string
+                        pattern: ^[A-Za-z0-9@._-]{1,128}$
+                      integrity:
+                        type: string
+                        pattern: ^sha512-[A-Za-z0-9+/]{86}==$
                     required:
-                      - plugin
-                      - item
-                      - active
+                      - name
+                      - enabled
+                      - tools
+                      - capability
+                      - kind
+                      - args
+                      - env
+                      - secretEnv
+                      - repositories
+                      - agents
+                      - autoApply
+                      - ecosystem
+                      - package
+                      - version
                     additionalProperties: false
-                required:
-                  - name
-                  - enabled
-                  - tools
-                  - capability
-                  - kind
-                  - ecosystem
-                  - package
-                  - version
-                  - args
-                  - env
-                  - secretEnv
-                  - repositories
-                  - agents
-                  - autoApply
-                additionalProperties: false
+                  - type: object
+                    properties:
+                      name:
+                        type: string
+                        pattern: ^[a-z][a-z0-9_-]{0,47}$
+                      enabled:
+                        type: boolean
+                      tools:
+                        maxItems: 64
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Za-z0-9_.-]{1,128}$
+                      capability:
+                        type: string
+                        enum:
+                          - read
+                          - write
+                      kind:
+                        type: string
+                        const: package
+                      args:
+                        default: []
+                        maxItems: 64
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 2048
+                          pattern: ^[^\x00\r\n]*$
+                      env:
+                        default: []
+                        maxItems: 32
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            name:
+                              type: string
+                              pattern: ^[A-Z_][A-Z0-9_]{0,99}$
+                            value:
+                              type: string
+                              maxLength: 4096
+                              pattern: ^[^\x00\r\n]*$
+                          required:
+                            - name
+                            - value
+                          additionalProperties: false
+                      secretEnv:
+                        default: []
+                        maxItems: 16
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Z_][A-Z0-9_]{0,99}$
+                      repositories:
+                        default: []
+                        maxItems: 256
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$
+                      agents:
+                        default: []
+                        maxItems: 64
+                        type: array
+                        items:
+                          type: string
+                          pattern: ^[A-Za-z0-9_-]{1,100}$
+                      autoApply:
+                        default: true
+                        type: boolean
+                      managedBy:
+                        type: object
+                        properties:
+                          plugin:
+                            type: string
+                            maxLength: 48
+                            pattern: ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$
+                          item:
+                            type: string
+                            pattern: ^[a-z][a-z0-9_-]{0,47}$
+                          active:
+                            type: boolean
+                          registrations:
+                            minItems: 1
+                            maxItems: 3
+                            type: array
+                            items:
+                              type: string
+                              enum:
+                                - metadata_document
+                                - dynamic
+                                - preregistered
+                        required:
+                          - plugin
+                          - item
+                          - active
+                        additionalProperties: false
+                      ecosystem:
+                        type: string
+                        const: pypi
+                      package:
+                        type: string
+                        maxLength: 214
+                        pattern: ^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$
+                      version:
+                        type: string
+                        maxLength: 256
+                        pattern: ^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?$
+                      bin:
+                        type: string
+                        pattern: ^[A-Za-z0-9@._-]{1,128}$
+                      integrity:
+                        type: string
+                        pattern: ^sha256-[a-f0-9]{64}$
+                      pypiLock:
+                        minItems: 1
+                        maxItems: 256
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            name:
+                              type: string
+                              maxLength: 214
+                              pattern: ^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$
+                            version:
+                              type: string
+                              maxLength: 256
+                              pattern: ^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?$
+                            marker:
+                              type: string
+                              maxLength: 2048
+                            wheels:
+                              minItems: 1
+                              maxItems: 1
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  url:
+                                    type: string
+                                    maxLength: 1024
+                                    pattern: ^https:\/\/files\.pythonhosted\.org\/packages\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9._+%-]+\.whl$
+                                  sha256:
+                                    type: string
+                                    pattern: ^[a-f0-9]{64}$
+                                required:
+                                  - url
+                                  - sha256
+                                additionalProperties: false
+                          required:
+                            - name
+                            - version
+                            - wheels
+                          additionalProperties: false
+                    required:
+                      - name
+                      - enabled
+                      - tools
+                      - capability
+                      - kind
+                      - args
+                      - env
+                      - secretEnv
+                      - repositories
+                      - agents
+                      - autoApply
+                      - ecosystem
+                      - package
+                      - version
+                    additionalProperties: false
         skills:
           maxItems: 32
           type: array
@@ -13304,7 +13475,7 @@ components:
         - servers
         - skills
       additionalProperties: false
-      description: "Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Items an installed plugin contributes carry managedBy (plugin id, manifest item name, active, and for OAuth servers the client registration methods the plugin permits at sign-in); their definition is read-only and only enabled, the limits and autoApply can change, and they cannot be added or removed through this route. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected."
+      description: "Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Items an installed plugin contributes carry managedBy (plugin id, manifest item name, active, and for OAuth servers the client registration methods the plugin permits at sign-in); their definition is read-only and only enabled, the limits and autoApply can change, and they cannot be added or removed through this route. Local package descriptors accept exact npm or PyPI versions. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected."
     ExtensionLibraryRead:
       type: object
       properties:
@@ -13669,6 +13840,90 @@ components:
           description: Provider authorization page to open in a new tab; carries a single-use state bound to this session, PKCE S256 and the resource indicator.
       required:
         - authorizationUrl
+      additionalProperties: false
+    ExtensionPackageCheckRequest:
+      oneOf:
+        - type: object
+          properties:
+            ecosystem:
+              type: string
+              const: npm
+            package:
+              type: string
+              maxLength: 214
+              pattern: ^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$
+            version:
+              type: string
+              maxLength: 256
+              pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
+            bin:
+              type: string
+              pattern: ^[A-Za-z0-9@._-]{1,128}$
+          required:
+            - ecosystem
+            - package
+            - version
+          additionalProperties: false
+        - type: object
+          properties:
+            ecosystem:
+              type: string
+              const: pypi
+            package:
+              type: string
+              maxLength: 214
+              pattern: ^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$
+            version:
+              type: string
+              maxLength: 256
+              pattern: ^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?$
+            bin:
+              type: string
+              pattern: ^[A-Za-z0-9@._-]{1,128}$
+          required:
+            - ecosystem
+            - package
+            - version
+          additionalProperties: false
+    ExtensionPackageCheckResponse:
+      type: object
+      properties:
+        package:
+          type: object
+          properties:
+            ecosystem:
+              type: string
+              enum:
+                - npm
+                - pypi
+            package:
+              type: string
+            version:
+              type: string
+            integrity:
+              anyOf:
+                - type: string
+                  pattern: ^sha512-[A-Za-z0-9+/]{86}==$
+                - type: string
+                  pattern: ^sha256-[a-f0-9]{64}$
+            bin:
+              type: string
+              pattern: ^[A-Za-z0-9@._-]{1,128}$
+            bins:
+              type: array
+              items:
+                type: string
+                pattern: ^[A-Za-z0-9@._-]{1,128}$
+          required:
+            - ecosystem
+            - package
+            - version
+            - integrity
+            - bin
+            - bins
+          additionalProperties: false
+      required:
+        - package
       additionalProperties: false
     ExtensionSecretReplaceRequest:
       type: object

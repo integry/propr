@@ -546,7 +546,7 @@ export interface ExtensionItemEnabledRequest {
   enabled: boolean;
 }
 
-/** Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Items an installed plugin contributes carry managedBy (plugin id, manifest item name, active, and for OAuth servers the client registration methods the plugin permits at sign-in); their definition is read-only and only enabled, the limits and autoApply can change, and they cannot be added or removed through this route. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected. */
+/** Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Items an installed plugin contributes carry managedBy (plugin id, manifest item name, active, and for OAuth servers the client registration methods the plugin permits at sign-in); their definition is read-only and only enabled, the limits and autoApply can change, and they cannot be added or removed through this route. Local package descriptors accept exact npm or PyPI versions. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected. */
 export interface ExtensionLibraryInput {
   version: 1;
   servers: Array<{
@@ -591,11 +591,6 @@ export interface ExtensionLibraryInput {
     tools: string[];
     capability: "read" | "write";
     kind: "package";
-    ecosystem: "npm";
-    package: string;
-    version: string;
-    integrity?: string;
-    bin?: string;
     args: string[];
     env: {
       name: string;
@@ -611,6 +606,46 @@ export interface ExtensionLibraryInput {
       active: boolean;
       registrations?: Array<"metadata_document" | "dynamic" | "preregistered">;
     };
+    ecosystem: "npm";
+    package: string;
+    version: string;
+    bin?: string;
+    integrity?: string;
+  } | {
+    name: string;
+    enabled: boolean;
+    tools: string[];
+    capability: "read" | "write";
+    kind: "package";
+    args: string[];
+    env: {
+      name: string;
+      value: string;
+    }[];
+    secretEnv: string[];
+    repositories: string[];
+    agents: string[];
+    autoApply: boolean;
+    managedBy?: {
+      plugin: string;
+      item: string;
+      active: boolean;
+      registrations?: Array<"metadata_document" | "dynamic" | "preregistered">;
+    };
+    ecosystem: "pypi";
+    package: string;
+    version: string;
+    bin?: string;
+    integrity?: string;
+    pypiLock?: {
+      name: string;
+      version: string;
+      marker?: string;
+      wheels: {
+        url: string;
+        sha256: string;
+      }[];
+    }[];
   }>;
   skills: Array<{
     bundleId: string;
@@ -769,6 +804,29 @@ export interface ExtensionOAuthItemRequest {
 export interface ExtensionOAuthStartResponse {
   /** Provider authorization page to open in a new tab; carries a single-use state bound to this session, PKCE S256 and the resource indicator. */
   authorizationUrl: string;
+}
+
+export type ExtensionPackageCheckRequest = {
+  ecosystem: "npm";
+  package: string;
+  version: string;
+  bin?: string;
+} | {
+  ecosystem: "pypi";
+  package: string;
+  version: string;
+  bin?: string;
+};
+
+export interface ExtensionPackageCheckResponse {
+  package: {
+    ecosystem: "npm" | "pypi";
+    package: string;
+    version: string;
+    integrity: string;
+    bin: string;
+    bins: string[];
+  };
 }
 
 export interface ExtensionSecretReplaceRequest {

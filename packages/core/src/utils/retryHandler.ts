@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import logger from './logger.js';
 
 export interface RetryConfig {
@@ -149,7 +150,7 @@ export function calculateDelay(
 export function isRetryableError(error: Error | unknown, config: RetryConfig): boolean {
     const err = (error ?? {}) as ErrorLike;
 
-    if (isQuotaExhaustionError(error)) {
+    if (error instanceof GitHubRateLimitError || isQuotaExhaustionError(error)) {
         return false;
     }
 
@@ -246,6 +247,10 @@ export async function withRetry<T>(
             return result;
 
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) {
+                logger.debug({ correlationId, context, retryAt: error.retryAt }, 'GitHub request deferred by the installation budget');
+                throw error;
+            }
             lastError = error;
             const err = error as ErrorLike;
 

@@ -311,6 +311,8 @@ test('parseConnectAccountStatus strictly validates and safely projects the addit
 
     assert.equal(parseConnectAccountStatus({ ...frame, installationId: 0 }), undefined);
     assert.equal(parseConnectAccountStatus({ ...frame, plan: 'plus' }), undefined);
+    assert.equal(parseConnectAccountStatus({ ...frame, activeInstances: 2 })?.activeInstances, 2);
+    assert.equal(parseConnectAccountStatus({ ...frame, activeInstances: -1 })?.activeInstances, undefined);
     assert.equal(parseConnectAccountStatus({ ...frame, activeSeats: 1.5 }), undefined);
     assert.equal(parseConnectAccountStatus({ ...frame, seatsRemaining: 2 }), undefined);
     assert.equal(parseConnectAccountStatus({ ...frame, sentAt: 'not-iso' }), undefined);

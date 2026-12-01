@@ -26,6 +26,10 @@ import {
     getCurrentPRHead,
     getCheckRunsStatusForRepo,
     AgentRegistry,
+    enableConfigReadCache,
+    invalidateConfigReadCache,
+    setGitHubRateBudgetStorage,
+    WRITE_GITHUB_RATE_WINDOW,
     runMigrations,
     readAgentIntakeBlocker,
     type AgentIntakeBlocker,
@@ -61,7 +65,7 @@ import { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetectio
 import type { DetectedIssue } from './daemon/issueDetection.js';
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
-import { startRoutingStatusPublisher, type RoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
+import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
 import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
@@ -161,10 +165,6 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
     return allDetectedIssues;
 }
 
-interface DaemonOptions {
-    reset?: boolean;
-}
-
 // Reclaim stale draft context (generated_context + cached file previews) past its TTL.
 // The first run on startup also backfills any historically-accumulated context, then
 // it runs on an interval. Returns the interval handle so the caller can clear it on shutdown.
@@ -190,7 +190,8 @@ export interface StartedDaemon {
     close(): Promise<void>;
 }
 
-export interface DaemonStartOptions extends DaemonOptions {
+export interface DaemonStartOptions {
+    reset?: boolean;
     /** Install the standalone SIGINT/SIGTERM handlers that close and exit (default true). */
     installSignalHandlers?: boolean;
     /**
@@ -256,8 +257,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
             await resetIssueLabels();
             logger.info('Reset completed successfully');
         } catch (error) {
-            const err = error as Error;
-            logger.error({ error: err.message }, 'Reset failed');
+            logger.error({ error: (error as Error).message }, 'Reset failed');
             process.exit(1);
         }
     }
@@ -267,14 +267,18 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         retryStrategy: (times: number) => Math.min(times * 50, 2000)
     });
+    enableConfigReadCache();
+    setGitHubRateBudgetStorage(
+        key => heartbeatRedis.get(key),
+        (key, value) => heartbeatRedis.eval(WRITE_GITHUB_RATE_WINDOW, 1, key, value),
+    );
 
     const sendHeartbeat = async (): Promise<void> => {
         try {
             await heartbeatRedis.set('system:status:daemon', Date.now(), 'EX', 90);
             logger.debug('Daemon heartbeat sent');
         } catch (error) {
-            const err = error as Error;
-            logger.error({ error: err.message }, 'Failed to send daemon heartbeat');
+            logger.error({ error: (error as Error).message }, 'Failed to send daemon heartbeat');
         }
     };
 
@@ -293,7 +297,6 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
 
     let intervalId: NodeJS.Timeout | null = null;
     let routingService: RoutingWebSocketIntakeService | null = null;
-    let routingStatusPublisher: RoutingStatusPublisher | null = null;
 
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const GITHUB_BOT_USERNAME = getBotUsername();
@@ -337,7 +340,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
 
     const baseStartupLog = {
         repositories: repos,
-        primaryProcessingLabels: primaryProcessingLabels,
+        primaryProcessingLabels,
         modelLabelPattern: MODEL_LABEL_PATTERN,
         defaultModelName: getDefaultModel(),
         botUsername: GITHUB_BOT_USERNAME || 'not configured',
@@ -370,13 +373,15 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     let configReloadQueue = Promise.resolve();
     const enqueueConfigReload = (): Promise<void> => {
         configReloadQueue = configReloadQueue
-            .then(reloadConfigs)
+            .then(() => {
+                invalidateConfigReadCache();
+                return reloadConfigs();
+            })
             // The relay's delivery interest mirrors the monitored repositories;
             // an unchanged declaration is not re-sent.
             .then(() => routingService?.refreshDeliveryInterest())
             .catch((error: unknown) => {
-                const err = error as Error;
-                logger.error({ error: err.message }, 'Failed to reload daemon config');
+                logger.error({ error: (error as Error).message }, 'Failed to reload daemon config');
             });
         return configReloadQueue;
     };
@@ -461,8 +466,6 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
     }
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
-    routingService = intakeStartup.routingService;
-    routingStatusPublisher = intakeStartup.routingStatusPublisher;
 
     // In all-in-one the API is listening before the daemon starts. Finish direct
     // recovery before arming idle shutdown so a long batch cannot itself be drained.
@@ -473,9 +476,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     const close = async (): Promise<void> => {
         closing = true;
         await idleShutdown?.stop();
-        if (intervalId) clearInterval(intervalId);
-        clearInterval(configReloadInterval);
-        for (const interval of [heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval]) if (interval) clearInterval(interval);
+        const intervals = [intervalId, configReloadInterval, heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval];
+        for (const interval of intervals) if (interval) clearInterval(interval);
         stopManagedDiagnostics();
         await producers.stop();
         // Stop the routing service first so it can drain in-flight deliveries and
@@ -483,7 +485,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         // (which clears the published routing state). Clearing first would report the
         // routing path as down in Redis while it is still actively draining.
         if (routingService) await routingService.stop();
-        if (routingStatusPublisher) await routingStatusPublisher.stop();
+        await intakeStartup.routingStatusPublisher?.stop();
         await subscriberRedis.quit();
         await heartbeatRedis.quit();
         await redisClient.quit();

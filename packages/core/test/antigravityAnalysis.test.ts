@@ -96,3 +96,19 @@ test('analysis runs retired Flash defaults on Gemini 3.8 Flash with their saved 
         }
     }
 });
+
+test('analysis honors configured defaultModel and falls back to Gemini 4 Hydrogen when omitted', async () => {
+    const withDefault = new AntigravityAgent({ id: 'default-model', alias: 'antigravity', type: 'antigravity', enabled: true,
+        configPath: '~/.gemini', dockerImage: 'propr/agent:latest', supportedModels: ['antigravity-gemini-4-neon'], defaultModel: 'antigravity-gemini-4-neon' });
+    reportedModel = 'gemini-4-neon-medium';
+    const defaultResult = await withDefault.analyze('test', { suppressLlmLog: true });
+    assert.equal(defaultResult.success, true);
+    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-neon-medium');
+
+    const withoutDefault = new AntigravityAgent({ id: 'no-default', alias: 'antigravity', type: 'antigravity', enabled: true,
+        configPath: '~/.gemini', dockerImage: 'propr/agent:latest', supportedModels: ['antigravity-gemini-4-hydrogen'] });
+    reportedModel = 'gemini-4-hydrogen-medium';
+    const fallbackResult = await withoutDefault.analyze('test', { suppressLlmLog: true });
+    assert.equal(fallbackResult.success, true);
+    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+});

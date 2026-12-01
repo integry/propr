@@ -190,7 +190,7 @@ export function createIndexingRoutes(deps: IndexingRoutesDeps) {
       .map(parseSummarizationAgentSetting);
     if (settings.length === 0) return null;
 
-    const enabledAgents = new Map((await configManager.loadAgents())
+    const enabledAgents = new Map((await configManager.loadAgents({ fresh: true }))
       .filter(agent => agent.enabled)
       .map(agent => [agent.alias, agent]));
     for (const setting of settings) {
@@ -246,7 +246,7 @@ export function createIndexingRoutes(deps: IndexingRoutesDeps) {
       fallback_agent_alias?: string;
       custom_prompt?: string;
     };
-    const currentSettings = await configManager.loadSummarizationSettings();
+    const currentSettings = await configManager.loadSummarizationSettings(configManager.db);
     const newCustomPrompt = custom_prompt || '';
     const promptChanged = newCustomPrompt !== (currentSettings.custom_prompt || '');
 

@@ -1,8 +1,9 @@
 import type { Request, RequestHandler } from 'express';
 import { Octokit } from '@octokit/core';
 import { db } from '@propr/core';
-import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, type ExtensionSkillBundle } from '@propr/shared';
+import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, extensionPackageCheckSchema, type ExtensionSkillBundle } from '@propr/shared';
 import { ExtensionError, ExtensionLibraryStore, type ExtensionLibraryItemRef } from '../../core/src/extensions/extensionProfileStore.js';
+import { ExtensionError as BaseExtensionError } from '../../core/src/extensions/extensionErrors.js';
 import { extensionLibraryUsage } from '../../core/src/extensions/extensionLibraryUsage.js';
 import { extensionGatewayCall } from '../../core/src/extensions/mcpGateway.js';
 import { probeExtensionMcp } from '../../core/src/extensions/mcpUpstreamSessions.js';
@@ -11,6 +12,7 @@ import { readSkillArchive, skillPath, type SkillFile } from '../../core/src/exte
 import { resolveGitHubMetadataToken, verifyGitHubRepositoryAccess } from '../githubMetadataAuth.js';
 import { isDemoViewer } from '../demoMode.js';
 import { refuseDemoViewer } from '../permissionGuards.js';
+import { resolvePypiPackage } from '../../core/src/extensions/pypiPackageRegistry.js';
 import { resolveNpmPackage } from '../../core/src/extensions/packageRegistry.js';
 import { createExtensionOAuthRoutes, extensionOAuthInstanceInfo } from './extensionOAuthRoutes.js';
 
@@ -24,7 +26,14 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       await store.authorize(req.user.id);
       if (req.method !== 'GET' && (req.get('X-ProPR-Extensions') !== '1' || !req.is('application/json'))) throw new ExtensionError(403, 'Extensions require the preflight-protected JSON contract');
       res.set('Cache-Control', 'no-store').json(await run(req, req.user.id));
-    } catch (error) { res.status(error instanceof ExtensionError ? error.status : 400).json(error instanceof ExtensionError ? { error: error.message, ...(error.reason ? { reason: error.reason } : {}) } : { error: 'Extension operation unavailable or invalid' }); }
+    } catch (error) {
+      if (!(error instanceof BaseExtensionError)) {
+        res.status(400).json({ error: 'Extension operation unavailable or invalid' });
+        return;
+      }
+      const reason = error instanceof ExtensionError ? error.reason : undefined;
+      res.status(error.status).json({ error: error.message, ...(reason ? { reason } : {}) });
+    }
   };
   const exact = (req: Request, keys: string[]) => {
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).some(k => !keys.includes(k))) throw new ExtensionError(400, 'Invalid extension request');
@@ -71,11 +80,16 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       await store.authorize(actor);
       return { tools: [...new Set(names)], session };
     }),
-    /** "Check" for a package server: registry lookup only. Nothing is downloaded, installed or executed. */
+    /** "Check" for a package server: registry metadata only. No package is installed or run. */
     resolvePackage: handle(async (req, actor) => {
       exact(req, ['ecosystem', 'package', 'version', 'bin']);
-      if (req.body.ecosystem !== 'npm') throw new ExtensionError(400, 'Only npm packages are supported');
-      const resolved = await resolveNpmPackage({ package: req.body.package, version: req.body.version, bin: req.body.bin }, store.environment);
+      const input = extensionPackageCheckSchema.safeParse(req.body);
+      if (!input.success) {
+        const field = input.error.issues[0]?.path[0];
+        throw new ExtensionError(400, field === 'version' ? 'Enter an exact version such as 1.2.3; ranges and tags are not accepted'
+          : field === 'package' ? 'Enter a valid package name' : 'Invalid package check request');
+      }
+      const resolved = input.data.ecosystem === 'pypi' ? await resolvePypiPackage(input.data) : await resolveNpmPackage(input.data, store.environment);
       await store.authorize(actor);
       return { package: { ecosystem: resolved.ecosystem, package: resolved.package, version: resolved.version, integrity: resolved.integrity, bin: resolved.bin, bins: resolved.bins } };
     }),

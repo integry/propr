@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { normalizeEgressHost, type EgressAllowlist } from '../network/egressAllowlist.js';
 import { startEgressProxy, upstreamProxiesFromEnv, type EgressLookup, type EgressProxyStats } from '../network/egressProxy.js';
-import { npmRegistryUrl } from './packageRegistry.js';
+import type { ExtensionPackageEcosystem } from '@propr/shared';
+import { extensionPublicAddress } from './endpointPolicy.js';
+import { npmRegistryUrl, PUBLIC_PYPI_REGISTRY, PYPI_FILE_HOST } from './packageRegistry.js';
 
 /**
  * Where a worker-side package install may connect: the configured registry's
@@ -13,7 +15,15 @@ import { npmRegistryUrl } from './packageRegistry.js';
  * to public addresses; an operator mirror is deliberate operator
  * configuration, like the catalog file, so its own addresses may be private.
  */
-export function packageInstallEgressPolicy(environment: NodeJS.ProcessEnv = process.env): { registry: string; allowlist: EgressAllowlist; addressAllowlist: EgressAllowlist } {
+export function packageInstallEgressPolicy(environment: NodeJS.ProcessEnv = process.env, ecosystem: ExtensionPackageEcosystem = 'npm'): { registry: string; allowlist: EgressAllowlist; addressAllowlist: EgressAllowlist } {
+  if (ecosystem === 'pypi') {
+    const hosts = new Set([new URL(PUBLIC_PYPI_REGISTRY).hostname, PYPI_FILE_HOST]);
+    return {
+      registry: PUBLIC_PYPI_REGISTRY,
+      allowlist: { entries: [...hosts].map(host => `${host}:443`), allows: (host, port) => port === 443 && hosts.has(normalizeEgressHost(host)) },
+      addressAllowlist: { entries: [], allows: () => false },
+    };
+  }
   const registry = npmRegistryUrl(environment);
   const url = new URL(registry.url);
   const host = normalizeEgressHost(url.hostname);
@@ -27,26 +37,24 @@ export function packageInstallEgressPolicy(environment: NodeJS.ProcessEnv = proc
   };
 }
 
-/** A loopback HTTP proxy for one npm install, enforcing {@link packageInstallEgressPolicy}. */
+/** A loopback HTTP proxy for one package install, enforcing {@link packageInstallEgressPolicy}. */
 export interface PackageInstallProxy {
-  /** `http://127.0.0.1:<port>`, for npm's `--proxy` and `--https-proxy`. */
+  /** `http://127.0.0.1:<port>`, for the package manager. */
   readonly url: string;
-  /** The registry URL every installed dependency must be resolved from. */
+  /** The public index or operator-configured npm mirror. */
   readonly registry: string;
   stats(): EgressProxyStats;
   close(): Promise<void>;
 }
 
 /**
- * Start the install proxy: the worker's egress proxy (it resolves names here,
- * dials only the vetted address and chains through the worker's own proxy)
- * behind a loopback TCP listener npm can use. Every request npm makes,
- * including each redirect hop, passes through it.
+ * Expose the worker egress proxy on a loopback TCP listener for the package
+ * manager. Each request and redirect is checked against the registry allowlist.
  */
-export async function startPackageInstallProxy(environment: NodeJS.ProcessEnv = process.env, options: { lookup?: EgressLookup } = {}): Promise<PackageInstallProxy> {
-  const policy = packageInstallEgressPolicy(environment);
+export async function startPackageInstallProxy(environment: NodeJS.ProcessEnv = process.env, options: { lookup?: EgressLookup; ecosystem?: ExtensionPackageEcosystem } = {}): Promise<PackageInstallProxy> {
+  const policy = packageInstallEgressPolicy(environment, options.ecosystem);
   // A private directory: the socket itself is world-connectable.
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-npm-egress-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-package-egress-'));
   const sockets = new Set<net.Socket>();
   const track = (socket: net.Socket) => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); };
   let proxy: Awaited<ReturnType<typeof startEgressProxy>> | undefined;
@@ -58,7 +66,16 @@ export async function startPackageInstallProxy(environment: NodeJS.ProcessEnv = 
     client.pipe(upstream).pipe(client);
   });
   try {
-    proxy = await startEgressProxy({ socketPath: path.join(directory, 'proxy.sock'), allowlist: policy.allowlist, addressAllowlist: policy.addressAllowlist, upstreamProxies: upstreamProxiesFromEnv(environment), lookup: options.lookup });
+    const pypi = options.ecosystem === 'pypi';
+    proxy = await startEgressProxy({
+      socketPath: path.join(directory, 'proxy.sock'),
+      allowlist: policy.allowlist,
+      addressAllowlist: policy.addressAllowlist,
+      // PyPI opens connections directly to addresses the local proxy vetted.
+      upstreamProxies: pypi ? undefined : upstreamProxiesFromEnv(environment),
+      isPublicAddress: pypi ? extensionPublicAddress : undefined,
+      lookup: options.lookup,
+    });
     await new Promise<void>((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', () => { bridge.off('error', reject); resolve(); }); });
   } catch (error) {
     bridge.close(); await proxy?.close(); await fs.rm(directory, { recursive: true, force: true });

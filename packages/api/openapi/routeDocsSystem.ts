@@ -6,16 +6,14 @@ import {
   DemoModeStatus,
   DesktopDiscovery,
   DesktopPairingActivationReceipt,
-  DesktopPairingCancellation,
-  DesktopPairingPoll,
-  DesktopPairingPollRequest,
-  DesktopPairingStart,
-  DesktopPairingStartRequest,
+  DesktopPairingCancellation, DesktopPairingPoll, DesktopPairingPollRequest, DesktopPairingStart, DesktopPairingStartRequest,
   DesktopPairingTicket,
   Health,
   ExtensionItemEnabledRequest,
   ExtensionLibraryRevisionResponse,
   ExtensionLibrarySave,
+  ExtensionPackageCheckRequest,
+  ExtensionPackageCheckResponse,
   ExtensionSecretReplaceRequest,
   JsonObject,
 } from './schemas.js';
@@ -78,7 +76,7 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'discoverAgentExtensionTools', summary: 'Probe a public HTTPS MCP endpoint without credentials; return valid tool names only.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'url only. Requires the extension preflight JSON header.' }, responses: { 200: { description: 'Tool names and the session mode the upstream chose (stateful, stateless or null). A stateful upstream session is ended after listing.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/packages/resolve': {
-    operationId: 'resolveAgentExtensionPackage', summary: 'Check a local package server: look up an exact npm package version in the registry and report its integrity value and executable. Nothing is downloaded, installed or executed.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'ecosystem (npm), package, exact version and optional executable name. Ranges and tags are rejected.' }, responses: { 200: { description: 'Resolved version, SHA-512 integrity value, the executable that will run and every executable the package declares.', schema: JsonObject } },
+    operationId: 'resolveAgentExtensionPackage', summary: 'Check the registry metadata for an exact npm or PyPI version and report its artifact hash and executable.', tags: ['Configuration'], requestBody: { schema: ExtensionPackageCheckRequest }, responses: { 200: { description: 'Resolved version, SHA-512 (npm) or SHA-256 (PyPI) integrity, the selected executable and its alternatives.', schema: ExtensionPackageCheckResponse } },
   },
   'POST /api/instance/extensions/v1/skills/github-source': {
     operationId: 'resolveAgentExtensionGitSource', summary: 'List branches and tags or resolve a selected ref to an immutable commit.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'Authorized repository and optional ref. Lists at most 100 branches and 100 tags.' }, responses: { 200: { description: 'Ref choices or exact commit for confirmation.', schema: JsonObject } },
@@ -86,14 +84,12 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/extensions/mcp/:serverName': {
     operationId: 'callAgentExtensionMcp', summary: 'Run-scoped bounded MCP gateway; no browser or OAuth authority.', tags: ['MCP'], requestBody: { schema: JsonObject, description: 'JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call. The gateway holds any upstream MCP session; no session id reaches the caller.' }, responses: { 200: { description: 'Sanitized MCP response.', schema: JsonObject }, 202: { description: 'Notification accepted.' } },
   },
-  'GET /api/instance/storage/v1/capabilities': {
-    operationId: 'getInstanceStorageCapabilities', summary: 'Negotiate native instance storage capabilities and process generation.', tags: ['System'],
-    responses: { 200: { description: 'Instance administrator capabilities; no Connect subscription required.', schema: InstanceStorageCapabilities } },
-  },
-  'GET /api/instance/storage/v1/repositories': {
-    operationId: 'getInstanceRepositoryInventory', summary: 'Read a bounded partial repository storage inventory with protection reasons.', tags: ['System'],
-    responses: { 200: { description: 'Safe identifiers and sizes; no host paths or contents.', schema: InstanceRepositoryInventory } },
-  },
+  'GET /api/instance/storage/v1/capabilities': systemJsonResponse(
+    'getInstanceStorageCapabilities', 'Negotiate native instance storage capabilities and process generation.',
+    { description: 'Instance administrator capabilities; no Connect subscription required.', schema: InstanceStorageCapabilities }),
+  'GET /api/instance/storage/v1/repositories': systemJsonResponse(
+    'getInstanceRepositoryInventory', 'Read a bounded partial repository storage inventory with protection reasons.',
+    { description: 'Safe identifiers and sizes; no host paths or contents.', schema: InstanceRepositoryInventory }),
   'POST /api/instance/storage/v1/exports': {
     operationId: 'startInstanceDatabaseExport', summary: 'Start a private asynchronous customer database snapshot.', tags: ['System'],
     requestBody: { schema: InstanceDatabaseExportRequest },

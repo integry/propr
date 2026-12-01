@@ -52,12 +52,18 @@ test('local package servers over HTTP: Check, exact pins, acknowledgement and re
   const resolved = await post('/packages/resolve', check);
   assert.equal(resolved.status, 200);
   assert.deepEqual((await resolved.json()).package, { ecosystem: 'npm', package: 'propr-fixture-mcp', version: '1.0.0', integrity: registry.integrity('propr-fixture-mcp', '1.0.0'), bin: 'propr-fixture-mcp', bins: ['propr-fixture-mcp'] });
-  for (const body of [{ ...check, version: 'latest' }, { ...check, version: '^1.0.0' }, { ...check, ecosystem: 'pypi' }, { ...check, command: 'sh' }, { ...check, package: 'propr-fixture-scripts' }]) {
+  for (const body of [{ ...check, version: 'latest' }, { ...check, version: '^1.0.0' }, { ...check, ecosystem: 'other' }, { ...check, command: 'sh' }, { ...check, package: 'propr-fixture-scripts' }]) {
     const refused = await post('/packages/resolve', body);
     assert.equal(refused.status, 400, JSON.stringify(body));
   }
   assert.match((await (await post('/packages/resolve', { ...check, version: '^1.0.0' })).json()).error, /exact version/);
   assert.equal((await post('/packages/resolve', { ...check, version: '3.0.0' })).status, 404);
+  for (const extra of [{ version: '>=1.2' }, { version: 'latest' }, { package: 'https://example.test/a.whl' }, { package: 'git+https://example.test/repo' }, { package: 'tool[extras]' }]) {
+    const pypi = { ...check, ecosystem: 'pypi', ...extra };
+    assert.equal((await post('/packages/resolve', pypi)).status, 400, JSON.stringify(pypi));
+    const input = { version: 1, servers: [{ ...pypi, kind: 'package', name: 'python-tools', enabled: true, tools: [], capability: 'read' }], skills: [] };
+    assert.equal((await post('/library', { input, expectedRevision: 0 })).status, 400, JSON.stringify(pypi));
+  }
 
   // Save: the integrity value is resolved by ProPR; command, argv, host paths, mounts and images are refused.
   const packageServer = { kind: 'package', name: 'local', ecosystem: 'npm', package: 'propr-fixture-mcp', version: '1.0.0', enabled: true, tools: ['echo'], capability: 'read', args: [], env: [], secretEnv: ['FIXTURE_TOKEN'] };
@@ -81,7 +87,7 @@ test('local package servers over HTTP: Check, exact pins, acknowledgement and re
   assert.deepEqual(library.secrets.local, { count: 1, configured: true, configuredEnv: ['FIXTURE_TOKEN'] });
   const listed = await fetch(base + '/', { headers }).then(r => r.text());
   assert.ok(!listed.includes(secret));
-  assert.deepEqual(JSON.parse(listed).contract.packageEcosystems, ['npm']);
+  assert.deepEqual(JSON.parse(listed).contract.packageEcosystems, ['npm', 'pypi']);
   // Nothing is started to validate a local server.
   assert.deepEqual((await (await post('/validate', {})).json()).results, [{ name: 'local', reachable: null, status: 'not_validated' }]);
 });

@@ -1,3 +1,5 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
+import { schedulePullRequestStatusLookup } from './pullRequestStatusReconcileRuns.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -68,8 +70,8 @@ export type EpicProgressLeaseRedis = Pick<Redis, 'set' | 'eval'>;
  * is therefore checked under the lease, and an activity superseded by a
  * higher sequence is dropped: the comment already shows the newer one. A
  * pass that lost the body lock before claiming its sequence (`unordered`)
- * writes nothing and asks for a fresh update instead. Never throws: the next
- * transition of the epic writes it again.
+ * writes nothing and asks for a fresh update instead. Rate-limit deferrals
+ * go back to the status scheduler; other errors are logged.
  */
 export async function syncEpicProgressCommentForStatus(
     github: PullRequestStatusGitHub, redis: EpicProgressLeaseRedis | null,
@@ -99,6 +101,7 @@ export async function syncEpicProgressCommentForStatus(
         else if (outcome.value === 'superseded') logger.debug(target, 'A later epic update already wrote newer activity to the progress comment; this read is dropped');
         else if (outcome.value === 'updated') logger.debug(target, 'Updated the epic progress comment');
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         logger.warn({ ...target, error: (error as Error).message }, 'Failed to update the epic progress comment; the next epic update writes it');
     }
 }
@@ -168,30 +171,28 @@ async function epicBranchOfPlan(db: Knex, draftId: string): Promise<{ repository
  */
 export function createEpicSyncRunner(deps: EpicSyncRunnerDeps): PullRequestStatusEpicSyncRunner & { stop: () => void } {
     const lookups = new Map<string, NodeJS.Timeout>();
+    let stopped = false;
     const forBranch = (repository: string, epicBranch: string): void => {
-        if (!deps.enabled()) return;
+        if (stopped || !deps.enabled()) return;
         const key = `${repository.toLowerCase()}@${epicBranch}`;
-        if (lookups.has(key)) return;
-        const timer = setTimeout(() => {
-            lookups.delete(key);
-            void deps.github()
-                .then(github => openEpicPullRequests(github, repository, epicBranch))
-                .then(numbers => { for (const number of numbers) deps.schedule(repository, number); })
-                .catch(error => logger.warn({ repository, epicBranch, error: (error as Error).message },
-                    'Failed to find the epic pull request of a branch; the next transition updates its status'));
-        }, LOOKUP_DEBOUNCE_MS);
-        timer.unref?.();
-        lookups.set(key, timer);
+        schedulePullRequestStatusLookup(lookups, key, {
+            debounceMs: LOOKUP_DEBOUNCE_MS,
+            lookup: async () => openEpicPullRequests(await deps.github(), repository, epicBranch),
+            schedule: number => deps.schedule(repository, number),
+            onError: error => logger.warn({ repository, epicBranch, error: (error as Error).message },
+                'Failed to find the epic pull request of a branch; the next transition updates its status'),
+        });
     };
     return {
         forBranch,
         forPlan: (draftId: string) => {
-            if (!deps.enabled()) return;
+            if (stopped || !deps.enabled()) return;
             void epicBranchOfPlan(deps.db, draftId)
                 .then(epic => { if (epic) forBranch(epic.repository, epic.epicBranch); })
                 .catch(error => logger.debug({ draftId, error: (error as Error).message }, 'Could not read the epic branch of a plan'));
         },
         stop: () => {
+            stopped = true;
             for (const timer of lookups.values()) clearTimeout(timer);
             lookups.clear();
         },
