@@ -70,7 +70,8 @@ async function rollbackAgentConfigState({
       await configStore.handleSettingsSaveSideEffects();
     }
     await lock?.assertLockHeld();
-    await registry.refresh();
+    await registry.refresh({ afterConfigWrite: true });
+    await lock?.assertLockHeld();
     registry.setDefaultAgentAlias(currentDefault ?? null);
     return true;
   } catch (rollbackError) {
@@ -151,7 +152,8 @@ async function applyCommittedAgentsUpdate({
       await configStore.handleSettingsSaveSideEffects();
     }
     await lock?.assertLockHeld();
-    await registry.refresh();
+    await registry.refresh({ afterConfigWrite: true });
+    await lock?.assertLockHeld();
     registry.setDefaultAgentAlias(newDefault ?? null);
     return;
   } catch (refreshError) {

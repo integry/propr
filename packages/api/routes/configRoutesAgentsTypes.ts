@@ -1,6 +1,6 @@
 import type { RedisClientType } from 'redis';
 import type * as configManager from '@propr/core';
-import type { Agent, AgentCliVersionState, AgentConfig, AgentRegistryOperationalStatus } from '@propr/core';
+import type { Agent, AgentCliVersionState, AgentConfig, AgentRegistry, AgentRegistryOperationalStatus } from '@propr/core';
 import type { resolveVersion, computeContentHash, generateAgentBundleImageTag } from '@propr/core';
 import type { Knex } from 'knex';
 import type { ConfigLockContext } from './configHelpers.js';
@@ -42,7 +42,7 @@ export interface AgentConfigStore {
 }
 
 export interface AgentRegistrySync {
-  refresh: () => Promise<void>;
+  refresh: AgentRegistry['refresh'];
   setDefaultAgentAlias: (alias: string | null) => void;
   /** Live registry view used to report the CLI version runs use right now. */
   getAgentByAlias?: (alias: string) => Agent | undefined;
