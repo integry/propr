@@ -31,7 +31,12 @@ import CliVersionSelector from './CliVersionSelector';
 import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import { PiModelEditor } from './PiModelDiscovery';
 import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
-import { envVarsAfterTypeChange, isPiModelReady } from './piAgentFieldsUtils';
+import {
+  envVarsAfterTypeChange,
+  getPiDiscoveryFormState,
+  isPiModelReady,
+  updatePiApiKey,
+} from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
 
 interface AgentConfigModalProps {
@@ -61,7 +66,6 @@ function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, f
 }
 
 const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
-const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
 
 function editAgentFormData(agent: AgentConfig): AgentFormData {
   const { runtime, ...config } = agent;
@@ -77,11 +81,6 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
     cliVersion: cliVersionType === 'default' ? undefined : agent.cliVersion,
     cliVersionResolved: agent.cliVersionResolved || AGENT_DEFAULTS[agent.type].defaultCliVersion,
   };
-}
-
-function getPiDiscoveryAgentId(formData: AgentFormData, agent: AgentConfig | null) {
-  return formData.type === 'pi' && formData.configPath === agent?.configPath
-    ? storedCredentialAgentId(agent, 'pi') : undefined;
 }
 
 function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
@@ -110,9 +109,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
-  const piAgentId = getPiDiscoveryAgentId(formData, agent);
-  const discovery = piDiscovery?.agentId === piAgentId ? piDiscovery : null;
-  const piDefaultReady = pi && isPiModelReady(formData.defaultModel, formData.envVars, discovery?.providers);
+  const { agentId: piAgentId, discovery, defaultModelError, modelErrors } =
+    getPiDiscoveryFormState(formData, agent, piDiscovery, errors);
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -238,12 +236,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   const handlePiEnvVarChange = (name: string, value: string) => {
-    setFormData(prev => {
-      const envVars = { ...prev.envVars, [name]: value };
-      const defaultModel = prev.defaultModel
-        ?? prev.supportedModels.find(id => isPiModelReady(id, envVars, discovery?.providers));
-      return { ...prev, envVars, defaultModel };
-    });
+    setFormData(prev => updatePiApiKey(prev, name, value, discovery?.providers));
   };
 
   const handleDefaultModelChange = (modelId: string) => {
@@ -271,12 +264,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const validateForm = (): boolean => {
     const isPiSetup = pi && !modelsOnly && (agent?.type !== 'pi' || agent.supportedModels.length === 0);
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
-    if (pi && discovery && formData.supportedModels.length > 0) {
-      const currentDefault = formData.defaultModel;
-      if (!currentDefault || (!piDefaultReady && currentDefault !== agent?.defaultModel)) {
-        newErrors.supportedModels = PI_DEFAULT_CREDENTIALS_ERROR;
-      }
-    }
+    if (defaultModelError) newErrors.supportedModels = defaultModelError;
     if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
     }
@@ -307,9 +295,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     availableModelIds: formData.type === 'opencode' ? discoveredOpenCodeModels : undefined,
     modelCustomLabels: formData.modelCustomLabels,
     modelReasoningLevels: formData.modelReasoningLevels,
-    errors: piDefaultReady && errors.supportedModels === PI_DEFAULT_CREDENTIALS_ERROR
-      ? { ...errors, supportedModels: '' }
-      : errors,
+    errors: modelErrors,
     onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
     onDefaultModelChange: handleDefaultModelChange,
     onSelectAll: handleSelectAllModels,

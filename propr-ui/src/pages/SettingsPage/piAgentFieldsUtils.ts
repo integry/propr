@@ -6,7 +6,9 @@ import {
   isValidAgentLoginProvider,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
+import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import { getModelDisplayName, humanizeModelId } from '../../utils/modelDisplay';
+import { storedCredentialAgentId, type AgentFormData } from './agentCredentialSetupUtils';
 
 /** `pi-<provider>/<model>`, or undefined when either part is unusable. */
 export function buildPiModelId(provider: string, model: string): string | undefined {
@@ -116,4 +118,41 @@ export function isPiModelReady(
   if (!provider) return false;
   const keyName = getPiProviderApiKeyEnv(provider);
   return discoveredProviders.includes(provider) || Boolean(keyName && envVars?.[keyName]?.trim());
+}
+
+const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
+
+export function getPiDiscoveryFormState(
+  formData: AgentFormData,
+  agent: AgentConfig | null,
+  result: PiModelDiscoveryResult | null,
+  errors: Record<string, string>,
+) {
+  const pi = formData.type === 'pi';
+  const agentId = pi && formData.configPath === agent?.configPath
+    ? storedCredentialAgentId(agent, 'pi')
+    : undefined;
+  const discovery = result?.agentId === agentId ? result : null;
+  const { defaultModel, envVars, supportedModels } = formData;
+  const defaultReady = pi && isPiModelReady(defaultModel, envVars, discovery?.providers);
+  const defaultModelError = pi && discovery && supportedModels.length > 0
+    && (!defaultModel || (!defaultReady && defaultModel !== agent?.defaultModel))
+    ? PI_DEFAULT_CREDENTIALS_ERROR
+    : undefined;
+  const modelErrors = defaultReady && errors.supportedModels === PI_DEFAULT_CREDENTIALS_ERROR
+    ? { ...errors, supportedModels: '' }
+    : errors;
+  return { agentId, discovery, defaultModelError, modelErrors };
+}
+
+export function updatePiApiKey(
+  formData: AgentFormData,
+  name: string,
+  value: string,
+  discoveredProviders?: readonly string[],
+): AgentFormData {
+  const envVars = { ...formData.envVars, [name]: value };
+  const defaultModel = formData.defaultModel
+    ?? formData.supportedModels.find(id => isPiModelReady(id, envVars, discoveredProviders));
+  return { ...formData, envVars, defaultModel };
 }
