@@ -8,6 +8,11 @@ const directory = await mkdtemp(path.join(tmpdir(), 'idle-recovery-'));
 const hintFile = path.join(directory, 'idle-wake-hint.json');
 process.env.PROPR_IDLE_WAKE_HINT_FILE = hintFile;
 process.env.DATA_DIR = directory;
+process.env.PROPR_ADMIN_USERS = '';
+process.env.PROPR_DEMO_MODE = 'false';
+process.env.GH_AUTH_MODE = 'relay';
+process.env.PROPR_GH_RELAY_URL = 'https://relay.example';
+process.env.PROPR_GH_RELAY_TOKEN = 'test-relay-token';
 
 const {
     RoutingWebSocketIntakeService,
@@ -15,6 +20,7 @@ const {
     closeConnection,
     connectReplaySince,
     db,
+    getAuthenticatedOctokit,
     getEventPublisher,
     listNotifications,
     readIdleWakeHint,
@@ -174,6 +180,35 @@ test('automatic replay confirmation survives reconnects and ignores stale or mal
         assert.equal(await replay, true);
         assert.equal(await service.waitForWakeStatus(), true, 'the second socket received the status before this waiter');
     } finally {
+        await service.stop();
+    }
+});
+
+test('a wake status with overflow warns an environment-only administrator in the Inbox', async t => {
+    await runMigrations();
+    assert.deepEqual(await db('instance_members').select('github_user_id'), []);
+    const github = await getAuthenticatedOctokit();
+    const request = t.mock.method(github, 'request', async (route: string, { username }: { username: string }) => {
+        assert.equal(route, 'GET /users/{username}');
+        return { data: username === 'env-admin' ? { id: 102, login: 'Env-Admin' } : null };
+    });
+    const publish = t.mock.method(getEventPublisher(), 'publishNotificationUpdate', async () => true);
+    const service = routingService();
+    process.env.PROPR_ADMIN_USERS = ' Env-Admin, env-admin, unknown-admin, ';
+    try {
+        await service.start();
+        FakeSocket.last!.emit('open');
+        sendWakeStatus(25, { dropped: 1, lastDroppedAt: new Date(SHUTDOWN_AT + 2_000).toISOString() });
+        for (let attempt = 0; attempt < 100 && publish.mock.callCount() === 0; attempt += 1) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        const { notifications } = await listNotifications('102');
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].title, 'Connect dropped deliveries while ProPR was offline');
+        assert.match(notifications[0].body ?? '', /dropped 1 GitHub delivery/);
+        assert.deepEqual(request.mock.calls.map(({ arguments: [, { username }] }) => username).sort(), ['env-admin', 'unknown-admin']);
+    } finally {
+        process.env.PROPR_ADMIN_USERS = '';
         await service.stop();
     }
 });

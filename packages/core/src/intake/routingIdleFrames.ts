@@ -1,3 +1,4 @@
+import { parseBootstrapAdminUsernames } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { toHttpOrigin, type FetchLike, type MinimalWebSocket, type RoutingFrame } from './routingWebSocketProtocol.js';
 
@@ -138,8 +139,17 @@ async function notifyWakeOverflow(overflow: WakeOverflow, sentAt?: string): Prom
     const { dropped, firstDroppedAt, lastDroppedAt } = overflow;
     const { db } = await import('../db/connection.js');
     const admins = await db('instance_members').distinct<{ github_user_id: string }[]>('github_user_id').where({ role: 'admin' });
-    if (!admins.length) return;
-    const recipients = admins.map(({ github_user_id }) => ({ userId: github_user_id, pushEnabled: true }));
+    const userIds = new Set(admins.map(({ github_user_id }) => github_user_id));
+    const bootstrapAdmins = parseBootstrapAdminUsernames(process.env.PROPR_ADMIN_USERS);
+    if (bootstrapAdmins.length > 0) {
+        const { resolveGitHubUserProfileByLogin } = await import('../services/githubUserProfileService.js');
+        await Promise.all(bootstrapAdmins.map(async username => {
+            const profile = await resolveGitHubUserProfileByLogin(username);
+            if (profile?.login.toLowerCase() === username) userIds.add(profile.id);
+        }));
+    }
+    if (userIds.size === 0) return;
+    const recipients = Array.from(userIds, userId => ({ userId, pushEnabled: true }));
     const { createNotificationEvent } = await import('../services/notificationService.js');
     const episode = lastDroppedAt ?? sentAt ?? new Date().toISOString();
     await createNotificationEvent({
