@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { getCurrentUser } from '../api/proprApi';
+import { navigateToUiPath } from '../config/runtimeMode';
 import {
   cancelDeviceSignIn,
   clearRememberedReauthReason,
@@ -15,6 +16,10 @@ import LoginPage from './LoginPage';
 vi.mock('../hooks/useDocumentTitle', () => ({ useDocumentTitle: vi.fn() }));
 vi.mock('../contexts/DemoModeContext', () => ({ useDemoMode: () => ({ isDemoMode: false, isLoading: false }) }));
 vi.mock('../api/proprApi', () => ({ API_BASE_URL: '', getCurrentUser: vi.fn() }));
+vi.mock('../config/runtimeMode', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../config/runtimeMode')>(),
+  navigateToUiPath: vi.fn(),
+}));
 const refreshCurrentUser = vi.fn(async () => undefined);
 vi.mock('../contexts/AuthContext', () => ({ useRefreshCurrentUser: () => refreshCurrentUser }));
 vi.mock('../api/deviceSignInApi', async (importOriginal) => {
@@ -97,6 +102,29 @@ describe('LoginPage device sign-in', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Your GitHub sign-in expired. Sign in again with a new code.');
     fireEvent.click(await deviceButton());
     expect(await screen.findByLabelText('GitHub sign-in code')).toHaveTextContent('WDJB-MJHT');
+  });
+
+  it('loads the server-rendered consent page after sign-in', async () => {
+    const redirectTo = '/mcp/consent?request=x';
+    vi.mocked(pollDeviceSignIn).mockResolvedValueOnce({ status: 'complete', redirectTo });
+    renderLogin();
+    fireEvent.click(await deviceButton());
+    await screen.findByLabelText('GitHub sign-in code');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+
+    expect(navigateToUiPath).toHaveBeenCalledWith(redirectTo);
+    expect(refreshCurrentUser).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the dashboard if the completion target is off-origin', async () => {
+    vi.mocked(pollDeviceSignIn).mockResolvedValueOnce({ status: 'complete', redirectTo: '//example.com/mcp/consent' });
+    renderLogin();
+    fireEvent.click(await deviceButton());
+    await screen.findByLabelText('GitHub sign-in code');
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+
+    expect(await screen.findByText('dashboard')).toBeInTheDocument();
+    expect(navigateToUiPath).not.toHaveBeenCalled();
   });
 
   it('asks the API to forget the remembered reason once the message is shown, and only then', async () => {

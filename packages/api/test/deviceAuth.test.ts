@@ -53,6 +53,52 @@ after(async () => {
   await closeConnection();
   await rm(dataDir, { recursive: true, force: true });
 });
+test('device sign-in returns only a validated same-origin target and consumes it on completion', async () => {
+  const harness = await startHarness();
+  const restoreFrontend = process.env.FRONTEND_URL;
+  const restoreAllowedHosts = process.env.AUTH_REDIRECT_ALLOWED_HOSTS;
+  process.env.FRONTEND_URL = harness.origin;
+  process.env.AUTH_REDIRECT_ALLOWED_HOSTS = 'preview.example';
+  const startPath = (target: string) => `/api/auth/github?${new URLSearchParams({ redirect_to: target })}`;
+  const complete = async (browser: InstanceType<typeof Browser>) => {
+    const start = await browser.post('/api/auth/device/start');
+    assert.equal(start.status, 200);
+    harness.clock.now += 5_000;
+    harness.github.tokenAnswers.push({ access_token: ACCESS_TOKEN, token_type: 'bearer' });
+    const done = await browser.post('/api/auth/device/poll', { attempt: start.body.attempt });
+    assert.equal(done.status, 200, done.text);
+    return done.body;
+  };
+  try {
+    for (const [target, expected] of [
+      ['/mcp/consent?request=x', '/mcp/consent?request=x'],
+      [`${harness.origin}/mcp/apps?filter=active#connected`, '/mcp/apps?filter=active#connected'],
+      ['https://preview.example/mcp/apps', undefined],
+      ['https://127.0.0.1:1/mcp/apps', undefined],
+      ['//preview.example/mcp/apps', undefined],
+      ['/a/..//preview.example/mcp/apps', undefined],
+    ] as const) {
+      const browser = new Browser(harness.origin);
+      if (!expected) {
+        // A new sign-in request also clears an older return target.
+        await (await browser.request(startPath('/mcp/apps'), { redirect: 'manual' })).text();
+      }
+      const redirect = await browser.request(startPath(target), { redirect: 'manual' });
+      assert.equal(redirect.status, 302);
+      assert.equal(redirect.headers.get('location'), `${harness.origin}/login`);
+      await redirect.text();
+      assert.deepEqual(await complete(browser), expected ? { status: 'complete', redirectTo: expected } : { status: 'complete' });
+      if (expected) assert.deepEqual(await complete(browser), { status: 'complete' });
+    }
+  } finally {
+    if (restoreFrontend === undefined) delete process.env.FRONTEND_URL;
+    else process.env.FRONTEND_URL = restoreFrontend;
+    if (restoreAllowedHosts === undefined) delete process.env.AUTH_REDIRECT_ALLOWED_HOSTS;
+    else process.env.AUTH_REDIRECT_ALLOWED_HOSTS = restoreAllowedHosts;
+    await harness.close();
+  }
+});
+
 test('device sign-in: pending, slow_down and success create the normal session', async () => {
   const harness = await startHarness();
   const browser = new Browser(harness.origin);

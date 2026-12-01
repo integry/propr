@@ -16,7 +16,7 @@ import session from 'express-session';
 import passport from 'passport';
 import { Agent, fetch as fetchWithDispatcher, Headers as ClientHeaders, type RequestInit as ClientRequestInit, type Response as ClientResponse } from 'undici';
 import { pollGitHubDeviceToken, requestGitHubDeviceCode } from '@propr/shared';
-import { createDeviceFinishLogin, ensureAuthenticated } from '../auth.js';
+import { createDeviceFinishLogin, createOAuthStartHandler, ensureAuthenticated } from '../auth.js';
 import { registerDeviceSignInRoutes, type DeviceSignInDependencies } from '../deviceAuth.js';
 import type { GitHubUser } from '../authTypes.js';
 import { clearReauthReasonHandler, generateSessionId, reauthReasonHandler } from '../reauthReasonCookie.js';
@@ -134,6 +134,7 @@ export async function startHarness(
   }));
   app.use(testPassport.initialize());
   app.use(testPassport.session());
+  app.get('/api/auth/github', createOAuthStartHandler('device', false));
   const deps: DeviceSignInDependencies = {
     env: { GH_INSTALLATION_ID: '4242', ...env },
     now: () => clock.now,
@@ -195,7 +196,7 @@ export class Browser {
       ...init,
       headers,
       dispatcher,
-      redirect: 'error',
+      redirect: init.redirect ?? 'error',
     });
     this.remember(response);
     return response;
