@@ -2,9 +2,9 @@ import { parentScopeFromCommentJob, parentScopeFromIssueBody, logger } from '@pr
 import { generateCorrelationId } from '@propr/core';
 import { handleError } from '@propr/core';
 import { getIssueQueue, COMMENT_BATCH_DELAY_MS, type CommentJobData, type UnprocessedComment } from '@propr/core';
-import { filterCommentByAuthor, checkCommentTrigger } from '@propr/core';
+import { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from '@propr/core';
 import { extractLlmFromLabels, resolveModelAlias } from '@propr/core';
-import { hasValidTriggerLabel, wasRefused } from '@propr/core';
+import { hasValidTriggerLabel, loadFollowupIgnoreKeywords, wasRefused } from '@propr/core';
 import { getCheckRunsStatusForRepo, getCurrentPRHead, triggerUltrafixCheckRunHook } from '@propr/core';
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
@@ -281,11 +281,15 @@ async function collectUnprocessedComments(
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
 
+    const ignoreKeywords = await loadFollowupIgnoreKeywords();
     const readyComments = commentsByTime.filter(comment => comment.body?.trim() !== '<!-- propr-parent-execution-pending -->');
     for (const comment of readyComments) {
         const commentAuthor = comment.user.login;
         const filterResult = filterCommentByAuthor(commentAuthor, correlationId);
         if (filterResult.shouldFilter) continue;
+
+        // Same ignore list the webhook handler applies, so a status comment is never queued from history.
+        if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) continue;
 
         // Check trigger: PR must have a processing label OR comment must contain trigger keyword
         const triggerResult = checkCommentTrigger(comment.body || '', correlationId);
