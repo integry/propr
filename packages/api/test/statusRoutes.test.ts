@@ -841,7 +841,6 @@ test('agent auth keeps its observation time across cache hits and in-flight inva
   const oldSnapshot = routes.getStatusSnapshot();
   await probing;
   configs = [];
-  currentTime = 2_000;
   routes.invalidateAgentStatusCache();
   const removed = await routes.getStatusSnapshot();
   currentTime = 3_000;
@@ -849,7 +848,7 @@ test('agent auth keeps its observation time across cache hits and in-flight inva
   finishProbe(true);
 
   assert.deepEqual(removed.agentAuth, []);
-  assert.equal(removed.agentAuthObservedAt, new Date(2_000).toISOString());
+  assert.equal(removed.agentAuthObservedAt, new Date(1_001).toISOString());
   assert.equal(cached.agentAuthObservedAt, removed.agentAuthObservedAt);
   assert.equal((await oldSnapshot).agentAuthObservedAt, new Date(1_000).toISOString());
 });

@@ -106,6 +106,7 @@ interface AgentStatusSnapshotDeps {
   registry: StatusAgentRegistry;
   healthTimeoutMs: number;
   dependencyTimeoutMs: number;
+  observedAt: number;
   now: () => number;
 }
 
@@ -214,16 +215,23 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
   // it explicitly supplies one; production still uses persisted configuration.
   const loadSyntheticAgents = configuredSyntheticLoader
     ?? (deps.loadAgents ? async () => [] : loadSyntheticAgentConfigs);
+  let lastAgentObservation = -Infinity;
   const agentStatusCache = createBoundedFreshCache({
-    load: () => getAgentStatusSnapshot({
-      loadAgents,
-      loadSyntheticAgents,
-      loadDefaultAgentRuntime,
-      registry: agentRegistry,
-      healthTimeoutMs: agentHealthTimeoutMs,
-      dependencyTimeoutMs: statusDependencyTimeoutMs,
-      now,
-    }),
+    load: () => {
+      // Capture before the config read. An invalidation can start a newer
+      // observation while an older probe is still pending, even in the same ms.
+      lastAgentObservation = Math.max(now(), lastAgentObservation + 1);
+      return getAgentStatusSnapshot({
+        loadAgents,
+        loadSyntheticAgents,
+        loadDefaultAgentRuntime,
+        registry: agentRegistry,
+        healthTimeoutMs: agentHealthTimeoutMs,
+        dependencyTimeoutMs: statusDependencyTimeoutMs,
+        observedAt: lastAgentObservation,
+        now,
+      });
+    },
     now,
     freshForMs: agentStatusCacheTtlMs,
     maxAgeMs: agentStatusCacheMaxAgeMs,
@@ -621,11 +629,9 @@ async function getAgentStatusSnapshot({
   registry,
   healthTimeoutMs,
   dependencyTimeoutMs,
+  observedAt,
   now,
 }: AgentStatusSnapshotDeps): Promise<AgentStatusSnapshot> {
-  // Capture before the config read. A cache hit or a slow probe can deliver
-  // this observation after a newer config has already been projected.
-  const observedAt = now();
   // These are independent persisted documents. Loading them together avoids
   // adding two database/contention waits to the critical path.
   const [configuredResult, syntheticResult] = await Promise.allSettled([

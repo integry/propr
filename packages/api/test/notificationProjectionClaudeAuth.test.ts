@@ -98,7 +98,8 @@ describe('Agent auth health projection', { concurrency: false }, () => {
       timestamp: expiredAt, agentAuth: [{ ...claude, status: 'expired' }],
     });
 
-    const state = await database('notification_system_failure_state').first();
+    const state = await database('notification_system_failure_state')
+      .where('component', 'like', 'agent-auth:%').whereNot('component', 'agent-auth:').first();
     assert.equal(state.last_snapshot_at, removedAt);
     assert.equal(state.failure_status, null);
     assert.equal(await countNotificationEvents(database), 0);
@@ -123,6 +124,60 @@ describe('Agent auth health projection', { concurrency: false }, () => {
 
     assert.equal(await countNotificationEvents(database), 1);
     assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
+  });
+
+  test('a complete removal fences the first expired observation across projection instances', async () => {
+    const expiredAt = iso();
+    const expired = [{ ...claude, status: 'expired' }];
+    clock += 1_000;
+    await projection.projectSystemSnapshot({ timestamp: iso(), agentAuth: [] });
+
+    const nextProjection = new NotificationProjectionService({ database, now: () => new Date(clock) });
+    try {
+      clock += 1_000;
+      await nextProjection.projectSystemSnapshot({
+        timestamp: iso(), agentAuthObservedAt: expiredAt, agentAuth: expired,
+      });
+      assert.equal(await countNotificationEvents(database), 0);
+      assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0);
+
+      await nextProjection.projectSystemSnapshot({ timestamp: iso(), agentAuth: expired });
+      assert.equal(await countNotificationEvents(database), 1);
+      await projection.projectSystemSnapshot({ timestamp: expiredAt, agentAuth: [] });
+      assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+    } finally {
+      nextProjection.close();
+    }
+  });
+
+  test('a snapshot without auth data does not advance the auth watermark', async () => {
+    const expiredAt = iso();
+    clock += 1_000;
+    await projection.projectSystemSnapshot({ timestamp: iso(), claudeAuth: 'unknown' });
+    await projection.projectSystemSnapshot({
+      timestamp: expiredAt, agentAuth: [{ ...claude, status: 'expired' }],
+    });
+
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+  });
+
+  test('a failed auth projection rolls back its watermark and earlier transitions', async () => {
+    const expiredAt = iso();
+    const expired = { ...claude, status: 'expired' };
+    await database.raw(`
+      CREATE TRIGGER reject_backup_alert BEFORE INSERT ON notification_events
+      WHEN NEW.title LIKE '%claude-backup%'
+      BEGIN SELECT RAISE(ABORT, 'backup alert failed'); END
+    `);
+    clock += 1_000;
+    await assert.rejects(projection.projectSystemSnapshot({
+      timestamp: iso(),
+      agentAuth: [expired, { ...expired, id: 'claude-2', alias: 'claude-backup' }],
+    }), /backup alert failed/);
+    assert.equal(await countNotificationEvents(database), 0);
+
+    await projection.projectSystemSnapshot({ timestamp: expiredAt, agentAuth: [expired] });
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
   });
 
   test('reconciles a legacy stale card without changing unrelated inbox history', async () => {
