@@ -26,7 +26,9 @@ import {
     getCurrentPRHead,
     getCheckRunsStatusForRepo,
     AgentRegistry,
-    runMigrations
+    runMigrations,
+    readAgentIntakeBlocker,
+    type AgentIntakeBlocker,
 } from '@propr/core';
 import type { CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
 import { pollForPullRequestComments } from './polling/prCommentPolling.js';
@@ -50,7 +52,7 @@ import { scheduleAgentRunSweeps } from './agentRunScheduler.js';
 import { scheduleUltrafixResumeSweep } from './daemon/ultrafixResumeSweep.js';
 import { scheduleEpicMergeProgressRetrySweep } from './daemon/epicMergeProgressRetrySweep.js';
 import { scheduleNoChangeCompletionRecoverySweep } from './daemon/noChangeCompletionRecoverySweep.js';
-import { scheduleAutoMergeSweep } from './daemon/autoMergeSweep.js';
+import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoMergeSweep.js';
 import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
 import { createDaemonWorkProducers } from './daemon/workProducers.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
@@ -59,6 +61,7 @@ import type { DetectedIssue } from './daemon/issueDetection.js';
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher, type RoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
+import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
@@ -89,13 +92,13 @@ const ENABLE_PR_COMMENT_POLLING = process.env.ENABLE_PR_COMMENT_POLLING === unde
 // Redis channel for real-time config update notifications
 const CONFIG_EVENT_CHANNEL = 'system:config:events';
 
-function getCommentConfig(): CommentEventConfig {
+function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
     return {
         redisClient,
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeBlocker(redisClient),
+        processCommentEvent,
     };
 }
 
@@ -120,27 +123,27 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
 
     const allDetectedIssues: DetectedIssue[] = [];
     const repos = getRepos();
-    await reconcileTaskIntentsSafely(redisClient, repos);
+    const intakeBlocker = await readAgentIntakeBlocker(redisClient);
+    const readBlocker = () => intakeBlocker ? Promise.resolve(intakeBlocker) : readAgentIntakeBlocker(redisClient);
+    const skipped = intakeBlocker ? undefined : await readSkippedIssuesByRepository(redisClient);
+    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
 
     for (const repoFullName of repos) {
         correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
 
         try {
-            const issues = await fetchIssuesForRepo(octokit, repoFullName, correlationId);
-
-            if (issues.length > 0) {
-                for (const issue of issues) {
-                    await processDetectedIssue(issue, correlationId, redisClient);
-                    allDetectedIssues.push(issue);
-                }
-            }
+            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, {
+                redis: redisClient, readBlocker, skipped: skipped?.get(repoFullName.toLowerCase()),
+            });
+            allDetectedIssues.push(...issues);
 
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
                     GITHUB_BOT_USERNAME: getBotUsername(),
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
-                    MODEL_LABEL_PATTERN
+                    MODEL_LABEL_PATTERN,
+                    readIntakeBlocker: readBlocker,
                 });
             }
 
@@ -228,13 +231,16 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     const producers = createDaemonWorkProducers(logger);
     // Retry obligations and deferred reviews are swept here too, so a daemon
     // without the API server and with polling off does not wait for a webhook.
-    producers.add('Ultrafix resume sweep', () => scheduleUltrafixResumeSweep(redisClient));
+    const canAdmitWork = async () => !await readAgentIntakeBlocker(redisClient);
+    producers.add('Ultrafix resume sweep', () => scheduleUltrafixResumeSweep(redisClient, { canResume: canAdmitWork }));
     producers.add('epic merge progress retry sweep', () => scheduleEpicMergeProgressRetrySweep());
     producers.add('no-change completion recovery sweep', () => scheduleNoChangeCompletionRecoverySweep(redisClient));
-    producers.add('auto-merge sweep', () => scheduleAutoMergeSweep());
+    producers.add('auto-merge sweep', () => scheduleAutoMergeSweep(undefined, async () => {
+        if (await canAdmitWork()) await sweepAutoMergeCandidates();
+    }));
 
     const repos = getRepos();
-    await reconcileTaskIntentsSafely(redisClient, repos);
+    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(await readAgentIntakeBlocker(redisClient)));
 
     if (repos.length === 0) {
         logger.warn('No repositories configured yet. The daemon will stay active and reload repositories added through setup or Settings.');
@@ -344,9 +350,10 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     const initSharedWebhookHandler = async (): Promise<void> => {
         await initializeWebhookHandler({
             issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
-            commentProcessor: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => processCommentEvent(payload, eventType, correlationId, getCommentConfig()),
-            commentDeletedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig()),
-            commentEditedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentEdited(payload, eventType, correlationId, getCommentConfig()),
+            commentProcessor: processCommentEventWrapper,
+            readIntakeBlocker: () => readAgentIntakeBlocker(redisClient),
+            commentDeletedHandler: handleCommentDeletedWrapper,
+            commentEditedHandler: handleCommentEditedWrapper,
             redisClient,
             repositoryFilter: monitoredRepositoryFilter,
         });
@@ -446,6 +453,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
     intervalId = intakeStartup.intervalId;
+    if (EVENT_INTAKE_MODE !== 'polling') {
+        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
+    }
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
     routingService = intakeStartup.routingService;
     routingStatusPublisher = intakeStartup.routingStatusPublisher;
@@ -498,12 +508,13 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     return { close };
 }
 
-const processCommentEventWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void | DeliveryDisposition> =>
-    processCommentEvent(payload, eventType, correlationId, getCommentConfig());
+const processCommentEventWrapper = (
+    payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker,
+): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
     handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
-    handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+    handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export {
     fetchIssuesForRepo,

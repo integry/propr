@@ -1498,6 +1498,12 @@ test('agent runtime: the defaults save as shown, and the next step shows what th
     finish = await (await h.request('/setup', { cookie })).text();
     assert.match(finish, /✓ Checked:<\/strong> Token works · organization personal<p class="hint">2 of 3 Sprites free<\/p>/);
     assert.ok(!finish.includes('good-sprites'));
+    const runtimeHelp = load(runtimePage({ host: 'propr-test.fly.dev' }, {
+        admin: 'demo', controlPlaneApp: 'propr-test', spritesPrefix: 'propr-example-',
+    }, undefined, { runtime: 'none' }));
+    const notYet = runtimeHelp('input[value="none"]').closest('.option');
+    assert.match(notYet.text(), /leaves labeled issues and PR follow-ups untouched/);
+    assert.match(notYet.text(), /picked up on the next scan/);
     // "Not yet" checks nothing, so it claims nothing.
     assert.equal((await h.request('/setup/runtime', { method: 'POST', cookie, form: { runtime: 'none' } })).status, 303);
     assert.doesNotMatch(await (await h.request('/setup', { cookie })).text(), /class="notice"/);

@@ -1,11 +1,10 @@
-import { parentScopeFromCommentJob, parentScopeFromIssueBody, logger } from '@propr/core';
-import { generateCorrelationId } from '@propr/core';
-import { handleError } from '@propr/core';
-import { getIssueQueue, COMMENT_BATCH_DELAY_MS, type CommentJobData, type UnprocessedComment } from '@propr/core';
-import { filterCommentByAuthor, checkCommentTrigger } from '@propr/core';
-import { extractLlmFromLabels, resolveModelAlias } from '@propr/core';
-import { hasValidTriggerLabel, wasRefused } from '@propr/core';
-import { getCheckRunsStatusForRepo, getCurrentPRHead, triggerUltrafixCheckRunHook } from '@propr/core';
+import {
+    checkCommentTrigger, COMMENT_BATCH_DELAY_MS, extractLlmFromLabels, filterCommentByAuthor,
+    generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
+    hasValidTriggerLabel, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
+    skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
+    type AgentIntakeBlocker, type CommentJobData, type UnprocessedComment,
+} from '@propr/core';
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { createPollingGate } from './prCommentGate.js';
@@ -14,14 +13,10 @@ type Octokit = {
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
 };
 
-interface PRLabel {
-    name: string;
-}
-
 interface PullRequest {
     number: number;
     title: string;
-    labels: PRLabel[];
+    labels: { name: string }[];
     head: { ref: string; sha?: string };
 }
 
@@ -41,6 +36,7 @@ interface PollingConfig {
     GITHUB_BOT_USERNAME?: string;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
+    readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
 }
 
 interface RepoContext {
@@ -50,11 +46,8 @@ interface RepoContext {
     correlationId: string;
 }
 
-interface CommentContext {
-    owner: string;
-    repo: string;
+interface CommentContext extends Omit<RepoContext, 'repoFullName'> {
     botUsername: string;
-    correlationId: string;
 }
 
 interface CollectResult {
@@ -63,18 +56,11 @@ interface CollectResult {
     userId?: string;
 }
 
-interface EnqueueJobDetails {
-    unprocessedComments: UnprocessedComment[];
-    selectedLlm: string | null;
-    userId?: string;
+interface EnqueueJobDetails extends CollectResult {
     pr: PullRequest;
-    owner: string;
-    repo: string;
 }
 
-interface EnqueueOptions {
-    repoFullName: string;
-    correlationId: string;
+interface EnqueueOptions extends RepoContext {
     redisClient: Redis;
 }
 
@@ -117,6 +103,7 @@ export async function pollForPullRequestComments(
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
+        if (await config.readIntakeBlocker?.()) return;
         for (const pr of prs) {
             await reconcileUltrafixForPR(pr, repoContext, config.redisClient);
         }
@@ -231,13 +218,14 @@ async function processPullRequestComments(
     }
 
     const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
-        commentsByTime, pr, { owner, repo, botUsername, correlationId }, config
+        commentsByTime, pr, { owner, repo, correlationId, botUsername }, config
     );
 
     if (unprocessedComments.length > 0) {
+        if (await recordPausedIntake(config, repoFullName, pr.number)) return;
         await enqueuePRCommentJob(
-            { unprocessedComments, selectedLlm, userId, pr, owner, repo },
-            { repoFullName, correlationId, redisClient: config.redisClient }
+            { unprocessedComments, selectedLlm, userId, pr },
+            { ...repoContext, redisClient: config.redisClient }
         );
     }
 }
@@ -248,8 +236,11 @@ function extractModelFromPRLabels(pr: PullRequest, modelLabelPattern: string, co
     return extractLlmFromLabels(pr.labels, modelLabelPattern, pr.number, correlatedLogger);
 }
 
-async function prHasProcessingLabel(pr: PullRequest): Promise<boolean> {
-    return hasValidTriggerLabel(pr.labels || []);
+async function recordPausedIntake(config: PollingConfig, repository: string, number: number): Promise<boolean> {
+    const blocker = await config.readIntakeBlocker?.();
+    if (!blocker) return false;
+    await skipAgentIntake(config.redisClient, { repository, number, kind: 'pr' }, blocker);
+    return true;
 }
 
 /** Retain the original resource proof before follow-up keywords are stripped. */
@@ -277,7 +268,7 @@ async function collectUnprocessedComments(
     const recipientIds = new Set<string>();
     let everyRecipientKnown = true;
 
-    const hasProcessingLabel = await prHasProcessingLabel(pr);
+    const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
 
@@ -291,6 +282,7 @@ async function collectUnprocessedComments(
         const triggerResult = checkCommentTrigger(comment.body || '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (!hasProcessingLabel && !triggerResult.isTriggered) continue;
 
+        const commentType = comment.pull_request_review_id ? 'review' : 'issue';
         const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${pr.number}:${comment.id}`;
         const [alreadyQueued, alreadyRefused] = await Promise.all([
             redisClient.get(commentTrackingKey),
@@ -307,7 +299,7 @@ async function collectUnprocessedComments(
                 pullRequestNumber: pr.number,
                 commentId: comment.id,
                 commentAuthor,
-                commentType: comment.pull_request_review_id ? 'review' : 'issue'
+                commentType
             }, 'PR comment already queued/processed, skipping');
             continue;
         }
@@ -325,11 +317,12 @@ async function collectUnprocessedComments(
                 pullRequestNumber: pr.number,
                 commentId: comment.id,
                 commentAuthor,
-                commentType: comment.pull_request_review_id ? 'review' : 'issue'
+                commentType
             }, 'PR comment already processed by bot, skipping');
             continue;
         }
 
+        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) break;
         if (!await mayFollowUp(comment)) continue;
 
         const llm = extractModelFromComment(comment.body || '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
@@ -342,7 +335,7 @@ async function collectUnprocessedComments(
             body: enhancedCommentBody,
             ...commentAdmissionProof(comment, commentContext, pr.number),
             author: commentAuthor,
-            type: comment.pull_request_review_id ? 'review' : 'issue',
+            type: commentType,
             hasCodeContext: !!(comment.pull_request_review_id && comment.diff_hunk)
         });
         if (Number.isSafeInteger(comment.user.id)) recipientIds.add(String(comment.user.id));
@@ -396,8 +389,8 @@ async function enqueuePRCommentJob(
     jobDetails: EnqueueJobDetails,
     options: EnqueueOptions
 ): Promise<void> {
-    const { unprocessedComments, selectedLlm, userId, pr, owner, repo } = jobDetails;
-    const { repoFullName, correlationId, redisClient } = options;
+    const { unprocessedComments, selectedLlm, userId, pr } = jobDetails;
+    const { owner, repo, repoFullName, correlationId, redisClient } = options;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const issueQueue = await getIssueQueue();

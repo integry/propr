@@ -39,6 +39,7 @@ import { readStoredAgentAuth } from '../services/agentCredentialStore.js';
 interface StatusRoutesDeps {
   redisClient: RedisClientType;
   agentRegistry?: StatusAgentRegistry;
+  readAgentIntakeWarning?: () => Promise<string | undefined>;
   loadAgents?: () => Promise<AgentConfig[]>;
   loadSyntheticAgents?: () => Promise<SyntheticAgentConfig[]>;
   loadDefaultAgentRuntime?: () => Promise<string>;
@@ -371,10 +372,13 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     // MCP through ProPR Connect: registered | pending | failed:<code> | disabled.
     status.connect_mcp = getConnectMcpState();
 
-    const [agentSnapshot, indexing, cachedWarnings] = await Promise.all([
+    const [agentSnapshot, indexing, cachedWarnings, intakeWarning] = await Promise.all([
       timeApiStage('status.agent-health', agentStatusCache.read),
       indexingStatusCache.read(),
       systemWarningsCache.read(),
+      deps.readAgentIntakeWarning
+        ? withTimeout(deps.readAgentIntakeWarning().catch(() => undefined), statusDependencyTimeoutMs, undefined)
+        : undefined,
     ]);
     status.agents = agentSnapshot.agents;
     status.claudeAuth = agentSnapshot.claudeAuth;
@@ -386,6 +390,7 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     // The operational warning below belongs to this snapshot only; never mutate
     // the cached summarization warning array.
     const warnings = [...cachedWarnings];
+    if (intakeWarning) warnings.push({ type: 'agent_intake_paused', message: intakeWarning });
     const agentRuntime = agentRegistry.getOperationalStatus?.();
     if (agentRuntime && agentSnapshot.mayUseDocker) {
       status.agentRuntime = agentRuntime;

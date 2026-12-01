@@ -73,6 +73,6 @@ test('the schedule sweeps at once, then on every tick without overlapping a slow
 test('the daemon schedules the sweep and stops it on shutdown', async () => {
     const daemon = await readFile(new URL('../src/daemon.ts', import.meta.url), 'utf8');
     // A work producer: paused by an idle drain, stopped with the others on close.
-    assert.match(daemon, /producers\.add\('Ultrafix resume sweep', \(\) => scheduleUltrafixResumeSweep\(redisClient\)\);/);
+    assert.match(daemon, /producers\.add\('Ultrafix resume sweep', \(\) => scheduleUltrafixResumeSweep\(redisClient, \{ canResume: canAdmitWork \}\)\);/);
     assert.match(daemon, /await producers\.stop\(\);/);
 });

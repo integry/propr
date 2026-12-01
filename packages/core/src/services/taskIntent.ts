@@ -388,7 +388,9 @@ export function intentJobTaskId(job: { id?: string; data: Record<string, unknown
 }
 
 /** Cancel only work on this resource; an issue's already-opened PR is independent. */
-export async function cancelWithdrawnIntent(target: IntentTarget, reason: IntentCancellationReason, redis: Redis): Promise<void> {
+export async function cancelWithdrawnIntent(
+    target: IntentTarget, reason: IntentCancellationReason, redis: Redis, { deferGitHubCleanup = false } = {},
+): Promise<void> {
     const manager = getStateManager();
     const queue = await getIssueQueue();
     const candidates = new Map<string, { taskId: string; target: IntentTarget }>();
@@ -432,11 +434,11 @@ export async function cancelWithdrawnIntent(target: IntentTarget, reason: Intent
         return result;
     }));
     if (target.kind === 'pr') await clearUltrafixLoopState(target.repoOwner, target.repoName, target.number);
+    const needsCleanup = stopped || unrecorded;
     // A failed publish throws and a reopen returns false; both keep the obligation.
-    const excluded = (stopped || unrecorded) && await updateWithdrawnIssueLabels(target, triggers, reason);
+    const excluded = !deferGitHubCleanup && needsCleanup && await updateWithdrawnIssueLabels(target, triggers, reason);
     // A rejected stop may have removed its job before failing, so it keeps the obligation too.
-    const unresolved = unrecorded || results.some(result => result.status === 'rejected');
-    if (excluded || !stopped && !unresolved) await releaseWithdrawalCleanup(cleanup);
+    if (excluded || !needsCleanup && results.every(result => result.status === 'fulfilled')) await releaseWithdrawalCleanup(cleanup);
     const failures = results.filter(result => result.status === 'rejected' || result.value && !result.value.cancellationRecorded && !result.value.notRunning);
     if (failures.length) throw new Error(`Could not record ${failures.length} intent cancellation(s)`);
 }
@@ -447,7 +449,7 @@ export async function checkCurrentTaskIntent(target: IntentTarget): Promise<Inte
 }
 
 /** Poll active and queued resources directly: closed/unlabeled issues disappear from discovery queries. */
-export async function reconcileTaskIntents(redis: Redis, repositories: string[]): Promise<void> {
+export async function reconcileTaskIntents(redis: Redis, repositories: string[], { deferGitHubCleanup = false } = {}): Promise<void> {
     const targets = new Map<string, IntentTarget>();
     const add = (target: IntentTarget | null) => {
         if (target && repositories.some(repo => repo.toLowerCase() === `${target.repoOwner}/${target.repoName}`.toLowerCase())) {
@@ -461,12 +463,13 @@ export async function reconcileTaskIntents(redis: Redis, repositories: string[])
     for (const target of targets.values()) {
         try {
             const reason = await checkCurrentTaskIntent(target);
-            if (reason) await cancelWithdrawnIntent(target, reason, redis);
+            if (reason) await cancelWithdrawnIntent(target, reason, redis, { deferGitHubCleanup });
         } catch (error) {
             logger.warn({ target, error }, 'Failed to reconcile task intent; will retry next poll');
         }
     }
     // Cancelled requests leave the scans above, so failed exclusions are retried here.
+    if (deferGitHubCleanup) return;
     await settleWithdrawalCleanups(redis, target => repositories.some(repo => repo.toLowerCase() === `${target.repoOwner}/${target.repoName}`.toLowerCase()),
         (target, error) => logger.warn({ target, error }, 'Failed to publish retained cancellation exclusion; will retry next poll'));
 }

@@ -35,6 +35,7 @@ import { processAgentActionJob } from './jobs/processAgentActionJob.js';
 import { createConfiguredMainWorker, type MainWorker } from './workerFactory.js';
 import { resolveWorkerConcurrency } from './workerConcurrency.js';
 import { attachPRCommentTaskStateFinalizers, type PRCommentTaskStateFinalizers } from './jobs/prCommentTaskStateFinalizers.js';
+import { guardWorkerIntake, startWorkerIntakeReadiness } from './workerIntakeReadiness.js';
 import { startWorkerTaskStateRecovery } from './workerTaskStateRecovery.js';
 import { ultrafixFailedStepFinalizerOptions } from './jobs/ultrafixFailedStepFinalizer.js';
 import { getTaskReplacementService } from './taskReplacement/index.js';
@@ -262,22 +263,25 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         logger.error({ buildId: job?.data.buildId, error: error.message }, 'Agent runtime package build failed');
     });
 
+    const heartbeatRedis = new Redis({
+        host: process.env.REDIS_HOST || 'localhost',
+        port: parseInt(process.env.REDIS_PORT || '6379', 10),
+        retryStrategy: (times: number) => Math.min(times * 50, 2000)
+    });
+
+    const intakeReadiness = startWorkerIntakeReadiness(heartbeatRedis, workerId);
+
     // Do not advertise or claim task capacity while an image is still building.
     let preparedRegistry: Awaited<ReturnType<typeof prepareAgentRegistryAtStartup>>;
     try {
         preparedRegistry = await prepareAgentRegistryAtStartup({ signal: options.signal });
     } catch (error) {
         // Aborted by shutdown: nothing else has started yet, so close what has.
-        await Promise.allSettled([runtimeBuildWorker.close(), agentImagePreparationWorker.close(), agentImagePreparationQueue.close()]);
+        await Promise.allSettled([runtimeBuildWorker.close(), agentImagePreparationWorker.close(), agentImagePreparationQueue.close(),
+            intakeReadiness.close().finally(() => heartbeatRedis.quit())]);
         throw error;
     }
     const agentImageWatchdog = startAgentImageWatchdog(preparedRegistry);
-
-    const heartbeatRedis = new Redis({
-        host: process.env.REDIS_HOST || 'localhost',
-        port: parseInt(process.env.REDIS_PORT || '6379', 10),
-        retryStrategy: (times: number) => Math.min(times * 50, 2000)
-    });
 
     // Capacity travels with the heartbeat, in a hash keyed by the same worker
     // ids. The dashboard can only say "all agents are busy" when it can compare
@@ -297,7 +301,6 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     };
 
     await sendHeartbeat();
-
     const heartbeatInterval = setInterval(sendHeartbeat, 30000);
 
     setUltrafixDeps(createUltrafixDeps());
@@ -345,6 +348,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 // Handle agent config updates by refreshing the registry
                 if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
+                    intakeReadiness.refresh();
                 }
 
                 if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
@@ -378,14 +382,12 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             processMergeConflictJob,
             processGoalJob, processAgentRunJob, processAgentActionJob,
         },
-        beforeProcess: async job => {
-            const reason = await preventWithdrawnJob(job);
-            return reason ? { status: 'cancelled', reason } : null;
-        },
+        beforeProcess: guardWorkerIntake(intakeReadiness.isReady, heartbeatRedis, preventWithdrawnJob),
         beforeRun: configuredWorker => {
             taskStateFinalizers = attachPRCommentTaskStateFinalizers(configuredWorker, stateManager, ultrafixFailedStepFinalizerOptions);
         },
     });
+    intakeReadiness.markMainWorkerStarted();
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
@@ -405,6 +407,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
 
     const close = async (): Promise<void> => {
         clearInterval(heartbeatInterval);
+        const stopAdvertisingReadiness = intakeReadiness.close()
+            .catch(error => logger.warn({ error }, 'Could not clear worker agent readiness'));
         // Before draining jobs: an image build would otherwise run on (or keep
         // waiting for the slot) until the stop timeout kills the process and
         // leaves the slot held by a dead owner.
@@ -425,6 +429,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         // Deregistering tells an idle-shutdown daemon this worker has stopped.
         await idleShutdownListener.stop();
         await subscriberRedis.quit();
+        await stopAdvertisingReadiness;
         await heartbeatRedis.quit();
     };
     if (options.installSignalHandlers !== false) {

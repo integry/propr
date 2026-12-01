@@ -5,6 +5,7 @@ import { createStorageRouteEntries } from './instanceStorageRouteRegistry.js';
 import { protectStorageQueue } from '../core/src/storage/lifecycle.js';
 import { createDefaultStorageService, createInstanceStorageRoutes } from './routes/instanceStorageRoutes.js';
 import { startDashboardReadService, type DashboardReadService } from './services/dashboardReadService.js';
+import { readDashboardAgentIntake } from './services/dashboardAgentIntake.js';
 import { createUsageTipsRoutes } from './routes/usageTipsRoutes.js';
 import { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import { dashboardNarrativeModel } from './routes/dashboardNarrativeModel.js';
@@ -80,6 +81,9 @@ import {
 import { agentLoginSessionManager } from './services/agentLoginSessionManager.js';
 import { checkAndExecuteDelayedReindex } from './routes/indexingQueueHelpers.js';
 import {
+  agentIntakePausedMessage,
+  readAgentIntakeBlocker,
+  type AgentIntakeBlocker,
   bootstrapEnvironmentSettings,
   detectBotUsername,
   getFollowupKeywords,
@@ -187,13 +191,13 @@ const ioRedisClient = demoMode ? null : new Redis(redisRuntimeConfig.url, redisR
 
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
 
-function getCommentConfig(): CommentEventConfig {
+function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
     return {
         redisClient: getIoRedisClient(),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        readIntakeBlocker: blocker ? async () => blocker : readIntakeBlocker,
+        processCommentEvent,
     };
 }
 
@@ -202,11 +206,16 @@ function getIoRedisClient(): Redis {
   return ioRedisClient;
 }
 
+const readIntakeBlocker = () => readAgentIntakeBlocker(getIoRedisClient());
+
 const processDetectedIssue = (issue: DetectedIssue, correlationId: string): Promise<void | DeliveryDisposition> =>
   processDetectedIssueBase(issue, correlationId, getIoRedisClient() as unknown as Parameters<typeof processDetectedIssueBase>[2]);
-const processCommentEventWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig());
+const processCommentEventWrapper = (
+  payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker,
+): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+  handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export const app = express();
 app.disable('x-powered-by');
@@ -388,6 +397,10 @@ let readSystemStatus: (() => Promise<Record<string, unknown>>) | undefined;
 export function setupRoutes(): void {
   const statusRoutes = createStatusRoutes({
     redisClient,
+    readAgentIntakeWarning: demoMode ? undefined : async () => {
+      const blocker = await readIntakeBlocker();
+      return blocker ? agentIntakePausedMessage(blocker) : undefined;
+    },
     ...(notificationBackground === undefined ? {} : {
       projectSystemSnapshot: (
         snapshot: Record<string, unknown> & { timestamp: string },
@@ -474,7 +487,11 @@ export function setupRoutes(): void {
   // Journal appends committed in this process wake repository event waiters at once.
   void installRepositoryEventAppendHook();
   const costExportRoutes = createCostExportRoutes({ db });
-  const dashboardRoutes = createDashboardRoutes({ db, redisClient, taskQueue, completedRows: dashboardReads?.load, narrativeModel: dashboardNarrativeModel, isSummaryEnabled: isDashboardSummaryEnabled });
+  const dashboardRoutes = createDashboardRoutes({
+    db, redisClient, taskQueue, completedRows: dashboardReads?.load,
+    narrativeModel: dashboardNarrativeModel, isSummaryEnabled: isDashboardSummaryEnabled,
+    readAgentIntake: demoMode ? undefined : repository => readDashboardAgentIntake(getIoRedisClient(), repository),
+  });
   const summaryBrowserRoutes = createSummaryBrowserRoutes();
   const repoChatRoutes = createRepoChatRoutes();
   const repoImprovementsRoutes = createRepoImprovementsRoutes();
@@ -856,10 +873,18 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         enableGithubWebhooks: process.env.ENABLE_GITHUB_WEBHOOKS,
       });
       if (apiIntakeMode === 'direct_webhook') {
-        await initializeWebhookHandler({ issueProcessor: processDetectedIssue, commentProcessor: processCommentEventWrapper, commentDeletedHandler: handleCommentDeletedWrapper, commentEditedHandler: handleCommentEditedWrapper, redisClient: getIoRedisClient(), repositoryFilter: isMonitoredRepository });
+        await initializeWebhookHandler({
+          issueProcessor: processDetectedIssue,
+          commentProcessor: processCommentEventWrapper,
+          commentDeletedHandler: handleCommentDeletedWrapper,
+          commentEditedHandler: handleCommentEditedWrapper,
+          redisClient: getIoRedisClient(),
+          repositoryFilter: isMonitoredRepository,
+          readIntakeBlocker,
+        });
         console.log('[webhook] Webhook handler initialized');
         // Webhook transitions (PR state, check runs) keep PR status blocks current.
-        enablePullRequestStatusSync();
+        enablePullRequestStatusSync({}, { pauseWithAgentIntake: true });
       }
       setInterval(async () => {
         try {

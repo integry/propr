@@ -37,13 +37,17 @@ export async function runUltrafixResumeSweep(
  */
 export function scheduleUltrafixResumeSweep(
     redisClient: Redis,
-    options: { intervalMs?: number; sweep?: Sweep } = {},
+    options: { intervalMs?: number; sweep?: Sweep; canResume?: () => Promise<boolean> } = {},
 ): () => Promise<void> {
     let running: Promise<void> | null = null;
     const intervalMs = options.intervalMs ?? ULTRAFIX_RESUME_SWEEP_INTERVAL_MS;
     const tick = (): void => {
         if (running) return;
-        running = runUltrafixResumeSweep(redisClient, options.sweep, intervalMs).finally(() => { running = null; });
+        running = (async () => {
+            if (options.canResume && !await options.canResume()) return;
+            await runUltrafixResumeSweep(redisClient, options.sweep, intervalMs);
+        })().catch(error => logger.warn({ error }, 'Could not check intake readiness for Ultrafix'))
+            .finally(() => { running = null; });
     };
     tick();
     const interval = setInterval(tick, intervalMs);
