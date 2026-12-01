@@ -47,6 +47,7 @@ export class PullRequestPublication {
     }
 
     get target() { return this.continuation ? continuationTarget(this.continuation) : resolvePullRequestGitTarget(this.source.head, this.ref); }
+    get headSha() { return this.publishedHead ?? this.source.head.sha; }
     get status() { return continuationStatus(this.continuation); }
 
     private async adopt(publishHead?: PublishContinuationHead) {

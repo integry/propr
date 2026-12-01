@@ -4,7 +4,8 @@ import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
 import AgentLoginModal from './AgentLoginModal';
 import { startAgentLogin } from '../../api/agentLoginApi';
-import { buildPiModelId, describePiModel, piApiKeyDefaultModel, piApiKeyEnvNames, piLoginProviderChoices } from './piAgentFieldsUtils';
+import { getAgentCredentials } from '../../api/agentCredentialApi';
+import { buildPiModelId, describePiModel, piApiKeyEnvNames, piLoginProviderChoices } from './piAgentFieldsUtils';
 import { AGENT_DEFAULTS } from '../../config/modelDefinitions';
 
 vi.mock('../../api/agentVersionApi', () => ({
@@ -23,6 +24,9 @@ vi.mock('../../api/agentLoginApi', () => ({
   sendAgentLoginInput: vi.fn(),
   cancelAgentLogin: vi.fn(),
 }));
+
+vi.mock('../../api/agentCredentialApi', () => ({ getAgentCredentials: vi.fn() }));
+vi.mock('../../api/piModelDiscoveryApi', () => ({ discoverPiModels: vi.fn().mockRejectedValue(new Error('Unavailable')) }));
 
 const piAgent = {
   id: 'pi-1', type: 'pi' as const, alias: 'pi', enabled: true, dockerImage: 'propr/agent:test',
@@ -49,116 +53,29 @@ describe('Pi agent settings helpers', () => {
 });
 
 describe('AgentConfigModal for Pi', () => {
-  it('offers login, existing config and API-key credentials, and saves API keys as env vars', () => {
+  it.each([
+    ['Log in to a provider', true],
+    ['Use existing config', false],
+  ] as const)('saves a Pi agent with no models when choosing %s', (method, loginAfterSave) => {
     const onSave = vi.fn();
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'pi' }));
     expect(screen.getByLabelText('ID / Alias')).toHaveValue(AGENT_DEFAULTS.pi.defaultAlias);
-    expect(screen.getByRole('button', { name: 'Log in to a new account' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Log in to a provider' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: method }));
+    expect(screen.queryByText('Pi Claude Opus 5.5')).not.toBeInTheDocument();
+    expect(screen.queryByText('Add a Pi model')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Add Agent/ }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Use existing config' }));
-    expect(screen.getByLabelText('Config path')).toHaveValue('~/.pi/agent');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-    expect(screen.queryByLabelText('Config path')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
-    expect(onSave).not.toHaveBeenCalled();
-    expect(screen.getByText('Enter an API key for at least one provider')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText(/^OPENROUTER_API_KEY/), { target: { value: ' sk-or-test ' } });
-    fireEvent.change(screen.getByLabelText('Pi model id'), { target: { value: 'qwen/qwen3-coder' } });
-    fireEvent.change(screen.getByLabelText('Pi model provider'), { target: { value: 'openrouter' } });
-    expect(screen.getByText('Adds Qwen3 Coder via OpenRouter.')).toBeInTheDocument();
-    expect(screen.queryByText(/qwen\/qwen3-coder/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
-
-    expect(onSave).toHaveBeenCalledTimes(1);
     const [saved, options] = onSave.mock.calls[0];
-    expect(saved.type).toBe('pi');
-    expect(saved.envVars).toEqual({ OPENROUTER_API_KEY: 'sk-or-test' });
-    expect(saved.configPath).toBe(getManagedAgentConfigPath(saved.id, 'pi'));
-    expect(saved.supportedModels).toContain('pi-openrouter/qwen/qwen3-coder');
-    // The catalog default is an Anthropic model; only an OpenRouter key was
-    // entered, so the saved default is the first selected OpenRouter model.
-    expect(saved.defaultModel).toBe('pi-openrouter/mistralai/devstral-2512');
-    expect(saved.supportedModels).toContain(saved.defaultModel);
-    expect(options).toEqual({ loginAfterSave: false });
-  });
-
-  it('refuses an API-key setup whose keys fit none of the selected models', () => {
-    const onSave = vi.fn();
-    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
-    fireEvent.click(screen.getByRole('button', { name: 'pi' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-    fireEvent.change(screen.getByLabelText(/^OPENROUTER_API_KEY/), { target: { value: 'sk-or-test' } });
-    // Leave only models of providers without the entered key selected.
-    const devstralRow = screen.getByText('Pi Devstral 2 (OpenRouter)').closest('.py-2') as HTMLElement;
-    fireEvent.click(devstralRow.querySelector('input[type="checkbox"]') as HTMLInputElement);
-    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
-    expect(onSave).not.toHaveBeenCalled();
-    expect(screen.getByText(/Enter the API key of a selected model’s provider/)).toBeInTheDocument();
-  });
-
-  it('keeps a chosen default whose provider key was entered', () => {
-    expect(piApiKeyDefaultModel({
-      supportedModels: ['pi-anthropic/claude-opus-5-5', 'pi-google/gemini-4-argon', 'pi-openrouter/mistralai/devstral-2512'],
-      defaultModel: 'pi-google/gemini-4-argon',
-      envVars: { GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' },
-    })).toBe('pi-google/gemini-4-argon');
-    expect(piApiKeyDefaultModel({
-      supportedModels: ['pi-anthropic/claude-opus-5-5', 'pi-openai-codex/gpt-6.2-astra'],
-      defaultModel: 'pi-anthropic/claude-opus-5-5',
-      envVars: { OPENROUTER_API_KEY: 'o' },
-    })).toBeUndefined();
-    // A provider outside the catalog takes any entered key variable.
-    expect(piApiKeyDefaultModel({ supportedModels: ['pi-my-host/m1'], defaultModel: 'pi-my-host/m1', envVars: { MY_HOST_API_KEY: 'k' } })).toBe('pi-my-host/m1');
-  });
-
-  for (const [method, configPath] of [
-    ['Log in to a new account', 'managed'],
-    ['Use existing config', '~/.pi/agent'],
-  ] as const) {
-    it(`a key typed for API-key setup is not saved after switching to "${method}"`, () => {
-      const onSave = vi.fn();
-      render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
-      fireEvent.click(screen.getByRole('button', { name: 'pi' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-      fireEvent.change(screen.getByLabelText(/^ANTHROPIC_API_KEY/), { target: { value: 'sk-ant-hidden' } });
-
-      fireEvent.click(screen.getByRole('button', { name: method }));
-      expect(screen.queryByLabelText(/^ANTHROPIC_API_KEY/)).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /^Add Agent/ }));
-
-      expect(onSave).toHaveBeenCalledTimes(1);
-      const [saved, options] = onSave.mock.calls[0];
-      expect(saved.envVars ?? {}).toEqual({});
-      expect(saved.configPath).toBe(configPath === 'managed' ? getManagedAgentConfigPath(saved.id, 'pi') : configPath);
-      expect(options).toEqual({ loginAfterSave: method === 'Log in to a new account' });
+    expect(saved).toMatchObject({
+      type: 'pi',
+      configPath: loginAfterSave ? getManagedAgentConfigPath(saved.id, 'pi') : '~/.pi/agent',
+      supportedModels: [],
     });
-  }
-
-  it('switching back to API keys keeps the typed key and saves it', () => {
-    const onSave = vi.fn();
-    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
-    fireEvent.click(screen.getByRole('button', { name: 'pi' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-    fireEvent.change(screen.getByLabelText(/^ANTHROPIC_API_KEY/), { target: { value: 'sk-ant-kept' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Use existing config' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-    expect(screen.getByLabelText(/^ANTHROPIC_API_KEY/)).toHaveValue('sk-ant-kept');
-    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
-    expect(onSave.mock.calls[0][0].envVars).toEqual({ ANTHROPIC_API_KEY: 'sk-ant-kept' });
-  });
-
-  it('drops the API-key option when switching to an agent without it', () => {
-    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'pi' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use API keys' }));
-    fireEvent.click(screen.getByRole('button', { name: 'codex' }));
-    expect(screen.queryByRole('button', { name: 'Use API keys' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Log in to a new account' })).toHaveAttribute('aria-pressed', 'true');
+    expect(saved.defaultModel).toBeUndefined();
+    expect(options).toEqual({ loginAfterSave });
   });
 });
 
@@ -192,13 +109,15 @@ describe('AgentConfigModal type changes drop hidden provider keys', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'pi' }));
     expect(screen.queryByLabelText(/MISTRAL_API_KEY/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Pi model provider'), { target: { value: 'openrouter' } });
+    fireEvent.change(screen.getByLabelText('Pi model'), { target: { value: 'Pi Devstral 2 (OpenRouter)' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Add$/ }));
     fireEvent.change(screen.getByLabelText(/^OPENROUTER_API_KEY/), { target: { value: 'sk-or-test' } });
 
-    // Back to Vibe: the Pi key goes, and the Mistral key field starts empty.
     fireEvent.click(screen.getByRole('button', { name: 'vibe' }));
     expect(screen.getByLabelText('Mistral API Key')).toHaveValue('');
     fireEvent.click(screen.getByRole('button', { name: 'pi' }));
-    expect(screen.getByLabelText(/^OPENROUTER_API_KEY/)).toHaveValue('');
+    expect(screen.queryByLabelText(/^OPENROUTER_API_KEY/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
 
     const [saved] = onSave.mock.calls[0];
@@ -209,6 +128,8 @@ describe('AgentConfigModal type changes drop hidden provider keys', () => {
 
 describe('AgentLoginModal for Pi', () => {
   beforeEach(() => {
+    localStorage.clear();
+    vi.mocked(getAgentCredentials).mockResolvedValue({ agentId: piAgent.id, credentials: [], loginPresent: false });
     vi.mocked(startAgentLogin).mockReset().mockResolvedValue({
       id: 'login-1', agentId: piAgent.id, agentType: 'pi', provider: 'anthropic', apiKey: false, status: 'running',
       output: 'Open https://example.test/oauth to sign in\n',
@@ -228,6 +149,30 @@ describe('AgentLoginModal for Pi', () => {
     await waitFor(() => expect(startAgentLogin).toHaveBeenCalledWith(piAgent.id, { provider: 'anthropic' }));
     expect(await screen.findByRole('link', { name: 'https://example.test/oauth' })).toBeInTheDocument();
     expect(screen.getByText(/^anthropic · Credentials are saved to/)).toBeInTheDocument();
+  });
+
+  it('presents the default model’s provider first and shows what each login unlocks', () => {
+    const opus = 'pi-anthropic/claude-opus-5-5';
+    const sonnet = 'pi-anthropic/claude-sonnet-5-5';
+    const astra = 'pi-openai-codex/gpt-6.2-astra';
+    render(<AgentLoginModal agent={{ ...piAgent, defaultModel: opus, supportedModels: [astra, opus, sonnet] }} onClose={vi.fn()} />);
+    const select = screen.getByRole('combobox', { name: 'Provider' });
+    expect(select).toHaveValue('anthropic');
+    expect(screen.getAllByRole('option')[0]).toHaveTextContent('Anthropic (default model provider)');
+    expect(select).toHaveAccessibleDescription('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.');
+
+    fireEvent.change(select, { target: { value: 'openai-codex' } });
+    expect(select).toHaveAccessibleDescription('Unlocks Pi GPT-6.2 Astra. The default model, Pi Claude Opus 5.5, requires a login for Anthropic.');
+    expect(startAgentLogin).not.toHaveBeenCalled();
+  });
+
+  it('prefers the first selected provider missing credentials and labels existing logins', async () => {
+    vi.mocked(getAgentCredentials).mockResolvedValue({
+      agentId: piAgent.id, credentials: [], loginPresent: true, piProviders: ['openrouter'],
+    });
+    render(<AgentLoginModal agent={piAgent} onClose={vi.fn()} />);
+    await screen.findByRole('option', { name: /OpenRouter · Logged in/ });
+    expect(screen.getByLabelText('Provider')).toHaveValue('anthropic');
   });
 
   it('recomputes the method whenever the resolved provider changes, including typed custom ids', async () => {

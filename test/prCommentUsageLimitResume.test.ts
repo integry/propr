@@ -3,6 +3,7 @@ import { after, beforeEach, describe, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 /**
  * Issue #3247: a follow-up whose agent hit a provider usage limit leaves its
@@ -22,11 +23,6 @@ const root = await mkdtemp(path.join(tmpdir(), 'pr-comment-usage-limit-resume-')
 process.env.DATA_DIR = root;
 process.env.DB_FILENAME = path.join(root, 'core.sqlite');
 process.env.NODE_ENV = 'test';
-process.env.PRIMARY_PROCESSING_LABELS = 'AI';
-// With no configured keywords every comment is an explicit trigger. This
-// fixture needs plain comments to remain subject to the processing-label gate.
-process.env.PR_FOLLOWUP_TRIGGER_KEYWORDS = '@propr';
-process.env.GITHUB_BOT_USERNAME = 'propr-dev[bot]';
 delete process.env.CONFIG_REPO;
 
 const BOT = 'propr-dev[bot]';
@@ -147,6 +143,10 @@ const octokit = {
 /** Set when the retry's PR intent was withdrawn (production: taskIntent.preventWithdrawnJob). */
 let withdrawn = false;
 const core = await import('../packages/core/src/index.ts');
+await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
+// Require a trigger keyword so plain comments still need a processing label.
+await setPersistedConfig(db, 'followup_keywords', ['@propr']);
+await core.loadSettingsFromConfig();
 await mock.module('@propr/core', { namedExports: {
     ...core,
     getStateManager: () => stateManager,
@@ -184,7 +184,7 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: () => {}, restorePendingComments: noOp,
     },
     prProcessingLock: {
-        acquirePRProcessingLock: async () => true, ensurePRProcessingLockToken: async () => 'lease-token',
+        acquirePRProcessingLock: async () => true, persistPRProcessingLockToken: async () => 'lease-token',
         acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey }: { lockKey: string }) => lockKey,
         releasePRProcessingLock: async () => true, startPRProcessingLockHeartbeat: () => noOp,
     },
@@ -220,6 +220,7 @@ const modules: Record<string, Record<string, unknown>> = {
     prCommentAgentUtils: {
         generateSummaryTitle: async () => 'Keep create dialog',
         resolvePRCommentModelName: async () => 'Claude Opus 5.5',
+        resolvePRCommentRuntime: async () => ({ kind: 'docker' }),
         resolveAndExecuteAgent: async ({ taskId, prompt }: { taskId: string; prompt: string }) => {
             agentRuns.push({ taskId, prompt });
             const outcome = agentOutcomes.shift();

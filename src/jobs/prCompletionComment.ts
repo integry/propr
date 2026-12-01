@@ -2,7 +2,10 @@ import type { ClaudeCodeResponse } from '@propr/core';
 import type { UnprocessedComment } from '@propr/core';
 import {
     type ReviewFeedbackSelection,
+    type WorkspaceLinkContext,
+    rewriteWorkspaceLinks,
     describeReviewFeedbackSelection,
+    formatGitHubActor,
     isEmptyReviewFeedbackSelection,
 } from '@propr/shared';
 import { buildMetricsSection } from './prCommentJobUtils.js';
@@ -46,6 +49,7 @@ export interface CommentContext {
     visualPreviewSection?: string;
     /** Rendered review digest of the follow-up commit; empty or absent without a diff. */
     reviewDigestSection?: string;
+    workspaceLinks?: WorkspaceLinkContext;
 }
 
 export interface UndoLinkContext {
@@ -177,8 +181,8 @@ function buildDigestAndRemainingWork(reviewDigestSection: string | undefined, pa
     return `${reviewDigestSection ?? ''}${remaining}`;
 }
 
-function buildRepositoryValidationSection(report: string | undefined): string {
-    return report ? `${redactSecrets(report)}\n\n` : '';
+function buildRepositoryValidationSection(report: string | undefined, extensionNotice?: string): string {
+    return (extensionNotice ? `${extensionNotice}\n\n` : '') + (report ? `${redactSecrets(report)}\n\n` : '');
 }
 
 function cleanCompletionReport(text: string): string {
@@ -256,7 +260,7 @@ export async function buildCompletionComment(
     const addressedLine = buildAddressedFeedbackLine(addressedFeedback);
     const { terminationReason, partial, unfinished, unfinishedWarning, noChangeWarning, unconfirmed } = describeRunOutcome(claudeResult);
 
-    const cleanBody = cleanCompletionReport;
+    const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(text), commentContext.workspaceLinks);
 
     if (commitResult) {
         let prCommentBody = buildCommittedHeadline(commitResult.commitHash.substring(0, 7), { terminationReason, partial, unfinishedWarning });
@@ -264,7 +268,7 @@ export async function buildCompletionComment(
         if (unprocessedComments.length > 1) {
             prCommentBody += `Processed ${unprocessedComments.length} comments:\n`;
             unprocessedComments.forEach((comment, index) => {
-                prCommentBody += `- Comment ${index + 1} by @${comment.author} (ID: ${String(comment.id)}✓)\n`;
+                prCommentBody += `- Comment ${index + 1} by ${formatGitHubActor(comment.author)} (ID: ${String(comment.id)}✓)\n`;
             });
             prCommentBody += '\n';
         }
@@ -282,13 +286,13 @@ export async function buildCompletionComment(
         }
         prCommentBody += unfinished ? buildCommittedFilesSection(claudeResult.modifiedFiles) : '';
 
-        prCommentBody += buildDigestAndRemainingWork(commentContext.reviewDigestSection, partial);
+        prCommentBody += buildDigestAndRemainingWork(rewriteWorkspaceLinks(commentContext.reviewDigestSection ?? '', commentContext.workspaceLinks), partial);
 
         if (visualPreviewSection) {
             prCommentBody += `${visualPreviewSection}\n\n`;
         }
 
-        prCommentBody += buildRepositoryValidationSection(claudeResult.repositoryValidation);
+        prCommentBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
         prCommentBody += await buildMetricsSection(claudeResult, llm, authorsText, false);
 
         if (undoContext) {
@@ -318,7 +322,7 @@ export async function buildCompletionComment(
         }
 
         noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection);
-        noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation);
+        noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
         noChangesBody += await buildMetricsSection(claudeResult, llm, authorsText, true);
 
         if (taskUrl) {

@@ -13,6 +13,7 @@ import {
     setUltrafixCheckRunHook,
     generateCorrelationId,
     logger,
+    readAgentIntakeBlocker,
 } from '@propr/core';
 import type { Redis } from 'ioredis';
 import * as configManager from '@propr/core';
@@ -144,6 +145,7 @@ export async function initializeUltrafix(ioRedisClient: Redis): Promise<void> {
         // a loop whose last trigger could not settle it is retried without a webhook.
         const sweepDeferredContinuations = async (): Promise<void> => {
             try {
+                if (await readAgentIntakeBlocker(ioRedisClient)) return;
                 // The lease keeps a daemon sweeping the same Redis from doubling the work.
                 const outcomes = await contMod.sweepUltrafixResumeCandidates(
                     ioRedisClient,

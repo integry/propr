@@ -571,6 +571,10 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
         });
       });
     },
+    async readWhitelistSetting(rootDir) {
+      const { getSettings } = await import("../../api/settings.js");
+      return (await getSettings(await localApiClient(rootDir))).github_user_whitelist;
+    },
     async saveWhitelistSetting(rootDir, users) {
       const { updateSetting } = await import("../../api/settings.js");
       // Point the client at this stack's API port rather than the saved remote.

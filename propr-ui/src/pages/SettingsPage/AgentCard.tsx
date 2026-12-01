@@ -1,7 +1,8 @@
-import { formatModelName } from '../../utils/modelDisplay';
+import { RuntimeBetaBadge } from '../../components/AgentExecutionRuntime';
+import { getPiLoginProviders, isAgentLoginSupported, runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
+import { formatModelName, getModelDisplayName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
-import { isAgentLoginSupported } from '@propr/shared';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import { type AgentType, MODEL_INFO_MAP } from '../../config/modelDefinitions';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
@@ -46,16 +47,6 @@ const AliasChip: React.FC<{ alias: string; modelId: string }> = ({ alias, modelI
   );
 };
 
-function getModelDisplayName(modelId: string, modelInfo: typeof MODEL_INFO_MAP[string] | undefined): string {
-  if (modelInfo?.name) return modelInfo.name;
-  const gptMatch = modelId.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/i);
-  if (!gptMatch) return formatModelName(modelId);
-  const suffix = gptMatch[2]
-    ? ` ${gptMatch[2].split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ')}`
-    : '';
-  return `GPT-${gptMatch[1]}${suffix}`;
-}
-
 // The catalog is ordered for capability rather than release date, so unknown
 // and custom model IDs intentionally stay visible.
 const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
@@ -74,6 +65,12 @@ const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
 const isLegacyModel = (agentType: AgentType, modelId: string) =>
   LEGACY_MODEL_IDS[agentType]?.has(modelId) ?? false;
 
+const MODEL_CREDENTIAL_STATUS = {
+  ready: { label: 'Ready', className: 'text-emerald-700' },
+  not_ready: { label: 'Needs login', className: 'text-amber-700' },
+  invalid: { label: 'Invalid credentials', className: 'text-red-700' },
+};
+
 const ModelRow: React.FC<{
   modelId: string;
   modelInfo: typeof MODEL_INFO_MAP[string] | undefined;
@@ -82,6 +79,7 @@ const ModelRow: React.FC<{
   agentAlias: string;
   onSelect?: () => void;
   selectionDisabled?: boolean;
+  credentialStatus?: (typeof MODEL_CREDENTIAL_STATUS)[keyof typeof MODEL_CREDENTIAL_STATUS];
 }> = ({
   modelId,
   modelInfo,
@@ -90,6 +88,7 @@ const ModelRow: React.FC<{
   agentAlias,
   onSelect,
   selectionDisabled = false,
+  credentialStatus,
 }) => (
   <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,30%)] items-center gap-2 px-2 py-1 text-sm transition-colors hover:bg-slate-50">
     <div className="flex items-center gap-1.5 flex-1 min-w-0">
@@ -97,11 +96,11 @@ const ModelRow: React.FC<{
         type="button"
         onClick={onSelect}
         disabled={selectionDisabled || !onSelect}
-        aria-label={`Select ${getModelDisplayName(modelId, modelInfo)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground`}
+        aria-label={`Select ${getModelDisplayName(modelId)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
         className="flex min-w-0 items-center gap-1.5 rounded-sm text-left enabled:cursor-pointer enabled:hover:text-teal-700 enabled:focus-visible:outline-none enabled:focus-visible:ring-2 enabled:focus-visible:ring-teal-500 disabled:cursor-default"
       >
-        <span title={getModelDisplayName(modelId, modelInfo)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
-          {getModelDisplayName(modelId, modelInfo)}
+        <span title={getModelDisplayName(modelId)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
+          {getModelDisplayName(modelId)}
         </span>
         {customLabel && (
           <span className="px-1 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 text-[9px] rounded font-medium flex-shrink-0">
@@ -125,6 +124,11 @@ const ModelRow: React.FC<{
     </div>
 
     {modelInfo?.shortAlias && <AliasChip alias={modelInfo.shortAlias} modelId={modelId} />}
+    {credentialStatus && (
+      <span className={`col-span-3 -mt-2 text-[10px] font-medium ${credentialStatus.className}`}>
+        {credentialStatus.label}
+      </span>
+    )}
   </div>
 );
 
@@ -154,8 +158,11 @@ const LegacyModelsToggle: React.FC<{
 
 interface AgentCardProps {
   agent: AgentConfig;
+  executionRuntime?: string;
   onLogin: () => void;
   onEdit: () => void;
+  onEditModels?: () => void;
+  onDiscoverModels?: () => void;
   onDelete: () => void;
   onToggle: () => void;
   onSelectModel?: (agentId: string, modelId: string) => void;
@@ -166,8 +173,30 @@ interface AgentCardProps {
   cliVersionBecameReady?: boolean;
 }
 
-function shouldShowLogin(agentType: AgentType, health?: AgentHealthState): boolean {
-  return isAgentLoginSupported(agentType) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
+function getAgentActions({ agent, health, onLogin, onEdit, onEditModels, onDiscoverModels, onDelete }: AgentCardProps) {
+  const modelActions = [];
+  if (agent.type === 'pi' && onEditModels) modelActions.push({ label: 'Edit models', run: onEditModels, icon: Pencil });
+  if (agent.type === 'pi' && onDiscoverModels) modelActions.push({ label: 'Discover models', run: onDiscoverModels, icon: Pencil });
+
+  const login = { label: 'Log in', run: onLogin, icon: LogIn };
+  const showLogin = isAgentLoginSupported(agent.type) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
+  const menuActions = [
+    ...(showLogin ? [login] : []),
+    ...modelActions,
+    { label: 'Edit path', run: onEdit, icon: Pencil },
+    { label: 'Delete provider', run: onDelete, icon: Trash2, destructive: true },
+  ];
+  const quickActions = modelActions.length && !agent.supportedModels.length ? [login, ...modelActions] : modelActions;
+  return { menuActions, quickActions };
+}
+
+function showHealthFeedback(agent: AgentConfig, health?: AgentHealthState): health is AgentHealthState {
+  return agent.enabled && (health?.status === 'error' || health?.status === 'preparing');
+}
+
+function getPiHealthCredentials(agent: AgentConfig, health?: AgentHealthState) {
+  if (!agent.enabled || agent.type !== 'pi' || health?.status === 'checking') return undefined;
+  return health?.credentials;
 }
 
 const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
@@ -180,26 +209,26 @@ const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState 
   if (health?.status !== 'ready' && health?.status !== 'checking') return null;
   const ready = health.status === 'ready';
   return (
-    <span role="status" title={ready ? `Checked with ${formatModelName(health.model || '')}` : 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
+    <span role="status" title={ready ? (health.detail ? `Ready on ${health.detail}` : `Checked with ${formatModelName(health.model || '')}`) : 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
       <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ready ? 'bg-emerald-500' : 'animate-pulse bg-slate-400'}`} />
       {ready ? 'Ready' : <><span aria-hidden="true">Checking…</span><span className="sr-only">Checking agent…</span></>}
     </span>
   );
 };
 
-const AgentCard: React.FC<AgentCardProps> = ({
-  agent,
-  onLogin,
-  onEdit,
-  onDelete,
-  onToggle,
-  onSelectModel,
-  readOnly = false,
-  health,
-  onRecheck,
-  cliVersionState,
-  cliVersionBecameReady = false,
-}) => {
+function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
+  if (!runtime || !isBetaAgentRuntime(runtime)) return null;
+  return <p className="mt-1 text-xs text-slate-500">
+    {runtimeLabel(runtime)} <RuntimeBetaBadge runtime={runtime} />
+  </p>;
+}
+
+const AgentCard: React.FC<AgentCardProps> = (props) => {
+  const {
+    agent, executionRuntime, onLogin, onToggle, onSelectModel, readOnly = false,
+    health, onRecheck, cliVersionState, cliVersionBecameReady = false,
+  } = props;
+  const { menuActions, quickActions } = getAgentActions(props);
   const [expanded, setExpanded] = useState(agent.type === 'claude' || agent.type === 'codex');
   const [showLegacyModels, setShowLegacyModels] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -252,18 +281,33 @@ const AgentCard: React.FC<AgentCardProps> = ({
   const currentModels = agent.supportedModels.filter(modelId => !isLegacyModel(agent.type, modelId));
   const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
 
-  const renderModelRow = (modelId: string) => (
-    <ModelRow
-      key={modelId}
-      modelId={modelId}
-      modelInfo={MODEL_INFO_MAP[modelId]}
-      isDefault={agent.defaultModel === modelId}
-      customLabel={agent.modelCustomLabels?.[modelId]}
-      agentAlias={agent.alias}
-      onSelect={() => onSelectModel?.(agent.id, modelId)}
-      selectionDisabled={!agent.enabled || !onSelectModel}
-    />
-  );
+  const credentials = getPiHealthCredentials(agent, health);
+  const modelCredentialStatus = (modelId: string) => {
+    const provider = credentials && getPiLoginProviders([modelId])[0];
+    if (!provider) return;
+    if (provider === credentials?.checkedProvider) return credentials.status;
+    if (credentials?.providerStatuses?.[provider] === 'ready') return 'ready';
+  };
+  const unavailableModels = currentModels.filter(modelId => {
+    const status = modelCredentialStatus(modelId);
+    return status === 'not_ready' || status === 'invalid';
+  });
+  const renderModelRow = (modelId: string) => {
+    const status = modelCredentialStatus(modelId);
+    return (
+      <ModelRow
+        key={modelId}
+        modelId={modelId}
+        modelInfo={MODEL_INFO_MAP[modelId]}
+        isDefault={agent.defaultModel === modelId}
+        customLabel={agent.modelCustomLabels?.[modelId]}
+        agentAlias={agent.alias}
+        onSelect={() => onSelectModel?.(agent.id, modelId)}
+        selectionDisabled={!agent.enabled || !onSelectModel || status === 'not_ready' || status === 'invalid'}
+        credentialStatus={status ? MODEL_CREDENTIAL_STATUS[status] : undefined}
+      />
+    );
+  };
 
   return (
     <div className={`coding-agent-card relative border-b border-slate-100 py-4 first:pt-0 ${menuOpen ? 'z-30' : ''}`}>
@@ -326,17 +370,11 @@ const AgentCard: React.FC<AgentCardProps> = ({
                 onKeyDown={handleMenuKeyDown}
                 className="absolute right-0 top-full z-20 mt-1 w-44 rounded-md border border-slate-200 bg-white p-1 shadow-lg"
               >
-                {shouldShowLogin(agent.type, health) && (
-                  <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onLogin)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                    <LogIn className="h-3.5 w-3.5" aria-hidden="true" />Log in
+                {menuActions.map(({ label, run, icon: Icon, destructive }) => (
+                  <button key={label} type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(run)} className={`flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300 ${destructive ? 'text-red-600 hover:bg-red-50' : 'text-slate-700 hover:bg-slate-50'}`}>
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />{label}
                   </button>
-                )}
-                <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onEdit)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />Edit path
-                </button>
-                <button type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(onDelete)} className="flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs text-red-600 hover:bg-red-50 focus:bg-red-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300">
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />Delete provider
-                </button>
+                ))}
               </div>
             )}
           </div>
@@ -350,14 +388,31 @@ const AgentCard: React.FC<AgentCardProps> = ({
         </div>
       </div>
 
-      {agent.enabled && (health?.status === 'error' || health?.status === 'preparing') && (
+      {showHealthFeedback(agent, health) && (
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
       )}
 
+      <AgentRuntimeLabel runtime={executionRuntime} />
       {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
+      {quickActions.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {quickActions.map(action => (
+            <button key={action.label} type="button" onClick={action.run} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">{action.label}</button>
+          ))}
+        </div>
+      )}
+
       <div id={modelsId} hidden={!expanded} className="mt-2">
-        {currentModels.map(renderModelRow)}
+        {currentModels.filter(id => !unavailableModels.includes(id)).map(renderModelRow)}
+        {unavailableModels.length > 0 && (
+          <details className="mt-2">
+            <summary className="cursor-pointer rounded bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700">
+              Available after login ({unavailableModels.length})
+            </summary>
+            {unavailableModels.map(renderModelRow)}
+          </details>
+        )}
         <LegacyModelsToggle
           count={legacyModels.length}
           expanded={showLegacyModels}

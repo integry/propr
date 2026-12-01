@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { LiveDetails, LiveEvent, HistoryItem } from './types';
 import { formatRelativeTime } from './utils';
 import { readableThoughtContent, readableThoughts } from './thoughtContent';
+import { executionStarts } from './executionHistory';
 
 interface ThinkingLogEvent extends LiveEvent {
   relativeTime?: string | null;
@@ -57,15 +58,18 @@ export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[])
     return readableThoughts(liveDetails.events.filter(e => e.type === 'thought'));
   }, [liveDetails.events]);
 
-  const executionStartTime = history.find(item => item.state?.toUpperCase() === 'CLAUDE_EXECUTION')?.timestamp;
+  const executionStartTime = useMemo(() => {
+    const starts = new Set(executionStarts(history));
+    return history.find(item => item.timestamp && (starts.has(item) || item.metadata?.syntheticRouting))?.timestamp;
+  }, [history]);
 
   const thinkingLogWithTimestamps: ThinkingLogEvent[] = useMemo(() => {
     if (!executionStartTime) return thinkingLogEvents;
-    const startTime = new Date(executionStartTime).getTime();
-    return thinkingLogEvents.map(event => ({
-      ...event,
-      relativeTime: event.timestamp ? formatRelativeTime(new Date(event.timestamp).getTime() - startTime) : null
-    }));
+    const startTime = Date.parse(executionStartTime);
+    return thinkingLogEvents.map(event => {
+      const elapsed = event.timestamp ? Date.parse(event.timestamp) - startTime : NaN;
+      return { ...event, relativeTime: Number.isFinite(elapsed) ? formatRelativeTime(elapsed) : null };
+    });
   }, [thinkingLogEvents, executionStartTime]);
 
   // Extract "Summary of Changes" from thinking log events

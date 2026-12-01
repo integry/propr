@@ -37,15 +37,9 @@ const DEFAULT_TIMEOUT_MS = 25000;
 
 /**
  * Get the Agent Tank base URL from database settings.
- * Falls back to environment variable or default if settings unavailable.
  */
 async function getAgentTankBaseUrl(): Promise<string> {
-    try {
-        const settings = await loadAgentTankSettings();
-        return settings.url || process.env.AGENT_TANK_URL || 'http://0.0.0.0:3456';
-    } catch {
-        return process.env.AGENT_TANK_URL || 'http://0.0.0.0:3456';
-    }
+    return (await loadAgentTankSettings()).url;
 }
 
 export {

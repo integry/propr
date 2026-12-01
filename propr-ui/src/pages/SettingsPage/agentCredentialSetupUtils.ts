@@ -2,6 +2,7 @@ import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
   isAgentLoginSupported,
+  supportsPastedAgentCredentials,
   type ReasoningLevel,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
@@ -9,25 +10,28 @@ import {
   AGENT_DEFAULTS,
   type AgentType,
 } from '../../config/modelDefinitions';
-import { piApiKeyDefaultModel } from './piAgentFieldsUtils';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
-/** apiKey: provider API keys in the agent's environment variables (Pi). */
-export type CredentialSetup = 'login' | 'existing' | 'apiKey';
+export type CredentialSetup = 'login' | 'paste' | 'existing';
+
+/** The pasted-credential section shows on every edit and on a new agent set up by pasting. */
+export function showsPastedCredentials(type: AgentType, isEditing: boolean, credentialSetup: CredentialSetup): boolean {
+  return supportsPastedAgentCredentials(type) && (isEditing || credentialSetup === 'paste');
+}
+
+/** Stored credentials belong to the saved agent only while its type is unchanged. */
+export function storedCredentialAgentId(agent: AgentConfig | null, type: AgentType): string | undefined {
+  return agent && agent.type === type ? agent.id : undefined;
+}
 
 /** Credential setups a new agent of this type can choose. */
 export function credentialSetupOptions(type: AgentType): { value: CredentialSetup; label: string }[] {
   if (!isAgentLoginSupported(type)) return [];
   return [
-    { value: 'login', label: 'Log in to a new account' },
+    { value: 'login', label: type === 'pi' ? 'Log in to a provider' : 'Log in to a new account' },
+    ...(supportsPastedAgentCredentials(type) ? [{ value: 'paste' as const, label: 'Paste a key or token' }] : []),
     { value: 'existing', label: 'Use existing config' },
-    ...(type === 'pi' ? [{ value: 'apiKey' as const, label: 'Use API keys' }] : []),
   ];
-}
-
-/** Pi reads provider keys from `<NAME>_API_KEY`-style variables. */
-export function hasProviderApiKey(envVars: Record<string, string> | undefined): boolean {
-  return Object.entries(envVars || {}).some(([name, value]) => /_(API_KEY|TOKEN)$/.test(name) && Boolean(value?.trim()));
 }
 
 export function updateModelReasoningLevel(
@@ -45,7 +49,7 @@ export function validateAgentFormData(
   formData: AgentFormData,
   existingAliases: string[],
   originalAlias?: string,
-  credentialSetup?: CredentialSetup,
+  allowEmptyModels = false,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   if (!formData.alias) errors.alias = 'Alias is required';
@@ -55,30 +59,8 @@ export function validateAgentFormData(
     errors.alias = 'This alias is already in use';
   }
   if (!formData.configPath) errors.configPath = 'Config path is required';
-  if (formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
-  if (credentialSetup === 'apiKey' && !hasProviderApiKey(formData.envVars)) {
-    errors.apiKeys = 'Enter an API key for at least one provider';
-  } else if (credentialSetup === 'apiKey' && formData.type === 'pi' && formData.supportedModels.length > 0
-    && !piApiKeyDefaultModel(formData)) {
-    // The saved default model must be one the entered keys can authenticate.
-    errors.apiKeys = 'Enter the API key of a selected model’s provider, or add a model for a provider whose key you entered';
-  }
+  if (!allowEmptyModels && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   return errors;
-}
-
-/**
- * The form a new agent saves under its credential setup. With API keys, a Pi
- * agent's default model is one whose provider has an entered key (see
- * {@link piApiKeyDefaultModel}), so its first task and health check use them.
- */
-export function formDataForNewAgentCredentialSetup(
-  formData: AgentFormData,
-  credentialSetup: CredentialSetup,
-  envVars: Record<string, string>,
-): AgentFormData {
-  const next = { ...formData, envVars };
-  if (credentialSetup !== 'apiKey' || formData.type !== 'pi') return next;
-  return { ...next, defaultModel: piApiKeyDefaultModel(next) ?? next.defaultModel };
 }
 
 export function buildAgentConfig(formData: AgentFormData): AgentConfig {

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { debounce } from 'lodash';
 import {
   uploadAttachment,
+  removeAttachment,
   createDraft as apiCreateDraft,
   updateDraft,
   PlannerDraft,
@@ -12,7 +13,7 @@ import { getDraftContextConfig } from './setupWizardDraftConfig';
 
 export type DraftSetupSnapshot = Pick<
   DraftContextConfig,
-  'baseBranch' | 'granularity' | 'contextLevel' | 'compress' | 'contextRepositories' | 'generationModel' | 'manualFiles' | 'excludedFiles'
+  'mode' | 'baseBranch' | 'granularity' | 'contextLevel' | 'compress' | 'contextRepositories' | 'generationModel' | 'manualFiles' | 'excludedFiles'
 >;
 
 function mergeDraftSetupSnapshot(baseBranch?: string, setupSnapshot?: DraftSetupSnapshot): DraftSetupSnapshot | undefined {
@@ -99,6 +100,8 @@ export function useAutoDraftCreation({
   navigate,
   todoIds
 }: AutoDraftCreationParams) {
+  const importing = setupSnapshot?.mode === 'import';
+  const selectionKey = JSON.stringify([selectedRepo, resolvedBaseBranch, importing]);
   const [isAutoCreating, setIsAutoCreating] = useState(false);
   const [autoCreateError, setAutoCreateError] = useState<string | null>(null);
   const [autoCreateWarning, setAutoCreateWarning] = useState<string | null>(null);
@@ -106,24 +109,25 @@ export function useAutoDraftCreation({
   // In-flight creation promise, keyed by selection, so concurrent callers for the same selection share a single draft
   const creationPromiseRef = useRef<{ selectionKey: string; promise: Promise<PlannerDraft | null> } | null>(null);
   const createdDraftRef = useRef<PlannerDraft | null>(null);
-  const lastSelectionKeyRef = useRef(`${selectedRepo}:${resolvedBaseBranch}`);
+  const lastSelectionKeyRef = useRef(selectionKey);
   // Local files already sent to the created draft, so a later caller uploads only files added since
   const uploadedLocalFilesRef = useRef(new WeakSet<File>());
+  const uploadedImportFilesRef = useRef(new Map<File, string>());
 
   // Reset when the selected repository entry changes, including duplicate owner/repo entries on another branch.
   useEffect(() => {
-    const selectionKey = `${selectedRepo}:${resolvedBaseBranch}`;
     if (selectionKey !== lastSelectionKeyRef.current) {
       draftCreatedRef.current = false;
       createdDraftRef.current = null;
       uploadedLocalFilesRef.current = new WeakSet<File>();
+      uploadedImportFilesRef.current = new Map<File, string>();
       lastSelectionKeyRef.current = selectionKey;
     }
-  }, [selectedRepo, resolvedBaseBranch]);
+  }, [selectionKey]);
 
   // Create draft function
   const createDraftNowInner = useCallback(async (repo: string, currentPrompt: string, selectionKey: string): Promise<PlannerDraft | null> => {
-    if (!repo || !currentPrompt.trim() || draftCreatedRef.current) return null;
+    if (!repo || (!currentPrompt.trim() && !(importing && localFiles.length)) || draftCreatedRef.current) return null;
     // A creation started for a previous selection must not update state owned by the current selection
     const isCurrentSelection = () => lastSelectionKeyRef.current === selectionKey;
     const finishObsolete = () => {
@@ -138,7 +142,7 @@ export function useAutoDraftCreation({
     setAutoCreateWarning(null);
 
     try {
-      const newDraft = await apiCreateDraft(repo, currentPrompt.trim(), { todoIds });
+      const newDraft = await apiCreateDraft(repo, importing ? currentPrompt : currentPrompt.trim(), { todoIds, ...(importing && { mode: 'import' as const }) });
       let baseBranchPersistenceWarning: string | null = null;
       const hydratedSetupSnapshot = mergeDraftSetupSnapshot(resolvedBaseBranch, setupSnapshot);
 
@@ -155,6 +159,14 @@ export function useAutoDraftCreation({
       if (!isCurrentSelection()) return finishObsolete();
       draftCreatedRef.current = true;
 
+      const draftWithResolvedBranch = attachResolvedBaseBranch(newDraft, hydratedSetupSnapshot);
+      createdDraftRef.current = draftWithResolvedBranch;
+      if (importing) {
+        // Keep the composer and its local files open until upload and generation have started.
+        setIsAutoCreating(false);
+        return draftWithResolvedBranch;
+      }
+
       // Upload any local files
       for (const file of localFiles) {
         uploadedLocalFilesRef.current.add(file);
@@ -169,8 +181,6 @@ export function useAutoDraftCreation({
       if (onDraftCreated) onDraftCreated(newDraft.draft_id);
       // Use in-place update if callback provided (preserves focus, no navigation)
       // Otherwise fall back to navigation with router state
-      const draftWithResolvedBranch = attachResolvedBaseBranch(newDraft, hydratedSetupSnapshot);
-      createdDraftRef.current = draftWithResolvedBranch;
       if (onDraftCreatedInPlace) {
         onDraftCreatedInPlace(draftWithResolvedBranch);
         setIsAutoCreating(false);
@@ -193,17 +203,16 @@ export function useAutoDraftCreation({
       setIsAutoCreating(false);
       return null;
     }
-  }, [localFiles, onDraftCreated, onDraftCreatedInPlace, navigate, resolvedBaseBranch, setupSnapshot, todoIds]);
+  }, [importing, localFiles, onDraftCreated, onDraftCreatedInPlace, navigate, resolvedBaseBranch, setupSnapshot, todoIds]);
 
   const createDraftNow = useCallback((repo: string, currentPrompt: string): Promise<PlannerDraft | null> => {
-    const selectionKey = `${repo}:${resolvedBaseBranch}`;
     if (creationPromiseRef.current?.selectionKey === selectionKey) return creationPromiseRef.current.promise;
     const promise = createDraftNowInner(repo, currentPrompt, selectionKey).finally(() => {
       if (creationPromiseRef.current?.promise === promise) creationPromiseRef.current = null;
     });
     creationPromiseRef.current = { selectionKey, promise };
     return promise;
-  }, [createDraftNowInner, resolvedBaseBranch]);
+  }, [createDraftNowInner, selectionKey]);
 
   // Debounced create draft
   const debouncedCreateDraft = useMemo(
@@ -222,7 +231,7 @@ export function useAutoDraftCreation({
 
   // Trigger auto-create when conditions are met
   useEffect(() => {
-    if (!isNewMode || draftCreatedRef.current || !selectedRepo) return;
+    if (importing || !isNewMode || draftCreatedRef.current || !selectedRepo) return;
     if (!resolvedBaseBranch) return;
 
     const trimmedPrompt = prompt.trim();
@@ -233,30 +242,42 @@ export function useAutoDraftCreation({
     return () => {
       debouncedCreateDraft.cancel();
     };
-  }, [isNewMode, selectedRepo, resolvedBaseBranch, prompt, debouncedCreateDraft]);
+  }, [importing, isNewMode, selectedRepo, resolvedBaseBranch, prompt, debouncedCreateDraft]);
 
   // Immediately create the draft (skipping the debounce) and return it.
   // Returns the already-created draft if one exists, or null if creation is not possible.
   const ensureDraftCreated = useCallback(async (): Promise<PlannerDraft | null> => {
     debouncedCreateDraft.cancel();
-    if (creationPromiseRef.current?.selectionKey === `${selectedRepo}:${resolvedBaseBranch}`) return creationPromiseRef.current.promise;
+    if (creationPromiseRef.current?.selectionKey === selectionKey) return creationPromiseRef.current.promise;
     if (draftCreatedRef.current) return createdDraftRef.current;
     if (!isNewMode || !selectedRepo || !resolvedBaseBranch) return null;
     return createDraftNow(selectedRepo, prompt);
-  }, [debouncedCreateDraft, createDraftNow, isNewMode, selectedRepo, resolvedBaseBranch, prompt]);
+  }, [debouncedCreateDraft, createDraftNow, isNewMode, selectedRepo, resolvedBaseBranch, prompt, selectionKey]);
 
   // Upload the local files the draft creation did not include (added while it was pending or after it)
   const uploadPendingLocalFiles = useCallback(async (draftId: string, files: File[]): Promise<void> => {
+    if (importing) {
+      const uploaded = uploadedImportFilesRef.current;
+      for (const [file, id] of uploaded) {
+        if (files.includes(file)) continue;
+        await removeAttachment(draftId, id);
+        uploaded.delete(file);
+      }
+      for (const file of files) {
+        if (!uploaded.has(file)) uploaded.set(file, (await uploadAttachment(draftId, file)).id);
+      }
+      return;
+    }
     for (const file of files) {
       if (uploadedLocalFilesRef.current.has(file)) continue;
-      uploadedLocalFilesRef.current.add(file);
       try {
         await uploadAttachment(draftId, file);
+        uploadedLocalFilesRef.current.add(file);
       } catch (uploadErr) {
         console.error('Failed to upload attachment:', uploadErr);
       }
     }
-  }, []);
+  }, [importing]);
 
   return { isAutoCreating, autoCreateError, autoCreateWarning, ensureDraftCreated, uploadPendingLocalFiles };
 }

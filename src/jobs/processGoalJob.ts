@@ -273,6 +273,7 @@ async function recordGoalMetrics(goal: GoalRow, job: GoalJobData, result: AgentE
         executionId: result.executionId, success: result.success, sessionId: result.sessionId, conversationId: result.conversationId,
         executionTime: result.executionTimeMs, model: result.modelUsed,
         conversationLog: result.conversationLog, tokenUsage: result.tokenUsage, error: result.error,
+        computeUsage: result.computeUsage,
         ...(result.providerCostUsd !== undefined && { providerCostUsd: result.providerCostUsd }),
     }, { number: 0, repoOwner, repoName }, {
         jobType: 'issue', correlationId: goal.goal_id, taskId: goal.current_task_id, reasoningLevel: result.reasoningLevel,
@@ -721,7 +722,7 @@ async function handleGoalResult(
     const completed = await operations.finalizeGoal(data, resultState, resultState === 'failed' ? failure : undefined);
     if (!completed) return { status: 'skipped', reason: 'goal_finalize_fence' };
     if (result.success && artifacts.finalPr) {
-        await operations.updatePullRequestDescription(goal, artifacts.finalPr.number, result);
+        await operations.updatePullRequestDescription({ ...goal, workspacePath: worktree.worktreePath }, artifacts.finalPr.number, result);
         await operations.labelPullRequest(goal.repository, artifacts.finalPr.number);
         const task = await operations.stateManager().markTaskCompleted(goal.current_task_id, {
             prNumber: artifacts.finalPr.number, prUrl: artifacts.finalPr.url,

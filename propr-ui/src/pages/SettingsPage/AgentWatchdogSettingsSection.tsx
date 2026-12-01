@@ -63,7 +63,7 @@ interface AgentWatchdogSettingsSectionProps {
 
 /**
  * Instance overrides for the agent stall and degenerate-output watchdog. An
- * empty field uses the environment default shown as its placeholder; changes
+ * empty field uses the built-in default shown as its placeholder; changes
  * apply to the next agent run without a restart.
  */
 export function AgentWatchdogSettingsSection({ values, defaults, onCommit }: AgentWatchdogSettingsSectionProps) {

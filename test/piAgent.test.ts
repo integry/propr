@@ -8,7 +8,7 @@ import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
 import { createAgentFromConfig } from '../packages/core/src/agents/createAgentFromConfig.js';
 import { buildPiExecutionResult } from '../packages/core/src/agents/impl/utils/piExecutionResult.js';
 import { agentResultToMetricsResult } from '../packages/core/src/agents/impl/utils/failedAgentExecution.js';
-import { buildPiCliArgs, buildPiDockerArgs, forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SESSION_DIR } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.js';
+import { buildPiCliArgs, buildPiDockerArgs, buildPiRunSpec, forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SESSION_DIR } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.js';
 import { isSuccessfulPiResult, parsePiOutput, parsePiJsonLines } from '../packages/core/src/agents/impl/utils/piOutputParser.js';
 import { resolvePiThinkingLevel, toPiCliModel, toPiOpenRouterId, toProprPiModelId } from '../packages/core/src/agents/impl/piModelIds.js';
 import { resolvePiReasoningLevel } from '../packages/core/src/config/configManagerReasoning.js';
@@ -16,6 +16,9 @@ import { getAgentTypeFromModel, getModelShortName, getOpenRouterId, resolveModel
 import { AgentActivityWatchdog, type AgentWatchdogTrip } from '../packages/core/src/claude/docker/agentActivityWatchdog.js';
 import { classifyAgentOutputLine } from '../packages/core/src/claude/docker/agentOutputActivity.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
+import { renderDockerRunArgs } from '../packages/core/src/agents/runtime/dockerRunArgs.js';
+import { buildAgentContainerResourceArgs, wrapDockerRunArgsWithRepoSetup } from '../packages/core/src/claude/docker/repoSetupWrapper.js';
+import { buildAgentGitCredentialArgs } from '../packages/core/src/agents/agentGitAccess.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import { getPiLoginProviders, normalizePiModelId } from '../packages/shared/src/agentLogin.js';
 
@@ -274,6 +277,32 @@ describe('Pi Docker args', () => {
             assert.ok(!joined.includes('/tmp/evil') && !args.includes('PROPR_PI_SOURCE_DIR=/'));
         } finally {
             fs.rmSync(piDir, { recursive: true, force: true });
+        }
+    });
+
+    test('the run spec preserves the legacy Docker argv for tasks and read-only analysis', t => {
+        const configPath = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-legacy-argv-'));
+        t.after(() => fs.rmSync(configPath, { recursive: true, force: true }));
+        const worktreePath = '/tmp/worktree';
+        const config = piConfig({ envVars: { OPENROUTER_API_KEY: 'synthetic-key' } });
+        for (const mode of ['execute', 'analysis'] as const) {
+            const analysis = mode === 'analysis';
+            const gitMountArgs = ['-v', '/tmp/git-processor:/tmp/git-processor:ro'];
+            const { spec } = buildPiRunSpec({ config, configPath, worktreePath, gitMountArgs, modelName: MODEL, issueNumber: analysis ? 0 : 7,
+                taskId: 'snapshot', mode, thinkingLevel: 'medium' }, 'synthetic-git-token');
+            const legacy = [
+                'run', '--rm', '-i', '--name', spec.name, '--security-opt', 'no-new-privileges', '--network', 'bridge', '--user', '0:0',
+                '-v', `${worktreePath}:/home/node/workspace:${analysis ? 'ro' : 'rw'}`, ...gitMountArgs, '-v', `${configPath}:/root/propr-pi-source:rw`,
+                '-e', 'PROPR_AGENT_TYPE=pi', '-e', 'PROPR_PI_SOURCE_DIR=/root/propr-pi-source', '-e', 'PROPR_PI_RUNTIME_HOME=/tmp/propr-pi-home',
+                ...(analysis ? ['-e', 'PROPR_REPO_SETUP=0'] : []),
+                '-e', 'OPENROUTER_API_KEY', '-e', 'GH_TOKEN', '-e', 'GITHUB_TOKEN', ...buildAgentGitCredentialArgs(),
+                '-w', '/home/node/workspace', config.dockerImage,
+                'pi', '-p', '--mode', 'json', '--model', 'openrouter/mistralai/devstral-2512', '--thinking', 'medium',
+                ...(analysis ? ['--no-session', '--no-tools'] : ['--session-dir', '/tmp/propr-pi-home/agent/sessions']), '--no-approve',
+            ];
+            assert.deepEqual(renderDockerRunArgs(spec), analysis
+                ? ['run', ...buildAgentContainerResourceArgs(), ...legacy.slice(1)]
+                : wrapDockerRunArgsWithRepoSetup(legacy, config.dockerImage, 'pi'));
         }
     });
 

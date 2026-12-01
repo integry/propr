@@ -21,13 +21,25 @@ import {
   ExtensionSecretReplaceRequest,
   JsonObject,
 } from './schemas.js';
-import { AgentRunAdmissionReport } from './schemasAdmission.js';
+import { AgentExecutionCapabilitySummary, AgentRunAdmissionReport } from './schemasAdmission.js';
 import { ExtensionLibraryRead } from './schemasExtensionOAuth.js';
-import type { RouteDoc } from './types.js';
+import type { ResponseDoc, RouteDoc } from './types.js';
 
 const PAIRING_ID = 'Pairing identifier returned when the pairing started.';
 const PAIRING_GUIDE = 'See the desktop pairing guide (docs/operations/desktop-pairing) for the protocol.';
 const MCP_OAUTH = 'Served by the MCP SDK\'s OAuth router at the API origin root, and only while MCP is enabled. See the MCP guide (docs/features/mcp).';
+
+function storagePolicyDocs(schema: NonNullable<ResponseDoc['schema']>) {
+  return {
+    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
+    tags: ['System'],
+    responses: { 200: { description: 'Versioned instance storage response.', schema } },
+  };
+}
+
+function systemJsonResponse(operationId: string, summary: string, response: ResponseDoc): RouteDoc {
+  return { operationId, summary, tags: ['System'], responses: { 200: response } };
+}
 
 export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
   'GET /api/instance/extensions/v1': {
@@ -56,7 +68,7 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'getAgentExtensionLibraryHistory', summary: 'Read recent immutable, secret-free library revisions, newest first.', tags: ['Configuration'], responses: { 200: { description: 'Revision history.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/validate': {
-    operationId: 'validateAgentExtensionMcp', summary: 'Validate connectivity of enabled library servers without disclosing any upstream response content.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'Empty object.' }, responses: { 200: { description: 'Server names and reachable booleans only.', schema: JsonObject } },
+    operationId: 'validateAgentExtensionMcp', summary: 'Validate connectivity of enabled library servers without disclosing any upstream response content.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'Empty object.' }, responses: { 200: { description: 'Per server: name, reachable boolean, status, the session mode the upstream chose (stateful or stateless; null when not reached) and the configured authentication. An unavailable server also has a short reason (an HTTP status, a timeout, `OAuth not connected`, `token refresh failed`), never upstream content or credentials.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/skills/archive': {
     operationId: 'importAgentExtensionSkillArchive', summary: 'Import a bounded strict tar or tar.gz skill bundle.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'filename and base64 archive, at most 5 MiB compressed and 4 MiB expanded. Requires SKILL.md.' }, responses: { 200: { description: 'Immutable digest and provenance.', schema: JsonObject } },
@@ -65,7 +77,7 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'importAgentExtensionGitSkill', summary: 'Import an authorized GitHub skill at an exact commit and relative directory.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'repository, 40-character commit SHA, directory. Caller repository authorization is required.' }, responses: { 200: { description: 'Immutable digest and exact source commit.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/tools/discover': {
-    operationId: 'discoverAgentExtensionTools', summary: 'Probe a public HTTPS MCP endpoint without credentials; return valid tool names only.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'url only. Requires the extension preflight JSON header.' }, responses: { 200: { description: 'Tool names only.', schema: JsonObject } },
+    operationId: 'discoverAgentExtensionTools', summary: 'Probe a public HTTPS MCP endpoint without credentials; return valid tool names only.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'url only. Requires the extension preflight JSON header.' }, responses: { 200: { description: 'Tool names and the session mode the upstream chose (stateful, stateless or null). A stateful upstream session is ended after listing.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/packages/resolve': {
     operationId: 'resolveAgentExtensionPackage', summary: 'Check the registry metadata for an exact npm or PyPI version and report its artifact hash and executable.', tags: ['Configuration'], requestBody: { schema: ExtensionPackageCheckRequest }, responses: { 200: { description: 'Resolved version, SHA-512 (npm) or SHA-256 (PyPI) integrity, the selected executable and its alternatives.', schema: ExtensionPackageCheckResponse } },
@@ -74,7 +86,7 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'resolveAgentExtensionGitSource', summary: 'List branches and tags or resolve a selected ref to an immutable commit.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'Authorized repository and optional ref. Lists at most 100 branches and 100 tags.' }, responses: { 200: { description: 'Ref choices or exact commit for confirmation.', schema: JsonObject } },
   },
   'POST /api/extensions/mcp/:serverName': {
-    operationId: 'callAgentExtensionMcp', summary: 'Run-scoped bounded MCP gateway; no browser or OAuth authority.', tags: ['MCP'], requestBody: { schema: JsonObject, description: 'JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call.' }, responses: { 200: { description: 'Sanitized MCP response.', schema: JsonObject }, 202: { description: 'Notification accepted.' } },
+    operationId: 'callAgentExtensionMcp', summary: 'Run-scoped bounded MCP gateway; no browser or OAuth authority.', tags: ['MCP'], requestBody: { schema: JsonObject, description: 'JSON-RPC initialize, ping, initialized notification, tools/list or explicitly authorized tools/call. The gateway holds any upstream MCP session; no session id reaches the caller.' }, responses: { 200: { description: 'Sanitized MCP response.', schema: JsonObject }, 202: { description: 'Notification accepted.' } },
   },
   'GET /api/instance/storage/v1/capabilities': {
     operationId: 'getInstanceStorageCapabilities', summary: 'Negotiate native instance storage capabilities and process generation.', tags: ['System'],
@@ -108,59 +120,46 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: { 200: { description: 'Export discarded.', schema: JsonObject } },
   },
   'GET /api/instance/storage/v1/usage': {
-    operationId: 'getInstanceStorageUsage',
-    summary: 'Get bounded asynchronous per-instance storage observations.',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStorageUsage } },
+    operationId: 'getInstanceStorageUsage', summary: 'Get bounded asynchronous per-instance storage observations.',
+    ...storagePolicyDocs(InstanceStorageUsage),
   },
   'GET /api/instance/storage/v1/policy': {
-    operationId: 'getInstanceStoragePolicy',
-    summary: 'Get opt-in repository cleanup policy (disabled, 24 idle hours by default).',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStoragePolicy } },
+    operationId: 'getInstanceStoragePolicy', summary: 'Get opt-in repository cleanup policy (disabled, 24 idle hours by default).',
+    ...storagePolicyDocs(InstanceStoragePolicy),
   },
   'PUT /api/instance/storage/v1/policy': {
-    operationId: 'updateInstanceStoragePolicy',
-    summary: 'Persist the explicitly selected instance cleanup policy.',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
+    operationId: 'updateInstanceStoragePolicy', summary: 'Persist the explicitly selected instance cleanup policy.',
+    ...storagePolicyDocs(InstanceStoragePolicy),
     requestBody: { schema: InstanceStoragePolicyRequest },
     headers: [{ name: 'X-ProPR-Storage', description: 'Must equal 1; browser calls require an authorized CORS preflight.', required: true }],
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStoragePolicy } },
   },
   'POST /api/instance/storage/v1/cleanup/preview': {
     operationId: 'previewInstanceStorageCleanup',
     summary: 'Preview an explicit instance/category selection; worktrees includes only proven generated payloads; terminal task history requires explicit taskIds.',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
+    ...storagePolicyDocs(InstanceStoragePreview),
     requestBody: { schema: InstanceStoragePreviewRequest },
     headers: [{ name: 'X-ProPR-Storage', description: 'Must equal 1; browser calls require an authorized CORS preflight.', required: true }],
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStoragePreview } },
   },
   'POST /api/instance/storage/v1/cleanup/execute': {
     operationId: 'executeInstanceStorageCleanup',
     summary: 'Consume a principal-bound confirmation and revalidate before deleting any candidate.',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
+    ...storagePolicyDocs(InstanceStorageResult),
     requestBody: { schema: InstanceStorageExecuteRequest },
     headers: [{ name: 'X-ProPR-Storage', description: 'Must equal 1; browser calls require an authorized CORS preflight.', required: true }],
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStorageResult } },
   },
   'GET /api/instance/storage/v1/cleanup/operations/:operationId': {
-    operationId: 'getInstanceStorageCleanupResult',
-    summary: 'Read the initiating principal’s durable cleanup result.',
-    description: 'Version 1 contract: docs/architecture/instance-storage-v1. Instance administrator required. Mutations require application/json and X-ProPR-Storage: 1. Offline/unknown usage is never zero.',
-    tags: ['System'],
+    operationId: 'getInstanceStorageCleanupResult', summary: 'Read the initiating principal’s durable cleanup result.',
+    ...storagePolicyDocs(InstanceStorageResult),
     query: InstanceStorageResultQuery,
-    responses: { 200: { description: 'Versioned instance storage response.', schema: InstanceStorageResult } },
   },
-  'GET /health': {
-    operationId: 'getHealth',
-    summary: 'Liveness probe',
-    tags: ['System'],
-    responses: { 200: { description: 'The API process is serving requests.', schema: Health } },
+  'GET /health': systemJsonResponse(
+    'getHealth', 'Liveness probe',
+    { description: 'The API process is serving requests.', schema: Health },
+  ),
+  'GET /config.js': {
+    operationId: 'getServedUiConfig', summary: 'Get the runtime config script of the API-served UI',
+    description: 'Registered only when the API serves the built dashboard UI (`PROPR_SERVE_UI=1` or `PROPR_UI_DIST_DIR`, always on in all-in-one mode). Generated at startup, never cached; sets the browser-visible API base URL. See the Slim Control Plane section of the configuration reference.',
+    tags: ['System'], responses: { 200: { description: 'A script assigning `window.__PROPR_CONFIG__`.', contentType: 'application/javascript' } },
   },
   'GET /api/compatibility': {
     operationId: 'getCompatibility',
@@ -176,6 +175,15 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
     tags: ['System'],
     responses: { 200: { description: 'The health snapshot.', schema: JsonObject } },
   },
+
+  'GET /api/agent-runtime-capabilities': systemJsonResponse(
+    'getAgentRuntimeCapabilities', 'Get agent execution runtime capabilities',
+    { description: 'Runtime capabilities and Fly.io beta notice state for the caller.', schema: AgentExecutionCapabilitySummary },
+  ),
+  'POST /api/agent-runtime-capabilities/dismiss-fly-beta': systemJsonResponse(
+    'dismissFlyBetaNotice', 'Dismiss the Fly.io beta notice for the caller',
+    { description: 'The dismissal was saved.', schema: JsonObject },
+  ),
 
   'GET /api/agent-run-admission': {
     operationId: 'getAgentRunAdmission',

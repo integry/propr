@@ -33,6 +33,11 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   // The public OAuth Client ID Metadata Document: ProPR's client name and redirect URI only.
   { method: 'get', path: '/api/instance/extensions/v1/oauth/client-metadata.json', auth: 'public', source: 'server.ts' },
   { method: 'get', path: '/health', auth: 'public', source: 'server.ts' },
+  // The Connect wake ping for opt-in idle shutdown; records the wake source and nothing else.
+  { method: 'post', path: '/wake', auth: 'public', source: 'server.ts' },
+  // Registered only when the API serves the built UI (PROPR_SERVE_UI=1 or PROPR_UI_DIST_DIR):
+  // the UI's runtime config script, generated at startup.
+  { method: 'get', path: '/config.js', auth: 'public', source: 'staticUi.ts' },
   { method: 'post', path: '/webhook', auth: 'webhook', source: 'server.ts' },
   { method: 'get', path: '/api/compatibility', auth: 'public', source: 'server.ts' },
   // Agent run containers authenticate with a request signed by SYSTEM_TASK_SECRET.
@@ -49,6 +54,12 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'get', path: '/api/auth/logout', auth: 'public', source: 'auth.ts' },
   { method: 'get', path: '/api/auth/user', auth: 'member', source: 'auth.ts' },
   { method: 'get', path: '/api/auth/demo-mode', auth: 'public', source: 'auth.ts' },
+  { method: 'get', path: '/api/auth/sign-in-method', auth: 'public', source: 'auth.ts' },
+  { method: 'get', path: '/api/auth/reauth-reason', auth: 'public', source: 'auth.ts' },
+  { method: 'post', path: '/api/auth/reauth-reason/clear', auth: 'public', source: 'auth.ts' },
+  { method: 'post', path: '/api/auth/device/start', auth: 'public', source: 'deviceAuth.ts' },
+  { method: 'post', path: '/api/auth/device/poll', auth: 'public', source: 'deviceAuth.ts' },
+  { method: 'post', path: '/api/auth/device/cancel', auth: 'public', source: 'deviceAuth.ts' },
 
   { method: 'get', path: '/api/desktop/discovery', auth: 'public', source: 'desktopApiBoundary.ts' },
   { method: 'post', path: '/api/desktop/pairings', auth: 'public', source: 'desktopApiBoundary.ts' },
@@ -70,6 +81,7 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'post', path: '/token', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/register', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/revoke', auth: 'public', source: 'mcp/server.ts' },
+  { method: 'get', path: '/api/instance/mcp/setup', auth: 'member', source: 'server.ts' },
   // `app.all('/api/mcp')`: Streamable HTTP uses POST for requests, GET for the
   // server stream and DELETE to end a session.
   { method: 'post', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },

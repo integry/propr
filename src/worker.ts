@@ -1,5 +1,6 @@
-import { preventWithdrawnJob } from '@propr/core';
+import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
+import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
 import { startUsageTipsSelectionRunner } from './usageTipsSelectionRunner.js';
 import 'dotenv/config';
@@ -8,9 +9,8 @@ import { Redis } from 'ioredis';
 import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
 import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
 import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo } from '@propr/core';
-import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig } from '@propr/core';
-import { setUltrafixDeps } from '@propr/core';
-import { validateAttachmentBaseUrlConfig } from '@propr/core';
+import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig, bootstrapEnvironmentSettings, detectBotUsername } from '@propr/core';
+import { setUltrafixDeps, startIdleShutdownListener, validateAttachmentBaseUrlConfig } from '@propr/core';
 import {
     AGENT_RUNTIME_BUILD_QUEUE_NAME,
     buildAgentRuntimePackageProfile,
@@ -32,10 +32,10 @@ import { processMergeConflictJob } from './jobs/processMergeConflictJob.js';
 import { processGoalJob } from './jobs/processGoalJob.js';
 import { processAgentRunJob } from './jobs/processAgentRunJob.js';
 import { processAgentActionJob } from './jobs/processAgentActionJob.js';
-import { createConfiguredMainWorker } from './workerFactory.js';
+import { createConfiguredMainWorker, type MainWorker } from './workerFactory.js';
 import { resolveWorkerConcurrency } from './workerConcurrency.js';
-import type { MainWorker } from './workerFactory.js';
 import { attachPRCommentTaskStateFinalizers, type PRCommentTaskStateFinalizers } from './jobs/prCommentTaskStateFinalizers.js';
+import { guardWorkerIntake, startWorkerIntakeReadiness } from './workerIntakeReadiness.js';
 import { startWorkerTaskStateRecovery } from './workerTaskStateRecovery.js';
 import { ultrafixFailedStepFinalizerOptions } from './jobs/ultrafixFailedStepFinalizer.js';
 import { getTaskReplacementService } from './taskReplacement/index.js';
@@ -60,18 +60,6 @@ const AI_DONE_TAG = process.env.AI_DONE_TAG || 'AI-done';
 
 // Redis channel for real-time config update notifications
 const CONFIG_EVENT_CHANNEL = 'system:config:events';
-
-async function getAiPrimaryTag(): Promise<string> {
-    try {
-        if (process.env.CONFIG_REPO) {
-            return await loadAiPrimaryTag();
-        }
-    } catch (error) {
-        const err = error as Error;
-        logger.warn({ error: err.message }, 'Failed to load AI primary tag from config, using fallback');
-    }
-    return process.env.AI_PRIMARY_TAG || 'AI';
-}
 
 async function resetWorkerQueues(): Promise<void> {
     logger.info('Resetting worker queue data...');
@@ -115,6 +103,10 @@ async function resetWorkerQueues(): Promise<void> {
 interface WorkerOptions {
     reset?: boolean;
     help?: boolean;
+    /** Install the standalone SIGINT/SIGTERM handlers that close and exit (default true). */
+    installSignalHandlers?: boolean;
+    /** Aborts startup (the agent image readiness wait) when a supervisor shuts down mid-startup. */
+    signal?: AbortSignal;
 }
 
 function parseArguments(): WorkerOptions {
@@ -166,7 +158,16 @@ export interface StartedWorker {
     close(): Promise<void>;
 }
 
+function initializeSpritesRuntime(): void {
+    if (!process.env.PROPR_SPRITES_TOKEN && !process.env.SPRITES_TOKEN) return;
+    const runtime = getAgentRuntime({ runtime: 'sprites' });
+    if (runtime instanceof SpritesRuntime) void runtime.initialize();
+}
+
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
+    // Opt-in (Fly legacy Docker): the API is already serving; only the worker
+    // waits for a Docker daemon that is still booting.
+    await waitForDockerApiAtStartup({ logger, signal: options.signal });
     await prepareWorktreeHost();
     const workerId = `worker:${generateCorrelationId()}`;
     let workerConcurrency = resolveWorkerConcurrency();
@@ -179,22 +180,22 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await runMigrations().then(async () => (await import('./extensionLibraryStartup.js')).migrateExtensionLibrary());
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
+    initializeSpritesRuntime();
+
+    await bootstrapEnvironmentSettings();
+    await loadSettingsFromConfig();
+    await detectBotUsername();
 
     try {
-        if (process.env.CONFIG_REPO) {
-            const settings = await loadSettings();
-            workerConcurrency = resolveWorkerConcurrency(settings?.worker_concurrency);
-            logger.info({ concurrency: workerConcurrency }, 'Resolved worker concurrency with config repo override');
-            await loadSettingsFromConfig();
-            logger.info('Successfully initialized runtime settings from config repo');
-        }
+        const settings = await loadSettings();
+        workerConcurrency = resolveWorkerConcurrency(settings?.worker_concurrency);
     } catch (error) {
         const err = error as Error;
         logger.warn({ error: err.message }, 'Failed to load settings from config, using environment fallbacks for worker runtime settings');
     }
 
     try {
-        aiPrimaryTag = await getAiPrimaryTag();
+        aiPrimaryTag = await loadAiPrimaryTag();
     } catch (error) {
         const err = error as Error;
         logger.warn({ error: err.message }, 'Failed to load AI primary tag, using default');
@@ -262,14 +263,25 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         logger.error({ buildId: job?.data.buildId, error: error.message }, 'Agent runtime package build failed');
     });
 
-    // Do not advertise or claim task capacity while an image is still building.
-    const agentImageWatchdog = startAgentImageWatchdog(await prepareAgentRegistryAtStartup());
-
     const heartbeatRedis = new Redis({
         host: process.env.REDIS_HOST || 'localhost',
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         retryStrategy: (times: number) => Math.min(times * 50, 2000)
     });
+
+    const intakeReadiness = startWorkerIntakeReadiness(heartbeatRedis, workerId);
+
+    // Do not advertise or claim task capacity while an image is still building.
+    let preparedRegistry: Awaited<ReturnType<typeof prepareAgentRegistryAtStartup>>;
+    try {
+        preparedRegistry = await prepareAgentRegistryAtStartup({ signal: options.signal });
+    } catch (error) {
+        // Aborted by shutdown: nothing else has started yet, so close what has.
+        await Promise.allSettled([runtimeBuildWorker.close(), agentImagePreparationWorker.close(), agentImagePreparationQueue.close(),
+            intakeReadiness.close().finally(() => heartbeatRedis.quit())]);
+        throw error;
+    }
+    const agentImageWatchdog = startAgentImageWatchdog(preparedRegistry);
 
     // Capacity travels with the heartbeat, in a hash keyed by the same worker
     // ids. The dashboard can only say "all agents are busy" when it can compare
@@ -289,7 +301,6 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     };
 
     await sendHeartbeat();
-
     const heartbeatInterval = setInterval(sendHeartbeat, 30000);
 
     setUltrafixDeps(createUltrafixDeps());
@@ -320,6 +331,13 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         }
     });
 
+    // Opt-in idle shutdown: register with the daemon and follow its drain request (exit 0).
+    const idleShutdownListener = startIdleShutdownListener({
+        role: 'worker',
+        createConnection: () => subscriberRedis.duplicate() as never,
+        log: logger,
+    });
+
     // Handle incoming config update messages
     subscriberRedis.on('message', async (channel, message) => {
         if (channel === CONFIG_EVENT_CHANNEL) {
@@ -330,9 +348,10 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 // Handle agent config updates by refreshing the registry
                 if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
+                    intakeReadiness.refresh();
                 }
 
-                if (event.subtype === 'settings_update') {
+                if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
                     logger.info('Reloading worker runtime settings due to settings_update event...');
                     try {
                         await loadSettingsFromConfig();
@@ -363,14 +382,12 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             processMergeConflictJob,
             processGoalJob, processAgentRunJob, processAgentActionJob,
         },
-        beforeProcess: async job => {
-            const reason = await preventWithdrawnJob(job);
-            return reason ? { status: 'cancelled', reason } : null;
-        },
+        beforeProcess: guardWorkerIntake(intakeReadiness.isReady, heartbeatRedis, preventWithdrawnJob),
         beforeRun: configuredWorker => {
             taskStateFinalizers = attachPRCommentTaskStateFinalizers(configuredWorker, stateManager, ultrafixFailedStepFinalizerOptions);
         },
     });
+    intakeReadiness.markMainWorkerStarted();
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
@@ -390,6 +407,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
 
     const close = async (): Promise<void> => {
         clearInterval(heartbeatInterval);
+        const stopAdvertisingReadiness = intakeReadiness.close()
+            .catch(error => logger.warn({ error }, 'Could not clear worker agent readiness'));
         // Before draining jobs: an image build would otherwise run on (or keep
         // waiting for the slot) until the stop timeout kills the process and
         // leaves the slot held by a dead owner.
@@ -398,6 +417,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
+        await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();
         await closeStateManager();
         await runtimeBuildWorker.close();
@@ -406,20 +426,26 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await closeAgentImageBuildLock();
         await heartbeatRedis.srem('system:status:workers', workerId);
         await heartbeatRedis.hdel('system:status:worker-capacity', workerId);
+        // Deregistering tells an idle-shutdown daemon this worker has stopped.
+        await idleShutdownListener.stop();
         await subscriberRedis.quit();
+        await stopAdvertisingReadiness;
         await heartbeatRedis.quit();
     };
-    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-        process.on(signal, async () => {
-            logger.info(`Worker received ${signal}, shutting down gracefully...`);
-            await close();
-            process.exit(0);
-        });
+    if (options.installSignalHandlers !== false) {
+        for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+            process.on(signal, async () => {
+                logger.info(`Worker received ${signal}, shutting down gracefully...`);
+                await close();
+                process.exit(0);
+            });
+        }
     }
 
     return { worker, runtimeBuildWorker, close };
 }
 
+export type { WorkerOptions };
 export { processGitHubIssueJob, processPullRequestCommentJob, processTaskImportJob, processSystemTaskJob, processMergeConflictJob, processGoalJob, startWorker };
 
 if (import.meta.url === `file://${process.argv[1]}`) {

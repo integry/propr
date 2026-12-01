@@ -1,4 +1,5 @@
 import type { Job } from 'bullmq';
+import { formatGitHubActor } from '@propr/shared';
 import { getAuthenticatedOctokit, isWorktreeDiskPressureError, logger, worktreeDiskPressureDetails, type CommentJobData } from '@propr/core';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
@@ -39,7 +40,7 @@ function explanation(error: Error, attempts: number): string {
 
 export function unstartedPRCommentFailureBody(job: UnstartedJob, error: Error): string {
     const comments = requestedComments(job.data);
-    const authors = [...new Set(comments.map(comment => comment.author))].map(author => `@${author}`).join(', ');
+    const authors = [...new Set(comments.map(comment => comment.author))].map(formatGitHubActor).join(', ');
     const command = COMMAND_NAMES[job.data.commandMode ?? ''] ?? 'the follow-up';
     const ids = comments.map(comment => comment.id);
     const evidence = buildWorkEvidenceMarker('failed', ids);

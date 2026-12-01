@@ -26,6 +26,38 @@ beforeEach(async () => {
 afterEach(async () => database.destroy());
 after(async () => closeConnection());
 
+test('legacy Connect grants share a refresh attempt and back off after a relay 404', async () => {
+  let refreshCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    refreshCalls += 1;
+    return new Response(null, { status: 404 });
+  };
+  const durable = new GitHubUserGrantService(database, {
+    SESSION_SECRET: 'test-secret',
+    PROPR_GH_RELAY_URL: 'https://relay.example.test',
+    PROPR_GH_RELAY_TOKEN: 'test-relay-token',
+  }, fetchImpl);
+  const expired = {
+    ...desktopUser,
+    accessToken: 'gho_expired-access',
+    refreshToken: 'ghr_expired-refresh',
+    tokenExpiresAt: Date.now() - 1,
+    oauthSource: 'connect' as const,
+  };
+  await durable.capture(expired);
+
+  const results = await Promise.all([durable.resolve(expired.id), durable.resolve(expired.id, true)]);
+  assert.deepEqual(results.map(result => result.status), ['temporarily_unavailable', 'temporarily_unavailable']);
+  assert.equal((await durable.resolve(expired.id, true)).status, 'temporarily_unavailable');
+  assert.equal(refreshCalls, 1);
+  assert.equal((await database('github_user_grants').where({ github_user_id: expired.id }).first()).status, 'active');
+
+  await durable.capture({ ...expired, accessToken: 'gho_new-login', tokenExpiresAt: Date.now() + 3600_000 });
+  const signedIn = await durable.resolve(expired.id);
+  assert.equal(signedIn.status === 'active' && signedIn.accessToken, 'gho_new-login');
+  assert.equal(refreshCalls, 1);
+});
+
 test('desktop-first rotation updates the shared scheduler grant and durable user grant once', async () => {
   let refreshRequests = 0;
   const fetchImpl = (async () => {

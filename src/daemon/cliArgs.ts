@@ -22,17 +22,13 @@ Options:
   --help, -h     Show this help message
 
 Environment Variables:
-  GITHUB_REPOS_TO_MONITOR    Comma-separated list of repositories to monitor
   GITHUB_EVENT_INTAKE_MODE   How GitHub events are received: routing_websocket
                              (default), polling, or direct_webhook
   POLLING_INTERVAL_MS        Polling interval in milliseconds (default: 60000)
-  AI_PRIMARY_TAG             Primary tag to look for (default: AI)
   MODEL_LABEL_PATTERN        Regex pattern for model labels (default: ^llm-(.+)$)
-  DEFAULT_CLAUDE_MODEL       Default model when no model labels found
-  GITHUB_BOT_USERNAME        Bot username to exclude from PR comment monitoring
-  GITHUB_USER_WHITELIST      Comma-separated list of allowed users for PR comments
+  DEFAULT_CLAUDE_MODEL       Bootstrap model for the legacy default Claude agent
+  GITHUB_USER_WHITELIST      Initial GitHub allowlist on an unconfigured database
   GITHUB_USER_BLACKLIST      Comma-separated list of excluded users for PR comments
-  PR_FOLLOWUP_TRIGGER_KEYWORDS  Comma-separated list of trigger keywords
 
 Examples:
   node src/daemon.js                Start the daemon normally

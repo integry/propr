@@ -21,7 +21,8 @@ export interface PublishedVisualPreviewAssetInput {
   relativePath: string;
   githubAttachmentUrl?: string;
   managedOriginal?: PreviewArtifactV1;
-  unavailableReason?: 'github-inline-failed' | 'github-authentication-failed' | 'github-inline-limit';
+  connectInline?: boolean;
+  unavailableReason?: 'github-inline-failed' | 'github-authentication-failed' | 'github-inline-limit' | 'connect-original-only' | 'connect-inline-failed';
 }
 
 export interface CreatePublishedVisualPreviewMetadataOptions {
@@ -37,6 +38,7 @@ interface PublishedVisualPreviewAsset {
   relativePath: string;
   githubAttachmentUrl?: string;
   managedViewerUrl?: string;
+  connectInlineUrl?: string;
   unavailableReason?: PublishedVisualPreviewAssetInput['unavailableReason'];
 }
 
@@ -50,6 +52,23 @@ export interface PublishedVisualPreviewMetadata {
 
 export { trustedGitHubAttachmentUrl } from '@propr/shared';
 
+export function validateManagedVisualPreviewOriginal(
+  original: PreviewArtifactV1,
+  asset: VisualPreviewAsset,
+  context: Omit<CreatePublishedVisualPreviewMetadataOptions, 'assets'>,
+): PreviewArtifactV1 | undefined {
+  const artifact = parsePreviewArtifactV1(original, context.trustedConnectOrigin);
+  const contentType = VISUAL_PREVIEW_CONTENT_TYPES[path.extname(asset.relativePath).toLowerCase()];
+  const expectedFilename = sanitizePreviewDisplayFilename(path.basename(asset.relativePath));
+  return artifact && Date.parse(artifact.retentionExpiresAt) > Date.now()
+    && artifact.taskId === context.taskId
+    && artifact.repository === context.repository
+    && artifact.pullRequestNumber === context.pullRequestNumber
+    && artifact.displayFilename === expectedFilename
+    && artifact.contentType === contentType
+    && (asset.sizeBytes === undefined || artifact.sizeBytes === asset.sizeBytes) ? artifact : undefined;
+}
+
 export function createPublishedVisualPreviewMetadata(
   evidence: VisualPreviewEvidence,
   options: CreatePublishedVisualPreviewMetadataOptions,
@@ -62,19 +81,11 @@ export function createPublishedVisualPreviewMetadata(
     seen.add(input.assetIndex);
 
     const githubAttachmentUrl = trustedGitHubAttachmentUrl(input.githubAttachmentUrl);
-    const managedOriginal = input.managedOriginal
-      ? parsePreviewArtifactV1(input.managedOriginal, options.trustedConnectOrigin)
+    const trustedManagedOriginal = input.managedOriginal
+      ? validateManagedVisualPreviewOriginal(input.managedOriginal, asset, options)
       : undefined;
-    const contentType = VISUAL_PREVIEW_CONTENT_TYPES[path.extname(asset.relativePath).toLowerCase()];
-    const expectedFilename = sanitizePreviewDisplayFilename(path.basename(asset.relativePath));
-    const trustedManagedOriginal = managedOriginal
-      && managedOriginal.taskId === options.taskId
-      && managedOriginal.repository === options.repository
-      && managedOriginal.pullRequestNumber === options.pullRequestNumber
-      && managedOriginal.displayFilename === expectedFilename
-      && managedOriginal.contentType === contentType
-      && (asset.sizeBytes === undefined || managedOriginal.sizeBytes === asset.sizeBytes)
-      ? managedOriginal
+    const connectInlineUrl = input.connectInline && !githubAttachmentUrl && asset.type === 'image'
+      ? trustedManagedOriginal?.inlineUrl
       : undefined;
 
     return [{
@@ -82,7 +93,8 @@ export function createPublishedVisualPreviewMetadata(
       relativePath: input.relativePath,
       ...(githubAttachmentUrl ? { githubAttachmentUrl } : {}),
       ...(trustedManagedOriginal ? { managedViewerUrl: trustedManagedOriginal.viewerUrl } : {}),
-      ...(input.unavailableReason ? { unavailableReason: input.unavailableReason } : {}),
+      ...(connectInlineUrl ? { connectInlineUrl } : {}),
+      ...(!githubAttachmentUrl && !connectInlineUrl && input.unavailableReason ? { unavailableReason: input.unavailableReason } : {}),
     }];
   });
   return { [publishedMetadataBrand]: true, assets };
@@ -106,20 +118,18 @@ function appendLocalAsset(parts: string[], asset: VisualPreviewAsset): void {
 export const MANAGED_ORIGINAL_LINK_PREFIX = '[Full-size original](';
 
 function unavailableMessage(item: PublishedVisualPreviewAsset): string | undefined {
-  if (item.unavailableReason === 'github-authentication-failed') {
-    return item.managedViewerUrl
-      ? 'The GitHub inline attachment could not be published; the authenticated original remains available above.'
-      : 'The preview could not be uploaded to GitHub.';
+  switch (item.unavailableReason) {
+    case 'connect-original-only':
+      return 'Inline preview unavailable. Connect public image links are disabled for this repository. Open the full-size original to view the preview.';
+    case 'connect-inline-failed':
+      return 'Inline preview unavailable. Connect could not publish an inline image. Open the full-size original to view the preview.';
+    case 'github-authentication-failed':
+      return 'The preview could not be uploaded to GitHub with the available credentials.';
+    case 'github-inline-failed':
+      return 'The preview could not be uploaded to GitHub.';
+    case 'github-inline-limit':
+      return 'Inline preview unavailable. This file exceeds the GitHub attachment limit.';
   }
-  if (item.unavailableReason === 'github-inline-failed') {
-    return item.managedViewerUrl
-      ? 'The GitHub inline attachment could not be published; the authenticated original remains available above.'
-      : 'The preview could not be uploaded to GitHub.';
-  }
-  if (item.unavailableReason === 'github-inline-limit' && !item.managedViewerUrl) {
-    return 'This preview could not be published to managed storage and does not fit the resolved GitHub inline limit.';
-  }
-  return undefined;
 }
 
 function appendPublishedAsset(
@@ -132,6 +142,10 @@ function appendPublishedAsset(
   parts.push(`### ${markdownText(asset.title)}`);
   if (item.githubAttachmentUrl) {
     parts.push(`![${asset.type === 'image' ? markdownText(asset.title) : ''}](${item.githubAttachmentUrl})`);
+  }
+  if (item.connectInlineUrl) {
+    parts.push(`![${markdownText(asset.title)}](${markdownTarget(item.connectInlineUrl)})`);
+    parts.push('Shown from ProPR Connect');
   }
   if (asset.description) parts.push(markdownText(asset.description));
   if (item.managedViewerUrl) {
@@ -152,11 +166,8 @@ function appendToolSuggestions(parts: string[], evidence: VisualPreviewEvidence)
 function appendRestorePreviewUploadsGuidance(parts: string[]): void {
   parts.push('### Restore preview uploads');
   parts.push(
-    'An instance administrator must open the ProPR Web UI, go to **Settings → Visual preview uploads**, '
-    + 'and add or replace the personal access token. The token must have access to this repository. GitHub '
-    + 'rejects GitHub App user (`ghu_`) and installation (`ghs_`) tokens for attachments. A server operator can '
-    + 'alternatively set `GITHUB_VISUAL_PREVIEW_TOKEN`; that environment override takes precedence over the Web '
-    + 'UI credential. Then request the visual preview again.',
+    'Add an upload token in **Settings → Visual preview uploads** or enable ProPR Connect Plus for eligible inline images. '
+    + 'GitHub attachments require a user token with access to this repository.',
   );
 }
 

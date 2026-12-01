@@ -1,5 +1,13 @@
 import { parentExecutionMarker, parentScopeFromCommentJob, runWithAgentAdmissionParent, currentAgentAdmissionNesting } from '../packages/core/src/agents/agentRunNesting.js';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import RedisMock from 'ioredis-mock';
+import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.js';
+import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
+import { WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_SCRIPT } from '../packages/core/src/git/workspaceTransportScript.js';
+import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { refineWorkflowPreviews, repositoryWorkflowPrompt, loadRepositoryWorkflow, WORKFLOW_MAX_BYTES, WORKFLOW_PATH, RepositoryWorkflowPolicyError } from '../packages/core/src/workflow/repositoryWorkflow.js';
 import type { ResolvedRepositoryWorkflow } from '../packages/core/src/workflow/repositoryWorkflow.js';
 import { executeWithRepositoryWorkflow } from '../packages/core/src/workflow/workflowExecution.js';
@@ -8,6 +16,7 @@ import { resolveNetworkPolicy } from '../packages/core/src/network/networkPolicy
 import { forgetRepositoryWorkflowWaiter, releaseRepositoryWorkflowSlot, withRepositoryWorkflowSlot } from '../packages/core/src/workflow/workflowConcurrency.js';
 import { beforeEach, mock, test } from 'node:test';
 import { getPendingPrCommentsKey } from '../packages/core/src/utils/constants.js';
+import type { CommentJobData } from '@propr/core';
 
 let events: string[] = [];
 let refuseCapacity = false;
@@ -30,7 +39,17 @@ let handledStartingComment: unknown;
 let handledTaskIds: string[] = [];
 let onPrepare: (() => void) | undefined;
 let onTaskStateRead: ((taskId: string) => void) | undefined;
-const log = { info() {}, warn() {}, error() {}, debug() {} };
+let collisionTaskId: string | undefined;
+let spriteRuntime: SpritesRuntime | undefined;
+let launchSprite: (() => Promise<void>) | undefined;
+let queueAddError: Error | undefined;
+const log = { info() {}, warn: mock.fn((..._args: unknown[]) => {}), error() {}, debug() {} };
+const queueReplacement = mock.fn(async (_name: string, _data: CommentJobData, _options: { delay: number }): Promise<{ id: string }> => {
+    events.push('queue-replacement');
+    if (queueAddError) throw queueAddError;
+    const count = queueReplacement.mock.callCount();
+    return { id: count === 0 ? 'replacement-task' : `replacement-task-${count + 1}` };
+});
 const taskStates = new Map<string, string>();
 let resolvedWorkflow: ResolvedRepositoryWorkflow | undefined;
 let policyLoads = 0;
@@ -104,6 +123,7 @@ await mock.module('@propr/core', { namedExports: {
     parentScopeFromCommentJob, runWithAgentAdmissionParent,
     preventWithdrawnJob: async () => null,
     getAuthenticatedOctokit: async () => octokit,
+    getBotUsername: () => 'propr-dev[bot]',
     hashTaskAttemptToken: () => 'hash', logger: { ...log, withCorrelation: () => log },
     retryConfigs: { githubApi: {} }, withRetry: async (fn: () => unknown) => fn(),
     runWithExecutionAbortSignal: async (_signal: unknown, fn: () => unknown) => fn(),
@@ -118,10 +138,19 @@ await mock.module('@propr/core', { namedExports: {
         reconciledLimits.push(limit);
         if (limit && otherRuns + 1 > limit) throw new RepositoryWorkflowCapacityError();
     },
-    // Used by the real recovery and pending-comment helpers: no agent container is running.
-    inspectTaskContainerLivenessForTask: async () => ({ liveness: 'not_found', container: null }),
-    inspectLegacyDockerContainerLivenessForTask: async () => 'not_found',
-    issueQueue: {}, getPendingPrCommentsKey,
+    // Used by the real recovery and pending-comment helpers.
+    inspectTaskContainerLivenessForTask: async (taskId: string) => {
+        events.push('docker-exact');
+        if (spriteRuntime) return { liveness: 'unavailable', container: null }; // docker is missing (ENOENT).
+        return taskId === collisionTaskId
+            ? { liveness: 'running', container: { id: 'earlier-container' } }
+            : { liveness: 'not_found', container: null };
+    },
+    inspectLegacyDockerContainerLivenessForTask: async () => {
+        events.push('docker-legacy');
+        return spriteRuntime ? 'unavailable' : 'not_found';
+    },
+    issueQueue: { add: queueReplacement }, getPendingPrCommentsKey,
     // Open network: no egress proxy and no timeline event.
     executeWithNetworkPolicy, networkEgressReportFromError, resolveNetworkPolicy,
     loadInstanceNetworkPolicy: async () => ({ mode: 'open', enforced: false, allow: [], ignoreRepositoryAllow: false }),
@@ -182,11 +211,10 @@ const modules: Record<string, Record<string, unknown>> = {
             handledTaskIds.push(context.taskId);
             await stateManager.updateTaskState(context.taskId, 'failed');
         },
-        cleanupJob: async (options: { skipPendingCommentFollowup?: boolean; worktreeInfo?: unknown; beforeReleaseLock?: () => Promise<void> }) => {
+        cleanupJob: async (options: { skipPendingCommentFollowup?: boolean; worktreeInfo?: unknown; releaseLock: () => Promise<boolean> }) => {
             events.push(options.skipPendingCommentFollowup ? 'cleanup-capacity' : 'cleanup');
             if (options.worktreeInfo) events.push('cleanup-worktree');
-            await options.beforeReleaseLock?.();
-            events.push('release:lock:pr:upstream:project:42');
+            await options.releaseLock();
         }, toClaudeResult: noOp, buildStartingWorkCommentBody: () => 'Starting work',
     },
     prPendingComments: {
@@ -196,7 +224,17 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: (...args: Parameters<typeof realPending.applyPendingCommentCommandContext>) => { if (realReentryHelpers) realPending.applyPendingCommentCommandContext(...args); },
     },
     prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
-    prCommentAgentUtils: { generateSummaryTitle: noOp, resolveAndExecuteAgent: async () => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push('agent'); if (agentError) throw agentError; return agentResult; }, resolvePRCommentModelName: async () => 'model' },
+    prCommentAgentUtils: {
+        generateSummaryTitle: noOp, resolvePRCommentModelName: async () => 'model',
+        resolvePRCommentRuntime: async () => spriteRuntime ?? { kind: 'docker' },
+        resolveAndExecuteAgent: async () => {
+            observedParents.push(currentAgentAdmissionNesting()?.parent);
+            events.push('agent');
+            await launchSprite?.();
+            if (agentError) throw agentError;
+            return agentResult;
+        },
+    },
     reviewCommentFormatter: { isReviewComment: () => false },
     reviewFindingSelector: {
         hasAuthorizedFixFeedback: () => !nothingSelected, selectedReviewFeedbackIds: () => ({ findingIds: [], suggestionIds: [] }),
@@ -236,7 +274,7 @@ const modules: Record<string, Record<string, unknown>> = {
             }
         },
         adoptPRProcessingLock: async () => 'adopted',
-        ensurePRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { events.push(`release:${key}`); },
+        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { events.push(`release:${key}`); return true; },
         startPRProcessingLockHeartbeat: () => async () => { events.push('stop-heartbeat'); },
     },
     // Durable handoff recovery is covered by test/followupHandoffRecovery.test.ts.
@@ -308,6 +346,9 @@ beforeEach(() => {
     cancellations.length = 0; deferralHistory.length = 0;
     events = []; continuation = undefined; preparationError = undefined; handledStartingComment = undefined;
     handledTaskIds = []; onPrepare = undefined; onTaskStateRead = undefined; pullRequestState = {};
+    collisionTaskId = undefined; queueAddError = undefined;
+    queueReplacement.mock.resetCalls(); log.warn.mock.resetCalls();
+    spriteRuntime = undefined; launchSprite = undefined;
     realReentryHelpers = false; pendingCommentLists.clear(); combinedComments.length = 0;
     githubRoutes.length = 0; autoAssignmentCalls.length = 0;
 });
@@ -448,6 +489,109 @@ test('failed mapping revalidation releases the acquired lock without processing'
     assert.deepEqual(events, ['lock:pr:upstream:project:100', 'release:lock:pr:upstream:project:100']);
 });
 
+for (const scheduleFails of [false, true]) {
+    test(`batch follow-up releases its lease on collision recovery (schedule failure: ${scheduleFails})`, async () => {
+        realReentryHelpers = true;
+        const batch = job();
+        const pendingKey = getPendingPrCommentsKey('upstream', 'project', 42);
+        const comment = { id: 5, body: 'Implement', author: 'contributor', type: 'issue' };
+        pendingCommentLists.set(pendingKey, [JSON.stringify(comment)]);
+        collisionTaskId = batch.id;
+        if (scheduleFails) queueAddError = new Error('Queue unavailable');
+
+        const attempt = processPullRequestCommentJob({
+            ...batch, name: 'processPullRequestComment', data: { ...batch.data, comments: [] },
+        } as never);
+        if (scheduleFails) await assert.rejects(attempt, /Queue unavailable/);
+        else assert.deepEqual(await attempt, {
+            status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId: 'replacement-task',
+        });
+
+        assert.deepEqual(pendingCommentLists.get(pendingKey), [JSON.stringify(comment)]);
+        assert.ok(events.indexOf('lock:pr:upstream:project:42') < events.indexOf('queue-replacement'));
+        assert.ok(events.indexOf('queue-replacement') < events.indexOf('release:lock:pr:upstream:project:42'));
+        assert.ok(!events.includes('agent'));
+    });
+}
+
+for (const session of ['absent', 'live', 'unavailable'] as const) {
+    test(`a Sprites PR comment job without Docker handles ${session} execution evidence`, async t => {
+        realReentryHelpers = true;
+        const dataDir = await mkdtemp(path.join(tmpdir(), 'pr-comment-sprites-'));
+        const provider = new FakeSpriteOrganization();
+        const redis = new RedisMock();
+        const runtime = spriteRuntime = new SpritesRuntime(provider, {
+            DATA_DIR: dataDir, PROPR_SPRITES_TOKEN: 'fixture-sprites-token',
+        }, redis, async () => []);
+        t.after(async () => {
+            await runtime.close();
+            redis.disconnect();
+            await rm(dataDir, { recursive: true, force: true });
+        });
+        const spec = new AgentRunSpecBuilder({
+            name: 'follow-up', agentType: 'claude', image: 'test', stdin: false, user: '0:0', network: agentRunNetwork('bridge'),
+            workspace: {
+                hostPath: '/unused', containerPath: '/home/node/workspace', readOnly: false, mode: 'clone',
+                clone: { remote: 'unused', baseRef: 'base', baseCommit: '0123', branch: 'test',
+                    resultDir: WORKSPACE_TRANSPORT_RESULT_DIR, script: WORKSPACE_TRANSPORT_SCRIPT },
+            },
+        }).command('claude', '--version').build();
+        const attempt = job();
+
+        if (session === 'absent') {
+            launchSprite = async () => {
+                const run = runtime.start(spec, { taskId: attempt.id });
+                try { assert.equal((await run.wait()).exitCode, 0); }
+                finally { await run.release?.(); }
+            };
+            agentError = new Error('agent finished in test');
+            await assert.rejects(processPullRequestCommentJob(attempt as never), /agent finished in test/);
+            assert.equal(provider.created[0].launches.length, 1);
+            assert.ok(!events.includes('queue-replacement'));
+        } else {
+            const launched = Promise.withResolvers<void>();
+            provider.setup = sprite => { sprite.hold = true; void sprite.launched.promise.then(launched.resolve); };
+            const previous = runtime.start(spec, { taskId: attempt.id });
+            try {
+                await Promise.race([launched.promise, previous.wait()]);
+                assert.equal(await runtime.inspectTaskLiveness('unrelated-task'), 'not_found');
+                const sprite = provider.created[0];
+                if (session === 'unavailable') {
+                    t.mock.method(sprite, 'listSessions', async () => { throw new Error('Sprites API unavailable'); });
+                    let retry = { ...attempt, name: 'processPullRequestComment', data: attempt.data as CommentJobData };
+                    for (let count = 1; count <= 3; count++) {
+                        const result = await processPullRequestCommentJob(retry as never);
+                        assert.equal(result.status, 'rescheduled');
+                        assert.equal(result.reason, 'agent_container_already_running');
+                        assert.ok(typeof result.replacementTaskId === 'string' && result.replacementTaskId);
+                        const [, data, options] = queueReplacement.mock.calls[count - 1].arguments;
+                        assert.equal(options.delay, 60_000);
+                        assert.equal(data.remoteLivenessUnavailableAttempts, count);
+                        assert.ok(!events.includes('agent'));
+                        retry = { ...retry, id: result.replacementTaskId, data };
+                    }
+                    agentError = new Error('agent finished in test');
+                    await assert.rejects(processPullRequestCommentJob(retry as never), /agent finished in test/);
+                    assert.ok(events.includes('agent'));
+                    assert.equal(queueReplacement.mock.callCount(), 3);
+                    assert.ok(log.warn.mock.calls.some(call => String(call.arguments[1]).includes('unavailable after three deferrals')));
+                } else {
+                    const sessions = await sprite.listSessions();
+                    t.mock.method(sprite, 'listSessions', async () => sessions.map(item => ({ ...item, isActive: false })));
+                    assert.deepEqual(await processPullRequestCommentJob(attempt as never), {
+                        status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId: 'replacement-task',
+                    });
+                    assert.ok(!events.includes('agent'));
+                }
+            } finally {
+                await previous.stop();
+                await previous.release?.();
+            }
+        }
+        assert.ok(!events.includes('docker-exact'));
+        assert.ok(!events.includes('docker-legacy'));
+    });
+}
 
 for (const persistenceFails of [false, true]) {
     test(`PR capacity refusal preserves claims before releasing its lock (persist failure: ${persistenceFails})`, async () => {

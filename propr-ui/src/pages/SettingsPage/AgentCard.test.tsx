@@ -32,6 +32,27 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it.each(['not_ready', 'invalid'] as const)('leaves Pi models selectable when only the store reports %s', status => {
+    const defaultModel = 'pi-openai-codex/gpt-6.2-astra';
+    const customModel = 'pi-custom/local-model';
+    const { onSelectModel } = renderCard({
+      agent: { ...agent, type: 'pi', alias: 'pi', defaultModel, supportedModels: [defaultModel, customModel] },
+      health: {
+        agentId: agent.id, status: 'ready', model: defaultModel,
+        credentials: {
+          status: 'ready', provider: 'openai-codex', checkedProvider: 'openai-codex',
+          providerStatuses: { 'openai-codex': 'ready', custom: status },
+        },
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand pi models' }));
+    expect(screen.queryByText(/Available after login/)).not.toBeInTheDocument();
+    const custom = screen.getByRole('button', { name: 'Select Local Model from pi in Playground' });
+    expect(custom).toBeEnabled();
+    fireEvent.click(custom);
+    expect(onSelectModel).toHaveBeenCalledWith(agent.id, customModel);
+  });
+
   it.each([undefined, { agentId: agent.id, status: 'ready' as const, model: 'probe' },
     { agentId: agent.id, status: 'error' as const, errorCode: 'auth_required' as const }])('labels disabled providers Inactive even with stale health (%j)', health => {
     renderCard({ agent: { ...agent, type: 'vibe', alias: 'vibe', enabled: false }, health });
@@ -64,6 +85,16 @@ describe('AgentCard', () => {
     fireEvent.click(retry);
     expect(onRecheck).toHaveBeenCalledOnce();
     expect(screen.queryByRole('button', { name: 'View Quota / Usage' })).not.toBeInTheDocument();
+  });
+
+  it('says "Not signed in" rather than "Authentication expired" when no credentials are stored', () => {
+    const error = 'No credentials are stored for this agent. Paste an API key or token under Edit agent → Credentials, or log in.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'auth_required', error }, onRecheck: vi.fn() });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Not signed in');
+    expect(alert).not.toHaveTextContent('Authentication expired');
+    expect(alert).toHaveTextContent('No credentials are stored for this agent');
+    expect(screen.getByRole('button', { name: 'Log in' })).toBeInTheDocument();
   });
 
   it('explains an Antigravity login kept in the OS keyring and keeps the managed login offer', () => {

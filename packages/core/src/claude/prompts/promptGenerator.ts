@@ -1,4 +1,4 @@
-import { extractAcceptanceCriteria, formatAcceptanceCriteriaList } from '@propr/shared';
+import { extractAcceptanceCriteria, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS } from '@propr/shared';
 import { buildVisualPreviewPrompt } from '../../services/visualPreviewService.js';
 import type { VisualPreviewSettings } from '../../config/configManager.js';
 
@@ -137,6 +137,7 @@ ${visualPreviewInstructions}
 - Make your changes directly to the files that need modification
 - The system will automatically handle committing, pushing, and creating a PR
 - Include a brief summary of what you implemented when you're done
+- ${REPOSITORY_RELATIVE_SUMMARY_PATHS}
 
 **SUCCESS CRITERIA:**
 Your task is complete when you have implemented a working solution to the issue. The git workflow and PR creation will be handled automatically by the system after your implementation.`;

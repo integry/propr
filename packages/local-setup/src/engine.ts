@@ -483,6 +483,7 @@ export interface SetupActions extends AgentSetupActions {
    * partial update — only the whitelist key is sent, so unrelated settings are
    * left intact.
    */
+  readWhitelistSetting?(rootDir: string): Promise<string[]>;
   saveWhitelistSetting(rootDir: string, users: string[]): Promise<void>;
   /** True when a GitHub user token is stored (relay enrollment and protected local API calls need it). */
   hasGithubToken(): boolean;
@@ -858,6 +859,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
       const hasExplicitBrowserAuthMode =
         explicitBrowserAuthMode === "connect" ||
         explicitBrowserAuthMode === "github" ||
+        explicitBrowserAuthMode === "device" ||
         explicitBrowserAuthMode === "disabled";
       const customBrowserOAuthApplies =
         !managedTunnelEnabled &&
@@ -1461,7 +1463,11 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
   begin("whitelist");
   try {
     const envNow = actions.readEnvVars(rootDir);
-    const currentWhitelist = (envNow.GITHUB_USER_WHITELIST ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const backendRunning = backendReady && await actions.isStackRunning(rootDir, options.signal);
+    const storedWhitelist = backendRunning
+      ? await actions.readWhitelistSetting?.(rootDir).catch(() => undefined)
+      : undefined;
+    const currentWhitelist = storedWhitelist ?? (envNow.GITHUB_USER_WHITELIST ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const demoMode = resolvedAuth.mode === "demo";
     let whitelist: string[] | null = null;
     if (prompts.configureWhitelist) whitelist = await prompts.configureWhitelist({ current: currentWhitelist, demoMode });
@@ -1471,9 +1477,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
       // duplicate entry would otherwise inflate the saved count and settings.
       const cleaned = [...new Set(whitelist.map((s) => s.trim()).filter(Boolean))];
       // Prefer the settings API when the backend is up so the change applies
-      // immediately (and never overwrites unrelated settings); always mirror into
-      // .env so it survives a restart. Falls back to .env if the API is down.
-      const backendRunning = backendReady && await actions.isStackRunning(rootDir, options.signal);
+      // immediately. The environment is only a bootstrap input for fresh data.
       const saved = await saveWhitelist({
         users: cleaned,
         backendRunning,
@@ -1497,7 +1501,7 @@ async function runSetupAttempt(options: RunSetupOptions): Promise<SetupRunResult
         settle("whitelist", {
           status: "warning",
           detail: `${summary}; settings update failed: ${saved.error}`,
-          nextAction: "The whitelist is in .env; it will apply when the backend restarts.",
+          nextAction: "The bootstrap value is in .env. For an existing allowlist, retry the update once the backend is available.",
         });
       } else {
         settle("whitelist", { status: "done", detail: summary });

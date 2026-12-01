@@ -1,12 +1,13 @@
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
-import VisualPreviewAuthSection from './VisualPreviewAuthSection';
-import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
+import { VisualPreviewUploadSettings } from './VisualPreviewAuthSection';
 import MaintenanceSection from './MaintenanceSection';
+import IdleShutdownSection from './IdleShutdownSection';
+import InstanceSpritesSection from './InstanceSpritesSection';
 import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { CurrentUser } from '../../api/proprTypes';
-import { canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
+import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
 
 /** MCP tools, skills and system packages that agents can use inside their containers. */
 export function agentExtensionSections(): SettingsNavigationSection[] {
@@ -27,12 +28,7 @@ export function settingsDataSections(): SettingsNavigationSection[] {
       id: 'visual-preview-uploads',
       category: 'integrations',
       searchText: 'visual preview upload screenshots videos GitHub login personal access token PAT credential authentication connect managed storage quota retention Plus originals',
-      content: (
-        <div className="space-y-10">
-          <VisualPreviewAuthSection />
-          <ManagedPreviewStorageSection />
-        </div>
-      )
+      content: <VisualPreviewUploadSettings />,
     },
   ];
 }
@@ -62,4 +58,26 @@ export function maintenanceSections(user: CurrentUser | null): SettingsNavigatio
     });
   }
   return sections;
+}
+
+/** Opt-in control-plane idle shutdown; administrators who manage instance settings. */
+export function idleShutdownSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageInstanceStorage(user)) return [];
+  return [{
+    id: 'idle-shutdown',
+    category: 'maintenance',
+    searchText: 'idle shutdown stop sleep wake auto stop start fly machine systemd cost metered host scale to zero PROPR_IDLE_SHUTDOWN',
+    content: <IdleShutdownSection />
+  }];
+}
+
+/** The instance's Sprites, removed before the deployment is deleted; runtime administrators. */
+export function agentRuntimeSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageAgentRuntime(user)) return [];
+  return [{
+    id: 'agent-runtime',
+    category: 'maintenance',
+    searchText: 'agent runtime sprites task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
+    content: <InstanceSpritesSection />
+  }];
 }

@@ -31,7 +31,7 @@ async function fixture() {
 async function pages(store: McpStore): Promise<string[][]> {
   const result: string[][] = [];
   for (let cursor: string | null = ''; cursor !== null;) {
-    const page = await loadConnectedAppsPage({ store }, 'owner', cursor, NOW);
+    const page = await loadConnectedAppsPage({ store }, 'owner', cursor, { now: NOW });
     result.push(page.grants.map(grant => grant.id));
     cursor = page.next;
   }
@@ -71,7 +71,7 @@ test('exactly one full page of active apps offers no next page', async () => {
   const { db, store, put } = await fixture();
   for (let index = 0; index < CONNECTED_APPS_PAGE_SIZE; index++) await put(index, 'active');
   await put(CONNECTED_APPS_PAGE_SIZE, 'revoked');
-  const page = await loadConnectedAppsPage({ store }, 'owner', '', NOW);
+  const page = await loadConnectedAppsPage({ store }, 'owner', '', { now: NOW });
   assert.equal(page.grants.length, CONNECTED_APPS_PAGE_SIZE);
   assert.equal(page.next, null);
   await db.destroy();

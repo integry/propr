@@ -853,6 +853,7 @@ describe('notification lifecycle projection', { concurrency: false }, () => {
         createPullRequestNotificationEvent: async () => null,
         createSourceActivityNotificationEvent: async () => null,
         reconcileSystemFailureTransition: async () => ({ accepted: true, event: null }),
+        reconcileSystemFailureSnapshot: async () => {},
       },
       logger: { warn: message => warnings.push(message) },
     });

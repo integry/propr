@@ -2,6 +2,7 @@ import { formatDateTime, formatRelativeTime } from '../../../utils/dateFormat';
 import { useEffect, useId, useState } from 'react';
 import { extensionPackageNameFor, type ExtensionLibraryPackageServer, type ExtensionPackageResolution, type ExtensionSecretAcknowledgement, type ExtensionSecretStatus } from '@propr/shared';
 import { resolveExtensionPackage } from '../../../api/extensionProfilesApi';
+import SecretInput from '../SecretInput';
 import { buttonClass, fieldErrorClass, hintClass, inputClass, labelClass } from './extensionUi';
 import { usePendingEntry } from './pendingEntries';
 import type { ServerField } from './extensionValidation';
@@ -52,6 +53,7 @@ function SecretVariables({ server, status, dropped, values, onValues, onChange }
   server: ExtensionLibraryPackageServer; status?: ExtensionSecretStatus; dropped: boolean; values: Record<string, string>; onValues: (values: Record<string, string>) => void; onChange: Patch;
 }) {
   const [adding, setAdding] = useState('');
+  const id = useId();
   usePendingEntry(adding);
   const saved = new Set(status && 'configuredEnv' in status ? status.configuredEnv ?? [] : []);
   const configured = dropped ? new Set<string>() : saved;
@@ -65,15 +67,17 @@ function SecretVariables({ server, status, dropped, values, onValues, onChange }
       <legend className="font-medium">Secret variables</legend>
       {server.secretEnv.map(name => (
         <div key={name} className="flex flex-wrap items-end gap-2">
-          <label className={`${labelClass} min-w-0 flex-1`}>
-            {name} <span className="text-[12px] text-slate-500">({configured.has(name) ? 'saved' : 'not set'})</span>
-            <input type="password" autoComplete="new-password" className={inputClass} value={values[name] ?? ''}
+          <div className="min-w-0 flex-1">
+            <label className={labelClass} htmlFor={`${id}-${name}`}>
+              {name} <span className="text-[12px] text-slate-500">({configured.has(name) ? 'saved' : 'not set'})</span>
+            </label>
+            <SecretInput id={`${id}-${name}`} label={name} className={inputClass} value={values[name] ?? ''}
               placeholder={configured.has(name) ? 'Leave blank to keep the saved value' : 'Enter the value'}
-              onChange={event => onValues({ ...values, [name]: event.target.value })} />
+              onChange={value => onValues({ ...values, [name]: value })} />
             {dropped && saved.has(name) && !values[name] && (
               <span className="mt-1 block text-[12px] text-amber-800">Changing the server name or package clears the stored value. Enter it again.</span>
             )}
-          </label>
+          </div>
           <button type="button" className={buttonClass} aria-label={`Remove secret variable ${name}`} onClick={() => {
             const rest = { ...values }; delete rest[name]; onValues(rest);
             onChange({ secretEnv: server.secretEnv.filter(item => item !== name) });

@@ -55,9 +55,13 @@ const registry = {
     }),
 };
 let commentId = 9000;
+const postedComments: string[] = [];
 const octokit = {
     auth: async () => ({ token: 'token' }),
-    request: async () => ({ data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } }),
+    request: async (_route: string, params?: { body?: string }) => {
+        if (typeof params?.body === 'string') postedComments.push(params.body);
+        return { data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } };
+    },
 };
 
 await mock.module('@propr/core', { namedExports: {
@@ -116,11 +120,15 @@ test('a one-click review prompt amends the original objective with the completed
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData, llm: null,
-            unprocessedComments: [{ id: 800, body: '/review', author: 'integry', type: 'issue' }],
+            unprocessedComments: [
+                { id: 800, body: '/review', author: 'integry', type: 'issue' },
+                { id: 801, body: '/review', author: 'github-actions[bot]', type: 'issue' },
+            ],
         }),
     } as never);
 
     assert.equal(result.status, 'complete');
+    assert.ok(postedComments.some(body => body.includes('Starting AI Code Review** requested by @integry, [github-actions](https://github.com/apps/github-actions)')));
     assert.equal(prompts.length, 1);
     const [prompt] = prompts;
     const objectiveStart = prompt.indexOf('**ORIGINAL PR OBJECTIVE');

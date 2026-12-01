@@ -103,6 +103,7 @@ await mock.module('@propr/core', { namedExports: {
     db: database, AI_COMMIT_AUTHOR: { name: 'Test Worker', email: 'worker@example.test' },
     logger: { ...log, withCorrelation: () => log },
     getStateManager: () => stateManager,
+    getBotUsername: () => 'propr-dev[bot]',
     hashTaskAttemptToken: () => 'hash',
     retryConfigs: { githubApi: {} }, withRetry: async (fn: () => unknown) => fn(),
     runWithExecutionAbortSignal: async (_signal: unknown, fn: () => unknown) => fn(),
@@ -274,7 +275,10 @@ const modules: Record<string, Record<string, unknown>> = {
         buildCombinedComment: (comments: Array<{ body: string }>) => ({ combinedCommentBody: comments.map(c => c.body).join('\n'), commentAuthors: ['contributor'] }),
         extractModelFromLabels: () => 'model', fetchAllComments: async () => [], buildPrompt: ({ combinedCommentBody, commentHistory }: { combinedCommentBody: string; commentHistory: string }) => { promptHistories.push(commentHistory); return combinedCommentBody; },
         handleJobError: async (_error: unknown, job: { id: string }) => { taskStates.set(job.id, 'failed'); },
-        cleanupJob: async ({ worktreeInfo, lockKey }: { worktreeInfo?: { worktreePath: string }; lockKey: string }) => { heldLocks.delete(lockKey); if (worktreeInfo) await rm(worktreeInfo.worktreePath, { recursive: true, force: true }); }, buildCommitMessage: () => 'Implementation', toClaudeResult: noOp, buildStartingWorkCommentBody: () => 'Starting work',
+        cleanupJob: async ({ worktreeInfo, releaseLock }: { worktreeInfo?: { worktreePath: string }; releaseLock: () => Promise<boolean> }) => {
+            if (worktreeInfo) await rm(worktreeInfo.worktreePath, { recursive: true, force: true });
+            await releaseLock();
+        }, buildCommitMessage: () => 'Implementation', toClaudeResult: noOp, buildStartingWorkCommentBody: () => 'Starting work',
     },
     prPendingComments: {
         restorePendingComments: async (comments: unknown[]) => { restoredComments.push(...comments); },
@@ -308,7 +312,7 @@ const modules: Record<string, Record<string, unknown>> = {
             return key;
         },
         adoptPRProcessingLock: async () => 'adopted',
-        ensurePRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { heldLocks.delete(key); },
+        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => heldLocks.delete(key),
         startPRProcessingLockHeartbeat: () => noOp,
     },
     closedPullRequestHandoffs: { readPullRequestClosure: async () => null, releaseHeldHandoffOfClosedPullRequest: async () => ({ released: false }) },

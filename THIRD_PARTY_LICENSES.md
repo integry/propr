@@ -4,7 +4,7 @@ Third-Party Licenses
 This file lists every third-party package bundled in the Propr Docker images,
 its license, and (where required) the full license text.
 
-Generated: 2026-11-19
+Generated: 2026-12-01
 See NOTICE for a higher-level summary and end-user obligations.
 
 ---
@@ -25,7 +25,8 @@ https://tracker.debian.org/
 
 The `propr/app` and `propr/launcher` images still use Alpine Linux base images
 and install Alpine system packages including git, curl, jq, sudo, docker-cli,
-tini, python3, make, and g++. See Alpine package metadata for per-package
+tini, valkey (BSD-3-Clause; used by the Fly dashboard launch), python3, make,
+and g++. See Alpine package metadata for per-package
 licensing details:
 https://pkgs.alpinelinux.org/packages
 
@@ -346,8 +347,8 @@ below is bundled in the propr/app image under the stated license.
 "@octokit/request@10.0.8","MIT","https://github.com/octokit/request.js"
 "@octokit/types@14.1.0","MIT","https://github.com/octokit/types.ts"
 "@octokit/types@16.0.0","MIT","https://github.com/octokit/types.ts"
-"@propr/core@0.9.3","Apache-2.0",""
-"@propr/local-setup@0.9.3","Apache-2.0",""
+"@propr/core@0.9.4","Apache-2.0",""
+"@propr/local-setup@0.9.4","Apache-2.0",""
 "@redis/bloom@5.12.1","MIT","https://github.com/redis/node-redis"
 "@redis/client@5.12.1","MIT","https://github.com/redis/node-redis"
 "@redis/json@5.12.1","MIT","https://github.com/redis/node-redis"
@@ -383,7 +384,7 @@ below is bundled in the propr/app image under the stated license.
 "cookie@0.7.2","MIT","https://github.com/jshttp/cookie"
 "cors@2.8.5","MIT","https://github.com/expressjs/cors"
 "cron-parser@4.9.0","MIT","https://github.com/harrisiirak/cron-parser"
-"cross-spawn@7.0.6","MIT","https://github.com/moxystudio/node-cross-spawn"
+"cross-spawn@7.1.2","MIT","https://github.com/moxystudio/node-cross-spawn"
 "dateformat@4.6.3","MIT","https://github.com/felixge/node-dateformat"
 "debug@2.6.9","MIT","https://github.com/visionmedia/debug"
 "debug@4.3.4","MIT","https://github.com/debug-js/debug"
@@ -504,7 +505,7 @@ below is bundled in the propr/app image under the stated license.
 "pino@9.7.0","MIT","https://github.com/pinojs/pino"
 "pretty-ms@9.3.0","MIT","https://github.com/sindresorhus/pretty-ms"
 "process-warning@5.0.0","MIT","https://github.com/fastify/process-warning"
-"propr@0.9.3","UNLICENSED","https://github.com/integry/propr"
+"propr@0.9.4","UNLICENSED","https://github.com/integry/propr"
 "proxy-addr@2.0.8","MIT","https://github.com/jshttp/proxy-addr"
 "pump@3.0.2","MIT","https://github.com/mafintosh/pump"
 "qs@6.16.1","BSD-3-Clause","https://github.com/ljharb/qs"

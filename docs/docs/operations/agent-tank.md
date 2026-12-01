@@ -39,7 +39,7 @@ This matters for ProPR: the usage numbers in the sidebar come from the same `/us
 
 ## The Three Integration Modes
 
-The integration is a single setting with three states. Choose it in **Settings → LLM Usage Tracking**, with `propr tank`, or via the `AGENT_TANK_MODE` environment variable.
+The integration is a single setting with three states. Choose it in **Settings → LLM Usage Tracking**, with `propr tank`, or bootstrap it with `AGENT_TANK_MODE` on first boot.
 
 | Mode | What it does | When to use it |
 |---|---|---|
@@ -136,8 +136,8 @@ Because this is a backend setting rather than a stack container, `propr tank` ta
 
 ## Environment Variables
 
-- `AGENT_TANK_MODE` — `disabled`, `bundled`, or `external`. Only used when **no** setting has been saved yet, so headless deployments can configure the stack entirely from `.env`. A saved setting always wins.
-- `AGENT_TANK_URL` — fallback service URL when none is saved. Applies to `external` mode only.
+- `AGENT_TANK_MODE` — `disabled`, `bundled`, or `external`. Imported on startup when no Agent Tank configuration has been stored.
+- `AGENT_TANK_URL` — initial service URL imported with the mode. Applies to `external` mode only.
 - `AGENT_TANK_BUNDLED_TIMEOUT_MS` — how long a bundled refresh container may run before it is abandoned (default `120000`).
 - `AGENT_TANK_BUNDLED_CACHE_TTL_MS` — how long a bundled snapshot stays fresh before the next refresh starts a container (default `60000`).
 - `ANALYSIS_AGENT_TANK_TIMEOUT_MS` — per-request timeout for the pre/post-call usage probes (kept short so tracking never slows a task).

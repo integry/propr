@@ -20,6 +20,7 @@
  */
 
 import { buildCommandMeta, parseSlashCommand } from '@propr/core';
+import { formatGitHubActor } from '@propr/shared';
 import { parseFixCommand } from './reviewFindingSelector.js';
 import { acceptedRequestDigest } from '../shared/workEvidenceMarker.js';
 
@@ -164,7 +165,7 @@ export function collectAuthorizedFollowupRequests(
 /** Prompt text for the review's authorized follow-up section; empty when there are none. */
 export function formatAuthorizedFollowupRequests(requests: readonly AuthorizedFollowupRequest[]): string {
     return requests.map(request => {
-        const source = request.requester ? `requested by @${request.requester}` : 'submitted through ProPR by an authorized user';
+        const source = request.requester ? `requested by ${formatGitHubActor(request.requester)}` : 'submitted through ProPR by an authorized user';
         return `---\n**Follow-up request** (comment ${request.commentId}, ${request.createdAt}, ${source})\n${request.text}\n---\n`;
     }).join('');
 }

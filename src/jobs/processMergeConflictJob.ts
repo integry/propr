@@ -40,7 +40,6 @@ import { runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { checkMergeConflictAgentCapacity } from './mergeConflictCapacity.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
-const DEFAULT_MODEL_NAME = process.env.DEFAULT_CLAUDE_MODEL || getDefaultModel() || null;
 type MergeTaskPrInfo = { prTitle: string; linkedIssueNumber: number | null };
 type LivePullRequest = Contribution & {
     head: Contribution['head'] & { sha: string };
@@ -81,10 +80,11 @@ async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
         if (error instanceof NoDefaultModelConfiguredError) throw error;
         correlatedLogger.debug({ error: (error as Error).message }, 'Failed to resolve default agent model for merge task state');
     }
-    if (!DEFAULT_MODEL_NAME) {
+    const defaultModel = getDefaultModel();
+    if (!defaultModel) {
         throw new NoDefaultModelConfiguredError();
     }
-    return DEFAULT_MODEL_NAME;
+    return defaultModel;
 }
 
 

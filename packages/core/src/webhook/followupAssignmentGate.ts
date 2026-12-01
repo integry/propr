@@ -15,7 +15,7 @@
  */
 
 import type { Redis } from 'ioredis';
-import type { AttributedUser } from '@propr/shared';
+import { formatGitHubActor, type AttributedUser } from '@propr/shared';
 import { loadFollowupRequiresAssignment } from '../config/configManagerAssignment.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { syncSubjectAssignees, type TaskAssignmentClient } from '../services/taskAssignmentService.js';
@@ -72,7 +72,7 @@ export const FOLLOWUP_ASSIGNMENT_NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60;
 /** The logins ProPR itself comments as. */
 export function getSystemBotUsernames(): Set<string> {
     return new Set(
-        [getBotUsername(), process.env.GITHUB_BOT_USERNAME, 'propr-dev[bot]']
+        [getBotUsername(), 'propr-dev[bot]']
             .filter((value): value is string => typeof value === 'string' && value.length > 0)
     );
 }
@@ -200,7 +200,7 @@ export function followupAssignmentNoticeKey(pullRequest: FollowupGatePullRequest
 }
 
 export function buildFollowupAssignmentNotice(authorLogin: string): string {
-    return `@${authorLogin} ProPR only starts follow-up work on this pull request for people assigned to it, and you are not assigned, so your comment was not acted on. `
+    return `${formatGitHubActor(authorLogin)} ProPR only starts follow-up work on this pull request for people assigned to it, and you are not assigned, so your comment was not acted on. `
         + 'Ask an assignee or a maintainer to assign you, then comment again.';
 }
 

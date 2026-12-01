@@ -84,6 +84,13 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     type: 'claude',
     containerConfigPath: '/home/node/.claude',
     command: ['claude', 'auth', 'login'],
+    // Claude Code 2.1+ prints a compacted `oauth/authorize?<scopes><challenge>`
+    // sign-in link by default; ask for the full URL (client_id, redirect_uri,
+    // code_challenge and state) so the link in the session output is the one
+    // the CLI's own OAuth flow is waiting on, on every runtime.
+    environment: {
+      CLAUDE_CODE_FULL_SIGN_IN_LINK: '1',
+    },
   },
   codex: {
     type: 'codex',
@@ -114,6 +121,8 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     // credential dir instead of a disposable copy, so the login is kept.
     command: ['pi', 'auth', 'login'],
     environment: {
+      // Remote login launches the CLI directly as node.
+      PI_CODING_AGENT_DIR: '/home/node/.pi/agent',
       PROPR_PI_LOGIN: '1',
       PROPR_PI_SOURCE_DIR: '/home/node/.pi/agent',
     },
@@ -143,13 +152,13 @@ export function isValidAgentLoginProvider(provider: string): boolean {
 }
 
 /**
- * Providers named by an agent's Pi models (`pi-<provider>/<model>`), default
- * model first, without duplicates.
+ * Providers named by an agent's Pi models, default model first, without
+ * duplicates. Accepts ProPR and native Pi model references.
  */
 export function getPiLoginProviders(models: readonly string[], defaultModel?: string): string[] {
   const providers: string[] = [];
   for (const model of [defaultModel, ...models]) {
-    const match = model ? /^(?:[^:/]+:)?pi-([^/]+)\//i.exec(model.trim()) : null;
+    const match = model ? /^([^/]+)\/.+/.exec(model.trim().replace(/^(?:[^:/]+:)?pi-/i, '')) : null;
     const provider = match?.[1].toLowerCase();
     if (provider && isValidAgentLoginProvider(provider) && !providers.includes(provider)) providers.push(provider);
   }

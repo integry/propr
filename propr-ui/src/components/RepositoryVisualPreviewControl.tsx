@@ -1,4 +1,4 @@
-import { describeGitHubAttachmentCapacity, resolveGitHubAttachmentCapacity, type GitHubAttachmentPlanOverride } from '@propr/shared';
+import { describeGitHubAttachmentCapacity, resolveGitHubAttachmentCapacity, type ConnectInlinePreviewPolicy, type GitHubAttachmentPlanOverride } from '@propr/shared';
 import React, { useEffect, useState } from 'react';
 import { Image, Video } from 'lucide-react';
 import type { MonitoredRepo } from '../api/proprApi';
@@ -103,6 +103,27 @@ export const RepositoryVisualPreviewControl: React.FC<RepositoryVisualPreviewCon
               {describeGitHubAttachmentCapacity(capacity)}
             </p>
           </div>
+          {settings.types.includes('image') && (
+            <div className="max-w-sm space-y-1">
+              <label className="flex flex-wrap items-center gap-2">
+                <span>Connect Plus inline images</span>
+                <select
+                  aria-label={`Connect Plus inline images for ${repo.name}`}
+                  value={settings.connectInlinePreview ?? 'auto'}
+                  onChange={event => onUpdate(repo.id, {
+                    ...settingsWithCurrentInstructions(),
+                    connectInlinePreview: event.target.value as ConnectInlinePreviewPolicy,
+                  })}
+                  className="rounded border border-slate-200 bg-white px-2 py-1 text-slate-700 focus:border-teal-400"
+                >
+                  <option value="auto">Public repositories only (default)</option>
+                  <option value="public">Allow public image links</option>
+                  <option value="originals-only">Authenticated originals only</option>
+                </select>
+              </label>
+              <p>Anyone with a public image link can view the preview. Full-size originals require sign-in.</p>
+            </div>
+          )}
           <label className="block w-full min-w-0">
             <span className="mb-1 block">Preview instructions</span>
             <textarea

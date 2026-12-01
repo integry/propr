@@ -1,19 +1,14 @@
 import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert';
-import { closeConnection, fetchIssuesForRepo, loadPrimaryProcessingLabelsFromConfig } from '@propr/core';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
+import { db, closeConnection, fetchIssuesForRepo, loadSettingsFromConfig, loadPrimaryProcessingLabelsFromConfig } from '@propr/core';
 
 // fetchIssuesForRepo pulls open issues from the GitHub REST API by primary
 // processing label (via octokit.paginate), drops pull requests and any issue
 // carrying a `<label>-processing` / `<label>-done` exclusion label, and maps the
 // survivors to DetectedIssue records tagged `source: 'polling'`.
 //
-// These tests drive that path with a mocked octokit — no network, no DB. The
-// primary processing labels come from PRIMARY_PROCESSING_LABELS, loaded into the
-// core config module via loadPrimaryProcessingLabelsFromConfig() in `before`.
-
-process.env.PRIMARY_PROCESSING_LABELS = 'AI';
-process.env.GITHUB_USER_WHITELIST = '';
-delete process.env.CONFIG_REPO;
+// These tests drive that path with a mocked Octokit and persisted trigger settings.
 
 const CORRELATION_ID = 'test-correlation-id';
 
@@ -41,8 +36,7 @@ function makeOctokit(
 }
 
 before(async () => {
-    // Populate the core config module's primaryProcessingLabels from the env var
-    // set above; without this the label loop is empty and nothing is fetched.
+    await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
     await loadPrimaryProcessingLabelsFromConfig();
 });
 
@@ -146,8 +140,8 @@ test('fetchIssuesForRepo keeps unowned polling issues when no whitelist is confi
 });
 
 test('fetchIssuesForRepo drops issues with unresolved label appliers when a whitelist is configured', async () => {
-    const previousWhitelist = process.env.GITHUB_USER_WHITELIST;
-    process.env.GITHUB_USER_WHITELIST = 'allowed-user';
+    await setPersistedConfig(db, 'settings', { github_user_whitelist: ['allowed-user'] });
+    await loadSettingsFromConfig();
     try {
         const mockIssue: MockIssue = {
             id: 125,
@@ -165,11 +159,8 @@ test('fetchIssuesForRepo drops issues with unresolved label appliers when a whit
 
         assert.deepStrictEqual(issues, []);
     } finally {
-        if (previousWhitelist === undefined) {
-            delete process.env.GITHUB_USER_WHITELIST;
-        } else {
-            process.env.GITHUB_USER_WHITELIST = previousWhitelist;
-        }
+        await setPersistedConfig(db, 'settings', { github_user_whitelist: [] });
+        await loadSettingsFromConfig();
     }
 });
 

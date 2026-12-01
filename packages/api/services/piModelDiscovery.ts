@@ -1,11 +1,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { Agent, AgentConfig } from '@propr/core';
+import type { Agent, AgentConfig, PiDiscoveryEnvKeys } from '@propr/core';
 import {
   AgentConfigPathUnavailableError,
   buildPiDiscoveredModelInfo,
   effectiveAgentBaseImage,
+  getPiDiscoveryProviderEnvKeys,
   getModelName,
   getModelShortName,
   redactSecrets,
@@ -42,6 +43,8 @@ export interface PiModelDiscoveryResult {
   models: PiDiscoveredModelEntry[];
   /** Providers the agent's credentials cover (at least one model listed). */
   providers: string[];
+  /** Saved environment key names that listed providers depend on. */
+  providerEnvKeys: Record<string, PiDiscoveryEnvKeys>;
   /** ProPR's Pi catalog, and the agent's other configured Pi models, with whether their provider is credentialed. */
   catalog: PiCatalogModelCredentialState[];
   discoveredAt: string;
@@ -62,6 +65,8 @@ type Discoverer = Pick<Agent, 'discoverModels'>;
 export interface PiModelDiscoveryDependencies {
   loadAgents: () => Promise<AgentConfig[]>;
   createAgent: (config: AgentConfig) => Discoverer;
+  /** The selected runtime, including the worker's default when the agent has none. */
+  resolveRuntime?: (config: AgentConfig) => Promise<string>;
   /** The image the discovery runs on; an error means it cannot run yet. */
   resolveImage?: (config: AgentConfig) => Promise<{ image?: string; error?: string }>;
   /** A fingerprint of the agent's credential state; a change invalidates the cache. */
@@ -124,14 +129,15 @@ interface PiDiscoveryRun {
   discoveredAt: number;
 }
 
-function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): PiModelDiscoveryResult {
+async function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): Promise<PiModelDiscoveryResult> {
   const models = run.discovered.map(model => toEntry(model, config.alias));
-  const providers = new Set(models.map(model => model.provider));
+  const providers = [...new Set(models.map(model => model.provider))].sort();
   return {
     agentId: config.id,
     models,
-    providers: [...providers].sort(),
-    catalog: catalogStates(config, providers),
+    providers,
+    providerEnvKeys: await getPiDiscoveryProviderEnvKeys(config, providers),
+    catalog: catalogStates(config, new Set(providers)),
     discoveredAt: new Date(run.discoveredAt).toISOString(),
     expiresAt: new Date(run.discoveredAt + ttlMs).toISOString(),
     cached,
@@ -182,8 +188,9 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     if (!saved) return undefined;
     if (saved.type !== 'pi') throw new PiModelDiscoveryError('Model discovery is available for Pi agents only.', 400);
     // Match the image runs resolve: the bundle tag is shared by every agent.
-    const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents) };
-    const key = `${config.id}:${config.dockerImage}:${credentialState(config)}`;
+    const runtime = dependencies.resolveRuntime ? await dependencies.resolveRuntime(saved) : saved.runtime;
+    const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents), runtime };
+    const key = `${config.id}:${config.dockerImage}:${config.runtime ?? ''}:${config.cliVersionResolved ?? config.cliVersion ?? ''}:${credentialState(config)}`;
     const cached = cache.get(agentId);
     if (!options.refresh && cached && cached.key === key && cached.run.discoveredAt + ttlMs > now()) return toResult(config, cached.run, ttlMs, true);
     if (cached && cached.key !== key) cache.delete(agentId);
