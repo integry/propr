@@ -131,9 +131,12 @@ const mockGetCheckRunsStatusForRepo = mock.fn(async (_owner: string, _repo: stri
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
 
 const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
+const { checkCommentIgnore } = await import('../packages/core/src/utils/commentFilters.js');
 await mock.module('@propr/core', {
     namedExports: {
         skipAgentIntake,
+        checkCommentIgnore,
+        loadFollowupIgnoreKeywords: async () => [],
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
         reevaluatePRAutoMerge: async () => undefined,
