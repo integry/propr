@@ -1,3 +1,4 @@
+import GitHubBudgetStatus from './GitHubBudgetStatus';
 import { formatRelativeTime } from '../utils/dateFormat';
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -364,6 +365,7 @@ export const SystemHealth: React.FC<{ systemHealth: HeaderStats['systemHealth'] 
             {renderStatusRow('Workers', systemHealth.workers)}
             {renderStatusRow('Redis', systemHealth.redis)}
             {renderStatusRow('GitHub', systemHealth.githubAuth)}
+            <GitHubBudgetStatus budgets={systemHealth.githubRateBudgets} sharedInstances={systemHealth.githubSharedInstances} />
             {renderIntakeMethodRow('GitHub Intake', systemHealth.githubEventIntake, systemHealth.githubEventIntakeStatus)}
             {renderStatusRow('Intake Status', systemHealth.githubEventIntakeStatus)}
             {renderStatusRow('Indexing', systemHealth.indexing)}

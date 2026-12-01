@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -566,6 +567,7 @@ export async function removeLeftoverUltrafixLabel(
         logger.info({ repository, prNumber }, 'Removed the leftover ultrafix label from a closed pull request');
         return true;
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         // Already gone: someone removed it meanwhile.
         if ((error as { status?: number }).status === 404) return false;
         logger.warn({ repository, prNumber, error: (error as Error).message }, 'Could not remove the leftover ultrafix label from a closed pull request');

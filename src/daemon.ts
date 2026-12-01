@@ -28,6 +28,10 @@ import {
     AgentRegistry,
     sweepConflictedPullRequests,
     getMergeConflictSweepIntervalMs,
+    enableConfigReadCache,
+    invalidateConfigReadCache,
+    setGitHubRateBudgetStorage,
+    WRITE_GITHUB_RATE_WINDOW,
     runMigrations
 } from '@propr/core';
 import type { CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
@@ -256,6 +260,11 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         retryStrategy: (times: number) => Math.min(times * 50, 2000)
     });
+    enableConfigReadCache();
+    setGitHubRateBudgetStorage(
+        key => heartbeatRedis.get(key),
+        (key, value) => heartbeatRedis.eval(WRITE_GITHUB_RATE_WINDOW, 1, key, value),
+    );
 
     const sendHeartbeat = async (): Promise<void> => {
         try {
@@ -357,7 +366,10 @@ async function startDaemon(options: DaemonOptions = {}): Promise<void> {
     let configReloadQueue = Promise.resolve();
     const enqueueConfigReload = (): Promise<void> => {
         configReloadQueue = configReloadQueue
-            .then(reloadConfigs)
+            .then(() => {
+                invalidateConfigReadCache();
+                return reloadConfigs();
+            })
             // The relay's delivery interest mirrors the monitored repositories;
             // an unchanged declaration is not re-sent.
             .then(() => routingService?.refreshDeliveryInterest())

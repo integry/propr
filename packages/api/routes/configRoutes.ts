@@ -1,3 +1,4 @@
+import { invalidateConfigReadCache } from '@propr/core';
 import { getIntegerSettingOrDefault } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings } from '@propr/shared';
 import { assertConfigRevision, effectiveGithubUserWhitelist } from './configRevision.js';
@@ -82,6 +83,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   const configStore = resolveConfigStore(deps.configStore);
   const database = deps.database ?? configManager.db;
   const publishConfigUpdate = async (subtype: string): Promise<void> => {
+    invalidateConfigReadCache();
     try {
       await redisClient.publish(CONFIG_EVENT_CHANNEL, JSON.stringify({ type: 'config_update', subtype, timestamp: Date.now() }));
     } catch (error) {

@@ -1,3 +1,4 @@
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import logger from '../../utils/logger.js';
 import type {
     PullRequestListCursor,
@@ -58,7 +59,7 @@ function runBackfill(runner: PullRequestStatusReconcileRunner, attempt: number, 
         })
         .then(result => {
             if (!runner.enabled() || started !== generation) return;
-            if (result && result.remaining.length > 0) armBackfill(runner, 0, result.remaining, result.resumeAfterMs);
+            if (result && result.remaining.length > 0) armBackfill(runner, 0, result.remaining, Math.max(result.resumeAfterMs, (result.deferredUntil ?? 0) - Date.now()));
             const failed = result ? result.failed : work;
             const delay = runner.retryDelaysMs()[attempt];
             if ((failed && failed.length === 0) || delay === undefined) return;
@@ -120,6 +121,7 @@ function runBaseListing(runner: PullRequestStatusReconcileRunner, push: BasePush
     const { repository, branch } = push;
     void runner.refreshForBasePush({ repository, branch, sha: listing.sha, from: listing.from })
         .then(result => nextBaseBatch(listing, result), error => {
+            if (error instanceof GitHubRateLimitError) return Math.max(1000, error.retryAt - Date.now());
             // A failed listing settles nothing; retry the batch on the bounded schedule.
             const delay = runner.retryDelaysMs()[listing.attempts];
             logger.warn({ repository, branch, error: (error as Error).message, retrying: delay !== undefined },

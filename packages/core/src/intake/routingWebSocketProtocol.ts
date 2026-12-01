@@ -454,6 +454,7 @@ export interface RoutingFrame {
     plan?: string;
     hasPlusAccess?: boolean;
     activeSeats?: number;
+    activeInstances?: number;
     allowedSeats?: number;
     seatsRemaining?: number;
     billingCycleResetAt?: string;

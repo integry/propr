@@ -20,11 +20,19 @@ export interface SystemAgentStatus {
   status: string;
 }
 
+export interface GitHubRateBudget {
+  resource: 'core' | 'graphql';
+  remaining: number;
+  limit: number;
+  resetAt: number;
+}
+
 export interface SystemStatus {
   daemon: string;
   workers: { id: number; status: string }[];
   redis: string;
   githubAuth: string;
+  githubRateBudgets?: GitHubRateBudget[];
   claudeAuth: string;
   indexing: string;
   // Human-readable name of the configured GitHub event intake path
@@ -44,6 +52,7 @@ export interface ConnectAccountStatus {
   plan: 'community' | 'plus';
   hasPlusAccess: boolean;
   activeSeats: number;
+  activeInstances?: number;
   allowedSeats: number;
   seatsRemaining: number;
   billingCycleResetAt: string;
@@ -64,6 +73,7 @@ export interface StatusResponse {
   workerCount?: number;
   redis: string;
   githubAuth: string;
+  githubRateBudgets?: GitHubRateBudget[];
   claudeAuth: string;
   indexing?: string;
   // Raw intake mode/status from the backend. Optional so responses from older

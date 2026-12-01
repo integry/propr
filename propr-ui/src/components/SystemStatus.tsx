@@ -1,6 +1,7 @@
+import GitHubBudgetStatus from './GitHubBudgetStatus';
 import React from 'react';
 import { getSystemStatus } from '../api/proprApi';
-import type { SystemAgentStatus } from '../api/proprTypes';
+import type { SystemAgentStatus, SystemStatus as SystemStatusResponse } from '../api/proprTypes';
 import { useLiveResource } from '../hooks/useLiveResource';
 import { formatAgentLabel } from '../utils/agentStatus';
 import { ProviderLogo } from './ui/ProviderLogo';
@@ -11,7 +12,7 @@ interface Worker {
   status: string;
 }
 
-interface SystemStatusData {
+interface SystemStatusData extends Pick<SystemStatusResponse, 'githubRateBudgets' | 'connectAccount'> {
   daemon: string;
   workers: Worker[];
   redis: string;
@@ -146,6 +147,7 @@ const SystemStatus: React.FC = () => {
         </div>
         {renderStatusRow('Redis', status?.redis)}
         {renderStatusRow('GitHub Auth', status?.githubAuth)}
+        <GitHubBudgetStatus budgets={status?.githubRateBudgets} sharedInstances={status?.connectAccount?.activeInstances} />
         {renderStatusRow('Indexing', status?.indexing, !hasAgents)}
         {(status?.warnings?.length || 0) > 0 && (
           <div className="flex flex-col gap-1 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">

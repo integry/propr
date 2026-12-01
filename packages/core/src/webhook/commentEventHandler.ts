@@ -6,6 +6,7 @@ import { handleError } from '../utils/errorHandler.js';
 import { getIssueQueue, COMMENT_BATCH_DELAY_MS, type CommentJobData, type UnprocessedComment } from '../queue/taskQueue.js';
 import { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from '../utils/commentFilters.js';
 import { loadFollowupIgnoreKeywords, hasValidTriggerLabel } from '../config/configManager.js';
+import { withGitHubCaller } from '../auth/githubRateLimit.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getPendingPrCommentsKey } from '../utils/constants.js';
 import { withRetry } from '../utils/retryHandler.js';
@@ -24,7 +25,7 @@ import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { isCiFailureFollowupComment, stripCiFailureFollowupMarker } from './ciFailureFollowup.js';
-import { commentAuthorMayFollowUp, getSystemBotUsernames, refuseGatedComment, rememberRefusedComment, wasRefused } from './followupAssignmentGate.js';
+import { commentAuthorMayFollowUp, getSystemBotUsernames, isSystemBotLogin, refuseGatedComment, rememberRefusedComment, wasRefused } from './followupAssignmentGate.js';
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
 
 export interface UltrafixDeps {
@@ -205,10 +206,12 @@ export async function handleCommentEdited(payload: IssueCommentEvent | PullReque
         commentId = prPayload.comment.id;
     } else { correlatedLogger.warn({ eventType }, 'Unknown event type for comment edit'); return; }
 
-    // ProPR adds later failing checks of the same head to its CI-failure
-    // comment; the follow-up already requested for that commit keeps running.
-    if (getSystemBotUsernames().has(payload.comment.user?.login ?? '') && isCiFailureFollowupComment(payload.comment.body)) {
-        correlatedLogger.info({ pullRequestNumber: prNumber, commentId }, 'ProPR listed another failed check on its CI-failure comment; no new follow-up');
+    const author = payload.comment.user?.login ?? '';
+    const sender = payload.sender?.login ?? '';
+    const app = 'performed_via_github_app' in payload.comment ? payload.comment.performed_via_github_app : null;
+    const ownApp = app && (String(app.id) === process.env.GH_APP_ID || isSystemBotLogin(`${app.slug}[bot]`));
+    if (ownApp || isSystemBotLogin(author) || isSystemBotLogin(sender)) {
+        correlatedLogger.debug({ pullRequestNumber: prNumber, commentId }, 'Ignoring ProPR comment edit');
         return;
     }
 
@@ -230,7 +233,7 @@ export async function handleCommentEdited(payload: IssueCommentEvent | PullReque
 
     await redisClient.del(`pr-comment-processed:${owner}:${repo}:${prNumber}:${commentId}`);
     correlatedLogger.info({ pullRequestNumber: prNumber, repository: repoFullName, commentId }, 'Reprocessing edited comment');
-    if (processCommentEventFn) await processCommentEventFn(payload, eventType, correlationId, config);
+    if (processCommentEventFn) await withGitHubCaller('edited_comment', () => processCommentEventFn(payload, eventType, correlationId, config));
 }
 
 interface SlashCommandComment { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }

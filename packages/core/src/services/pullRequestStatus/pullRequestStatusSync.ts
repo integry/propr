@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 import { hasStatusSlot, PR_BODY_MAX_LENGTH, readStatusSlot } from '@propr/shared';
+import { GitHubRateLimitError, withGitHubCaller } from '../../auth/githubRateLimit.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { loadMonitoredRepos } from '../../config/configManager.js';
 import { loadUltrafixRatingGoal } from '../../config/configManagerUltrafix.js';
@@ -176,7 +177,7 @@ async function desiredStatus(
 ): Promise<DesiredStatus> {
     const { repository, prNumber, pull } = target;
     if (pull.state !== 'open' || pull.merged) {
-        await removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull);
+        await withGitHubCaller('label_sync', () => removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull), true);
         // Ownership decides only whether a slot left in the title is removed; a title without one is never read for it.
         const isPropr = hasStatusSlot(pull.title) && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
         return { status: null, checksReadFailed: false, isProprPullRequest: isPropr, epic: null, checksAwaitedForMs: null };
@@ -328,7 +329,7 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
 export async function syncPullRequestStatus(
     repository: string, prNumber: number, overrides: Partial<PullRequestStatusSyncDeps> = {},
 ): Promise<PullRequestStatusSyncResult> {
-    return (await syncPullRequestStatusOnce(repository, prNumber, overrides)).result;
+    return (await withGitHubCaller('pr_status_block', () => syncPullRequestStatusOnce(repository, prNumber, overrides), true)).result;
 }
 
 // --- Scheduling from transitions ---
@@ -346,6 +347,7 @@ interface ScheduledSync {
     timer: NodeJS.Timeout | null;
     /** When the pending timer fires; a request moves it earlier, never later. */
     dueAt: number;
+    deferredUntil?: number;
     running: boolean;
     rerun: boolean;
     /** Refreshes already run for this entry while GitHub had not settled the pull request. */
@@ -383,10 +385,11 @@ function runScheduled(target: ScheduleTarget): void {
     if (!entry) return;
     entry.timer = null;
     entry.running = true;
+    entry.deferredUntil = undefined;
     const awaitedBaseSha = entry.awaitedBaseSha;
     let unsettled = false;
     let titleSettleInMs: number | null = null;
-    void syncPullRequestStatusOnce(repository, prNumber, {})
+    void withGitHubCaller('pr_status_block', () => syncPullRequestStatusOnce(repository, prNumber, {}), true)
         .then(outcome => {
             titleSettleInMs = outcome.titleSettleInMs;
             // A read from before GitHub compared the pull request with the pushed
@@ -403,6 +406,10 @@ function runScheduled(target: ScheduleTarget): void {
             if (!(outcome.checksReadFailed && entry.awaitsChecks)) entry.awaitsChecks = outcome.checksAwaitedForMs !== null;
         })
         .catch(error => {
+            if (error instanceof GitHubRateLimitError) {
+                entry.deferredUntil = error.retryAt;
+                return;
+            }
             // Another writer took the body lock mid-update, or the pull request
             // kept changing while it was read: re-read and write again.
             if (error instanceof PullRequestBodyLockLostError || error instanceof PullRequestChangedDuringStatusSyncError) entry.rerun = true;
@@ -418,6 +425,10 @@ function finishScheduled(
     entry: ScheduledSync, target: ScheduleTarget, run: { unsettled: boolean; awaitedBaseSha: string | null; titleSettleInMs: number | null },
 ): void {
     entry.running = false;
+    if (runtimeEnabled && entry.deferredUntil) {
+        arm(entry, target, Math.max(DEFAULT_DEBOUNCE_MS, entry.deferredUntil - Date.now()));
+        return;
+    }
     if (!run.unsettled) {
         entry.refreshes = 0;
         entry.reconcile = false;
@@ -468,7 +479,7 @@ function schedulePullRequestStatusSync(repository: string, number: number, optio
         if (!options.reconcile) entry.rerun = true;
         return;
     }
-    const delayMs = DEFAULT_DEBOUNCE_MS + (options.delayMs ?? 0);
+    const delayMs = Math.max(DEFAULT_DEBOUNCE_MS + (options.delayMs ?? 0), (entry.deferredUntil ?? 0) - Date.now());
     if (!entry.timer || Date.now() + delayMs < entry.dueAt) arm(entry, target, delayMs);
 }
 
@@ -486,14 +497,14 @@ async function reconcileDeps(overrides: Partial<PullRequestStatusSyncDeps>): Pro
 export async function refreshPullRequestStatusForBasePush(
     push: { repository: string; branch: string; sha: string; from?: PullRequestListCursor | null }, overrides: Partial<PullRequestStatusSyncDeps> = {},
 ): Promise<PullRequestStatusBasePushResult> {
-    return await schedulePullRequestStatusForBasePush(await reconcileDeps(overrides), push);
+    return await withGitHubCaller('pr_status_block', async () => schedulePullRequestStatusForBasePush(await reconcileDeps(overrides), push), true);
 }
 
 /** Schedules the status update of open ProPR pull requests in the monitored repositories: one batch of `work` (all of them when absent). */
 export async function backfillPullRequestStatus(
     overrides: Partial<PullRequestStatusSyncDeps> = {}, work?: PullRequestStatusBackfillWork[],
 ): Promise<PullRequestStatusBackfillResult> {
-    return await schedulePullRequestStatusBackfill(await reconcileDeps(overrides), work);
+    return await withGitHubCaller('pr_status_block', async () => schedulePullRequestStatusBackfill(await reconcileDeps(overrides), work), true);
 }
 
 /** Runs the enumerations above batch by batch, with this process's maintenance state and retry schedule. */
@@ -530,7 +541,7 @@ function schedulePullRequestStatusSyncForCommit(repository: string, sha: string)
     if (commitLookups.has(key)) return;
     const timer = setTimeout(() => {
         commitLookups.delete(key);
-        void resolvePullRequestsForCommitStatus(repository, sha)
+        void withGitHubCaller('pr_status_block', () => resolvePullRequestsForCommitStatus(repository, sha), true)
             .then(prNumbers => { for (const prNumber of prNumbers) schedulePullRequestStatusSync(repository, prNumber); })
             .catch(error => logger.warn({ repository, sha, error: (error as Error).message },
                 'Failed to find the pull requests of a commit status change; the next transition updates their status'));

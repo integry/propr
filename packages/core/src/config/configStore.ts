@@ -4,12 +4,34 @@ import type { Knex } from 'knex';
 
 type ConfigDbClient = Knex | Knex.Transaction;
 
-/**
- * Helper to get a config value from DB with a fallback.
- * Exported for reuse by sibling config modules.
- */
+const CONFIG_CACHE_TTL_MS = 30_000;
+const MISSING_CONFIG = Symbol('missing config');
+const cachedConfigs = new Map<string, { expiresAt: number; read: Promise<unknown> }>();
+let cacheEnabled = false;
+
+export function enableConfigReadCache(): void {
+    cacheEnabled = true;
+}
+
+export function invalidateConfigReadCache(): void {
+    cachedConfigs.clear();
+}
+
 export async function getConfig<T>(key: string, defaultValue: T): Promise<T> {
-    return getConfigWithClient(key, defaultValue, db);
+    if (!cacheEnabled || key === 'summarization_runtime_state' || key === 'agent_runtime_packages') return getConfigWithClient(key, defaultValue, db);
+    let entry = cachedConfigs.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) {
+        const read = getConfigWithClient<unknown>(key, MISSING_CONFIG, db, true);
+        entry = { expiresAt: Date.now() + CONFIG_CACHE_TTL_MS, read };
+        cachedConfigs.set(key, entry);
+    }
+    try {
+        const value = await entry.read;
+        return value === MISSING_CONFIG ? defaultValue : structuredClone(value) as T;
+    } catch {
+        if (cachedConfigs.get(key) === entry) cachedConfigs.delete(key);
+        return defaultValue;
+    }
 }
 
 /** Launch security policy must not fall back after a failed read or parse. */
@@ -59,6 +81,7 @@ export async function saveConfig<T>(key: string, value: T, client: ConfigDbClien
                 value: jsonValue,
                 updated_at: client.fn.now()
             });
+        if (client === db) cachedConfigs.delete(key);
         return true;
     } catch (error) {
         const err = error as Error;

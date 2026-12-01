@@ -1,3 +1,4 @@
+import { withGitHubCaller } from '../auth/githubRateLimit.js';
 /* eslint-disable max-lines */
 import { Redis, RedisOptions } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -183,11 +184,11 @@ export async function getCurrentPRHead(owner: string, repoName: string, prNumber
     try {
         const octokit = await getAuthenticatedOctokit();
 
-        const prResponse = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        const prResponse = await withGitHubCaller('pr_head', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner,
             repo: repoName,
             pull_number: prNumber
-        });
+        }));
 
         return prResponse.data.head.sha;
     } catch (error) {
@@ -823,11 +824,11 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
     try {
         const octokit = await getAuthenticatedOctokit();
 
-        const prResponse = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        const prResponse = await withGitHubCaller('pr_info', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner,
             repo: repoName,
             pull_number: prNumber
-        });
+        }));
 
         const labels = prResponse.data.labels as Array<{ name: string }>;
         const hasLabel = labels.some(label => label.name === 'auto-merge');
@@ -1087,16 +1088,18 @@ async function requestOpenPRsForCommit(
     repoName: string,
     commitSha: string
 ): Promise<Array<{ number: number }>> {
-    const octokit = await getAuthenticatedOctokit();
-    const { data: pulls } = await octokit.request(
-        'GET /repos/{owner}/{repo}/commits/{commit_sha}/pulls',
-        { owner, repo: repoName, commit_sha: commitSha, headers: { accept: 'application/vnd.github.groot-preview+json' } }
-    );
-    const openPRs = pulls
-        .filter((pr: { state: string }) => pr.state === 'open')
-        .map((pr: { number: number }) => ({ number: pr.number }));
-    if (openPRs.length > 0) return openPRs;
-    return requestOpenPRsWithHead(octokit, owner, repoName, commitSha);
+    return withGitHubCaller('commit_pr_lookup', async () => {
+        const octokit = await getAuthenticatedOctokit();
+        const { data: pulls } = await octokit.request(
+            'GET /repos/{owner}/{repo}/commits/{commit_sha}/pulls',
+            { owner, repo: repoName, commit_sha: commitSha, headers: { accept: 'application/vnd.github.groot-preview+json' } }
+        );
+        const openPRs = pulls
+            .filter((pr: { state: string }) => pr.state === 'open')
+            .map((pr: { number: number }) => ({ number: pr.number }));
+        if (openPRs.length > 0) return openPRs;
+        return requestOpenPRsWithHead(octokit, owner, repoName, commitSha);
+    });
 }
 
 /**

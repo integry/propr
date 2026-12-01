@@ -17,6 +17,8 @@ import {
   getIndexingQueue as loadIndexingQueue,
   loadAgents as loadAgentConfigs,
   loadSyntheticAgents as loadSyntheticAgentConfigs,
+  readGitHubRateBudgets,
+  type GitHubRateBudget,
   loadSummarizationRuntimeState
 } from '@propr/core';
 import type { Agent, AgentConfig, AgentRegistryOperationalStatus } from '@propr/core';
@@ -94,6 +96,7 @@ interface RuntimeStatusSnapshot {
   worker: 'running' | 'stopped' | 'unknown';
   workerCount?: number;
   routing?: RoutingState;
+  githubRateBudgets?: GitHubRateBudget[];
 }
 
 interface BoundedFreshValue<T> {
@@ -467,18 +470,22 @@ async function getRoutingState(redisClient: RedisClientType): Promise<RoutingSta
 }
 
 async function getRuntimeStatusSnapshot(redisClient: RedisClientType): Promise<RuntimeStatusSnapshot> {
-  const [pingResult, daemonResult, workerResult, routingResult] = await Promise.allSettled([
+  const [pingResult, daemonResult, workerResult, routingResult, budgetResult] = await Promise.allSettled([
     redisClient.ping(),
     redisClient.get('system:status:daemon'),
     redisClient.sCard('system:status:workers'),
     getRoutingState(redisClient),
+    readGitHubRateBudgets(key => redisClient.get(key)),
   ]);
   const routing = routingResult.status === 'fulfilled' ? routingResult.value : undefined;
-  const routingField = routing ? { routing } : {};
+  const diagnostics = {
+    ...(routing ? { routing } : {}),
+    ...(budgetResult.status === 'fulfilled' && budgetResult.value.length ? { githubRateBudgets: budgetResult.value } : {}),
+  };
   if (pingResult.status === 'rejected'
     || daemonResult.status === 'rejected'
     || workerResult.status === 'rejected') {
-    return { redis: 'disconnected', daemon: 'unknown', worker: 'unknown', ...routingField };
+    return { redis: 'disconnected', daemon: 'unknown', worker: 'unknown', ...diagnostics };
   }
   const daemonHeartbeat = daemonResult.value;
   const activeWorkers = workerResult.value;
@@ -487,7 +494,7 @@ async function getRuntimeStatusSnapshot(redisClient: RedisClientType): Promise<R
     daemon: daemonHeartbeat && Date.now() - parseInt(daemonHeartbeat) < 120000 ? 'running' : 'stopped',
     worker: activeWorkers > 0 ? 'running' : 'stopped',
     workerCount: activeWorkers,
-    ...routingField,
+    ...diagnostics,
   };
 }
 

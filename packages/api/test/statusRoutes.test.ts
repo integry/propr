@@ -1046,6 +1046,24 @@ test('/api/status includes routing state published by the daemon', async () => {
   assert.deepEqual(body.routing, routingState);
 });
 
+test('/api/status shows the installation budget until its reset', async () => {
+  const budget = { resource: 'core', remaining: 420, limit: 5000, resetAt: Date.now() + 60_000 };
+  const redisClient = {
+    ...createRedisClient(),
+    get: async (key: string) => {
+      if (key === 'system:github-rate-budget:42:core') return JSON.stringify({ budget });
+      if (key === 'system:github-rate-budget:42:graphql') {
+        return JSON.stringify({ budget: { ...budget, resource: 'graphql', resetAt: Date.now() - 1 } });
+      }
+      return createRedisClient().get(key);
+    },
+  };
+  const body = await readStatus({ redisClient: redisClient as never }, () => {
+    process.env.GH_INSTALLATION_ID = '42';
+  });
+  assert.deepEqual(body.githubRateBudgets, [budget]);
+});
+
 test('/api/status exposes only validated UI-safe Connect account fields', async () => {
   const connectAccount = {
     installationId: 42,
@@ -1053,6 +1071,7 @@ test('/api/status exposes only validated UI-safe Connect account fields', async 
     plan: 'community',
     hasPlusAccess: false,
     activeSeats: 3,
+    activeInstances: 2,
     allowedSeats: 3,
     seatsRemaining: 0,
     billingCycleResetAt: '2026-09-01T00:00:00.000Z',
@@ -1081,6 +1100,7 @@ test('/api/status exposes only validated UI-safe Connect account fields', async 
     plan: 'community',
     hasPlusAccess: false,
     activeSeats: 3,
+    activeInstances: 2,
     allowedSeats: 3,
     seatsRemaining: 0,
     billingCycleResetAt: '2026-09-01T00:00:00.000Z',
