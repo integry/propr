@@ -443,6 +443,14 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
 });
 
 
+test('Pi model selection stays empty until setup is complete', () => {
+    const agent = createAgent({ type: 'pi', supportedModels: [], defaultModel: undefined });
+    migrateAgentConfig(agent);
+    assert.deepEqual(agent.supportedModels, []);
+    assert.equal(agent.defaultModel, undefined);
+    assert.equal(migrateAgentConfig(agent), false);
+});
+
 test('Antigravity migration preserves colliding custom labels and default effort', () => {
     const low = 'antigravity-gemini-3.8-flash-low';
     const high = 'antigravity-gemini-3.8-flash-high';

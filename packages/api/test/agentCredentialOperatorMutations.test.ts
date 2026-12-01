@@ -34,9 +34,34 @@ afterEach(() => {
   }
 });
 
-function agent(type: 'claude' | 'codex' | 'opencode', id = `${type}-1`): AgentConfig {
+function agent(type: 'claude' | 'codex' | 'opencode' | 'pi', id = `${type}-1`): AgentConfig {
   return { id, type, alias: type, enabled: true, dockerImage: 'propr/agent:test', configPath: getManagedAgentConfigPath(id, type), supportedModels: ['model'] };
 }
+
+test('Pi credential status names logged-in providers before models are configured', () => {
+  const pi = { ...agent('pi'), supportedModels: [], envVars: { GEMINI_API_KEY: 'test-key', FIREWORKS_API_KEY: 'test-fireworks' } };
+  const { config } = resolveAgentCredentialStores(pi);
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'auth.json'), JSON.stringify({
+    'openai-codex': { type: 'oauth', access: 'test-access-token' },
+    anthropic: { type: 'api_key', key: '' },
+  }), { mode: 0o600 });
+
+  const status = readAgentCredentialStatus(pi);
+  assert.deepEqual({ ...status, piProviders: status.piProviders?.sort() }, {
+    agentId: pi.id, credentials: [], loginPresent: true, piProviders: ['fireworks', 'google', 'openai-codex'],
+  });
+});
+
+test('Pi credential status reports all configured key providers even when auth.json is damaged', () => {
+  const pi = { ...agent('pi'), supportedModels: [], envVars: { GEMINI_API_KEY: 'test-gemini', MISTRAL_API_KEY: 'test-mistral' } };
+  const { config } = resolveAgentCredentialStores(pi);
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'auth.json'), '{', { mode: 0o600 });
+
+  const status = readAgentCredentialStatus(pi);
+  assert.deepEqual(status, { agentId: pi.id, credentials: [], loginPresent: true, piProviders: ['google', 'mistral'] });
+});
 
 /** A run of the agent staged now, as the Docker, Sprites and Fly runtimes stage it, and its later write-back. */
 function stageRun(config: AgentConfig, store: 'config' | 'data' = 'config') {
