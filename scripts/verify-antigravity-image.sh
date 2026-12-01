@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify that the pinned Antigravity image exposes and actually selects Gemini
-# 3.8 Flash at every supported effort tier. Requires authenticated host state.
+# 4 Hydrogen at every supported effort tier. Requires authenticated host state.
 
 set -euo pipefail
 
@@ -55,9 +55,9 @@ echo "✓ Antigravity CLI version $actual_version"
 
 models_output="$(run_agy models)"
 models=(
-  "gemini-3.8-flash-high|Gemini 3.8 Flash (High)"
-  "gemini-3.8-flash-medium|Gemini 3.8 Flash (Medium)"
-  "gemini-3.8-flash-low|Gemini 3.8 Flash (Low)"
+  "gemini-4-hydrogen-high|Gemini 4 Hydrogen (High)"
+  "gemini-4-hydrogen-medium|Gemini 4 Hydrogen (Medium)"
+  "gemini-4-hydrogen-low|Gemini 4 Hydrogen (Low)"
 )
 for model in "${models[@]}"; do
   model_id="${model%%|*}"
@@ -68,7 +68,7 @@ for model in "${models[@]}"; do
     exit 1
   fi
 done
-echo "✓ Antigravity CLI advertises all Gemini 3.8 Flash tiers"
+echo "✓ Antigravity CLI advertises all Gemini 4 Hydrogen tiers"
 
 for model in "${models[@]}"; do
   model_id="${model%%|*}"
