@@ -138,7 +138,7 @@ test('goal publication renders GitHub inline media with an independent managed o
   });
 
   const body = String(requests.at(-1)?.options.body);
-  assert.deepEqual(order, ['managed', 'github']);
+  assert.deepEqual(order, ['github', 'managed']);
   assert.match(body, /github\.com\/user-attachments\/assets\/goal-inline-1/);
   assert.match(body, /connect\.example\.test\/previews\/managed-original-1/);
   assert.match(body, /\[Full-size original\]\([^)]+\)$/m);

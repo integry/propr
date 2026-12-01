@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import type { PreviewArtifactV1 } from '@propr/shared';
+import { PREVIEW_STORAGE_V1_DEFAULTS, type PreviewArtifactV1 } from '@propr/shared';
+import { ManagedPreviewStorageClientV1 } from '../packages/core/src/services/previewStorage/v1.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
 
@@ -97,6 +99,112 @@ test('publishes a private-safe hybrid image from GitHub and authenticated finali
   assert.doesNotMatch(publishedBody, /objects\.example|X-Amz-|[?&]token=/);
   assert.equal(publishedBody.includes(fixturePath), false);
 });
+
+const connectArtifact: PreviewArtifactV1 = {
+  version: 1, artifactId: 'original-1', state: 'ready', taskId: 'task-3945', repository: 'integry/propr',
+  pullRequestNumber: 42, displayFilename: 'desktop.png', sizeBytes: 7, contentType: 'image/png',
+  sha256: createHash('sha256').update('preview').digest('hex'), viewerUrl: 'https://connect.example.test/previews/original-1',
+  retentionExpiresAt: '2099-01-01T00:00:00Z',
+};
+const connectInlineUrl = `https://connect.example.test/previews/inline/original-1.${'a'.repeat(64)}`;
+
+for (const scenario of [
+  { title: 'GitHub wins when the attachment uploads', visibility: 'public', attachment: 'success', inline: false },
+  { title: 'Connect serves a public repository without a GitHub token', visibility: 'public', attachment: 'missing', inline: true },
+  { title: 'Connect serves a public repository after a GitHub upload fails', visibility: 'public', attachment: 'failure', inline: true },
+  { title: 'private repository defaults to the authenticated original', visibility: 'private', attachment: 'missing', inline: false },
+  { title: 'internal repository defaults to the authenticated original', visibility: 'internal', attachment: 'missing', inline: false },
+  { title: 'unknown visibility defaults to the authenticated original', visibility: undefined, attachment: 'missing', inline: false },
+  { title: 'private repository can opt in to public links', visibility: 'private', policy: 'public', attachment: 'missing', inline: true },
+  { title: 'public repository can opt out', visibility: 'public', policy: 'originals-only', attachment: 'missing', inline: false },
+  { title: 'unreadable repository settings leave the authenticated original', visibility: 'public', policyUnavailable: true, attachment: 'missing', inline: false },
+  { title: 'missing inlineUrl leaves the authenticated original', visibility: 'public', attachment: 'missing', relayInline: 'missing', inline: false },
+  { title: 'off-origin inlineUrl leaves the authenticated original', visibility: 'public', attachment: 'missing', relayInline: 'off-origin', inline: false },
+] as const) {
+  test(scenario.title, async t => {
+    const loadConnectInlinePolicy = t.mock.fn(async () => {
+      if ('policyUnavailable' in scenario) throw new Error('test config unavailable');
+      return 'policy' in scenario ? scenario.policy : undefined;
+    });
+    const returnedInlineUrl = 'relayInline' in scenario
+      ? scenario.relayInline === 'off-origin' ? connectInlineUrl.replace('connect.example.test', 'wrong.example.test') : undefined
+      : connectInlineUrl;
+    const calls: string[] = [];
+    let finalized: Record<string, unknown> | undefined;
+    const client = new ManagedPreviewStorageClientV1({
+      routingUrl: 'wss://connect.example.test',
+      trustedConnectOrigin: 'https://connect.example.test',
+      relayToken: 'relay-fixture',
+      getConnectContext: async () => ({ connected: true, connectAccount: { installationId: 1, hasPlusAccess: true } }),
+      fetchImpl: async (url, init) => {
+        const pathname = new URL(String(url)).pathname;
+        calls.push(pathname);
+        if (pathname === '/v1/preview-storage/status') return Response.json({
+          version: 1, installationId: 1, enabled: true, ...PREVIEW_STORAGE_V1_DEFAULTS,
+          usedBytes: 0, reservedBytes: 0, allowedContentTypes: ['image/png'], deleteSupported: true,
+        });
+        if (pathname === '/v1/preview-artifacts/uploads') return Response.json({
+          ...JSON.parse(init!.body as string), artifactId: connectArtifact.artifactId, objectKey: 'fixture',
+          put: {
+            url: 'https://objects.example.test/upload',
+            headers: { 'Content-Type': 'image/png', 'Content-Length': '7', 'If-None-Match': '*' },
+            expiresAt: connectArtifact.retentionExpiresAt,
+          },
+        });
+        if (pathname === '/upload') {
+          await new Request(url, init).arrayBuffer();
+          return new Response(null, { status: 204 });
+        }
+        assert.equal(pathname, '/v1/preview-artifacts/original-1/finalize');
+        finalized = JSON.parse(init!.body as string);
+        return Response.json({ ...connectArtifact, inlineUrl: returnedInlineUrl });
+      },
+    });
+    const githubAttachment = 'https://github.com/user-attachments/assets/asset-id';
+    const uploadAsset = t.mock.fn(async () => {
+      calls.push('github');
+      if (scenario.attachment === 'failure') throw new Error('test upload failure');
+      return githubAttachment;
+    });
+    const previousToken = process.env.GITHUB_VISUAL_PREVIEW_TOKEN;
+    delete process.env.GITHUB_VISUAL_PREVIEW_TOKEN;
+    t.after(() => {
+      if (previousToken !== undefined) process.env.GITHUB_VISUAL_PREVIEW_TOKEN = previousToken;
+    });
+    const published = await publishPullRequestCommentVisualPreviews({
+      owner: 'integry', repo: 'propr', pullRequestNumber: 42, taskId: connectArtifact.taskId,
+      startingCommentId: 100, body: 'Follow-up complete', worktreePath: fixtureDirectory, evidence,
+      ...(scenario.attachment === 'missing' ? {} : { authToken: 'gho_mock' }),
+      trustedConnectOrigin: 'https://connect.example.test',
+      storeOriginals: (input, context) => storeManagedVisualPreviewOriginals(input, context, { createClient: () => client }),
+      loadConnectInlinePolicy, uploadAsset,
+      octokit: {
+        request: async <T>(endpoint: string, input: Record<string, unknown>) => endpoint.startsWith('GET')
+          ? { data: { id: 987, visibility: scenario.visibility } } as T
+          : { data: { body: input.body, html_url: 'https://github.com/comment/100' } } as T,
+      },
+    });
+    assert.ok(published.body.includes(`[Full-size original](${connectArtifact.viewerUrl})`));
+    assert.equal(uploadAsset.mock.callCount(), scenario.attachment === 'missing' ? 0 : 1);
+    assert.equal(published.body.includes(githubAttachment), scenario.attachment === 'success');
+    assert.deepEqual(calls, [
+      ...(scenario.attachment === 'missing' ? [] : ['github']),
+      '/v1/preview-storage/status', '/v1/preview-artifacts/uploads', '/upload', '/v1/preview-artifacts/original-1/finalize',
+    ]);
+    const inlineRequested = scenario.inline || 'relayInline' in scenario;
+    assert.ok(finalized);
+    assert.equal(Object.hasOwn(finalized, 'inline'), inlineRequested);
+    assert.equal(finalized.inline, inlineRequested ? true : undefined);
+    assert.equal(published.body.includes(`![Desktop settings](${connectInlineUrl})`), scenario.inline);
+    assert.equal(published.body.includes('Shown from ProPR Connect'), scenario.inline);
+    if (scenario.inline) assert.doesNotMatch(published.body, /Restore preview uploads|Inline preview unavailable/);
+    if ('relayInline' in scenario || 'policyUnavailable' in scenario) assert.match(published.body, /Connect could not publish an inline image/);
+    if (!inlineRequested && scenario.attachment !== 'success' && !('policyUnavailable' in scenario)) {
+      assert.match(published.body, /Connect public image links are disabled/);
+    }
+    assert.doesNotMatch(published.body, /Original unavailable|wrong\.example\.test/);
+  });
+}
 
 test('a visual preview publication keeps the live PR status block, once', async () => {
   const { applyPullRequestStatusBlock, disablePullRequestStatusSync, enablePullRequestStatusSync, extractPullRequestStatusBlock, stripPullRequestStatusBlock } = await import('@propr/core');
@@ -370,7 +478,7 @@ test('oversized media is not sent to the GitHub attachment uploader', async () =
         return { data: { body: options.body } } as T;
       } },
     });
-    assert.match(publishedBody, /does not fit the resolved GitHub inline limit/);
+    assert.match(publishedBody, /exceeds the GitHub attachment limit/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -408,7 +516,7 @@ test('publishers store and link prepared originals without uploading GitHub-inel
   assert.equal((await git.status()).files.length, 0);
 
   // Both publishers pass the complete staged original and task context to storage
-  // before selecting GitHub inline publication.
+  // even when the file exceeds GitHub attachment limits.
   const storeOriginals = t.mock.fn(async (
     originals: typeof prepared.evidence,
     context: { taskId: string; repository: string; pullRequestNumber?: number },
@@ -430,6 +538,7 @@ test('publishers store and link prepared originals without uploading GitHub-inel
   const network = t.mock.method(globalThis, 'fetch', async () => { assert.fail('must not fetch'); });
   const publishedBodies: string[] = [];
   const request = t.mock.fn(async <T>(endpoint: string, requestOptions: Record<string, unknown>): Promise<T> => {
+    if (endpoint.startsWith('GET /repos/')) return { data: { visibility: 'private' } } as T;
     assert.match(endpoint, /^PATCH /);
     assert.match(String(requestOptions.body), /Inline preview unavailable/);
     assert.doesNotMatch(String(requestOptions.body), /\/tmp\/|\.propr\/previews\//);
@@ -443,6 +552,7 @@ test('publishers store and link prepared originals without uploading GitHub-inel
       body: 'Complete', worktreePath: worktree,
       evidence: { ...prepared.evidence, githubAttachmentCapacity: resolveGitHubAttachmentCapacity(plan) },
       octokit: { request }, uploadAsset, storeOriginals, trustedConnectOrigin: 'https://connect.example.test',
+      loadConnectInlinePolicy: async () => 'originals-only' as const,
     };
     await publishPullRequestVisualPreviews(options);
     await publishPullRequestCommentVisualPreviews(options);
@@ -506,7 +616,6 @@ test('managed storage failure still publishes GitHub attachments without exposin
       throw new Error('https://signed.example/?token=secret');
     },
     uploadAsset: async () => {
-      assert.equal(attempted, true);
       published = true;
       return 'https://github.com/user-attachments/assets/1';
     },
@@ -514,6 +623,7 @@ test('managed storage failure still publishes GitHub attachments without exposin
       ? { data: { id: 1 } } as T
       : { data: { body: requestOptions.body } } as T },
   });
+  assert.equal(attempted, true);
   assert.equal(published, true);
 });
 
@@ -595,7 +705,7 @@ test('staged evidence remains until storage, inline upload, and fallback publica
   } finally {
     await cleanupPreparedVisualPreviewEvidence({ evidence: stagedEvidence, temporaryDirectory: directory });
   }
-  assert.deepEqual(events, ['managed', 'github', 'fallback']);
+  assert.deepEqual(events, ['github', 'managed', 'fallback']);
   await assert.rejects(access(absolutePath));
 });
 

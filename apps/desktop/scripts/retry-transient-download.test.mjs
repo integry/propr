@@ -21,7 +21,7 @@ const execFileAsync = promisify(execFile);
 const retryScript = fileURLToPath(new URL('./retry-transient-download.mjs', import.meta.url));
 const shasumsUrl = 'https://github.com/electron/electron/releases/download/v44.0.0/SHASUMS256.txt';
 const expiredReleaseAsset = 'HTTPError: Response code 618 (jwt:expired) for '
-  + 'https://release-assets.githubusercontent.com/github-production-release-asset/9384267/example?jwt=redacted';
+  + 'https://release-assets.githubusercontent.com/github-production-release-asset/9384267/example?rscd=attachment%3B+filename%3DSHASUMS256.txt&jwt=redacted';
 const interruptedFetch = 'TypeError: terminated\n'
   + 'at Fetch.onAborted (node:internal/deps/undici/undici:11473:53)\n'
   + '    at TLSSocket.onHttpSocketClose (/node_modules/undici/lib/dispatcher/client-h1.js:1004:10)\n';
@@ -187,6 +187,7 @@ describe('transient download retries', () => {
       '✖ 1 test failed',
       'Received status code 404 from the server',
       `HTTPError: Response code 404 (Not Found) for ${shasumsUrl}`,
+      'HTTPError: Response code 618 (jwt:expired) for https://example.com/asset',
       expiredReleaseAsset.replace('jwt:expired', 'jwt:invalid'),
       expiredReleaseAsset.replace('release-assets.githubusercontent.com', 'release-assets.githubusercontent.com.example.org'),
       'npm error `npm ci` can only install packages when your package.json and package-lock.json are in sync.',
@@ -298,13 +299,13 @@ describe('transient download retries', () => {
     }
   });
 
-  test('retries a real transient child process and preserves the final exit code', async () => {
+  test('retries a child process after a GitHub release asset URL expires and preserves the final exit code', async () => {
     const child = [
       "const fs = require('node:fs');",
       'const path = process.argv[1];',
       "const attempt = fs.existsSync(path) ? Number(fs.readFileSync(path, 'utf8')) + 1 : 1;",
       'fs.writeFileSync(path, String(attempt));',
-      "if (attempt < 2) { console.error('TypeError: fetch failed'); process.exit(1); }",
+      `if (attempt < 2) { console.error(${JSON.stringify(expiredReleaseAsset)}); process.exit(1); }`,
       "console.log('packaged');",
     ].join('\n');
     const counter = join(await mkdtemp(join(tmpdir(), 'propr-retry-')), 'attempts.txt');

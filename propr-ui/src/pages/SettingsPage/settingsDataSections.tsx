@@ -1,8 +1,7 @@
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
-import VisualPreviewAuthSection from './VisualPreviewAuthSection';
-import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
+import { VisualPreviewUploadSettings } from './VisualPreviewAuthSection';
 import MaintenanceSection from './MaintenanceSection';
 import IdleShutdownSection from './IdleShutdownSection';
 import InstanceSpritesSection from './InstanceSpritesSection';
@@ -29,12 +28,7 @@ export function settingsDataSections(): SettingsNavigationSection[] {
       id: 'visual-preview-uploads',
       category: 'integrations',
       searchText: 'visual preview upload screenshots videos GitHub login personal access token PAT credential authentication connect managed storage quota retention Plus originals',
-      content: (
-        <div className="space-y-10">
-          <VisualPreviewAuthSection />
-          <ManagedPreviewStorageSection />
-        </div>
-      )
+      content: <VisualPreviewUploadSettings />,
     },
   ];
 }

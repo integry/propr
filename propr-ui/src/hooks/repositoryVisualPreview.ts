@@ -1,4 +1,4 @@
-import { isGitHubLogin, normalizeGitHubAttachmentPlanOverride } from '@propr/shared';
+import { isConnectInlinePreviewPolicy, isGitHubLogin, normalizeGitHubAttachmentPlanOverride } from '@propr/shared';
 import type { MonitoredRepo } from '../api/proprApi';
 
 export type VisualPreviewSettings = NonNullable<MonitoredRepo['visualPreview']>;
@@ -41,6 +41,7 @@ export function parseVisualPreview(value: unknown): VisualPreviewSettings {
   return {
     enabled: candidate.enabled === true,
     ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: normalizeGitHubAttachmentPlanOverride(candidate.githubAttachmentPlan) } : {}),
+    ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
     ...(candidate.githubAttachmentCapacity ? { githubAttachmentCapacity: candidate.githubAttachmentCapacity as VisualPreviewSettings['githubAttachmentCapacity'] } : {}),
     types: types.length > 0 ? types : ['image'],
     ...(instructions ? { instructions } : {})

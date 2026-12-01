@@ -89,6 +89,28 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
   return { writes, indexingWrites, improvementRequests, chatLoads: () => chatLoads };
 }
 
+test('edits the Connect Plus inline policy for all repository branches', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const api = await stubRepositoryApis(page, true, ['main', 'release'].map(branch => ({
+    id: branch, name: 'acme/storefront', baseBranch: branch, enabled: true,
+    visualPreview: { enabled: true, types: ['image'] },
+  })));
+  await page.goto('/repositories');
+  await page.getByRole('button', { name: 'Select acme/storefront', exact: true }).first().click();
+  const repository = page.getByRole('region', { name: 'Settings for acme/storefront' });
+  const policy = repository.getByRole('combobox', { name: 'Connect Plus inline images for acme/storefront' });
+  await expect(policy).toHaveValue('auto');
+  await policy.selectOption('originals-only');
+  await expect.poll(() => api.writes.at(-1)?.map(repo => repo.visualPreview?.connectInlinePreview))
+    .toEqual(['originals-only', 'originals-only']);
+  await expect(repository.getByText('Anyone with a public image link can view the preview.', { exact: false })).toBeVisible();
+
+  const control = policy.locator('../../..');
+  await control.scrollIntoViewIfNeeded();
+  const box = await control.boundingBox();
+  if (box) await capturePreview(page, 'connect-inline-repository-policy', box);
+});
+
 test('shows and updates the follow-up CI cancellation option and its workflow selection', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const api = await stubRepositoryApis(page, true, [

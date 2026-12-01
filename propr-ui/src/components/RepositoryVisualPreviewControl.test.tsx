@@ -22,7 +22,7 @@ describe('RepositoryVisualPreviewControl', () => {
   it('removes the editable plan selector when switching to read-only mode', () => {
     const onUpdate = vi.fn();
     const { rerender } = render(<RepositoryVisualPreviewControl repo={repo} onUpdate={onUpdate} isReadOnly={false} />);
-    const selector = screen.getByRole('combobox');
+    const selector = screen.getByRole('combobox', { name: /GitHub attachment plan/ });
     expect(selector).toBeEnabled();
 
     rerender(<RepositoryVisualPreviewControl repo={repo} onUpdate={onUpdate} isReadOnly />);
@@ -61,9 +61,9 @@ describe('RepositoryVisualPreviewControl', () => {
 it('shows conservative auto fallback and saves the repository override', () => {
   const onUpdate = vi.fn();
   const { rerender } = render(<RepositoryVisualPreviewControl repo={repo} onUpdate={onUpdate} isReadOnly={false} />);
-  expect(screen.getByRole('combobox')).toHaveValue('auto');
+  expect(screen.getByRole('combobox', { name: /GitHub attachment plan/ })).toHaveValue('auto');
   expect(screen.getByRole('status')).toHaveTextContent('Using the Free plan limits. Images: 10 MiB; videos: 10 MiB.');
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'paid' } });
+  fireEvent.change(screen.getByRole('combobox', { name: /GitHub attachment plan/ }), { target: { value: 'paid' } });
   expect(onUpdate).toHaveBeenLastCalledWith(repo.id, expect.objectContaining({ githubAttachmentPlan: 'paid' }));
   rerender(<RepositoryVisualPreviewControl repo={{ ...repo, visualPreview: { ...repo.visualPreview!, githubAttachmentPlan: 'paid' } }} onUpdate={onUpdate} isReadOnly={false} />);
   expect(screen.getByRole('status')).toHaveTextContent('Paid (repository override). Images: 10 MiB; videos: 100 MiB.');

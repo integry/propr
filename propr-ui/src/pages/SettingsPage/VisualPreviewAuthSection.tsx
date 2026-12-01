@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, KeyRound, LoaderCircle, Unplug, X } from 'lucide-react';
+import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
 import { SettingsSection, SettingsStatus } from './SettingsLayout';
 import SecretInput from './SecretInput';
 import {
@@ -25,9 +26,9 @@ function statusDescription(status: VisualPreviewAuthStatus | null): string {
     return `Uploads use the GitHub login for @${status.githubUsername}. Expiring OAuth credentials are refreshed automatically.`;
   }
   if (status?.currentLoginTokenType === 'github_app_user') {
-    return 'Your normal login uses a GitHub App token, which GitHub attachment uploads reject. Add a personal access token once for preview uploads.';
+    return 'Your normal login uses a GitHub App token, which GitHub attachment uploads reject. Add a personal access token for GitHub attachments or use ProPR Connect Plus for eligible inline images.';
   }
-  return 'Add a GitHub personal access token so background workers can attach generated screenshots and videos to pull requests.';
+  return 'Use a GitHub upload token for attachments or enable ProPR Connect Plus for eligible inline images.';
 }
 
 interface VisualPreviewAuthControlsProps {
@@ -162,7 +163,7 @@ const VisualPreviewAuthControls: React.FC<VisualPreviewAuthControlsProps> = ({
   );
 };
 
-const VisualPreviewAuthSection: React.FC = () => {
+const VisualPreviewAuthSection: React.FC<{ connectStorageEnabled?: boolean }> = ({ connectStorageEnabled = false }) => {
   const [status, setStatus] = useState<VisualPreviewAuthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -233,14 +234,19 @@ const VisualPreviewAuthSection: React.FC = () => {
 
   const active = status?.status === 'active';
   const environmentManaged = status?.source === 'environment';
+  const connectDescription = 'ProPR Connect Plus can publish eligible inline images without a GitHub upload token when the relay supports inline images and repository settings allow public image links.';
+  const description = connectStorageEnabled
+    ? [connectDescription, active || environmentManaged ? statusDescription(status) : ''].filter(Boolean).join(' ')
+    : statusDescription(status);
+
 
   return (
     <SettingsSection
       title="Visual preview uploads"
-      description={statusDescription(status)}
+      description={description}
       status={
-        <SettingsStatus tone={active ? 'ok' : 'warn'} role="status">
-          {active ? 'Connected' : status?.status === 'reauth_required' ? 'Reconnect required' : 'Not connected'}
+        <SettingsStatus tone={active || connectStorageEnabled ? 'ok' : 'warn'} role="status">
+          {active ? 'Connected' : connectStorageEnabled ? 'Connect Plus configured' : status?.status === 'reauth_required' ? 'Reconnect required' : 'Not connected'}
         </SettingsStatus>
       }
     >
@@ -259,5 +265,15 @@ const VisualPreviewAuthSection: React.FC = () => {
     </SettingsSection>
   );
 };
+
+export function VisualPreviewUploadSettings() {
+  const [connectStorageEnabled, setConnectStorageEnabled] = useState(false);
+  return (
+    <div className="space-y-10">
+      <VisualPreviewAuthSection connectStorageEnabled={connectStorageEnabled} />
+      <ManagedPreviewStorageSection onStorageAvailabilityChange={setConnectStorageEnabled} />
+    </div>
+  );
+}
 
 export default VisualPreviewAuthSection;
