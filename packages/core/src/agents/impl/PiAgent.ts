@@ -17,7 +17,7 @@ import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } fr
 import { buildPiRunSpec, renderPiDockerInvocation, type PiDockerArgsParams, type PiRunInvocation } from './utils/piDockerArgsBuilder.js';
 import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
 import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, withStoredPiProviderStatuses, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
-import { buildPiModelDiscoveryRunSpec, discoverStoredPiModels, runPiModelDiscovery } from './utils/piModelDiscovery.js';
+import { buildPiModelDiscoveryRunSpec, runPiModelDiscovery } from './utils/piModelDiscovery.js';
 import type { PiDiscoveredModel } from '@propr/shared';
 import { resolvePiThinkingLevel } from './piModelIds.js';
 import { buildPiExecutionResult, reportedPiReasoningLevel } from './utils/piExecutionResult.js';
@@ -298,13 +298,7 @@ export class PiAgent implements Agent {
      */
     async discoverModels(run?: PiAuthCheckRunner): Promise<PiDiscoveredModel[]> {
         const configPath = resolvePiConfigPath(this.config);
-        const runtime = run ? undefined : (this.config.runtime?.trim()
-            ? selectedAgentRuntimeName(this.config)
-            : await effectiveAgentRuntimeName(this.config));
-        const stored = runtime && isRemoteRuntime(runtime)
-            ? await discoverStoredPiModels(this.config, configPath)
-            : undefined;
-        const models = stored ?? await runPiModelDiscovery(
+        const models = await runPiModelDiscovery(
             buildPiModelDiscoveryRunSpec({ config: this.config, configPath }), { config: this.config, run },
         );
         logger.info({ agentAlias: this.config.alias, models: models.length, providers: [...new Set(models.map(model => model.provider))] }, 'Pi model discovery finished');

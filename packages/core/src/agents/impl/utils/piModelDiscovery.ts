@@ -1,11 +1,9 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { buildDynamicLlmLabel, formatPiTokenCount, parsePiListModelsOutput, piDiscoveredModelId, registerDiscoveredModelInfo, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
 import type { AgentConfig } from '../../types.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
 import { buildPiProbeRunSpec, forwardablePiEnvVars, PI_NO_WRITE_BACK_ENV, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
-import { getConfiguredPiEnvKeys, getStoredPiProviders, resolvePiConfigPath, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
+import { getConfiguredPiEnvKeys, resolvePiConfigPath, runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
 
 export { PI_NO_WRITE_BACK_ENV } from './piDockerArgsBuilder.js';
 
@@ -77,36 +75,6 @@ export async function getPiDiscoveryProviderEnvKeys(config: AgentConfig, provide
         const names = builtins.has(provider) ? getConfiguredPiEnvKeys(provider, env) : [];
         return names.length ? [[provider, { names }]] : [];
     }));
-}
-
-/**
- * Remote agents can list built-in models from Pi's pinned catalogue and their
- * local credential store. A custom catalogue or CLI version needs Pi itself.
- */
-export async function discoverStoredPiModels(config: AgentConfig, configPath: string | undefined): Promise<PiDiscoveredModel[] | undefined> {
-    const [{ getBuiltinModels, getBuiltinProviders }, { PI_AI_VERSION }] = await Promise.all([
-        import('@earendil-works/pi-ai/providers/all'),
-        import('@earendil-works/pi-ai'),
-    ]);
-    if (configPath && existsSync(join(configPath, 'models.json'))) return undefined;
-    const providers = getStoredPiProviders(config, configPath);
-    if (!providers.length && !Object.keys(config.envVars ?? {}).length) return [];
-    const version = config.cliVersionResolved || config.cliVersion;
-    if (version && version !== PI_AI_VERSION) return undefined;
-    const available = getBuiltinProviders().filter(provider => providers.includes(provider));
-    if (available.length !== providers.length || (!providers.length && Object.keys(config.envVars ?? {}).length)) return undefined;
-    const env = forwardablePiEnvVars(config.envVars);
-    const resolvedKeys = new Set(available.flatMap(provider => getConfiguredPiEnvKeys(provider, env)));
-    // Other forwarded variables may enable authentication that requires the runtime (e.g. AWS credentials).
-    if (Object.entries(env).some(([name, value]) => value.trim() && !resolvedKeys.has(name))) return undefined;
-    return available.flatMap(provider => getBuiltinModels(provider).map(model => ({
-        provider,
-        model: model.id,
-        contextWindow: model.contextWindow,
-        maxOutput: model.maxTokens,
-        thinking: Boolean(model.reasoning),
-        images: model.input.includes('image'),
-    }))).sort((a, b) => a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
 }
 
 /** The last lines of stderr, credential values redacted, for an error message. */

@@ -103,6 +103,9 @@ test('Pi shows model readiness after logging in to a provider other than the def
     supportedModels: AGENT_DEFAULTS.pi.defaultModels, defaultModel: AGENT_DEFAULTS.pi.defaultModels[0],
   } satisfies AgentConfig;
   const saved = await mockPiSetup(page, pi);
+  let releaseDiscovery!: () => void;
+  const discovery = new Promise<void>(resolve => { releaseDiscovery = resolve; });
+  await page.route(`**/api/agents/${pi.id}/discovered-models/refresh`, route => discovery.then(() => route.fallback()));
 
   const card = (await openConfiguration(page)).locator('.coding-agent-card');
   const alert = card.getByRole('alert');
@@ -116,6 +119,15 @@ test('Pi shows model readiness after logging in to a provider other than the def
   await expect(dialog.getByText('Unlocks Pi GPT-6.2 Astra.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Start login' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit models for pi' });
+  const checking = editor.getByRole('status').filter({ hasText: 'Checking models…' });
+  try {
+    await expect(checking).toBeVisible();
+    await expect(editor.getByRole('button', { name: 'Discover models', exact: true })).toBeDisabled();
+    await capture(page, editor.getByTestId('pi-model-discovery'), 'pi-checking-models');
+  } finally {
+    releaseDiscovery();
+  }
+  await expect(checking).toHaveCount(0);
   await expect(editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' })).toBeVisible();
   await editor.getByRole('button', { name: 'Cancel' }).click();
 

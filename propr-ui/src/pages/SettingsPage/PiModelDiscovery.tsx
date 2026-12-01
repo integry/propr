@@ -113,7 +113,7 @@ const PiModelDiscovery: React.FC<PiModelDiscoveryProps> = ({
           </button>
         )}
       </div>
-      {loading && <p role="status" className="text-xs text-gray-500">Discovering models…</p>}
+      {loading && <p role="status" className="text-sm text-gray-600">Checking models…</p>}
       {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
       {result && discovered.length === 0 && !selector.supportedModels.some(isReady) && (
         <p className="text-sm text-gray-600">Log in to a provider to discover its models.</p>

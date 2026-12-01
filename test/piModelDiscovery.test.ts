@@ -4,11 +4,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PI_AI_VERSION } from '@earendil-works/pi-ai';
+import { Readable } from 'node:stream';
 import { clearDiscoveredModelInfo, getModelInfoWithAntigravityCompatibility, parsePiListModelsOutput, parsePiTokenCount } from '@propr/shared';
 import { PiAgent } from '../packages/core/src/agents/impl/PiAgent.js';
-import { checkStoredPiCredentials } from '../packages/core/src/agents/impl/utils/piAuthCheck.js';
-import { buildPiDiscoveredModelInfo, buildPiModelDiscoveryDockerArgs, discoverStoredPiModels, registerPiDiscoveredModels, runPiModelDiscovery } from '../packages/core/src/agents/impl/utils/piModelDiscovery.js';
+import { buildPiDiscoveredModelInfo, buildPiModelDiscoveryDockerArgs, registerPiDiscoveredModels, runPiModelDiscovery } from '../packages/core/src/agents/impl/utils/piModelDiscovery.js';
+import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
+import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { getModelHardLimit } from '../packages/core/src/config/modelLimits.js';
 import { getModelName, getModelShortName } from '../packages/core/src/config/modelAliases.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
@@ -76,83 +77,50 @@ describe('parsePiListModelsOutput', () => {
 });
 
 describe('Pi model discovery on remote runtimes', () => {
-    for (const runtime of ['sprites', 'fly-machines']) {
-        test(`lists the pinned Pi catalogue from stored credentials on ${runtime}`, async () => {
+    for (const [runtime, Runtime] of [['sprites', SpritesRuntime], ['fly-machines', FlyMachinesRuntime]] as const) {
+        test(`uses the runtime probe result on ${runtime}`, async t => {
             const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
-            try {
-                const config = piConfig({ runtime, configPath: dir, supportedModels: [], defaultModel: undefined,
-                    cliVersionResolved: PI_AI_VERSION, envVars: { GEMINI_API_KEY: 'test-key', FIREWORKS_API_KEY: 'test-fireworks' } });
-                fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
-                    'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh' },
-                }), { mode: 0o600 });
+            t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+            fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+                anthropic: { type: 'api_key', key: '$PROPR_TEST_MISSING_PI_KEY' },
+            }), { mode: 0o600 });
+            const envVars = { FIREWORKS_API_KEY: 'test-fireworks' };
+            const config = piConfig({ runtime, configPath: dir, supportedModels: [], defaultModel: undefined, envVars });
 
-                const models = await new PiAgent(config).discoverModels();
-                assert.deepEqual([...new Set(models.map(model => model.provider))], ['fireworks', 'google', 'openai-codex']);
-                assert.ok(models.some(model => model.provider === 'openai-codex' && model.model === 'gpt-6.2-astra'));
-                assert.ok(models.every(model => model.contextWindow && model.maxOutput));
-            } finally {
-                fs.rmSync(dir, { recursive: true, force: true });
-            }
+            // Pi 1.6.1 lists Fireworks from its environment and omits the unresolved Anthropic key.
+            const stdout = [
+                'provider   model                                                          context  max-out  thinking  images',
+                'fireworks  accounts/fireworks/models/deepseek-v4p1-flash                  1.0M     384K     yes       yes',
+            ].join('\n');
+            const start: SpritesRuntime['start'] = spec => ({
+                spec,
+                stdout: Readable.from([]),
+                stderr: Readable.from([]),
+                wait: async () => ({ stdout, stderr: '', exitCode: 0, messageTimestamps: new Map() }),
+                stop: async () => {},
+                inspect: async () => ({ name: spec.name, liveness: 'stopped' }),
+                isAlive: async () => false,
+            });
+            const started = t.mock.method(Runtime.prototype, 'start', start);
+
+            const models = await new PiAgent(config).discoverModels();
+            assert.equal(started.mock.callCount(), 1);
+            const [spec, options] = started.mock.calls[0].arguments;
+            assert.deepEqual(spec.args, ['pi', '--list-models']);
+            assert.ok(spec.mounts.some(mount => mount.type === 'bind'
+                && mount.source === dir && mount.purpose === 'credential' && mount.readOnly));
+            assert.ok(spec.env.some(env => env.name === 'FIREWORKS_API_KEY' && env.value === undefined));
+            assert.deepEqual(options?.extraEnvVars, envVars);
+            assert.deepEqual(models, [{
+                provider: 'fireworks',
+                model: 'accounts/fireworks/models/deepseek-v4p1-flash',
+                contextWindow: 1_000_000,
+                maxOutput: 384_000,
+                thinking: true,
+                images: true,
+            }]);
         });
     }
-
-    test('lists all keyed providers after a damaged store is refused', async t => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
-        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-        const authFile = path.join(dir, 'auth.json');
-        fs.writeFileSync(authFile, '{', { mode: 0o600 });
-        const config = piConfig({
-            runtime: 'sprites', cliVersionResolved: PI_AI_VERSION, configPath: dir,
-            envVars: { ANTHROPIC_API_KEY: 'test-anthropic', FIREWORKS_API_KEY: 'test-fireworks', GEMINI_API_KEY: 'test-gemini', OPENAI_API_KEY: ' ' },
-        });
-
-        const models = await new PiAgent(config).discoverModels();
-        assert.deepEqual([...new Set(models.map(model => model.provider))], ['anthropic', 'fireworks', 'google']);
-        assert.equal(checkStoredPiCredentials(config, 'pi-fireworks/example').status, 'ready');
-        assert.equal(checkStoredPiCredentials(config, 'pi-google/gemini-4-argon').status, 'ready');
-        const subscription = checkStoredPiCredentials(config, 'pi-openai-codex/gpt-6.2-astra');
-        assert.equal(subscription.status, 'invalid');
-        assert.equal(subscription.reason, 'auth_store_invalid');
-        assert.deepEqual(subscription.providerStatuses, { 'openai-codex': 'invalid', anthropic: 'ready', fireworks: 'ready', google: 'ready' });
-        assert.equal(fs.readFileSync(authFile, 'utf8'), '{');
-    });
-
-    test('reads the auth store after loading the pinned catalog', async t => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-remote-discovery-'));
-        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-        const authFile = path.join(dir, 'auth.json');
-        fs.writeFileSync(authFile, JSON.stringify({
-            'openai-codex': { type: 'oauth', access: 'test-access' },
-        }), { mode: 0o600 });
-        const config = piConfig({ runtime: 'fly-machines', configPath: dir, envVars: { GEMINI_API_KEY: 'test-gemini' } });
-
-        const pending = new PiAgent(config).discoverModels();
-        fs.writeFileSync(authFile, '{');
-
-        assert.deepEqual([...new Set((await pending).map(model => model.provider))], ['google']);
-    });
-
-    test('ignores a provider key set only in the backend environment', async t => {
-        const name = 'FIREWORKS_API_KEY';
-        const previous = process.env[name];
-        t.after(() => {
-            if (previous === undefined) delete process.env[name];
-            else process.env[name] = previous;
-        });
-        process.env[name] = 'test-backend-fireworks';
-        const config = piConfig({ runtime: 'sprites', envVars: { GEMINI_API_KEY: 'test-gemini' } });
-
-        assert.deepEqual([...new Set((await new PiAgent(config).discoverModels()).map(model => model.provider))], ['google']);
-    });
-
-    test('leaves discovery to Pi when forwarded credentials need the runtime', async () => {
-        const config = piConfig({
-            runtime: 'sprites', cliVersionResolved: PI_AI_VERSION,
-            envVars: { GEMINI_API_KEY: 'test-gemini', AWS_BEARER_TOKEN_BEDROCK: 'test-bedrock' },
-        });
-
-        assert.equal(await discoverStoredPiModels(config, config.configPath), undefined);
-    });
 });
 
 describe('buildPiModelDiscoveryDockerArgs', () => {
