@@ -142,13 +142,22 @@ install_chromium_dependencies() {
     log "installing system libraries and fonts for Playwright Chromium previews"
     if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2 \
         || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            fonts-liberation fonts-noto-color-emoji libasound2t64 libatk-bridge2.0-0t64 \
+            fontconfig fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
+            libasound2t64 libatk-bridge2.0-0t64 \
             libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
             libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
             libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
             libxfixes3 libxkbcommon0 libxrandr2 >&2; then
         log "Chromium libraries could not be installed; visual previews on this Sprite will be unavailable"
+        return 0
     fi
+
+    local sans_serif
+    if sans_serif="$(fc-match -f '%{spacing}:%{family}' sans-serif)"; then
+        # Fontconfig reports proportional spacing as 0 or leaves it unset.
+        case "$sans_serif" in :?*|0:?*) return 0 ;; esac
+    fi
+    log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
 }
 
 # openssh-server for the per-run ProPR MCP reverse forward (scripts/sprites-mcp-forward.sh).
