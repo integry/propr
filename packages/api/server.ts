@@ -197,8 +197,7 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
         readIntakeBlocker: blocker ? async () => blocker : readIntakeBlocker,
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        processCommentEvent,
     };
 }
 
@@ -215,7 +214,8 @@ const processCommentEventWrapper = (
   payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker,
 ): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> => handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+  handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export const app = express();
 app.disable('x-powered-by');

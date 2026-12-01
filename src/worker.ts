@@ -4,7 +4,7 @@ import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
 import { startUsageTipsSelectionRunner } from './usageTipsSelectionRunner.js';
 import 'dotenv/config';
-import { DelayedError, Queue, Worker } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
 import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
@@ -35,7 +35,7 @@ import { processAgentActionJob } from './jobs/processAgentActionJob.js';
 import { createConfiguredMainWorker, type MainWorker } from './workerFactory.js';
 import { resolveWorkerConcurrency } from './workerConcurrency.js';
 import { attachPRCommentTaskStateFinalizers, type PRCommentTaskStateFinalizers } from './jobs/prCommentTaskStateFinalizers.js';
-import { startWorkerIntakeReadiness } from './workerIntakeReadiness.js';
+import { guardWorkerIntake, startWorkerIntakeReadiness } from './workerIntakeReadiness.js';
 import { startWorkerTaskStateRecovery } from './workerTaskStateRecovery.js';
 import { ultrafixFailedStepFinalizerOptions } from './jobs/ultrafixFailedStepFinalizer.js';
 import { getTaskReplacementService } from './taskReplacement/index.js';
@@ -382,15 +382,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             processMergeConflictJob,
             processGoalJob, processAgentRunJob, processAgentActionJob,
         },
-        beforeProcess: async job => {
-            if (!intakeReadiness.isReady()
-                && ['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name)) {
-                await job.moveToDelayed(Date.now() + 30_000, job.token);
-                throw new DelayedError();
-            }
-            const reason = await preventWithdrawnJob(job);
-            return reason ? { status: 'cancelled', reason } : null;
-        },
+        beforeProcess: guardWorkerIntake(intakeReadiness.isReady, heartbeatRedis, preventWithdrawnJob),
         beforeRun: configuredWorker => {
             taskStateFinalizers = attachPRCommentTaskStateFinalizers(configuredWorker, stateManager, ultrafixFailedStepFinalizerOptions);
         },

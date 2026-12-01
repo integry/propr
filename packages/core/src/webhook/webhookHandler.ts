@@ -71,7 +71,7 @@ export interface DetectedIssue {
 export type IssueProcessor = (issue: DetectedIssue, correlationId: string) => Promise<void | DeliveryDisposition>;
 export type CommentProcessor = (payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker) => Promise<void | DeliveryDisposition>;
 export type CommentDeletedHandler = (payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string) => Promise<void>;
-export type CommentEditedHandler = (payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string) => Promise<void>;
+export type CommentEditedHandler = (payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker) => Promise<void>;
 export type PullRequestProcessor = (payload: PullRequestEvent, correlationId: string) => Promise<void>;
 export type CheckRunProcessor = (payload: CheckRunEvent, correlationId: string) => Promise<void>;
 /**
@@ -245,7 +245,7 @@ async function handlePullRequestComment(
         await handleCommentDeleted(payload, eventType, correlationId);
         return ACCEPTED_NO_SEAT_DISPOSITION;
     } else if (payload.action === 'edited') {
-        await handleCommentEdited(payload, eventType, correlationId);
+        await handleCommentEdited(payload, eventType, correlationId, blocker);
         return ACCEPTED_NO_SEAT_DISPOSITION;
     }
 
@@ -422,8 +422,8 @@ async function processPausedWebhookEvent(payload: unknown, eventType: WebhookEve
                 { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
         }
     }
-    if ((eventType === 'issue_comment' && isIssueCommentEvent(payload) && payload.action === 'created')
-        || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload) && payload.action === 'created')) {
+    if ((eventType === 'issue_comment' && isIssueCommentEvent(payload))
+        || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))) {
         return processStandardWebhookEvent(payload, eventType, correlationId, blocker);
     }
     return { status: 'ignored', reason: blocker };

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import RedisMock from 'ioredis-mock';
+import { DelayedError } from 'bullmq';
 import type { AgentConfig } from '@propr/core';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
@@ -31,7 +32,11 @@ const github = {
     paginate: mock.fn(async () => [issue]),
 };
 const enqueue = mock.fn(async () => {});
-const queue = { add: enqueue, getActive: async () => [], getWaiting: async () => [] };
+const queuedJobs = new Map<string, { name: string; id: string; data: object; remove: () => Promise<void> }>();
+const queue = {
+    add: enqueue, getActive: async () => [], getWaiting: async () => [],
+    getJobs: async () => [...queuedJobs.values()],
+};
 const restore = mock.fn(async () => [label.name]);
 await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
     getAuthenticatedOctokit: async () => github,
@@ -50,9 +55,10 @@ await mock.module('../packages/core/src/services/taskIntent.js', { namedExports:
     cancelWithdrawnIntent: async () => undefined,
 } });
 
-const { evaluateWorkerIntakeReadiness } = await import('../src/workerIntakeReadiness.js');
+const { evaluateWorkerIntakeReadiness, guardWorkerIntake } = await import('../src/workerIntakeReadiness.js');
 const { closeConnection, db, loadAllConfigs, initializeWebhookHandler, processWebhookEvent, processDetectedIssue,
-    publishAgentIntakeReadiness, readAgentIntakeBlocker, readAgentIntakeSkips, processCommentEvent } = await import('@propr/core');
+    publishAgentIntakeReadiness, readAgentIntakeBlocker, readAgentIntakeSkips, processCommentEvent,
+    handleCommentDeleted, handleCommentEdited, getPendingPrCommentsKey } = await import('@propr/core');
 const { readSkippedIssuesByRepository, recoverSkippedIssues, scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 const { pollForPullRequestComments } = await import('../src/polling/prCommentPolling.js');
 const { readDashboardAgentIntake } = await import('../packages/api/services/dashboardAgentIntake.js');
@@ -165,6 +171,103 @@ test('PR webhooks and polling skip follow-ups before claiming comments or writin
     assert.ok(github.request.mock.calls.every(({ arguments: [route] }) => route.startsWith('GET ')));
     assert.equal(await redis.get('pr-comment-processed:example:widgets:12:501'), null);
     assert.equal((await readAgentIntakeSkips(redis, 'pr')).length, 1);
+});
+
+for (const eventType of ['issue_comment', 'pull_request_review_comment'] as const) {
+    for (const action of ['edited', 'deleted'] as const) {
+        test(`paused ${eventType} ${action} withdraws queued and pending follow-ups`, async t => {
+            await redis.flushall();
+            queuedJobs.clear();
+            enqueue.mock.resetCalls();
+            github.request.mock.resetCalls();
+            const readBlocker = () => readAgentIntakeBlocker(redis);
+            await publishAgentIntakeReadiness(redis, 'worker:test', 'runtime_unavailable');
+            const reprocess = mock.fn(processCommentEvent);
+            const config = { redisClient: redis, PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], processCommentEvent: reprocess };
+            await initializeWebhookHandler({
+                redisClient: redis, readIntakeBlocker: readBlocker,
+                issueProcessor: async () => {}, commentProcessor: async () => {},
+                commentDeletedHandler: (payload, event, correlationId) => handleCommentDeleted(payload, event, correlationId, config),
+                commentEditedHandler: (payload, event, correlationId, blocker) =>
+                    handleCommentEdited(payload, event, correlationId, {
+                        ...config, readIntakeBlocker: blocker ? async () => blocker : readBlocker,
+                    }),
+            });
+
+            const type = eventType === 'issue_comment' ? 'issue' : 'review';
+            const original = { id: 501, body: '/review original', author: issue.user.login, type };
+            const other = { ...original, type: type === 'issue' ? 'review' : 'issue' };
+            const data = { pullRequestNumber: issue.number, repoOwner: 'example', repoName: 'widgets' };
+            const trackingKey = 'pr-comment-processed:example:widgets:12:501';
+            const pendingKey = getPendingPrCommentsKey('example', 'widgets', issue.number);
+            // ioredis-mock's Lua implementation does not provide Redis's cjson.
+            t.mock.method(redis, 'eval', async (_script: string, keyCount: number, key: string, id: string, commentType: string) => {
+                assert.equal(keyCount, 1);
+                assert.equal(key, pendingKey);
+                for (const json of await redis.lrange(key, 0, -1)) {
+                    const comment = JSON.parse(json);
+                    if (comment.id === Number(id) && comment.type === commentType) await redis.lrem(key, 0, json);
+                }
+            });
+            await redis.set(trackingKey, 'claimed');
+            await redis.rpush(pendingKey, JSON.stringify(original), JSON.stringify(other));
+            const name = 'processPullRequestComment';
+            queuedJobs.set('other', { id: 'other', name, data: { ...data, comments: [other] },
+                remove: async () => assert.fail('A comment of the other type was withdrawn') });
+            queuedJobs.set('original', { id: 'original', name, data: { ...data, comments: [original] }, remove: async () => {
+                assert.equal(JSON.parse((await redis.get('worker:abort:original'))!).reason, `comment_${action}`);
+                // Recovery while the mutation is in flight must not admit a replacement.
+                await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+                queuedJobs.delete('original');
+            } });
+
+            const pr = { ...issue, pull_request: {} };
+            const target = eventType === 'issue_comment' ? { issue: pr } : { pull_request: pr };
+            const disposition = await processWebhookEvent({
+                action, repository, sender: issue.user, ...target,
+                comment: { ...original, user: issue.user, body: '/merge', created_at: issue.updated_at },
+            }, eventType, 'paused-mutation');
+
+            assert.equal(disposition.status, 'accepted');
+            assert.deepEqual([...queuedJobs.keys()], ['other']);
+            assert.deepEqual(await redis.lrange(pendingKey, 0, -1), [JSON.stringify(other)]);
+            assert.equal(await redis.get(trackingKey), null);
+            assert.equal(reprocess.mock.callCount(), 0);
+            assert.equal(enqueue.mock.callCount(), 0);
+            assert.equal(github.request.mock.callCount(), 0);
+        });
+    }
+}
+
+test('worker pickup defers while unready and honours a comment withdrawal during the intent check', async () => {
+    await redis.flushall();
+    let ready = false;
+    const job = { id: 'follow-up', name: 'processPullRequestComment', token: 'lock', data: {},
+        moveToDelayed: mock.fn(async () => {}) };
+    const checkIntent = mock.fn(async () => {
+        await redis.set('worker:abort:follow-up', JSON.stringify({ reason: 'comment_edited' }));
+        return null;
+    });
+    const guard = guardWorkerIntake(() => ready, redis, checkIntent);
+    await assert.rejects(guard(job), DelayedError);
+    assert.equal(job.moveToDelayed.mock.callCount(), 1);
+    assert.equal(checkIntent.mock.callCount(), 0);
+
+    ready = true;
+    assert.deepEqual(await guard(job), { status: 'cancelled', reason: 'comment_edited' });
+    assert.equal(checkIntent.mock.callCount(), 1);
+});
+
+test('worker pickup defers when readiness drops during the intent check', async () => {
+    let ready = true;
+    const job = { id: 'follow-up', name: 'processPullRequestComment', token: 'lock', data: {},
+        moveToDelayed: mock.fn(async () => {}) };
+    const guard = guardWorkerIntake(() => ready, { get: async () => null }, async () => {
+        ready = false;
+        return null;
+    });
+    await assert.rejects(guard(job), DelayedError);
+    assert.equal(job.moveToDelayed.mock.callCount(), 1);
 });
 
 test('an instance without agents reports runtime first, then missing credentials', async () => {

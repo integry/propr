@@ -1,11 +1,46 @@
 import type { Redis } from 'ioredis';
+import { DelayedError, type Job } from 'bullmq';
 import {
     AgentRegistry, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
     loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRuntimeKind,
-    type AgentConfig, type AgentIntakeReadiness,
+    type AgentConfig, type AgentIntakeReadiness, type JobResult,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
 import { probeDockerApi } from './workerDockerReadiness.js';
+
+type IntakeJob = Pick<Job, 'id' | 'name' | 'data' | 'token' | 'moveToDelayed'>;
+
+export function guardWorkerIntake(
+    isReady: () => boolean, redis: Pick<Redis, 'get'>, preventWithdrawnJob: (job: IntakeJob) => Promise<string | null>,
+): (job: IntakeJob) => Promise<JobResult | null> {
+    return async job => {
+        const requiresReadiness = ['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name);
+        const delay = async (): Promise<never> => {
+            await job.moveToDelayed(Date.now() + 30_000, job.token);
+            throw new DelayedError();
+        };
+        if (requiresReadiness && !isReady()) return delay();
+
+        const reason = await preventWithdrawnJob(job);
+        if (reason) return { status: 'cancelled', reason };
+
+        // A webhook may have set the abort signal while we held the BullMQ
+        // lock and were checking PR intent. Check before starting the processor.
+        if (job.name === 'processPullRequestComment' && job.id) {
+            const signal = await redis.get(`worker:abort:${job.id}`);
+            if (signal) {
+                let abortReason: unknown;
+                try { abortReason = JSON.parse(signal)?.reason; } catch { /* Legacy abort signal. */ }
+                if (abortReason === 'comment_deleted' || abortReason === 'comment_edited') {
+                    return { status: 'cancelled', reason: abortReason };
+                }
+            }
+        }
+
+        if (requiresReadiness && !isReady()) return delay();
+        return null;
+    };
+}
 
 export interface WorkerIntakeReadinessDeps {
     agents: readonly AgentConfig[];

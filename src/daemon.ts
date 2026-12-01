@@ -98,8 +98,7 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
         readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeBlocker(redisClient),
-        processCommentEvent: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) =>
-            processCommentEvent(payload, eventType, correlationId, getCommentConfig())
+        processCommentEvent,
     };
 }
 
@@ -353,8 +352,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
             issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
             commentProcessor: processCommentEventWrapper,
             readIntakeBlocker: () => readAgentIntakeBlocker(redisClient),
-            commentDeletedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentDeleted(payload, eventType, correlationId, getCommentConfig()),
-            commentEditedHandler: (payload: CommentPayload, eventType: CommentEventType, correlationId: string) => handleCommentEdited(payload, eventType, correlationId, getCommentConfig()),
+            commentDeletedHandler: handleCommentDeletedWrapper,
+            commentEditedHandler: handleCommentEditedWrapper,
             redisClient,
             repositoryFilter: monitoredRepositoryFilter,
         });
@@ -514,8 +513,8 @@ const processCommentEventWrapper = (
 ): Promise<void | DeliveryDisposition> => processCommentEvent(payload, eventType, correlationId, getCommentConfig(blocker));
 const handleCommentDeletedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
     handleCommentDeleted(payload, eventType, correlationId, getCommentConfig());
-const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string): Promise<void> =>
-    handleCommentEdited(payload, eventType, correlationId, getCommentConfig());
+const handleCommentEditedWrapper = (payload: CommentPayload, eventType: CommentEventType, correlationId: string, blocker?: AgentIntakeBlocker): Promise<void> =>
+    handleCommentEdited(payload, eventType, correlationId, getCommentConfig(blocker));
 
 export {
     fetchIssuesForRepo,
