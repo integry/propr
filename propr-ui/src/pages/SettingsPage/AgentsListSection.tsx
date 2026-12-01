@@ -63,6 +63,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   const runtimeData = useAgentExecutionCapabilities(!loading);
   const [showModal, setShowModal] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
+  const [editMode, setEditMode] = useState<'agent' | 'models' | 'discover'>('agent');
   const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
   const [credentialMessage, setCredentialMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -73,12 +74,14 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   React.useEffect(() => {
     if (showAddModal && !readOnly) {
       setEditingAgent(null);
+      setEditMode('agent');
       setShowModal(true);
     }
   }, [readOnly, showAddModal]);
 
-  const handleEditAgent = (agent: AgentConfig) => {
+  const handleEditAgent = (agent: AgentConfig, mode: typeof editMode = 'agent') => {
     setEditingAgent(agent);
+    setEditMode(mode);
     setShowModal(true);
   };
 
@@ -129,6 +132,8 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
     }
     if (options?.loginAfterSave) {
       setLoginAgent(savedAgents.find(saved => saved.id === agent.id) ?? agent);
+    } else if (agent.type === 'pi' && existingIndex < 0) {
+      handleEditAgent(savedAgents.find(saved => saved.id === agent.id) ?? agent, 'discover');
     }
   };
 
@@ -161,6 +166,8 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
               onRecheck={() => recheck(agent.id)}
               onLogin={() => setLoginAgent(agent)}
               onEdit={() => handleEditAgent(agent)}
+              onEditModels={() => handleEditAgent(agent, 'models')}
+              onDiscoverModels={() => handleEditAgent(agent, 'discover')}
               onDelete={() => handleDeleteAgent(agent)}
               onToggle={() => handleToggleAgent(agent)}
               onSelectModel={onSelectModel}
@@ -200,6 +207,8 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
       {showModal && (
         <AgentConfigModal
           agent={editingAgent}
+          modelsOnly={editMode !== 'agent'}
+          refreshPiModels={editMode === 'discover'}
           existingAliases={existingAliases}
           onClose={() => {
             setShowModal(false);
@@ -216,6 +225,11 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
         <AgentLoginModal
           key={loginAgent.id}
           agent={loginAgent}
+          onPiLoginSucceeded={() => {
+            setLoginAgent(null);
+            recheck(loginAgent.id, false);
+            handleEditAgent(agents.find(agent => agent.id === loginAgent.id) ?? loginAgent, 'discover');
+          }}
           onClose={() => {
             recheck(loginAgent.id, loginAgent.type !== 'pi');
             setLoginAgent(null);

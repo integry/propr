@@ -180,7 +180,10 @@ test('Pi status checks leave both Sprite slots free and can supersede a single q
 
     fs.writeFileSync(auth, JSON.stringify({ anthropic: { type: 'oauth', access: 'a', refresh: 'r' } }));
     assert.equal(await agent.healthCheck(), true);
-    assert.deepEqual((await Promise.all([first, repeated])).map(result => result.status), ['ready', 'ready']);
+    for (const result of await Promise.all([first, repeated])) {
+        assert.equal(result.status, 'ready');
+        assert.equal(result.checkedProvider, undefined);
+    }
     assert.equal(provider.created.length, 2);
     await Promise.all(handles.map(handle => handle.stop()));
     await Promise.all(handles.map(handle => handle.release!()));
@@ -203,6 +206,7 @@ describe('PiAgent.checkCredentials', () => {
             stdout: '{"status":"not_ready","provider":"anthropic","reason":"credentials_not_configured"}', stderr: '', exitCode: 1,
         }));
         assert.equal(missing.reason, 'different_provider_configured');
+        assert.equal(missing.checkedProvider, 'anthropic');
         assert.deepEqual(missing.providerStatuses, { anthropic: 'not_ready', 'openai-codex': 'ready' });
 
         fs.writeFileSync(authPath, JSON.stringify({ anthropic: { type: 'api_key', key: 'test-key' }, 'openai-codex': codex }));
@@ -210,6 +214,7 @@ describe('PiAgent.checkCredentials', () => {
             stdout: '{"status":"invalid","provider":"anthropic","reason":"invalid_state"}', stderr: '', exitCode: 2,
         }));
         assert.equal(invalid.status, 'invalid');
+        assert.equal(invalid.checkedProvider, 'anthropic');
         assert.deepEqual(invalid.providerStatuses, { anthropic: 'invalid', 'openai-codex': 'ready' });
     });
 

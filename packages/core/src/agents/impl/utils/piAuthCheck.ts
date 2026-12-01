@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { describePiAuthStoreRefusal, getPiLoginProviders, getPiProviderApiKeyEnv, interpretPiAuthCheckResult, isValidAgentLoginProvider,
+import { findEnvKeys } from '@earendil-works/pi-ai/compat';
+import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
+import { describePiAuthStoreRefusal, getPiLoginProviders, interpretPiAuthCheckResult, isValidAgentLoginProvider,
     parsePiAuthCheckResult, piAuthStoreRefusalReason, type PiAuthStoreRefusal } from '@propr/shared';
 import { AgentConfigPathUnavailableError, resolveConfigPath } from '../../../config/agentConfigPaths.js';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
@@ -32,6 +34,11 @@ export function piAuthProvider(model: string): string {
 const isObject = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
 const nonEmpty = (value: unknown) => typeof value === 'string' && Boolean(value.trim());
+
+export function getConfiguredPiEnvKeys(provider: string, env: Record<string, string>): string[] {
+    // Pi also searches process.env. Only values forwarded to the agent count here.
+    return findEnvKeys(provider, env)?.filter(name => Object.hasOwn(env, name) && nonEmpty(env[name])) ?? [];
+}
 
 function refusedPiAuthStore(provider: string, refusal: PiAuthStoreRefusal): AgentCredentialCheckResult {
     return { status: 'invalid', provider, reason: piAuthStoreRefusalReason(refusal), message: describePiAuthStoreRefusal(refusal, provider) };
@@ -76,11 +83,17 @@ function parseStoredPiAuth(
 /** Preserve the CLI verdict for its provider and use the local store for the rest. */
 export function withStoredPiProviderStatuses(checked: AgentCredentialCheckResult, stored: AgentCredentialCheckResult): AgentCredentialCheckResult {
     if (!stored.providerStatuses || !stored.provider) return checked;
-    if (checked.status === 'not_ready' && checked.reason === 'credentials_not_configured' && stored.status === 'not_ready') return stored;
-    return { ...checked, providerStatuses: { ...stored.providerStatuses, [stored.provider]: checked.status } };
+    if (checked.provider === stored.provider && checked.status === 'not_ready'
+        && checked.reason === 'credentials_not_configured' && stored.status === 'not_ready') {
+        return { ...stored, checkedProvider: checked.checkedProvider };
+    }
+    return {
+        ...checked,
+        providerStatuses: { ...stored.providerStatuses, ...(checked.provider && { [checked.provider]: checked.status }) },
+    };
 }
 
-function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)) {
+function storedPiAuth(config: AgentConfig, provider: string, configPath = resolvePiConfigPath(config)): { fingerprint: string; result: AgentCredentialCheckResult } {
     let content: Buffer | undefined;
     let refusal: PiAuthStoreRefusal | undefined;
     try {
@@ -91,19 +104,32 @@ function storedPiAuth(config: AgentConfig, provider: string, configPath = resolv
         refusal = 'unreadable';
     }
     const env = forwardablePiEnvVars(config.envVars);
-    const envKey = (id: string) => {
-        const name = getPiProviderApiKeyEnv(id);
-        return name && env[name];
-    };
-    const modelProviders = getPiLoginProviders(config.supportedModels, config.defaultModel);
-    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal, envKey(provider),
-        modelProviders.map(id => [id, nonEmpty(envKey(id))])]))
+    const keysByProvider = new Map<string, string[]>(getBuiltinProviders().map(id => [id, getConfiguredPiEnvKeys(id, env)]));
+    const hasKey = (id: string) => Boolean(keysByProvider.get(id)?.length);
+    const keyedProviders = [...keysByProvider.keys()].filter(hasKey);
+    const modelProviders = [...new Set([...getPiLoginProviders(config.supportedModels, config.defaultModel), ...keyedProviders])];
+    const fingerprint = createHash('sha256').update(JSON.stringify([provider, configPath, refusal,
+        keysByProvider.get(provider)?.map(name => [name, env[name]]), modelProviders.map(id => [id, hasKey(id)])]))
         .update(content ?? '').digest('hex');
-    const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, id => nonEmpty(envKey(id)));
-    if (!result.providerStatuses && nonEmpty(envKey(provider))) {
-        return { fingerprint, result: { status: 'ready', provider, authType: 'api_key' } as const };
-    }
-    return { fingerprint, result };
+    const result = refusal ? refusedPiAuthStore(provider, refusal) : parseStoredPiAuth(content, provider, modelProviders, hasKey);
+    if (result.providerStatuses || !keyedProviders.length) return { fingerprint, result };
+
+    // Refusing the store does not affect credentials Pi receives through its environment.
+    const providerStatuses = { [provider]: result.status, ...Object.fromEntries(keyedProviders.map(id => [id, 'ready' as const])) };
+    return {
+        fingerprint,
+        result: keyedProviders.includes(provider)
+            ? { status: 'ready', provider, authType: 'api_key', providerStatuses }
+            : { ...result, providerStatuses },
+    };
+}
+
+/** Provider IDs with a stored login or configured API key. No CLI run is needed. */
+export function getStoredPiProviders(config: AgentConfig, configPath?: string): string[] {
+    const { result } = storedPiAuth(config, 'anthropic', configPath);
+    return Object.entries(result.providerStatuses ?? (result.provider ? { [result.provider]: result.status } : {}))
+        .filter(([, status]) => status === 'ready')
+        .map(([provider]) => provider);
 }
 
 const remoteChecks = new Map<string, {
@@ -215,7 +241,8 @@ export async function runPiAuthCheck(invocation: PiRunInvocation | PiDockerInvoc
         const detail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 500) || 'no output';
         throw new Error(`pi auth check could not run (exit code ${exitCode ?? 'none'}): ${detail}`);
     }
-    return withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, exitCode, provider), stderr);
+    const result = withPiAuthStoreRefusal(parsePiAuthCheckOutput(stdout, exitCode, provider), stderr);
+    return result.provider === provider ? { ...result, checkedProvider: provider } : result;
 }
 
 /**

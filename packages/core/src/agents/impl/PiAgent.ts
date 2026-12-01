@@ -297,8 +297,10 @@ export class PiAgent implements Agent {
      * read-only (no network, read-only credential mount, no write-back).
      */
     async discoverModels(run?: PiAuthCheckRunner): Promise<PiDiscoveredModel[]> {
-        const invocation = buildPiModelDiscoveryRunSpec({ config: this.config, configPath: resolvePiConfigPath(this.config) });
-        const models = await runPiModelDiscovery(invocation, { config: this.config, run });
+        const configPath = resolvePiConfigPath(this.config);
+        const models = await runPiModelDiscovery(
+            buildPiModelDiscoveryRunSpec({ config: this.config, configPath }), { config: this.config, run },
+        );
         logger.info({ agentAlias: this.config.alias, models: models.length, providers: [...new Set(models.map(model => model.provider))] }, 'Pi model discovery finished');
         return models;
     }

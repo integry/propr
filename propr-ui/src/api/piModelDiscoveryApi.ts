@@ -27,6 +27,8 @@ export interface PiModelDiscoveryResult {
   agentId: string;
   models: PiDiscoveredModelEntry[];
   providers: string[];
+  /** Saved environment key names that listed providers depend on. */
+  providerEnvKeys: Record<string, { names: string[]; requireAll?: true }>;
   catalog: PiCatalogModelCredentialState[];
   discoveredAt: string;
   expiresAt: string;

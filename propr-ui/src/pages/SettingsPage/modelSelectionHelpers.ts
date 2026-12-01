@@ -172,8 +172,8 @@ function buildSyntheticModel(agentType: AgentType, modelId: string): ModelInfo {
   };
 }
 
-export function buildSelectableModels(agentType: AgentType, modelIds: string[]): ModelInfo[] {
-  const staticModels = AGENT_MODELS[agentType] || [];
+export function buildSelectableModels(agentType: AgentType, modelIds: string[], includeCatalog = true): ModelInfo[] {
+  const staticModels = includeCatalog ? AGENT_MODELS[agentType] || [] : [];
   const modelMap = new Map<string, ModelInfo>();
   for (const model of staticModels) modelMap.set(model.id, model);
   for (const modelId of modelIds) {

@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
+import { formatGitHubActor, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
@@ -83,7 +83,7 @@ export function buildCombinedComment(unprocessedComments: UnprocessedComment[]):
         combinedBodyHtml = unprocessedComments[0].body_html;
         commentAuthors = [unprocessedComments[0].author];
     } else {
-        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by @${comment.author}):\n${comment.body}`).join('\n\n---\n\n');
+        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
         // Combine HTML content too (for signed image URLs)
         const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
         combinedBodyHtml = htmlParts.length > 0 ? htmlParts.join('\n') : undefined;
