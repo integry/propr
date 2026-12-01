@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, KeyRound, LoaderCircle, Unplug, X } from 'lucide-react';
+import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
 import { SettingsSection, SettingsStatus } from './SettingsLayout';
 import {
   disconnectVisualPreviewAuth,
@@ -264,5 +265,15 @@ const VisualPreviewAuthSection: React.FC<{ connectInlineConfigured?: boolean }> 
     </SettingsSection>
   );
 };
+
+export function VisualPreviewUploadSettings() {
+  const [connectInlineConfigured, setConnectInlineConfigured] = useState(false);
+  return (
+    <div className="space-y-10">
+      <VisualPreviewAuthSection connectInlineConfigured={connectInlineConfigured} />
+      <ManagedPreviewStorageSection onInlineAvailabilityChange={setConnectInlineConfigured} />
+    </div>
+  );
+}
 
 export default VisualPreviewAuthSection;

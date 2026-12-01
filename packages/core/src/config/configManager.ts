@@ -82,9 +82,7 @@ export interface VisualPreviewSettings {
 }
 
 export function normalizeStoredVisualPreviewSettings(value: unknown): VisualPreviewSettings {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        return { enabled: false, types: ['image'] };
-    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { enabled: false, types: ['image'] };
 
     const candidate = value as Partial<VisualPreviewSettings>;
     const types = Array.isArray(candidate.types)
@@ -97,7 +95,7 @@ export function normalizeStoredVisualPreviewSettings(value: unknown): VisualPrev
     return {
         enabled: candidate.enabled === true,
         ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: normalizeGitHubAttachmentPlanOverride(candidate.githubAttachmentPlan) } : {}),
-    ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
+        ...(isConnectInlinePreviewPolicy(candidate.connectInlinePreview) ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
         types: types.length > 0 ? types : ['image'],
         ...(instructions ? { instructions } : {})
     };

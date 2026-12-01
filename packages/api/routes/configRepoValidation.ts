@@ -239,12 +239,12 @@ export function preserveRepoVisualPreview(
   const inlinePolicyEdits = new Map<string, NonNullable<VisualPreviewSettings['connectInlinePreview']>>();
   const previousInlinePolicies = new Map(previousRepos.flatMap(repo => {
     const policy = repo.visualPreview?.connectInlinePreview;
-    return isConnectInlinePreviewPolicy(policy) ? [[repo.name.trim().toLowerCase(), policy] as const] : [];
+    return isConnectInlinePreviewPolicy(policy) ? [[repositoryKeyOf(repo.name), policy] as const] : [];
   }));
   normalizedRepos.forEach((repo, index) => {
     const incoming = incomingRepos[index] as Partial<RepoToMonitor>;
     if (incoming.visualPreview !== undefined) {
-      const repositoryKey = repo.name.trim().toLowerCase();
+      const repositoryKey = repositoryKeyOf(repo.name);
       const normalized = normalizeStoredVisualPreviewSettings(repo.visualPreview);
       if (!explicitByRepository.has(repositoryKey)) explicitByRepository.set(repositoryKey, normalized);
       const previous = previousRepos.find(candidate => candidate.id === repo.id);
@@ -258,10 +258,8 @@ export function preserveRepoVisualPreview(
   });
 
   return normalizedRepos.map(repo => {
-    const repositoryKey = repo.name.trim().toLowerCase();
-    const previousMatches = previousRepos.filter(
-      candidate => candidate.name.trim().toLowerCase() === repositoryKey
-    );
+    const repositoryKey = repositoryKeyOf(repo.name);
+    const previousMatches = previousRepos.filter(candidate => repositoryKeyOf(candidate.name) === repositoryKey);
     const configured = previousMatches.find(
       candidate => normalizeStoredVisualPreviewSettings(candidate.visualPreview).enabled
     ) ?? previousMatches.find(candidate => candidate.visualPreview !== undefined);
@@ -307,11 +305,9 @@ function normalizeVisualPreview(value: unknown, repoName: string): ValidationRes
   if (candidate.enabled && types.value.length === 0) {
     return failure(`Invalid visualPreview.types format for ${repoName}: select at least one type when previews are enabled`);
   }
-  if (candidate.instructions !== undefined && typeof candidate.instructions !== 'string') {
-    return failure(`Invalid visualPreview.instructions format for ${repoName}: must be a string`);
-  }
-  const instructions = candidate.instructions?.trim();
-  if (instructions && instructions.length > MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH) {
+  const instructions = normalizeOptionalString(candidate.instructions, 'visualPreview.instructions', repoName);
+  if (!instructions.ok) return instructions;
+  if (instructions.value && instructions.value.length > MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH) {
     return failure(`Invalid visualPreview.instructions format for ${repoName}: must be ${MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH} characters or fewer`);
   }
 
@@ -320,7 +316,7 @@ function normalizeVisualPreview(value: unknown, repoName: string): ValidationRes
     ...(candidate.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: candidate.githubAttachmentPlan } : {}),
     ...(candidate.connectInlinePreview !== undefined ? { connectInlinePreview: candidate.connectInlinePreview } : {}),
     types: types.value.length > 0 ? types.value : ['image'],
-    ...(instructions ? { instructions } : {})
+    ...(instructions.value ? { instructions: instructions.value } : {})
   });
 }
 

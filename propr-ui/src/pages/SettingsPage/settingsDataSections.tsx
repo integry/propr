@@ -1,9 +1,7 @@
-import { useState } from 'react';
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
-import VisualPreviewAuthSection from './VisualPreviewAuthSection';
-import ManagedPreviewStorageSection from './ManagedPreviewStorageSection';
+import { VisualPreviewUploadSettings } from './VisualPreviewAuthSection';
 import MaintenanceSection from './MaintenanceSection';
 import IdleShutdownSection from './IdleShutdownSection';
 import InstanceSpritesSection from './InstanceSpritesSection';
@@ -22,16 +20,6 @@ export function agentExtensionSections(): SettingsNavigationSection[] {
       content: <AgentRuntimePackagesSection />
     },
   ];
-}
-
-function VisualPreviewUploadSettings() {
-  const [connectInlineConfigured, setConnectInlineConfigured] = useState(false);
-  return (
-    <div className="space-y-10">
-      <VisualPreviewAuthSection connectInlineConfigured={connectInlineConfigured} />
-      <ManagedPreviewStorageSection onInlineAvailabilityChange={setConnectInlineConfigured} />
-    </div>
-  );
 }
 
 export function settingsDataSections(): SettingsNavigationSection[] {
