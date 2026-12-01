@@ -1,151 +1,155 @@
-/**
- * Connect frames for opt-in idle shutdown (issue #3770, paired with
- * integry/propr-routing#335).
- *
- *   - `wake_hint`: `{ type: 'wake_hint', reason: 'idle_shutdown', nextDueAt }`
- *     — sent before an idle exit. `nextDueAt` is ISO-8601, or null when only
- *     a delivery should wake the instance.
- *   - `replay`: `{ type: 'replay', reason: 'idle_wake', since }` — sent after
- *     the first connection following an idle wake, asking for the deliveries
- *     cached while the instance was stopped.
- *
- * Sending a frame proves nothing about the relay. Each one must be accepted
- * with a matching frame on the same socket within {@link IDLE_FRAME_ACK_TIMEOUT_MS}:
- *
- *   - `wake_hint_ack`: the relay will wake the instance at `nextDueAt` (or on
- *     a delivery) and replay its cached deliveries on `replay`;
- *   - `replay_ack`: the relay has accepted the replay request.
- *
- * A relay without this support (today's relay answers unknown frames with an
- * `error` frame) never acknowledges, so the daemon does not stop, and a wake
- * keeps its replay pending instead of assuming it happened.
- */
+import logger from '../utils/logger.js';
+import { toHttpOrigin, type FetchLike, type MinimalWebSocket, type RoutingFrame } from './routingWebSocketProtocol.js';
 
-import type { MinimalWebSocket } from './routingWebSocketProtocol.js';
+const WAKE_HINT_TIMEOUT_MS = 10_000;
+const WAKE_HINT_RETRY_DELAY_MS = 60_000;
 
-export const WAKE_HINT_FRAME_TYPE = 'wake_hint';
-export const REPLAY_FRAME_TYPE = 'replay';
-export const WAKE_HINT_ACK_FRAME_TYPE = 'wake_hint_ack';
-export const REPLAY_ACK_FRAME_TYPE = 'replay_ack';
-export const IDLE_FRAME_ACK_TIMEOUT_MS = 10_000;
-
-export function buildWakeHintFrame(nextDueAt: string | null): Record<string, unknown> {
-    return { type: WAKE_HINT_FRAME_TYPE, reason: 'idle_shutdown', nextDueAt };
+interface RoutingIdleWakeOptions {
+    routingUrl: string;
+    relayToken: string;
+    wakeTarget?: string;
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+    now: () => number;
 }
 
-export function buildReplayFrame(since: string | null): Record<string, unknown> {
-    return { type: REPLAY_FRAME_TYPE, reason: 'idle_wake', since };
+interface WakeOverflow {
+    dropped: number;
+    firstDroppedAt?: string;
+    lastDroppedAt?: string;
 }
 
-/** Whether the relay on the current connection accepted a wake hint. */
-export type IdleWakeSupport = 'unknown' | 'accepted' | 'rejected';
-
-type AckOutcome = 'accepted' | 'unanswered' | 'dropped';
-
-interface AckWaiter {
-    type: string;
-    socket: MinimalWebSocket;
-    resolve: (outcome: AckOutcome) => void;
-}
-
-interface PendingReplay {
-    since: string | null;
-    promise: Promise<boolean>;
-    resolve: (accepted: boolean) => void;
-    /** The socket the request is outstanding on, if any. */
-    socket: MinimalWebSocket | null;
-}
-
-/** The idle wake/replay exchange on the routing socket; the intake service forwards socket events here. */
+/** The HTTP wake hint and the automatic replay confirmation on Connect's first hello. */
 export class RoutingIdleWake {
-    private readonly waiters = new Set<AckWaiter>();
-    private support: IdleWakeSupport = 'unknown';
-    private replay: PendingReplay | null = null;
+    private failure: { detail: string; retryAt: number } | null = null;
+    private socket: MinimalWebSocket | null = null;
+    private confirmed = false;
+    private readonly waiters = new Set<(confirmed: boolean) => void>();
 
-    constructor(
-        private readonly send: (frame: Record<string, unknown>, socket: MinimalWebSocket) => boolean,
-        private readonly ackTimeoutMs: number = IDLE_FRAME_ACK_TIMEOUT_MS,
-    ) {}
+    constructor(private readonly options: RoutingIdleWakeOptions) {}
 
-    get wakeSupport(): IdleWakeSupport {
-        return this.support;
+    get wakeHintProblem(): string | null {
+        // Surface failures in idle status, then unblock the detector so it can try another drain.
+        return this.failure && this.options.now() < this.failure.retryAt ? this.failure.detail : null;
     }
 
-    /** A new connection: support is unknown again (the relay may have changed); send a pending replay. */
+    async sendWakeHint(nextDueAt: string | null): Promise<boolean> {
+        const signal = AbortSignal.timeout(this.options.timeoutMs ?? WAKE_HINT_TIMEOUT_MS);
+        let detail: string;
+        try {
+            const response = await this.relayRequest('POST', '/v1/wake-hint', { wake_at: nextDueAt }, signal);
+            if (response.ok) {
+                this.failure = null;
+                return true;
+            }
+            detail = response.status === 404
+                ? await this.handleMissingTarget(response, signal)
+                : `wake hint returned HTTP ${response.status}`;
+        } catch {
+            detail = signal.aborted ? 'wake hint request timed out' : 'wake hint request failed';
+        }
+        this.failure = { detail, retryAt: this.options.now() + WAKE_HINT_RETRY_DELAY_MS };
+        logger.warn({ nextDueAt, reason: detail }, 'Connect idle wake hint failed');
+        return false;
+    }
+
+    private async handleMissingTarget(response: Response, signal: AbortSignal): Promise<string> {
+        const body = await response.json().catch(() => null) as { error?: { code?: string } } | null;
+        signal.throwIfAborted();
+        if (body?.error?.code !== 'wake_target_not_found') return 'wake hint returned HTTP 404';
+        const prefix = 'wake target missing (HTTP 404 wake_target_not_found)';
+        if (!this.options.wakeTarget) return `${prefix}. Register a wake target for this relay token`;
+
+        try {
+            const registered = await this.relayRequest('PUT', '/v1/wake-target', { url: this.options.wakeTarget }, signal);
+            return registered.ok
+                ? `${prefix}. Wake target re-registered. Retrying on a later idle drain`
+                : `${prefix}. Re-registration returned HTTP ${registered.status}`;
+        } catch {
+            return `${prefix}. Re-registration ${signal.aborted ? 'timed out' : 'failed'}`;
+        }
+    }
+
+    private async relayRequest(method: string, path: string, body: object, signal: AbortSignal): Promise<Response> {
+        const fetcher = this.options.fetchImpl ?? fetch;
+        const response = await fetcher(`${toHttpOrigin(this.options.routingUrl)}${path}`, {
+            method,
+            redirect: 'error',
+            headers: { authorization: `Bearer ${this.options.relayToken}`, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            signal,
+        });
+        signal.throwIfAborted();
+        // Only the hint's 404 body distinguishes a missing wake target from an unsupported endpoint.
+        if (method !== 'POST' || response.status !== 404) void response.body?.cancel().catch(() => undefined);
+        return response;
+    }
+
     opened(socket: MinimalWebSocket): void {
-        this.support = 'unknown';
-        void this.sendReplay(socket);
+        this.socket = socket;
+        this.confirmed = false;
     }
 
-    /** The socket closed: whatever waited on it was not accepted. */
     closed(socket: MinimalWebSocket): void {
-        for (const waiter of [...this.waiters]) if (waiter.socket === socket) this.settle(waiter, 'dropped');
+        if (socket === this.socket) {
+            this.socket = null;
+            this.confirmed = false;
+        }
     }
 
     stopped(): void {
-        for (const waiter of [...this.waiters]) this.settle(waiter, 'unanswered');
-        const replay = this.replay;
-        this.replay = null;
-        replay?.resolve(false);
+        this.socket = null;
+        this.confirmed = false;
+        this.resolveWaiters(false);
     }
 
-    /** Consume an acknowledgement frame; returns false for anything else. */
-    handle(frame: { type?: string }, socket: MinimalWebSocket): boolean {
-        if (frame.type !== WAKE_HINT_ACK_FRAME_TYPE && frame.type !== REPLAY_ACK_FRAME_TYPE) return false;
-        for (const waiter of [...this.waiters]) if (waiter.type === frame.type && waiter.socket === socket) this.settle(waiter, 'accepted');
-        return true;
+    /** Also accepts a greeting that arrived before wake recovery finished reading the hint file. */
+    waitForWakeStatus(): Promise<boolean> {
+        if (this.confirmed) return Promise.resolve(true);
+        return new Promise(resolve => this.waiters.add(resolve));
     }
 
-    /** Resolves true only when the relay acknowledged the hint on this socket. */
-    async sendWakeHint(socket: MinimalWebSocket | null, nextDueAt: string | null): Promise<boolean> {
-        if (!socket) return false;
-        const accepted = (await this.exchange(socket, WAKE_HINT_ACK_FRAME_TYPE, buildWakeHintFrame(nextDueAt))) === 'accepted';
-        this.support = accepted ? 'accepted' : 'rejected';
-        return accepted;
+    handleWakeStatus(frame: RoutingFrame & { replayQueued?: number; overflow?: WakeOverflow | null }, socket: MinimalWebSocket): void {
+        if (socket !== this.socket || this.confirmed) return;
+        const { replayQueued, overflow } = frame;
+        if (typeof replayQueued !== 'number' || !Number.isSafeInteger(replayQueued) || replayQueued < 0) {
+            logger.warn('Discarding malformed Connect wake status');
+            return;
+        }
+
+        this.confirmed = true;
+        this.resolveWaiters(true);
+        logger.info({ replayQueued }, 'Connect confirmed automatic delivery replay on reconnect');
+        if (overflow && Number.isSafeInteger(overflow.dropped) && overflow.dropped > 0) {
+            logger.warn({ replayQueued, dropped: overflow.dropped }, 'Connect dropped deliveries while the instance was offline');
+            void notifyWakeOverflow(overflow, frame.sentAt).catch((error: Error) => {
+                logger.warn({ error: error.message }, 'Could not notify administrators about Connect delivery overflow');
+            });
+        }
     }
 
-    /**
-     * Ask for the replay now (when connected) or on the next connection.
-     * Resolves true once the relay accepts it, false when it does not answer
-     * on an open socket or the service stops. A socket that drops before an
-     * answer retries on the next connection.
-     */
-    requestReplay(socket: MinimalWebSocket | null, since: string | null): Promise<boolean> {
-        if (this.replay) return this.replay.promise;
-        let resolve!: (accepted: boolean) => void;
-        const promise = new Promise<boolean>(done => { resolve = done; });
-        this.replay = { since, promise, resolve, socket: null };
-        if (socket) void this.sendReplay(socket);
-        return promise;
+    private resolveWaiters(confirmed: boolean): void {
+        for (const resolve of this.waiters) resolve(confirmed);
+        this.waiters.clear();
     }
+}
 
-    private async sendReplay(socket: MinimalWebSocket): Promise<void> {
-        const pending = this.replay;
-        if (!pending || pending.socket === socket) return;
-        pending.socket = socket;
-        const outcome = await this.exchange(socket, REPLAY_ACK_FRAME_TYPE, buildReplayFrame(pending.since));
-        if (pending.socket === socket) pending.socket = null;
-        // A dropped socket is not an answer: ask again on the next connection.
-        if (this.replay !== pending || outcome === 'dropped') return;
-        this.replay = null;
-        pending.resolve(outcome === 'accepted');
-    }
-
-    private exchange(socket: MinimalWebSocket, ackType: string, frame: Record<string, unknown>): Promise<AckOutcome> {
-        return new Promise<AckOutcome>(resolve => {
-            const timer = setTimeout(() => this.settle(waiter, 'unanswered'), this.ackTimeoutMs);
-            const waiter: AckWaiter = {
-                type: ackType,
-                socket,
-                resolve: outcome => { clearTimeout(timer); resolve(outcome); },
-            };
-            this.waiters.add(waiter);
-            if (!this.send(frame, socket)) this.settle(waiter, 'dropped');
-        });
-    }
-
-    private settle(waiter: AckWaiter, outcome: AckOutcome): void {
-        if (!this.waiters.delete(waiter)) return;
-        waiter.resolve(outcome);
-    }
+async function notifyWakeOverflow(overflow: WakeOverflow, sentAt?: string): Promise<void> {
+    const { dropped, firstDroppedAt, lastDroppedAt } = overflow;
+    const { db } = await import('../db/connection.js');
+    const admins = await db('instance_members').distinct<{ github_user_id: string }[]>('github_user_id').where({ role: 'admin' });
+    if (!admins.length) return;
+    const recipients = admins.map(({ github_user_id }) => ({ userId: github_user_id, pushEnabled: true }));
+    const { createNotificationEvent } = await import('../services/notificationService.js');
+    const episode = lastDroppedAt ?? sentAt ?? new Date().toISOString();
+    await createNotificationEvent({
+        deduplicationKey: `connect-wake-overflow:${firstDroppedAt ?? episode}:${episode}`,
+        kind: 'system_failure',
+        severity: 'warning',
+        target: { type: 'system_failure', component: 'ProPR Connect', correlationId: episode },
+        title: 'Connect dropped deliveries while ProPR was offline',
+        body: `Connect's offline cache filled up and dropped ${dropped} GitHub ${dropped === 1 ? 'delivery' : 'deliveries'}. If you need the dropped events, redeliver them from GitHub.`,
+        actions: ['dismiss'],
+        metadata: { dropped },
+    }, recipients);
 }

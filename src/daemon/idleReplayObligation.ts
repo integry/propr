@@ -13,11 +13,10 @@ import {
 /**
  * The Connect replay obligation (issue #3770). Once an idle drain disconnects
  * Connect intake, the relay caches deliveries for the instance; they are
- * recovered only by a replay the relay acknowledges. The obligation lives in
- * the wake hint file (`connectReplay: 'pending'` plus its cursor) until then,
- * written before intake disconnects (so a crash mid-drain keeps it), whether
- * the drain ends in a stop (the next start asks) or is aborted (the daemon
- * asks as soon as intake reconnects).
+ * replayed automatically on reconnect. The obligation lives in the wake
+ * hint file (`connectReplay: 'pending'` plus its cursor) until Connect sends
+ * wake_status. It is written before intake disconnects so a crash mid-drain
+ * keeps it.
  */
 
 /**
@@ -122,24 +121,22 @@ export function recordAbortedDrainReplay(intakeStoppedAt: number, io: HintIo = {
 }
 
 /**
- * Ask the reconnecting relay for the replay `owed` holds, and release the
- * obligation only once it acknowledges. Not awaited by the drain: the request
- * waits for the next connection. A refusal, or a stop before an answer, leaves
- * it pending in the file (a later drain carries the cursor; the next start asks).
+ * Observe the reconnecting relay's wake status before releasing the replay
+ * obligation. A stop before the status arrives leaves the obligation pending
+ * in the file for the next start.
  */
-export async function requestOwedReplay(
-    routing: Pick<RoutingWebSocketIntakeService, 'requestReplay'>,
+export async function confirmOwedReplay(
+    routing: Pick<RoutingWebSocketIntakeService, 'waitForWakeStatus'>,
     owed: IdleWakeHint,
     io: HintIo = {},
 ): Promise<boolean> {
     const since = connectReplaySince(owed);
-    if (!(await routing.requestReplay(since))) {
-        logger.warn({ since }, 'Connect did not accept the replay of deliveries cached during the aborted idle drain; it stays pending');
+    if (!(await routing.waitForWakeStatus())) {
+        logger.warn({ since }, 'Connect closed before confirming automatic replay after the aborted idle drain; it stays pending');
         return false;
     }
-    logger.info({ since }, 'Connect accepted the replay of deliveries cached during the aborted idle drain');
     await recordAcceptedReplay(io, owed, since).catch((error: Error) => {
-        logger.warn({ error: error.message, file: resolveIdleWakeHintPath() }, 'Could not record the accepted replay in the idle wake hint');
+        logger.warn({ error: error.message, file: resolveIdleWakeHintPath() }, 'Could not record replay confirmation in the idle wake hint');
     });
     return true;
 }

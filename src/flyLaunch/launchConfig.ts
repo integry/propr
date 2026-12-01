@@ -165,6 +165,7 @@ export function applyLaunchEnv(
         if (stored) result.applied.push(name);
     };
     for (const [name, value] of Object.entries(config.env)) if (present(value)) fill(name, value, true);
+    if (config.connect?.wakeTarget) fill('PROPR_CONNECT_WAKE_TARGET', config.connect.wakeTarget, false);
     const keyPath = store.path(GITHUB_APP_KEY_FILE);
     if (options.keyExists(keyPath)) fill('GH_PRIVATE_KEY_PATH', keyPath, true);
     for (const [name, value] of Object.entries(launchDerivedEnv(env, options))) fill(name, value, false);

@@ -16,6 +16,7 @@ const {
     idleActivity,
     IdleActivityTracker,
     readIdleWakeHint,
+    RoutingWebSocketIntakeService,
     setIdleShutdownComposedProcess,
     startIdleShutdownListener,
     writeIdleWakeHint,
@@ -24,7 +25,7 @@ const { DEFAULT_IDLE_DRAIN_TIMINGS, drainIdleControlPlane, recoverFromIdleWake }
 const { stopDaemonProcess } = await import('../src/daemon/idleStopExit.js');
 const { recordAcceptedReplay } = await import('../src/daemon/idleReplayObligation.js');
 const { createDaemonWorkProducers } = await import('../src/daemon/workProducers.js');
-const { createDaemonActivitySources } = await import('../src/daemon/idleSignalSources.js');
+const { createDaemonActivitySources, createDaemonIdleSources } = await import('../src/daemon/idleSignalSources.js');
 const { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } = await import('../packages/api/idleShutdownIntegration.js');
 const { createBoundedExit } = await import('../src/allInOneConfig.js');
 const {
@@ -95,16 +96,14 @@ const TIMINGS = { quiesceTimeoutMs: 1_000, stopConfirmTimeoutMs: 1_000, deregist
 class FakeRouting {
     calls: string[] = [];
     stoppedAt: number | null = null;
-    replays: Array<string | null> = [];
-    /** Settles the outstanding replay request (the relay's answer). */
+    /** Settles the outstanding wait for Connect wake status. */
     answerReplay: (accepted: boolean) => void = () => undefined;
     constructor(private readonly acceptsWakeHint: boolean) {}
     async sendWakeHint() { this.calls.push('wake_hint'); return this.acceptsWakeHint; }
     async stop() { this.calls.push('stop'); this.stoppedAt ??= Date.now(); }
     async start() { this.calls.push('start'); }
-    requestReplay(since: string | null) {
-        this.calls.push('replay');
-        this.replays.push(since);
+    waitForWakeStatus() {
+        this.calls.push('wake_status');
         return new Promise<boolean>(resolve => { this.answerReplay = resolve; });
     }
 }
@@ -172,6 +171,88 @@ function context(hub: Hub, routing: FakeRouting | null, overrides: { collect?: (
     };
 }
 
+test('a successful HTTP wake hint allows the idle stop', async () => {
+    const nextDueAt = Date.now() + 60 * 60_000;
+    const calls: unknown[] = [];
+    const routing = new RoutingWebSocketIntakeService({
+        routingUrl: 'wss://routing.example',
+        relayToken: 'relay-secret',
+        webSocketFactory: class { on() {} close() {} } as never,
+        fetchImpl: async (url, init) => {
+            calls.push([url, init?.method, new Headers(init?.headers).get('authorization'), JSON.parse(String(init?.body))]);
+            return new Response(null, { status: 204 });
+        },
+    });
+    await routing.start();
+    try {
+        const { ctx, exits } = context(new Hub(), null);
+        const scheduled = { ...request, evaluation: { ...request.evaluation, nextDueAt } };
+        assert.equal(await drainIdleControlPlane(scheduled, { ...ctx, routing }), true);
+        assert.deepEqual(exits, [0]);
+        assert.deepEqual(calls, [
+            ['https://routing.example/v1/wake-hint', 'POST', 'Bearer relay-secret', { wake_at: new Date(nextDueAt).toISOString() }],
+        ]);
+        assert.equal(routing.getIdleWakeProblem(), null);
+    } finally {
+        await routing.stop();
+    }
+});
+
+for (const [failure, expectedProblem] of [
+    ['missing target', /HTTP 404 wake_target_not_found.*re-registered/],
+    ['server error', /HTTP 503/],
+    ['timeout', /timed out/],
+] as const) {
+    test(`an HTTP wake hint with ${failure} keeps intake running`, async () => {
+        const hub = new Hub();
+        const calls: unknown[] = [];
+        const wakeTarget = 'https://sample.fly.dev/wake';
+        let now = Date.now();
+        const routing = new RoutingWebSocketIntakeService({
+            routingUrl: 'wss://routing.example',
+            relayToken: 'relay-secret',
+            webSocketFactory: class { on() {} close() {} } as never,
+            wakeTarget,
+            wakeHintTimeoutMs: 30,
+            now: () => now,
+            fetchImpl: async (url, init) => {
+                calls.push([new URL(url).pathname, init?.method, JSON.parse(String(init?.body))]);
+                assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer relay-secret');
+                if (init?.method === 'PUT') return Response.json({ wake_target: { url: wakeTarget } });
+                if (failure === 'missing target') return Response.json({ error: { code: 'wake_target_not_found' } }, { status: 404 });
+                if (failure === 'server error') return new Response(null, { status: 503 });
+                return new Promise((_resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('Fetch was not aborted')), 1_000);
+                    init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(init.signal!.reason); }, { once: true });
+                });
+            },
+        });
+        await routing.start();
+        const stop = mock.method(routing, 'stop');
+        try {
+            const { ctx, exits } = context(hub, null);
+            assert.equal(await drainIdleControlPlane(request, { ...ctx, routing }), false);
+            assert.deepEqual(exits, []);
+            assert.equal(stop.mock.callCount(), 0);
+            assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false);
+            const sources = createDaemonIdleSources({
+                redis: ctx.redis, database: null as never, intakeMode: 'routing_websocket', composed: true,
+                connectInFlight: () => 0, connectIdleWakeProblem: () => routing.getIdleWakeProblem(),
+            });
+            assert.match((await sources['Connect idle wake']()).unavailable![0], expectedProblem);
+            assert.deepEqual(calls, [
+                ['/v1/wake-hint', 'POST', { wake_at: null }],
+                ...(failure === 'missing target' ? [['/v1/wake-target', 'PUT', { url: wakeTarget }]] : []),
+            ]);
+            now += 60_001;
+            assert.equal(routing.getIdleWakeProblem(), null, 'the next idle period can retry');
+        } finally {
+            stop.mock.restore();
+            await routing.stop();
+        }
+    });
+}
+
 test('a relay that does not acknowledge the wake hint keeps the instance running with intake untouched', async () => {
     const hub = new Hub();
     const routing = new FakeRouting(false);
@@ -200,7 +281,7 @@ test('a request that reaches the API during the drain aborts it before any worke
     assert.equal(await drainIdleControlPlane(request, ctx), false);
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(events, ['api quiesced', 're-check', 'api resumed']);
-    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'Connect intake resumes and asks for what was cached while disconnected');
+    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'Connect intake resumes and waits for automatic replay confirmation');
     assert.equal(api.tracker.quiescedIntent, null);
     assert.deepEqual(exits, []);
     await api.stop();
@@ -218,7 +299,7 @@ test('a wake hint file that cannot be written aborts the shutdown and restores i
     assert.equal(await drainIdleControlPlane(request, ctx), false);
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(events, ['api quiesced', 'api resumed']);
-    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'the replay is still requested in process');
+    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'the replay is still requested in process');
     assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false, 'no stop request was issued');
     assert.deepEqual(exits, []);
     await api.stop();
@@ -310,7 +391,7 @@ test('a stop while an earlier wake still owes its Connect replay keeps that repl
     const written = hints.at(-1) as { shutdownAt: string; connectReplay?: string; replaySince?: string };
     assert.notEqual(written.shutdownAt, owed.shutdownAt);
     assert.equal(written.connectReplay, 'pending');
-    assert.equal(written.replaySince, owed.shutdownAt, 'the next start asks for everything since shutdown A');
+    assert.equal(written.replaySince, owed.shutdownAt, 'the earlier pending interval is retained');
 
     // Once accepted, nothing is carried.
     const accepted = context(new Hub(), new FakeRouting(true), { readHint: async () => ({ ...owed, connectReplay: 'accepted' }) });
@@ -333,22 +414,21 @@ test('a successful stop owes the replay from before intake disconnected, not fro
     assert.ok(written.intakeStoppedAt, 'the disconnect time is recorded');
     assert.ok(Date.parse(written.intakeStoppedAt!) <= routing.stoppedAt!, 'taken before intake disconnected');
     assert.ok(Date.parse(written.intakeStoppedAt!) < Date.parse(written.shutdownAt));
-    assert.equal(connectReplaySince(written as never), written.intakeStoppedAt, 'the next start asks for everything since the disconnect');
+    assert.equal(connectReplaySince(written as never), written.intakeStoppedAt, 'the obligation starts at disconnect');
 });
 
-test('an aborted drain records the replay owed for its disconnection and asks for it after reconnecting', async () => {
+test('an aborted drain records the replay owed for its disconnection and waits for confirmation after reconnecting', async () => {
     const hub = new Hub();
     const routing = new FakeRouting(true);
     const hints = hintStore();
     const { ctx, exits } = context(hub, routing, { ...hints, collect: async () => ({ ...emptyIdleSignals(), httpRequests: 1 }) });
     assert.equal(await drainIdleControlPlane(request, ctx), false);
     assert.deepEqual(exits, []);
-    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay']);
+    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status']);
     const owed = hints.store.current!;
     assert.equal(owed.connectReplay, 'pending', 'the obligation is durable before the relay answers');
     assert.ok(owed.wokeAt, 'not a stop: the next plain start is not counted as a wake');
     assert.ok(Date.parse(owed.intakeStoppedAt!) <= routing.stoppedAt!);
-    assert.deepEqual(routing.replays, [owed.intakeStoppedAt], 'replay since the disconnect');
 
     // Kept pending until acknowledged, then released.
     routing.answerReplay(true);
@@ -356,19 +436,18 @@ test('an aborted drain records the replay owed for its disconnection and asks fo
     assert.equal(hints.store.current!.connectReplay, 'accepted');
 });
 
-test('an aborted drain whose replay is refused leaves it pending; an earlier owed replay keeps its cursor', async () => {
+test('an aborted drain without replay confirmation leaves it pending; an earlier owed replay keeps its cursor', async () => {
     const earlierStop = Date.UTC(2026, 10, 24, 2, 0, 0);
     const owedEarlier = { ...buildIdleWakeHint({ shutdownAt: earlierStop, reason: 'idle', idleForMs: 0, nextDue: [], connect: true, intakeStoppedAt: earlierStop - 10_000 }), wokeAt: new Date(earlierStop + 60_000).toISOString() };
     const routing = new FakeRouting(true);
     const hints = hintStore(owedEarlier);
     const { ctx } = context(new Hub(), routing, { ...hints, collect: async () => ({ ...emptyIdleSignals(), httpRequests: 1 }) });
     assert.equal(await drainIdleControlPlane(request, ctx), false);
-    assert.deepEqual(routing.replays, [new Date(earlierStop - 10_000).toISOString()], 'the earliest owed cursor covers this disconnection too');
     assert.equal(hints.store.current!.replaySince, new Date(earlierStop - 10_000).toISOString(), 'the earlier obligation\'s cursor is kept');
     assert.ok(Date.parse(hints.store.current!.intakeStoppedAt!) <= routing.stoppedAt!, 'alongside this disconnection');
     routing.answerReplay(false);
     await settle();
-    assert.equal(hints.store.current!.connectReplay, 'pending', 'requested again by a later drain or start');
+    assert.equal(hints.store.current!.connectReplay, 'pending', 'awaited on the next connection');
 });
 
 test('an earlier replay accepted during the drain does not release the replay owed for this disconnection', async () => {
@@ -378,7 +457,7 @@ test('an earlier replay accepted during the drain does not release the replay ow
     const hints = hintStore(owedEarlier);
     const { ctx } = context(new Hub(), routing, {
         ...hints,
-        // The relay acknowledges the replay the earlier wake asked for, after intake disconnected for this drain.
+        // The earlier connection confirmed automatic replay, after intake disconnected for this drain.
         collect: async () => {
             await recordAcceptedReplay(hints, owedEarlier as never, connectReplaySince(owedEarlier));
             return { ...emptyIdleSignals(), httpRequests: 1 };
@@ -388,7 +467,6 @@ test('an earlier replay accepted during the drain does not release the replay ow
     const owed = hints.store.current!;
     assert.equal(owed.connectReplay, 'pending', 'deliveries cached since this disconnection are still owed');
     assert.equal(owed.replaySince, undefined, 'only the earlier cursor is released');
-    assert.deepEqual(routing.replays, [owed.intakeStoppedAt]);
     assert.ok(Date.parse(owed.intakeStoppedAt!) <= routing.stoppedAt!);
 });
 
@@ -402,26 +480,26 @@ async function crashAfterDisconnect(hub: Hub, routing: FakeRouting) {
 }
 
 async function restart(hub: Hub) {
-    const replays: string[] = [];
+    let waitingForWakeStatus = false;
     let answer: (accepted: boolean) => void = () => undefined;
     const redis = hub.connect();
     const recovered = recoverFromIdleWake({
         redis,
-        routingService: { requestReplay: (since: string | null) => { replays.push(since!); return new Promise<boolean>(resolve => { answer = resolve; }); } },
+        routingService: { waitForWakeStatus: () => { waitingForWakeStatus = true; return new Promise<boolean>(resolve => { answer = resolve; }); } },
         processStartedAt: Date.now(),
         waitMs: 0,
     });
-    for (let attempt = 0; attempt < 200 && replays.length === 0; attempt += 1) await new Promise(resolve => setTimeout(resolve, 5));
+    for (let attempt = 0; attempt < 200 && !waitingForWakeStatus; attempt += 1) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(waitingForWakeStatus, true);
     answer(true);
     await recovered;
-    return replays;
 }
 
 for (const [label, before] of [
     ['no hint file', null],
     ['a consumed hint whose replay was accepted', { ...buildIdleWakeHint({ shutdownAt: Date.UTC(2026, 10, 24, 2, 0, 0), reason: 'idle', idleForMs: 0, nextDue: [], connect: true }), wokeAt: new Date(Date.UTC(2026, 10, 24, 2, 5, 0)).toISOString(), connectReplay: 'accepted' as const }],
 ] as const) {
-    test(`a crash right after intake disconnects leaves the replay owed (${label}), and the restart asks for it from before the disconnect`, async () => {
+    test(`a crash right after intake disconnects leaves the replay owed (${label}), and reconnect confirms it`, async () => {
         await rm(process.env.PROPR_IDLE_WAKE_HINT_FILE!, { force: true });
         if (before) await writeIdleWakeHint(before);
         const hub = new Hub();
@@ -431,10 +509,10 @@ for (const [label, before] of [
         const cachedAt = Date.now();
         assert.ok(cachedAt >= routing.stoppedAt!);
 
-        const replays = await restart(hub);
-        assert.equal(replays.length, 1, 'the restart asks Connect for the cached deliveries');
-        assert.ok(Date.parse(replays[0]) <= routing.stoppedAt!, 'from before the disconnect');
-        assert.ok(Date.parse(replays[0]) <= cachedAt, 'the delivery cached mid-drain is inside the replay');
+        const pending = (await readIdleWakeHint())!;
+        assert.ok(Date.parse(connectReplaySince(pending)) <= routing.stoppedAt!, 'recorded before intake disconnected');
+        assert.ok(Date.parse(connectReplaySince(pending)) <= cachedAt, 'the obligation covers the disconnected interval');
+        await restart(hub);
         assert.equal(hub.strings.has(IDLE_LAST_WAKE_REDIS_KEY), false, 'the drain never stopped the instance: the restart is not a wake');
         assert.equal(hub.strings.has(IDLE_LAST_SHUTDOWN_REDIS_KEY), false, 'nor a completed idle shutdown');
         const after = await readIdleWakeHint();
@@ -447,7 +525,9 @@ test('a crash mid-drain keeps an earlier replay\'s cursor', async () => {
     await writeIdleWakeHint({ ...buildIdleWakeHint({ shutdownAt: earlierStop, reason: 'idle', idleForMs: 0, nextDue: [], connect: true, intakeStoppedAt: earlierStop - 10_000 }), wokeAt: new Date(earlierStop + 60_000).toISOString() });
     const hub = new Hub();
     await crashAfterDisconnect(hub, new FakeRouting(true));
-    assert.deepEqual(await restart(hub), [new Date(earlierStop - 10_000).toISOString()]);
+    assert.equal(connectReplaySince((await readIdleWakeHint())!), new Date(earlierStop - 10_000).toISOString());
+    await restart(hub);
+    assert.equal((await readIdleWakeHint())?.connectReplay, 'accepted');
 });
 
 test('an aborted drain that never disconnected intake owes no replay', async () => {
@@ -567,7 +647,7 @@ test('a stop acknowledgement held past an automation deadline does not end in ex
     assert.ok(events.includes('api stopping'));
     assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false, 'the stop request is withdrawn');
     assert.ok(hints.store.current!.wokeAt, 'the start is not counted as a wake from an idle stop');
-    assert.equal(hints.store.current!.connectReplay, 'pending', 'it still asks Connect for the deliveries cached since intake disconnected');
+    assert.equal(hints.store.current!.connectReplay, 'pending', 'the disconnected interval remains pending');
 
     // The deadline passes while the worker is still disconnected; then it reconnects.
     await new Promise(resolve => setTimeout(resolve, dueAt - Date.now() + 50));
@@ -632,7 +712,7 @@ test('scheduled work due too soon for the stop to finish before it aborts the dr
     await settle();
     assert.ok(!events.includes('worker stopping') && !events.includes('api stopping'));
     assert.ok(events.includes('sweeps resumed'));
-    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay']);
+    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status']);
     assert.deepEqual(exits, []);
     await api.stop();
     await worker.stop();
@@ -696,7 +776,7 @@ test('a process outside the all-in-one process that registered while draining ab
         assert.ok(!events.some(event => event.endsWith('acknowledged the stop')), 'no process was asked to stop');
         assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false);
         assert.equal(hub.strings.has(IDLE_LAST_SHUTDOWN_REDIS_KEY), false, 'no shutdown is recorded for a stop that never started');
-        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'Connect intake resumes');
+        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'Connect intake resumes');
         assert.ok(hints.store.current!.wokeAt, 'the next plain start is not counted as a wake');
     });
 });
@@ -871,7 +951,7 @@ test('a last check for work left pending after the API quiesced aborts at the dr
     assert.ok(events.indexOf('api quiesced') < events.indexOf('re-check'), 'the check was pending after quiescence');
     assert.ok(events.includes('api resumed'), 'the API admits requests again');
     assert.ok(events.includes('sweeps resumed'), 'the daemon sweeps run again');
-    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'intake reconnects and asks for what was cached meanwhile');
+    assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'intake reconnects and waits for automatic replay confirmation');
     assert.ok(!events.includes('worker stopping'));
     assert.deepEqual(exits, []);
     await api.stop();
@@ -1105,7 +1185,7 @@ test('a request the quiesced API turns away while the stop hint is written abort
         assert.ok(!events.includes('worker acknowledged the stop'), 'no process was asked to stop');
         assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false);
         assert.equal(hub.strings.has(IDLE_LAST_SHUTDOWN_REDIS_KEY), false, 'no shutdown is recorded for a stop that never started');
-        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'Connect intake resumes');
+        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'Connect intake resumes');
         assert.equal(idleActivity.quiescedIntent, null, 'the API admits the retry');
         assert.equal(requestThroughApi(middleware).admitted, true);
         assert.ok(hints.store.current!.wokeAt, 'the next plain start is not counted as a wake');
@@ -1217,7 +1297,7 @@ function wakePingThroughApi(middleware: ReturnType<typeof createIdleActivityMidd
     return answer;
 }
 
-test('a Connect wake ping answered after intake disconnects aborts the drain: intake reconnects and asks for the replay', async () => {
+test('a Connect wake ping answered after intake disconnects aborts the drain: intake reconnects and waits for confirmation', async () => {
     await composedWithApi(async ({ hub, events, middleware, collectActivity, idleSince }) => {
         let answer: ReturnType<typeof wakePingThroughApi> | null = null;
         // The relay caches a delivery for the now disconnected instance and pings it while the API is still up.
@@ -1234,7 +1314,7 @@ test('a Connect wake ping answered after intake disconnects aborts the drain: in
         assert.deepEqual(exits, []);
         assert.ok(!events.includes('worker acknowledged the stop'), 'no process was asked to stop');
         assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false);
-        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'replay'], 'intake reconnects and asks for the cached delivery');
+        assert.deepEqual(routing.calls, ['wake_hint', 'stop', 'start', 'wake_status'], 'intake reconnects for automatic replay');
     });
 });
 
@@ -1251,7 +1331,7 @@ test('a Connect wake ping answered once the stop request is stored calls the sto
         assert.equal(await drainIdleControlPlane({ ...request, idleSince }, { ...ctx, collectWork, collectActivity, stopProcess: code => { stops.push(code); } }), true);
         assert.deepEqual(answer, { status: 202, body: { status: 'awake' } });
         assert.ok(events.includes('worker acknowledged the stop'));
-        assert.deepEqual(stops, [1], 'the supervisor starts the control plane again, and that start asks for the replay');
+        assert.deepEqual(stops, [1], 'the supervisor starts the control plane again, and Connect replays on reconnect');
         assert.equal(hub.strings.has(IDLE_SHUTDOWN_INTENT_REDIS_KEY), false, 'the stop request is withdrawn');
         assert.ok(hints.store.current!.connectReplay, 'the replay stays owed in the hint file');
     });
@@ -1262,7 +1342,7 @@ test('a Connect wake ping answered during the coordinated close keeps the host u
     const { exited, hostStops, errors } = await idleStopThroughBoundedExit(middleware => { answer = wakePingThroughApi(middleware); });
     assert.deepEqual(answer, { status: 202, body: { status: 'awake' } }, 'the API was still up and acknowledged the ping');
     assert.equal(hostStops, 0, 'the host is not asked to stop');
-    assert.deepEqual(exited, [1], 'the supervisor starts the control plane again, and that start asks for the replay');
+    assert.deepEqual(exited, [1], 'the supervisor starts the control plane again, and Connect replays on reconnect');
     assert.match(errors.join('\n'), /a request reached the API while the idle stop was closing/);
 });
 
@@ -1275,6 +1355,6 @@ test('an idle close that reaches its deadline exits 1 without a host stop: a wak
     });
     assert.deepEqual(answers, [{ status: 202, body: { status: 'awake' } }], 'the ping was acknowledged after the close deadline');
     assert.equal(hostStops, 0, 'the host is not asked to stop');
-    assert.deepEqual(exited, [1], 'the supervisor starts the control plane again, and that start asks for the replay');
+    assert.deepEqual(exited, [1], 'the supervisor starts the control plane again, and Connect replays on reconnect');
     assert.match(errors.join('\n'), /the idle stop did not finish closing within 40 ms \(still closing: worker\); exiting with code 1 without stopping the host/);
 });
