@@ -523,9 +523,9 @@ describe('agent run scheduler', () => {
       assert.equal(await isAgentOwnerInstanceMember('alice', database), true);
       assert.equal(await isAgentOwnerInstanceMember('nobody', database), false);
 
-      process.env.GITHUB_USER_WHITELIST = 'alice-gh';
+      await database('system_configs').insert({ key: 'settings', value: JSON.stringify({ github_user_whitelist: ['alice-gh'] }) });
       assert.equal(await isAgentOwnerInstanceMember('alice', database), true);
-      process.env.GITHUB_USER_WHITELIST = 'someone-else';
+      await database('system_configs').where({ key: 'settings' }).update({ value: JSON.stringify({ github_user_whitelist: ['someone-else'] }) });
       assert.equal(await isAgentOwnerInstanceMember('alice', database), false);
     });
 

@@ -1,4 +1,5 @@
-import type { GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { SpritePoolStatus } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 import type { AuthenticatedInstanceUser, ReasoningLevel } from '@propr/shared';
 
 export type CurrentUser = AuthenticatedInstanceUser;
@@ -21,6 +22,7 @@ export interface SystemAgentStatus {
 }
 
 export interface SystemStatus {
+  spritePool?: SpritePoolStatus;
   daemon: string;
   workers: { id: number; status: string }[];
   redis: string;
@@ -57,6 +59,7 @@ export interface SystemWarning {
 }
 
 export interface StatusResponse {
+  spritePool?: SpritePoolStatus;
   version?: string;
   apiCompatibility?: string;
   uiCompatibility?: string;
@@ -144,6 +147,7 @@ export interface MonitoredRepo {
   /** Generated media to embed in PRs when a change has a visible result. */
   visualPreview?: {
     githubAttachmentPlan?: GitHubAttachmentPlanOverride;
+    connectInlinePreview?: ConnectInlinePreviewPolicy;
     githubAttachmentCapacity?: GitHubAttachmentCapacity;
     enabled: boolean;
     types: Array<'image' | 'video'>;
@@ -197,6 +201,7 @@ export interface AgentConfig {
   alias: string;
   enabled: boolean;
   dockerImage: string;
+  runtime?: string;
   configPath: string;
   supportedModels: string[];
   defaultModel?: string;

@@ -14,11 +14,8 @@
 /** Both pull request events qualify once a workflow was selected; nothing else does, whatever it is called. */
 const PULL_REQUEST_EVENTS: ReadonlySet<string> = new Set(['pull_request', 'pull_request_target']);
 
-/** Operator-selected workflows, as a documented fallback for repositories configured outside the UI. */
-export const VALIDATION_WORKFLOW_ALLOWLIST_ENV = 'CANCEL_CI_FOLLOWUP_WORKFLOWS';
-
 /** Where a selection came from, so logs and the UI can say what to change. */
-export type ValidationWorkflowPolicySource = 'repository' | 'environment' | 'none' | 'unreadable';
+export type ValidationWorkflowPolicySource = 'repository' | 'none' | 'unreadable';
 
 export interface ValidationWorkflowPolicy {
     /** Exact workflow identities selected by an operator. Empty means nothing is eligible. */
@@ -30,11 +27,8 @@ export interface ValidationWorkflowPolicy {
 export const NO_VALIDATION_WORKFLOWS_SELECTED: ValidationWorkflowPolicy = { selected: new Set(), source: 'none' };
 
 /**
- * The repository's stored selection could not be read. This is not an empty
- * selection and therefore not a reason to consult the environment fallback: a
- * repository that explicitly selected workflows nobody can currently read must
- * not have different ones cancelled on its behalf, so nothing is cancelled at
- * all until the configuration is readable again.
+ * The repository's selection could not be read. Cancellation stays disabled
+ * until the configuration is readable again.
  */
 export const VALIDATION_WORKFLOW_SELECTION_UNREADABLE: ValidationWorkflowPolicy = { selected: new Set(), source: 'unreadable' };
 
@@ -98,24 +92,6 @@ export function createValidationWorkflowPolicy(
 ): ValidationWorkflowPolicy {
     const selected = parseWorkflowSelection(selection);
     return selected.length === 0 ? NO_VALIDATION_WORKFLOWS_SELECTED : { selected: new Set(selected), source };
-}
-
-/**
- * The documented fallback for instances that configure repositories outside the
- * Web UI: the same explicit selection, read from the environment. It applies
- * only to repositories that selected no workflows themselves.
- */
-export function loadValidationWorkflowPolicyFromEnv(env: NodeJS.ProcessEnv = process.env): ValidationWorkflowPolicy {
-    return createValidationWorkflowPolicy((env[VALIDATION_WORKFLOW_ALLOWLIST_ENV] ?? '').split(','), 'environment');
-}
-
-/** The repository's own selection decides; the environment fallback applies only when it selected nothing. */
-export function resolveValidationWorkflowPolicy(
-    repositorySelection: readonly string[] | null | undefined,
-    env: NodeJS.ProcessEnv = process.env,
-): ValidationWorkflowPolicy {
-    const repository = createValidationWorkflowPolicy(repositorySelection, 'repository');
-    return repository.selected.size > 0 ? repository : loadValidationWorkflowPolicyFromEnv(env);
 }
 
 /**

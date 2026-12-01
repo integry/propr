@@ -420,3 +420,21 @@ for (const width of [1440, 390]) {
     await captureTarget(section, `running-goals-${width}`);
   });
 }
+
+test('paused GitHub intake explains why a labeled issue was skipped', async ({ page }) => {
+  await fixture(page, { width: 1440, height: 900 }, [], []);
+  await respond(page, 'dashboard/attention', {
+    items: [],
+    counts: { blocked: 0, decisions: 0, total: 0 },
+    agentIntake: {
+      message: 'ProPR is ignoring labeled issues and PR follow-ups because no usable agent runtime is configured.',
+      skipped: ['Skipped example/docs#12 because no usable agent runtime is configured.'],
+    },
+  });
+  await page.goto('/');
+  const panel = page.getByTestId('needs-attention-panel');
+  await expect(panel.getByText('GitHub intake paused')).toBeVisible();
+  await expect(panel.getByText(/ignoring labeled issues and PR follow-ups/)).toBeVisible();
+  await expect(panel.getByText('Skipped example/docs#12 because no usable agent runtime is configured.')).toBeVisible();
+  await captureTarget(panel, 'dashboard-intake-paused');
+});

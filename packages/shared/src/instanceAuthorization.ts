@@ -10,6 +10,10 @@ export type InstanceRole = 'admin' | 'member';
 export type InstanceAuthorizationSource = 'bootstrap' | 'local' | 'managed' | 'implicit' | 'demo';
 export type InstanceMemberSource = 'local' | 'managed';
 
+export function parseBootstrapAdminUsernames(value: string | undefined): string[] {
+  return [...new Set((value ?? '').split(',').map(username => username.trim().toLowerCase()).filter(Boolean))];
+}
+
 export interface AuthenticatedInstanceUser {
   id: string;
   login: string;

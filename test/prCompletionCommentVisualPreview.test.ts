@@ -60,6 +60,7 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
     }];
     const summary = [
         'Implemented F2–F5 only.',
+        'Updated [example](/home/node/workspace/src/example.ts#L5-L8) and checked [logs](/tmp/run.log).',
         '',
         'Validation: 61 focused tests passed.',
         'No commits or preview files created.',
@@ -89,10 +90,12 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         commitMessage,
         llm: 'gpt-6-astra',
         authorsText: '@integry',
+        workspaceLinks: { repoOwner: 'contributor', repoName: 'fork', headSha: '8ce976cca544' },
     }, result);
 
     assert.match(comment, /Applied the requested follow-up changes.*8ce976c/);
     assert.match(comment, /Implemented F2–F5 only/);
+    assert.ok(comment.includes('[example](https://github.com/contributor/fork/blob/8ce976cca544/src/example.ts#L5-L8) and checked `logs`.'));
     assert.match(comment, /61 focused tests passed/);
     assert.doesNotMatch(commitMessage, /No commits|uncommitted/i);
     assert.doesNotMatch(comment, /No commits|uncommitted/i);

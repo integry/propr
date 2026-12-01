@@ -67,7 +67,7 @@ const getNavigationState = (pathname: string, search: string) => {
       pathMatches(pathname, '/repositories') || pathMatches(pathname, '/summaries') ||
       pathMatches(pathname, '/analytics') || pathMatches(pathname, '/llm-logs') ||
       pathMatches(pathname, '/mcp-logs') || pathMatches(pathname, '/ai-agents') ||
-      pathMatches(pathname, '/settings') || pathMatches(pathname, '/admin/members')
+      pathMatches(pathname, '/connect-agent') || pathMatches(pathname, '/settings') || pathMatches(pathname, '/admin/members')
     ),
   };
 };
@@ -98,6 +98,7 @@ const getMoreGroups = (user: CurrentUser | null) => ({
     ...(userHasPermission(user, 'instance.manage_agents')
       ? [{ label: 'Coding agents', to: '/ai-agents', icon: Bot }]
       : []),
+    { label: 'Connect an agent', to: '/connect-agent', icon: Plug },
     { label: 'Settings', to: '/settings', icon: Settings },
     ...(userHasPermission(user, 'instance.manage_members')
       ? [{ label: 'Access', to: '/admin/members', icon: ShieldCheck }]

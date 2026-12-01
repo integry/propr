@@ -61,6 +61,7 @@ await mock.module('bullmq', {
                 getActive: mock.fn(async () => mockActiveJobs),
                 getWaiting: mock.fn(async () => mockWaitingJobs),
                 getDelayed: mock.fn(async () => mockDelayedJobs),
+                getJobs: mock.fn(async () => [...mockActiveJobs, ...mockWaitingJobs, ...mockDelayedJobs]),
                 keys: { delayed: mockDelayedKey },
                 client: Promise.resolve({
                     zscore: async (key: string, id: string) => key === mockDelayedKey && id in mockDelayedRunAt ? String(mockDelayedRunAt[id] * 0x1000) : null,
@@ -1464,6 +1465,30 @@ describe('commentEventHandler — comment revision cancellation', () => {
         mockActiveJobs = [];
         mockWaitingJobs = [];
         mockDelayedJobs = [];
+    });
+
+    test('a locked job keeps its abort signal and dedup claim while other revisions are withdrawn', async () => {
+        const locked = new Error('Job is locked');
+        const removeActive = mock.fn(async () => { throw locked; });
+        const removeDelayed = mock.fn(async () => {});
+        const data = {
+            pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo',
+            comments: [{ id: 123, body: 'old request', author: 'integry', type: 'issue' }],
+        };
+        mockActiveJobs = [{ id: 'active-revision', name: 'processPullRequestComment', data, remove: removeActive }];
+        mockDelayedJobs = [{ id: 'delayed-revision', name: 'processPullRequestComment', data, remove: removeDelayed }];
+        const event = createPRCommentEvent('updated request');
+        event.comment.id = 123;
+        const reprocess = mock.fn(async () => {});
+        const config = createTestConfig({ processCommentEvent: reprocess });
+        const claim = 'pr-comment-processed:testowner:testrepo:42:123';
+        await config.redisClient.setex(claim, 86400, 'claimed');
+
+        await assert.rejects(handleCommentEdited(event, 'issue_comment', 'corr-locked', config), locked);
+        assert.equal(removeDelayed.mock.callCount(), 1);
+        assert.equal(JSON.parse((await config.redisClient.get('worker:abort:active-revision'))!).reason, 'comment_edited');
+        assert.equal(await config.redisClient.get(claim), 'claimed');
+        assert.equal(reprocess.mock.callCount(), 0);
     });
 
     test('deleting an active revision-based manual job uses its exact worker abort key', async () => {

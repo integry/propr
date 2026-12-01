@@ -23,7 +23,7 @@ export class BoundedProviderRecordBuffer {
     private sawFirstRecord = false;
     private cachedOutput: string | null = '';
 
-    constructor(private readonly maximumBytes = MAX_PROVIDER_OUTPUT_BYTES) {}
+    constructor(private readonly maximumBytes = MAX_PROVIDER_OUTPUT_BYTES, private readonly transformRecord?: (line: string) => string) {}
 
     /** Adds provider output; read `output` only when the retained text is needed. */
     append(chunk: string): void {
@@ -51,8 +51,9 @@ export class BoundedProviderRecordBuffer {
                 return;
             }
             const tail = remaining.slice(0, boundary + 1);
-            const record = `${this.partial}${tail}`;
-            const recordBytes = this.partialBytes + Buffer.byteLength(tail);
+            const raw = `${this.partial}${tail}`;
+            const record = this.transformRecord?.(raw) ?? raw;
+            const recordBytes = this.transformRecord ? Buffer.byteLength(record) : this.partialBytes + Buffer.byteLength(tail);
             this.partial = '';
             this.partialBytes = 0;
             this.cachedOutput = null;
@@ -70,6 +71,10 @@ export class BoundedProviderRecordBuffer {
             this.sawFirstRecord = true;
             remaining = remaining.slice(boundary + 1);
         }
+    }
+
+    finish(): void {
+        if (this.transformRecord && this.partial) this.append('\n');
     }
 
     get output(): string {

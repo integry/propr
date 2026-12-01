@@ -121,8 +121,6 @@ DASHBOARD_API_PORT=4000
 FRONTEND_URL=http://localhost:5173
 SESSION_SECRET=generate-a-strong-secret-here
 
-PRIMARY_PROCESSING_LABELS=AI,propr
-GITHUB_BOT_USERNAME=your_bot_username
 
 GIT_CLONES_BASE_PATH=/tmp/git-processor/clones
 GIT_WORKTREES_BASE_PATH=/tmp/git-processor/worktrees

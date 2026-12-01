@@ -64,9 +64,9 @@ const RETAINED_RESTORE_REASONS: ReadonlySet<RestoreSuspensionResult['reason']> =
 
 export { CiActionsPermissionError, isCancelableValidationRun } from './followupCiSuspensionRuns.js';
 export {
-    createValidationWorkflowPolicy, isEligibleValidationWorkflow, loadValidationWorkflowPolicyFromEnv,
-    NO_VALIDATION_WORKFLOWS_SELECTED, parseWorkflowSelection, resolveValidationWorkflowPolicy,
-    VALIDATION_WORKFLOW_ALLOWLIST_ENV, VALIDATION_WORKFLOW_SELECTION_UNREADABLE,
+    createValidationWorkflowPolicy, isEligibleValidationWorkflow,
+    NO_VALIDATION_WORKFLOWS_SELECTED, parseWorkflowSelection,
+    VALIDATION_WORKFLOW_SELECTION_UNREADABLE,
 } from './followupCiSuspensionPolicy.js';
 export { PR_CI_SUSPENSION_LEASES_TABLE, SuspensionLeaseUnavailableError } from './followupCiSuspensionLease.js';
 export type { ValidationWorkflowPolicy } from './followupCiSuspensionPolicy.js';

@@ -21,6 +21,7 @@ export {
 } from './visualPreviewPaths.js';
 export {
   createPublishedVisualPreviewMetadata,
+  validateManagedVisualPreviewOriginal,
   trustedGitHubAttachmentUrl,
   VISUAL_PREVIEW_MARKER,
   VISUAL_PREVIEW_SLOT,

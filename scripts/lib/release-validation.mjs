@@ -21,6 +21,7 @@ export function validateRelease({
   packages,
   externalInternalDependencies = [],
   launcherManifest,
+  flyLaunchToml,
   changelog,
   releaseNotes,
 }) {
@@ -79,6 +80,17 @@ export function validateRelease({
     } else if (image !== `${repository}:${version}`) {
       errors.push(`Launcher ${name} image must use the ${repository} image repository`);
     }
+  }
+
+  const buildTable = (flyLaunchToml ?? "").split(/^[ \t]*(?=\[)/m)
+    .find((table) => /^\[build\][ \t]*(?:#[^\r\n]*)?\r?\n/.test(table));
+  const buildSettings = (buildTable ?? "").split(/\r?\n/).slice(1)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  const flyImage = /^image[ \t]*=[ \t]*"([^"]+)"(?:[ \t]*#.*)?$/.exec(buildSettings[0])?.[1];
+  const expectedFlyImage = `docker.io/${RELEASE_IMAGE_REPOSITORIES.app}:${version}`;
+  if (buildSettings.length !== 1 || flyImage !== expectedFlyImage) {
+    errors.push(`fly.toml [build] must contain only image = "${expectedFlyImage}" (run npx tsx packages/cli/scripts/render-fly-launch-toml.ts)`);
   }
 
   if (tag && tag !== `v${version}`) {

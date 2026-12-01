@@ -1,0 +1,11 @@
+- tabpanel "VS Code (Copilot)":
+  - paragraph: "Add the propr entry to servers in your workspace config or run MCP: Open User Configuration from the Command Palette."
+  - text: .vscode/mcp.json
+  - button "Copy .vscode/mcp.json": Copy
+  - code: "{ \"servers\": { \"propr\": { \"type\": \"http\", \"url\": \"https://workshop.example.com/api/mcp\" } } }"
+  - status
+  - paragraph: "Run MCP: List Servers, select propr, then start the server and follow the sign-in prompt."
+  - paragraph:
+    - text: Syntax checked against
+    - link "VS Code 1.123":
+      - /url: https://code.visualstudio.com/docs/agents/reference/mcp-configuration

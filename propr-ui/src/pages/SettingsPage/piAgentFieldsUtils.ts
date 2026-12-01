@@ -60,7 +60,7 @@ export function envVarsAfterTypeChange(
  */
 export function envVarsForCredentialSetup(
   agent: Pick<AgentConfig, 'type' | 'supportedModels' | 'defaultModel' | 'envVars'>,
-  credentialSetup: 'login' | 'existing' | 'apiKey',
+  credentialSetup: 'login' | 'paste' | 'existing' | 'apiKey',
 ): Record<string, string> {
   const envVars = agent.envVars ?? {};
   if (agent.type !== 'pi' || credentialSetup === 'apiKey') return envVars;
@@ -103,6 +103,10 @@ export function piLoginProviderChoices(agent: Pick<AgentConfig, 'supportedModels
   return [...fromModels, ...PI_PROVIDERS.map(provider => provider.id).filter(id => !fromModels.includes(id))];
 }
 
+export function piProviderLabel(provider: string): string {
+  return getPiProviderInfo(provider)?.label ?? humanizeModelId(provider);
+}
+
 /**
  * A readable description of a `pi-<provider>/<model>` id: the model's
  * catalog or humanized name and the provider's label, never the raw id.
@@ -111,8 +115,7 @@ export function describePiModel(modelId: string): string {
   const match = /^pi-([^/]+)\/(.+)$/.exec(modelId);
   if (!match) return getModelDisplayName(modelId);
   const [, provider, model] = match;
-  const providerLabel = getPiProviderInfo(provider)?.label ?? getModelDisplayName(provider);
-  return `${getModelDisplayName(model)} via ${providerLabel}`;
+  return `${getModelDisplayName(model)} via ${piProviderLabel(provider)}`;
 }
 
 /**

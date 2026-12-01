@@ -248,6 +248,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
   let catalog: McpTool[];
   let authRouter: ReturnType<typeof mcpAuthRouter>;
   let oauthMetadata: object;
+  const browserRouter = express.Router();
 
   async function doInit(): Promise<boolean> {
     const config = await resolveMcpConfig(services.db).catch(logMcpResolveFailure);
@@ -269,7 +270,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       authorization_response_iss_parameter_supported: true,
     });
     authRouter = mcpAuthRouter(authOptions);
-    mountMcpBrowser(app, oauth);
+    mountMcpBrowser(browserRouter, oauth);
     initialized = true;
     return true;
   }
@@ -298,6 +299,12 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
     if (!await mcpActive()) { res.status(404).end(); return; }
     next();
   };
+
+  app.use(async (req, res, next) => {
+    if (!/^\/mcp(?:\/|$)/i.test(req.path)) { next(); return; }
+    if (!await mcpActive()) { next(); return; }
+    browserRouter(req, res, next);
+  });
 
   app.get('/.well-known/oauth-authorization-server', gate, (_req, res) => {
     res.set('Cache-Control', 'no-store').json(oauthMetadata);

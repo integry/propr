@@ -89,11 +89,11 @@ test('a corrupt mode degrades to disabled rather than breaking settings loading'
     assert.equal(normalizeAgentTankSettings(null).mode, 'disabled');
 });
 
-test('AGENT_TANK_MODE only applies when no record exists at all', () => {
+test('normalizing runtime settings ignores the bootstrap mode', () => {
     process.env.AGENT_TANK_MODE = 'bundled';
 
-    assert.equal(normalizeAgentTankSettings({}).mode, 'bundled');
-    // A persisted record always wins over the environment fallback.
+    assert.equal(normalizeAgentTankSettings({}).mode, 'disabled');
+    // Old and current saved settings resolve as before.
     assert.equal(normalizeAgentTankSettings({ enabled: false }).mode, 'disabled');
     assert.equal(normalizeAgentTankSettings({ mode: 'external' }).mode, 'external');
 });
@@ -104,10 +104,10 @@ test('an unrecognized AGENT_TANK_MODE degrades to disabled', () => {
     assert.equal(normalizeAgentTankSettings({}).mode, 'disabled');
 });
 
-test('AGENT_TANK_URL supplies the URL when none is persisted', () => {
+test('normalizing runtime settings ignores the bootstrap URL', () => {
     process.env.AGENT_TANK_URL = 'http://127.0.0.1:9999';
 
-    assert.equal(normalizeAgentTankSettings({ mode: 'external' }).url, 'http://127.0.0.1:9999');
+    assert.equal(normalizeAgentTankSettings({ mode: 'external' }).url, 'http://0.0.0.0:3456');
 });
 
 test('saving persists the canonical shape including a derived enabled boolean', async () => {

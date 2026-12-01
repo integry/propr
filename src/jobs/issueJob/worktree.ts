@@ -54,7 +54,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const claudeResult = await executeAgentAndRecordMetrics({ octokit, worktreeInfo, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings }, context);
+  const claudeResult = await executeAgentAndRecordMetrics({ octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings }, context);
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);

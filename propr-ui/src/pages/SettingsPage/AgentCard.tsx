@@ -1,7 +1,8 @@
+import { RuntimeBetaBadge } from '../../components/AgentExecutionRuntime';
+import { getPiLoginProviders, isAgentLoginSupported, runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
 import { formatModelName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
-import { isAgentLoginSupported } from '@propr/shared';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import { type AgentType, MODEL_INFO_MAP } from '../../config/modelDefinitions';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
@@ -74,6 +75,12 @@ const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
 const isLegacyModel = (agentType: AgentType, modelId: string) =>
   LEGACY_MODEL_IDS[agentType]?.has(modelId) ?? false;
 
+const MODEL_CREDENTIAL_STATUS = {
+  ready: { label: 'Ready', className: 'text-emerald-700' },
+  not_ready: { label: 'Needs login', className: 'text-amber-700' },
+  invalid: { label: 'Invalid credentials', className: 'text-red-700' },
+};
+
 const ModelRow: React.FC<{
   modelId: string;
   modelInfo: typeof MODEL_INFO_MAP[string] | undefined;
@@ -82,6 +89,7 @@ const ModelRow: React.FC<{
   agentAlias: string;
   onSelect?: () => void;
   selectionDisabled?: boolean;
+  credentialStatus?: (typeof MODEL_CREDENTIAL_STATUS)[keyof typeof MODEL_CREDENTIAL_STATUS];
 }> = ({
   modelId,
   modelInfo,
@@ -90,6 +98,7 @@ const ModelRow: React.FC<{
   agentAlias,
   onSelect,
   selectionDisabled = false,
+  credentialStatus,
 }) => (
   <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,30%)] items-center gap-2 px-2 py-1 text-sm transition-colors hover:bg-slate-50">
     <div className="flex items-center gap-1.5 flex-1 min-w-0">
@@ -97,7 +106,7 @@ const ModelRow: React.FC<{
         type="button"
         onClick={onSelect}
         disabled={selectionDisabled || !onSelect}
-        aria-label={`Select ${getModelDisplayName(modelId, modelInfo)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground`}
+        aria-label={`Select ${getModelDisplayName(modelId, modelInfo)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
         className="flex min-w-0 items-center gap-1.5 rounded-sm text-left enabled:cursor-pointer enabled:hover:text-teal-700 enabled:focus-visible:outline-none enabled:focus-visible:ring-2 enabled:focus-visible:ring-teal-500 disabled:cursor-default"
       >
         <span title={getModelDisplayName(modelId, modelInfo)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
@@ -125,6 +134,11 @@ const ModelRow: React.FC<{
     </div>
 
     {modelInfo?.shortAlias && <AliasChip alias={modelInfo.shortAlias} modelId={modelId} />}
+    {credentialStatus && (
+      <span className={`col-span-3 -mt-2 text-[10px] font-medium ${credentialStatus.className}`}>
+        {credentialStatus.label}
+      </span>
+    )}
   </div>
 );
 
@@ -154,6 +168,7 @@ const LegacyModelsToggle: React.FC<{
 
 interface AgentCardProps {
   agent: AgentConfig;
+  executionRuntime?: string;
   onLogin: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -170,6 +185,11 @@ function shouldShowLogin(agentType: AgentType, health?: AgentHealthState): boole
   return isAgentLoginSupported(agentType) && !(health?.status === 'error' && health.errorCode === 'rate_limit');
 }
 
+function getPiProviderStatuses(agent: AgentConfig, health?: AgentHealthState) {
+  if (!agent.enabled || agent.type !== 'pi' || health?.status === 'checking') return undefined;
+  return health?.credentials?.providerStatuses;
+}
+
 const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
   if (!enabled || health?.status === 'disabled') return (
     <span role="status" className="inline-flex items-center gap-1 text-[11px] text-slate-400">
@@ -180,15 +200,23 @@ const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState 
   if (health?.status !== 'ready' && health?.status !== 'checking') return null;
   const ready = health.status === 'ready';
   return (
-    <span role="status" title={ready ? `Checked with ${formatModelName(health.model || '')}` : 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
+    <span role="status" title={ready ? (health.detail ? `Ready on ${health.detail}` : `Checked with ${formatModelName(health.model || '')}`) : 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
       <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ready ? 'bg-emerald-500' : 'animate-pulse bg-slate-400'}`} />
       {ready ? 'Ready' : <><span aria-hidden="true">Checking…</span><span className="sr-only">Checking agent…</span></>}
     </span>
   );
 };
 
+function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
+  if (!runtime || !isBetaAgentRuntime(runtime)) return null;
+  return <p className="mt-1 text-xs text-slate-500">
+    {runtimeLabel(runtime)} <RuntimeBetaBadge runtime={runtime} />
+  </p>;
+}
+
 const AgentCard: React.FC<AgentCardProps> = ({
   agent,
+  executionRuntime,
   onLogin,
   onEdit,
   onDelete,
@@ -252,18 +280,24 @@ const AgentCard: React.FC<AgentCardProps> = ({
   const currentModels = agent.supportedModels.filter(modelId => !isLegacyModel(agent.type, modelId));
   const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
 
-  const renderModelRow = (modelId: string) => (
-    <ModelRow
-      key={modelId}
-      modelId={modelId}
-      modelInfo={MODEL_INFO_MAP[modelId]}
-      isDefault={agent.defaultModel === modelId}
-      customLabel={agent.modelCustomLabels?.[modelId]}
-      agentAlias={agent.alias}
-      onSelect={() => onSelectModel?.(agent.id, modelId)}
-      selectionDisabled={!agent.enabled || !onSelectModel}
-    />
-  );
+  const providerStatuses = getPiProviderStatuses(agent, health);
+  const renderModelRow = (modelId: string) => {
+    const provider = providerStatuses && getPiLoginProviders([modelId])[0];
+    const status = provider ? providerStatuses?.[provider] : undefined;
+    return (
+      <ModelRow
+        key={modelId}
+        modelId={modelId}
+        modelInfo={MODEL_INFO_MAP[modelId]}
+        isDefault={agent.defaultModel === modelId}
+        customLabel={agent.modelCustomLabels?.[modelId]}
+        agentAlias={agent.alias}
+        onSelect={() => onSelectModel?.(agent.id, modelId)}
+        selectionDisabled={!agent.enabled || !onSelectModel}
+        credentialStatus={status ? MODEL_CREDENTIAL_STATUS[status] : undefined}
+      />
+    );
+  };
 
   return (
     <div className={`coding-agent-card relative border-b border-slate-100 py-4 first:pt-0 ${menuOpen ? 'z-30' : ''}`}>
@@ -354,6 +388,7 @@ const AgentCard: React.FC<AgentCardProps> = ({
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
       )}
 
+      <AgentRuntimeLabel runtime={executionRuntime} />
       {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
       <div id={modelsId} hidden={!expanded} className="mt-2">

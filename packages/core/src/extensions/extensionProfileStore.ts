@@ -1,7 +1,6 @@
- 
 import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { EXTENSION_LIMITS, EXTENSION_LIBRARY_VERSION, agentRuntimeSupportsExtensions, extensionItemSkipReason, unsupportedExtensionRuntimeMessage, extensionLibraryInputSchema, publicExtensionProfile, resolveExtensionSet } from '@propr/shared';
 import type { AutomationExtensions, ExtensionLibraryInput, ExtensionLibraryItems, ExtensionLibraryRevision, ExtensionLibraryServer, ExtensionLibrarySkill, ExtensionResolutionContext, ExtensionSkillBundle, LegacyExtensionProfileRevision, ResolvedExtensionSet, TaskExtensionsPreview } from '@propr/shared';
@@ -16,8 +15,10 @@ import {
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements } from './extensionPackageLibrary.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
-export class ExtensionError extends Error { constructor(readonly status: number, message: string) { super(message); } }
-export const extensionTokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
+/** `reason`, when set, is short and secret-free (why an upstream could not be reached) and is returned with the error. */
+export class ExtensionError extends Error { constructor(readonly status: number, message: string, readonly reason?: string) { super(message); } }
+/** Grant tokens are 256 random bits, not passwords: a fast digest is the right lookup key (a slow KDF would add per-call latency, not strength). */
+export const extensionTokenHash = (token: string) => hash('sha256', token, 'hex');
 /** Authenticated binding of sealed library credentials: they open only for that instance and the revision that sealed them. */
 export const libraryIdentity = (instanceId: string, revision: number) => `library/${instanceId}/${revision}`;
 /**
@@ -337,11 +338,12 @@ export class ExtensionLibraryStore {
    * credentials or limits. Write servers are listed; they apply only with the
    * submission's write opt-in.
    */
-  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null }): Promise<TaskExtensionsPreview> {
+  async taskPreview(context: { repository: string; agentAlias: string; runtime: string; cliVersion?: string | null; executionRuntime?: string; networkMode?: 'open' | 'restricted' }): Promise<TaskExtensionsPreview> {
     const { snapshot, set } = await this.resolveCurrent({ repository: context.repository, agentAlias: context.agentAlias, runtime: context.runtime, cliVersion: context.cliVersion });
     // A runtime without support names the agent on the form, when items would otherwise apply.
     if (!agentRuntimeSupportsExtensions(context.runtime, context.cliVersion)) return { qualified: false, revision: snapshot.revision, servers: [], skills: [], ...(set.skipped.some(item => item.reason === 'runtime') ? { unsupported: { agentAlias: context.agentAlias, runtime: context.runtime } } : {}) };
-    return { qualified: true, revision: snapshot.revision, servers: set.servers.map(s => ({ name: s.name, capability: s.capability })), skills: set.skills.map(s => ({ name: s.bundle.name })) };
+    const { previewRuntimeExtensions } = await import('../agents/runtime/agentExecutionCapabilities.js');
+    return previewRuntimeExtensions(set, snapshot.revision, context, this.catalog);
   }
   /**
    * The library set of a run whose runtime cannot receive extensions: every

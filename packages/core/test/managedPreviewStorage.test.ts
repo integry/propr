@@ -116,6 +116,27 @@ test('Plus uploads the exact original and finalizes the bound object without for
   assert.ok(calls.every(call => call.init?.redirect === 'error'));
 });
 
+test('finalize returns an optional HTTPS inline URL on the Connect origin', async () => {
+  const inlineUrl = `https://connect.example.test/previews/inline/artifact-1.${'a'.repeat(64)}`;
+  for (const [requested, returnedUrl, expectedUrl] of [
+    [true, inlineUrl, inlineUrl],
+    [true, undefined, undefined],
+    [true, inlineUrl.replace('connect.example.test', 'wrong.example.test'), undefined],
+    [true, inlineUrl.replace('https:', 'http:'), undefined],
+    [undefined, inlineUrl, undefined],
+  ] as const) {
+    const { client, calls } = fixture({ finalize: { ...artifact, inlineUrl: returnedUrl } });
+    assert.deepEqual(await client.uploadOriginal({ ...input, inline: requested }), {
+      stored: true, artifact: { ...artifact, ...(expectedUrl ? { inlineUrl: expectedUrl } : {}) },
+    });
+    assert.deepEqual(calls.map(call => call.init?.method), ['GET', 'POST', 'PUT', 'POST']);
+    assert.equal(new URL(calls[3].url).pathname, '/v1/preview-artifacts/artifact-1/finalize');
+    assert.deepEqual(JSON.parse(calls[3].init?.body as string), {
+      version: 1, objectKey: upload.objectKey, ...metadata, ...(requested ? { inline: true } : {}),
+    });
+  }
+});
+
 test('entitlement is rechecked on every upload', async () => {
   const { client, calls, context } = fixture();
   assert.equal((await client.getStatus()).enabled, true);

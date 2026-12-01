@@ -1,3 +1,5 @@
+import { runtimeLabel } from '@propr/shared';
+import { RuntimeCapabilityNote } from '../AgentExecutionRuntime';
 import { Puzzle } from 'lucide-react';
 import type { TaskExtensionsPreview } from '../../api/taskSubmissions';
 
@@ -14,7 +16,27 @@ interface Props {
  * extensions" switch. For an agent whose runtime cannot receive extensions, a
  * short note names the agent instead.
  */
-export function TaskExtensionsOptions({ preview, allowWrite, onAllowWriteChange, disableExtensions, onDisableExtensionsChange }: Props) {
+export function TaskNetworkCapabilityNote({ hints }: { hints?: TaskExtensionsPreview['runtimeHints'] }) {
+  if (!hints?.restrictedNetwork) return null;
+  return <RuntimeCapabilityNote>
+    {hints.restrictedNetwork === 'refused'
+      ? `${runtimeLabel(hints.runtime)} refuses runs in this repository’s effective restricted network mode.`
+      : `${runtimeLabel(hints.runtime)} uses a DNS allowlist for this repository’s effective restricted network mode.`}
+  </RuntimeCapabilityNote>;
+}
+
+export function TaskExtensionsOptions(props: Props) {
+  const hints = props.preview?.runtimeHints;
+  return <>
+    {!!hints?.droppedExtensions?.length && <RuntimeCapabilityNote className="sm:col-span-2">
+      {runtimeLabel(hints.runtime)} cannot apply these extensions. This run will omit {hints.droppedExtensions.join(', ')}.
+      {!!hints.droppedCatalogStdio?.length && <> Preinstalled stdio servers need Docker.</>}
+    </RuntimeCapabilityNote>}
+    <ApplicableExtensions {...props} />
+  </>;
+}
+
+function ApplicableExtensions({ preview, allowWrite, onAllowWriteChange, disableExtensions, onDisableExtensionsChange }: Props) {
   if (preview && !preview.qualified && preview.unsupported) return <TaskExtensionsUnavailable agent={preview.unsupported.agentAlias} />;
   if (!preview?.qualified || (!preview.servers.length && !preview.skills.length)) return null;
   const readServers = preview.servers.filter(server => server.capability === 'read');

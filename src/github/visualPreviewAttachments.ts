@@ -1,7 +1,13 @@
-import { githubInlineEligibility, VISUAL_PREVIEW_CONTENT_TYPES, type GitHubAttachmentCapacity } from '@propr/shared';
+import {
+  githubInlineEligibility,
+  supportsPreviewInlineDerivative,
+  VISUAL_PREVIEW_CONTENT_TYPES,
+  type ConnectInlinePreviewPolicy,
+  type GitHubAttachmentCapacity,
+} from '@propr/shared';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { publicPreviewText, originalUnavailableText } from './visualPreviewPublication.js';
+import { publicPreviewText, publicEvidenceForPublication, publishedOriginal } from './visualPreviewPublication.js';
 import { writePullRequestBody } from './pullRequestBodyWriter.js';
 import { storeManagedVisualPreviewOriginals, type ManagedVisualPreviewAssetResult } from './managedVisualPreviewStorage.js';
 import {
@@ -9,6 +15,8 @@ import {
   createPublishedVisualPreviewMetadata,
   isSupportedVisualPreviewUploadToken,
   isVisualPreviewCredentialError,
+  loadMonitoredReposStrict,
+  resolveRepositoryVisualPreviewSettings,
   markVisualPreviewOAuthCredentialReauthRequired,
   renderVisualPreviewSection,
   redactVisualPreviewPaths,
@@ -16,6 +24,7 @@ import {
   trustedGitHubAttachmentUrl,
   VisualPreviewCredentialError,
   VISUAL_PREVIEW_UPLOAD_TOKEN_ENV,
+  type PublishedVisualPreviewAssetInput,
   type VisualPreviewEvidence
 } from '@propr/core';
 
@@ -187,15 +196,20 @@ interface BaseVisualPreviewPublicationOptions {
   worktreePath: string;
   uploadAsset?: VisualPreviewAssetUploader;
   storeOriginals?: typeof storeManagedVisualPreviewOriginals;
+  loadConnectInlinePolicy?: (repository: string) => Promise<ConnectInlinePreviewPolicy | undefined>;
   trustedConnectOrigin?: string;
 }
 
-async function storeOriginalsSafely(options: BaseVisualPreviewPublicationOptions): Promise<ManagedVisualPreviewAssetResult[]> {
+async function storeOriginalsSafely(
+  options: BaseVisualPreviewPublicationOptions,
+  inlineAssetIndexes: ReadonlySet<number>,
+): Promise<ManagedVisualPreviewAssetResult[]> {
   try {
     return await (options.storeOriginals ?? storeManagedVisualPreviewOriginals)(options.evidence, {
       taskId: options.taskId ?? options.evidence.taskId ?? '',
       repository: `${options.owner}/${options.repo}`,
       pullRequestNumber: options.pullRequestNumber,
+      ...(inlineAssetIndexes.size ? { inlineAssetIndexes } : {}),
     });
   } catch {
     // Optional original storage must never interrupt GitHub attachment publication.
@@ -219,17 +233,19 @@ function assertUploadedBodyContainsUrls(body: string, uploadedUrls: readonly str
   if (missingUrl) throw new Error('GitHub published a visual preview comment without every uploaded attachment URL');
 }
 
-async function resolveRepositoryId(options: BaseVisualPreviewPublicationOptions & { octokit: PublishPullRequestVisualPreviewOptions['octokit'] }): Promise<number> {
-  const response = await options.octokit.request<{ data: { id?: unknown } }>('GET /repos/{owner}/{repo}', {
+interface GitHubPreviewRepository {
+  id?: unknown;
+  visibility?: unknown;
+}
+
+function repositoryMetadata(options: PublishPullRequestVisualPreviewOptions) {
+  let request: Promise<GitHubPreviewRepository> | undefined;
+  return () => request ??= options.octokit.request<{ data: GitHubPreviewRepository }>('GET /repos/{owner}/{repo}', {
     owner: options.owner,
     repo: options.repo,
-  });
-  const repositoryId = response.data.id;
-  if (typeof repositoryId !== 'number' || !Number.isSafeInteger(repositoryId) || repositoryId <= 0) {
-    throw new Error('Could not determine which GitHub repository should own the visual preview attachments');
-  }
-  return repositoryId;
+  }).then(response => response.data);
 }
+
 
 interface InlineCandidate {
   assetIndex: number;
@@ -253,74 +269,68 @@ function trustedConnectOrigin(options: BaseVisualPreviewPublicationOptions): str
   return options.trustedConnectOrigin ?? (process.env.PROPR_CONNECT_URL ?? 'https://connect.propr.dev').trim();
 }
 
-function publishedBody(
-  options: BaseVisualPreviewPublicationOptions,
-  originals: readonly ManagedVisualPreviewAssetResult[],
-  inlineCandidates: readonly InlineCandidate[],
-  uploads: { uploadedUrls: ReadonlyMap<number, string>; uploadFailures: ReadonlyMap<number, unknown> },
-): string {
-  const { uploadedUrls, uploadFailures } = uploads;
-  const candidates = new Set(inlineCandidates.map(candidate => candidate.assetIndex));
-  const originalsByIndex = new Map(originals.map(result => [result.assetIndex, result]));
-  const metadata = createPublishedVisualPreviewMetadata(options.evidence, {
+async function publishMedia(options: PublishPullRequestVisualPreviewOptions) {
+  const repository = `${options.owner}/${options.repo}`;
+  const context = {
     taskId: options.taskId ?? options.evidence.taskId ?? '',
-    repository: `${options.owner}/${options.repo}`,
+    repository,
     pullRequestNumber: options.pullRequestNumber,
     trustedConnectOrigin: trustedConnectOrigin(options),
-    assets: options.evidence.assets.map((asset, assetIndex) => {
-      const original = originalsByIndex.get(assetIndex);
-      const failure = uploadFailures.get(assetIndex);
-      return {
-        assetIndex,
-        relativePath: asset.relativePath,
-        ...(uploadedUrls.get(assetIndex) ? { githubAttachmentUrl: uploadedUrls.get(assetIndex) } : {}),
-        ...(original?.stored && original.version === 1 && original.relativePath === asset.relativePath
-          && Date.parse(original.artifact.retentionExpiresAt) > Date.now()
-          ? { managedOriginal: original.artifact }
-          : {}),
-        ...(!candidates.has(assetIndex)
-          ? { unavailableReason: 'github-inline-limit' as const }
-          : failure
-            ? { unavailableReason: isVisualPreviewUploadAuthenticationError(failure)
-              ? 'github-authentication-failed' as const
-              : 'github-inline-failed' as const }
-            : {}),
-      };
-    }),
-  });
-  const publicEvidence = {
-    ...options.evidence,
-    assets: options.evidence.assets.map((asset, assetIndex) => {
-      const original = originalsByIndex.get(assetIndex);
-      const published = metadata.assets.find(item => item.assetIndex === assetIndex);
-      const notes = asset.description ? [asset.description] : [];
-      // A stored original needs no note beyond its link line.
-      if (!(published?.managedViewerUrl && original?.stored) && (original || options.evidence.originalCapacity?.source === 'managed-storage')) {
-        notes.push(originalUnavailableText(original));
-      }
-      if (!uploadedUrls.has(assetIndex)) {
-        notes.push('Inline preview unavailable: GitHub size limits or upload failure. No preview files were committed.');
-      }
-      return {
-        ...asset,
-        title: publicPreviewText(asset.title, options.evidence),
-        description: notes.length ? publicPreviewText(notes.join('\n\n'), options.evidence) : undefined,
-      };
-    }),
-    toolSuggestions: options.evidence.toolSuggestions.map(suggestion => ({
-      name: publicPreviewText(suggestion.name, options.evidence),
-      reason: publicPreviewText(suggestion.reason, options.evidence),
-    })),
   };
-  return appendVisualPreviewSection(
-    publicPreviewText(options.body, options.evidence),
-    renderVisualPreviewSection(publicEvidence, { published: metadata }),
-  );
+  const inlineCandidates = await resolveInlineCandidates(options.evidence);
+  const getRepository = repositoryMetadata(options);
+  const { uploadedUrls, uploadFailures } = await uploadInlineCandidates(options, inlineCandidates, getRepository);
+  const connectCandidates = options.evidence.assets.flatMap((asset, index) =>
+    asset.type === 'image' && !uploadedUrls.has(index) ? [index] : []);
+  const inlineAllowed = connectCandidates.length
+    ? await canPublishConnectInline(options, repository, getRepository).catch(() => undefined)
+    : false;
+  const inlineAssetIndexes = new Set(inlineAllowed ? connectCandidates : []);
+  const originals = await storeOriginalsSafely(options, inlineAssetIndexes);
+  const originalsByIndex = new Map(originals.map(result => [result.assetIndex, result]));
+  const candidates = new Set(inlineCandidates.map(candidate => candidate.assetIndex));
+  const metadataInputs: PublishedVisualPreviewAssetInput[] = [];
+  for (const [assetIndex, asset] of options.evidence.assets.entries()) {
+    const managedOriginal = publishedOriginal(originalsByIndex.get(assetIndex), asset, context);
+    const githubAttachmentUrl = uploadedUrls.get(assetIndex);
+    const failure = uploadFailures.get(assetIndex);
+    const connectInline = inlineAssetIndexes.has(assetIndex);
+    let unavailableReason: PublishedVisualPreviewAssetInput['unavailableReason'];
+    if (!githubAttachmentUrl && managedOriginal && asset.type === 'image' && supportsPreviewInlineDerivative(managedOriginal.contentType)) {
+      unavailableReason = inlineAllowed === false ? 'connect-original-only' : 'connect-inline-failed';
+    }
+    if (!githubAttachmentUrl && !unavailableReason) {
+      unavailableReason = !candidates.has(assetIndex) ? 'github-inline-limit'
+        : isVisualPreviewUploadAuthenticationError(failure) ? 'github-authentication-failed' : 'github-inline-failed';
+    }
+    metadataInputs.push({ assetIndex, relativePath: asset.relativePath, githubAttachmentUrl, managedOriginal, connectInline, unavailableReason });
+  }
+
+  const metadata = createPublishedVisualPreviewMetadata(options.evidence, { ...context, assets: metadataInputs });
+  const publicEvidence = publicEvidenceForPublication(options.evidence, metadata, originalsByIndex);
+  return {
+    body: appendVisualPreviewSection(publicPreviewText(options.body, options.evidence), renderVisualPreviewSection(publicEvidence, { published: metadata })),
+    inlineUrls: metadata.assets.flatMap(asset => asset.githubAttachmentUrl ?? asset.connectInlineUrl ?? []),
+  };
+}
+
+async function canPublishConnectInline(
+  options: BaseVisualPreviewPublicationOptions,
+  repository: string,
+  getRepository: () => Promise<GitHubPreviewRepository>,
+): Promise<boolean> {
+  const policy = options.loadConnectInlinePolicy
+    ? await options.loadConnectInlinePolicy(repository)
+    : resolveRepositoryVisualPreviewSettings(await loadMonitoredReposStrict(), repository).connectInlinePreview;
+  if (policy === 'originals-only') return false;
+  if (policy === 'public') return true;
+  return (await getRepository()).visibility === 'public';
 }
 
 async function uploadInlineCandidates(
   options: BaseVisualPreviewPublicationOptions & { octokit: PublishPullRequestVisualPreviewOptions['octokit'] },
   inlineCandidates: readonly InlineCandidate[],
+  getRepository: () => Promise<GitHubPreviewRepository>,
 ): Promise<{ uploadedUrls: Map<number, string>; uploadFailures: Map<number, unknown> }> {
   const uploadedUrls = new Map<number, string>();
   const uploadFailures = new Map<number, unknown>();
@@ -328,10 +338,12 @@ async function uploadInlineCandidates(
   let authToken: string;
   let repositoryId: number;
   try {
-    [authToken, repositoryId] = await Promise.all([
-      options.authToken ? Promise.resolve(options.authToken) : resolveVisualPreviewUploadToken(),
-      resolveRepositoryId(options),
-    ]);
+    authToken = options.authToken || await resolveVisualPreviewUploadToken();
+    const id = (await getRepository()).id;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+      throw new Error('Could not determine which GitHub repository should own the visual preview attachments');
+    }
+    repositoryId = id;
   } catch (error) {
     for (const { assetIndex } of inlineCandidates) uploadFailures.set(assetIndex, error);
     return { uploadedUrls, uploadFailures };
@@ -365,10 +377,7 @@ export interface PublishPullRequestVisualPreviewOptions extends BaseVisualPrevie
 
 export async function publishPullRequestVisualPreviews(options: PublishPullRequestVisualPreviewOptions): Promise<void> {
   if (options.evidence.assets.length === 0) return;
-  const originals = await storeOriginalsSafely(options);
-  const inlineCandidates = await resolveInlineCandidates(options.evidence);
-  const uploads = await uploadInlineCandidates(options, inlineCandidates);
-  const body = publishedBody(options, originals, inlineCandidates, uploads);
+  const { body, inlineUrls } = await publishMedia(options);
   // The status block, when the repository shows one, is carried over unchanged.
   const response = await writePullRequestBody<{ data: { body?: string } }>(options.octokit, {
     owner: options.owner,
@@ -377,7 +386,7 @@ export async function publishPullRequestVisualPreviews(options: PublishPullReque
     body,
   });
   assertUploadedBodyHasNoLocalPaths(response.data.body, options.evidence);
-  assertUploadedBodyContainsUrls(response.data.body!, [...uploads.uploadedUrls.values()]);
+  assertUploadedBodyContainsUrls(response.data.body!, inlineUrls);
 }
 
 export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisualPreviewPublicationOptions {
@@ -399,10 +408,7 @@ export async function publishPullRequestCommentVisualPreviews(
   if (options.evidence.assets.length === 0) {
     throw new Error('Cannot publish an attachment comment without preview assets');
   }
-  const originals = await storeOriginalsSafely(options);
-  const inlineCandidates = await resolveInlineCandidates(options.evidence);
-  const uploads = await uploadInlineCandidates(options, inlineCandidates);
-  const body = publishedBody(options, originals, inlineCandidates, uploads);
+  const { body, inlineUrls } = await publishMedia(options);
   const updatedStartingComment = await options.octokit.request<{ data: { html_url: string; body?: string } }>(
     'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
     {
@@ -413,7 +419,7 @@ export async function publishPullRequestCommentVisualPreviews(
     }
   );
   assertUploadedBodyHasNoLocalPaths(updatedStartingComment.data.body, options.evidence);
-  assertUploadedBodyContainsUrls(updatedStartingComment.data.body, [...uploads.uploadedUrls.values()]);
+  assertUploadedBodyContainsUrls(updatedStartingComment.data.body, inlineUrls);
 
   return {
     html_url: updatedStartingComment.data.html_url,

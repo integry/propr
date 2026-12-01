@@ -1,45 +1,19 @@
-import fs from 'fs';
 import { buildDynamicLlmLabel, formatPiTokenCount, parsePiListModelsOutput, piDiscoveredModelId, registerDiscoveredModelInfo, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
 import type { AgentConfig } from '../../types.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
-import { forwardablePiEnvVars, PI_CONTAINER_RUNTIME_HOME, PI_CONTAINER_SOURCE_DIR, type PiDockerInvocation } from './piDockerArgsBuilder.js';
-import { createContainerExecutionId } from './containerExecutionId.js';
-import { runDockerForPiAuthCheck, type PiAuthCheckRunner } from './piAuthCheck.js';
+import { buildPiProbeRunSpec, PI_NO_WRITE_BACK_ENV, renderPiDockerInvocation, type PiDockerInvocation, type PiRunInvocation } from './piDockerArgsBuilder.js';
+import { runPiProbe, type PiProbeOptions } from './piAuthCheck.js';
 
-/** Tells pi-entrypoint.sh to skip the post-run OAuth write-back. */
-export const PI_NO_WRITE_BACK_ENV = 'PROPR_PI_NO_WRITE_BACK';
+export { PI_NO_WRITE_BACK_ENV } from './piDockerArgsBuilder.js';
 
-/**
- * `docker run` arguments for `pi --list-models`, scoped to the agent's own
- * credentials. Pi lists models for providers with configured credentials from
- * its bundled catalog (`PI_OFFLINE=1`, the entrypoint default), so the run
- * needs no network. The host Pi dir is mounted read-only and the entrypoint's
- * write-back is switched off: Pi runs as node on a disposable copy, and
- * nothing it does there (a token refresh included) reaches the host.
- */
-export function buildPiModelDiscoveryDockerArgs(params: { config: AgentConfig; configPath?: string; taskId?: string }): PiDockerInvocation {
-    const { config, configPath } = params;
-    const secretEnv = forwardablePiEnvVars(config.envVars);
-    const configMountArgs = configPath && fs.existsSync(configPath) ? ['-v', `${configPath}:${PI_CONTAINER_SOURCE_DIR}:ro`] : [];
-    const containerName = `${(config.alias || 'pi').replace(/[^a-zA-Z0-9_.-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 64) || 'pi'}-list-models-${createContainerExecutionId(params.taskId)}`;
-    return {
-        args: [
-            // Root only long enough for the entrypoint to import the read-only
-            // credentials; Pi itself runs as node (su-exec in pi-entrypoint.sh).
-            'run', '--pull=never', '--rm', '-i', '--name', containerName.slice(0, 128), '--security-opt', 'no-new-privileges', '--network', 'none', '--user', '0:0',
-            ...configMountArgs,
-            '-e', 'PROPR_AGENT_TYPE=pi',
-            '-e', `PROPR_PI_SOURCE_DIR=${PI_CONTAINER_SOURCE_DIR}`,
-            '-e', `PROPR_PI_RUNTIME_HOME=${PI_CONTAINER_RUNTIME_HOME}`,
-            '-e', `${PI_NO_WRITE_BACK_ENV}=1`,
-            '-e', 'PI_OFFLINE=1',
-            ...Object.keys(secretEnv).flatMap(name => ['-e', name]),
-            config.dockerImage,
-            'pi', '--list-models',
-        ],
-        secretEnv,
-        configEnv: {},
-    };
+/** Pi lists models from its offline catalog and the agent's read-only credentials. */
+export function buildPiModelDiscoveryRunSpec(params: { config: AgentConfig; configPath?: string; taskId?: string }): PiRunInvocation {
+    return buildPiProbeRunSpec(params, 'list-models', ['pi', '--list-models'], { [PI_NO_WRITE_BACK_ENV]: '1', PI_OFFLINE: '1' });
+}
+
+export function buildPiModelDiscoveryDockerArgs(params: Parameters<typeof buildPiModelDiscoveryRunSpec>[0]): PiDockerInvocation & PiRunInvocation {
+    const invocation = buildPiModelDiscoveryRunSpec(params);
+    return { ...invocation, ...renderPiDockerInvocation(invocation) };
 }
 
 /** The last lines of stderr, credential values redacted, for an error message. */
@@ -54,8 +28,8 @@ function stderrDetail(stderr: string, secretEnv: Record<string, string>): string
  * Runs the discovery. Pi's listing is the only accepted result: a non-zero
  * exit is a docker or entrypoint failure, reported with redacted stderr.
  */
-export async function runPiModelDiscovery(invocation: PiDockerInvocation, options: { timeoutMs?: number; run?: PiAuthCheckRunner } = {}): Promise<PiDiscoveredModel[]> {
-    const { stdout, stderr, exitCode } = await (options.run ?? runDockerForPiAuthCheck)(invocation.args, invocation.secretEnv, options.timeoutMs ?? 60_000);
+export async function runPiModelDiscovery(invocation: PiRunInvocation | PiDockerInvocation, options: PiProbeOptions = {}): Promise<PiDiscoveredModel[]> {
+    const { stdout, stderr, exitCode } = await runPiProbe(invocation, options);
     if (exitCode !== 0) {
         throw new Error(`pi --list-models could not run (exit code ${exitCode ?? 'none'}): ${stderrDetail(stderr, invocation.secretEnv)}`);
     }

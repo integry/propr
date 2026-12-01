@@ -9,6 +9,7 @@ import {
   notificationPullRequestUrl,
   notificationReference,
   notificationReviewOutcome,
+  notificationRepository,
   notificationStatus,
   repositoryParts,
 } from './inboxUtils';
@@ -33,6 +34,15 @@ function item(overrides: Record<string, unknown>): Notification {
 type LinkCase = [string, Record<string, unknown>, Record<string, unknown>, string];
 
 describe('Inbox notification presentation', () => {
+  test('uses the system component display label when one is provided', () => {
+    const notification = item({
+      kind: 'system_failure',
+      target: { type: 'system_failure', component: 'agent-auth:internal-key' },
+      metadata: { componentLabel: 'Agent sign-in' },
+    });
+    expect(notificationRepository(notification)).toBe('System · Agent sign-in');
+  });
+
   test('covers every event kind with a visible label and keeps only system updates apart', () => {
     const notifications = [
       item({ kind: 'plan', target: { type: 'plan', repository: 'i/p', draftId: 'd1' } }),

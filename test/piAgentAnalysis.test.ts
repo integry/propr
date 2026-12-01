@@ -74,7 +74,7 @@ describe('PiAgent.analyze', () => {
         assert.ok(args.some(arg => arg.endsWith(':/home/node/workspace:ro')));
         assert.ok(piArgs(args).includes('--no-tools') && piArgs(args).includes('--no-session'));
         assert.equal(piArgs(args).includes('--tools'), false);
-        assert.equal(PI_MCP_CONFIG_ENV in (options.extraEnvVars as Record<string, string>), false);
+        assert.equal(PI_MCP_CONFIG_ENV in ((options.extraEnvVars ?? {}) as Record<string, string>), false);
         assert.match(String(options.stdinData), /Summarize this change[\s\S]*Do not run any commands/);
     });
 
@@ -184,7 +184,7 @@ describe('PiAgent.executeTask tool policy', () => {
         (agent as unknown as { persistTaskLog: () => Promise<void> }).persistTaskLog = async () => undefined;
         await agent.executeTask(taskOptions());
         const { args, options } = lastRun();
-        assert.equal(PI_MCP_CONFIG_ENV in (options.extraEnvVars as Record<string, string>), false);
+        assert.equal(PI_MCP_CONFIG_ENV in ((options.extraEnvVars ?? {}) as Record<string, string>), false);
         assert.equal(args[args.indexOf('--network') + 1], 'bridge');
     });
 

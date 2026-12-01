@@ -35,12 +35,14 @@ interface OpenCodePart extends OpenCodeTextContainer {
 
 interface OpenCodeMessage extends OpenCodeTextContainer { role?: string; model?: string; parts?: OpenCodePart[]; }
 
-export interface ParsedOpenCodeOutput { sessionId?: string; modelUsed?: string; summary?: string; error?: string; errorRef?: string; tokenUsage?: TokenUsage; /** Provider-reported total cost in USD; undefined when OpenCode reported none (distinct from a reported 0). */ cost?: number; conversationLog: OpenCodeEvent[]; }
+export interface ParsedOpenCodeOutput { sessionId?: string; modelUsed?: string; summary?: string; error?: string; errorRef?: string; tokenUsage?: TokenUsage; /** Provider-reported whole-run cost in USD, including explicit zero. */ cost?: number; conversationLog: OpenCodeEvent[]; }
 
 interface OpenCodeParseState {
     sessionId?: string; modelUsed?: string; error?: string; errorRef?: string; specificError?: boolean; tokenUsage: TokenUsage; lastCumulativeTopLevelUsage?: TokenUsage;
     /** Sum of per-step costs; each step-finish part is counted once. */
-    stepCost?: number; seenStepCostIds: Set<string>;
+    stepCost?: number; pricedStepIds: Set<string>;
+    /** An undefined ID marks an unpriced step that cannot be matched to a repeat. */
+    unpricedStepIds: Set<string | undefined>;
     /** Cumulative total from a final summary event; supersedes the step sum. */
     cumulativeCost?: number;
     streamTextParts: string[]; assistantMessages: string[];
@@ -52,7 +54,7 @@ export function parseOpenCodeJsonl(output: string): ParsedOpenCodeOutput {
     const conversationLog: OpenCodeEvent[] = [];
     const state: OpenCodeParseState = {
         streamTextParts: [], assistantMessages: [], tokenUsage: {},
-        seenStepCostIds: new Set(),
+        pricedStepIds: new Set(), unpricedStepIds: new Set(),
     };
 
     for (const line of output.split('\n')) {
@@ -67,7 +69,8 @@ export function parseOpenCodeJsonl(output: string): ParsedOpenCodeOutput {
         }
     }
 
-    return { sessionId: state.sessionId, modelUsed: state.modelUsed, summary: buildOpenCodeSummary(state), error: state.error, errorRef: state.errorRef, tokenUsage: hasOpenCodeTokenUsage(state.tokenUsage) ? state.tokenUsage : undefined, cost: state.cumulativeCost ?? state.stepCost, conversationLog };
+    const cost = state.cumulativeCost ?? (state.unpricedStepIds.size === 0 ? parseOpenCodeCost(state.stepCost) : undefined);
+    return { sessionId: state.sessionId, modelUsed: state.modelUsed, summary: buildOpenCodeSummary(state), error: state.error, errorRef: state.errorRef, tokenUsage: hasOpenCodeTokenUsage(state.tokenUsage) ? state.tokenUsage : undefined, cost, conversationLog };
 }
 
 export const parseOpenCodeStreamOutput = parseOpenCodeJsonl;
@@ -194,12 +197,16 @@ function applyOpenCodeCost(event: OpenCodeEvent, state: OpenCodeParseState): voi
         return;
     }
     if (!isOpenCodeStepFinishEvent(event, type)) return;
+    const id = event.part?.id || undefined;
+    if (id && state.pricedStepIds.has(id)) return;
     const cost = parseOpenCodeCost(event.part?.cost);
-    if (cost === undefined) return;
-    const id = event.part?.id;
+    if (cost === undefined) {
+        state.unpricedStepIds.add(id);
+        return;
+    }
     if (id) {
-        if (state.seenStepCostIds.has(id)) return;
-        state.seenStepCostIds.add(id);
+        state.unpricedStepIds.delete(id);
+        state.pricedStepIds.add(id);
     }
     state.stepCost = (state.stepCost ?? 0) + cost;
 }
