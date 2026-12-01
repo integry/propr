@@ -1,4 +1,5 @@
 import type { AgentType } from './modelDefinitions.js';
+import { ANTIGRAVITY_TOKEN_FILE } from './antigravityKeyringLogin.js';
 import { isPiKeyOnlyProvider } from './piProviders.js';
 
 /**
@@ -50,6 +51,34 @@ export interface AgentLoginOptions {
   apiKey?: boolean;
 }
 
+// agy 1.5.15 opens the sign-in menu on a clean interactive launch and keeps
+// running after sign-in. A wide, plain PTY keeps its OAuth URL on one line for
+// the dashboard's text terminal. Quit once agy writes a fresh file token.
+const ANTIGRAVITY_LOGIN_COMMAND = `
+stty rows 32 cols 1024 || exit 1
+token="$HOME/.gemini/${ANTIGRAVITY_TOKEN_FILE}"
+token_stamp() {
+  [ -f "$token" ] && [ -s "$token" ] && stat -Lc '%i:%s:%y' "$token" 2>/dev/null
+}
+baseline=$(token_stamp)
+token_changed() {
+  current=$(token_stamp) && [ "$current" != "$baseline" ]
+}
+agy <&0 &
+agy_pid=$!
+trap 'kill "$agy_pid" 2>/dev/null; wait "$agy_pid" 2>/dev/null' EXIT
+trap 'exit 143' TERM
+while kill -0 "$agy_pid" 2>/dev/null; do
+  if token_changed; then exit 0; fi
+  sleep 1
+done
+wait "$agy_pid" || exit $?
+if ! token_changed; then
+  echo 'Antigravity login finished without writing an OAuth token.' >&2
+  exit 1
+fi
+`;
+
 export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {
     type: 'claude',
@@ -64,10 +93,12 @@ export const AGENT_LOGIN_DESCRIPTORS = {
   antigravity: {
     type: 'antigravity',
     containerConfigPath: '/home/node/.gemini',
-    command: ['/bin/bash', '-lc', 'exec agy login'],
+    command: ['/bin/bash', '-c', ANTIGRAVITY_LOGIN_COMMAND],
     environment: {
       ANTIGRAVITY_CLI: '1',
       ANTIGRAVITY_CLI_TRUST_WORKSPACE: 'true',
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      TERM: 'dumb',
     },
   },
   opencode: {

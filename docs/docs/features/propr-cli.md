@@ -255,6 +255,8 @@ propr plan list                                  # List plans for the default pr
 propr plan list -l 50 --offset 50                # Page through plans (max 100 per page)
 propr plan create "Add dark mode" --wait         # Create a plan and wait for generation
 propr plan create "Fix bug" -b develop           # Target a specific branch
+propr plan import --file epic.md --wait          # Upload an existing plan and open it for review
+cat epic.md | propr plan import --stdin --wait --json
 propr plan get <draft-id>                        # Plan details (--json for JSON)
 propr plan generate <draft-id> --wait            # (Re)trigger generation for a draft
 propr plan finalize <draft-id>                   # Create GitHub issues from plan items
@@ -265,9 +267,15 @@ propr plan delete <draft-id> --force             # Delete without confirmation
 
 | Option | Applies to | Description |
 |--------|-----------|-------------|
-| `-b, --branch` | `create` | Target branch (default: `main`) |
-| `-w, --wait` | `create`, `generate` | Block until plan generation completes |
+| `-p, --project` | `create`, `import` | Target repository in `owner/repo` format |
+| `-b, --branch` | `create`, `import` | Target branch. Import uses the configured repository branch by default. |
+| `-m, --model` | `create`, `import` | Planning model in `agent:model` format |
+| `-w, --wait` | `create`, `import`, `generate` | Block until plan generation completes |
+| `-j, --json` | `create`, `import`, `get`, `list` | Output JSON. With `import --wait`, prints the resulting draft. |
+| `--file <path>`, `--stdin` | `import` | Read source from exactly one text file or standard input |
 | `-f, --force` | `delete` | Skip the confirmation prompt |
+
+`plan import` converts source text without reading repository code. The resulting Review draft is available in Planner Studio for refinement, publishing, and epic execution.
 
 ## Issue Implementation
 

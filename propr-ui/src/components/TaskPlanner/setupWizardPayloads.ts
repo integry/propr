@@ -3,6 +3,7 @@ import type { DraftSetupSnapshot } from './useAutoDraftCreation';
 
 type DraftSetupConfig = Pick<
   PlannerConfig,
+  | 'mode'
   | 'baseBranch'
   | 'granularity'
   | 'contextLevel'
@@ -14,6 +15,7 @@ type DraftSetupConfig = Pick<
 >;
 
 export function buildGenerationPayload(config: PlannerConfig) {
+  if (config.mode === 'import') return { baseBranch: config.baseBranch, generationModel: config.generationModel || undefined };
   return {
     baseBranch: config.baseBranch,
     granularity: config.granularity,
@@ -28,6 +30,7 @@ export function buildGenerationPayload(config: PlannerConfig) {
 export function getDraftSetupSnapshot(
   config: DraftSetupConfig
 ): DraftSetupSnapshot {
+  if (config.mode === 'import') return { mode: 'import', baseBranch: config.baseBranch, generationModel: config.generationModel ?? undefined };
   return {
     baseBranch: config.baseBranch,
     granularity: config.granularity,

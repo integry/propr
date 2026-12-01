@@ -91,6 +91,15 @@ test('a credential dir with the file token is ready', async () => {
     assert.equal(await agent(gemini).healthCheck(), true);
 });
 
+test('an empty OAuth token and onboarding state do not make Antigravity ready', () => {
+    const gemini = hostHome();
+    const cliDir = path.join(gemini, 'antigravity-cli');
+    fs.mkdirSync(path.join(cliDir, 'cache'));
+    fs.writeFileSync(path.join(cliDir, 'cache', 'onboarding.json'), '{}');
+    fs.writeFileSync(path.join(cliDir, 'antigravity-oauth-token'), '');
+    assert.equal(inspectAntigravityCredentials(gemini).status, 'missing');
+});
+
 test('the boolean health check fails when only a keyring login exists', async () => {
     assert.equal(await agent(hostHome({ keyringMarker: true })).healthCheck(), false);
 });

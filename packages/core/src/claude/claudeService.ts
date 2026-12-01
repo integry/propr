@@ -59,8 +59,6 @@ export interface ExecuteClaudeCodeOptions {
 }
 
 export interface ClaudeCodeResponse {
-    /** Run cost the provider reported as authoritative (Pi `totalFromProvider`); recorded instead of ProPR pricing. */
-    providerCostUsd?: number;
     /** Container-observed workflow validation report, independent of agent prose. */
     repositoryValidation?: string;
     /** Structured per-command outcome the `repositoryValidation` report is rendered from. */
@@ -99,6 +97,8 @@ export interface ClaudeCodeResponse {
     error?: string;
     terminationReason?: AgentTerminationReason;
     tokenUsage?: TokenUsage;
+    /** Actual provider-reported cost in USD, when the agent reported one. */
+    providerCostUsd?: number;
     usageMetrics?: UsageTrackingMetrics | null;
 }
 

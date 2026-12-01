@@ -199,9 +199,11 @@ export class ApiClient {
     // Build the full URL
     const url = this.buildUrl(endpoint, params);
 
+    const multipart = body instanceof FormData;
+
     // Build headers
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
+      ...(!multipart && { "Content-Type": "application/json" }),
       "Accept": responseType === "csv" ? "text/csv" : "application/json",
       ...customHeaders,
     };
@@ -219,7 +221,7 @@ export class ApiClient {
 
     // Add body for non-GET requests
     if (body !== undefined && method !== "GET") {
-      fetchOptions.body = JSON.stringify(body);
+      fetchOptions.body = multipart ? body : JSON.stringify(body);
     }
 
     const maxAttempts = method === "GET" && retry ? GET_REQUEST_ATTEMPTS : 1;

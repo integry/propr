@@ -64,9 +64,9 @@ export interface ClaudeResult {
     conversationLog?: ConversationStep[];
     error?: string;
     tokenUsage?: TokenUsage;
-    usageMetrics?: SubscriptionUsageMetrics | null;
-    /** Run cost the provider reported as authoritative (Pi `totalFromProvider`); recorded instead of ProPR pricing. */
+    /** Actual provider-reported cost in USD; preferred over a catalog estimate, and 0 is a reported cost. */
     providerCostUsd?: number;
+    usageMetrics?: SubscriptionUsageMetrics | null;
 }
 
 export interface IssueRef {

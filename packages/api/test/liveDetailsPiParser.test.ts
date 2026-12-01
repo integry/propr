@@ -98,6 +98,9 @@ test('a retained Pi stream starting at turn_end keeps the failed tool result in 
   const result = parseStoredOutputContent(output).parsed!.events.find(event => event.type === 'tool_result');
   assert.equal(result?.result, 'npm test: 2 failing');
   assert.equal(result?.timestamp, new Date(1795790302000).toISOString(), 'the result keeps its own time');
+  const { LiveOutputProjector } = await import('../services/liveOutputStream.js');
+  const liveResult = new LiveOutputProjector({ taskId: 'pi', epoch: '1', offset: 0 }).feed(output, 0).find(event => event.type === 'tool_result');
+  assert.equal(liveResult?.timestamp, result?.timestamp, 'the live result keeps its own time too');
 });
 
 test('a turn_end after the execution and message copies adds no second stored result', async () => {
@@ -121,6 +124,37 @@ test('the stored Pi trace keeps every completed thinking block as internal reaso
     ['reasoning', 'Read the file first, then fix.'],
     ['reasoning', 'subtract adds instead of subtracting.'],
   ]);
+});
+
+test('a retained Pi stream starting at the final turn_end or agent_end shows the final answer and its usage, live and stored', async () => {
+  const { LiveOutputProjector } = await import('../services/liveOutputStream.js');
+  const { parseStoredOutputContent } = await import('../routes/liveDetailsRoutes.js');
+  const lines = fixture('pi-1.6.1-json-scout-mcp.jsonl').split('\n').filter(Boolean);
+  const types = lines.map(line => JSON.parse(line).type as string);
+  const usageOf = (usage: Record<string, unknown> | undefined) => [usage?.input_tokens, usage?.output_tokens];
+  const read = (start: number) => {
+    const output = `${lines.slice(start).join('\n')}\n`;
+    const projector = new LiveOutputProjector({ taskId: 'pi', epoch: '1', offset: 0 });
+    const live = projector.feed(output, 0) as Array<Record<string, unknown>>;
+    const { parsed } = parseStoredOutputContent(output);
+    return {
+      live: shape(live), stored: shape(parsed!.events as Array<Record<string, unknown>>),
+      liveUsage: usageOf(projector.snapshot().tokenUsage as Record<string, unknown> | undefined),
+      storedUsage: usageOf(parsed!.tokenUsage as Record<string, unknown> | undefined),
+    };
+  };
+  for (const start of [types.lastIndexOf('turn_end'), types.indexOf('agent_end')]) {
+    const { live, stored, liveUsage, storedUsage } = read(start);
+    assert.deepEqual(live, [['text', 'FINAL ANSWER']], types[start]);
+    assert.deepEqual(stored, live, types[start]);
+    assert.deepEqual(liveUsage, [10, 5], types[start]);
+    assert.deepEqual(storedUsage, liveUsage, types[start]);
+  }
+  // A full read counts each assistant message once, whichever copies of it it sees.
+  const full = read(0);
+  assert.equal(full.live.filter(([, text]) => text === 'FINAL ANSWER').length, 1);
+  assert.deepEqual(full.liveUsage, [20, 10]);
+  assert.deepEqual(full.storedUsage, [20, 10]);
 });
 
 for (const [name, tools] of [

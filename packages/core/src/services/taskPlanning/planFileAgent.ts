@@ -17,6 +17,7 @@ import type { PlanItem } from '../../claude/prompts/plannerPrompts.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import logger from '../../utils/logger.js';
 import { PlanningFailedError } from '../planning/index.js';
+import { PlanImportInputError } from '../planning/planningErrors.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
 import { isNonRetryableSyntheticFailure } from '../syntheticRoutingTypes.js';
 import { PLAN_FILE, PLAN_TASKS_DIR, PLAN_VALIDATOR_FILE, PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } from './planValidation.js';
@@ -136,6 +137,7 @@ export interface PlanFileAgentOptions {
    * single plan.json, so no single tool call has to hold the whole plan.
    */
   taskFiles?: boolean;
+  importing?: boolean;
   /**
    * plan.json holds a whole JSON document (such as a refinement response)
    * rather than a plan array; only its content is checked against `original`.
@@ -196,7 +198,7 @@ async function preparePlanWorkspace(options: PlanFileAgentOptions, workspaces: s
 }
 
 export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOptions): Promise<T> {
-  const { purpose, prompt, original, taskFiles = false, document = false, salvage = false, model, draftId, repository, githubToken, executionType, correlationId, metadata, routingSession } = options;
+  const { purpose, prompt, original, taskFiles = false, importing = false, document = false, salvage = false, model, draftId, repository, githubToken, executionType, correlationId, metadata, routingSession } = options;
   const log = correlationId ? logger.withCorrelation(correlationId) : logger;
   const workspaces: string[] = [];
   try {
@@ -219,6 +221,7 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
       issueRef: { number: 0, repoOwner, repoName },
       prompt,
       githubToken,
+      ...(importing && { repositoryAccess: 'none' as const }),
       model: resolvedModel,
       taskId: draftId,
       maxTurns: PLAN_AGENT_MAX_TURNS,
@@ -256,8 +259,11 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
     let report;
     if (taskFiles) {
       const written = await readTaskFiles(path.join(workspace, PLAN_TASKS_DIR));
-      if (Object.keys(written).length === 0) throw new PlanningFailedError(`Plan ${purpose} wrote no task files to ${PLAN_TASKS_DIR}/.${agentFailure}`);
-      ({ planText, ...report } = await validatePlanTaskFiles(written));
+      if (Object.keys(written).length === 0) {
+        if (importing) throw new PlanImportInputError('no-items');
+        throw new PlanningFailedError(`Plan ${purpose} wrote no task files to ${PLAN_TASKS_DIR}/.${agentFailure}`);
+      }
+      ({ planText, ...report } = await validatePlanTaskFiles(written, { importing }));
     } else {
       planText = await readWorkspaceFile(path.join(workspace, PLAN_FILE));
       if (planText === null) throw new PlanningFailedError(`Plan ${purpose} produced no ${PLAN_FILE}.${agentFailure}`);

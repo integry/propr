@@ -51,7 +51,7 @@ export interface EnforceGranularityResult {
 
 export interface GeneratePlanOptions {
   draftId: string;
-  worktreePath: string;
+  worktreePath?: string;
   githubToken: string;
   correlationId?: string;
   /** Active planner run used to guard completion against abort/restart races. */
@@ -145,13 +145,12 @@ export interface TaskDraft {
   updated_at: Date;
 }
 
-export interface CallLLMOptions {
+interface BaseCallLLMOptions {
   draftId: string;
   /** Active planner run used to guard trace mutations against abort/restart races. */
   runId: string;
   /** Full context XML including all enrichments (repomix, summaries, images, etc.) */
   fullContext: string;
-  worktreePath: string;
   githubToken: string;
   repository: string;
   correlationId?: string;
@@ -159,21 +158,26 @@ export interface CallLLMOptions {
   tokenLimit: number;
   /** Model to use for plan generation (e.g., 'opus', 'claude:claude-opus-4-5-20251101') */
   model: string;
-  /** Configured default coding model used to repair malformed planner JSON. */
-  repairModel: string;
-  /** Optional context from additional repositories (marked as example/reference only) */
-  additionalContext?: string;
-  /** Granularity setting for task enforcement */
-  granularity: Granularity;
   /** Route selected before planner context/token budgets were calculated. */
   routingSession?: SyntheticRoutingSession;
+}
+
+export type CallLLMOptions = BaseCallLLMOptions & ({
+  mode: 'import';
+} | {
+  mode?: 'generate';
+  worktreePath: string;
+  /** Configured default coding model used to repair malformed planner JSON. */
+  repairModel: string;
+  /** Granularity setting for task enforcement */
+  granularity: Granularity;
   /** Independent route for JSON repair so a malformed planner is not asked to repair itself. */
   repairRoutingSession?: SyntheticRoutingSession;
-}
+});
 
 export interface CallLLMForPlanResult {
   plan: Plan;
-  enforcementMetadata: GranularityEnforcementMetadata;
+  enforcementMetadata?: GranularityEnforcementMetadata;
 }
 
 export interface ContextGenerationResult {

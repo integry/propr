@@ -7,10 +7,12 @@ import { PlanItem } from '../../claude/prompts/plannerPrompts.js';
 import { parseLlmJson, JsonParseError } from '../../utils/jsonUtils.js';
 import logger from '../../utils/logger.js';
 import { estimateLlmDuration } from '../../utils/llmEstimation.js';
+import { PlanImportInputError } from '../planning/planningErrors.js';
 import {
-  updateTraceForRun, validatePromptTokens, CLAUDE_CODE_OVERHEAD, PlanningFailedError, getModelHardLimit, getRawInputCharLimit
+  updateTraceForRun, validatePromptTokens, CLAUDE_CODE_OVERHEAD, PlanningFailedError, getModelHardLimit, getRawInputCharLimit, type MinimalLogger
 } from '../planning/index.js';
 import { enforceGranularity } from './granularity.js';
+import { buildPlanImportPrompt, PLAN_IMPORT_SOURCE_FILE } from './planImport.js';
 import { runPlanFileAgent } from './planFileAgent.js';
 import { extractWholeJsonArray, incompletePlanItems, PLAN_FILE, PLAN_ORIGINAL_FILE } from './planValidation.js';
 import { resolvePlanGenerationMode, tryGeneratePlanWithFiles } from './planFileGeneration.js';
@@ -19,9 +21,11 @@ import type { CallLLMOptions, CallLLMForPlanResult } from './types.js';
 
 export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPlanResult> {
   const {
-    draftId, runId, fullContext, worktreePath, githubToken, repository,
-    correlationId, tokenLimit, model, repairModel, granularity,
+    draftId, runId, fullContext, repository, correlationId, tokenLimit, model,
   } = opts;
+  const importing = opts.mode === 'import';
+  const importPrompt = importing ? buildPlanImportPrompt() : '';
+  const modelInput = importPrompt ? `${importPrompt}\n${fullContext}` : fullContext;
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   if (!model) throw new PlanningFailedError('No model configured for plan generation. Select a Planning Model in Settings.');
 
@@ -30,7 +34,7 @@ export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPl
   correlatedLogger.info({ model, tokenLimit, modelHardLimit, contextLength: fullContext.length }, 'Calling LLM for plan generation');
 
   const rawInputCharLimit = getRawInputCharLimit(model);
-  if (rawInputCharLimit !== null && fullContext.length > rawInputCharLimit) {
+  if (rawInputCharLimit !== null && (importPrompt || fullContext).length > rawInputCharLimit) {
     throw new PlanningFailedError(
       `Prompt exceeds agent input size: ${fullContext.length} characters (limit: ${rawInputCharLimit}). ` +
       `Regenerate the plan with less context or remove large attachments.`
@@ -38,9 +42,10 @@ export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPl
   }
 
   // Validate token count before sending to LLM (use model's hard limit, not user's context level)
-  const validation = await validatePromptTokens(fullContext, modelHardLimit, correlatedLogger, model);
+  const validation = await validatePromptTokens(modelInput, modelHardLimit, correlatedLogger, model);
 
   if (!validation.valid) {
+    if (importing) throw new PlanImportInputError('size');
     throw new PlanningFailedError(
       `Prompt exceeds model context window: ${validation.tokenCount} tokens (model limit: ${modelHardLimit - CLAUDE_CODE_OVERHEAD}). ` +
       `This shouldn't happen - please report this bug.`
@@ -87,8 +92,36 @@ export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPl
     isHistoricalEstimate: estimation.isHistoricalEstimate,
     sampleCount: estimation.sampleCount
   };
-  await updateTraceForRun(draftId, 'llm', 'in_progress', { expectedRunId: runId, data: traceData });
+  await updateTraceForRun(draftId, importing ? 'import' : 'llm', 'in_progress', { expectedRunId: runId, data: traceData });
 
+  if (opts.mode === 'import') {
+    const plan = await runPlanFileAgent({
+      purpose: 'generation',
+      prompt: importPrompt,
+      files: { [PLAN_IMPORT_SOURCE_FILE]: fullContext },
+      taskFiles: true,
+      importing: true,
+      model,
+      draftId,
+      repository,
+      githubToken: '',
+      executionType: 'plan-generation',
+      correlationId,
+      metadata: { mode: 'import', contextLength: fullContext.length },
+      routingSession: opts.routingSession,
+    });
+    return { plan };
+  }
+
+  return generatePlanFromRepositoryContext(opts, correlatedLogger);
+}
+
+async function generatePlanFromRepositoryContext(
+  opts: Exclude<CallLLMOptions, { mode: 'import' }>,
+  correlatedLogger: MinimalLogger,
+): Promise<CallLLMForPlanResult> {
+  const { draftId, fullContext, githubToken, repository, correlationId, model } = opts;
+  const { worktreePath, granularity, repairModel } = opts;
   const issueRef = { number: 0, repoOwner: repository.split('/')[0] || 'unknown', repoName: repository.split('/')[1] || 'unknown' };
   // Build metadata for LLM log tracking
   const planGenerationMetadata = {
