@@ -77,3 +77,16 @@ test('MCP setup guidance follows the effective transport for Sprites and Fly Mac
   assert.equal(flyGuidance(publicApi), undefined);
   assert.equal(flyGuidance({ FLY_APP_NAME: 'propr', FLY_PRIVATE_IP: 'fdaa::1' }), undefined);
 });
+
+test('restricted Sprites require a public HTTPS endpoint when an explicit MCP URL takes precedence', () => {
+  const explicitHttp = { PROPR_SPRITES_MCP_URL: 'http://propr.example.com/api/mcp' };
+  const guidance = (environment: NodeJS.ProcessEnv, mode: 'open' | 'restricted' = 'restricted') =>
+    describeAgentExecutionRuntime('sprites', environment, mode).mcpUnavailable;
+
+  assert.equal(guidance(explicitHttp), 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.');
+  assert.equal(guidance({ ...explicitHttp, PROPR_SPRITES_MCP_FORWARD: '0' }), guidance(explicitHttp));
+  assert.equal(guidance(explicitHttp, 'open'), undefined);
+  assert.equal(guidance({ PROPR_SPRITES_MCP_URL: 'https://propr.example.com/api/mcp' }), undefined);
+  assert.equal(guidance({}), undefined);
+  assert.equal(guidance({ ...explicitHttp, PROPR_SPRITES_MCP_TRANSPORT: 'forward' }), undefined);
+});

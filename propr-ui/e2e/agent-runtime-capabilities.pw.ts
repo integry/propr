@@ -102,6 +102,21 @@ for (const [runtime, guidance] of [
   });
 }
 
+test('restricted Sprites with an HTTP MCP endpoint show HTTPS guidance in agent configuration', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installSettingsFixture(page);
+  const guidance = 'Set PROPR_SPRITES_MCP_URL to a public HTTPS MCP URL.';
+  await runtimeFixture(page, { ...sprites, mcpUnavailable: guidance });
+  await page.goto('/ai-agents');
+
+  const warning = page.getByRole('note').filter({ hasText: guidance });
+  await expect(warning).toContainText('Agent runs on Sprites can’t reach ProPR MCP.');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await warning.screenshot({ animations: 'disabled', path: '../.propr/previews/mcp-agent-sprites-restricted.png' });
+  }
+});
+
 for (const runtime of [sprites, fly]) {
   test(`The repository-free playground is available on ${runtime.runtime}`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });

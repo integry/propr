@@ -9,6 +9,7 @@ import { prepareRepositoryWorkflow } from '../../../src/jobs/repositoryWorkflow.
 export function createAgentExecutionCapabilityRoutes({
   load = loadAgents,
   defaultRuntime = () => effectiveAgentRuntimeName(null),
+  loadPolicy = loadInstanceNetworkPolicy,
   readDismissal = (key: string) => getConfigWithClient(key, false, db, true),
   saveDismissal = (key: string) => saveConfig(key, true, db),
   environment = process.env,
@@ -20,8 +21,8 @@ export function createAgentExecutionCapabilityRoutes({
       res.setHeader('Cache-Control', 'no-store');
       if (!req.user?.id) return void res.status(401).json({ error: 'Authentication required' });
       try {
-        const [agents, runtime] = await Promise.all([load(), defaultRuntime()]);
-        const summary = buildAgentExecutionCapabilities(agents, runtime, environment);
+        const [agents, runtime, policy] = await Promise.all([load(), defaultRuntime(), loadPolicy()]);
+        const summary = buildAgentExecutionCapabilities(agents, runtime, environment, policy.mode);
         const flyBetaDismissed = summary.flyBeta && await readDismissal(dismissalKey(req.user.id));
         res.json({ ...summary, flyBetaDismissed });
       } catch {
