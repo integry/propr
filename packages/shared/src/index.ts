@@ -126,6 +126,7 @@ export {
 
 export {
   INSTANCE_PERMISSIONS,
+  parseBootstrapAdminUsernames,
   type AuthenticatedInstanceUser,
   type InstanceAuthorizationSource,
   type InstanceMember,
