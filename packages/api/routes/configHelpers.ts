@@ -58,8 +58,6 @@ export class ConfigRouteError extends Error {
   }
 }
 export function resolveConfigStore(overrides?: Partial<typeof configManager>): typeof configManager {
-  // Preserve the production namespace identity so raw persisted settings can
-  // bypass the filtered public settings projection without losing unknown keys.
   return overrides ? { ...configManager, ...overrides } : configManager;
 }
 const EXTEND_LOCK_SCRIPT = `if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -193,10 +191,7 @@ export async function loadPersistedSettingsRecord(configStore: {
   if (typeof configStore.loadSettingsRecord === 'function') {
     return configStore.loadSettingsRecord();
   }
-  if (configStore === configManager) {
-    return configManager.getConfig<Record<string, unknown>>('settings', {});
-  }
-  const settings = await configStore.loadSettings();
+  const settings = await configStore.loadSettings({ fresh: true });
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
     return {};
   }

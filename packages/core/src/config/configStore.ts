@@ -17,7 +17,13 @@ export function invalidateConfigReadCache(): void {
     cachedConfigs.clear();
 }
 
-export async function getConfig<T>(key: string, defaultValue: T): Promise<T> {
+export interface ConfigReadOptions {
+    /** Read persisted state and surface read failures when a mutation depends on it. */
+    fresh?: boolean;
+}
+
+export async function getConfig<T>(key: string, defaultValue: T, options?: ConfigReadOptions): Promise<T> {
+    if (options?.fresh) return getConfigStrict(key, defaultValue);
     if (!cacheEnabled || key === 'summarization_runtime_state' || key === 'agent_runtime_packages') return getConfigWithClient(key, defaultValue, db);
     let entry = cachedConfigs.get(key);
     if (!entry || entry.expiresAt <= Date.now()) {

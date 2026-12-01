@@ -5,6 +5,7 @@ import type { PullRequestStatusSyncDeps } from '../src/services/pullRequestStatu
 
 process.env.PROPR_DEMO_MODE = 'true';
 
+const { GitHubRateLimitError } = await import('../src/auth/githubRateLimit.js');
 const { closeConnection } = await import('../src/db/connection.js');
 const { resetPullRequestStatusEditPacingForTests } = await import('../src/services/pullRequestStatus/pullRequestStatusEditPacing.js');
 const { extractPullRequestStatusBlock } = await import('../src/services/pullRequestStatus/pullRequestStatusBlock.js');
@@ -454,6 +455,35 @@ function mergeEpicAndFinalizeComment(): void {
     Object.assign(github.epic(), { state: 'closed', merged: true, merged_at: '2026-11-13T09:40:00Z' });
     github.comments[0].body = FINALIZED;
 }
+
+test('the epic progress comment stays pending when its PATCH is throttled', async context => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const retryAt = Date.now() + 10_000;
+    const commentWrites: number[] = [];
+    const request = github.request.bind(github);
+    github.request = async (route, params) => {
+        if (route === 'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}') {
+            commentWrites.push(Date.now());
+            if (Date.now() < retryAt) throw new GitHubRateLimitError(retryAt);
+        }
+        return request(route, params);
+    };
+    enablePullRequestStatusSync(deps());
+    try {
+        requestPullRequestStatusSync(REPOSITORY, EPIC);
+        context.mock.timers.tick(1_000);
+        await new Promise(setImmediate);
+        assert.equal(commentWrites.length, 1);
+        context.mock.timers.tick(retryAt - Date.now() - 1);
+        assert.equal(commentWrites.length, 1);
+        context.mock.timers.tick(1);
+        await new Promise(setImmediate);
+        assert.equal(commentWrites[1], retryAt);
+        assert.match(github.progressComment(), /In progress:/);
+    } finally {
+        disablePullRequestStatusSync();
+    }
+});
 
 test('an epic that merges while the status pass reads its facts keeps its finalized progress comment', async () => {
     github.afterWrite = route => { if (route === 'PATCH /repos/{owner}/{repo}/pulls/{pull_number}') mergeEpicAndFinalizeComment(); };

@@ -1,6 +1,6 @@
 import { getIntegerSettingOrDefault } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings } from '@propr/shared';
-import { assertConfigRevision, effectiveGithubUserWhitelist } from './configRevision.js';
+import { assertConfigRevision, assertGithubUserWhitelistRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
@@ -78,9 +78,8 @@ function createJsonGetHandler<T>(load: () => Promise<T>, body: (value: T) => Rec
   };
 }
 export function createConfigRoutes(deps: ConfigRoutesDeps) {
-  const { redisClient } = deps;
+  const { redisClient, database = configManager.db } = deps;
   const configStore = resolveConfigStore(deps.configStore);
-  const database = deps.database ?? configManager.db;
   const publishConfigUpdate = async (subtype: string): Promise<void> => {
     invalidateConfigReadCache();
     try {
@@ -187,7 +186,8 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       validatedRepos.push(normalized.value);
     }
     const result = await withConfigLock(redisClient, 'config:repos:lock', async lock => {
-      const previousRepos = await configStore.loadMonitoredReposRaw(); assertConfigRevision(req.body.expectedRevision, previousRepos);
+      const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true });
+      assertConfigRevision(req.body.expectedRevision, previousRepos);
       const processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
       return saveThenPublishConfigUpdate({
         save: async () => {
@@ -326,7 +326,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     }
 
     const result = await withConfigLock(redisClient, SETTINGS_CONFIG_LOCK_KEY, async lock => {
-      if (bodyValidation.value.expectedRevision !== undefined && 'github_user_whitelist' in settingsValidation.value) assertConfigRevision(bodyValidation.value.expectedRevision, effectiveGithubUserWhitelist(await configStore.loadSettings() as Record<string, unknown>));
+      if ('github_user_whitelist' in settingsValidation.value) await assertGithubUserWhitelistRevision(bodyValidation.value.expectedRevision, configStore);
       await validateDefaultAgentSetting(settingsValidation.value, configStore);
       return saveSettingsWithRollback({ settings: settingsValidation.value, publishConfigUpdate, configStore, database, lock });
     });

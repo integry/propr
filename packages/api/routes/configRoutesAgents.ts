@@ -205,7 +205,7 @@ function resolveUpdatedDefaultAgent(
     : resolveDefaultAgentAlias(processedAgents, currentDefault);
 }
 async function loadSyntheticAgents(configStore: AgentConfigStore): Promise<SyntheticAgentConfig[]> {
-  return configStore.loadSyntheticAgents ? configStore.loadSyntheticAgents() : [];
+  return configStore.loadSyntheticAgents ? configStore.loadSyntheticAgents(db) : [];
 }
 async function resolveAgentUpdateDefaults(
   configStore: AgentConfigStore,
@@ -216,7 +216,7 @@ async function resolveAgentUpdateDefaults(
   newDefault: string | undefined;
   defaultChanged: boolean;
 }> {
-  const settings = await configStore.loadSettings();
+  const settings = await loadPersistedSettingsRecord(configStore);
   const currentDefault = (settings as Record<string, unknown>).default_agent_alias as string | undefined;
   const defaultError = validateExecutableSyntheticDefault(
     currentDefault?.trim() || '',
@@ -251,7 +251,7 @@ export async function applyAgentsUpdate({
     return { status: 500, body: { error: 'Failed to prepare agent configuration update' } };
   }
 
-  const previousAgents = await configStore.loadAgents();
+  const previousAgents = await configStore.loadAgents({ fresh: true });
   // Clients only ever see redacted env values; resolve unchanged markers under the lock.
   const restored = restoreRedactedAgentEnvVars(preparedAgents.processedAgents, previousAgents);
   if (restored.error !== undefined) return { status: 400, body: { error: restored.error } };
@@ -362,7 +362,9 @@ export function createAgentsRoutes(deps: AgentsRoutesDeps) {
 
     // Agent updates share the settings lock because they may also rewrite default_agent_alias.
     const result = await withConfigLock(redisClient, SETTINGS_CONFIG_LOCK_KEY, async lock => {
-      assertConfigRevision(req.body.expectedRevision, await configStore.loadAgents());
+      if (req.body.expectedRevision !== undefined) {
+        assertConfigRevision(req.body.expectedRevision, await configStore.loadAgents({ fresh: true }));
+      }
       return effectiveApplyFn({
         agents: req.body.agents,
         processedAgents: prepared.processedAgents,

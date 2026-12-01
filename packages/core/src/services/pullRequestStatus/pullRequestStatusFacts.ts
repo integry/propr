@@ -6,6 +6,7 @@ import { summarizeCheckSignals } from '../../webhook/checkRunHelpers.js';
 import { isNonBlockingCheck } from '../../webhook/nonBlockingChecks.js';
 import { EPIC_BRANCH_PATTERN } from '../epicPRService.js';
 import { latestReviewRound, loadPullRequestScoreHistory } from '../reviewScoreStore.js';
+import { throwIfStatusReadsDeferred } from './pullRequestStatusRateBudget.js';
 import { headChecksWaitMs } from './pullRequestStatusCheckWait.js';
 import { failedStatusCheckRuns, loadCiRunnerProblemFact, loadCiSuspensionFact, type FailedStatusCheckRun, type ListedCheckRunDetails } from './pullRequestStatusCiNotes.js';
 import { loadEpicStatusFacts } from './pullRequestStatusEpicFacts.js';
@@ -396,6 +397,7 @@ async function cancelledCheckRuns(
         try {
             workflows = await workflowsOf(wanted);
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) throw error;
             logger.warn({ error: (error as Error).message }, 'Could not read the workflow runs of a head; a cancelled check counts as unreplaced');
         }
     }
@@ -430,6 +432,7 @@ async function readPullRequestStatusChecks(
         loadLegacyStatuses(sources.github, owner, repo, ref),
         sources.loadNonBlockingChecks(owner, repo),
     ]);
+    throwIfStatusReadsDeferred(runs, statuses);
     const listedRuns = runs.status === 'fulfilled' ? runs.value.runs : [];
     const patternList = patterns.status === 'fulfilled' ? patterns.value : [];
     const legacy = classifyLegacyStatuses(statuses.status === 'fulfilled' ? statuses.value : null, patternList);
@@ -441,9 +444,8 @@ async function readPullRequestStatusChecks(
     const runPending = summary.blockingPending?.length ?? 0;
     const skipped = checkRuns.filter(run => run.status === 'completed' && run.conclusion === 'skipped' && !isNonBlockingCheck(run.name, patternList)).length;
     const failedNames = [...runFailed, ...legacy.failed];
-    const complete = runs.status === 'fulfilled' && runs.value.complete && statuses.status === 'fulfilled' && statuses.value.complete;
     const checks: PullRequestStatusChecks = {
-        complete,
+        complete: runs.status === 'fulfilled' && runs.value.complete && statuses.status === 'fulfilled' && statuses.value.complete,
         reported: (runs.status === 'fulfilled' && runs.value.total > 0) || (statuses.status === 'fulfilled' && statuses.value.total > 0),
         readFailed: runs.status === 'rejected' || statuses.status === 'rejected',
         passed: Math.max(0, summary.count - (summary.nonBlockingCount ?? 0) - runFailed.length - runPending - skipped) + legacy.passed,

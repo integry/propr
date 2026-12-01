@@ -8,6 +8,7 @@
  * itself. Nothing is stored: the verdict is derived from GitHub whenever it is
  * needed. Any read failure keeps the failure a code failure.
  */
+import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import logger from '../utils/logger.js';
 import { requestPullRequestStatusSync } from '../services/pullRequestStatus/pullRequestStatusSignal.js';
 import type { CiFailureAnnotation, CiFailureFollowupRequest } from './ciFailureFollowup.js';
@@ -64,6 +65,7 @@ export async function classifyFailedCheckRun(github: InfrastructureGitHub, run: 
     try {
         steps = await loadJobSteps(github, run);
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         logger.debug({ owner: run.owner, repo: run.repo, checkRunId: run.checkRunId, error: (error as Error).message },
             'Could not read the failed job; treating the CI failure as a code failure');
         return NOT_INFRASTRUCTURE;

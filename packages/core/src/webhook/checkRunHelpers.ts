@@ -1,4 +1,4 @@
-import { withGitHubCaller } from '../auth/githubRateLimit.js';
+import { GitHubRateLimitError, withGitHubCaller } from '../auth/githubRateLimit.js';
 /* eslint-disable max-lines */
 import { Redis, RedisOptions } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -1202,7 +1202,9 @@ function commitPRsCacheTtlSeconds(key: string, prs: Array<{ number: number }>): 
     return Math.min(COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS * 2 ** (streak - 1), COMMIT_PRS_CACHE_TTL_SECONDS);
 }
 
-type CommitPRsCache = Pick<Redis, 'get' | 'set'>;
+type CommitPRsCache = Pick<Redis, 'get'> & {
+    set: (key: string, value: string, expiration: 'EX', seconds: number) => Promise<unknown>;
+};
 
 async function readCachedCommitPRs(cache: CommitPRsCache, key: string): Promise<Array<{ number: number }> | null> {
     try {
@@ -1224,32 +1226,34 @@ export async function findPRsForCommitCached(
     owner: string,
     repoName: string,
     commitSha: string,
-    cache: CommitPRsCache = getUltrafixStateRedis(),
+    { cache = getUltrafixStateRedis(), deferOnRateLimit = false }: { cache?: CommitPRsCache; deferOnRateLimit?: boolean } = {},
 ): Promise<Array<{ number: number }>> {
     const key = `${COMMIT_PRS_CACHE_KEY_PREFIX}:${owner}:${repoName}:${commitSha}`;
-    const inFlight = commitPRLookupsInFlight.get(key);
-    if (inFlight) return inFlight;
-    const lookup = (async () => {
-        const cached = await readCachedCommitPRs(cache, key);
-        if (cached) return cached;
-        let prs: Array<{ number: number }>;
-        try {
-            prs = await requestOpenPRsForCommit(owner, repoName, commitSha);
-        } catch (error) {
-            logger.warn({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to find PRs for commit');
-            return [];
-        }
-        try {
-            await cache.set(key, JSON.stringify(prs), 'EX', commitPRsCacheTtlSeconds(key, prs));
-        } catch (error) {
-            logger.debug({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to cache PRs for commit');
-        }
-        return prs;
-    })();
-    commitPRLookupsInFlight.set(key, lookup);
+    let lookup = commitPRLookupsInFlight.get(key);
+    if (!lookup) {
+        lookup = (async () => {
+            const cached = await readCachedCommitPRs(cache, key);
+            if (cached) return cached;
+            const prs = await requestOpenPRsForCommit(owner, repoName, commitSha);
+            try {
+                await cache.set(key, JSON.stringify(prs), 'EX', commitPRsCacheTtlSeconds(key, prs));
+            } catch (error) {
+                logger.debug({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to cache PRs for commit');
+            }
+            return prs;
+        })().catch(error => {
+            if (!(error instanceof GitHubRateLimitError)) {
+                logger.warn({ owner, repoName, commitSha, error: (error as Error).message }, 'Failed to find PRs for commit');
+            }
+            throw error;
+        }).finally(() => commitPRLookupsInFlight.delete(key));
+        commitPRLookupsInFlight.set(key, lookup);
+    }
     try {
         return await lookup;
-    } finally {
-        commitPRLookupsInFlight.delete(key);
+    } catch (error) {
+        // A foreground caller sharing this request can keep its existing fallback.
+        if (deferOnRateLimit && error instanceof GitHubRateLimitError) throw error;
+        return [];
     }
 }
