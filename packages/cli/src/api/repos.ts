@@ -504,6 +504,7 @@ export async function updateRepo(
 
   // Apply updates
   const existingRepo = currentRepos.repos_to_monitor[repoIndex];
+  const connectInlinePreview = updates.visualPreview?.connectInlinePreview ?? existingRepo.visualPreview?.connectInlinePreview;
   const updatedInstructions = updates.visualPreview?.instructions === undefined
     ? existingRepo.visualPreview?.instructions
     : updates.visualPreview.instructions?.trim() || undefined;
@@ -523,7 +524,7 @@ export async function updateRepo(
       visualPreview: {
         ...((updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan) !== undefined
           ? { githubAttachmentPlan: updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan } : {}),
-        connectInlinePreview: updates.visualPreview.connectInlinePreview ?? existingRepo.visualPreview?.connectInlinePreview,
+        ...(connectInlinePreview !== undefined && { connectInlinePreview }),
         enabled: updates.visualPreview.enabled ?? existingRepo.visualPreview?.enabled ?? false,
         types: updates.visualPreview.types ?? existingRepo.visualPreview?.types ?? ['image'],
         ...(updatedInstructions ? { instructions: updatedInstructions } : {})
