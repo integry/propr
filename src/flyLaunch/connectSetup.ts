@@ -233,7 +233,7 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
 /**
  * Register `<public URL>/wake` as this relay token's wake target (PUT
  * /v1/wake-target), so Connect pings a stopped Machine when a delivery
- * arrives and the instance asks for the cached ones when it reconnects. The
+ * arrives and automatically replays the cached ones when the instance reconnects. The
  * secret Connect returns is not kept: ProPR's /wake answers every ping.
  */
 export async function registerWakeTarget(call: RelayCall, wakeUrl: string): Promise<void> {

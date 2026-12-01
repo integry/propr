@@ -7,25 +7,22 @@ import path from 'node:path';
 const directory = await mkdtemp(path.join(tmpdir(), 'idle-recovery-'));
 const hintFile = path.join(directory, 'idle-wake-hint.json');
 process.env.PROPR_IDLE_WAKE_HINT_FILE = hintFile;
+process.env.DATA_DIR = directory;
 
 const {
     RoutingWebSocketIntakeService,
     buildIdleWakeHint,
     closeConnection,
     connectReplaySince,
+    db,
+    getEventPublisher,
+    listNotifications,
     readIdleWakeHint,
+    runMigrations,
     writeIdleWakeHint,
 } = await import('@propr/core');
 const { recoverFromIdleWake } = await import('../src/daemon/idleShutdown.js');
 const { IDLE_LAST_WAKE_REDIS_KEY, IDLE_WAKE_SIGNAL_REDIS_KEY } = await import('@propr/shared');
-/** Wait until the fake relay has received `count` frames of `type`. */
-async function sentFrames(type: string, count: number) {
-    for (let attempt = 0; attempt < 200 && (FakeSocket.last?.frames(type).length ?? 0) < count; attempt += 1) {
-        await new Promise(resolve => setTimeout(resolve, 5));
-    }
-    assert.equal(FakeSocket.last!.frames(type).length, count);
-}
-
 after(async () => {
     await closeConnection();
     await rm(directory, { recursive: true, force: true });
@@ -53,21 +50,21 @@ class FakeSocket {
     frames(type: string) { return this.sent.filter(frame => frame.type === type); }
 }
 
-function routingService() {
+function routingService(dispatch: (payload: unknown) => Promise<void> = async () => undefined) {
     return new RoutingWebSocketIntakeService({
         routingUrl: 'wss://routing.example',
         relayToken: 'relay-secret',
         installationId: 42,
+        reconnectDelayMs: 1,
         webSocketFactory: FakeSocket as never,
-        dispatch: async () => undefined,
-        idleFrameAckTimeoutMs: 50,
+        dispatch,
     });
 }
 
-/** Answer the next frame of `type` the way a relay with idle wake support would. */
-function acknowledge(type: 'wake_hint' | 'replay') {
+function sendWakeStatus(replayQueued = 0, overflow: Record<string, unknown> | null = null) {
     const socket = FakeSocket.last!;
-    socket.emit('message', Buffer.from(JSON.stringify({ type: `${type}_ack` })));
+    assert.equal(socket.frames('hello').length, 1);
+    socket.emit('message', Buffer.from(JSON.stringify({ type: 'wake_status', replayQueued, overflow })));
 }
 
 const SHUTDOWN_AT = Date.UTC(2026, 10, 24, 2, 0, 0);
@@ -84,40 +81,27 @@ async function writeHint(nextDueAt: number | null, connect = false) {
     return hint;
 }
 
-test('the wake hint counts only when Connect acknowledges it', async () => {
-    const service = routingService();
-    await service.start();
-    FakeSocket.last!.emit('open');
-    // Today's relay answers an unknown frame with an error (or nothing): not accepted.
-    FakeSocket.last!.emit('message', Buffer.from(JSON.stringify({ type: 'error', code: 'unknown_frame', message: 'unknown frame type' })));
-    assert.equal(await service.sendWakeHint('2026-11-24T14:00:00.000Z'), false);
-    assert.equal(service.getIdleWakeSupport(), 'rejected');
-    assert.deepEqual(FakeSocket.last!.frames('wake_hint'), [{ type: 'wake_hint', reason: 'idle_shutdown', nextDueAt: '2026-11-24T14:00:00.000Z' }]);
-
-    const accepted = service.sendWakeHint(null);
-    acknowledge('wake_hint');
-    assert.equal(await accepted, true);
-    assert.equal(service.getIdleWakeSupport(), 'accepted');
-    assert.equal(service.getInFlightCount(), 0);
-    await service.stop();
-    assert.equal(await service.sendWakeHint(null), false, 'no socket after stop');
-});
-
-test('a wake from an HTTP request records the wake, and the replay obligation is released only once Connect accepts it', async () => {
+test('a wake from an HTTP request records the wake, and the replay obligation is released only once Connect confirms automatic replay', async () => {
     await writeHint(SHUTDOWN_AT + 6 * 3_600_000, true);
     const redis = new FakeRedis();
     redis.values.set(IDLE_WAKE_SIGNAL_REDIS_KEY, 'http');
-    const service = routingService();
+    const dispatched: unknown[] = [];
+    const service = routingService(async payload => { dispatched.push(payload); });
     await service.start();
     const processStartedAt = Date.now() - 4_000;
-    // Recovery starts before the socket opens; the replay request waits for it.
+    // Recovery starts before the socket opens; the replay waiter handles it.
     const recovery = recoverFromIdleWake({ redis: redis as never, routingService: service, processStartedAt, waitMs: 0 });
     await new Promise(resolve => setTimeout(resolve, 0));
     FakeSocket.last!.emit('open');
-    await sentFrames('replay', 1);
-    assert.deepEqual(FakeSocket.last!.frames('replay'), [{ type: 'replay', reason: 'idle_wake', since: new Date(SHUTDOWN_AT).toISOString() }]);
-    acknowledge('replay');
+    sendWakeStatus(1);
+    const cachedIssue = { action: 'opened', issue: { number: 42, labels: [{ name: 'AI' }] } };
+    FakeSocket.last!.emit('message', Buffer.from(JSON.stringify({
+        type: 'event', sequence: 1,
+        delivery: { deliveryId: 'cached-issue', eventType: 'issues', payload: { rawPayload: cachedIssue } },
+    })));
     await recovery;
+    assert.deepEqual(dispatched, [cachedIssue]);
+    assert.equal(FakeSocket.last!.frames('ack')[0]?.deliveryId, 'cached-issue');
 
     const wake = JSON.parse(redis.values.get(IDLE_LAST_WAKE_REDIS_KEY)!);
     assert.equal(wake.source, 'http');
@@ -133,19 +117,20 @@ test('a wake from an HTTP request records the wake, and the replay obligation is
     redis.values.delete(IDLE_LAST_WAKE_REDIS_KEY);
     await recoverFromIdleWake({ redis: redis as never, routingService: service, processStartedAt, waitMs: 0 });
     assert.equal(redis.values.has(IDLE_LAST_WAKE_REDIS_KEY), false);
-    assert.equal(FakeSocket.last!.frames('replay').length, 1);
+    assert.deepEqual(FakeSocket.last!.sent.map(frame => frame.type), ['hello', 'ack']);
     await service.stop();
 });
 
-test('a relay that does not accept the replay leaves it pending for the next start', async () => {
+test('a connection without a wake status leaves replay pending for the next start', async () => {
     await writeHint(null, true);
     const redis = new FakeRedis();
     const service = routingService();
     await service.start();
     FakeSocket.last!.emit('open');
-    // No replay_ack: the frame reached the socket, which proves nothing.
-    await recoverFromIdleWake({ redis: redis as never, routingService: service, processStartedAt: Date.now(), waitMs: 0 });
-    assert.equal(FakeSocket.last!.frames('replay').length, 1);
+    const recovery = recoverFromIdleWake({ redis: redis as never, routingService: service, processStartedAt: Date.now(), waitMs: 0 });
+    await service.stop();
+    await recovery;
+    assert.deepEqual(FakeSocket.last!.sent.map(frame => frame.type), ['hello']);
     const afterFirst = await readIdleWakeHint(hintFile);
     assert.equal(typeof afterFirst?.wokeAt, 'string', 'the wake itself is recorded once');
     assert.equal(afterFirst?.connectReplay, 'pending');
@@ -158,12 +143,68 @@ test('a relay that does not accept the replay leaves it pending for the next sta
     const next = routingService();
     await next.start();
     FakeSocket.last!.emit('open');
-    const retry = recoverFromIdleWake({ redis: redis as never, routingService: next, processStartedAt: Date.now(), waitMs: 0 });
-    await sentFrames('replay', 1);
-    acknowledge('replay');
-    await retry;
+    sendWakeStatus();
+    await recoverFromIdleWake({ redis: redis as never, routingService: next, processStartedAt: Date.now(), waitMs: 0 });
     assert.equal((await readIdleWakeHint(hintFile))?.connectReplay, 'accepted');
     await next.stop();
+});
+
+test('automatic replay confirmation survives reconnects and ignores stale or malformed wake status', async () => {
+    const service = routingService();
+    await service.start();
+    try {
+        const first = FakeSocket.last!;
+        first.emit('open');
+        const replay = service.waitForWakeStatus();
+        let confirmed = false;
+        void replay.then(value => { confirmed = value; });
+        first.emit('close', 1006);
+        for (let attempt = 0; attempt < 100 && FakeSocket.last === first; attempt += 1) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        const second = FakeSocket.last!;
+        assert.notEqual(first, second);
+        second.emit('open');
+        first.emit('message', Buffer.from(JSON.stringify({ type: 'wake_status', replayQueued: 0 })));
+        second.emit('message', Buffer.from(JSON.stringify({ type: 'wake_status' })));
+        await Promise.resolve();
+        assert.equal(confirmed, false);
+
+        sendWakeStatus();
+        assert.equal(await replay, true);
+        assert.equal(await service.waitForWakeStatus(), true, 'the second socket received the status before this waiter');
+    } finally {
+        await service.stop();
+    }
+});
+
+test('a wake status with overflow warns administrators in the Inbox', async t => {
+    await runMigrations();
+    await db('instance_members').insert([
+        { github_user_id: '100', github_username: 'admin', role: 'admin' },
+        { github_user_id: '101', github_username: 'member', role: 'member' },
+    ]);
+    const publish = t.mock.method(getEventPublisher(), 'publishNotificationUpdate', async () => true);
+    const service = routingService();
+    await service.start();
+    try {
+        FakeSocket.last!.emit('open');
+        const overflow = { dropped: 2, firstDroppedAt: new Date(SHUTDOWN_AT).toISOString(), lastDroppedAt: new Date(SHUTDOWN_AT + 1_000).toISOString(), limit: 25, relayTier: 'free' };
+        sendWakeStatus(25, overflow);
+        sendWakeStatus(25, overflow);
+        for (let attempt = 0; attempt < 100 && publish.mock.callCount() === 0; attempt += 1) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.equal(await service.waitForWakeStatus(), true);
+        const { notifications } = await listNotifications('100');
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].title, 'Connect dropped deliveries while ProPR was offline');
+        assert.match(notifications[0].body ?? '', /dropped 2 GitHub deliveries/);
+        assert.equal(notifications[0].severity, 'warning');
+        assert.equal((await listNotifications('101')).notifications.length, 0);
+    } finally {
+        await service.stop();
+    }
 });
 
 test('a start at the hinted due time is a scheduled wake; the hint file stays readable', async () => {
@@ -191,7 +232,7 @@ test('without a hint file the start is an ordinary start', async () => {
     assert.equal(redis.values.size, 0);
 });
 
-test('a replay owed since an earlier stop is requested from that stop, and a later stop keeps its own replay owed', async () => {
+test('replay confirmation for an earlier stop leaves a later stop pending', async () => {
     const earlier = new Date(SHUTDOWN_AT - 3_600_000).toISOString();
     await writeIdleWakeHint({ ...buildIdleWakeHint({ shutdownAt: SHUTDOWN_AT, reason: 'idle', idleForMs: 0, nextDue: [], connect: true, pendingReplaySince: earlier }) }, hintFile);
     assert.equal((await readIdleWakeHint(hintFile))?.replaySince, earlier);
@@ -200,15 +241,16 @@ test('a replay owed since an earlier stop is requested from that stop, and a lat
     await service.start();
     FakeSocket.last!.emit('open');
     const recovery = recoverFromIdleWake({ redis: redis as never, routingService: service, processStartedAt: Date.now(), waitMs: 0 });
-    await sentFrames('replay', 1);
-    assert.equal(FakeSocket.last!.frames('replay')[0].since, earlier);
 
     // Before the relay answers, another idle stop replaces the hint (carrying the same cursor).
     const laterStop = SHUTDOWN_AT + 3_600_000;
-    await new Promise(resolve => setTimeout(resolve, 10));
+    for (let attempt = 0; attempt < 100 && !(await readIdleWakeHint(hintFile))?.wokeAt; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok((await readIdleWakeHint(hintFile))?.wokeAt);
     const laterIntakeStoppedAt = laterStop - 20_000;
     await writeIdleWakeHint(buildIdleWakeHint({ shutdownAt: laterStop, reason: 'idle', idleForMs: 0, nextDue: [], connect: true, pendingReplaySince: earlier, intakeStoppedAt: laterIntakeStoppedAt }), hintFile);
-    acknowledge('replay');
+    sendWakeStatus();
     await recovery;
     const after = await readIdleWakeHint(hintFile);
     assert.equal(after?.shutdownAt, new Date(laterStop).toISOString(), 'the later stop is not overwritten');
@@ -216,21 +258,6 @@ test('a replay owed since an earlier stop is requested from that stop, and a lat
     assert.equal(after?.connectReplay, 'pending', 'deliveries cached since the later stop are still owed');
     assert.equal(after?.replaySince, undefined, 'the acknowledged replay covered the earlier interval');
     assert.equal(connectReplaySince(after!), new Date(laterIntakeStoppedAt).toISOString(), 'the later stop still owes everything since its intake disconnected');
-    await service.stop();
-});
-
-test('the replay starts when intake disconnected for the drain, not at the later shutdown time', async () => {
-    const intakeStoppedAt = SHUTDOWN_AT - 25_000;
-    await writeIdleWakeHint(buildIdleWakeHint({ shutdownAt: SHUTDOWN_AT, reason: 'idle', idleForMs: 0, nextDue: [], connect: true, intakeStoppedAt }), hintFile);
-    const service = routingService();
-    await service.start();
-    FakeSocket.last!.emit('open');
-    const recovery = recoverFromIdleWake({ redis: new FakeRedis() as never, routingService: service, processStartedAt: Date.now(), waitMs: 0 });
-    await sentFrames('replay', 1);
-    assert.equal(FakeSocket.last!.frames('replay')[0].since, new Date(intakeStoppedAt).toISOString(), 'deliveries cached while draining are covered');
-    acknowledge('replay');
-    await recovery;
-    assert.equal((await readIdleWakeHint(hintFile))?.connectReplay, 'accepted');
     await service.stop();
 });
 

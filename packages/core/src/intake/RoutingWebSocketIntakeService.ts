@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- connection lifecycle, dispatch and the idle wake/replay frames share one socket state */
+/* eslint-disable max-lines -- connection lifecycle, dispatch and automatic replay share one socket state */
 /**
  * Routing WebSocket intake service (daemon side).
  *
@@ -99,7 +99,7 @@ import {
 import { ConnectAccountStatusTracker, parseRoutingFrame } from './routingConnectAccountStatus.js';
 import { DeliveryInterestAnnouncer } from './routingDeliveryInterest.js';
 import { cacheTokenFrame } from './routingTokenFrame.js';
-import { IDLE_FRAME_ACK_TIMEOUT_MS, RoutingIdleWake, type IdleWakeSupport } from './routingIdleFrames.js';
+import { RoutingIdleWake } from './routingIdleFrames.js';
 
 export type {
     DeliveryAckBilling,
@@ -162,7 +162,6 @@ export class RoutingWebSocketIntakeService {
      * than cutting it off mid-flight and relying on relay redelivery.
      */
     private readonly inFlightWork = new Set<Promise<void>>();
-    /** Idle shutdown's wake hint / replay exchange; each frame must be acknowledged by the relay. */
     private readonly idleWake: RoutingIdleWake;
 
     /** Tracks in-flight vs. accepted deliveries to keep ACKing safe under redelivery. */
@@ -184,10 +183,17 @@ export class RoutingWebSocketIntakeService {
         this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
         this.pullTimeoutMs = options.pullTimeoutMs ?? DEFAULT_PULL_TIMEOUT_MS;
         this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 10_000;
-        this.idleWake = new RoutingIdleWake((frame, socket) => this.send(frame, socket), options.idleFrameAckTimeoutMs ?? IDLE_FRAME_ACK_TIMEOUT_MS);
         this.webSocketFactory = options.webSocketFactory;
         this.fetchImpl = options.fetchImpl;
         this.now = options.now ?? Date.now;
+        this.idleWake = new RoutingIdleWake({
+            routingUrl: this.routingUrl,
+            relayToken: this.relayToken,
+            wakeTarget: options.wakeTarget ?? process.env.PROPR_CONNECT_WAKE_TARGET,
+            fetchImpl: this.fetchImpl,
+            timeoutMs: options.wakeHintTimeoutMs,
+            now: this.now,
+        });
         this.currentReconnectDelayMs = this.initialReconnectDelayMs;
         this.deliveries = new DeliveryTracker(options.maxDedupeEntries ?? DEFAULT_MAX_DEDUPE_ENTRIES);
         this.installationTokens = new BoundedTokenCache(options.maxTokenEntries ?? DEFAULT_MAX_TOKEN_ENTRIES);
@@ -284,12 +290,13 @@ export class RoutingWebSocketIntakeService {
         this.socket = socket;
 
         socket.on('open', () => {
+            if (socket !== this.socket || this.stopped) return;
             this.currentReconnectDelayMs = this.initialReconnectDelayMs;
             this.connected = true;
             logger.info('Routing WebSocket connected. Receiving GitHub events over routing relay.');
             this.keepalive.start(socket);
-            this.accountStatus.open(socket, this.deliveryInterest.open(socket), frame => this.send(frame, socket));
             this.idleWake.opened(socket);
+            this.accountStatus.open(socket, this.deliveryInterest.open(socket), frame => this.send(frame, socket));
             this.notifyStatusChange();
         });
 
@@ -368,8 +375,10 @@ export class RoutingWebSocketIntakeService {
                 // pong frames and rejects a nonce-less reply as a malformed frame.
                 this.send({ type: 'pong', nonce: frame.nonce }, socket);
                 return;
+            case 'wake_status':
+                this.idleWake.handleWakeStatus(frame, socket);
+                return;
             default:
-                if (this.idleWake.handle(frame, socket)) return;
                 logger.debug({ type: frame.type }, 'Ignoring routing frame with unknown type');
         }
     }
@@ -607,28 +616,18 @@ export class RoutingWebSocketIntakeService {
         return this.inFlightWork.size;
     }
 
-    /**
-     * Idle shutdown: tell Connect when scheduled work is next due, before
-     * {@link stop}. Resolves true only when the relay acknowledged the hint
-     * (`wake_hint_ack`) on the open socket; a relay without idle wake support
-     * never does, and the daemon must not stop then.
-     */
+    /** Publish the next scheduled wake (or clear it) before stopping intake. */
     sendWakeHint(nextDueAt: string | null): Promise<boolean> {
-        return this.idleWake.sendWakeHint(this.connected ? this.socket : null, nextDueAt);
+        return this.started && !this.stopped ? this.idleWake.sendWakeHint(nextDueAt) : Promise.resolve(false);
     }
 
-    /** `rejected` once the relay on this connection did not acknowledge a wake hint. */
-    getIdleWakeSupport(): IdleWakeSupport {
-        return this.idleWake.wakeSupport;
+    getIdleWakeProblem(): string | null {
+        return this.idleWake.wakeHintProblem;
     }
 
-    /**
-     * Idle wake: ask for deliveries cached while stopped, now or on the next
-     * connection. Resolves true once the relay acknowledged it (`replay_ack`),
-     * false when it did not answer or the service stopped.
-     */
-    requestReplay(since: string | null): Promise<boolean> {
-        return this.idleWake.requestReplay(this.connected ? this.socket : null, since);
+    /** Wait for automatic replay confirmation on the current or a replacement socket. */
+    waitForWakeStatus(): Promise<boolean> {
+        return this.stopped ? Promise.resolve(false) : this.idleWake.waitForWakeStatus();
     }
 
     /**
@@ -686,6 +685,7 @@ export class RoutingWebSocketIntakeService {
     }
 
     private markDisconnected(): void {
+        if (this.socket) this.idleWake.closed(this.socket);
         this.accountStatus.clear();
         this.deliveryInterest.clear();
         if (this.connected) {

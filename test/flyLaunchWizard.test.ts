@@ -661,6 +661,7 @@ test('the ProPR App path end to end: enroll, administrator device sign-in, runti
     applyLaunchEnv(env, h.store, stored, { mcp: true, keyExists: existsSync });
     assert.equal(env.GH_AUTH_MODE, 'relay');
     assert.equal(env.GITHUB_EVENT_INTAKE_MODE, 'routing_websocket');
+    assert.equal(env.PROPR_CONNECT_WAKE_TARGET, `${PUBLIC_URL}/wake`);
     assert.equal(env.PROPR_GH_RELAY_TOKEN, RELAY_TOKEN);
     assert.equal(env.GH_PRIVATE_KEY_PATH, undefined);
     assert.equal(resolveBrowserAuthMode(env), 'device');

@@ -21,7 +21,6 @@ import {
     withdrawIdleShutdownIntent,
 } from '../src/idle/idleShutdownIntent.js';
 import { IDLE_QUIESCE_MAX_UNCONFIRMED_MS, setIdleShutdownComposedProcess, startIdleShutdownListener } from '../src/idle/idleShutdownListener.js';
-import { RoutingIdleWake } from '../src/intake/routingIdleFrames.js';
 
 /** Shared Redis state with pub/sub that, like Redis, does not keep messages for a disconnected subscriber. */
 class FakeRedisHub {
@@ -296,42 +295,6 @@ test('a quiesced API whose Redis commands never settle resumes admission once th
     }
     hub.strings.delete(IDLE_SHUTDOWN_INTENT_REDIS_KEY);
     await listener.stop();
-});
-
-class FakeSocket {
-    sent: Array<Record<string, unknown>> = [];
-}
-
-test('a wake hint counts only when the relay acknowledges it on the same socket', async () => {
-    const socket = new FakeSocket();
-    const wake = new RoutingIdleWake((frame, target) => { (target as unknown as FakeSocket).sent.push(frame); return true; }, 30);
-    assert.equal(await wake.sendWakeHint(socket as never, null), false, 'no answer (today\'s relay) is not acceptance');
-    assert.equal(wake.wakeSupport, 'rejected');
-
-    const accepted = wake.sendWakeHint(socket as never, '2026-11-24T14:00:00.000Z');
-    wake.handle({ type: 'wake_hint_ack' }, new FakeSocket() as never);
-    wake.handle({ type: 'wake_hint_ack' }, socket as never);
-    assert.equal(await accepted, true);
-    assert.equal(wake.wakeSupport, 'accepted');
-    wake.opened(socket as never);
-    assert.equal(wake.wakeSupport, 'unknown', 'a new connection may be a different relay');
-});
-
-test('a replay request survives a dropped socket and resolves only on acknowledgement', async () => {
-    const first = new FakeSocket();
-    const second = new FakeSocket();
-    const wake = new RoutingIdleWake((frame, target) => { (target as unknown as FakeSocket).sent.push(frame); return true; }, 30);
-    const replay = wake.requestReplay(null, '2026-11-24T02:00:00.000Z');
-    wake.opened(first as never);
-    assert.equal(first.sent.length, 1);
-    wake.closed(first as never);
-    wake.opened(second as never);
-    assert.deepEqual(second.sent, [{ type: 'replay', reason: 'idle_wake', since: '2026-11-24T02:00:00.000Z' }]);
-    wake.handle({ type: 'replay_ack' }, second as never);
-    assert.equal(await replay, true);
-
-    const unanswered = wake.requestReplay(second as never, null);
-    assert.equal(await unanswered, false, 'a relay that does not answer has not replayed anything');
 });
 
 test('a stop request is for the generations registered when it was issued, not for processes started since', async () => {

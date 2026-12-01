@@ -90,9 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     any scheduled work keeps the instance awake unless
     `PROPR_IDLE_SCHEDULED_WAKE=external` says your own scheduler starts it at
     the wake hint file's `nextDueAt`.
-  - With Connect intake the relay must acknowledge the wake hint
-    (`wake_hint_ack`) or the instance stays up; the current relay does not, so
-    Connect instances need propr-routing#335. The daemon quiesces Connect, the
+  - With Connect intake the relay must accept `POST /v1/wake-hint` before
+    the instance stops. The daemon quiesces Connect, the
     API and its own work-queuing sweeps (schedules, retries, auto-merge, merge
     conflicts) before its last check, aborts (and resumes intake and the
     sweeps) if the wake hint file cannot be written, and exits only after the
@@ -101,12 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     next scheduled work, whose last check for work is not over in time, or
     during which work was queued, is called off: the process exits with code
     1 so the supervisor starts the control plane again. So does a shutdown
-    still running when that wake comes. On the next
-    start it asks Connect to replay deliveries cached since intake
-    disconnected for the drain, keeping that obligation in the hint file,
-    written before intake disconnects so a crash mid-drain keeps it, until
-    the relay acknowledges it (`replay_ack`); an aborted drain asks for the same replay once it
-    reconnects. It also records the wake source and cold-start duration. `POST /wake` is the Connect wake ping.
+    still running when that wake comes. Connect automatically replays cached
+    deliveries on reconnect. The daemon keeps the replay pending in the wake
+    hint file until Connect sends `wake_status` and notifies administrators if
+    the cache overflowed. It also records the wake source and cold-start
+    duration. `POST /wake` is the Connect wake ping.
   - An API or worker process whose heartbeat or activity record is missing,
     stale or malformed keeps the instance awake until it is confirmed stopped.
   - `propr check`, `GET /api/status` (`idleShutdown`) and
