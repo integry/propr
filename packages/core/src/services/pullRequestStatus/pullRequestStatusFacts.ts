@@ -10,13 +10,9 @@ import { headChecksWaitMs } from './pullRequestStatusCheckWait.js';
 import { failedStatusCheckRuns, loadCiRunnerProblemFact, loadCiSuspensionFact, type FailedStatusCheckRun, type ListedCheckRunDetails } from './pullRequestStatusCiNotes.js';
 import { loadEpicStatusFacts } from './pullRequestStatusEpicFacts.js';
 import {
-    computePullRequestStatus,
-    TERMINAL_TASK_STATES,
-    type PullRequestStatus,
-    type PullRequestStatusChecks,
-    type PullRequestStatusFacts,
-    type PullRequestStatusTask,
-    type PullRequestStatusUltrafix,
+    computePullRequestStatus, TERMINAL_TASK_STATES,
+    type PullRequestStatus, type PullRequestStatusChecks, type PullRequestStatusFacts,
+    type PullRequestStatusTask, type PullRequestStatusUltrafix,
 } from './pullRequestStatus.js';
 
 /** The slice of Octokit the status reads use, so MCP can pass the caller's own credential. */

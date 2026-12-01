@@ -89,6 +89,29 @@ function isLow(budget?: GitHubRateBudget): boolean {
     return budget !== undefined && budget.remaining / budget.limit < LOW_BUDGET_RATIO;
 }
 
+function getRateLimitDeferral(error: unknown, usesAppAuth: boolean): { deadline: number; exhausted: boolean } | undefined {
+    const failure = error as {
+        status?: number;
+        message?: string;
+        response?: { headers?: Record<string, string> };
+        request?: { url?: string };
+    };
+    if (!failure.response || (usesAppAuth && failure.request?.url?.includes('/app/installations/'))) return;
+    const headers = new Headers(failure.response.headers);
+    const exhausted = headerNumber(headers, 'x-ratelimit-remaining') === 0;
+    const reset = headerNumber(headers, 'x-ratelimit-reset');
+    const retryAfter = headerNumber(headers, 'retry-after');
+    const message = failure.message ?? '';
+    if (failure.status !== 429 && !(failure.status === 403 &&
+        (exhausted || retryAfter !== undefined || /rate limit/i.test(message)))) return;
+
+    const now = Date.now();
+    const deadline = exhausted || (retryAfter === undefined && !/secondary/i.test(message))
+        ? Math.max(now + 1000, reset ? reset * 1000 : now + 60_000, now + (retryAfter ?? 0) * 1000)
+        : now + Math.max(1, retryAfter ?? 60) * 1000;
+    return { deadline, exhausted };
+}
+
 /** One monitor for the installation client in each process. Redis carries snapshots between processes. */
 export function createGitHubRateMonitor(installationId: string | undefined, fetchRequest: typeof fetch = (...args) => globalThis.fetch(...args)) {
     const windows = new Map<Resource, Window>();
@@ -207,25 +230,10 @@ export function createGitHubRateMonitor(installationId: string | undefined, fetc
                 }
                 return response;
             } catch (error) {
-                const failure = error as {
-                    status?: number;
-                    message?: string;
-                    response?: { headers?: Record<string, string> };
-                    request?: { url?: string };
-                };
-                if (!failure.response || (usesAppAuth && failure.request?.url?.includes('/app/installations/'))) throw error;
-                const headers = new Headers(failure.response?.headers);
-                const remaining = headerNumber(headers, 'x-ratelimit-remaining');
-                const reset = headerNumber(headers, 'x-ratelimit-reset');
-                const retryAfter = headerNumber(headers, 'retry-after');
-                if (failure.status !== 429 && !(failure.status === 403 &&
-                    (remaining === 0 || retryAfter !== undefined || /rate limit/i.test(failure.message ?? '')))) throw error;
-
-                const now = Date.now();
-                const deadline = remaining === 0 || (retryAfter === undefined && !/secondary/i.test(failure.message ?? ''))
-                    ? Math.max(now + 1000, reset ? reset * 1000 : now + 60_000, now + (retryAfter ?? 0) * 1000)
-                    : now + Math.max(1, retryAfter ?? 60) * 1000;
-                update(remaining === 0 ? resource : 'secondary', { blockedUntil: deadline }, true);
+                const deferral = getRateLimitDeferral(error, usesAppAuth);
+                if (!deferral) throw error;
+                const { deadline, exhausted } = deferral;
+                update(exhausted ? resource : 'secondary', { blockedUntil: deadline }, true);
                 throw new GitHubRateLimitError(deadline, error);
             }
         });

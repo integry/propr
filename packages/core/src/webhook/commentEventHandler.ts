@@ -187,6 +187,14 @@ export async function handleCommentDeleted(payload: IssueCommentEvent | PullRequ
     await redisClient.del(`pr-comment-processed:${owner}:${repo}:${prNumber}:${commentId}`);
 }
 
+function isProprCommentEdit(payload: IssueCommentEvent | PullRequestReviewCommentEvent): boolean {
+    const author = payload.comment.user?.login ?? '';
+    const sender = payload.sender?.login ?? '';
+    const app = 'performed_via_github_app' in payload.comment ? payload.comment.performed_via_github_app : null;
+    const ownApp = app && (String(app.id) === process.env.GH_APP_ID || isSystemBotLogin(`${app.slug}[bot]`));
+    return Boolean(ownApp) || isSystemBotLogin(author) || isSystemBotLogin(sender);
+}
+
 export async function handleCommentEdited(payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<void> {
     const { redisClient, processCommentEvent: processCommentEventFn } = config;
     const correlatedLogger = logger.withCorrelation(correlationId);
@@ -206,11 +214,7 @@ export async function handleCommentEdited(payload: IssueCommentEvent | PullReque
         commentId = prPayload.comment.id;
     } else { correlatedLogger.warn({ eventType }, 'Unknown event type for comment edit'); return; }
 
-    const author = payload.comment.user?.login ?? '';
-    const sender = payload.sender?.login ?? '';
-    const app = 'performed_via_github_app' in payload.comment ? payload.comment.performed_via_github_app : null;
-    const ownApp = app && (String(app.id) === process.env.GH_APP_ID || isSystemBotLogin(`${app.slug}[bot]`));
-    if (ownApp || isSystemBotLogin(author) || isSystemBotLogin(sender)) {
+    if (isProprCommentEdit(payload)) {
         correlatedLogger.debug({ pullRequestNumber: prNumber, commentId }, 'Ignoring ProPR comment edit');
         return;
     }

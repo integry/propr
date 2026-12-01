@@ -40,11 +40,9 @@ import {
     type PullRequestStatusReconcileRunner,
 } from './pullRequestStatusReconcileRuns.js';
 import {
-    applyPullRequestStatusBlock,
+    bodyWithStatus,
     extractPullRequestStatusBlock,
     preservePullRequestStatusBlock,
-    renderCompactPullRequestStatusBlock,
-    renderPullRequestStatusBlock,
     stripPullRequestStatusBlock,
 } from './pullRequestStatusBlock.js';
 import {
@@ -184,21 +182,6 @@ async function desiredStatus(
     }
     const facts = await loadPullRequestStatusFacts(repository, prNumber, { now: () => deps.now().getTime(), ...deps.sources, github: deps.github }, pull);
     return { status: computePullRequestStatus(facts), checksReadFailed: facts.checks.readFailed === true, isProprPullRequest: facts.isProprPullRequest, epic: facts.epic, checksAwaitedForMs: facts.checksAwaitedForMs ?? null };
-}
-
-/**
- * The body with the status block for `status`, within GitHub's body limit.
- * Text outside the block is never shortened: when the full block does not fit,
- * the compact one is used, and when neither fits the block is left out.
- */
-function bodyWithStatus(current: string, status: PullRequestStatus | null, now: Date, target: { repository: string; prNumber: number }): string {
-    if (!status) return applyPullRequestStatusBlock(current, null);
-    for (const block of [renderPullRequestStatusBlock(status, now), renderCompactPullRequestStatusBlock(status, now)]) {
-        const next = applyPullRequestStatusBlock(current, block);
-        if (next.length <= PR_BODY_MAX_LENGTH) return next;
-    }
-    logger.warn(target, 'The pull request body leaves no room for the status block; it is left out until the body is shorter');
-    return applyPullRequestStatusBlock(current, null);
 }
 
 const earliest = (a: number | null, b: number | null): number | null => a === null ? b : b === null ? a : Math.min(a, b);
