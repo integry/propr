@@ -10,7 +10,7 @@ import {
   pathWithActiveHostedTunnelFlow,
 } from '../config/runtimeConfig';
 import { isProprProxyUrl } from '@propr/shared';
-import { publicAssetUrl } from '../config/runtimeMode';
+import { navigateToUiPath, publicAssetUrl } from '../config/runtimeMode';
 import { useDesktop } from '../desktop/DesktopContext';
 import { useRefreshCurrentUser } from '../contexts/AuthContext';
 import { loginErrorMessage } from './loginErrors';
@@ -203,7 +203,8 @@ const LoginPage: React.FC = () => {
   const deviceSignIn = useDeviceSignIn({ desktop: Boolean(desktop), isDemoMode, isDemoModeLoading });
   const showDeviceSignIn = deviceSignIn && !isOAuthCompletion;
 
-  const completeDeviceSignIn = useCallback(async () => {
+  const completeDeviceSignIn = useCallback(async (redirectTo?: string) => {
+    if (isSafeInternalPath(redirectTo)) return navigateToUiPath(redirectTo);
     await refreshCurrentUser();
     navigate(returnPathWithActiveFlow, { replace: true });
   }, [navigate, refreshCurrentUser, returnPathWithActiveFlow]);

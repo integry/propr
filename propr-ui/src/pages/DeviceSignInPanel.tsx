@@ -26,7 +26,7 @@ type PanelState =
 
 interface DeviceSignInPanelProps {
   /** Called once the API has created the session. */
-  onSignedIn: () => void | Promise<void>;
+  onSignedIn: (redirectTo?: string) => void | Promise<void>;
 }
 
 const primaryButton = 'w-full bg-gray-900 hover:bg-gray-800 disabled:bg-gray-500 text-white font-medium py-3 px-4 rounded-md transition-colors flex items-center justify-center gap-2 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white dark:disabled:bg-gray-400';
@@ -80,7 +80,7 @@ const DeviceSignInPanel: React.FC<DeviceSignInPanelProps> = ({ onSignedIn }) => 
       }
       setState({ kind: 'completing' });
       try {
-        await onSignedIn();
+        await onSignedIn(result.redirectTo);
       } catch {
         setState({ kind: 'error', message: 'Signed in, but the dashboard could not load your session. Reload the page.' });
       }
