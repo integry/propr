@@ -34,8 +34,9 @@ export function createMcpSetupHandler(database: Knex) {
     // Connect grants are issued and stored by Connect. The instance can only
     // enumerate grants it issued itself, never infer active grants from logs.
     const { grants, next } = config && !status.tunnelMode
-      ? await loadConnectedAppsPage({ store: new McpStore(database, config.encryptionKey) }, req.user!.id, '', Date.now(),
-        grant => grant.clientId !== AGENT_RUN_MCP_CLIENT_ID && grant.resource === config.resource && grant.instanceId === config.instanceId)
+      ? await loadConnectedAppsPage({ store: new McpStore(database, config.encryptionKey) }, req.user!.id, '', {
+        include: grant => grant.clientId !== AGENT_RUN_MCP_CLIENT_ID && grant.resource === config.resource && grant.instanceId === config.instanceId,
+      })
       : { grants: [], next: null };
     const activity = await loadMcpGrantActivity(database, grants.map(grant => grant.id));
     res.json({

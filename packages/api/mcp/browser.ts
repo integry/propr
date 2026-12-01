@@ -128,7 +128,12 @@ const GRANT_SCAN_LIMIT = 5_000;
  * reading and never count towards the page: a page is short only when it is
  * the last one, or when the scan limit was reached (then `next` continues it).
  */
-export async function loadConnectedAppsPage(oauth: Pick<McpOAuthProvider, 'store'>, ownerId: string, cursor: string, now = Date.now(), include: (grant: McpGrant) => boolean = () => true): Promise<{ grants: McpGrant[]; next: string | null }> {
+export async function loadConnectedAppsPage(
+  oauth: Pick<McpOAuthProvider, 'store'>,
+  ownerId: string,
+  cursor: string,
+  { now = Date.now(), include = () => true }: { now?: number; include?: (grant: McpGrant) => boolean } = {},
+): Promise<{ grants: McpGrant[]; next: string | null }> {
   const grants: McpGrant[] = [];
   let after = cursor;
   let lastListed = cursor;

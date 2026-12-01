@@ -50,11 +50,16 @@ import { PageLoadingStatus } from './ui/Skeleton';
 import { ALL_REPOSITORIES, REPOSITORY_PARAM } from './Dashboard/sectionState';
 import { useSectionRefreshTokens } from './Dashboard/useSectionRefreshTokens';
 
+function useDashboardMcpSetup(currentUser: ReturnType<typeof useCurrentUser>) {
+  const mcpUserId = currentUser?.authorizationSource === 'demo' ? undefined : currentUser?.id;
+  const mcpSetup = useMcpSetup(mcpUserId)?.data;
+  return { mcpUserId, mcpSetup };
+}
+
 const Dashboard: React.FC = () => {
   useDocumentTitle('Dashboard');
   const currentUser = useCurrentUser();
-  const mcpUserId = currentUser?.authorizationSource === 'demo' ? undefined : currentUser?.id;
-  const mcpSetup = useMcpSetup(mcpUserId)?.data;
+  const { mcpUserId, mcpSetup } = useDashboardMcpSetup(currentUser);
   const canManageAgents = userHasPermission(currentUser, 'instance.manage_agents');
   const canManageSettings = userHasPermission(currentUser, 'instance.manage_settings');
 
