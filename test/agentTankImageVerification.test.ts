@@ -77,6 +77,8 @@ interface VerificationOptions {
     mounts?: 'read-only' | 'writable' | 'silent' | 'root-user';
     /** Simulates a mount that was not actually read-only. */
     mutateCredentials?: boolean;
+    /** Simulates a host Antigravity session writing its journals during the probe. */
+    hostSessionActivity?: boolean;
     env?: Record<string, string>;
 }
 
@@ -136,6 +138,12 @@ const configEntry = args.find(arg => arg.startsWith('PROPR_AGENT_TANK_CONFIG='))
 const config = JSON.parse(configEntry.slice('PROPR_AGENT_TANK_CONFIG='.length));
 const mounted = config.agents.map(agent => agent.provider);
 
+if (process.env.FAKE_HOST_SESSION_ACTIVITY === '1' && process.env.FAKE_AGY_HOME) {
+  const home = process.env.FAKE_AGY_HOME;
+  appendFileSync(\`\${home}/antigravity-cli/history.jsonl\`, '{"timestamp":2}\\n');
+  writeFileSync(\`\${home}/antigravity-cli/log/cli-new-session.log\`, 'started\\n');
+  writeFileSync(\`\${home}/antigravity-cli/log/cli-existing.log\`, 'more\\n');
+}
 if (process.env.FAKE_MUTATE_CREDENTIALS === '1') {
   const mount = args.find(arg => arg.startsWith('type=bind,'));
   const source = mount.match(/source=([^,]+)/)[1];
@@ -204,6 +212,11 @@ function runVerification(options: VerificationOptions = {}): VerificationRun {
             // A credential home with something in it, so the immutability
             // manifest has real content to compare before and after the run.
             writeFileSync(join(path, '.credentials.json'), '{"fixture":true}');
+            if (provider === 'agy') {
+                mkdirSync(join(path, 'antigravity-cli', 'log'), { recursive: true });
+                writeFileSync(join(path, 'antigravity-cli', 'history.jsonl'), '{"timestamp":1}\n');
+                writeFileSync(join(path, 'antigravity-cli', 'log', 'cli-existing.log'), 'started\n');
+            }
         }
         credentialEnv[descriptor.variable] = path;
     }
@@ -222,6 +235,8 @@ function runVerification(options: VerificationOptions = {}): VerificationRun {
                 FAKE_USAGE_EVIDENCE: options.usage ?? 'canonical',
                 FAKE_MOUNT_EVIDENCE: options.mounts ?? 'read-only',
                 FAKE_MUTATE_CREDENTIALS: options.mutateCredentials ? '1' : '0',
+                FAKE_HOST_SESSION_ACTIVITY: options.hostSessionActivity ? '1' : '0',
+                FAKE_AGY_HOME: join(fixtureRoot, CREDENTIAL_DIRECTORIES.agy.directory),
                 PATH: `${binDirectory}:${process.env.PATH}`,
                 ...options.env,
             },
@@ -487,6 +502,13 @@ test('a credential mount that is not read-only fails the verification', async t 
             assert.match(result.stderr, expectedError);
         });
     }
+});
+
+test('a host Antigravity session writing its history and log does not count as a credential change', () => {
+    const result = runVerification({ providers: ['agy'], hostSessionActivity: true });
+
+    assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+    assert.match(result.stdout, /host credential directories are byte-for-byte unchanged/);
 });
 
 test('an unauthenticated host is reported rather than passing with nothing to inspect', () => {
