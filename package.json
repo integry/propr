@@ -18,7 +18,7 @@
     "@electron/rebuild": "4.2.0",
     "braces": "$braces",
     "engine.io-client": {
-      "ws": "^8.23.0"
+      "ws": "^8.23.1"
     },
     "hono": "4.13.18",
     "postcss-selector-parser": "7.1.6",

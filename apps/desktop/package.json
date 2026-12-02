@@ -66,7 +66,7 @@
     "electron": "^45.0.0",
     "playwright": "^1.62.1",
     "sharp": "^0.35.5",
-    "socket.io": "^4.8.1",
+    "socket.io": "^4.8.4",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.5"
