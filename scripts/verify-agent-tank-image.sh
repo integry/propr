@@ -198,17 +198,17 @@ config_json="$(
 # anything.
 EMPTY_MANIFEST="$(printf '' | sha256sum | cut -d' ' -f1)"
 
-# The host can run its own Antigravity session (for example a usage watcher)
-# against the same directory. That session appends to its conversation history
-# and log while the probe runs, so those journals are not part of the
-# credential manifest. Directories contribute their name and type only: a
-# directory's mtime moves whenever a pruned journal is created, and any file
-# that is added or removed elsewhere still changes the listing.
+# A host Antigravity session can write to history.jsonl and log/ during the
+# probe. Prune both journals and record only the name and type of their
+# parent, antigravity-cli, since creating a journal updates that directory.
+# Keep mtimes for other directories to detect files created and removed
+# during the probe.
 credential_manifest() {
   local host_path="$1"
+  local cli_path="${host_path%/}/antigravity-cli"
   find "$host_path" \
-    \( -path "$host_path/antigravity-cli/log" -o -path "$host_path/antigravity-cli/history.jsonl" \) -prune \
-    -o -type d -printf '%P d\n' \
+    \( -path "$cli_path/log" -o -path "$cli_path/history.jsonl" \) -prune \
+    -o -path "$cli_path" -type d -printf '%P d\n' \
     -o -printf '%P %y %s %T@\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1
 }
 
@@ -441,7 +441,7 @@ for index in "${!host_paths[@]}"; do
     exit 1
   fi
 done
-echo "✓ host credential directories are byte-for-byte unchanged"
+echo "✓ host credential metadata is unchanged outside the Antigravity journal exemptions"
 
 echo ""
 echo "✓ bundled Agent Tank verification passed ($runtime runtime, version $AGENT_TANK_VERSION)"
