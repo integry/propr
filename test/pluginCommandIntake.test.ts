@@ -199,6 +199,7 @@ const { pluginCommandExtensionBase, pluginCommandIssuePrompt } = await import('.
 const { closeConnection } = await import('../packages/core/src/db/connection.js');
 const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const { processDetectedIssue } = await import('../packages/core/src/daemon/issueDetection.js');
+const { detectVerifiedBotUsername } = await import('../packages/core/src/daemon/configLoader.js');
 const { settleDispatchedIssueCommand, retireIssueCommandIntent, recordIssueCommandIntent, ISSUE_COMMAND_INTENT_SCRIPTS: INTENT_SCRIPTS, ISSUE_COMMAND_CLAIM_LEASE_MS, ISSUE_COMMAND_INTENT_TTL_SECONDS } = await import('../packages/core/src/plugins/issueCommandIntent.js');
 const { COMMENT_CLAIM_LEASE_SECONDS } = await import('../packages/core/src/webhook/issueCommentCommands.js');
 
@@ -1665,35 +1666,30 @@ describe('plugin prompt command on an issue', () => {
         assert.strictEqual(storedIssueJob()?.pluginCommand?.command, 'example-notes');
     });
 
-    test('an issue command is billed like a pull request command: a GitHub App or a configured system bot login without the [bot] suffix consumes no seat, directly and when recovered (F11)', async () => {
-        const previous = process.env.GITHUB_BOT_USERNAME;
-        process.env.GITHUB_BOT_USERNAME = 'propr-helper';
-        try {
-            // An allowlisted GitHub App whose login has no `[bot]` suffix.
-            const app = deps();
-            const appEvent = issueComment('/example-notes cover the CLI');
-            appEvent.comment.user.login = 'release-app';
-            appEvent.comment.user.type = 'Bot';
-            assert.deepStrictEqual(await processIssueCommentCommand(appEvent, 'corr-app', app.deps as never), { status: 'accepted', billing: { seatConsumed: false } });
+    test('an issue command is billed like a pull request command: a GitHub App without the [bot] suffix or the detected ProPR login consumes no seat, directly and when recovered (F11)', async () => {
+        // An allowlisted GitHub App whose login has no `[bot]` suffix.
+        const app = deps();
+        const appEvent = issueComment('/example-notes cover the CLI');
+        appEvent.comment.user.login = 'release-app';
+        appEvent.comment.user.type = 'Bot';
+        assert.deepStrictEqual(await processIssueCommentCommand(appEvent, 'corr-app', app.deps as never), { status: 'accepted', billing: { seatConsumed: false } });
 
-            // One of ProPR's own configured logins, posting as a user.
-            const system = deps();
-            const systemEvent = issueComment('/example-notes cover the CLI');
-            systemEvent.comment.user.login = 'propr-helper';
-            systemEvent.comment.user.type = 'User';
-            await assert.rejects(processIssueCommentCommand(systemEvent, 'corr-system', { ...system.deps, enqueue: async () => { throw new Error('queue down'); } } as never), /queue down/);
-            assert.strictEqual(JSON.parse(system.deps.redis._store.get(INTENT_KEY)!).seatConsumed, false, 'the classification recorded for recovery matches');
-            assert.deepStrictEqual(await processDetectedIssue({ ...labelEvent(), triggeredBy: 'octocat', triggeredById: '42' }, 'corr-label', system.deps.redis as never), { status: 'accepted', billing: { seatConsumed: false } });
+        // ProPR's own login, detected from the installation, posting as a user.
+        mockOctokit.request.mock.mockImplementation(async (route: string) => ({ data: route === 'GET /installation' ? { app_slug: 'propr-helper' } : {} }));
+        assert.strictEqual(await detectVerifiedBotUsername(), 'propr-helper[bot]');
+        const system = deps();
+        const systemEvent = issueComment('/example-notes cover the CLI');
+        systemEvent.comment.user.login = 'propr-helper[bot]';
+        systemEvent.comment.user.type = 'User';
+        await assert.rejects(processIssueCommentCommand(systemEvent, 'corr-system', { ...system.deps, enqueue: async () => { throw new Error('queue down'); } } as never), /queue down/);
+        assert.strictEqual(JSON.parse(system.deps.redis._store.get(INTENT_KEY)!).seatConsumed, false, 'the classification recorded for recovery matches');
+        assert.deepStrictEqual(await processDetectedIssue({ ...labelEvent(), triggeredBy: 'octocat', triggeredById: '42' }, 'corr-label', system.deps.redis as never), { status: 'accepted', billing: { seatConsumed: false } });
 
-            // A human is still charged.
-            const human = deps();
-            const humanEvent = issueComment('/example-notes cover the CLI');
-            humanEvent.comment.user.type = 'User';
-            assert.deepStrictEqual(await processIssueCommentCommand(humanEvent, 'corr-human', human.deps as never), { status: 'accepted', billing: { seatConsumed: true } });
-        } finally {
-            if (previous === undefined) delete process.env.GITHUB_BOT_USERNAME;
-            else process.env.GITHUB_BOT_USERNAME = previous;
-        }
+        // A human is still charged.
+        const human = deps();
+        const humanEvent = issueComment('/example-notes cover the CLI');
+        humanEvent.comment.user.type = 'User';
+        assert.deepStrictEqual(await processIssueCommentCommand(humanEvent, 'corr-human', human.deps as never), { status: 'accepted', billing: { seatConsumed: true } });
     });
 });
 

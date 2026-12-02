@@ -129,11 +129,13 @@ test('connecting and enabling each deployment plugin gives its read and write it
 test('the read server sends the read-only token and lists only its allow-list; the write server sends the deploy token, only under a write grant', async t => {
   const f = await fixture(t);
   await f.setUp[CF]();
-  const tokens: (string | undefined)[] = [];
+  const sent: { method: string; token?: string }[] = [];
+  // The gateway opens an upstream session before the first call; every request carries the server's own token.
+  const sessionCalls = (token: string) => ['initialize', 'notifications/initialized', 'tools/list'].map(method => ({ method, token }));
   const catalog = ['docs', 'search', 'execute', 'whoami', 'not-listed'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
   const upstream = async (_endpoint: string, body: unknown, token?: string) => {
-    tokens.push(token);
     const request = body as { id: number; method: string };
+    sent.push({ method: request.method, token });
     return { jsonrpc: '2.0', id: request.id, result: request.method === 'tools/list' ? { tools: catalog } : {} };
   };
   const grant = async (context: ExtensionLaunchContext) => {
@@ -148,7 +150,7 @@ test('the read server sends the read-only token and lists only its allow-list; t
   const listed = await extensionGatewayCall(f.library, ordinary.token, 'cloudflare', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, upstream) as { result: { tools: { name: string }[] } };
   assert.deepEqual(listed.result.tools.map(tool => tool.name).sort(), ['docs', 'search', 'whoami']);
   await assert.rejects(extensionGatewayCall(f.library, ordinary.token, 'cloudflare', { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'execute', arguments: {} } }, upstream), /tool unavailable/);
-  assert.deepEqual(tokens, [READ_TOKEN]);
+  assert.deepEqual(sent, sessionCalls(READ_TOKEN));
   await assert.rejects(extensionGatewayCall(f.library, ordinary.token, 'cloudflare-write', { jsonrpc: '2.0', id: 2, method: 'tools/list' }, upstream));
 
   // The command's run: the write server is added explicitly and covered by the write grant.
@@ -158,8 +160,9 @@ test('the read server sends the read-only token and lists only its allow-list; t
   if (resolved.status !== 'resolved') return;
   const deploy = await grant({ agentAlias: 'claude', runtime: 'claude', repositories: ['owner/app'], allowWrite: true, writeServers: resolved.run.writeGrant!.servers, additional: resolved.run.extensions });
   assert.deepEqual(deploy.servers.sort(), ['cloudflare', 'cloudflare-write']);
+  sent.length = 0;
   await extensionGatewayCall(f.library, deploy.token, 'cloudflare-write', { jsonrpc: '2.0', id: 3, method: 'tools/list' }, upstream);
-  assert.equal(tokens.at(-1), DEPLOY_TOKEN);
+  assert.deepEqual(sent, sessionCalls(DEPLOY_TOKEN));
 });
 
 test('/deploy queues one task with the skill and both servers only when the write switch is on and the commenter has write permission; otherwise it is refused', async t => {
