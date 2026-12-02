@@ -1,5 +1,5 @@
 const { Duplex } = require('node:stream');
-const tar = require('tar-v8');
+const tar = require('./dist/commonjs/server/index.min.js');
 
 exports.extract = function extract(options, files) {
     if (options.file || options.input) {
