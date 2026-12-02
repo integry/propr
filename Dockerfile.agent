@@ -290,7 +290,7 @@ COPY \
     scripts/opencode-entrypoint.sh \
     scripts/vibe-entrypoint.sh \
     /home/node/
-COPY --chmod=0755 scripts/pi-entrypoint.sh /opt/propr/pi-entrypoint.sh
+COPY scripts/pi-entrypoint.sh /opt/propr/pi-entrypoint.sh
 COPY scripts/extension-stdio-bridge.mjs /opt/propr/extension-stdio-bridge.mjs
 COPY scripts/opencode-credentials.py /opt/propr/opencode-credentials.py
 COPY scripts/pi-credentials.py /opt/propr/pi-credentials.py
@@ -311,6 +311,7 @@ RUN set -eu; \
     && ln -sf /opt/opencode/bin/opencode /usr/local/bin/opencode \
     && link_npm_bin @earendil-works/pi-coding-agent pi \
     && ln -s /opt/propr/pi-entrypoint.sh /home/node/pi-entrypoint.sh \
+    && chmod 0755 /opt/propr/pi-entrypoint.sh \
     && chmod 0700 /root \
     && ln -s /opt/uv/tools/mistral-vibe/bin/vibe /usr/local/bin/vibe \
     && link_npm_bin agent-tank agent-tank \
