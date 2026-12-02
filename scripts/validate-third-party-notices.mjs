@@ -91,7 +91,9 @@ export function validateNoticeText(text, root = repositoryRoot) {
   const inventory = /^### Full per-package list\n\n```\n([\s\S]*?)```/m.exec(text)?.[1] ?? '';
   const rows = inventory.split('\n').filter(line => line.startsWith('"') && !line.startsWith('"module name"'));
   for (const { name, version } of dependencies) {
-    if (!rows.some(row => row.startsWith(`"${name}@${version}",`))) {
+    // license-checker normalizes versions, dropping build metadata such as +propr.1.
+    const listed = version.split('+', 1)[0];
+    if (!rows.some(row => row.startsWith(`"${name}@${listed}",`) || row.startsWith(`"${name}@${version}",`))) {
       problems.push(`npm production inventory is missing ${name}@${version}`);
     }
   }

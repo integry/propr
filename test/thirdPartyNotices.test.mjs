@@ -241,6 +241,15 @@ describe('third-party notice validation', () => {
       .replace(/^"[\s\S]*?(?=```\n*$)/m, '(full list generation failed)\n');
     assert.throws(() => validateNoticeText(text), /section for @anthropic-ai\/sdk@[\s\S]*inventory failed to generate/);
   });
+
+  test('accepts an inventory version without the build metadata license-checker drops', () => {
+    const tar = dependencies.find(dependency => dependency.name === 'tar');
+    assert.match(tar.version, /\+propr\./);
+    const listed = `"tar@${tar.version.split('+')[0]}",`;
+    assert.ok(committedNotice.includes(listed));
+    assert.doesNotThrow(() => validateNoticeText(committedNotice));
+    assert.throws(() => validateNoticeText(committedNotice.replace(listed, '"tar@8.0.4",')), /inventory is missing tar@/);
+  });
 });
 
 describe('preview image builds install the pinned tree before baking notices', () => {

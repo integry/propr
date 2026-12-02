@@ -4,7 +4,7 @@ Third-Party Licenses
 This file lists every third-party package bundled in the Propr Docker images,
 its license, and (where required) the full license text.
 
-Generated: 2026-12-01
+Generated: 2026-12-02
 See NOTICE for a higher-level summary and end-user obligations.
 
 ---
@@ -305,6 +305,7 @@ below is bundled in the propr/app image under the stated license.
 ├─ BSD-2-Clause: 1
 ├─ MIT*: 1
 ├─ UNLICENSED: 1
+├─ BlueOak-1.0.0: 1
 └─ 0BSD: 1
 
 ```
@@ -548,6 +549,7 @@ below is bundled in the propr/app image under the stated license.
 "strip-final-newline@4.0.0","MIT","https://github.com/sindresorhus/strip-final-newline"
 "strip-json-comments@3.1.1","MIT","https://github.com/sindresorhus/strip-json-comments"
 "supports-preserve-symlinks-flag@1.0.0","MIT","https://github.com/inspect-js/node-supports-preserve-symlinks-flag"
+"tar@8.0.5","BlueOak-1.0.0","https://github.com/isaacs/node-tar"
 "tarn@3.0.2","MIT","https://github.com/vincit/tarn.js"
 "thread-stream@3.1.0","MIT","https://github.com/mcollina/thread-stream"
 "tildify@2.0.0","MIT","https://github.com/sindresorhus/tildify"
