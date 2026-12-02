@@ -81,7 +81,7 @@ describe('agent bundle content files', () => {
         const logical = fs.readFileSync(path.join(repoRoot, 'Dockerfile.agent'), 'utf8').replace(/^\s*#.*\n/gm, '').replace(/\\\n/g, ' ');
         assert.deepEqual(logical.split('\n').filter(line =>
             /^\s*(?:COPY|ADD)\s(?:\S+\s+)*?--(?:chmod|link|exclude|parents)\b/i.test(line)
-            || /^\s*RUN\s(?:\s*--\S+)*\s*--(?:mount|network|security)\b/i.test(line)
+            || /^\s*RUN\s+(?:--\S+\s+)*--(?:mount|network|security)\b/i.test(line)
             || /^\s*(?:COPY|ADD|RUN)\s.*<<-?["']?[A-Za-z_]/i.test(line)
         ), []);
     });
