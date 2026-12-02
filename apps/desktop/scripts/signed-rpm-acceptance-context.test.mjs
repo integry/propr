@@ -93,7 +93,9 @@ test('sanitized context excludes host profiles, credentials, signing bundles and
   for (const path of sent) {
     assert.ok(SIGNED_RPM_ACCEPTANCE_CONTEXT.some(allowed => path === allowed || path.startsWith(`${allowed}/`)), `${path} is not allowlisted`);
   }
-  assert.deepEqual(sent.filter(path => path.startsWith('vendor/')), ['vendor/braces-3.0.4-depthguard.1.tgz']);
+  assert.deepEqual(sent.filter(path => path.startsWith('vendor/')), [
+    'vendor/braces-3.0.4-depthguard.1.tgz', 'vendor/propr-tar-stream-compat-1.0.0.tgz',
+  ]);
   const tarball = await readFile(join(context, 'vendor/braces-3.0.4-depthguard.1.tgz'));
   const lock = JSON.parse(await readFile(join(context, 'package-lock.json'), 'utf8'));
   assert.equal(`sha512-${createHash('sha512').update(tarball).digest('base64')}`, lock.packages['node_modules/braces'].integrity);
