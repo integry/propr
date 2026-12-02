@@ -346,7 +346,7 @@ test('the ordinary-user Windows diagnostic has fixed allowlists and redacts all 
     'config-assertion',
     'write-env', 'spawn', 'signal', 'exit', 'bounds', 'schema', 'status', 'endpoint',
     'identity', 'reasons', 'api-ready', 'restart', 'stderr', 'sentinel', 'api-spawn',
-    'api-exit', 'api-count',
+    'api-timeout', 'api-exit', 'api-count',
   ]);
   assert.deepEqual([...definitions.statusKindAllowlist], [
     'ready', 'internalFailure', 'notReady', 'incompatible', 'invalidConfig', 'timeout',

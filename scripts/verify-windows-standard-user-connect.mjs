@@ -91,7 +91,7 @@ const assertionStageAllowlist = Object.freeze([
   "config-assertion",
   "write-env", "spawn", "signal", "exit", "bounds", "schema", "status", "endpoint",
   "identity", "reasons", "api-ready", "restart", "stderr", "sentinel", "api-spawn",
-  "api-exit", "api-count",
+  "api-timeout", "api-exit", "api-count",
 ]);
 const statusKindAllowlist = Object.freeze([
   "ready", "internalFailure", "notReady", "incompatible", "invalidConfig", "timeout",
@@ -447,6 +447,7 @@ try {
   currentScenario = "api";
   currentStage = "api-spawn";
   failureStatus = null;
+  currentNativeStage = null;
   const api = spawnSync(process.execPath, [
     "--import", "tsx", "--test", join(repo, "packages", "api", "test", "statusRoutes.test.ts"),
   ], {
@@ -454,12 +455,21 @@ try {
     shell: false,
     windowsHide: true,
     encoding: "utf8",
-    timeout: 30_000,
+    // Allow for cold tsx and native SQLite startup on hosted Windows runners.
+    timeout: 90_000,
     maxBuffer: 4 * 1024 * 1024,
-    env: process.env,
+    env: {
+      ...process.env,
+      NODE_ENV: "test",
+      DB_FILENAME: join(fixture, "api-data", "propr.sqlite"),
+    },
   });
+  if (api.error?.code === "ETIMEDOUT") {
+    currentStage = "api-timeout";
+  }
+  assert.ifError(api.error);
   currentStage = "api-exit";
-  assert.equal(api.status, 0, api.stderr || api.stdout);
+  assert.equal(api.status, 0);
   currentStage = "api-count";
   const pass = [...api.stdout.matchAll(/^# pass (\d+)$/gm)].at(-1);
   const fail = [...api.stdout.matchAll(/^# fail (\d+)$/gm)].at(-1);
