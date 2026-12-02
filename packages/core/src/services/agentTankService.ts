@@ -188,7 +188,18 @@ export async function getStatusForAlias(
         throw new Error('Agent Tank is disabled');
     }
     if (settings.mode === 'bundled') {
-        const status = getBundledStatusForAlias(alias);
+        let status = getBundledStatusForAlias(alias);
+        if (!status && !getBundledStatusesForDelta()) {
+            // Worker processes keep their own in-memory bundled snapshot cache,
+            // which starts cold (or expires after the freshness window) until a
+            // refresh populates it. Warm it on demand; concurrent routing checks
+            // coalesce onto a single container run inside `refreshBundledStatuses`.
+            // Skip refreshing when a fresh snapshot already exists so an
+            // uninspected secondary alias still fails closed without spawning
+            // another probe.
+            await refreshBundledStatuses({ phase: 'pre-call' });
+            status = getBundledStatusForAlias(alias);
+        }
         if (!status) {
             throw new Error(`No fresh bundled Agent Tank snapshot for alias ${alias}`);
         }
