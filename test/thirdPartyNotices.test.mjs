@@ -235,6 +235,16 @@ describe('third-party notice validation', () => {
     });
   });
 
+  test('matches inventory rows that drop semver build metadata from a pinned version', () => {
+    // license-checker lists tar 8.0.5+propr.1 as tar@8.0.5.
+    const tar = dependencies.find(({ name }) => name === 'tar');
+    assert.match(tar.version, /^8\.0\.5\+propr\.\d+$/);
+    assert.match(committedNotice, /^"tar@8\.0\.5",/m);
+    assert.doesNotThrow(() => validateNoticeText(committedNotice));
+    const missing = committedNotice.replace(/^"tar@[^\n]*\n/m, '');
+    assert.throws(() => validateNoticeText(missing), /inventory is missing tar@8\.0\.5\+propr\.\d+/);
+  });
+
   test('rejects an empty bundled license section and a failed inventory', () => {
     const text = committedNotice
       .replace(/(## @anthropic-ai\/sdk@[^\n]+\n\n```\n)[\s\S]*?```/, '$1```')

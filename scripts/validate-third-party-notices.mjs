@@ -91,9 +91,10 @@ export function validateNoticeText(text, root = repositoryRoot) {
   const inventory = /^### Full per-package list\n\n```\n([\s\S]*?)```/m.exec(text)?.[1] ?? '';
   const rows = inventory.split('\n').filter(line => line.startsWith('"') && !line.startsWith('"module name"'));
   for (const { name, version } of dependencies) {
-    // license-checker normalizes versions, dropping build metadata such as +propr.1.
-    const listed = version.split('+', 1)[0];
-    if (!rows.some(row => row.startsWith(`"${name}@${listed}",`) || row.startsWith(`"${name}@${version}",`))) {
+    // license-checker normalizes versions with semver, which drops build metadata
+    // (tar 8.0.5+propr.1 is listed as tar@8.0.5). Build metadata has no precedence.
+    const listed = [version, version.replace(/\+.*$/, '')];
+    if (!rows.some(row => listed.some(v => row.startsWith(`"${name}@${v}",`)))) {
       problems.push(`npm production inventory is missing ${name}@${version}`);
     }
   }
