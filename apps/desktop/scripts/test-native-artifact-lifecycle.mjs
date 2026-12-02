@@ -328,9 +328,12 @@ export class NativeLifecycleOperationFailure extends Error {
     }
     // Preserve the wait outcome at later stages too, without exposing the
     // underlying error or any child output, arguments, URLs, or profile paths.
+    // An operation that also failed its own cleanup arrives as an aggregate.
+    const cleanupFailed = operationError instanceof NativeLifecycleFailure;
+    const classifiedError = cleanupFailed ? operationError.primaryError : operationError;
     const resultClass = evidenceClassification?.resultClass
-      ?? (operationError instanceof NativeLifecycleEvidenceWaitFailure
-        || operationError instanceof NativeLifecycleCommandFailure ? operationError.resultClass : undefined);
+      ?? (classifiedError instanceof NativeLifecycleEvidenceWaitFailure
+        || classifiedError instanceof NativeLifecycleCommandFailure ? classifiedError.resultClass : undefined);
     if (resultClass !== undefined && !NATIVE_LIFECYCLE_EVIDENCE_RESULT_CLASSES.includes(resultClass)
       && !COMMAND_RESULT_CLASSES.includes(resultClass)) {
       throw new Error('Native lifecycle evidence result class is invalid');
@@ -340,6 +343,9 @@ export class NativeLifecycleOperationFailure extends Error {
       resultClass ? ` [result:${resultClass}]` : '',
       evidenceClassification?.evidenceState ? ` [evidence:${evidenceClassification.evidenceState}]` : '',
       evidenceClassification?.failureCategory ? ` [category:${evidenceClassification.failureCategory}]` : '',
+      cleanupFailed
+        ? ` [cleanup:${operationError.cleanupFailures.map(describeCleanupFailure).sort().join(', ')}]`
+        : '',
     ].join('');
     super(`Native lifecycle operation failed [stage:${stage}]${classification}`);
     this.name = 'NativeLifecycleOperationFailure';
@@ -367,11 +373,14 @@ const CLEANUP_RESULT_CLASSES = Object.freeze([
   LAUNCH_SERVICES_UNREGISTER_FAILED,
 ]);
 
-export const describeCleanupFailure = ({ label, error }) => (
-  CLEANUP_RESULT_CLASSES.includes(error?.resultClass)
+export const describeCleanupFailure = ({ label, error }) => {
+  if (error instanceof NativeLifecycleFailure) {
+    return `${label} (${error.cleanupFailures.map(describeCleanupFailure).sort().join(', ')})`;
+  }
+  return CLEANUP_RESULT_CLASSES.includes(error?.resultClass)
     ? `${label} [result:${error.resultClass}]`
-    : label
-);
+    : label;
+};
 
 export class NativeLifecycleFailure extends AggregateError {
   constructor(primaryError, cleanupFailures) {
@@ -794,10 +803,25 @@ const mountOutputContains = (output, mountRoot) => output.toString('utf8')
   .split(/\r?\n/)
   .some(line => line.trimEnd().endsWith(mountRoot));
 
+// `hdiutil attach` lists the image's whole-disk device before its partitions
+// and any synthesized container, so the first entry owns the attachment.
+const attachedDevice = output => output.toString('utf8')
+  .split(/\r?\n/)
+  .map(line => /^(\/dev\/disk\d+)\s/.exec(line)?.[1])
+  .find(Boolean) ?? null;
+
+const deviceIsAttached = (output, device) => output.toString('utf8')
+  .split(/\r?\n/)
+  .some(line => /^(\/dev\/disk\d+)(?:s\d+)*(?:\s|$)/.exec(line)?.[1] === device);
+
+const DMG_DETACH_ATTEMPTS = 4;
+
 export class DmgMountAuthority {
-  constructor(mountRoot, { runCommand = run } = {}) {
+  constructor(mountRoot, { runCommand = run, wait = delay } = {}) {
     this.mountRoot = mountRoot;
     this.runCommand = runCommand;
+    this.wait = wait;
+    this.device = null;
     this.mounted = false;
   }
 
@@ -806,9 +830,10 @@ export class DmgMountAuthority {
     // Hold tentative authority until an exact post-failure query proves absence.
     this.mounted = true;
     try {
-      await this.runCommand('/usr/bin/hdiutil', [
+      const attached = await this.runCommand('/usr/bin/hdiutil', [
         'attach', '-readonly', '-nobrowse', '-mountpoint', this.mountRoot, artifact,
       ]);
+      this.device = attachedDevice(attached.stdout);
     } catch (error) {
       try {
         const mounts = await this.runCommand('/usr/bin/hdiutil', ['info'], { timeout: 30_000 });
@@ -823,26 +848,45 @@ export class DmgMountAuthority {
 
   async detach() {
     if (!this.mounted) return;
+    // macOS indexing and malware scans can briefly hold a freshly read volume,
+    // so hdiutil may report it busy, or unmount it without ejecting its device.
+    for (let attempt = 1; ; attempt += 1) {
+      const failures = await this.detachOnce();
+      if (failures.length === 0) return;
+      if (!this.mounted || attempt === DMG_DETACH_ATTEMPTS) throwCombined(null, failures);
+      await this.wait(1_000 * attempt);
+    }
+  }
+
+  async detachOnce() {
     let detachError;
     try {
-      await this.runCommand('/usr/bin/hdiutil', ['detach', this.mountRoot], { timeout: 30_000 });
+      // The device stays addressable after a partial detach removed the mount.
+      await this.runCommand('/usr/bin/hdiutil', ['detach', this.device ?? this.mountRoot], { timeout: 30_000 });
     } catch (error) {
       detachError = errorFrom(error, 'DMG detach failed');
     }
     let mounts;
-    let queryError;
     try {
       mounts = await this.runCommand('/usr/bin/hdiutil', ['info'], { timeout: 30_000 });
     } catch (error) {
-      queryError = errorFrom(error, 'DMG mount postcondition query failed');
+      return [
+        ...(detachError ? [{ label: 'dmg-detach', error: detachError }] : []),
+        { label: 'dmg-mount-query', error: errorFrom(error, 'DMG mount postcondition query failed') },
+      ];
     }
-    const stale = mounts ? mountOutputContains(mounts.stdout, this.mountRoot) : false;
-    if (!queryError && !stale) this.mounted = false;
-    const failures = [];
-    if (detachError) failures.push({ label: 'dmg-detach', error: detachError });
-    if (queryError) failures.push({ label: 'dmg-mount-query', error: queryError });
-    if (stale) failures.push({ label: 'dmg-mounted-postcondition', error: new Error('DMG mount remained active') });
-    throwCombined(null, failures);
+    const stale = mountOutputContains(mounts.stdout, this.mountRoot)
+      || (this.device !== null && deviceIsAttached(mounts.stdout, this.device));
+    if (!stale) {
+      this.mounted = false;
+      // Without a known device, a failed detach may have left the image attached
+      // even though its mount root is gone.
+      return detachError && this.device === null ? [{ label: 'dmg-detach', error: detachError }] : [];
+    }
+    return [
+      ...(detachError ? [{ label: 'dmg-detach', error: detachError }] : []),
+      { label: 'dmg-mounted-postcondition', error: new Error('DMG mount remained active') },
+    ];
   }
 }
 

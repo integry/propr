@@ -380,6 +380,7 @@ describe('native staged artifact lifecycle authority', () => {
 
   test('retains DMG authority and fails when detach cannot prove the mount absent', async () => {
     const authority = new DmgMountAuthority('/private/mount', {
+      wait: async () => {},
       runCommand: async (_file, args) => ({
         stdout: Buffer.from(args[0] === 'info' ? '/dev/disk9 /private/mount\n' : ''),
         stderr: Buffer.alloc(0),
@@ -390,9 +391,98 @@ describe('native staged artifact lifecycle authority', () => {
     assert.equal(authority.mounted, true);
   });
 
+  for (const { name, mounted } of [
+    { name: 'the volume is still mounted', mounted: true },
+    { name: 'the volume is unmounted but its device is still attached', mounted: false },
+  ]) {
+    test(`retries a busy DMG detach when ${name}`, async () => {
+      const calls = [];
+      const waits = [];
+      let attached = true;
+      const runCommand = async (file, args) => {
+        calls.push(args);
+        let stdout = '';
+        if (args[0] === 'attach') stdout = '/dev/disk9 \tGUID_partition_scheme\n/dev/disk9s1 \tApple_HFS \t/private/mount\n';
+        if (args[0] === 'detach') {
+          if (calls.filter(call => call[0] === 'detach').length === 1) {
+            throw new NativeLifecycleCommandFailure('COMMAND_FAILED');
+          }
+          attached = false;
+        }
+        if (args[0] === 'info' && attached) {
+          stdout = `/dev/disk9\tGUID_partition_scheme\n/dev/disk9s1\tApple_HFS${mounted ? '\t/private/mount' : ''}\n`;
+        }
+        return { stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) };
+      };
+      const authority = new DmgMountAuthority('/private/mount', {
+        runCommand, wait: async milliseconds => { waits.push(milliseconds); },
+      });
+      await extractDmg({
+        artifact: '/private/artifact.dmg',
+        installRoot: '/private/install',
+        mountAuthority: authority,
+        readDirectory: async () => [{ name: 'ProPR.app', isDirectory: () => true }],
+        runCommand,
+      });
+      assert.equal(authority.mounted, false);
+      assert.deepEqual(waits, [1_000]);
+      assert.deepEqual(calls.filter(call => call[0] === 'detach'), [
+        ['detach', '/dev/disk9'], ['detach', '/dev/disk9'],
+      ]);
+    });
+  }
+
+  test('bounds DMG detach retries and reports the fixed cause through the failed stage', async () => {
+    let detaches = 0;
+    const authority = new DmgMountAuthority('/private/mount', {
+      runCommand: async (_file, args) => {
+        if (args[0] === 'detach') {
+          detaches += 1;
+          throw new NativeLifecycleCommandFailure('COMMAND_FAILED');
+        }
+        return { stdout: Buffer.from('/dev/disk9 \tx\n/dev/disk9s1 \tApple_HFS \t/private/mount\n') };
+      },
+      wait: async () => {},
+    });
+    const error = await extractDmg({
+      artifact: '/private/artifact.dmg',
+      installRoot: '/private/install',
+      mountAuthority: authority,
+      readDirectory: async () => [{ name: 'ProPR.app', isDirectory: () => true }],
+      runCommand: async () => ({ stdout: Buffer.alloc(0) }),
+    }).catch(failure => failure);
+    assert.equal(detaches, 4);
+    assert.equal(authority.mounted, true);
+    const failure = new NativeLifecycleOperationFailure('EXTRACT_ARTIFACT', error);
+    assert.equal(
+      failure.message,
+      'Native lifecycle operation failed [stage:EXTRACT_ARTIFACT] '
+      + '[cleanup:dmg-mount (dmg-detach [result:COMMAND_FAILED], dmg-mounted-postcondition)]',
+    );
+    assert.doesNotMatch(inspect(failure), /private\/mount|disk9/);
+  });
+
+  test('accepts a failed DMG detach only when the known device is proved absent', async () => {
+    for (const device of ['/dev/disk9', null]) {
+      const authority = new DmgMountAuthority('/private/mount', {
+        runCommand: async (_file, args) => {
+          if (args[0] === 'detach') throw new NativeLifecycleCommandFailure('COMMAND_FAILED');
+          return { stdout: Buffer.from('/dev/disk90\tGUID_partition_scheme\n') };
+        },
+        wait: async () => {},
+      });
+      authority.mounted = true;
+      authority.device = device;
+      if (device) await authority.detach();
+      else await assert.rejects(authority.detach(), /dmg-detach \[result:COMMAND_FAILED\]/);
+      assert.equal(authority.mounted, false);
+    }
+  });
+
   test('preserves a DMG primary failure without exposing it through cleanup diagnostics', async () => {
     const privateFailure = new Error('scan failed at /private/profile with https://secret.invalid/token');
     const authority = new DmgMountAuthority('/private/mount', {
+      wait: async () => {},
       runCommand: async (_file, args) => ({
         stdout: Buffer.from(args[0] === 'info' ? '/dev/disk9 /private/mount\n' : ''),
         stderr: Buffer.alloc(0),
