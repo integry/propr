@@ -178,8 +178,7 @@ permissions. `propr check --verify` warns when it is absent.
 | `issue_comment` | PR conversation follow-ups |
 | `pull_request` | PR lifecycle and follow-ups |
 | `pull_request_review_comment` | Inline review follow-ups |
-| `check_run` | Check completion and failed-CI follow-ups |
-| `check_suite` | Check suite completion (auto-merge and `/ultrafix` wake-ups) |
+| `check_suite` | Check suite completion (auto-merge, `/ultrafix` wake-ups, and failed-CI follow-ups) |
 | `push` | Branch changes |
 | `status` | Commit status updates |
 
@@ -187,8 +186,13 @@ Apps created before `check_suite` was added are not subscribed to it, and
 `propr check --verify` reports it as missing. Add it under the App's
 **Permissions & events → Subscribe to events** (check **Check suite**), then
 save. No new permission is needed: it uses the existing Checks read access.
-Until then, `/ultrafix` still wakes from `check_run` and `status` events and
-from polling, and auto-merge still runs on `check_run`.
+Until then, such an App still works from `check_run`, `status` events, and
+polling.
+
+`check_run` is no longer requested for new Apps: GitHub sends it several times
+per CI job, and `check_suite` covers the same work. Existing Apps that still
+send it keep working and never get a second follow-up for the same failure.
+Once `check_suite` is subscribed, you can turn `check_run` off.
 
 ### SSH and callback handling
 
