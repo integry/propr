@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { CheckRunEvent } from '@octokit/webhooks-types';
 import type { Redis } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getBotUsername, getNonBlockingChecksForRepository, isAutoCiFollowupEnabledForRepository } from '../daemon/configLoader.js';
@@ -15,13 +14,21 @@ import {
     scanCiFailureComments,
     type CiFailureCommentScan,
 } from './ciFailureCommentGrouping.js';
-import { buildAnnotationExcerpt, buildCheckSection, buildCommentContent, checkTitle, countChecksWithinCommentLimit, joinUsefulText, renderWithinCommentLimit, type ReportedCheck } from './ciFailureCommentText.js';
+import { buildAnnotationExcerpt, buildCheckSection, buildCommentContent, checkTitle, countChecksWithinCommentLimit, renderWithinCommentLimit, type ReportedCheck } from './ciFailureCommentText.js';
+import type { CiFailureEvidence } from './ciFailureEvidence.js';
 import { isInfrastructureOnlyFailure } from './ciFailureInfrastructureCheck.js';
 import { loadFailedJobDependencies } from './ciFailureJobDependencies.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
-import { isActedCheckRunAction, isFailureStatusState } from './webhookEventGates.js';
 
 export { buildAnnotationExcerpt } from './ciFailureCommentText.js';
+export {
+    buildCheckRunEvidence,
+    extractCheckRunFailure,
+    extractStatusFailure,
+    isFailingCheckRunConclusion,
+    type CiFailureEvidence,
+    type FailedCheckRunFields,
+} from './ciFailureEvidence.js';
 
 export const CI_FAILURE_FOLLOWUP_MARKER_PREFIX = '<!-- propr:ci-failure-followup';
 const CI_FAILURE_FOLLOWUP_MARKER_RE = /\n?<!-- propr:ci-failure-(?:followup key="[a-f0-9]{64}"|head sha="[^"]*") -->/gu;
@@ -32,13 +39,6 @@ const MAX_CHECKS_WITH_DEPENDENCIES = 30;
 /** Checks read from GitHub at a time, so a large report does not outlive the head it is about. */
 const PREPARE_CONCURRENCY = 10;
 
-const FAILING_CHECK_RUN_CONCLUSIONS = new Set([
-    'action_required',
-    'failure',
-    'startup_failure',
-    'timed_out',
-]);
-
 export interface CiFailureAnnotation {
     annotation_level?: string | null;
     path?: string | null;
@@ -47,18 +47,6 @@ export interface CiFailureAnnotation {
     title?: string | null;
     message?: string | null;
     raw_details?: string | null;
-}
-
-export interface CiFailureEvidence {
-    kind: 'check_run' | 'status';
-    name: string;
-    state: string;
-    sha: string;
-    url: string;
-    source: string;
-    fallbackExcerpt?: string;
-    checkRunId?: number;
-    annotationsCount?: number;
 }
 
 export interface CiFailureFollowupTarget {
@@ -96,69 +84,6 @@ export interface CiFailureFollowupResult {
      */
     reason: 'posted' | 'updated' | 'disabled' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
     body?: string;
-}
-
-interface StatusFailurePayload {
-    sha: string;
-    state: string;
-    context?: string;
-    description?: string | null;
-    target_url?: string | null;
-    repository: { full_name: string };
-}
-
-export function isFailingCheckRunConclusion(conclusion: string | null | undefined): boolean {
-    return conclusion != null && FAILING_CHECK_RUN_CONCLUSIONS.has(conclusion.toLowerCase());
-}
-
-export function extractCheckRunFailure(payload: CheckRunEvent): CiFailureEvidence | null {
-    if (!isActedCheckRunAction(payload.action) || !isFailingCheckRunConclusion(payload.check_run.conclusion)) return null;
-
-    const [owner, repo] = payload.repository.full_name.split('/');
-    return buildCheckRunEvidence(owner, repo, payload.check_run);
-}
-
-/** The fields a check run has both in a check_run payload and in GitHub's check-run listings. */
-export interface FailedCheckRunFields {
-    id: number;
-    name: string;
-    head_sha: string;
-    conclusion: string | null;
-    details_url?: string | null;
-    html_url?: string | null;
-    output?: { title?: string | null; summary?: string | null; text?: string | null; annotations_count?: number } | null;
-}
-
-/** The same identity (`source`) for a check run however it was learned of, so every path shares one dedupe key. */
-export function buildCheckRunEvidence(owner: string, repo: string, run: FailedCheckRunFields): CiFailureEvidence {
-    const { output } = run;
-    return {
-        kind: 'check_run',
-        name: run.name || 'Unnamed check run',
-        state: run.conclusion as string,
-        sha: run.head_sha,
-        url: run.details_url || run.html_url || `https://github.com/${owner}/${repo}/commit/${run.head_sha}`,
-        source: `check-run:${run.name || run.id}`,
-        fallbackExcerpt: joinUsefulText([output?.title, output?.summary, output?.text]) || undefined,
-        checkRunId: run.id,
-        annotationsCount: output?.annotations_count,
-    };
-}
-
-export function extractStatusFailure(payload: StatusFailurePayload): CiFailureEvidence | null {
-    if (!isFailureStatusState(payload.state)) return null;
-    const state = payload.state.toLowerCase();
-
-    const context = payload.context?.trim() || 'Commit status';
-    return {
-        kind: 'status',
-        name: context,
-        state,
-        sha: payload.sha,
-        url: payload.target_url || `https://github.com/${payload.repository.full_name}/commit/${payload.sha}`,
-        source: `status:${context}`,
-        fallbackExcerpt: payload.description?.trim() || undefined,
-    };
 }
 
 export function buildCiFailureDedupeKey(request: CiFailureFollowupRequest): string {
