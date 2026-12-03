@@ -367,11 +367,23 @@ async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
         // Pre-refresh expired Claude OAuth tokens on the host before mounting
         // read-only into the disposable container, so single-use refresh tokens
         // are persisted instead of discarded on container exit.
+        const probeable: BundledCredentialSource[] = [];
         for (const source of sources) {
             if (source.entry.provider === 'claude') {
-                await ensureFreshClaudeCredentials(source.hostPath);
+                const status = await ensureFreshClaudeCredentials(source.hostPath);
+                // Still-expired credentials would make Agent Tank retry the
+                // refresh inside the container: traffic the cooldown must stop,
+                // and a rotated token that dies with the container if it works.
+                if (status === 'failed' || status === 'cooldown') {
+                    logger.debug({ agentAlias: source.entry.alias, status },
+                        'Skipping Claude in bundled Agent Tank: expired credentials could not be refreshed');
+                    continue;
+                }
             }
+            probeable.push(source);
         }
+        sources = probeable;
+        if (sources.length === 0) return { agents: {}, aliases: {} };
 
         // The daemon reports missing bind sources one run at a time and each
         // retry drops at least one, so this many attempts is always enough.

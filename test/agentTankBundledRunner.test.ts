@@ -6,7 +6,7 @@
  * coalescing a burst of calls would each start their own container.
  */
 
-import { after, afterEach, beforeEach, mock, test } from 'node:test';
+import { after, afterEach, beforeEach, mock, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -126,6 +126,7 @@ const {
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
 
 function agent(overrides: Partial<AgentConfig>): AgentConfig {
     return {
@@ -491,6 +492,84 @@ test('a bind source the daemon rejects drops that agent instead of the whole run
     assert.equal(dockerRuns.length, 2);
     assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(codexHome, '/home/node/.codex')]);
     assert.ok(result?.codex);
+});
+
+/** Expired Claude credentials on disk plus a stubbed token endpoint. */
+function expireClaudeCredentials(
+    t: TestContext,
+    respond: () => Response | Promise<Response>,
+): { tokenRequests: () => number; credentialsPath: string } {
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'expired', refreshToken: 'refresh-1', expiresAt: Date.now() - 1_000 },
+    }));
+    resetClaudeOAuthRefreshState();
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => respond());
+    t.after(() => {
+        fs.rmSync(credentialsPath, { force: true });
+        resetClaudeOAuthRefreshState();
+    });
+    return { tokenRequests: () => fetchMock.mock.callCount(), credentialsPath };
+}
+
+for (const [failure, respond] of [
+    ['a 429', () => new Response('{}', { status: 429 })],
+    ['a response without an access token', () => new Response('{}', { status: 200 })],
+    ['a network error', () => Promise.reject(new Error('offline'))],
+] as const) {
+    test(`Claude stays out of every probe while its refresh fails and cools down after ${failure}`, async (t) => {
+        const { tokenRequests } = expireClaudeCredentials(t, respond);
+
+        for (let poll = 0; poll < 3; poll++) await refreshBundledStatuses({ force: true });
+
+        assert.equal(tokenRequests(), 1);
+        assert.equal(dockerRuns.length, 3);
+        for (const run of dockerRuns) {
+            assert.deepEqual(bindMounts(run), [mountSpec(codexHome, '/home/node/.codex')]);
+            const config = JSON.parse(configEnvValue(run)) as { agents: Array<{ provider: string }> };
+            assert.deepEqual(config.agents.map(entry => entry.provider), ['codex']);
+        }
+        assert.equal(getBundledStatusForAlias('claude'), undefined);
+    });
+}
+
+test('no container starts when the cooling-down Claude account is the only source', async (t) => {
+    configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: claudeHome })];
+    const { tokenRequests } = expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
+
+    for (let poll = 0; poll < 3; poll++) {
+        assert.deepEqual(await refreshBundledStatuses({ force: true }), {});
+    }
+
+    assert.equal(tokenRequests(), 1);
+    assert.equal(dockerRuns.length, 0);
+});
+
+test('Claude is probed again after a successful refresh or a re-login during the cooldown', async (t) => {
+    let succeed = false;
+    const { tokenRequests, credentialsPath } = expireClaudeCredentials(t, () => succeed
+        ? new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }))
+        : new Response('{}', { status: 429 }));
+    const expectBoth = (run: string[]) => assert.deepEqual(bindMounts(run), [
+        mountSpec(claudeHome, '/home/node/.claude'),
+        mountSpec(codexHome, '/home/node/.codex'),
+    ]);
+
+    await refreshBundledStatuses({ force: true });
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'relogin', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    await refreshBundledStatuses({ force: true });
+    expectBoth(dockerRuns[1]);
+    assert.equal(tokenRequests(), 1);
+
+    succeed = true;
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'expired', refreshToken: 'refresh-1', expiresAt: Date.now() - 1_000 },
+    }));
+    await refreshBundledStatuses({ force: true });
+    expectBoth(dockerRuns[2]);
+    assert.equal(tokenRequests(), 2);
 });
 
 test('the daemon error naming a missing bind source is parsed back to the path', () => {
