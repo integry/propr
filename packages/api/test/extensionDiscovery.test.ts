@@ -258,6 +258,54 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
     assert.deepEqual([rows.unrelated.revision, rows.corrupt.revision, rows.corrupt.extensions], [3, 3, 'not json']);
     for (const id of ids) assert.deepEqual(await explicitLaunch(id), { skills: [ids.at(-1)], skipped: [] });
   }
+  // Stale or unsaved bundles are conflicts, not successful syncs, whether or not the branch moved.
+  const bundleCount = async () => (await store.listSkillBundles('1')).length;
+  const assertConflict = async (bundleId: string) => {
+    const before = { library: await store.readLibrary('1'), bundles: await bundleCount() };
+    const res = await post('/sync', { bundleId });
+    assert.equal(res.status, 409);
+    assert.match((await res.json()).error, /refresh/);
+    assert.deepEqual({ library: await store.readLibrary('1'), bundles: await bundleCount() }, before);
+  };
+  await assertConflict(trackedBundle.id);
+  currentBranchSha = sha;
+  await assertConflict(trackedBundle.id);
+  const unsaved = (await (await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: 'main' })).json()).bundle;
+  await assertConflict(unsaved.id);
+
+  // Competing syncs of the same bundle: the loser conflicts whether it lost while fetching or just before its swap.
+  for (const [index, window] of (['resolve', 'fetch', 'swap'] as const).entries()) {
+    const original = ids.at(-1)!;
+    const winner = String(index + 2).repeat(40);
+    const compete = async () => {
+      beforeGitReply = async () => {};
+      currentBranchSha = winner;
+      const res = await post('/sync', { bundleId: original });
+      assert.equal(res.status, 200);
+      ids.push((await res.json()).bundle.id);
+    };
+    // Losing on the commit request resolves the branch to the original's own commit (up_to_date path).
+    currentBranchSha = window === 'resolve' ? ((await store.getSkillBundle('1', original))!.source as { commit: string }).commit : 'f'.repeat(40);
+    const loserCommit = currentBranchSha;
+    const importSkill = store.importSkill.bind(store);
+    if (window === 'swap') {
+      store.importSkill = async (...args) => { store.importSkill = importSkill; const imported = await importSkill(...args); await compete(); return imported; };
+    } else {
+      beforeGitReply = async () => {
+        if (gitRequests.at(-1)!.route.endsWith(window === 'resolve' ? '/commits/{ref}' : '/git/blobs/{file_sha}')) {
+          await compete();
+          currentBranchSha = loserCommit;
+        }
+      };
+    }
+    const loser = await post('/sync', { bundleId: original });
+    assert.equal(loser.status, 409, window);
+    const active = await store.readLibrary('1');
+    assert.deepEqual(active.skills.map(s => s.bundleId), [ids.at(-1)]);
+    assert.equal(((await store.getSkillBundle('1', ids.at(-1)!))!.source as { commit: string }).commit, winner);
+    assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, ids.at(-1)]);
+    assert.deepEqual(await explicitLaunch(original), { skills: [ids.at(-1)], skipped: [] });
+  }
   // A replacement that cannot be written leaves the automations as they were.
   await assert.rejects(store.replaceSkillBundle('1', ids.at(-1)!, randomUUID()), /unavailable/);
   const rejecting = new ExtensionLibraryStore(database, {});

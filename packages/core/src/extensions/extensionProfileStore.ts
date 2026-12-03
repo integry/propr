@@ -133,24 +133,30 @@ export class ExtensionLibraryStore {
     await this.authorize(actor);
     return row ? JSON.parse(row.descriptor) as ExtensionSkillBundle : null;
   }
+  private assertActiveSkill(library: ExtensionLibraryRevision, bundleId: string): void {
+    if (!library.skills.some(s => s.bundleId === bundleId)) throw new ExtensionError(409, 'Skill bundle is not in the current extension library; refresh and retry');
+  }
+  /** Refuse with a 409 when the current library does not reference `bundleId`, for example because a sync replaced it. */
+  async assertSkillActive(actor: string, bundleId: string): Promise<void> {
+    this.assertActiveSkill(await this.readLibrary(actor), bundleId);
+  }
   /**
    * Atomically swap a library skill entry to a newly imported immutable bundle
    * (preserving enabled state, repository/agent scope, and autoApply), moving
    * the automations that add it explicitly to the new bundle. The revision
    * records the swap, so runs already created with the previous id resolve to
    * the new bundle too. The library's write lock is taken first, so an
-   * automation adding the previous bundle is either moved here or refused. Returns
-   * null when the previous bundle is not currently referenced by the library.
+   * automation adding the previous bundle is either moved here or refused. Throws
+   * a 409 when the library does not (or no longer) reference the previous bundle.
    */
-  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string): Promise<ExtensionLibraryRevision | null> {
+  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string): Promise<ExtensionLibraryRevision> {
     await this.authorize(actor);
     return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
       await trx('extension_library').update({ revision: trx.ref('revision') });
       const instanceId = await this.instanceId(trx);
       const head = await this.head(trx);
-      const exists = head.snapshot.skills.some(s => s.bundleId === previousBundleId);
-      if (!exists) return null;
+      this.assertActiveSkill(head.snapshot, previousBundleId);
       const nextRow = await trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: instanceId }).first('id');
       if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
       await migrateAutomationSkill(trx, previousBundleId, nextBundleId);

@@ -162,13 +162,16 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       const resolvedCommit = (await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { owner, repo, ref: `refs/heads/${trackingBranch}` })).data.sha;
       if (!/^[0-9a-f]{40}$/.test(resolvedCommit)) throw new ExtensionError(502, 'Git source commit unavailable');
       if (resolvedCommit === previousCommit) {
-        await store.authorize(actor);
+        // The branch can be back at this commit after the library moved to another bundle.
+        await store.assertSkillActive(actor, existing.id);
         return { status: 'up_to_date' as const, commit: resolvedCommit, bundle: existing };
       }
       const files = await fetchGithubSkillFiles(github, owner, repo, resolvedCommit, directory);
+      // Avoid storing a bundle for a sync already known to be stale; the swap rechecks under the library lock.
+      await store.assertSkillActive(actor, existing.id);
       const nextBundle = await store.importSkill(actor, files, { kind: 'github', repository, commit: resolvedCommit, directory, trackingBranch });
       const library = await store.replaceSkillBundle(actor, existing.id, nextBundle.id);
-      return { status: 'updated' as const, previousCommit, commit: resolvedCommit, bundle: nextBundle, ...(library ? { library } : {}) };
+      return { status: 'updated' as const, previousCommit, commit: resolvedCommit, bundle: nextBundle, library };
     }),
     gateway: (async (req, res) => {
       try {
