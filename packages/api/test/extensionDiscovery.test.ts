@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import test, { after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
@@ -156,7 +157,7 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await database.schema.createTable('config', c => { c.string('key').primary(); c.text('value'); });
   await database.schema.createTable('instance_members', c => { c.string('github_user_id'); c.string('role'); });
-  await database.schema.createTable('agent_definitions', c => c.string('id').primary());
+  await database.schema.createTable('agent_definitions', c => { c.string('id').primary(); c.string('name'); c.integer('revision'); c.bigInteger('updated_at'); });
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
   await up(database);
   await upLibrary(database);
@@ -233,12 +234,45 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   assert.equal(libAfter.revision, libBefore.revision + 1);
   assert.deepEqual(libAfter.skills, [{ bundleId: updatedBody.bundle.id, enabled: true, repositories: ['team/app'], agents: ['claude'], autoApply: true }]);
 
+  // Explicit consumers follow the sync, including runs created with the replaced id and repeated syncs.
+  const other = randomUUID();
+  await store.saveLibrary('1', { version: 1, servers: [], skills: [{ ...libAfter.skills[0], autoApply: false }] }, {}, libAfter.revision);
+  await database('agent_definitions').insert([
+    { id: 'explicit', name: 'Explicit', revision: 3, updated_at: 1, extensions: JSON.stringify({ servers: ['docs'], skills: [other, updatedBody.bundle.id] }) },
+    { id: 'unrelated', name: 'Unrelated', revision: 3, updated_at: 1, extensions: JSON.stringify({ servers: [], skills: [other] }) },
+    { id: 'corrupt', name: 'Corrupt', revision: 3, updated_at: 1, extensions: 'not json' },
+  ]);
+  const explicitLaunch = async (skill: string) => {
+    const { set } = await store.resolveLaunch({ agentAlias: 'claude', runtime: 'claude', repositories: ['team/app'], allowWrite: false, additional: { servers: [], skills: [skill] } });
+    return { skills: set.skills.map(s => s.bundleId), skipped: set.skipped };
+  };
+  const ids = [trackedBundle.id, updatedBody.bundle.id];
+  for (const [index, commit] of ['c'.repeat(40), '1'.repeat(40)].entries()) {
+    currentBranchSha = commit;
+    const res = await post('/sync', { bundleId: ids.at(-1) });
+    assert.equal(res.status, 200);
+    ids.push((await res.json()).bundle.id);
+    const rows = Object.fromEntries((await database('agent_definitions')).map(r => [r.id, r]));
+    assert.deepEqual(JSON.parse(rows.explicit.extensions), { servers: ['docs'], skills: [other, ids.at(-1)] });
+    assert.equal(rows.explicit.revision, 4 + index, 'a stale editor is refused');
+    assert.deepEqual([rows.unrelated.revision, rows.corrupt.revision, rows.corrupt.extensions], [3, 3, 'not json']);
+    for (const id of ids) assert.deepEqual(await explicitLaunch(id), { skills: [ids.at(-1)], skipped: [] });
+  }
+  // A replacement that cannot be written leaves the automations as they were.
+  await assert.rejects(store.replaceSkillBundle('1', ids.at(-1)!, randomUUID()), /unavailable/);
+  const rejecting = new ExtensionLibraryStore(database, {});
+  Object.assign(rejecting, { writeRevision: async () => { throw new Error('revision write failed'); } });
+  await assert.rejects(rejecting.replaceSkillBundle('1', ids.at(-1)!, pinnedBundle.id), /revision write failed/);
+  assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, ids.at(-1)]);
+  const synced = await store.readLibrary('1');
+  await assert.rejects(store.saveLibrary('1', { version: 1, servers: [], skills: [] }, {}, synced.revision), /"Explicit"/);
+
   // Fail closed: if a newer commit has invalid SKILL.md, sync fails with 400 and preserves the previous known-good bundle.
   currentBranchSha = 'e'.repeat(40);
   currentSkillMarkdown = 'not valid frontmatter';
-  const badSync = await post('/sync', { bundleId: updatedBody.bundle.id });
+  const badSync = await post('/sync', { bundleId: ids.at(-1) });
   assert.equal(badSync.status, 400);
   const libUnchanged = await store.readLibrary('1');
-  assert.equal(libUnchanged.revision, libAfter.revision);
-  assert.equal(libUnchanged.skills[0].bundleId, updatedBody.bundle.id);
+  assert.equal(libUnchanged.revision, synced.revision);
+  assert.equal(libUnchanged.skills[0].bundleId, ids.at(-1));
 });
