@@ -3,10 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
+    buildClaudeRefreshScript,
     CLAUDE_TOKEN_EXPIRY_BUFFER_MS,
     ensureFreshClaudeCredentials,
     resetClaudeOAuthRefreshState,
+    settleClaudeHostRefresh,
 } from '../packages/core/src/services/agentTankClaudeOAuthRefresh.js';
 
 const tempDirs: string[] = [];
@@ -165,4 +170,144 @@ test('backs off after failed refresh until cooldown expires or host credentials 
         cooldownMs: 60_000,
     }), 'refreshed');
     assert.equal(fetchCalls, 2);
+});
+
+function writeExpired(dir: string, expiresAt: unknown = Date.now() - 1_000, refreshToken = 'refresh-1'): string {
+    const file = path.join(dir, '.credentials.json');
+    fs.writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'expired', refreshToken, expiresAt }, other: 1 }));
+    return file;
+}
+
+const readOauth = (file: string) =>
+    (JSON.parse(fs.readFileSync(file, 'utf8')) as { claudeAiOauth: Record<string, unknown> }).claudeAiOauth;
+
+for (const [label, expiry] of [
+    ['omitted', {}], ['null', { expires_in: null }], ['a string', { expires_in: '28800' }],
+    ['zero', { expires_in: 0 }], ['negative', { expires_in: -1 }], ['overflowing', { expires_in: 1e306 }],
+    ['inside the expiry buffer', { expires_in: 60 }],
+] as const) {
+    test(`keeps rotated tokens but backs off when the response expiry is ${label}`, async () => {
+        const dir = makeTempDir();
+        let currentTime = Date.now();
+        const file = writeExpired(dir, currentTime - 1_000);
+        const sent: string[] = [];
+        let body: Record<string, unknown> = { access_token: 'new', refresh_token: 'refresh-2', ...expiry };
+        const run = () => ensureFreshClaudeCredentials(dir, {
+            now: () => currentTime,
+            cooldownMs: 60_000,
+            fetchImpl: async (_url, init) => {
+                sent.push((JSON.parse(String(init?.body)) as { refresh_token: string }).refresh_token);
+                return new Response(JSON.stringify(body));
+            },
+        });
+
+        assert.equal(await run(), 'failed');
+        assert.equal(readOauth(file).accessToken, 'new');
+        assert.equal(readOauth(file).refreshToken, 'refresh-2');
+        assert.equal(await run(), 'cooldown');
+
+        currentTime += 61_000;
+        body = { access_token: 'newer', refresh_token: 'refresh-3', expires_in: 28800 };
+        assert.equal(await run(), 'refreshed');
+        assert.deepEqual(sent, ['refresh-1', 'refresh-2']);
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}
+
+test('an expired string timestamp is refreshed, because Agent Tank would coerce it', async () => {
+    const dir = makeTempDir();
+    writeExpired(dir, String(Date.now() - 1_000));
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => new Response(JSON.stringify({ access_token: 'new', expires_in: 28800 })),
+    }), 'refreshed');
+});
+
+test('no token is spent when the replacement cannot be persisted', async (t) => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
+        if (String(args[0]).endsWith('.tmp')) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+        return write(...args);
+    });
+    let calls = 0;
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => { calls += 1; return new Response('{}'); },
+    }), 'unwritable');
+    assert.equal(calls, 0);
+});
+
+for (const [label, expiresIn, expected] of [['fresh', 3_600_000, 'fresh'], ['expired', -1_000, 'failed']] as const) {
+    test(`a ${label} login that lands during the refresh is not overwritten`, async () => {
+        const dir = makeTempDir();
+        const file = writeExpired(dir);
+        assert.equal(await ensureFreshClaudeCredentials(dir, {
+            fetchImpl: async () => {
+                writeExpired(dir, Date.now() + expiresIn, 'relogin');
+                return new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+            },
+        }), expected);
+        assert.equal(readOauth(file).refreshToken, 'relogin');
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}
+
+/** Run the container program in a plain Node process against a local token endpoint. */
+async function runHostScript(dir: string, endpoint: string): Promise<string> {
+    const child = spawn(process.execPath, ['-e', buildClaudeRefreshScript(dir, dir, endpoint)], {
+        env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let stdout = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    await new Promise(resolve => child.on('close', resolve));
+    return stdout;
+}
+
+test('the host refresh program persists rotation, honours cooldowns and prints no credentials', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    let reply: [number, object] = [429, {}];
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+        requests += 1;
+        res.writeHead(reply[0]).end(JSON.stringify(reply[1]));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    const poll = async () => {
+        const stdout = await runHostScript(dir, endpoint);
+        assert.doesNotMatch(stdout, /secret-|refresh-1/);
+        return settleClaudeHostRefresh(dir, stdout);
+    };
+
+    assert.equal(await poll(), 'failed');
+    assert.equal(await poll(), 'cooldown');
+    assert.equal(requests, 1);
+
+    // Rotation without an expiry is kept, withheld and backed off as well.
+    resetClaudeOAuthRefreshState();
+    reply = [200, { access_token: 'secret-access', refresh_token: 'secret-2' }];
+    assert.equal(await poll(), 'failed');
+    assert.equal(readOauth(file).refreshToken, 'secret-2');
+    assert.equal(await poll(), 'cooldown');
+    assert.equal(requests, 2);
+
+    resetClaudeOAuthRefreshState();
+    reply = [200, { access_token: 'secret-access', refresh_token: 'secret-3', expires_in: 28800 }];
+    assert.equal(await poll(), 'refreshed');
+    assert.equal(readOauth(file).refreshToken, 'secret-3');
+    assert.equal(await poll(), 'fresh');
+    assert.equal(requests, 3);
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a host refresh without a result blocks further token requests but not fresh credentials', async () => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    assert.equal(settleClaudeHostRefresh(dir, ''), 'failed');
+    // Cooldown applies whatever version the file has, so no request is made.
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'cooldown');
+    writeExpired(dir, Date.now() + 3_600_000);
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'fresh');
 });
