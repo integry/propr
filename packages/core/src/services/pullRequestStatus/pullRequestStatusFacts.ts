@@ -5,6 +5,7 @@ import { summarizeCheckSignals } from '../../webhook/checkRunHelpers.js';
 import { isNonBlockingCheck } from '../../webhook/nonBlockingChecks.js';
 import { EPIC_BRANCH_PATTERN } from '../epicPRService.js';
 import { latestReviewRound, loadPullRequestScoreHistory } from '../reviewScoreStore.js';
+import { collapseSupersededWorkflowRuns } from './pullRequestStatusCheckDedup.js';
 import { headChecksWaitMs } from './pullRequestStatusCheckWait.js';
 import { failedStatusCheckRuns, loadCiRunnerProblemFact, loadCiSuspensionFact, type FailedStatusCheckRun, type ListedCheckRunDetails } from './pullRequestStatusCiNotes.js';
 import { loadEpicStatusFacts } from './pullRequestStatusEpicFacts.js';
@@ -436,8 +437,17 @@ async function readPullRequestStatusChecks(
     const listedRuns = runs.status === 'fulfilled' ? runs.value.runs : [];
     const patternList = patterns.status === 'fulfilled' ? patterns.value : [];
     const legacy = classifyLegacyStatuses(statuses.status === 'fulfilled' ? statuses.value : null, patternList);
-    // Cancelled runs are no verdict (cancelledCheckRuns); the shared summary reads the rest.
-    const { checkRuns, cancelledNames } = await cancelledCheckRuns(listedRuns, patternList, suites => loadSuiteWorkflows(sources.github, { owner, repo, headSha: ref }, suites));
+    // Share resolved suite -> workflow_id lookups between cancelled replacement and same-workflow deduplication.
+    let cachedWorkflows: Map<number, number> | null = null;
+    const workflowsOf = async (suites: ReadonlySet<number>): Promise<Map<number, number>> => {
+        if (cachedWorkflows && [...suites].every(suite => cachedWorkflows!.has(suite))) return cachedWorkflows;
+        const resolved = await loadSuiteWorkflows(sources.github, { owner, repo, headSha: ref }, suites);
+        cachedWorkflows = cachedWorkflows ? new Map([...cachedWorkflows, ...resolved]) : resolved;
+        return cachedWorkflows;
+    };
+    // Cancelled runs are no verdict (cancelledCheckRuns); collapse older same-workflow runs before summarizing.
+    const { checkRuns: nonCancelledRuns, cancelledNames } = await cancelledCheckRuns(listedRuns, patternList, workflowsOf);
+    const checkRuns = await collapseSupersededWorkflowRuns(nonCancelledRuns, workflowsOf);
     // Legacy contexts are classified above; the shared summary reads the check runs.
     const summary = summarizeCheckSignals(checkRuns, { state: 'success', totalCount: 0, statuses: [] }, patternList);
     const runFailed = summary.blockingFailed ?? [];
