@@ -229,21 +229,31 @@ describe('one CI-failure comment per head commit', () => {
     });
 });
 
-test('editing ProPR\'s CI-failure comment starts no new follow-up', { timeout: 10_000 }, async () => {
+test('ProPR edits of CI, status and handoff comments leave jobs untouched', { timeout: 10_000 }, async () => {
     const processCommentEvent = mock.fn(async () => undefined);
     const redisClient = { set: mock.fn(), del: mock.fn() };
-    const editedPayload = (login: string) => ({
+    const editedPayload = (login: string, body: string) => ({
         action: 'edited',
         repository: { owner: { login: 'integry' }, name: 'propr' },
         issue: { number: 3434, pull_request: {} },
-        comment: { id: 1000, body: `CI failed: **Lint**, **Typecheck**\n\n${buildCiFailureHeadMarker(HEAD)}\n${buildCiFailureFollowupMarker('a'.repeat(64))}`, user: { login } },
+        comment: { id: 1000, body, user: { login } },
     });
 
-    await handleCommentEdited(editedPayload('propr-dev[bot]') as never, 'issue_comment', 'edit-test', {
-        redisClient: redisClient as never,
-        PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
-        processCommentEvent: processCommentEvent as never,
-    });
+    const bodies = [
+        `CI failed: **Lint**\n\n${buildCiFailureHeadMarker(HEAD)}\n${buildCiFailureFollowupMarker('a'.repeat(64))}`,
+        'Status block updated',
+        'Handoff updated',
+    ];
+    for (const body of bodies) {
+        const payload = editedPayload('ProPR-Dev[bot]', body);
+        const config = {
+            redisClient: redisClient as never,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
+            processCommentEvent: processCommentEvent as never,
+        };
+        await handleCommentEdited(payload as never, 'issue_comment', 'edit-test', config);
+        await handleCommentEdited({ ...payload, pull_request: { number: 3434 } } as never, 'pull_request_review_comment', 'edit-test', config);
+    }
 
     assert.strictEqual(processCommentEvent.mock.callCount(), 0);
     assert.strictEqual(redisClient.set.mock.callCount(), 0);

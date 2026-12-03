@@ -7,7 +7,7 @@ import { AGENT_MODELS } from '@propr/shared';
 const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
-  antigravity: AGENT_MODELS.antigravity.map(model => model.id).filter(id => id.includes('flash')),
+  antigravity: ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-4-argon', 'antigravity-gemini-4-neon', 'antigravity-gemini-4-carbon', ...AGENT_MODELS.antigravity.map(model => model.id).filter(id => id.includes('flash'))],
   opencode: ['opencode-deepseek-v4.1-flash-free', 'opencode-nemotron-3.5-lightning-free', 'opencode-big-pickle', ...AGENT_MODELS.opencode.map(model => model.id)],
   vibe: ['mistral-medium-3.5'],
 };
@@ -63,9 +63,12 @@ const REMOTE_READINESS_TTL_MS = 30_000;
 
 function healthErrorCode(error: unknown): NonNullable<AgentHealthResult['errorCode']> {
   const details = error as { code?: unknown; status?: unknown; statusCode?: unknown; message?: unknown } | undefined;
-  const text = [details?.code, details?.status, details?.statusCode, details?.message, error].join(' ');
+  const rawText = [details?.code, details?.status, details?.statusCode, details?.message, error].join(' ');
+  // Strip benign container startup diagnostics that contain the word "authentication".
+  const text = rawText.replace(/antigravity authentication-related configuration found/gi, '');
   // Quota failures can also suggest signing in; rate limits take precedence.
   if (/\b429\b|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|quota|usage limit/i.test(text)) return 'rate_limit';
+  if (/invalid model selection|is not recognized as a known model/i.test(text)) return 'unknown';
   if (/\b401\b|unauthenticated|unauthorized|authentication|not logged in|log[ -]?in|sign[ -]?in|session.{0,30}expired|expired.{0,30}(?:session|token|credentials)/i.test(text)) return 'auth_required';
   return 'unknown';
 }

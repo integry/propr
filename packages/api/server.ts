@@ -92,6 +92,10 @@ import {
   processWebhookEvent,
   initializeWebhookHandler,
   enablePullRequestStatusSync,
+  enableConfigReadCache,
+  invalidateConfigReadCache,
+  setGitHubRateBudgetStorage,
+  WRITE_GITHUB_RATE_WINDOW,
   buildRedisRuntimeConfig,
   db,
   reloadConfigs,
@@ -761,7 +765,12 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     if (demoMode) console.log('Demo mode enabled: API uses a synthetic user, rejects mutating requests, and skips execution processors');
     await assertInstanceAdministratorConfigured();
     await initRedis();
+    enableConfigReadCache();
     if (!demoMode) {
+      setGitHubRateBudgetStorage(
+        key => redisClient.get(key),
+        (key, value) => redisClient.eval(WRITE_GITHUB_RATE_WINDOW, { keys: [key], arguments: [value] }),
+      );
       await initializeNotificationBackground();
       // Every API process drops its MCP cache on a published config event, so an
       // admin toggle applies across processes rather than waiting out the TTL.
@@ -769,6 +778,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       // the resolved state synchronously and cannot trigger a resolve themselves,
       // so dropping the cache alone would leave them on the pre-change values.
       configReloadSubscription = await startConfigReloadSubscription(redisClient, async () => {
+        invalidateConfigReadCache();
         invalidateMcpConfigCache();
         await resolveMcpConfig(db).catch(error => { console.error('Failed to resolve MCP configuration:', error); });
         // A Settings toggle can turn MCP through Connect on or off.

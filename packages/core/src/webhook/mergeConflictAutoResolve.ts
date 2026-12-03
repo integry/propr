@@ -1,4 +1,5 @@
 import logger, { generateCorrelationId } from '../utils/logger.js';
+import { GitHubRateLimitError, withGitHubCaller } from '../auth/githubRateLimit.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { loadValidTriggerLabels } from '../config/configManager.js';
 import {
@@ -11,6 +12,8 @@ import {
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { getMergeConflictAttemptsKey, getMergeConflictIdempotencyKey } from '../utils/constants.js';
 import type { MergeConflictJobData } from '../queue/taskQueue.types.js';
+
+export { CONFLICT_PUSH_DEBOUNCE_MS, debounceConflictPush } from './mergeConflictPushDebounce.js';
 
 /**
  * Automatic merge-conflict detection.
@@ -51,7 +54,7 @@ export interface ConflictDetectionResult {
 
 export type Mergeability = 'conflicted' | 'clean' | 'unknown';
 
-/** Minimal PR shape read from `GET /pulls/{n}` and `GET /pulls`. */
+/** PR fields needed to identify and enqueue a conflict resolution. */
 export interface ConflictPullRequest {
     number: number;
     state: string;
@@ -338,63 +341,40 @@ export async function maybeQueueConflictResolution(options: MaybeQueueConflictRe
     return { outcome: 'queued', prNumber, repository, jobId };
 }
 
-function fanoutCursorKey(owner: string, repoName: string, baseBranch?: string): string {
-    return `merge-conflict-fanout-cursor:${owner}/${repoName}:${baseBranch ?? '*'}`.toLowerCase();
+interface FanoutPage {
+    repository: {
+        pullRequests: {
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+            nodes: Array<{
+                number: number;
+                isDraft: boolean;
+                mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN';
+                labels: { nodes: Array<{ name: string }> };
+                headRefName: string;
+                headRefOid: string;
+                headRepository: { id: string } | null;
+                baseRefName: string;
+                baseRefOid: string;
+            }>;
+        };
+    } | null;
 }
 
-/**
- * Lists one bounded page of open PRs. Successive fan-outs for the same
- * repository and base advance a stored page cursor and wrap to the first page
- * after the last, so every open PR is eventually evaluated even when there are
- * more than one page of them. Oldest-first ordering keeps pages stable as new
- * PRs are opened.
- */
-async function listFanoutPage(
-    octokit: Octokit,
-    options: { owner: string; repoName: string; baseBranch?: string; redisClient: MergeConflictRedis },
-    log: ReturnType<typeof logger.withCorrelation>
-): Promise<Array<{ number: number }>> {
-    const { owner, repoName, baseBranch, redisClient } = options;
-    const cursorKey = fanoutCursorKey(owner, repoName, baseBranch);
-    let page = 1;
-    try {
-        const stored = Number.parseInt(await redisClient.get(cursorKey) ?? '', 10);
-        if (Number.isInteger(stored) && stored > 1) page = stored;
-    } catch (error) {
-        log.warn({ repository: `${owner}/${repoName}`, baseBranch, error: (error as Error).message }, 'Merge conflict auto-resolve: failed to read fan-out cursor; starting from the first page');
+const FANOUT_QUERY = `query ConflictSweep($owner: String!, $repo: String!, $base: String, $first: Int!, $after: String) {
+    repository(owner: $owner, name: $repo) {
+        pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+                number isDraft mergeable
+                labels(first: 100) { nodes { name } }
+                headRefName headRefOid headRepository { id }
+                baseRefName baseRefOid
+            }
+        }
     }
+}`;
 
-    const listPage = async (pageNumber: number) => {
-        const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls', {
-            owner, repo: repoName, state: 'open', sort: 'created', direction: 'asc',
-            per_page: MAX_PULL_REQUESTS_PER_FANOUT, page: pageNumber,
-            ...(baseBranch ? { base: baseBranch } : {}),
-        });
-        return (data as Array<{ number: number }>).slice(0, MAX_PULL_REQUESTS_PER_FANOUT);
-    };
-
-    let prs = await listPage(page);
-    if (prs.length === 0 && page > 1) {
-        // The cursor ran past the end (PRs closed since); wrap within this fan-out.
-        page = 1;
-        prs = await listPage(page);
-    }
-    const nextPage = prs.length < MAX_PULL_REQUESTS_PER_FANOUT ? 1 : page + 1;
-    try {
-        await redisClient.set(cursorKey, String(nextPage), 'EX', FANOUT_CURSOR_TTL_SECONDS);
-    } catch (error) {
-        log.warn({ repository: `${owner}/${repoName}`, baseBranch, error: (error as Error).message }, 'Merge conflict auto-resolve: failed to advance fan-out cursor');
-    }
-    return prs;
-}
-
-/**
- * Evaluates one bounded page of open PRs targeting `baseBranch` (or every open
- * PR when omitted); repeated calls rotate through all pages. Every PR is read
- * once first so GitHub starts computing mergeability for all of them before any
- * one is polled.
- */
-export async function evaluateOpenPullRequests(options: {
+interface FanoutOptions {
     owner: string;
     repoName: string;
     baseBranch?: string;
@@ -403,36 +383,53 @@ export async function evaluateOpenPullRequests(options: {
     correlationId: string;
     setting?: EffectiveAutoResolveMergeConflicts;
     deps?: MergeConflictDetectionDeps;
-}): Promise<ConflictDetectionResult[]> {
+}
+
+async function listFanoutPage(octokit: Octokit, options: FanoutOptions, log: ReturnType<typeof logger.withCorrelation>): Promise<ConflictPullRequest[]> {
+    const { owner, repoName, baseBranch, redisClient } = options;
+    const cursorKey = `merge-conflict-graphql-cursor:${owner.toLowerCase()}/${repoName.toLowerCase()}:${baseBranch ?? '*'}`;
+    const after = (await redisClient.get(cursorKey).catch(error => {
+        log.warn({ owner, repoName, baseBranch, error: (error as Error).message }, 'Could not read the merge conflict sweep cursor');
+        return null;
+    })) || null;
+    const result = await octokit.graphql<FanoutPage>(FANOUT_QUERY, {
+        owner, repo: repoName, base: baseBranch ?? null, first: MAX_PULL_REQUESTS_PER_FANOUT, after,
+    });
+    const page = result.repository?.pullRequests;
+    const next = page?.pageInfo.hasNextPage ? page.pageInfo.endCursor : '';
+    await redisClient.set(cursorKey, next ?? '', 'EX', FANOUT_CURSOR_TTL_SECONDS).catch(error => {
+        log.warn({ owner, repoName, baseBranch, error: (error as Error).message }, 'Could not save the merge conflict sweep cursor');
+    });
+    return (page?.nodes ?? []).filter(pr => pr && !pr.isDraft && pr.headRepository).map(pr => ({
+        number: pr.number,
+        state: 'open',
+        labels: pr.labels.nodes,
+        mergeable: pr.mergeable === 'UNKNOWN' ? null : pr.mergeable === 'MERGEABLE',
+        head: { ref: pr.headRefName, sha: pr.headRefOid, repo: {} },
+        base: { ref: pr.baseRefName, sha: pr.baseRefOid },
+    }));
+}
+
+/** Evaluate one bounded page. Unknown mergeability is revisited by a later sweep. */
+export async function evaluateOpenPullRequests(options: FanoutOptions): Promise<ConflictDetectionResult[]> {
     const { owner, repoName, baseBranch, trigger, redisClient, correlationId, deps } = options;
     const repository = `${owner}/${repoName}`;
     const log = logger.withCorrelation(correlationId);
-
     const setting = options.setting ?? await loadEffectiveAutoResolveMergeConflicts(repository);
     if (!setting.enabled) {
-        log.info({ repository, baseBranch, trigger, reason: 'auto_resolve_disabled', source: setting.source }, 'Merge conflict auto-resolve skipped: auto_resolve_disabled');
+        log.debug({ repository, baseBranch, trigger, reason: 'auto_resolve_disabled', source: setting.source }, 'Merge conflict auto-resolve skipped: auto_resolve_disabled');
         return [];
     }
 
     const octokit = await getAuthenticatedOctokit();
-    const candidates = await listFanoutPage(octokit, { owner, repoName, baseBranch, redisClient }, log);
+    const candidates = await withGitHubCaller('merge_conflict_sweep', () => listFanoutPage(octokit, options, log), true);
     log.info({ repository, baseBranch, trigger, prCount: candidates.length }, 'Merge conflict auto-resolve: evaluating open pull requests');
-
-    const primed = new Map<number, ConflictPullRequest>();
-    for (const candidate of candidates) {
-        try {
-            primed.set(candidate.number, await fetchPullRequest(octokit, owner, repoName, candidate.number));
-        } catch (error) {
-            log.warn({ repository, pullNumber: candidate.number, trigger, error: (error as Error).message }, 'Merge conflict auto-resolve: failed to prime mergeability');
-        }
-    }
-
     const results: ConflictDetectionResult[] = [];
     for (const candidate of candidates) {
         try {
             results.push(await maybeQueueConflictResolution({
                 owner, repoName, prNumber: candidate.number, trigger, redisClient, correlationId,
-                setting, octokit, deps, pullRequest: primed.get(candidate.number),
+                setting, octokit, deps: { ...deps, pollDelaysMs: [] }, pullRequest: candidate,
             }));
         } catch (error) {
             log.error({ repository, pullNumber: candidate.number, trigger, error: (error as Error).message }, 'Merge conflict auto-resolve: error evaluating pull request');
@@ -472,6 +469,7 @@ export async function sweepConflictedPullRequests(options: {
                 owner, repoName, trigger: 'sweep', redisClient: options.redisClient, correlationId, setting, deps: options.deps,
             }));
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) break;
             log.error({ repository, trigger: 'sweep', error: (error as Error).message }, 'Merge conflict sweep failed for repository');
         }
     }

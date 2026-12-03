@@ -14,8 +14,9 @@ RUN zypper --non-interactive install --no-recommends \
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 WORKDIR /acceptance
 COPY package.json package-lock.json tsconfig.json ./
-# npm ci installs braces from this reviewed lockfile-pinned tarball.
+# npm ci installs these reviewed lockfile-pinned tarballs.
 COPY vendor/braces-3.0.4-depthguard.1.tgz vendor/braces-3.0.4-depthguard.1.tgz
+COPY vendor/tar-8.0.5+propr.1.tgz vendor/tar-8.0.5+propr.1.tgz
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY packages/api/package.json packages/api/package.json
 COPY packages/cli/package.json packages/cli/package.json

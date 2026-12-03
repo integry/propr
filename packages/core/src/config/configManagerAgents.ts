@@ -6,7 +6,7 @@ import {
     type ReasoningLevel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
-import { getConfig, saveConfig } from './configStore.js';
+import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -61,8 +61,8 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
  * Loads agent configurations from the database.
  * Returns an empty array if no agents are configured.
  */
-export async function loadAgents(): Promise<AgentConfig[]> {
-    const agents = await getConfig<AgentConfig[]>('agents', []);
+export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
+    const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
     return agents;
 }
@@ -97,7 +97,7 @@ export async function saveAgents(agents: AgentConfig[]): Promise<boolean> {
 
 export async function migrateAgentConfigs(): Promise<boolean> {
     try {
-        const agents = await getConfig<AgentConfig[]>('agents', []);
+        const agents = await getConfigStrict<AgentConfig[]>('agents', []);
         let migrated = false;
 
         for (const agent of agents) {
@@ -167,10 +167,10 @@ export function normalizeAgentTankSettings(raw: unknown): AgentTankSettings {
 /**
  * Loads Agent Tank settings from the database.
  */
-export async function loadAgentTankSettings(): Promise<AgentTankSettings> {
+export async function loadAgentTankSettings(options?: ConfigReadOptions): Promise<AgentTankSettings> {
     // Read as `unknown`: the persisted value may be the legacy shape, and the
     // normalizer is what guarantees callers only ever see the current one.
-    const raw = await getConfig<unknown>('agent_tank', {});
+    const raw = await getConfig<unknown>('agent_tank', {}, options);
     const settings = normalizeAgentTankSettings(raw);
     logger.info({ agentTank: { mode: settings.mode } }, 'Successfully loaded Agent Tank settings');
     return settings;

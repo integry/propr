@@ -1,4 +1,5 @@
-import { PR_STATUS_BLOCK_MAX_LENGTH } from '@propr/shared';
+import { PR_BODY_MAX_LENGTH, PR_STATUS_BLOCK_MAX_LENGTH } from '@propr/shared';
+import logger from '../../utils/logger.js';
 import type {
     EpicStatusFocus, PullRequestActivity, PullRequestAttentionReason, PullRequestCiRunnerProblem, PullRequestStatus, PullRequestStatusDetail,
 } from './pullRequestStatus.js';
@@ -374,4 +375,19 @@ export function isStatusBlockOnlyEdit(payload: EditedPullRequestPayload): boolea
     const to = payload.pull_request?.body ?? '';
     if (from === to) return true;
     return stripPullRequestStatusBlock(from) === stripPullRequestStatusBlock(to);
+}
+
+/**
+ * The body with the status block for `status`, within GitHub's body limit.
+ * Text outside the block is never shortened: when the full block does not fit,
+ * the compact one is used, and when neither fits the block is left out.
+ */
+export function bodyWithStatus(current: string, status: PullRequestStatus | null, now: Date, target: { repository: string; prNumber: number }): string {
+    if (!status) return applyPullRequestStatusBlock(current, null);
+    for (const block of [renderPullRequestStatusBlock(status, now), renderCompactPullRequestStatusBlock(status, now)]) {
+        const next = applyPullRequestStatusBlock(current, block);
+        if (next.length <= PR_BODY_MAX_LENGTH) return next;
+    }
+    logger.warn(target, 'The pull request body leaves no room for the status block; it is left out until the body is shorter');
+    return applyPullRequestStatusBlock(current, null);
 }

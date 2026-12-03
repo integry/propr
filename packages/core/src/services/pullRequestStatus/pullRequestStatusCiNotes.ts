@@ -2,11 +2,13 @@
  * Facts for what CI cannot say for itself: a follow-up's suspension of the
  * head's validation, and failed checks of the head that look like a runner or
  * network problem, for which ProPR starts no code follow-up. Both are notes,
- * not verdicts: an unreadable record or check leaves the note out rather than
- * failing the status read.
+ * not verdicts: unreadable records or checks leave the note out. GitHub
+ * rate-limit deferrals go back to the status scheduler.
  */
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
+import { throwIfStatusReadsDeferred } from './pullRequestStatusRateBudget.js';
 import { classifyFailedCheckRun, loadCheckRunAnnotationPage, type InfrastructureGitHub } from '../../webhook/ciFailureInfrastructureCheck.js';
 import type { PullRequestCiRunnerProblem, PullRequestCiSuspension } from './pullRequestStatus.js';
 
@@ -100,7 +102,9 @@ async function mapBounded<T, R>(items: readonly T[], limit: number, classify: (i
             results[index] = await classify(items[index]);
         }
     };
-    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    const workers = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+    throwIfStatusReadsDeferred(...workers);
+    for (const result of workers) if (result.status === 'rejected') throw result.reason;
     return results;
 }
 
@@ -110,6 +114,7 @@ async function isRunnerProblem(github: InfrastructureGitHub, owner: string, repo
     try {
         annotations = await loadCheckRunAnnotationPage(github, { owner, repo, checkRunId: run.id, annotationsCount: run.output?.annotations_count });
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         logger.debug({ owner, repo, checkRunId: run.id, error: (error as Error).message }, 'Could not read check-run annotations for the runner-problem note');
         return false;
     }
@@ -124,7 +129,7 @@ async function isRunnerProblem(github: InfrastructureGitHub, owner: string, repo
  * The failed checks of the current head that look like a runner or network
  * problem (ciFailureInfrastructure), derived when the status is read: nothing
  * is stored, so the note goes away as soon as those checks no longer fail on
- * the head (a re-run passed, or a new push). Null when none. Never throws.
+ * the head (a re-run passed, or a new push). Null when none.
  */
 export async function loadCiRunnerProblemFact(
     github: InfrastructureGitHub, owner: string, repo: string, failedRuns: readonly FailedStatusCheckRun[],
@@ -137,6 +142,7 @@ export async function loadCiRunnerProblemFact(
         const jobs = candidates.filter((_, index) => verdicts[index]).map(run => run.name);
         return jobs.length > 0 ? { jobs } : null;
     } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
         logger.debug({ owner, repo, error: (error as Error).message }, 'Could not classify the failed checks of a pull request');
         return null;
     }

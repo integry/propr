@@ -4,7 +4,8 @@ import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
 
 // Mock Octokit used by all helper functions
 const mockOctokit = {
-    request: mock.fn()
+    request: mock.fn(),
+    graphql: mock.fn()
 };
 
 // Mock simple-git (transitive dependency)
@@ -128,7 +129,7 @@ await mock.module('../packages/core/src/queue/taskQueue.js', {
 
 // Import the module under test
 const { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } = await import('../packages/core/src/webhook/mergeConflictDetector.js');
-const { sweepConflictedPullRequests, getMergeConflictSweepIntervalMs, classifyMergeability, RESERVE_CONFLICT_ATTEMPT_SCRIPT, RELEASE_CONFLICT_ATTEMPT_SCRIPT } = await import('../packages/core/src/webhook/mergeConflictAutoResolve.js');
+const { sweepConflictedPullRequests, getMergeConflictSweepIntervalMs, classifyMergeability, CONFLICT_PUSH_DEBOUNCE_MS, RESERVE_CONFLICT_ATTEMPT_SCRIPT, RELEASE_CONFLICT_ATTEMPT_SCRIPT } = await import('../packages/core/src/webhook/mergeConflictAutoResolve.js');
 
 const sleeps: number[] = [];
 const deps = { sleep: async (ms: number) => { sleeps.push(ms); } };
@@ -218,18 +219,23 @@ function pullRequest(options: PullRequestState = {}) {
     };
 }
 
-/**
- * Routes Octokit requests: `GET /pulls` returns the list; `GET /pulls/{n}` returns
- * successive reads for that PR (the last one repeats).
- */
+/** Mock a GraphQL page or successive per-PR REST reads. */
 function routeGitHub(reads: Record<number, PullRequestState[]>, list: number[] = Object.keys(reads).map(Number)) {
     const counters = new Map<number, number>();
-    mockOctokit.request.mock.mockImplementation(async (route: string, params: { pull_number?: number; page?: number; per_page?: number }) => {
-        if (route === 'GET /repos/{owner}/{repo}/pulls') {
-            const perPage = params.per_page ?? 30;
-            const start = ((params.page ?? 1) - 1) * perPage;
-            return { data: list.slice(start, start + perPage).map(number => ({ number })) };
-        }
+    mockOctokit.graphql.mock.mockImplementation(async (_query: string, params: { after: string | null; first: number }) => {
+        const start = Number(params.after ?? 0);
+        const end = start + params.first;
+        const nodes = list.slice(start, end).map(number => {
+            const pr = pullRequest({ number, ...reads[number]?.[0] });
+            return {
+                number, isDraft: pr.draft, mergeable: pr.mergeable === null ? 'UNKNOWN' : pr.mergeable ? 'MERGEABLE' : 'CONFLICTING',
+                labels: { nodes: pr.labels }, headRefName: pr.head.ref, headRefOid: pr.head.sha,
+                headRepository: pr.head.repo, baseRefName: pr.base.ref, baseRefOid: pr.base.sha,
+            };
+        });
+        return { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: end < list.length, endCursor: String(end) } } } };
+    });
+    mockOctokit.request.mock.mockImplementation(async (route: string, params: { pull_number?: number }) => {
         if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
             const number = params.pull_number as number;
             const sequence = reads[number] ?? [{ state: 'closed' }];
@@ -253,6 +259,8 @@ function enableInstance(enabled: boolean) {
 
 function resetMocks() {
     mockOctokit.request.mock.resetCalls();
+    mockOctokit.graphql.mock.resetCalls();
+    mockOctokit.graphql.mock.mockImplementation(async () => { throw new Error('unexpected GraphQL call'); });
     mockOctokit.request.mock.mockImplementation(async () => { throw new Error('unexpected GitHub call'); });
     mockQueueAdd.mock.resetCalls();
     mockQueueAdd.mock.mockImplementation(async () => {});
@@ -488,7 +496,7 @@ describe('mergeConflictDetector - push events', () => {
         const results = await handlePushConflictDetection(createMockPushEvent(), createMockRedis(), 'cid', deps);
         assert.deepEqual(results, []);
         assert.equal(mockOctokit.request.mock.callCount(), 0);
-        assert.deepEqual(skipReasons(), ['auto_resolve_disabled']);
+        assert.deepEqual(mockLoggerInstance.debug.mock.calls.map(call => (call.arguments[0] as { reason?: string }).reason), ['auto_resolve_disabled']);
     });
 
     test('tags, deleted branches and push salvage rescue refs are ignored', async () => {
@@ -498,37 +506,45 @@ describe('mergeConflictDetector - push events', () => {
         assert.equal(mockOctokit.request.mock.callCount(), 0);
     });
 
-    test('a base advance queues a resolution even though GitHub first reports mergeable: null', async () => {
-        routeGitHub({ 42: [{ mergeable: null }, { mergeable: null }, { mergeable: false }] });
+    test('a base advance queues a conflict from one GraphQL request', async () => {
+        routeGitHub({ 42: [{}] });
         const results = await handlePushConflictDetection(createMockPushEvent(), createMockRedis(), 'cid', deps);
         assert.deepEqual(results.map(result => result.outcome), ['queued']);
         const [, data] = mockQueueAdd.mock.calls[0].arguments as [string, Record<string, unknown>];
         assert.equal(data.triggerSource, 'push');
-
-        const listCall = mockOctokit.request.mock.calls.find(call => call.arguments[0] === 'GET /repos/{owner}/{repo}/pulls');
-        assert.deepEqual(
-            { base: (listCall?.arguments[1] as Record<string, unknown>).base, per_page: (listCall?.arguments[1] as Record<string, unknown>).per_page, page: (listCall?.arguments[1] as Record<string, unknown>).page },
-            { base: 'main', per_page: 30, page: 1 }
-        );
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.deepEqual(mockOctokit.graphql.mock.calls[0].arguments[1], {
+            owner: 'test-owner', repo: 'test-repo', base: 'main', first: 30, after: null,
+        });
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
     });
 
-    test('push fan-out skips a PR that became a draft during mergeability polling', async () => {
-        routeGitHub({ 42: [{ mergeable: null }, { mergeable: false, draft: true }] });
-        const redis = createMockRedis();
-        const results = await handlePushConflictDetection(createMockPushEvent(), redis, 'cid', deps);
-        assert.deepEqual(results.map(result => result.reason ?? result.outcome), ['draft_pull_request']);
-        assert.equal(redis.eval.mock.callCount(), 0);
+    test('drafts and unmanaged PRs never cause detail reads, and unknown mergeability waits for a later sweep', async () => {
+        routeGitHub({ 1: [{ mergeable: null }], 2: [{ draft: true }], 3: [{ labels: [] }] });
+        const results = await handlePushConflictDetection(createMockPushEvent(), createMockRedis(), 'cid', deps);
+        assert.deepEqual(results.map(result => result.reason), ['mergeability_unknown', 'not_propr_pull_request']);
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
         assert.equal(mockQueueAdd.mock.callCount(), 0);
     });
 
-    test('every open PR is primed before any is polled, then each is evaluated', async () => {
-        routeGitHub({ 1: [{ mergeable: null }, { mergeable: false }], 2: [{ mergeable: true, mergeableState: 'clean' }], 3: [{ labels: [] }] });
-        const results = await handlePushConflictDetection(createMockPushEvent(), createMockRedis(), 'cid', deps);
-        assert.deepEqual(results.map(result => result.reason ?? result.outcome), ['queued', 'not_conflicted', 'not_propr_pull_request']);
-        const reads = mockOctokit.request.mock.calls
-            .filter(call => call.arguments[0] === 'GET /repos/{owner}/{repo}/pulls/{pull_number}')
-            .map(call => (call.arguments[1] as { pull_number: number }).pull_number);
-        assert.deepEqual(reads.slice(0, 3), [1, 2, 3], 'all PRs are read once before polling starts');
+    test('coalesces pushes per base branch and runs a trailing sweep', async context => {
+        context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+        routeGitHub({});
+        const redis = createMockRedis();
+        const push = (ref = 'refs/heads/main') => handlePushConflictDetection(createMockPushEvent({ ref }), redis, 'cid', deps);
+        await push();
+        await push();
+        await push();
+        await push('refs/heads/epic');
+        assert.equal(mockOctokit.graphql.mock.callCount(), 2);
+
+        context.mock.timers.tick(CONFLICT_PUSH_DEBOUNCE_MS - 1);
+        assert.equal(mockOctokit.graphql.mock.callCount(), 2);
+        context.mock.timers.tick(1);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(mockOctokit.graphql.mock.callCount(), 3);
+        assert.equal((mockOctokit.graphql.mock.calls[2].arguments[1] as { base: string }).base, 'main');
     });
 });
 
@@ -546,7 +562,8 @@ describe('mergeConflictDetector - sweep', () => {
         assert.deepEqual(results.map(result => [result.repository, result.outcome]), [['test-owner/on', 'queued']]);
         const [, data] = mockQueueAdd.mock.calls[0].arguments as [string, Record<string, unknown>];
         assert.equal(data.triggerSource, 'sweep');
-        assert.ok(mockOctokit.request.mock.calls.every(call => (call.arguments[1] as { repo: string }).repo === 'on'));
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.equal((mockOctokit.graphql.mock.calls[0].arguments[1] as { repo: string }).repo, 'on');
     });
 
     test('successive sweeps advance through pages so a PR beyond the first page is evaluated, then wrap', async () => {
@@ -557,9 +574,7 @@ describe('mergeConflictDetector - sweep', () => {
         routeGitHub(reads);
         const redis = createMockRedis();
         const sweep = () => sweepConflictedPullRequests({ repositories: ['test-owner/test-repo'], redisClient: redis, deps });
-        const listedPages = () => mockOctokit.request.mock.calls
-            .filter(call => call.arguments[0] === 'GET /repos/{owner}/{repo}/pulls')
-            .map(call => (call.arguments[1] as { page: number }).page);
+        const cursors = () => mockOctokit.graphql.mock.calls.map(call => (call.arguments[1] as { after: string | null }).after);
 
         const first = await sweep();
         assert.equal(first.length, 30);
@@ -570,17 +585,18 @@ describe('mergeConflictDetector - sweep', () => {
 
         const third = await sweep();
         assert.equal(third[0]?.prNumber, 1, 'the cursor wraps to the first page after the last');
-        assert.deepEqual(listedPages(), [1, 2, 1]);
+        assert.deepEqual(cursors(), [null, '30', null]);
     });
 
-    test('a cursor past the end (PRs closed since) wraps to the first page in the same sweep', async () => {
+    test('a cursor past the end wraps on the next sweep without a second request', async () => {
         storedConfig.set('repos_to_monitor', [{ id: '1', name: 'test-owner/test-repo', enabled: true }]);
         routeGitHub({ 42: [{}] });
         const redis = createMockRedis();
-        redis._store.set('merge-conflict-fanout-cursor:test-owner/test-repo:*', '3');
+        redis._store.set('merge-conflict-graphql-cursor:test-owner/test-repo:*', '30');
         const results = await sweepConflictedPullRequests({ repositories: ['test-owner/test-repo'], redisClient: redis, deps });
-        assert.deepEqual(results.map(result => [result.prNumber, result.outcome]), [[42, 'queued']]);
-        assert.equal(redis._store.get('merge-conflict-fanout-cursor:test-owner/test-repo:*'), '1');
+        assert.deepEqual(results, []);
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.equal(redis._store.get('merge-conflict-graphql-cursor:test-owner/test-repo:*'), '');
     });
 
     test('a failed repository config read stops the sweep instead of using the enabled instance default', async () => {

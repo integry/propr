@@ -2702,12 +2702,30 @@ describe('commit to PR lookup cache', () => {
         const cache = memoryCache();
 
         const burst = await Promise.all([1, 2, 3].map(() =>
-            findPRsForCommitCached('test-owner', 'test-repo', 'burst-sha', cache as never)));
-        const later = await findPRsForCommitCached('test-owner', 'test-repo', 'burst-sha', cache as never);
+            findPRsForCommitCached('test-owner', 'test-repo', 'burst-sha', { cache })));
+        const later = await findPRsForCommitCached('test-owner', 'test-repo', 'burst-sha', { cache });
 
         for (const prs of [...burst, later]) assert.deepStrictEqual(prs, [{ number: 77 }]);
         assert.strictEqual(lookups().length, 1);
         assert.deepStrictEqual(cache.set.mock.calls[0].arguments.slice(2), ['EX', COMMIT_PRS_CACHE_TTL_SECONDS]);
+    });
+
+    test('a status refresh can defer a throttled lookup it shares with a webhook handler', async () => {
+        resetMocks();
+        const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+        const deferral = new GitHubRateLimitError(Date.now() + 30_000);
+        mockOctokit.request.mock.mockImplementation(async () => { throw deferral; });
+        const cache = memoryCache();
+        const foreground = findPRsForCommitCached('test-owner', 'test-repo', 'deferred-sha', { cache });
+        const status = findPRsForCommitCached('test-owner', 'test-repo', 'deferred-sha', { cache, deferOnRateLimit: true });
+        await assert.rejects(status, error => error === deferral);
+        assert.deepEqual(await foreground, []);
+        assert.equal(lookups().length, 1);
+        assert.equal(cache.set.mock.callCount(), 0);
+
+        mockGreenAutoMergePR('deferred-sha');
+        assert.deepEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'deferred-sha', { cache, deferOnRateLimit: true }), [{ number: 77 }]);
+        assert.equal(lookups().length, 2);
     });
 
     test('commits and repositories are cached separately, and empty results are cached too', async () => {
@@ -2715,10 +2733,10 @@ describe('commit to PR lookup cache', () => {
         mockOctokit.request.mock.mockImplementation(async () => ({ data: [{ number: 9, state: 'closed' }] }));
         const cache = memoryCache();
 
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'main-sha', cache as never), []);
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'main-sha', cache as never), []);
-        await findPRsForCommitCached('test-owner', 'other-repo', 'main-sha', cache as never);
-        await findPRsForCommitCached('test-owner', 'test-repo', 'next-sha', cache as never);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'main-sha', { cache }), []);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'main-sha', { cache }), []);
+        await findPRsForCommitCached('test-owner', 'other-repo', 'main-sha', { cache });
+        await findPRsForCommitCached('test-owner', 'test-repo', 'next-sha', { cache });
         assert.strictEqual(lookups().length, 3);
         // A PR may be opened for the commit moments later: "none" expires sooner.
         assert.deepStrictEqual(cache.set.mock.calls[0].arguments.slice(2), ['EX', COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS]);
@@ -2732,7 +2750,7 @@ describe('commit to PR lookup cache', () => {
 
         for (let i = 0; i < 4; i++) {
             cache.store.clear(); // the previous entry expired
-            await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', cache as never);
+            await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', { cache });
         }
         assert.deepStrictEqual(cache.set.mock.calls.map(call => call.arguments[3]), [
             COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS,
@@ -2744,10 +2762,10 @@ describe('commit to PR lookup cache', () => {
         // A PR found for the commit resets the streak.
         cache.store.clear();
         mockGreenAutoMergePR('slow-push-sha');
-        await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', cache as never);
+        await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', { cache });
         cache.store.clear();
         mockOctokit.request.mock.mockImplementation(async () => ({ data: [] }));
-        await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', cache as never);
+        await findPRsForCommitCached('test-owner', 'test-repo', 'slow-push-sha', { cache });
         assert.strictEqual(cache.set.mock.calls.at(-1)!.arguments[3], COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS);
     });
 
@@ -2770,7 +2788,7 @@ describe('commit to PR lookup cache', () => {
         });
         const cache = memoryCache();
 
-        const prs = await findPRsForCommitCached('test-owner', 'test-repo', 'fork-head', cache as never);
+        const prs = await findPRsForCommitCached('test-owner', 'test-repo', 'fork-head', { cache });
 
         assert.deepStrictEqual(prs, [{ number: 102 }]);
         const listPages = mockOctokit.request.mock.calls
@@ -2791,7 +2809,7 @@ describe('commit to PR lookup cache', () => {
         });
         const cache = memoryCache();
 
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'missing', cache as never), []);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'missing', { cache }), []);
         const listCalls = mockOctokit.request.mock.calls.filter(call => call.arguments[0] === 'GET /repos/{owner}/{repo}/pulls');
         assert.strictEqual(listCalls.length, OPEN_PRS_HEAD_LOOKUP_MAX_PAGES);
     });
@@ -2800,11 +2818,11 @@ describe('commit to PR lookup cache', () => {
         resetMocks();
         const cache = memoryCache();
         mockOctokit.request.mock.mockImplementation(async () => { throw new Error('502'); });
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'flaky-sha', cache as never), []);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'flaky-sha', { cache }), []);
         assert.strictEqual(cache.store.size, 0);
 
         mockGreenAutoMergePR('flaky-sha');
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'flaky-sha', cache as never), [{ number: 77 }]);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'flaky-sha', { cache }), [{ number: 77 }]);
     });
 
     test('an unavailable cache falls back to the plain lookup', async () => {
@@ -2814,7 +2832,7 @@ describe('commit to PR lookup cache', () => {
             get: async () => { throw new Error('redis down'); },
             set: async () => { throw new Error('redis down'); },
         };
-        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'no-cache-sha', broken as never), [{ number: 77 }]);
+        assert.deepStrictEqual(await findPRsForCommitCached('test-owner', 'test-repo', 'no-cache-sha', { cache: broken }), [{ number: 77 }]);
     });
 });
 

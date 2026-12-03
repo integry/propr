@@ -6,8 +6,8 @@ import type { MergeConflictJobData } from '../queue/taskQueue.types.js';
 import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
 import { isRescueRef } from '../git/rescueRefs.js';
 import { isBranchUpdatePush, PUSH_BRANCH_REF_PREFIX } from './webhookEventGates.js';
-import { loadEffectiveAutoResolveMergeConflicts } from '../config/mergeConflictSettings.js';
 import {
+    debounceConflictPush,
     evaluateOpenPullRequests,
     isProprManagedPullRequest,
     maybeQueueConflictResolution,
@@ -146,14 +146,7 @@ export async function handlePushConflictDetection(
     if (!isBranchUpdatePush(payload)) return [];
     const branchName = payload.ref.slice(PUSH_BRANCH_REF_PREFIX.length);
 
-    // Evaluate the setting first so disabled repositories cost no GitHub calls.
-    const setting = await loadEffectiveAutoResolveMergeConflicts(repository);
-    if (!setting.enabled) {
-        log.info({ repository, branchName, trigger: 'push', reason: 'auto_resolve_disabled', source: setting.source }, 'Merge conflict auto-resolve skipped: auto_resolve_disabled');
-        return [];
-    }
-
-    return evaluateOpenPullRequests({
-        owner, repoName, baseBranch: branchName, trigger: 'push', redisClient, correlationId, setting, deps,
-    });
+    return debounceConflictPush(redisClient, repository, branchName, () => evaluateOpenPullRequests({
+        owner, repoName, baseBranch: branchName, trigger: 'push', redisClient, correlationId, deps,
+    }));
 }

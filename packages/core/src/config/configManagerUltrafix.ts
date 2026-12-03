@@ -23,7 +23,7 @@ export async function loadPrReviewModel(): Promise<string> {
             return model;
         }
     }
-    logger.info({ pr_review_model: model }, 'Successfully loaded PR review model');
+    logger.debug({ pr_review_model: model }, 'Successfully loaded PR review model');
     return model;
 }
 
@@ -53,7 +53,7 @@ export async function loadUltrafixRatingGoal(): Promise<number> {
         logger.warn({ stored_value: goal }, 'Invalid ultrafix_rating_goal in DB, using default');
         return DEFAULT_ULTRAFIX_RATING_GOAL;
     }
-    logger.info({ ultrafix_rating_goal: goal }, 'Successfully loaded ultrafix rating goal');
+    logger.debug({ ultrafix_rating_goal: goal }, 'Successfully loaded ultrafix rating goal');
     return goal;
 }
 
@@ -72,7 +72,7 @@ export async function loadUltrafixMaxCycles(): Promise<number> {
         logger.warn({ stored_value: cycles }, 'Invalid ultrafix_max_cycles in DB, using default');
         return DEFAULT_ULTRAFIX_MAX_CYCLES;
     }
-    logger.info({ ultrafix_max_cycles: cycles }, 'Successfully loaded ultrafix max cycles');
+    logger.debug({ ultrafix_max_cycles: cycles }, 'Successfully loaded ultrafix max cycles');
     return cycles;
 }
 
@@ -91,7 +91,7 @@ export async function loadUltrafixPauseSeconds(): Promise<number> {
         logger.warn({ stored_value: pause }, 'Invalid ultrafix_pause_seconds in DB, using default');
         return DEFAULT_ULTRAFIX_PAUSE_SECONDS;
     }
-    logger.info({ ultrafix_pause_seconds: pause }, 'Successfully loaded ultrafix pause seconds');
+    logger.debug({ ultrafix_pause_seconds: pause }, 'Successfully loaded ultrafix pause seconds');
     return pause;
 }
 

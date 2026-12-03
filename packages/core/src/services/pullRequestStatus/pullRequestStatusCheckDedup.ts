@@ -16,6 +16,7 @@
  * GitHub Actions `workflow_id` (newer workflow run superseding an older one).
  */
 
+import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import logger from '../../utils/logger.js';
 
 export interface DeduplicableCheckRun {
@@ -78,6 +79,7 @@ export async function collapseSupersededWorkflowRuns<T extends DeduplicableCheck
         try {
             workflows = await workflowsOf(wantedSuites);
         } catch (error) {
+            if (error instanceof GitHubRateLimitError) throw error;
             logger.warn(
                 { error: (error as Error).message },
                 'Could not read workflow runs for check deduplication; keeping duplicate-suite runs separate',

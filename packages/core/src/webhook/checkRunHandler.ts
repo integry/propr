@@ -10,7 +10,6 @@ import {
     getCiMergeReadiness,
     getPRAutoMergeInfo,
     hasActiveTasksForPR,
-    findPRsForCommit,
     findPRsForCommitCached,
     type MergePROptions,
     type MergePRResult,
@@ -499,7 +498,7 @@ export async function handleStatusEvent(
     if (!failure && payload.state !== STATUS_SUCCESS_STATE) return;
     if (!failure && !_ultrafixCheckRunHook) return;
 
-    const prs = await findPRsForCommit(owner, repoName, payload.sha);
+    const prs = await findPRsForCommitCached(owner, repoName, payload.sha);
     if (prs.length === 0) {
         log.debug({ owner, repoName, sha: payload.sha }, 'status event: no open PRs for commit');
         return;

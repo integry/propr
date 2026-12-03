@@ -8,7 +8,7 @@ import {
   validateExecutableSyntheticDefault,
   type SyntheticAgentConfig,
 } from '@propr/shared';
-import { ConfigRouteError, SETTINGS_CONFIG_LOCK_KEY, withConfigLock } from './configHelpers.js';
+import { ConfigRouteError, SETTINGS_CONFIG_LOCK_KEY, withConfigLock, loadPersistedSettingsRecord } from './configHelpers.js';
 import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 
 interface SyntheticAgentConfigRoutesDeps {
@@ -73,9 +73,9 @@ export function createSyntheticAgentConfigRoutes({
 
     const result = await withConfigLock(redisClient, SETTINGS_CONFIG_LOCK_KEY, async lock => {
       const [directAgents, previousSyntheticAgents, settings] = await Promise.all([
-        configStore.loadAgents(),
-        configStore.loadSyntheticAgents(),
-        configStore.loadSettings(),
+        configStore.loadAgents({ fresh: true }),
+        configStore.loadSyntheticAgents(configManager.db),
+        loadPersistedSettingsRecord(configStore),
       ]);
       assertConfigRevision(req.body.expectedRevision, previousSyntheticAgents);
       const validation = validateSyntheticAgentReferences(parsed.syntheticAgents, directAgents);

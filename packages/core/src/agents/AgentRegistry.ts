@@ -74,7 +74,14 @@ export class AgentRegistry {
      * work; first-use initialization and missing-image recovery use the
      * preparation path below so execution cannot remain permanently degraded.
      */
-    refresh(): Promise<void> { return this.requestRefresh(false); }
+    refresh({ afterConfigWrite = false }: { afterConfigWrite?: boolean } = {}): Promise<void> {
+        if (afterConfigWrite && this.pendingRefresh) {
+            // A refresh already in flight may have read the config before the commit.
+            const refreshCommittedConfig = () => this.requestRefresh(false);
+            return this.pendingRefresh.then(refreshCommittedConfig, refreshCommittedConfig);
+        }
+        return this.requestRefresh(false);
+    }
 
     /**
      * Prepares missing base and runtime-package images, then refreshes the
@@ -120,11 +127,11 @@ export class AgentRegistry {
             // Run migration to ensure all agents have version config
             await configManager.migrateAgentConfigs();
 
-            const configs = await configManager.loadAgents();
+            const configs = await configManager.loadAgents({ fresh: true });
 
             // Load the default_agent_alias from settings
             try {
-                const settings = await configManager.loadSettings();
+                const settings = await configManager.loadSettings({ fresh: true });
                 this.defaultAgentAlias = (settings as Record<string, unknown>).default_agent_alias as string || null;
             } catch {
                 this.defaultAgentAlias = null;

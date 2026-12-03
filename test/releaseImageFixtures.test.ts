@@ -70,7 +70,7 @@ const evidence = process.env.FAKE_INIT_MODEL_EVIDENCE;
 if (evidence === 'missing') delete init.init.model;
 else if (evidence === 'different-tier') {
   init.init.model = fixture.models.find(candidate => candidate.id !== modelId).id;
-} else if (evidence === 'alias') init.init.model = 'flash38';
+} else if (evidence === 'alias') init.init.model = 'hydrogen4';
 else if (evidence === 'display-name') init.init.model = modelFixture.displayName;
 if (process.env.FAKE_CONVERSATION_EVIDENCE === 'mixed') {
   const stepUpdate = events.find(event => event.event === 'step_update');
@@ -183,9 +183,9 @@ test('unauthenticated image smoke probes only public API routes', () => {
   assert.match(smokeScript, /\\"version\\":\\"\$\{EXPECTED_VERSION\}\\"/);
 });
 
-test('authenticated image integration verifies every Gemini 3.8 Flash tier without silent fallback', () => {
+test('authenticated image integration verifies every Gemini 4 Hydrogen tier without silent fallback', () => {
   for (const tier of ['High', 'Medium', 'Low']) {
-    assert.match(antigravityVerificationScript, new RegExp(`Gemini 3\\.8 Flash \\(${tier}\\)`));
+    assert.match(antigravityVerificationScript, new RegExp(`Gemini 4 Hydrogen \\(${tier}\\)`));
   }
   assert.match(antigravityVerificationScript, /^set -euo pipefail$/m);
   assert.match(antigravityVerificationScript, /run_agy models/);
@@ -205,7 +205,7 @@ test('authenticated image integration verifies every Gemini 3.8 Flash tier witho
   assert.match(antigravityVerificationScript, /EXPECTED_RESPONSE=\$'STREAM_OK\\n'/);
   assert.match(antigravityVerificationScript, /response !== process\.env\.EXPECTED_RESPONSE/);
   assert.match(antigravityVerificationScript, /reported_model.*model_id/s);
-  for (const id of ['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low']) {
+  for (const id of ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low']) {
     assert.match(antigravityVerificationScript, new RegExp(id));
   }
   assert.match(integrationScript, /\.\/scripts\/verify-antigravity-image\.sh/);
@@ -223,7 +223,7 @@ test('authenticated image verifier accepts the pinned version and canonical init
 
   assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
   assert.match(result.stdout, /Antigravity CLI version 1\.5\.15/);
-  for (const id of ['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low']) {
+  for (const id of ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low']) {
     assert.match(result.stdout, new RegExp(`${id} returned exact sentinel with SUCCESS and reported ${id}`));
   }
 });
@@ -232,7 +232,7 @@ test('authenticated image verifier rejects missing, alias, display-name, and oth
   for (const evidence of ['missing', 'different-tier', 'alias', 'display-name']) {
     const result = runAntigravityVerification(evidence);
     assert.notEqual(result.status, 0, `${evidence} evidence must not pass`);
-    assert.match(result.stderr, /expected init model "gemini-3\.8-flash-high", got/);
+    assert.match(result.stderr, /expected init model "gemini-4-hydrogen-high", got/);
   }
 });
 
@@ -305,6 +305,6 @@ test('authenticated image verifier requires each discovered ID and display name 
   assert.notEqual(result.status, 0);
   assert.match(
     result.stderr,
-    /Antigravity CLI did not advertise gemini-3\.8-flash-high as Gemini 3\.8 Flash \(High\)/,
+    /Antigravity CLI did not advertise gemini-4-hydrogen-high as Gemini 4 Hydrogen \(High\)/,
   );
 });

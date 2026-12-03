@@ -9,6 +9,7 @@ export interface ConnectAccountStatus {
   plan: 'community' | 'plus';
   hasPlusAccess: boolean;
   activeSeats: number;
+  activeInstances?: number;
   allowedSeats: number;
   seatsRemaining: number;
   billingCycleResetAt: string;
@@ -95,6 +96,7 @@ export function parseConnectAccountStatus(value: unknown): ConnectAccountStatus 
     plan: account.plan as 'community' | 'plus',
     hasPlusAccess: account.hasPlusAccess as boolean,
     activeSeats: account.activeSeats as number,
+    ...(isNonNegativeInteger(account.activeInstances) ? { activeInstances: account.activeInstances } : {}),
     allowedSeats: account.allowedSeats as number,
     seatsRemaining: account.seatsRemaining as number,
     billingCycleResetAt: account.billingCycleResetAt as string,

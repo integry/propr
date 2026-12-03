@@ -12,7 +12,7 @@ import { createManagedPreviewStorageClient } from '../services/previewStorage/ru
 import { loadGitHubAttachmentCapacity } from '../services/visualPreviewCapacityService.js';
 import logger from '../utils/logger.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
-import { getConfig, getConfigStrict, saveConfig } from './configStore.js';
+import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { loadInstanceAutoResolveMergeConflicts } from './mergeConflictSettings.js';
 import type { Knex } from 'knex';
 export {
@@ -137,7 +137,7 @@ export async function loadAutoFollowupScoreThreshold(): Promise<number> {
         logger.warn({ stored_value: threshold }, 'Invalid auto_followup_score_threshold in DB, using default');
         return DEFAULT_AUTO_FOLLOWUP_SCORE_THRESHOLD;
     }
-    logger.info({ auto_followup_score_threshold: threshold }, 'Successfully loaded auto-followup score threshold');
+    logger.debug({ auto_followup_score_threshold: threshold }, 'Successfully loaded auto-followup score threshold');
     return threshold;
 }
 
@@ -158,7 +158,7 @@ export async function saveAutoFollowupScoreThreshold(threshold: number): Promise
 
 export async function loadFollowupKeywords(): Promise<string[]> {
     const keywords = await getConfig<string[]>('followup_keywords', ['!propr']);
-    logger.info({ followup_keywords: keywords }, 'Successfully loaded followup keywords');
+    logger.debug({ followup_keywords: keywords }, 'Successfully loaded followup keywords');
     return keywords;
 }
 
@@ -170,7 +170,7 @@ export async function saveFollowupKeywords(keywords: string[]): Promise<boolean>
 
 export async function loadFollowupIgnoreKeywords(): Promise<string[]> {
     const keywords = await getConfig<string[]>('followup_ignore_keywords', []);
-    logger.info({ followup_ignore_keywords: keywords }, 'Successfully loaded followup ignore keywords');
+    logger.debug({ followup_ignore_keywords: keywords }, 'Successfully loaded followup ignore keywords');
     return keywords;
 }
 
@@ -183,7 +183,7 @@ export async function saveFollowupIgnoreKeywords(keywords: string[]): Promise<bo
 export async function loadMonitoredRepos(): Promise<string[]> {
     const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', []);
     const repos = rawRepos.filter(r => r.enabled).map(r => r.name);
-    logger.info({ repos_to_monitor: repos, total_configured: rawRepos.length }, 'Successfully loaded enabled monitored repositories');
+    logger.debug({ repos_to_monitor: repos, total_configured: rawRepos.length }, 'Successfully loaded enabled monitored repositories');
     return repos;
 }
 
@@ -196,9 +196,9 @@ export async function loadMonitoredReposStrict(): Promise<RepoToMonitor[]> {
  * Loads all monitored repos including disabled ones.
  * Returns the raw repo objects with enabled flags.
  */
-export async function loadMonitoredReposRaw(): Promise<RepoToMonitor[]> {
-    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', []);
-    logger.info({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
+export async function loadMonitoredReposRaw(options?: ConfigReadOptions): Promise<RepoToMonitor[]> {
+    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+    logger.debug({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
     return rawRepos;
 }
 
@@ -292,15 +292,15 @@ export function configuredGithubUserWhitelist(settings: Record<string, unknown>)
         : [];
 }
 
-export async function loadSettings(): Promise<ConfigSettings> {
-    const settings = await getConfig<ConfigSettings>('settings', {});
-    logger.info({ settings: redactSettingsForLog(settings) }, 'Successfully loaded settings');
+export async function loadSettings(options?: ConfigReadOptions): Promise<ConfigSettings> {
+    const settings = await getConfig<ConfigSettings>('settings', {}, options);
+    logger.debug({ settings: redactSettingsForLog(settings) }, 'Successfully loaded settings');
     return settings;
 }
 
 export async function saveSettings(settings: ConfigSettings): Promise<boolean> {
     // Merge with existing settings to avoid overwriting unrelated keys
-    const existing = await getConfig<ConfigSettings>('settings', {});
+    const existing = await getConfigStrict<ConfigSettings>('settings', {});
     const merged = { ...existing, ...settings };
 
     await saveConfig('settings', merged);
@@ -315,7 +315,7 @@ export function handleSettingsSaveSideEffects(): void {
 
 export async function loadPrLabel(): Promise<string> {
     const label = await getConfig<string>('pr_label', 'propr');
-    logger.info({ pr_label: label }, 'Successfully loaded PR label');
+    logger.debug({ pr_label: label }, 'Successfully loaded PR label');
     return label;
 }
 
@@ -327,7 +327,7 @@ export async function savePrLabel(prLabel: string): Promise<boolean> {
 
 export async function loadAiPrimaryTag(): Promise<string> {
     const tag = await getConfig<string>('ai_primary_tag', 'AI');
-    logger.info({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
+    logger.debug({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
     return tag;
 }
 
@@ -340,7 +340,7 @@ export async function saveAiPrimaryTag(aiPrimaryTag: string): Promise<boolean> {
 export async function loadPrimaryProcessingLabels(): Promise<string[]> {
     const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null);
     const labels = configuredLabels ?? [await loadAiPrimaryTag()];
-    logger.info({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
+    logger.debug({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
     return labels;
 }
 
@@ -498,7 +498,7 @@ export {
  */
 export async function loadAutoResolveMergeConflicts(): Promise<boolean> {
     const value = await loadInstanceAutoResolveMergeConflicts();
-    logger.info({ auto_resolve_merge_conflicts: value }, 'Successfully loaded auto-resolve merge conflicts setting');
+    logger.debug({ auto_resolve_merge_conflicts: value }, 'Successfully loaded auto-resolve merge conflicts setting');
     return value;
 }
 

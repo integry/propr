@@ -24,6 +24,8 @@ import {
   getIndexingQueue as loadIndexingQueue,
   loadAgents as loadAgentConfigs,
   loadSyntheticAgents as loadSyntheticAgentConfigs,
+  readGitHubRateBudgets,
+  type GitHubRateBudget,
   loadSummarizationRuntimeState
 } from '@propr/core';
 import type { Agent, AgentConfig, AgentRegistryOperationalStatus } from '@propr/core';
@@ -117,7 +119,9 @@ interface RuntimeStatusSnapshot {
   worker: 'running' | 'stopped' | 'unknown';
   workerCount?: number;
   routing?: RoutingState;
+  githubRateBudgets?: GitHubRateBudget[];
   idleShutdown?: Record<string, unknown>;
+  spritePool?: Awaited<ReturnType<typeof readSpritePoolStatus>>;
 }
 
 interface BoundedFreshValue<T> {
@@ -520,22 +524,28 @@ async function getIdleShutdownState(redisClient: RedisClientType): Promise<Recor
 }
 
 async function getRuntimeStatusSnapshot(redisClient: RedisClientType): Promise<RuntimeStatusSnapshot> {
-  const [pingResult, daemonResult, workerResult, routingResult, idleResult, poolResult] = await Promise.allSettled([
+  const [pingResult, daemonResult, workerResult, routingResult, budgetResult, idleResult, poolResult] = await Promise.allSettled([
     redisClient.ping(),
     redisClient.get('system:status:daemon'),
     redisClient.sCard('system:status:workers'),
     getRoutingState(redisClient),
+    readGitHubRateBudgets(key => redisClient.get(key)),
     getIdleShutdownState(redisClient),
     readSpritePoolStatus(redisClient),
   ]);
   const spritePool = poolResult.status === 'fulfilled' ? poolResult.value : undefined;
   const routing = routingResult.status === 'fulfilled' ? routingResult.value : undefined;
   const idleShutdown = idleResult.status === 'fulfilled' ? idleResult.value : undefined;
-  const routingField = { ...(spritePool && { spritePool }), ...(routing ? { routing } : {}), ...(idleShutdown ? { idleShutdown } : {}) };
+  const diagnostics = {
+    ...(routing ? { routing } : {}),
+    ...(budgetResult.status === 'fulfilled' && budgetResult.value.length ? { githubRateBudgets: budgetResult.value } : {}),
+    ...(idleShutdown ? { idleShutdown } : {}),
+    ...(spritePool ? { spritePool } : {}),
+  };
   if (pingResult.status === 'rejected'
     || daemonResult.status === 'rejected'
     || workerResult.status === 'rejected') {
-    return { redis: 'disconnected', daemon: 'unknown', worker: 'unknown', ...routingField };
+    return { redis: 'disconnected', daemon: 'unknown', worker: 'unknown', ...diagnostics };
   }
   const daemonHeartbeat = daemonResult.value;
   const activeWorkers = workerResult.value;
@@ -544,7 +554,7 @@ async function getRuntimeStatusSnapshot(redisClient: RedisClientType): Promise<R
     daemon: daemonHeartbeat && Date.now() - parseInt(daemonHeartbeat) < 120000 ? 'running' : 'stopped',
     worker: activeWorkers > 0 ? 'running' : 'stopped',
     workerCount: activeWorkers,
-    ...routingField,
+    ...diagnostics,
   };
 }
 
