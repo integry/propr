@@ -2,7 +2,7 @@ import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import { EXTENSION_LIMITS, EXTENSION_LIBRARY_VERSION, agentRuntimeSupportsExtensions, extensionItemSkipReason, unsupportedExtensionRuntimeMessage, extensionLibraryInputSchema, publicExtensionProfile, resolveExtensionSet } from '@propr/shared';
+import { EXTENSION_LIMITS, EXTENSION_LIBRARY_VERSION, agentRuntimeSupportsExtensions, extensionItemSkipReason, unsupportedExtensionRuntimeMessage, extensionLibraryInputSchema, isValidGitBranchName, publicExtensionProfile, resolveExtensionSet } from '@propr/shared';
 import type { AutomationExtensions, ExtensionLibraryInput, ExtensionLibraryItems, ExtensionLibraryRevision, ExtensionLibraryServer, ExtensionLibrarySkill, ExtensionResolutionContext, ExtensionSkillBundle, LegacyExtensionProfileRevision, ResolvedExtensionSet, TaskExtensionsPreview } from '@propr/shared';
 import { extensionEndpoint, resolveExtensionEndpoint } from './endpointPolicy.js';
 import { sealExtensionSecrets, unsealExtensionSecrets } from './privateSecrets.js';
@@ -125,6 +125,31 @@ export class ExtensionLibraryStore {
     const rows = await this.database('extension_skill_bundles').where({ instance_id: await this.instanceId() }).select('descriptor');
     await this.authorize(actor);
     return rows.map(row => JSON.parse(row.descriptor) as ExtensionSkillBundle);
+  }
+  async getSkillBundle(actor: string, bundleId: string): Promise<ExtensionSkillBundle | null> {
+    await this.authorize(actor);
+    const row = await this.database('extension_skill_bundles').where({ id: bundleId, instance_id: await this.instanceId() }).first('descriptor');
+    await this.authorize(actor);
+    return row ? JSON.parse(row.descriptor) as ExtensionSkillBundle : null;
+  }
+  /**
+   * Atomically swap a library skill entry to a newly imported immutable bundle
+   * (preserving enabled state, repository/agent scope, and autoApply). Returns
+   * null when the previous bundle is not currently referenced by the library.
+   */
+  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string): Promise<ExtensionLibraryRevision | null> {
+    await this.authorize(actor);
+    return this.database.transaction(async trx => {
+      await this.authorize(actor, trx);
+      const instanceId = await this.instanceId(trx);
+      const head = await this.head(trx);
+      const exists = head.snapshot.skills.some(s => s.bundleId === previousBundleId);
+      if (!exists) return null;
+      const nextRow = await trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: instanceId }).first('id');
+      if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
+      const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, bundleId: nextBundleId } : s));
+      return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map());
+    });
   }
   /** Automations whose `extensions` name any of the given items. */
   async automationsAdding(items: { servers: string[]; skills: string[] }, database: Knex = this.database): Promise<{ id: string; name: string; servers: string[]; skills: string[] }[]> {
@@ -299,9 +324,15 @@ export class ExtensionLibraryStore {
   async importSkill(actor: string, files: SkillFile[], source: ExtensionSkillBundle['source']): Promise<ExtensionSkillBundle> {
     await this.authorize(actor); const validated = validateSkillFiles(files);
     if (source.kind === 'github' && !/^[0-9a-f]{40}$/.test(source.commit)) throw new ExtensionError(400, 'Skill source must pin an exact Git commit');
+    if (source.kind === 'github' && source.trackingBranch !== undefined && !isValidGitBranchName(source.trackingBranch)) {
+      throw new ExtensionError(400, 'Invalid Git tracking branch name');
+    }
     // Project provenance explicitly; TypeScript structural types cannot exclude extra runtime fields.
     const publicSource: ExtensionSkillBundle['source'] = source.kind === 'github'
-      ? { kind: 'github', repository: source.repository, commit: source.commit, directory: source.directory }
+      ? {
+          kind: 'github', repository: source.repository, commit: source.commit, directory: source.directory,
+          ...(source.trackingBranch !== undefined ? { trackingBranch: source.trackingBranch } : {}),
+        }
       : { kind: 'archive', filename: source.filename };
     const descriptor: ExtensionSkillBundle = { id: randomUUID(), instanceId: await this.instanceId(), digest: validated.digest, name: validated.name, files: files.length, bytes: validated.bytes, source: publicSource, requirements: validated.requirements, createdAt: Date.now(), auditActor: actor };
     await this.authorize(actor);
