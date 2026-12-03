@@ -19,6 +19,7 @@ import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
+import { ensureFreshClaudeCredentials } from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 /**
@@ -362,6 +363,15 @@ async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
         }
 
         const image = await resolveAgentImage();
+
+        // Pre-refresh expired Claude OAuth tokens on the host before mounting
+        // read-only into the disposable container, so single-use refresh tokens
+        // are persisted instead of discarded on container exit.
+        for (const source of sources) {
+            if (source.entry.provider === 'claude') {
+                await ensureFreshClaudeCredentials(source.hostPath);
+            }
+        }
 
         // The daemon reports missing bind sources one run at a time and each
         // retry drops at least one, so this many attempts is always enough.
