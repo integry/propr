@@ -186,7 +186,7 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   const post = (path: string, body: unknown) => fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
 
   // Invalid trackingBranch values are rejected before touching GitHub.
-  for (const bad of ['', 'refs/heads/main', 'main..dev', 'bad branch', 'main.lock']) {
+  for (const bad of ['', 'refs/heads/main', 'main..dev', 'bad branch', 'main.lock', 'feature/.hidden', 'release.lock/stable', 'team/release.lock/stable']) {
     assert.equal((await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: bad })).status, 400);
   }
 

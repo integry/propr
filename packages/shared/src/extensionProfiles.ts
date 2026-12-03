@@ -40,7 +40,9 @@ export interface ExtensionCatalogEntry {
 /** Strict Git branch name validator for opt-in branch-tracked GitHub skills (no refs/ prefix, traversal, whitespace, or control chars). */
 export function isValidGitBranchName(branch: string): boolean {
   if (typeof branch !== 'string' || !branch.length || branch.length > 256) return false;
-  if (branch.startsWith('refs/') || branch.startsWith('/') || branch.endsWith('/') || branch.startsWith('.') || branch.endsWith('.') || branch.endsWith('.lock')) return false;
+  if (branch.startsWith('refs/') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.')) return false;
+  // Git applies these rules to every slash-separated ref component, not just the whole name.
+  if (branch.split('/').some(component => component.startsWith('.') || component.endsWith('.lock'))) return false;
   if (branch.includes('..') || branch.includes('//') || branch.includes('@{')) return false;
   return Array.from(branch).every(ch => {
     const code = ch.charCodeAt(0);

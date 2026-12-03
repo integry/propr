@@ -292,6 +292,16 @@ test('bounded immutable skill archives reject traversal, links, devices, duplica
   assert.notEqual(validateSkillFiles([{ ...files[0], content: Buffer.from(body.toString() + '\nChanged').toString('base64') }]).digest, before);
 });
 
+test('skill import rejects tracking branches with invalid path components', async t => {
+  const { store } = await fixture(t);
+  for (const trackingBranch of ['feature/.hidden', 'release.lock/stable']) {
+    await assert.rejects(
+      store.importSkill('1', skillFiles(), { kind: 'github', repository: 'team/repo', commit: 'a'.repeat(40), directory: 'skills/synthetic', trackingBranch }),
+      { status: 400, message: 'Invalid Git tracking branch name' },
+    );
+  }
+});
+
 test('selected skill appears only in its read-only run staging and all temporary state is cleaned', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'extension-launch-')); const oldData = process.env.DATA_DIR; const oldTransport = process.env.PROPR_EGRESS_SOCKET_DIR;
   extensionTestResources(t).defer(async () => { if (oldTransport === undefined) delete process.env.PROPR_EGRESS_SOCKET_DIR; else process.env.PROPR_EGRESS_SOCKET_DIR = oldTransport; if (oldData === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldData; await fs.rm(root, { recursive: true, force: true }); });
