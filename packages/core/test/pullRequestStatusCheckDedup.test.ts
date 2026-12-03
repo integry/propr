@@ -1,10 +1,15 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { collapseSupersededWorkflowRuns } from '../src/services/pullRequestStatus/pullRequestStatusCheckDedup.js';
 import type { PullRequestStatusGitHub } from '../src/services/pullRequestStatus/pullRequestStatusFacts.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
 const { loadPullRequestStatusChecks } = await import('../src/services/pullRequestStatus/pullRequestStatusFacts.js');
+const { collapseSupersededWorkflowRuns } = await import('../src/services/pullRequestStatus/pullRequestStatusCheckDedup.js');
+const { closeConnection } = await import('../src/db/connection.js');
+
+after(async () => {
+    await closeConnection();
+});
 
 test('collapses repeated skipped runs from the same workflow while keeping another workflow with the same job name', async () => {
     const checkRuns = [
@@ -80,7 +85,7 @@ test('skips workflow-run API reads when all check names are unique', async () =>
     assert.deepEqual(kept, runs);
 });
 
-test('keeps only the newest run when a check re-runs inside the same suite', async () => {
+test('keeps every same-name run inside one suite without a workflow lookup', async () => {
     let workflowLookups = 0;
     const runs = [
         { id: 10, name: 'tests', check_suite: { id: 500 } },
@@ -93,7 +98,49 @@ test('keeps only the newest run when a check re-runs inside the same suite', asy
     });
 
     assert.equal(workflowLookups, 0);
-    assert.deepEqual(kept.map(r => r.id), [20]);
+    assert.deepEqual(kept, runs);
+});
+
+test('reports the failure of an independent job sharing its name with a newer passing job of the suite', async () => {
+    const job = (id: number, conclusion: string, suite: number) =>
+        ({ id, name: 'test', status: 'completed', conclusion, check_suite: { id: suite } });
+    // The second case repeats the workflow: the retained suite keeps its failing job, and the older suite is dropped.
+    for (const checkRuns of [
+        [job(1, 'failure', 100), job(2, 'success', 100)],
+        [job(1, 'success', 90), job(2, 'success', 90), job(3, 'failure', 100), job(4, 'success', 100)],
+    ]) {
+        const github: PullRequestStatusGitHub = {
+            request: async (route: string) => {
+                if (route.endsWith('/check-runs')) return { data: { total_count: checkRuns.length, check_runs: checkRuns } };
+                if (route.endsWith('/status')) return { data: { state: 'success', total_count: 0, statuses: [] } };
+                return { data: { total_count: 2, workflow_runs: [{ check_suite_id: 100, workflow_id: 1 }, { check_suite_id: 90, workflow_id: 1 }] } };
+            },
+        };
+        const checks = await loadPullRequestStatusChecks({ github, loadNonBlockingChecks: async () => [] }, 'acme', 'widgets', 'abc123');
+        assert.equal(checks.failed, 1);
+        assert.deepEqual(checks.failedNames, ['test']);
+        assert.equal(checks.passed, 1);
+    }
+});
+
+test('replaces a same-name group only with a newer group that accounts for all of it', async () => {
+    const keptIds = async (older: number[], newer: number[]) => {
+        const runs = [
+            ...older.map(id => ({ id, name: 'test', check_suite: { id: 100 } })),
+            ...newer.map(id => ({ id, name: 'test', check_suite: { id: 200 } })),
+        ];
+        const kept = await collapseSupersededWorkflowRuns(runs, async () => new Map([[100, 1], [200, 1]]));
+        return kept.map(run => run.id);
+    };
+
+    assert.deepEqual(await keptIds([1, 2], [3, 4]), [3, 4]);
+    assert.deepEqual(await keptIds([1], [2, 3]), [2, 3]);
+    // One of the newer suite's jobs is not listed (yet).
+    assert.deepEqual(await keptIds([1, 2], [3]), [1, 2, 3]);
+    // One job of the older suite was re-run after the newer suite.
+    assert.deepEqual(await keptIds([1, 5], [3, 4]), [1, 5, 3, 4]);
+    // A single re-run job in the older suite is the newest execution.
+    assert.deepEqual(await keptIds([5], [3]), [5]);
 });
 
 test('keeps duplicate-name runs separate when workflow lookup fails', async () => {

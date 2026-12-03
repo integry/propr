@@ -11,9 +11,11 @@
  * next status sync see a changed count and edit the PR body again in an
  * infinite loop until the GitHub App installation rate limit is exhausted.
  *
- * Distinct workflows sharing a job name are never merged: two runs collapse
- * only when they share both check name and check suite (re-runs) or resolved
- * GitHub Actions `workflow_id` (newer workflow run superseding an older one).
+ * Distinct workflows sharing a job name are never merged: runs collapse only
+ * across check suites of the same resolved GitHub Actions `workflow_id` (a newer
+ * workflow run superseding an older one). Runs of one suite never collapse: two
+ * jobs of a workflow may declare the same name, and GitHub's listing (its
+ * default `filter=latest`) already leaves out the attempts a re-run replaced.
  */
 
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
@@ -41,8 +43,10 @@ export function checkRunStartedAfter(later: DeduplicableCheckRun, earlier: Dedup
 }
 
 /**
- * Keep only the newest run for each `(workflow_id, name)` (or `(suite_id, name)`
- * for same-suite re-runs), leaving runs without a shared suite/workflow untouched.
+ * For each check name, drop the runs of a suite that a newer suite of the same
+ * workflow replaced. A suite's same-name runs are kept or dropped as one group,
+ * because nothing pairs its individual jobs with those of another suite. Runs
+ * without a suite, and suites without a resolved workflow, are left untouched.
  */
 export async function collapseSupersededWorkflowRuns<T extends DeduplicableCheckRun>(
     runs: readonly T[],
@@ -59,10 +63,8 @@ export async function collapseSupersededWorkflowRuns<T extends DeduplicableCheck
     // Only resolve suite -> workflow ids when the same check name appears across
     // multiple distinct check suites, avoiding extra API calls in the common case.
     const wantedSuites = new Set<number>();
-    let hasDuplicates = false;
     for (const group of byName.values()) {
         if (group.length < 2) continue;
-        hasDuplicates = true;
         const suites = new Set<number>();
         for (const run of group) {
             const suite = suiteIdOf(run);
@@ -72,35 +74,44 @@ export async function collapseSupersededWorkflowRuns<T extends DeduplicableCheck
             for (const suite of suites) wantedSuites.add(suite);
         }
     }
-    if (!hasDuplicates) return [...runs];
+    if (wantedSuites.size === 0) return [...runs];
 
-    let workflows: Map<number, number> | null = null;
-    if (wantedSuites.size > 0) {
-        try {
-            workflows = await workflowsOf(wantedSuites);
-        } catch (error) {
-            if (error instanceof GitHubRateLimitError) throw error;
-            logger.warn(
-                { error: (error as Error).message },
-                'Could not read workflow runs for check deduplication; keeping duplicate-suite runs separate',
-            );
-        }
+    let workflows: Map<number, number>;
+    try {
+        workflows = await workflowsOf(wantedSuites);
+    } catch (error) {
+        if (error instanceof GitHubRateLimitError) throw error;
+        logger.warn(
+            { error: (error as Error).message },
+            'Could not read workflow runs for check deduplication; keeping duplicate-suite runs separate',
+        );
+        return [...runs];
     }
 
-    const sameLogicalCheck = (a: T, b: T): boolean => {
-        if (a.name !== b.name) return false;
-        const suiteA = suiteIdOf(a);
-        const suiteB = suiteIdOf(b);
-        if (suiteA === null || suiteB === null) return false;
-        if (suiteA === suiteB) return true;
-        const workflowA = workflows?.get(suiteA);
-        return workflowA !== undefined && workflowA === workflows?.get(suiteB);
-    };
+    // Replacement needs every newer run to follow every older one: a job re-run in an
+    // older suite interleaves the two, and either may hold the current verdict. A suite
+    // with fewer same-name runs (some not registered yet, or cancelled and left out of
+    // `runs`) cannot account for every job of the other.
+    const replaces = (newer: readonly T[], older: readonly T[]): boolean => newer.length >= older.length
+        && newer.every(later => older.every(earlier => checkRunStartedAfter(later, earlier)));
 
-    return runs.filter(run => {
-        if (!run.name || suiteIdOf(run) === null) return true;
-        const group = byName.get(run.name);
-        if (!group || group.length < 2) return true;
-        return !group.some(other => other !== run && sameLogicalCheck(other, run) && checkRunStartedAfter(other, run));
-    });
+    const superseded = new Set<T>();
+    for (const group of byName.values()) {
+        const bySuite = new Map<number, T[]>();
+        for (const run of group) {
+            const suite = suiteIdOf(run);
+            if (suite === null) continue;
+            const list = bySuite.get(suite);
+            if (list) list.push(run);
+            else bySuite.set(suite, [run]);
+        }
+        for (const [suite, older] of bySuite) {
+            const workflow = workflows.get(suite);
+            if (workflow === undefined) continue;
+            const replaced = [...bySuite].some(([otherSuite, newer]) =>
+                otherSuite !== suite && workflows.get(otherSuite) === workflow && replaces(newer, older));
+            if (replaced) for (const run of older) superseded.add(run);
+        }
+    }
+    return runs.filter(run => !superseded.has(run));
 }
