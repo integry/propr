@@ -48,7 +48,7 @@ export interface ExistingCiFailureComment {
 export interface CiFailureCommentScan {
     /** A ProPR comment already reports this exact check on this head. */
     duplicate: boolean;
-    /** The ProPR CI-failure comment for the same head commit, if any. */
+    /** The last ProPR CI-failure comment for the same head commit, if any; earlier ones may be full. */
     sameHead: ExistingCiFailureComment | null;
 }
 
@@ -69,7 +69,7 @@ export function scanCiFailureComments(
         const { id, body, user } = comment as { id?: unknown; body?: unknown; user?: { login?: unknown } | null };
         if (typeof body !== 'string' || typeof user?.login !== 'string' || !botUsernames.has(user.login)) continue;
         if (body.includes(keyMarker)) scan.duplicate = true;
-        if (!scan.sameHead && typeof id === 'number' && body.includes(headMarker)) scan.sameHead = { id, body };
+        if (typeof id === 'number' && body.includes(headMarker)) scan.sameHead = { id, body };
     }
     return scan;
 }

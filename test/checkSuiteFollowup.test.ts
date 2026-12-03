@@ -13,6 +13,7 @@ let listings: Array<Record<string, unknown>> = [];
 let comments: Array<{ id: number; body: string; user: { login: string } }> = [];
 let edits = 0;
 let postError: Error | null = null;
+let postErrorAfter = Infinity;
 const redisValues = new Map<string, string>();
 const hookCalls: unknown[][] = [];
 
@@ -29,6 +30,7 @@ const octokit = {
         await tick();
         if (route.startsWith('POST ') && route.endsWith('/comments')) {
             if (postError) throw postError;
+            if (comments.length >= postErrorAfter) throw new Error('Validation failed');
             comments.push({ id: comments.length + 1, body: String(parameters.body), user: { login: BOT } });
             return { data: {} };
         }
@@ -80,8 +82,20 @@ const suiteEvent = (conclusion = 'failure') => handleCheckSuiteEvent({
 } as unknown as CheckSuiteEvent, 'cid');
 const runEvent = (check: ReturnType<typeof run>) => handleCheckRunEvent({ action: 'completed', repository, check_run: check } as unknown as CheckRunEvent, 'cid');
 
+/** Every run has its own section, with its link, and its marker, in comments GitHub accepts. */
+function assertEachReportedOnce() {
+    const bodies = comments.map(comment => comment.body);
+    assert.ok(bodies.every(body => body.length <= 65_536), String(bodies.map(body => body.length)));
+    const lines = bodies.join('\n').split('\n');
+    for (const check of runs) {
+        assert.equal(lines.filter(line => line === `- Check: \`${check.name}\``).length, 1, String(check.name));
+        assert.equal(lines.filter(line => line === `- Run: [View CI failure](${check.details_url})`).length, 1, String(check.name));
+    }
+    assert.equal(bodies.join('').match(/ci-failure-followup key=/g)?.length, runs.length);
+}
+
 beforeEach(() => {
-    enabled = true; nonBlocking = []; head = SHA; runs = []; listings = []; comments = []; edits = 0; postError = null;
+    enabled = true; nonBlocking = []; head = SHA; runs = []; listings = []; comments = []; edits = 0; postError = null; postErrorAfter = Infinity;
     redisValues.clear();
     hookCalls.length = 0;
 });
@@ -175,6 +189,46 @@ test('many failing runs stay within GitHub\'s comment limit', async () => {
     assert.equal(comments.length, 1);
     assert.ok(comments[0].body.length <= 65_536, String(comments[0].body.length));
     assert.match(comments[0].body, /Output omitted/);
+    assertEachReportedOnce();
+});
+
+test('failures that do not fit one comment continue in further ones', async () => {
+    runs = Array.from({ length: 300 }, (_, index) => run(index + 1, `shard ${index + 1} ${'n'.repeat(100)}`));
+    await suiteEvent();
+    assert.ok(comments.length > 1);
+    assertEachReportedOnce();
+    const posted = comments.length;
+    await suiteEvent();
+    redisValues.clear();
+    await suiteEvent();
+    assert.equal(comments.length, posted, 'neither the claims nor the markers let a redelivery report again');
+    assert.equal(edits, 0);
+});
+
+test('failures that do not fit the head\'s existing comment continue in further ones, and later ones join the last', async () => {
+    const all = Array.from({ length: 300 }, (_, index) => run(index + 1, `shard ${index + 1} ${'n'.repeat(100)}`));
+    await runEvent(all[0]);
+    runs = all;
+    await suiteEvent();
+    assert.equal(edits, 1);
+    assert.ok(comments.length > 1);
+    assertEachReportedOnce();
+    const posted = comments.length;
+    runs = [...all, run(301, 'late')];
+    await runEvent(runs[300] as ReturnType<typeof run>);
+    assert.equal(comments.length, posted);
+    assertEachReportedOnce();
+});
+
+test('a failed later comment keeps the claims of reported checks and releases the rest', async () => {
+    runs = Array.from({ length: 300 }, (_, index) => run(index + 1, `shard ${index + 1} ${'n'.repeat(100)}`));
+    postErrorAfter = 1;
+    await suiteEvent();
+    assert.equal(comments.length, 1);
+    assert.equal(redisValues.size, comments[0].body.match(/ci-failure-followup key=/g)?.length);
+    postErrorAfter = Infinity;
+    await suiteEvent();
+    assertEachReportedOnce();
 });
 
 test('a failed post releases every claim, so a redelivery reports the failures', async () => {
