@@ -46,7 +46,7 @@ const REDIS_PORT = Number.parseInt(process.env.REDIS_PORT ?? '6379', 10);
 const RUN_ID = `${process.pid}-${Date.now()}-${randomUUID()}`;
 // The suite's own keys; nothing outside this namespace is written or deleted, but the sentinels.
 const NAMESPACE = `propr-itest:issue-retry:${RUN_ID}:`;
-export const JOB_ID = 'issue-integry-propr-14';
+export { parentJobId } from './taskFollowupFixture.js';
 export const ORIGINAL = 'Retry with the original instructions';
 export const DAY_MS = 24 * 60 * 60_000;
 // Unrelated recovery evidence and a duplicate claim, outside the namespace, as another request or process

@@ -121,6 +121,13 @@ await mock.module('../packages/core/src/db/connection.js', { namedExports: { db:
     };
     return query;
 } } });
+await mock.module('../packages/core/src/queue/issueDispatch.js', { namedExports: { enqueueIssueDispatch: async (
+    { owner, repo, issueNumber, data }: any,
+) => {
+    const jobId = `issue-${owner}-${repo}-${issueNumber}`;
+    await queue.add('processGitHubIssue', data, { jobId });
+    return { outcome: 'enqueued', jobId, dispatchId: 'dispatch' };
+} } });
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { namedExports: { stopDockerContainer: async (id: string) => { containers.push(id); onContainerStop?.(); await stopContainerWait; return { success: true }; } } });
 await mock.module('../packages/core/src/webhook/checkRunHelpers.js', { namedExports: { getUltrafixStateRedis: () => redis, clearUltrafixLoopState: async (_owner: string, _repo: string, number: number) => { clearedLoops.push(number); } } });
 const { cancelWithdrawnIntent, reconcileTaskIntents, preventWithdrawnJob, withdrawnIntentReason, updateWithdrawnIssueLabels, taskIntentTarget, intentJobTaskId, restoreIssueTrigger } = await import('../packages/core/src/services/taskIntent.js');

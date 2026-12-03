@@ -67,6 +67,11 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * of one request so a sibling's completion label does not skip the others.
      */
     dispatchId?: string;
+    /** The issue's dispatch record (`queue/issueDispatch.ts`) this job belongs to, and its generation, by which it is fenced. */
+    issueDispatchId?: string;
+    issueDispatchGeneration?: number;
+    /** The execution (`queue/issueExecutions.ts`) a child runs: its own job ID, kept by jobs it hands its work to. */
+    issueExecutionJobId?: string;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
     issuePayload?: Record<string, unknown>;

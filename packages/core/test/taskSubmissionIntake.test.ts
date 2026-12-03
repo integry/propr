@@ -3,6 +3,7 @@ import { after, test } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { up } from '../src/db/migrations/20260922000000_add_task_submissions.js';
 import { up as identityMigration } from '../src/db/migrations/20260922010000_preserve_task_submission_identity.js';
+import { up as dispatchMigration } from '../src/db/migrations/20261203000000_add_issue_dispatch.js';
 import { closeConnection } from '../src/db/connection.js';
 import { findIssueSubmission, insertTaskSubmission, resumeTaskSubmission, type TaskSubmission } from '../src/services/taskSubmissionService.js';
 import {
@@ -21,6 +22,7 @@ async function fixture() {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await up(database);
   await identityMigration(database);
+  await dispatchMigration(database);
   const row = await insertTaskSubmission(database, { user_id: '297689653', submission_key: 'key-1', payload_hash: 'hash', repository: 'owner/repo',
     payload: JSON.stringify({ instruction: 'Audit the repository', agentAlias: 'astra', model: 'gpt-6-astra', routingLabel: 'llm-astra', trigger: 'AI', username: 'ultrafix' }),
     attachments: JSON.stringify([{ id: 'a1', originalName: 'notes.txt', mimeType: 'text/plain', content: 'bm90ZXM=', extension: '.txt' }]) });

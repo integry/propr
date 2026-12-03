@@ -3,11 +3,12 @@ import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
-    submissionTriggerEvents,
+    submissionTriggerEvents, claimIssueExecution, markIssueExecutionEnqueued,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
-    type RunReceiptFence, type TriggerLabelEvent,
+    type RunReceiptFence, type TriggerLabelEvent, type DispatchQueue,
 } from '@propr/core';
 import { generateCorrelationId, parentScopeFromIssueBody } from '@propr/core';
+import { childOptions, claimChildren, hasOwnChildIds, isSupersededDispatch, type IssueExecutionStore } from './issueDispatchChildren.js';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
 import { getAuthenticatedOctokit } from '@propr/core';
 import { withRetry, retryConfigs } from '@propr/core';
@@ -91,6 +92,8 @@ export interface DispatcherDeps {
      * so a child that runs after a later request's children is still known to be older.
      */
     registerRequest?: (issueRef: IssueJobData) => Promise<void>;
+    /** The execution records of the issue's dispatches; a job without a dispatch record adds its children without them. */
+    executions?: IssueExecutionStore;
 }
 
 async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promise<{ agentAlias: string; modelToUse: string | undefined }> {
@@ -146,6 +149,10 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
         registerRequest: async issue => {
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
             await registerNoChangeRequest(issue, noChangeRequestId(issue));
+        },
+        executions: {
+            claim: claim => claimIssueExecution(claim, { queue: issueQueue as unknown as DispatchQueue }),
+            enqueued: childJobId => markIssueExecutionEnqueued(childJobId),
         },
         retryRequests: {
             select: (issue, { submission }) => selectRetryRun(issue, submission
@@ -374,13 +381,25 @@ function consumedTrigger(run: RetryRun, trigger: SubmissionRetry | null): string
  * other's as they are. False when the queue had already accepted the request's run from another dispatch.
  */
 async function enqueueChildren(
-    issueRef: IssueJobData, { request, receiptEventId }: { request: IssueRetryRequest | null; receiptEventId: string | undefined },
+    issueRef: IssueJobData, { request, receiptEventId, fenced }: { request: IssueRetryRequest | null; receiptEventId: string | undefined; fenced: boolean },
     children: RetryRunChild[], deps: DispatcherDeps,
 ): Promise<boolean> {
     // Ordered before any child exists; a request already ordered keeps its place.
     await deps.registerRequest?.(issueRef);
-    if (request && deps.retryRequests) return deps.retryRequests.enqueue(issueRef, request, children, receiptEventId ?? null);
-    for (const child of children) await deps.issueQueue.add(child.name, child.data, child.opts);
+    const claims = await claimChildren(issueRef, children, fenced, deps);
+    if (request && deps.retryRequests) {
+        if (!await deps.retryRequests.enqueue(issueRef, request, children, receiptEventId ?? null)) return false;
+        for (const child of children) if (claims.has(child)) await deps.executions?.enqueued(child.opts.jobId);
+        return true;
+    }
+    for (const child of children) {
+        if (claims.get(child)?.add === false) {
+            logger.info({ issue: issueRef.number, childJobId: child.opts.jobId }, 'This execution is already queued, running or done; keeping it');
+            continue;
+        }
+        await deps.issueQueue.add(child.name, child.data, child.opts);
+        if (claims.has(child)) await deps.executions?.enqueued(child.opts.jobId);
+    }
     return true;
 }
 
@@ -415,9 +434,13 @@ async function handleDispatchFailure(
     error: unknown,
     context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
     deps: DispatcherDeps,
-): Promise<never> {
+): Promise<JobResult> {
     const { job, issueRef, submission, octokit, log } = context;
     const { id: jobId } = job;
+    if (isSupersededDispatch(error)) {
+        log.warn({ jobId, issue: issueRef.number }, 'Another dispatch replaced this one; adding no more children');
+        return { status: 'skipped', reason: 'dispatch_superseded', issueNumber: issueRef.number };
+    }
     if (error instanceof UnknownAgentAliasError && octokit) {
         log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
         await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
@@ -485,6 +508,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
         const children: RetryRunChild[] = [];
+        const fenced = hasOwnChildIds(issueRef, deps, { submission, request: retryRequest, retry });
         // Explicit parent link from an orchestrating goal (#3480); never inferred from timing.
         const parentLink = admissionParentLink(currentIssueData, issueRef);
         for (const base of basesToProcess) {
@@ -504,21 +528,14 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     ...parentLink,
                 };
 
-                // Deterministic jobId for deduplication - prevents duplicate child jobs
-                // when multiple webhook events trigger the dispatcher for the same issue
+                // One ID per target, so a retry of this dispatch adds the same child again.
                 const childJobId = `issue-${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}-${agentModel.agentAlias}-${agentModel.model}-${base.branch}${childRunSuffix(retryRequest, retry)}`;
-                children.push({ name: jobName, data: newJobData, opts: {
-                    jobId: childJobId,
-                    // Retain the initial delivery until its durable dispatch receipt exists.
-                    // Late webhook deliveries consult that receipt, even after queue cleanup.
-                    removeOnComplete: !submission,
-                    removeOnFail: !submission,
-                } });
+                children.push({ name: jobName, data: newJobData, opts: childOptions(childJobId, { fenced, submission, issueRef }) });
             }
         }
 
         const receiptEventId = consumedTrigger(run, trigger);
-        if (!await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) {
+        if (!await enqueueChildren(issueRef, { request: retryRequest, receiptEventId, fenced }, children, deps)) {
             correlatedLogger.info({ jobId, issue: issueRef.number, retryCommentId: retryRequest?.commentId }, 'Retry request\'s run was already accepted; adding nothing');
             await settleAcceptedRequest(issueRef, submission, retryRequest, deps);
             return { status: 'skipped', reason: 'retry_request_already_dispatched', issueNumber: issueRef.number };

@@ -143,6 +143,15 @@ export {
     shutdownQueue
 } from './queue/taskQueue.js';
 export {
+    enqueueIssueDispatch, isLiveDispatch, legacyIssueJobId, readIssueDispatch, KEEP_FAILED_JOB,
+    type IssueDispatchRequest, type IssueDispatchResult, type DispatchQueue,
+} from './queue/issueDispatch.js';
+export {
+    claimIssueExecution, markIssueExecutionEnqueued, IssueDispatchSupersededError,
+    type ClaimedExecution, type IssueExecutionClaim,
+} from './queue/issueExecutions.js';
+export { startIssueDispatchRecovery } from './services/issueDispatchLifecycle.js';
+export {
     decideIssueDiskPressure,
     issueDiskPressureMaxWaitMs,
     ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,

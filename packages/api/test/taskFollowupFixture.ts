@@ -105,6 +105,8 @@ const add = mock.fn(async (...args: [string, CommentJobData, JobsOptions]) => {
 const queue = {
   add, client: Promise.resolve(redis), toKey: (type: string) => `bull:github-issue-processor:${type}`,
   getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
+  // A simulated job is over as soon as the test has read it, so its dispatch never holds back a later one.
+  getJob: async () => undefined,
 };
 // A real BullMQ queue, on a real Redis server, that replaces the simulated queue and Redis while set.
 let liveQueue: object | null = null;
@@ -223,6 +225,7 @@ setUltrafixDeps({
 });
 beforeEach(async () => {
   await database('issue_retry_request_states').delete();
+  await coreDb('issue_dispatch').delete();
   state.nextCommentId = FIRST_COMMENT_ID;
   state.startLoopFails = false; state.prState = 'open'; state.commentPostError = undefined;
   state.issueState = 'open'; state.issueLabels = ['AI', 'llm-claude-opus-5-5']; state.labelFails = false;
@@ -236,7 +239,8 @@ beforeEach(async () => {
   for (const fn of [add, request, invalidate, startLoop, clearState, updateLabels, redis.rpush]) fn.mock.resetCalls();
 });
 
-const { closeConnection } = await import('@propr/core');
+const { closeConnection, db: coreDb } = await import('@propr/core');
+const { up: issueDispatch } = await import('../../core/src/db/migrations/20261203000000_add_issue_dispatch.js');
 const { up: submissionsTable } = await import('../../core/src/db/migrations/20260922000000_add_task_submissions.js');
 const { up: submissionIdentity } = await import('../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js');
 const { up: retryRequestStates } = await import('../../core/src/db/migrations/20261015080000_create_issue_retry_request_states.js');
@@ -262,6 +266,13 @@ await submissionsTable(database);
 await submissionIdentity(database);
 await retryRequestStates(database);
 await retryRequestRestarts(database);
+// Where the enqueue and the daemon record the issue's dispatch.
+await coreDb.schema.createTable('plan_issues', table => {
+  table.increments('id'); table.string('draft_id'); table.string('repository'); table.integer('issue_number'); table.string('status'); table.string('task_id'); table.timestamp('created_at');
+});
+await issueDispatch(coreDb);
+/** The ID of issue 14's current dispatch's job. */
+export const parentJobId = async () => (await coreDb('issue_dispatch').where({ repository: 'integry/propr', issue_number: 14 }).first('job_id') as { job_id: string }).job_id;
 await database('tasks').insert([
   { task_id: 'completed-task', repository: 'integry/propr', issue_number: 12, pr_number: 7, task_type: 'issue' },
   { task_id: 'task-without-pr', repository: 'integry/propr', issue_number: null, pr_number: null, task_type: 'issue' },
