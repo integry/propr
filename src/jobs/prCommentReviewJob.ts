@@ -194,6 +194,22 @@ export async function prepareReviewRepositoryWorkflow(
     return workflow;
 }
 
+function collectLoggedFollowupRequests(
+    allComments: Parameters<typeof collectFollowupRequestEvidence>[0],
+    proprLogin: string | undefined,
+    pullRequestNumber: number,
+    correlatedLogger: ExecuteReviewParams['context']['correlatedLogger'],
+): ReturnType<typeof collectFollowupRequestEvidence>['requests'] {
+    const { requests, unverified } = collectFollowupRequestEvidence(allComments, proprLogin);
+    if (requests.length > 0) {
+        correlatedLogger.info({ pullRequestNumber, commentIds: requests.map(request => request.commentId) }, 'Including authorized follow-up requests in the review objective');
+    }
+    if (unverified.length > 0) {
+        correlatedLogger.warn({ pullRequestNumber, unverifiedFollowups: unverified }, 'Excluding completed follow-up requests whose completion does not bind their current body');
+    }
+    return requests;
+}
+
 export async function executeReviewProcessing(params: ExecuteReviewParams): Promise<JobResult> {
     const { job, context, taskId, stateManager, state, redisClient, validatePRAndComments } = params;
     let { llm } = params;
@@ -333,13 +349,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
     // Completion evidence counts only from the identity that posted it, as for review record numbers.
-    const { requests: followupRequests, unverified: unverifiedFollowups } = collectFollowupRequestEvidence(allComments, startingWorkComment.data.user?.login ?? getBotUsername());
-    if (followupRequests.length > 0) {
-        correlatedLogger.info({ pullRequestNumber, commentIds: followupRequests.map(request => request.commentId) }, 'Including authorized follow-up requests in the review objective');
-    }
-    if (unverifiedFollowups.length > 0) {
-        correlatedLogger.warn({ pullRequestNumber, unverifiedFollowups }, 'Excluding completed follow-up requests whose completion does not bind their current body');
-    }
+    const followupRequests = collectLoggedFollowupRequests(allComments, startingWorkComment.data.user?.login ?? getBotUsername(), pullRequestNumber, correlatedLogger);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
