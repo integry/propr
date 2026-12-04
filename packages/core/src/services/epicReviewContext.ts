@@ -1,0 +1,266 @@
+/**
+ * The epic review context: whether a pull request is an epic PR and, if so,
+ * the state of its plan — every plan issue with its progress, its pull
+ * request and that pull request's latest review result.
+ *
+ * The context is read from the database alone (no GitHub calls). The mapping
+ * from rows to the context is pure (`selectEpicReviewDraft`,
+ * `buildEpicReviewContext`); `resolveEpicReviewContext` is the thin loader
+ * around it and never throws into the review job.
+ */
+
+import type { Knex } from 'knex';
+import { parseDependsOnIssues } from '@propr/shared';
+import { db } from '../db/connection.js';
+import logger from '../utils/logger.js';
+import { extractFirstIssueIdFromEpicBranch, isEpicBranch } from './epicPRService.js';
+import { getEpicExecutionQueue, type EpicExecutionMode, type EpicQueueIssueState } from './taskPlanning/epicQueueState.js';
+import { findPreviousReviewHeadSha, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
+
+/** Progress of one plan issue: `merged` only once its pull request is merged into the epic branch. */
+export type EpicReviewIssueProgress = 'merged' | 'in_progress' | 'pending' | 'skipped';
+
+/** The latest recorded review result of a plan issue's pull request. */
+export interface EpicReviewIssueResult {
+    score: number;
+    goal: number | null;
+    goalReached: boolean | null;
+    blockerCount: number;
+    source: ReviewScoreSource;
+}
+
+export interface EpicReviewIssue {
+    issueNumber: number;
+    /** The plan item's title; `#<number>` when the plan no longer has it. */
+    title: string;
+    /** Issue numbers this issue depends on (`plan_issues.depends_on_issues`). */
+    dependsOn: number[];
+    prNumber: number | null;
+    progress: EpicReviewIssueProgress;
+    /** Null when the issue has no pull request or its pull request was never scored. */
+    review: EpicReviewIssueResult | null;
+}
+
+export interface EpicReviewContext {
+    repository: string;
+    prNumber: number;
+    epicBranch: string;
+    headSha: string | null;
+    plan: { draftId: string; name: string | null };
+    /** The execution mode of the plan's epic queue; null when the plan ran without one. */
+    executionMode: EpicExecutionMode | null;
+    /** One entry per plan issue, in publication order. */
+    issues: EpicReviewIssue[];
+    /** True only when every issue is `merged` or `skipped`. */
+    complete: boolean;
+    /** Head SHA of the most recent earlier review of this epic PR; null when there was none. */
+    previousReviewHeadSha: string | null;
+}
+
+export interface EpicReviewPullRequest {
+    number: number;
+    headBranch: string;
+    headSha: string | null;
+}
+
+/** A `task_drafts` row that may hold the epic's plan. */
+export interface EpicReviewDraftRow {
+    draft_id: string;
+    name?: string | null;
+    context_config?: unknown;
+    plan_json?: unknown;
+}
+
+/** The `plan_issues` columns the context reads. */
+export interface EpicReviewPlanIssueRow {
+    issue_number: number;
+    pr_number: number | null;
+    status: string;
+    plan_item_id?: string | null;
+    depends_on_issues?: unknown;
+}
+
+/** The epic queue issue states the context reads, by issue number. */
+export interface EpicReviewQueue {
+    mode: EpicExecutionMode;
+    items: ReadonlyArray<{ issueNumber: number; state: EpicQueueIssueState }>;
+}
+
+export interface EpicReviewContextInput {
+    repository: string;
+    pullRequest: EpicReviewPullRequest;
+    draft: EpicReviewDraftRow;
+    /** The draft's plan issues, in publication order. */
+    planIssues: readonly EpicReviewPlanIssueRow[];
+    queue: EpicReviewQueue | null;
+    /** Newest `review_scores` row by pull request number. */
+    latestReviews: ReadonlyMap<number, Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reached' | 'blocker_count' | 'source'>>;
+    previousReviewHeadSha: string | null;
+}
+
+function parseJson(value: unknown): unknown {
+    if (typeof value !== 'string') return value;
+    try {
+        return JSON.parse(value);
+    } catch {
+        return null;
+    }
+}
+
+function contextConfigOf(draft: EpicReviewDraftRow): Record<string, unknown> {
+    const parsed = parseJson(draft.context_config);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+}
+
+/** The epic label ProPR recorded on a draft (`base-<epic branch>`), when it has one. */
+function epicLabelOf(draft: EpicReviewDraftRow): string | null {
+    const label = contextConfigOf(draft).epicLabel;
+    return typeof label === 'string' && label ? label : null;
+}
+
+export type EpicReviewDraftSelection =
+    | { draft: EpicReviewDraftRow }
+    | { draft: null; reason: string };
+
+/**
+ * The draft whose plan the epic branch belongs to, among the drafts holding
+ * the branch's first issue. A draft whose recorded epic label names another
+ * branch is not this epic's plan. Of several candidates, the one whose label
+ * names this branch wins; otherwise the choice is ambiguous and none is made.
+ */
+export function selectEpicReviewDraft(epicBranch: string, drafts: readonly EpicReviewDraftRow[]): EpicReviewDraftSelection {
+    const label = `base-${epicBranch}`;
+    const candidates = drafts.filter(draft => {
+        const recorded = epicLabelOf(draft);
+        return recorded === null || recorded === label;
+    });
+    if (candidates.length === 0) {
+        return { draft: null, reason: drafts.length === 0 ? 'no plan holds the epic branch\'s first issue' : 'no plan recorded this epic branch' };
+    }
+    if (candidates.length === 1) return { draft: candidates[0] };
+    const labelled = candidates.filter(draft => epicLabelOf(draft) === label);
+    if (labelled.length === 1) return { draft: labelled[0] };
+    return { draft: null, reason: `several plans match the epic branch (${candidates.map(draft => draft.draft_id).join(', ')})` };
+}
+
+/** Plan item titles of a draft, by plan item id and by published issue number. */
+function planItemTitles(draft: EpicReviewDraftRow): { byId: Map<string, string>; byIssue: Map<number, string> } {
+    const byId = new Map<string, string>();
+    const byIssue = new Map<number, string>();
+    const items = parseJson(draft.plan_json);
+    if (!Array.isArray(items)) return { byId, byIssue };
+    for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const { id, title, issue_number: issueNumber } = item as { id?: unknown; title?: unknown; issue_number?: unknown };
+        if (typeof title !== 'string' || !title.trim()) continue;
+        if (typeof id === 'string' && id) byId.set(id, title.trim());
+        if (typeof issueNumber === 'number') byIssue.set(issueNumber, title.trim());
+    }
+    return { byId, byIssue };
+}
+
+/** Progress from the plan status, with a skip recorded by the epic queue. */
+export function epicReviewIssueProgress(status: string, queueState: EpicQueueIssueState | null): EpicReviewIssueProgress {
+    if (status === 'merged') return 'merged';
+    if (queueState === 'skipped') return 'skipped';
+    if (status === 'pending') return 'pending';
+    return 'in_progress';
+}
+
+function reviewResultOf(row: Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reached' | 'blocker_count' | 'source'> | undefined): EpicReviewIssueResult | null {
+    if (!row) return null;
+    return {
+        score: Number(row.score),
+        goal: row.goal === null || row.goal === undefined ? null : Number(row.goal),
+        goalReached: row.goal_reached === null || row.goal_reached === undefined ? null : Boolean(row.goal_reached),
+        blockerCount: Number(row.blocker_count) || 0,
+        source: row.source,
+    };
+}
+
+/** The epic review context of one epic PR from its plan's rows. */
+export function buildEpicReviewContext(input: EpicReviewContextInput): EpicReviewContext {
+    const titles = planItemTitles(input.draft);
+    const queueStates = new Map((input.queue?.items ?? []).map(item => [item.issueNumber, item.state]));
+    const issues = input.planIssues.map((row): EpicReviewIssue => {
+        const issueNumber = Number(row.issue_number);
+        const prNumber = row.pr_number === null || row.pr_number === undefined ? null : Number(row.pr_number);
+        const title = (row.plan_item_id ? titles.byId.get(row.plan_item_id) : undefined) ?? titles.byIssue.get(issueNumber) ?? `#${issueNumber}`;
+        return {
+            issueNumber,
+            title,
+            dependsOn: parseDependsOnIssues(row.depends_on_issues),
+            prNumber,
+            progress: epicReviewIssueProgress(row.status, queueStates.get(issueNumber) ?? null),
+            review: prNumber === null ? null : reviewResultOf(input.latestReviews.get(prNumber)),
+        };
+    });
+    return {
+        repository: input.repository,
+        prNumber: input.pullRequest.number,
+        epicBranch: input.pullRequest.headBranch,
+        headSha: input.pullRequest.headSha,
+        plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null },
+        executionMode: input.queue?.mode ?? null,
+        issues,
+        complete: issues.length > 0 && issues.every(issue => issue.progress === 'merged' || issue.progress === 'skipped'),
+        previousReviewHeadSha: input.previousReviewHeadSha,
+    };
+}
+
+async function loadEpicReviewContext(
+    database: Knex, repository: string, pullRequest: EpicReviewPullRequest,
+): Promise<EpicReviewContext | null> {
+    const epicBranch = pullRequest.headBranch;
+    const log = { repository, prNumber: pullRequest.number, epicBranch };
+    const firstIssue = extractFirstIssueIdFromEpicBranch(epicBranch);
+    if (firstIssue === null) {
+        logger.debug(log, 'Epic review context: no first issue in the epic branch name');
+        return null;
+    }
+    const draftIds = database('plan_issues').where({ repository, issue_number: firstIssue }).whereNotNull('draft_id').distinct('draft_id');
+    const drafts = await database('task_drafts').where({ repository }).whereIn('draft_id', draftIds)
+        .select('draft_id', 'name', 'context_config', 'plan_json') as EpicReviewDraftRow[];
+    const selection = selectEpicReviewDraft(epicBranch, drafts);
+    if (!selection.draft) {
+        logger.debug({ ...log, firstIssue, reason: selection.reason }, 'Epic review context: plan not found');
+        return null;
+    }
+    const draft = selection.draft;
+    const planIssues = await database('plan_issues').where({ draft_id: draft.draft_id })
+        .orderBy('created_at', 'asc').orderBy('id', 'asc')
+        .select('issue_number', 'pr_number', 'status', 'plan_item_id', 'depends_on_issues') as EpicReviewPlanIssueRow[];
+    if (planIssues.length === 0) {
+        logger.debug({ ...log, draftId: draft.draft_id }, 'Epic review context: plan has no plan issues');
+        return null;
+    }
+    const queue = await getEpicExecutionQueue(draft.draft_id, { database });
+    const prNumbers = planIssues.flatMap(issue => issue.pr_number === null || issue.pr_number === undefined ? [] : [Number(issue.pr_number)]);
+    const [latestReviews, previousReviewHeadSha] = await Promise.all([
+        loadLatestReviewScores(database, repository, prNumbers),
+        findPreviousReviewHeadSha(database, repository, pullRequest.number, pullRequest.headSha),
+    ]);
+    return buildEpicReviewContext({
+        repository, pullRequest, draft, planIssues,
+        queue: queue ? { mode: queue.mode, items: queue.items } : null,
+        latestReviews, previousReviewHeadSha,
+    });
+}
+
+/**
+ * The epic review context of a pull request: null unless its head branch is
+ * an epic branch whose plan can be found. Reads only the database; a failed
+ * read resolves to null (logged at debug level) rather than failing the review.
+ */
+export async function resolveEpicReviewContext(
+    repository: string, pullRequest: EpicReviewPullRequest, { database = db }: { database?: Knex } = {},
+): Promise<EpicReviewContext | null> {
+    if (!pullRequest.headBranch || !isEpicBranch(pullRequest.headBranch)) return null;
+    try {
+        return await loadEpicReviewContext(database, repository, pullRequest);
+    } catch (error) {
+        logger.debug({ repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch, error: (error as Error).message },
+            'Epic review context: could not load the plan');
+        return null;
+    }
+}
