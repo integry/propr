@@ -6,7 +6,7 @@ import { summarizeCheckSignals } from '../../webhook/checkRunHelpers.js';
 import { isNonBlockingCheck } from '../../webhook/nonBlockingChecks.js';
 import { EPIC_BRANCH_PATTERN } from '../epicPRService.js';
 import { latestReviewRound, loadPullRequestScoreHistory } from '../reviewScoreStore.js';
-import { collapseSupersededWorkflowRuns } from './pullRequestStatusCheckDedup.js';
+import { cachedSuiteWorkflows, collapseSupersededWorkflowRuns } from './pullRequestStatusCheckDedup.js';
 import { throwIfStatusReadsDeferred } from './pullRequestStatusRateBudget.js';
 import { headChecksWaitMs } from './pullRequestStatusCheckWait.js';
 import { failedStatusCheckRuns, loadCiRunnerProblemFact, loadCiSuspensionFact, type FailedStatusCheckRun, type ListedCheckRunDetails } from './pullRequestStatusCiNotes.js';
@@ -402,12 +402,8 @@ async function cancelledCheckRuns(
             logger.warn({ error: (error as Error).message }, 'Could not read the workflow runs of a head; a cancelled check counts as unreplaced');
         }
     }
-    const sameWorkflow = (a: number | null, b: number | null): boolean => {
-        if (a === null || b === null) return false;
-        if (a === b) return true;
-        const workflowA = workflows?.get(a);
-        return workflowA !== undefined && workflowA === workflows?.get(b);
-    };
+    const sameWorkflow = (a: number | null, b: number | null): boolean => a !== null && b !== null
+        && (a === b || (workflows?.get(a) !== undefined && workflows.get(a) === workflows.get(b)));
     const cancelledNames = reported
         .filter(cancelled => !candidates(cancelled).some(other => sameWorkflow(suiteOf(other), suiteOf(cancelled))))
         .map(run => run.name || 'check run');
@@ -438,13 +434,7 @@ async function readPullRequestStatusChecks(
     const patternList = patterns.status === 'fulfilled' ? patterns.value : [];
     const legacy = classifyLegacyStatuses(statuses.status === 'fulfilled' ? statuses.value : null, patternList);
     // Share resolved suite -> workflow_id lookups between cancelled replacement and same-workflow deduplication.
-    let cachedWorkflows: Map<number, number> | null = null;
-    const workflowsOf = async (suites: ReadonlySet<number>): Promise<Map<number, number>> => {
-        if (cachedWorkflows && [...suites].every(suite => cachedWorkflows!.has(suite))) return cachedWorkflows;
-        const resolved = await loadSuiteWorkflows(sources.github, { owner, repo, headSha: ref }, suites);
-        cachedWorkflows = cachedWorkflows ? new Map([...cachedWorkflows, ...resolved]) : resolved;
-        return cachedWorkflows;
-    };
+    const workflowsOf = cachedSuiteWorkflows(suites => loadSuiteWorkflows(sources.github, { owner, repo, headSha: ref }, suites));
     // Cancelled runs are no verdict (cancelledCheckRuns); collapse older same-workflow runs before summarizing.
     const { checkRuns: nonCancelledRuns, cancelledNames } = await cancelledCheckRuns(listedRuns, patternList, workflowsOf);
     const checkRuns = await collapseSupersededWorkflowRuns(nonCancelledRuns, workflowsOf);
