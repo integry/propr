@@ -45,6 +45,8 @@ export function formatPRDiffWithMetadata(files: PRFile[], maxChars: number = 100
 export interface PreparedPRDiffFile {
     filename: string;
     section: string;
+    /** Review-priority tier (lower is reviewed first); files are already sorted by it. */
+    tier?: number;
 }
 
 /**
@@ -67,6 +69,24 @@ export interface PreparedPRDiff {
     missingPatchFiles: string[];
     /** Files dropped by the in-memory diff size guard, not by token capacity. */
     ioGuardOmittedFiles: string[];
+    /**
+     * Files a reviewer's budget keeps ahead of the other files of their tier
+     * (an epic review's seam and unreviewed files). Changes only which files
+     * are kept, never the order of the diff text.
+     */
+    priorityFiles?: ReadonlySet<string>;
+}
+
+/**
+ * The order in which a reviewer's budget retains files: the prepared order,
+ * with priority files moved ahead of the other files of their tier.
+ */
+export function diffRetentionOrder(prepared: PreparedPRDiff): PreparedPRDiffFile[] {
+    const priority = prepared.priorityFiles;
+    if (!priority || priority.size === 0) return prepared.files;
+    const rank = (file: PreparedPRDiffFile): number => (priority.has(file.filename) ? 0 : 1);
+    // Stable: within a tier and priority, the size order of `preparePRDiff` holds.
+    return [...prepared.files].sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0) || rank(a) - rank(b));
 }
 
 export interface AssembledPRDiff {
@@ -106,7 +126,7 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): Prepare
             prepared.ioGuardOmittedFiles.push(file.filename);
             continue;
         }
-        prepared.files.push({ filename: file.filename, section });
+        prepared.files.push({ filename: file.filename, section, tier: reviewPriority(file) });
         currentSize += section.length;
     }
 

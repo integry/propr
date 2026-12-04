@@ -56,6 +56,8 @@ export interface RunReviewsContext {
     authorizedFollowups?: string;
     /** Epic plan and progress; set only for an epic PR whose plan resolved. */
     epicPlan?: string;
+    /** Epic seam files and unreviewed commits; set only for an epic review whose GitHub reads succeeded. */
+    epicSeams?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     commandInstructions?: string;
@@ -110,6 +112,7 @@ export async function runSingleReview(
             fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
             ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
+            ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),

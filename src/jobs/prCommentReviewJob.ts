@@ -36,6 +36,7 @@ import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { buildEpicReviewObjective, formatEpicReviewPlan } from './epicReviewPrompt.js';
+import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -160,15 +161,21 @@ async function resolveUltrafixHistoryMeta(
  * given objective and has no epic plan.
  */
 async function resolveReviewScope(
-    prData: PRData, ref: { repoOwner: string; repoName: string; pullRequestNumber: number }, objective: string, correlatedLogger: Logger,
-): Promise<{ objective: string; epicPlan?: string }> {
+    prData: PRData,
+    ref: { repoOwner: string; repoName: string; pullRequestNumber: number; octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; changedFiles: readonly string[] },
+    objective: string, correlatedLogger: Logger,
+): Promise<{ objective: string; epicPlan?: string; epicSeams?: EpicSeams }> {
     const context = await resolveEpicReviewContext(`${ref.repoOwner}/${ref.repoName}`, {
         number: ref.pullRequestNumber, headBranch: prData.data.head.ref, headSha: prData.data.head.sha ?? null,
     });
+    // A non-epic review makes no further GitHub calls.
     if (!context) return { objective };
     correlatedLogger.info({ pullRequestNumber: ref.pullRequestNumber, draftId: context.plan.draftId, issueCount: context.issues.length },
         'Reviewing epic pull request as an integration of its plan issues');
-    return { objective: buildEpicReviewObjective(context), epicPlan: formatEpicReviewPlan(context) };
+    const epicSeams = await collectEpicSeams(ref.octokit as unknown as EpicSeamsGitHub, context, {
+        repoOwner: ref.repoOwner, repoName: ref.repoName, changedFiles: ref.changedFiles, logger: correlatedLogger,
+    });
+    return { objective: buildEpicReviewObjective(context), epicPlan: formatEpicReviewPlan(context), ...(epicSeams && { epicSeams }) };
 }
 
 async function handleSkippedPRValidation(
@@ -305,7 +312,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         titleContext: buildPrTaskTitleContextHistoryMetadata(titleContext),
     });
 
-    const reviewScope = await resolveReviewScope(prData!, { repoOwner, repoName, pullRequestNumber }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
+    const reviewScope = await resolveReviewScope(prData!, { repoOwner, repoName, pullRequestNumber, octokit: state.octokit, changedFiles: changedFilePaths },
+        linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
     // The objective and the epic plan are taken together, so the objective, the integration
     // guidance and the acceptance criteria always describe the same scope.
     const { objective: originalTaskSpec, epicPlan } = job.data.ultrafixMeta
@@ -376,11 +384,15 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
             epicPlan,
+            // Seams describe this head, so they are read on every cycle and never retained.
+            ...(epicPlan !== undefined && reviewScope.epicSeams?.text && { epicSeams: reviewScope.epicSeams.text }),
             // The plan's merged issues are an epic review's objective, so the first linked
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
             commandInstructions: job.data.commandInstructions,
-            preparedDiff,
+            preparedDiff: epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size
+                ? { ...preparedDiff, priorityFiles: reviewScope.epicSeams.priorityFiles }
+                : preparedDiff,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,

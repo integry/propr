@@ -1,0 +1,247 @@
+/**
+ * Epic seam files and unreviewed commits (issue #4004): pure classification,
+ * rendering and caps, diff budget retention order, and the GitHub loader's
+ * failure fallback.
+ */
+import { beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { EpicReviewContext } from '@propr/core';
+
+const {
+    findEpicSeamFiles, findUnreviewedEpicCommits, formatEpicSeams, epicPriorityFiles, collectEpicSeams, clearEpicSeamsCache,
+    EPIC_SEAM_FILES_MAX, EPIC_UNREVIEWED_COMMITS_MAX,
+} = await import('../src/jobs/epicReviewSeams.js');
+const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
+const { preparePRDiff, assemblePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+
+type IssuePull = Parameters<typeof findEpicSeamFiles>[1][number];
+
+function pull(issueNumber: number, files: string[], extra: Partial<IssuePull> = {}): IssuePull {
+    return { issueNumber, prNumber: issueNumber + 100, files, mergeCommitSha: `merge-${issueNumber}`, commitShas: [], ...extra };
+}
+
+describe('classification', () => {
+    test('a file changed by two merged issue PRs is a seam with both issue numbers; one changed by one is not', () => {
+        const seams = findEpicSeamFiles(['packages/api/x.ts', 'src/only-a.ts', 'src/three.ts'], [
+            pull(3548, ['packages/api/x.ts', 'src/three.ts']),
+            pull(3543, ['packages/api/x.ts', 'src/only-a.ts', 'src/three.ts']),
+            pull(3550, ['src/three.ts', 'not/in/epic/diff.ts']),
+        ]);
+        assert.deepEqual(seams, [
+            { path: 'src/three.ts', issues: [3543, 3548, 3550] },
+            { path: 'packages/api/x.ts', issues: [3543, 3548] },
+        ]);
+        assert.match(formatEpicSeams({ seamFiles: seams, unreviewedCommits: [] }), /^- packages\/api\/x\.ts — #3543, #3548$/m);
+    });
+
+    test('squash and merge commits of issue PRs and a merged PR\'s own commits are reviewed; everything else is not', () => {
+        const commits = [
+            { sha: 'squash-1', message: 'Issue 1 (#101)', parentCount: 1 },
+            { sha: 'pr2-a', message: 'wip on issue 2', parentCount: 1 },
+            { sha: 'merge-2', message: 'Merge pull request #102', parentCount: 2 },
+            { sha: 'direct', message: 'Fix the build\n\nlong body', parentCount: 1 },
+            { sha: 'base-update', message: "Merge branch 'main' into epic", parentCount: 2 },
+        ];
+        const unreviewed = findUnreviewedEpicCommits(commits, [
+            pull(1, [], { mergeCommitSha: 'squash-1' }),
+            pull(2, [], { mergeCommitSha: 'merge-2', commitShas: ['pr2-a'] }),
+        ]);
+        assert.deepEqual(unreviewed, [
+            { sha: 'direct', subject: 'Fix the build', merge: false },
+            { sha: 'base-update', subject: "Merge branch 'main' into epic", merge: true },
+        ]);
+    });
+
+    test('unreviewed commits render with SHA, subject and files; a merge commit is listed alone', () => {
+        const text = formatEpicSeams({ seamFiles: [], unreviewedCommits: [
+            { sha: '0123456789abcdef', subject: 'Fix the build', merge: false, files: ['src/a.ts', 'src/b.ts'] },
+            { sha: 'fedcba9876543210', subject: "Merge branch 'main'", merge: true, files: null },
+        ] });
+        assert.ok(text.includes('- 0123456789ab Fix the build — files: src/a.ts, src/b.ts'));
+        assert.ok(text.includes("- fedcba987654 Merge branch 'main' — merge commit; its changes are not attributed to it"));
+    });
+
+    test('lists are capped with a count of what was left out', () => {
+        const seamFiles = Array.from({ length: EPIC_SEAM_FILES_MAX + 7 }, (_, i) => ({ path: `f${i}.ts`, issues: [1, 2] }));
+        const unreviewedCommits = Array.from({ length: EPIC_UNREVIEWED_COMMITS_MAX }, (_, i) => ({ sha: `c${i}`, subject: 's', merge: false, files: [] }));
+        const text = formatEpicSeams({ seamFiles, unreviewedCommits, unreviewedCommitsOmitted: 5 });
+        assert.equal(text.split('\n').filter(line => / — #1, #2$/.test(line)).length, EPIC_SEAM_FILES_MAX);
+        assert.ok(text.includes('- …and 7 more seam files'));
+        assert.ok(text.includes(`— ${EPIC_UNREVIEWED_COMMITS_MAX + 5}:`));
+        assert.ok(text.includes('- …and 5 more unreviewed commits'));
+    });
+
+    test('priority files are seam files plus changed files of unreviewed commits', () => {
+        const priority = epicPriorityFiles({
+            seamFiles: [{ path: 'seam.ts', issues: [1, 2] }],
+            unreviewedCommits: [{ sha: 'c', subject: 's', merge: false, files: ['direct.ts', 'reverted.ts'] }, { sha: 'm', subject: 'm', merge: true, files: null }],
+        }, ['seam.ts', 'direct.ts', 'other.ts']);
+        assert.deepEqual([...priority].sort(), ['direct.ts', 'seam.ts']);
+    });
+});
+
+function file(filename: string, lines: number) {
+    const patch = `@@ -1 +1,${lines} @@\n${Array.from({ length: lines }, (_, i) => `+line ${i} of ${filename}`).join('\n')}`;
+    return { filename, status: 'modified', additions: lines, deletions: 0, patch };
+}
+
+function options(overrides: Record<string, unknown> = {}) {
+    return {
+        pullRequestNumber: 900, combinedCommentBody: '/review', commentHistory: '', originalTaskSpec: 'spec',
+        repoOwner: 'integry', repoName: 'propr', epicPlan: 'Plan: Epic', ...overrides,
+    };
+}
+
+describe('budget retention', () => {
+    const files = [file('src/small-a.ts', 5), file('src/small-b.ts', 6), file('src/seam.ts', 60), file('docs/guide.md', 3)];
+
+    test('without a priority set, retention follows the existing order', () => {
+        const prepared = preparePRDiff(files, 4_000_000);
+        assert.deepEqual(prepared.files.map(f => f.filename), ['src/small-a.ts', 'src/small-b.ts', 'src/seam.ts', 'docs/guide.md']);
+        const full = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        assert.deepEqual(full.budgetOmittedFiles, []);
+        const withEmptySet = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: { ...prepared, priorityFiles: new Set() } });
+        assert.equal(withEmptySet.prompt, full.prompt);
+    });
+
+    test('when the whole diff fits, the diff text is unchanged by the priority set', () => {
+        const prepared = preparePRDiff(files, 4_000_000);
+        const plain = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const prioritised = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: { ...prepared, priorityFiles: new Set(['src/seam.ts']) } });
+        assert.equal(prioritised.prompt, plain.prompt);
+    });
+
+    test('under a tight budget, seam files are kept ahead of other files of the same tier and omissions are reported', () => {
+        const prepared = preparePRDiff(files, 4_000_000);
+        const fullPrompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const seamSection = prepared.files.find(f => f.filename === 'src/seam.ts')!.section;
+        // Room for the seam file but not for every file.
+        const budget = fullPrompt.estimatedTokens - Math.ceil(seamSection.length / 8);
+
+        const plain = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: prepared });
+        assert.ok(plain.budgetOmittedFiles.includes('src/seam.ts'), 'without priority the larger file is dropped first');
+
+        const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles: new Set(['src/seam.ts']) } });
+        assert.ok(!prioritised.budgetOmittedFiles.includes('src/seam.ts'), 'the seam file is retained');
+        assert.ok(prioritised.budgetOmittedFiles.length > 0);
+        for (const omitted of prioritised.budgetOmittedFiles) assert.ok(prioritised.prompt.includes(`  - ${omitted}`), `${omitted} is named as omitted`);
+        // The retained diff keeps its original order.
+        const assembled = assemblePRDiff(prepared, new Set(prepared.files.map(f => f.filename).filter(name => !prioritised.budgetOmittedFiles.includes(name))));
+        assert.ok(prioritised.prompt.includes(assembled.diff));
+    });
+
+    test('a priority file never jumps ahead of a higher-priority tier', () => {
+        const prepared = preparePRDiff(files, 4_000_000);
+        const docs = prepared.files.find(f => f.filename === 'docs/guide.md')!;
+        const sourceTier = prepared.files.find(f => f.filename === 'src/small-a.ts')!.tier!;
+        assert.ok(docs.tier! > sourceTier);
+    });
+});
+
+describe('epic seams section', () => {
+    test('renders after the plan and is trimmed before the plan', () => {
+        const seams = 'Seam files — 1:\n- a.ts — #1, #2';
+        const prompt = buildReviewPrompt(options({ epicSeams: seams }));
+        assert.ok(prompt.indexOf('EPIC SEAMS') > prompt.indexOf('EPIC PLAN AND PROGRESS'));
+        assert.ok(prompt.includes(seams));
+        assert.ok(!buildReviewPrompt(options()).includes('EPIC SEAMS'));
+
+        const big = options({ epicSeams: `${seams}\n${'- x.ts — #1, #2\n'.repeat(2000)}`, epicPlan: 'Plan: Epic\n' + 'p '.repeat(200) });
+        const full = buildReviewPromptWithinBudget(big, 1_000_000);
+        const trimmed = buildReviewPromptWithinBudget(big, full.estimatedTokens - 1000);
+        assert.ok(trimmed.truncatedSections.includes('epic seam files and unreviewed commits'));
+        assert.ok(!trimmed.truncatedSections.includes('epic plan and progress'));
+    });
+});
+
+interface Call { route: string; params: Record<string, unknown> }
+
+function fakeGitHub(handlers: Record<string, (params: Record<string, unknown>) => unknown>, calls: Call[] = []) {
+    const handle = (route: string, params: Record<string, unknown>) => {
+        calls.push({ route, params });
+        const handler = handlers[route];
+        if (!handler) throw new Error(`unexpected ${route}`);
+        return handler(params);
+    };
+    return {
+        calls,
+        request: async (route: string, params: Record<string, unknown>) => ({ data: handle(route, params) }),
+        paginate: async (route: string, params: Record<string, unknown>) => handle(route, params) as unknown[],
+    };
+}
+
+const logs: Array<{ level: string; message: string }> = [];
+const logger = {
+    info: (_: unknown, message: string) => logs.push({ level: 'info', message }),
+    warn: (_: unknown, message: string) => logs.push({ level: 'warn', message }),
+    debug: () => undefined,
+} as unknown as Parameters<typeof collectEpicSeams>[2]['logger'];
+
+const context: Pick<EpicReviewContext, 'prNumber' | 'issues'> = {
+    prNumber: 900,
+    issues: [
+        { issueNumber: 1, title: 'a', body: '', dependsOn: [], prNumber: 101, progress: 'merged', review: null },
+        { issueNumber: 2, title: 'b', body: '', dependsOn: [], prNumber: 102, progress: 'merged', review: null },
+        { issueNumber: 3, title: 'c', body: '', dependsOn: [], prNumber: 103, progress: 'in_progress', review: null },
+    ],
+};
+
+function epicHandlers(overrides: Record<string, (params: Record<string, unknown>) => unknown> = {}) {
+    return {
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}': (p: Record<string, unknown>) => ({ merged: true, merge_commit_sha: `squash-${p.pull_number}`, head: { sha: `head-${p.pull_number}` } }),
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}/files': (p: Record<string, unknown>) => (p.pull_number === 101
+            ? [{ filename: 'src/shared.ts' }, { filename: 'src/a.ts' }]
+            : [{ filename: 'src/shared.ts' }, { filename: 'src/b.ts' }]),
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900
+            ? [
+                { sha: 'squash-101', commit: { message: 'a (#101)' }, parents: [{}] },
+                { sha: 'direct-1', commit: { message: 'Resolve conflict' }, parents: [{}] },
+                { sha: 'squash-102', commit: { message: 'b (#102)' }, parents: [{}] },
+                { sha: 'base-merge', commit: { message: "Merge branch 'main'" }, parents: [{}, {}] },
+            ]
+            : [{ sha: `own-${p.pull_number}` }]),
+        'GET /repos/{owner}/{repo}/commits/{ref}': () => ({ files: [{ filename: 'src/a.ts' }, { filename: 'src/c.ts' }] }),
+        ...overrides,
+    };
+}
+
+describe('collectEpicSeams', () => {
+    beforeEach(() => { clearEpicSeamsCache(); logs.length = 0; });
+
+    test('reads merged issue PRs and the epic commits, then lists seams and unreviewed commits', async () => {
+        const github = fakeGitHub(epicHandlers());
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts', 'src/a.ts', 'src/b.ts', 'src/c.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- src/shared.ts — #1, #2'));
+        assert.ok(seams.text.includes('- direct-1 Resolve conflict — files: src/a.ts, src/c.ts'));
+        assert.ok(seams.text.includes("- base-merge Merge branch 'main' — merge commit"));
+        assert.ok(!seams.text.includes('squash-101') && !seams.text.includes('squash-102'));
+        assert.deepEqual([...seams.priorityFiles].sort(), ['src/a.ts', 'src/c.ts', 'src/shared.ts']);
+        // The in-progress issue's pull request is not read; the merge commit's files are not fetched.
+        assert.ok(!github.calls.some(call => call.params.pull_number === 103));
+        assert.deepEqual(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.ref), ['direct-1']);
+    });
+
+    test('issue PR files and commits are cached per pull request and head SHA', async () => {
+        const github = fakeGitHub(epicHandlers());
+        const params = { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger };
+        await collectEpicSeams(github, context, params);
+        const filesCalls = () => github.calls.filter(call => call.route.endsWith('/files')).length;
+        assert.equal(filesCalls(), 2);
+        await collectEpicSeams(github, context, params);
+        assert.equal(filesCalls(), 2);
+    });
+
+    for (const [name, route] of [
+        ['an issue PR\'s files', 'GET /repos/{owner}/{repo}/pulls/{pull_number}/files'],
+        ['the epic commits', 'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits'],
+        ['an unreviewed commit', 'GET /repos/{owner}/{repo}/commits/{ref}'],
+    ] as const) {
+        test(`a failure to read ${name} degrades to no lists with a warning`, async () => {
+            const github = fakeGitHub(epicHandlers({ [route]: () => { throw new Error('GitHub 502'); } }));
+            const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger });
+            assert.equal(seams, null);
+            assert.ok(logs.some(log => log.level === 'warn' && /reviewing without them/.test(log.message)));
+        });
+    }
+});

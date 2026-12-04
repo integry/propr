@@ -7,7 +7,7 @@
  */
 
 import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
-import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
+import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 
@@ -64,6 +64,11 @@ export interface ReviewPromptOptions {
      * guidance and the change-size comparison is omitted.
      */
     epicPlan?: string;
+    /**
+     * Seam files and unreviewed commits of the epic (see `formatEpicSeams`),
+     * rendered inside the epic section after the plan. Trimmed before the plan.
+     */
+    epicSeams?: string;
 }
 
 const countWords = (text: string | undefined): number => text?.trim() ? text.trim().split(/\s+/).length : 0;
@@ -149,6 +154,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         checkSummary,
         reviewPromptOverride,
         epicPlan,
+        epicSeams,
     } = options;
     const epicReview = epicPlan !== undefined;
 
@@ -183,6 +189,9 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicPlanSection = epicPlan
         ? `\n**EPIC PLAN AND PROGRESS (the plan issues this epic pull request integrates):**\n${epicPlan}\n`
         : '';
+    const epicSeamsSection = epicSeams
+        ? `\n**EPIC SEAMS (where the merged issues meet; review these closely):**\n${epicSeams}\n`
+        : '';
     const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
 
     const checkSummarySection = checkSummary
@@ -200,7 +209,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}${epicSeamsSection}
 ${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -313,13 +322,14 @@ Do NOT modify any files. This is a read-only review.`;
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
 const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'originalTaskSpec' | 'epicPlan'
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'originalTaskSpec' | 'epicPlan'
     | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
  * whole changed files) goes first; the changed-code diff next; the objective,
  * review request and operator instructions only once everything else is gone.
+ * The epic seam lists are navigation aids for the diff and go right after it.
  * The epic plan and progress is scope text too: it outlasts the plan-derived
  * objective, whose issue summaries are the larger part. Authorized follow-ups
  * outlast the original objective they amend, and are listed newest first so a
@@ -330,6 +340,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['commentHistory', 'comment history'],
     ['fileContents', 'changed file contents'],
     ['prDiff', 'PR diff'],
+    ['epicSeams', 'epic seam files and unreviewed commits'],
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
     ['authorizedFollowups', 'authorized follow-up requests'],
@@ -392,7 +403,7 @@ interface SelectionInputs {
     preparedDiff?: PreparedPRDiff;
 }
 
-/** Whole diff files, in review-priority order, whose estimated cost fits `allowance`. */
+/** Whole diff files, in retention order (see `diffRetentionOrder`), whose estimated cost fits `allowance`. */
 function selectDiffFiles(
     preparedDiff: PreparedPRDiff,
     allowance: number,
@@ -404,7 +415,7 @@ function selectDiffFiles(
     if (used > allowance) {
         return { diff: PR_DIFF_TRUNCATION_MARKER, budgetOmittedFiles: preparedDiff.files.map(file => file.filename) };
     }
-    for (const file of preparedDiff.files) {
+    for (const file of diffRetentionOrder(preparedDiff)) {
         const cost = estimator.estimate(file.section) + SECTION_BOUNDARY_SLACK_TOKENS;
         if (used + cost > allowance) continue;
         selected.add(file.filename);
