@@ -100,22 +100,23 @@ export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], 
 
 export interface EpicSeamReport {
     seamFiles: readonly EpicSeamFile[];
-    /** Unreviewed commits found, of which the first `EPIC_UNREVIEWED_COMMITS_MAX` carry files. */
+    /** Every unreviewed commit found, with its files; only the first `EPIC_UNREVIEWED_COMMITS_MAX` are rendered. */
     unreviewedCommits: readonly EpicUnreviewedCommitWithFiles[];
-    /** Unreviewed commits beyond those in `unreviewedCommits`. */
+    /** Unreviewed commits known to exist but absent from `unreviewedCommits`; counted when rendered. */
     unreviewedCommitsOmitted?: number;
 }
 
 /**
  * Changed files the diff budget keeps first within their risk tier: every seam
- * file and the files of the listed unreviewed commits.
+ * file and every file of every unreviewed commit in the report. The display
+ * caps apply only to the rendered lists.
  */
 export function epicPriorityFiles(report: EpicSeamReport, changedFiles: readonly string[]): Set<string> {
     const changed = new Set(changedFiles);
     const priority = new Set<string>();
     // Every known seam is kept first; only the rendered list is capped.
     for (const seam of report.seamFiles) priority.add(seam.path);
-    for (const commit of report.unreviewedCommits.slice(0, EPIC_UNREVIEWED_COMMITS_MAX)) {
+    for (const commit of report.unreviewedCommits) {
         for (const path of commit.files ?? []) if (changed.has(path)) priority.add(path);
     }
     return priority;
@@ -280,9 +281,10 @@ export async function collectEpicSeams(
             sha: commit.sha, message: commit.commit?.message ?? '', parentCount: commit.parents?.length ?? 1,
         }));
         const unreviewed = findUnreviewedEpicCommits(commits, pulls);
-        const listed = unreviewed.slice(0, EPIC_UNREVIEWED_COMMITS_MAX);
-        // A merge commit's diff against its first parent is the merged branch's; listing the commit alone is the cheap, honest option.
-        const withFiles = await mapWithConcurrency(listed, GITHUB_CONCURRENCY, async (commit): Promise<EpicUnreviewedCommitWithFiles> => {
+        // Every unreviewed commit's files are read, not just the listed ones: they all keep priority in the diff budget,
+        // and only the rendered list is capped. A merge commit's diff against its first parent is the merged branch's;
+        // listing the commit alone is the cheap, honest option.
+        const withFiles = await mapWithConcurrency(unreviewed, GITHUB_CONCURRENCY, async (commit): Promise<EpicUnreviewedCommitWithFiles> => {
             if (commit.merge) return { ...commit, files: null };
             const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...repo, ref: commit.sha });
             return { ...commit, files: ((data as { files?: Array<{ filename: string }> }).files ?? []).map(file => file.filename) };
@@ -290,7 +292,6 @@ export async function collectEpicSeams(
         const report: EpicSeamReport = {
             seamFiles: findEpicSeamFiles(params.changedFiles, pulls),
             unreviewedCommits: withFiles,
-            unreviewedCommitsOmitted: unreviewed.length - listed.length,
         };
         params.logger.info({
             pullRequestNumber: context.prNumber, issuePullCount: pulls.length, epicCommitCount: commits.length,

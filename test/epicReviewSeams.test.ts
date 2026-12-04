@@ -79,6 +79,15 @@ describe('classification', () => {
         assert.deepEqual([...priority].sort(), ['direct.ts', 'seam.ts']);
     });
 
+    test('every unreviewed commit\'s files are priority files, beyond the display cap', () => {
+        const unreviewedCommits = Array.from({ length: EPIC_UNREVIEWED_COMMITS_MAX + 1 }, (_, i) => ({
+            sha: `c${i}`, subject: 's', merge: false, files: i === EPIC_UNREVIEWED_COMMITS_MAX ? ['late.ts'] : ['early.ts'],
+        }));
+        const priority = epicPriorityFiles({ seamFiles: [], unreviewedCommits }, ['early.ts', 'late.ts']);
+        assert.deepEqual([...priority].sort(), ['early.ts', 'late.ts']);
+        assert.ok(formatEpicSeams({ seamFiles: [], unreviewedCommits }).includes('- …and 1 more unreviewed commits'));
+    });
+
     test('every seam file is a priority file, beyond the display cap', () => {
         const seamFiles = Array.from({ length: EPIC_SEAM_FILES_MAX + 1 }, (_, i) => ({ path: `seam${i}.ts`, issues: [1, 2] }));
         const priority = epicPriorityFiles({ seamFiles, unreviewedCommits: [] }, seamFiles.map(seam => seam.path));
@@ -319,6 +328,40 @@ describe('collectEpicSeams', () => {
         assert.ok(seams.text.includes('- direct-1 Direct'));
         assert.ok(!seams.text.includes('own-255'));
         assert.ok(seams.text.includes('— 1:'));
+    });
+
+    test('a file touched only by the unreviewed commit past the display cap is a priority file and kept under a tight budget', async () => {
+        // 31 unreviewed commits: the first 30 touch src/a.ts, the 31st alone touches src/integration.ts.
+        const epicCommits = Array.from({ length: EPIC_UNREVIEWED_COMMITS_MAX + 1 }, (_, i) => ({ sha: `direct-${i}`, commit: { message: `direct ${i}` }, parents: [{}] }));
+        const lastSha = `direct-${EPIC_UNREVIEWED_COMMITS_MAX}`;
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900 ? epicCommits : []),
+            'GET /repos/{owner}/{repo}/commits/{ref}': (p: Record<string, unknown>) => ({
+                files: [{ filename: p.ref === lastSha ? 'src/integration.ts' : 'src/a.ts' }],
+            }),
+        }));
+        const diffFiles = [file('src/small-a.ts', 5), file('src/small-b.ts', 6), file('src/integration.ts', 60), file('docs/guide.md', 3)];
+        const seams = await collectEpicSeams(github, context, {
+            repoOwner: 'o', repoName: 'r', changedFiles: [...diffFiles.map(f => f.filename), 'src/a.ts'], logger,
+        });
+        assert.ok(seams);
+        // Display stays capped; the 31st commit is only counted.
+        assert.ok(!seams.text.includes(lastSha));
+        assert.ok(seams.text.includes('- …and 1 more unreviewed commits'));
+        assert.ok(seams.text.includes(`— ${EPIC_UNREVIEWED_COMMITS_MAX + 1}:`));
+        // Its file still keeps priority.
+        assert.ok(seams.priorityFiles.has('src/integration.ts'));
+        assert.ok(github.calls.some(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}' && call.params.ref === lastSha));
+
+        const prepared = preparePRDiff(diffFiles, 4_000_000);
+        const fullPrompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const section = prepared.files.find(f => f.filename === 'src/integration.ts')!.section;
+        const budget = fullPrompt.estimatedTokens - Math.ceil(section.length / 8);
+        const plain = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: prepared });
+        assert.ok(plain.budgetOmittedFiles.includes('src/integration.ts'), 'without priority the integration change is dropped');
+        const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles: seams.priorityFiles } });
+        assert.ok(!prioritised.budgetOmittedFiles.includes('src/integration.ts'), 'the 31st commit\'s file is retained');
+        assert.ok(prioritised.budgetOmittedFiles.length > 0);
     });
 
     for (const [name, route] of [
