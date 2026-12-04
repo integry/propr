@@ -9,6 +9,7 @@ import {
   VISUAL_PREVIEW_MANIFEST,
   VISUAL_PREVIEW_RUNTIME_DIRECTORIES,
   VISUAL_PREVIEW_TYPES,
+  publishableVisualPreviewTypes,
   redactVisualPreviewPaths,
 } from './visualPreviewPaths.js';
 
@@ -18,6 +19,7 @@ export {
   VISUAL_PREVIEW_RUNTIME_DIRECTORIES,
   VISUAL_PREVIEW_SOURCE_DIRECTORY,
   VISUAL_PREVIEW_TYPES,
+  publishableVisualPreviewTypes,
   redactVisualPreviewValue,
   redactVisualPreviewPaths,
 } from './visualPreviewPaths.js';
@@ -135,15 +137,6 @@ export interface PrepareVisualPreviewEvidenceOptions {
 export interface PreparedVisualPreviewEvidence {
   evidence: VisualPreviewEvidence;
   temporaryDirectory?: string;
-}
-
-/**
- * Types a run may publish: those captured on the agent's own initiative plus
- * those a user may request explicitly.
- */
-export function publishableVisualPreviewTypes(settings: VisualPreviewSettings): VisualPreviewType[] {
-  const requestable: readonly VisualPreviewType[] = settings.requestableTypes ?? VISUAL_PREVIEW_TYPES;
-  return VISUAL_PREVIEW_TYPES.filter(type => settings.types.includes(type) || requestable.includes(type));
 }
 
 function previewTypeForPath(filePath: string): VisualPreviewType | null {
@@ -310,10 +303,8 @@ export async function collectVisualPreviewEvidence({
     });
   }
 
-  return {
-    assets, toolSuggestions: toolSuggestions.slice(0, 5), githubAttachmentCapacity: capacity, originalCapacity,
-    ...(disallowedTypes.length > 0 ? { disallowedTypes } : {}),
-  };
+  const disallowed = disallowedTypes.length > 0 ? { disallowedTypes } : {};
+  return { assets, toolSuggestions: toolSuggestions.slice(0, 5), githubAttachmentCapacity: capacity, originalCapacity, ...disallowed };
 }
 
 function safeTemporaryName(taskId: string): string {

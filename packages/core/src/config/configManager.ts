@@ -119,9 +119,7 @@ interface ConfigSettings {
 function redactSettingsForLog(settings: ConfigSettings): ConfigSettings {
     const redacted: ConfigSettings = {};
     for (const [key, value] of Object.entries(settings)) {
-        redacted[key] = /(api[_-]?key|token|secret|password|credential)/i.test(key)
-            ? '[REDACTED]'
-            : value;
+        redacted[key] = /(api[_-]?key|token|secret|password|credential)/i.test(key) ? '[REDACTED]' : value;
     }
     return redacted;
 }
