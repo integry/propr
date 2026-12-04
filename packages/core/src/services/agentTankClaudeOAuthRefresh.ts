@@ -145,7 +145,8 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         return { status: 'unwritable', mtimeMs };
     }
 
-    try {
+    // Nested helpers keep each step small while the whole stays serializable.
+    const requestToken = async (): Promise<{ data: Record<string, unknown> } | { outcome: RefreshOutcome }> => {
         const response = await fetchImpl(request.endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'User-Agent': 'claude-code/2.1.0' },
@@ -157,22 +158,14 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             }),
             signal: AbortSignal.timeout(request.timeoutMs),
         });
-        if (!response.ok) return { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` };
-
+        if (!response.ok) return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` } };
         const data = await response.json() as Record<string, unknown>;
         if (typeof data.access_token !== 'string' || !data.access_token.trim()) {
-            return { status: 'failed', mtimeMs, detail: 'no access token in response' };
+            return { outcome: { status: 'failed', mtimeMs, detail: 'no access token in response' } };
         }
-
-        // A login or another refresh may have replaced the file meanwhile; its
-        // credentials win over ours.
-        const latest = read();
-        if (!latest.oauth || latest.oauth.refreshToken !== oauth.refreshToken) {
-            return latest.oauth && !isExpired(latest.oauth.expiresAt)
-                ? { status: 'fresh', mtimeMs: latest.stat.mtimeMs }
-                : { status: 'failed', mtimeMs: latest.stat.mtimeMs, detail: 'credentials changed during refresh' };
-        }
-
+        return { data };
+    };
+    const persist = (latest: ReturnType<typeof read>, data: Record<string, unknown>): RefreshOutcome => {
         const lifetimeMs = typeof data.expires_in === 'number' ? Math.round(data.expires_in * 1000) : NaN;
         const hasExpiry = lifetimeMs > 0 && Number.isFinite(lifetimeMs);
         const updated: Record<string, unknown> = { ...latest.oauth, accessToken: data.access_token };
@@ -195,6 +188,21 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         return hasExpiry && !isExpired(updated.expiresAt)
             ? { status: 'refreshed', mtimeMs: written }
             : { status: 'failed', mtimeMs: written, detail: 'no usable expiry in response' };
+    };
+
+    try {
+        const token = await requestToken();
+        if ('outcome' in token) return token.outcome;
+
+        // A login or another refresh may have replaced the file meanwhile; its
+        // credentials win over ours.
+        const latest = read();
+        if (!latest.oauth || latest.oauth.refreshToken !== oauth.refreshToken) {
+            return latest.oauth && !isExpired(latest.oauth.expiresAt)
+                ? { status: 'fresh', mtimeMs: latest.stat.mtimeMs }
+                : { status: 'failed', mtimeMs: latest.stat.mtimeMs, detail: 'credentials changed during refresh' };
+        }
+        return persist(latest, token.data);
     } catch (error) {
         // Only the name: parser messages can quote the response body.
         return { status: 'failed', mtimeMs, detail: (error as Error).name };
