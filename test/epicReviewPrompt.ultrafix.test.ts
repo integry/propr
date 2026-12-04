@@ -1,0 +1,273 @@
+/**
+ * Ultrafix review cycles on an epic pull request (issue #4002) go through the
+ * same review job as `/review`, so they carry the same epic integration
+ * prompt: the plan replaces the epic PR body as the objective and the plan
+ * and progress section and integration guidance are present. Only GitHub,
+ * settings, routing, Ultrafix state and persistence are stubbed; the review
+ * job, runner and prompt builder are real.
+ */
+import assert from 'node:assert/strict';
+import { after, mock, test } from 'node:test';
+import type { EpicReviewContext } from '@propr/core';
+
+process.env.PROPR_DEMO_MODE = 'true';
+const core = await import('@propr/core');
+const shared = await import('@propr/shared');
+const realContextHelpers = await import('../src/jobs/reviewContextHelpers.js');
+const realJobHelpers = await import('../src/jobs/prCommentJobHelpers.js');
+const realJobUtils = await import('../src/jobs/prCommentJobUtils.js');
+const realAgentUtils = await import('../src/jobs/prCommentAgentUtils.js');
+const realNetworkEgress = await import('../src/jobs/networkEgress.js');
+const realRepositoryWorkflow = await import('../src/jobs/repositoryWorkflow.js');
+const realOrchestration = await import('../src/jobs/ultrafixOrchestrationService.js');
+const realReviewScope = await import('../src/jobs/ultrafixReviewScope.js');
+const realCiWaitNotice = await import('../src/jobs/ultrafixCiWaitNotice.js');
+const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+const { evalUltrafixScript } = await import('./fixtures/ultrafixRedisDouble.js');
+const { getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
+
+const BOT = 'propr-dev[bot]';
+const EPIC_BRANCH = '100-epic-review-plan-abc';
+const EPIC_PR_BODY = 'Epic pull request body that must not become the objective.';
+
+const epicContext: EpicReviewContext = {
+    repository: 'integry/propr', prNumber: 900, epicBranch: EPIC_BRANCH, headSha: 'epic-head',
+    plan: { draftId: 'draft-1', name: 'Epic reviews' }, executionMode: 'sequential',
+    issues: [
+        { issueNumber: 100, title: 'Resolve the plan', body: 'Add the resolver.', dependsOn: [], prNumber: 200, progress: 'merged',
+            review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
+        { issueNumber: 101, title: 'Integration prompt', body: 'Render the epic section.', dependsOn: [100], prNumber: 201, progress: 'merged',
+            review: { score: 7, goal: 8, goalReached: false, blockerCount: 2, source: 'review' } },
+        { issueNumber: 102, title: 'Docs', body: 'Document it.', dependsOn: [101], prNumber: null, progress: 'pending', review: null },
+    ],
+    complete: false, previousReviewHeadSha: null,
+};
+
+const prData = { data: {
+    head: { sha: 'epic-head', ref: EPIC_BRANCH, repo: { name: 'propr', owner: { login: 'integry' } } },
+    body: EPIC_PR_BODY, labels: [], user: { login: 'integry' }, title: 'Epic: epic reviews',
+} };
+
+// The PR's first linked issue is #102, which the plan has not merged yet; its
+// criteria are outside the epic objective (review finding F1).
+const EXCLUDED_ISSUE_CRITERION = 'Document the epic review in the planning guide.';
+const linkedIssueAcceptanceCriteria = [{ id: 'AC1', text: EXCLUDED_ISSUE_CRITERION }];
+let epicResolves = true;
+
+const prompts: string[] = [];
+const resolverCalls: Array<{ repository: string; pullRequest: unknown }> = [];
+const retainedScopes: string[] = [];
+const registry = {
+    ensureInitialized: async () => undefined,
+    getAgentByAlias: () => ({ config: { alias: 'codex', type: 'codex' } }),
+    beginRoutingSession: () => ({
+        select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-6-astra' }),
+        analyze: async (prompt: string) => {
+            prompts.push(prompt);
+            return { response: '## Overall Evaluation\nok\n\nScore: 9/10', modelUsed: 'gpt-6-astra', executionTimeMs: 1, success: true };
+        },
+    }),
+};
+let commentId = 9000;
+const octokit = {
+    auth: async () => ({ token: 'token' }),
+    request: async () => ({ data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } }),
+};
+
+await mock.module('@propr/core', { namedExports: {
+    ...core,
+    AgentRegistry: { getInstance: () => registry },
+    getAuthenticatedOctokit: async () => octokit,
+    withRetry: async (fn: () => unknown) => fn(),
+    resolveEpicReviewContext: async (repository: string, pullRequest: unknown) => {
+        resolverCalls.push({ repository, pullRequest });
+        return epicResolves ? epicContext : null;
+    },
+} });
+await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
+    ...realContextHelpers,
+    fetchReviewContext: async () => {
+        const preparedDiff = preparePRDiff([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b' }], 4000000);
+        return {
+            allComments: [], commentHistory: '',
+            linkedIssueResult: { context: '', linkedIssueNumber: 102, linkedIssueLabels: [], acceptanceCriteria: linkedIssueAcceptanceCriteria },
+            prDiff: preparedDiff.files[0].section, preparedDiff,
+            changedFilePaths: ['src/a.ts'], fileContents: '', checkSummary: '', hasCurrentCheckFailure: false,
+        };
+    },
+} });
+await mock.module('../src/jobs/reviewRuntimeSettings.js', { namedExports: {
+    loadReviewRuntimeSettings: async () => ({
+        reviewPromptOverride: '', reviewContextEnabled: false, reviewContextModel: '', fastAnalysisModel: '',
+        configuredReviewMaxContextTokens: 0, reviewContextBudgetPercent: 100,
+    }),
+} });
+await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
+    resolveReviewAssignments: async () => [{ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }],
+} });
+await mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
+    ...realOrchestration,
+    loadState: async () => null,
+} });
+await mock.module('../src/jobs/ultrafixReviewScope.js', { namedExports: {
+    // The loop captures the first cycle's objective; record what it was offered
+    // and retain it through the real helper.
+    retainOriginalReviewScope: async (redis: never, params: { scope: string }) => {
+        retainedScopes.push(params.scope);
+        return realReviewScope.retainOriginalReviewScope(redis, params as never);
+    },
+} });
+await mock.module('../src/jobs/ultrafixCiWaitNotice.js', { namedExports: {
+    ...realCiWaitNotice,
+    postReviewStartingComment: async () => ({ data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } }),
+} });
+await mock.module('../src/jobs/ultrafixLoopContinuation.js', { namedExports: { continueUltrafixLoop: async () => ({ status: 'stopped' }) } });
+await mock.module('../src/jobs/prCommentJobHelpers.js', { namedExports: { ...realJobHelpers, updateTaskTitleForPR: async () => undefined } });
+await mock.module('../src/jobs/prCommentJobUtils.js', { namedExports: { ...realJobUtils, fetchOriginalContributionDiscussion: async () => '' } });
+await mock.module('../src/jobs/prCommentAgentUtils.js', { namedExports: { ...realAgentUtils, generateSummaryTitle: async () => 'Review' } });
+await mock.module('../src/jobs/networkEgress.js', { namedExports: {
+    ...realNetworkEgress, runWithNetworkPolicy: async (_options: unknown, execute: () => Promise<unknown>) => execute(),
+} });
+await mock.module('../src/jobs/repositoryWorkflow.js', { namedExports: { ...realRepositoryWorkflow, prepareRepositoryWorkflow: async () => undefined } });
+await mock.module('../src/jobs/reviewFindingNumberAllocator.js', { namedExports: {
+    buildReviewCommentWithReservedRecordRanges: async () => ({ reviewCommentBody: 'review', findingCount: 0, suggestionCount: 0 }),
+} });
+await mock.module('../src/jobs/reviewResultMetrics.js', { namedExports: { recordReviewMetrics: async () => undefined } });
+await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: { persistReviewScores: async () => undefined } });
+
+const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
+after(core.closeConnection);
+
+function createRedisDouble() {
+    const store = new Map<string, string>();
+    return {
+        store,
+        async get(key: string) { return store.get(key) ?? null; },
+        async set(key: string, value: string) { store.set(key, value); return 'OK'; },
+        async del(key: string) { store.delete(key); return 1; },
+        async eval(script: string, _keyCount: number, ...args: string[]) { return evalUltrafixScript(store, script, args); },
+    };
+}
+let redisClient: ReturnType<typeof createRedisDouble> = createRedisDouble();
+
+const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
+function runUltrafixReview() {
+    return executeReviewProcessing({
+        job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { workEpoch: 1 } } },
+        context: { pullRequestNumber: 900, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
+        llm: null, taskId: 'ultrafix-review-task', redisClient,
+        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        state: {},
+        validatePRAndComments: async () => ({
+            skip: false, prData, llm: null,
+            unprocessedComments: [{ id: 800, body: '/review', author: 'propr-dev[bot]', type: 'issue' }],
+        }),
+    } as never);
+}
+
+test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', async () => {
+    const result = await runUltrafixReview();
+
+    assert.equal(result.status, 'complete');
+    assert.deepEqual(resolverCalls, [{ repository: 'integry/propr', pullRequest: { number: 900, headBranch: EPIC_BRANCH, headSha: 'epic-head' } }]);
+    assert.equal(prompts.length, 1);
+    const [prompt] = prompts;
+
+    assert.ok(prompt.includes('**EPIC PLAN AND PROGRESS'));
+    for (const issue of ['#100', '#101', '#102']) assert.ok(prompt.includes(`- ${issue} `), `plan issue ${issue} is listed`);
+    assert.ok(prompt.includes('last review: 7/10, goal 8, 2 blockers'));
+    assert.ok(prompt.includes(shared.EPIC_INTEGRATION_REVIEW_GUIDANCE));
+    assert.ok(!prompt.includes('**Change size'));
+
+    // The plan, not the epic PR body, is the objective the Ultrafix loop retains.
+    assert.equal(retainedScopes.length, 1);
+    assert.ok(retainedScopes[0].startsWith('**Epic plan:** Epic reviews'));
+    assert.ok(!prompt.includes(EPIC_PR_BODY));
+    const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+    assert.ok(objective.includes('**Issue #100:** Resolve the plan') && objective.includes('**Issue #101:** Integration prompt'));
+    assert.ok(!objective.includes('**Issue #102:**'), 'an issue not yet merged is not part of the objective');
+
+    // The excluded first linked issue's criteria are not merge criteria of the epic review.
+    assert.ok(!prompt.includes('**ACCEPTANCE CRITERIA'), 'no linked-issue acceptance criteria section');
+    assert.ok(!prompt.includes(EXCLUDED_ISSUE_CRITERION));
+});
+
+test('when the epic plan does not resolve, the linked issue acceptance criteria are kept', async () => {
+    epicResolves = false;
+    prompts.length = 0;
+    try {
+        const result = await runUltrafixReview();
+        assert.equal(result.status, 'complete');
+        assert.equal(prompts.length, 1);
+        const [prompt] = prompts;
+        assert.ok(!prompt.includes('**EPIC PLAN AND PROGRESS'));
+        assert.ok(prompt.includes('**ACCEPTANCE CRITERIA'));
+        assert.ok(prompt.includes(`AC1`) && prompt.includes(EXCLUDED_ISSUE_CRITERION));
+    } finally {
+        epicResolves = true;
+    }
+});
+
+test('a fallback objective captured while the plan could not be read is replaced once the plan resolves', async () => {
+    // A live loop at work epoch 1, so the real retention helper captures scope.
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    // The resolver swallows a database read failure as null, so the first cycle falls back.
+    epicResolves = false;
+    prompts.length = 0;
+    try {
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.ok(prompts[0].includes(EPIC_PR_BODY), 'the fallback cycle reviews against the PR body');
+
+        epicResolves = true;
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+            assert.equal((await runUltrafixReview()).status, 'complete');
+            const prompt = prompts[prompts.length - 1];
+            assert.ok(prompt.includes('**EPIC PLAN AND PROGRESS'));
+            const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+            assert.ok(objective.includes('**Epic plan:** Epic reviews'), 'the plan objective replaces the retained fallback');
+            assert.ok(!prompt.includes(EPIC_PR_BODY), 'the retained fallback no longer reaches the reviewer');
+        }
+        const state = await realOrchestration.loadState(redisClient as never, 'integry', 'propr', 900);
+        assert.ok(state?.originalScope?.startsWith('**Epic plan:** Epic reviews'));
+        assert.equal(state?.originalScopeIsEpic, true);
+    } finally {
+        epicResolves = true;
+        redisClient = createRedisDouble();
+    }
+});
+
+test('a retained epic objective stays an epic review when a later cycle cannot resolve the plan', async () => {
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    prompts.length = 0;
+    try {
+        epicResolves = true;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const resolvedPrompt = prompts[0];
+
+        // The resolver swallows a database read failure as null on the next cycle.
+        epicResolves = false;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const prompt = prompts[1];
+
+        const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+        assert.ok(objective.includes('**Epic plan:** Epic reviews'), 'the retained epic objective is kept');
+        assert.ok(!prompt.includes(EPIC_PR_BODY));
+        // The plan section, guidance and criteria exclusion stay consistent with that objective.
+        assert.ok(prompt.includes('**EPIC PLAN AND PROGRESS'));
+        assert.ok(prompt.includes('last review: 7/10, goal 8, 2 blockers'));
+        assert.ok(prompt.includes(shared.EPIC_INTEGRATION_REVIEW_GUIDANCE));
+        assert.ok(!prompt.includes('**Change size'));
+        assert.ok(!prompt.includes('**ACCEPTANCE CRITERIA'));
+        assert.ok(!prompt.includes(EXCLUDED_ISSUE_CRITERION), 'the excluded pending issue criteria are not restored');
+        assert.equal(prompt, resolvedPrompt, 'the unresolved cycle reviews the same scope as the resolved one');
+    } finally {
+        epicResolves = true;
+        redisClient = createRedisDouble();
+    }
+});

@@ -94,6 +94,10 @@ After finalization, ProPR runs the planned work in a controlled way:
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
 
+### Reviewing An Epic Pull Request
+
+Every issue's pull request is reviewed against the epic branch before it merges, so a review of the epic pull request itself (`/review`, or an [`/ultrafix`](./pr-commands.md#ultrafix) cycle) is an integration review rather than a second review of every issue. ProPR finds the epic's plan from its database and gives the reviewer the plan and progress: each plan issue with its state, pull request, dependencies and last review score. The objective becomes the plan name plus each merged issue's title and body summary. The reviewer looks for problems between issues: mismatched interfaces, duplicated helpers, inconsistent naming, earlier work a later issue broke or left dead, merged outcomes that no longer hold, and whole-epic concerns such as migration ordering, documentation and checks that fail only on the combined diff. Each integration problem it reports names the issues involved. If the plan cannot be found, the epic PR gets an ordinary review. See [Epic pull requests](./pr-commands.md#epic-pull-requests) for the prompt details.
+
 For larger work, combine this with [Work Splitting](./work-splitting.md) so the final pull requests stay reviewable. For a step-by-step walkthrough, see the [Planner Studio tutorial](../tutorials/planner-studio.md).
 
 ## Planning Only

@@ -58,7 +58,7 @@ const pullRequest = { number: 900, headBranch: EPIC, headSha: 'head-2' };
 const draft = {
   draft_id: 'draft-1', name: 'Review plan', context_config: JSON.stringify({ epicLabel: `base-${EPIC}` }),
   plan_json: JSON.stringify([
-    { id: 'a', title: 'First task', issue_number: 100 },
+    { id: 'a', title: 'First task', body: 'Add the parser.', issue_number: 100 },
     { id: 'b', title: 'Second task', issue_number: 101 },
     { id: 'c', title: 'Third task', issue_number: 102 },
   ]),
@@ -82,11 +82,11 @@ test('a sequential epic maps every plan issue with its progress, pull request, d
     repository: 'acme/repo', prNumber: 900, epicBranch: EPIC, headSha: 'head-2',
     plan: { draftId: 'draft-1', name: 'Review plan' }, executionMode: 'sequential',
     issues: [
-      { issueNumber: 100, title: 'First task', dependsOn: [], prNumber: 200, progress: 'merged',
+      { issueNumber: 100, title: 'First task', body: 'Add the parser.', dependsOn: [], prNumber: 200, progress: 'merged',
         review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
-      { issueNumber: 101, title: 'Second task', dependsOn: [100], prNumber: 201, progress: 'in_progress',
+      { issueNumber: 101, title: 'Second task', body: '', dependsOn: [100], prNumber: 201, progress: 'in_progress',
         review: { score: 6, goal: null, goalReached: null, blockerCount: 2, source: 'review' } },
-      { issueNumber: 102, title: 'Third task', dependsOn: [101], prNumber: null, progress: 'pending', review: null },
+      { issueNumber: 102, title: 'Third task', body: '', dependsOn: [101], prNumber: null, progress: 'pending', review: null },
     ],
     complete: false, previousReviewHeadSha: 'head-1',
   });
@@ -179,10 +179,10 @@ test('the loader resolves an epic PR from the database: queue skips, newest scor
   assert.deepEqual(context.plan, { draftId: 'draft-1', name: 'Review plan' });
   assert.equal(context.executionMode, 'graph');
   assert.deepEqual(context.issues, [
-    { issueNumber: 100, title: 'First task', dependsOn: [], prNumber: 200, progress: 'merged',
+    { issueNumber: 100, title: 'First task', body: 'Add the parser.', dependsOn: [], prNumber: 200, progress: 'merged',
       review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
-    { issueNumber: 101, title: 'Second task', dependsOn: [100], prNumber: 201, progress: 'skipped', review: null },
-    { issueNumber: 102, title: 'Third task', dependsOn: [100], prNumber: 202, progress: 'in_progress',
+    { issueNumber: 101, title: 'Second task', body: '', dependsOn: [100], prNumber: 201, progress: 'skipped', review: null },
+    { issueNumber: 102, title: 'Third task', body: '', dependsOn: [100], prNumber: 202, progress: 'in_progress',
       review: { score: 5, goal: null, goalReached: null, blockerCount: 3, source: 'review' } },
   ]);
   assert.equal(context.complete, false);

@@ -54,6 +54,8 @@ export interface RunReviewsContext {
     originalTaskSpec: string;
     /** Formatted follow-up requests ProPR accepted and completed on this PR. */
     authorizedFollowups?: string;
+    /** Epic plan and progress; set only for an epic PR whose plan resolved. */
+    epicPlan?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     commandInstructions?: string;
@@ -107,6 +109,7 @@ export async function runSingleReview(
             originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria, repoOwner, repoName, instructions: ctx.commandInstructions,
             fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
+            ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),

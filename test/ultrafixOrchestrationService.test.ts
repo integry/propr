@@ -22,6 +22,7 @@ import {
     type UltrafixLoopState,
     type StartLoopOptions,
 } from '../src/jobs/ultrafixOrchestrationService.js';
+import { retainOriginalReviewScope } from '../src/jobs/ultrafixReviewScope.js';
 import {
     clearUltrafixStateForLabelRemoval,
     withUltrafixLabelTransition,
@@ -287,6 +288,56 @@ describe('immutable scope and finding lifecycle', () => {
         }), 'Legacy objective');
         const state = await loadState(redis as any, 'o', 'r', 4);
         assert.strictEqual(state?.originalScopeCaptured, true);
+    });
+
+    test('a resolved epic objective replaces a captured fallback once, then is retained', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 5 }));
+        const params = { owner: 'o', repo: 'r', pr: 5 };
+
+        // The plan could not be read: the PR-body fallback is captured.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'PR body fallback' }), { scope: 'PR body fallback' });
+        // The plan resolves on a later cycle: its objective replaces the fallback.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective', epicPlan: 'Plan v1' }),
+            { scope: 'Epic objective', epicPlan: 'Plan v1' });
+        // Later epic cycles keep the first epic objective with the latest resolved progress.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective, later progress', epicPlan: 'Plan v2' }),
+            { scope: 'Epic objective', epicPlan: 'Plan v2' });
+        // A later cycle whose plan cannot be read keeps the epic objective and its last plan.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'PR body fallback' }),
+            { scope: 'Epic objective', epicPlan: 'Plan v2' });
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'Epic objective');
+
+        const state = await loadState(redis as any, 'o', 'r', 5);
+        assert.strictEqual(state?.originalScope, 'Epic objective');
+        assert.strictEqual(state?.originalScopeIsEpic, true);
+        assert.strictEqual(state?.originalScopeEpicPlan, 'Plan v2');
+    });
+
+    test('a retained epic objective captured without a stored plan is still an epic scope', async () => {
+        const redis = createMockRedis();
+        const state = createDefaultState({ owner: 'o', repo: 'r', pr: 8 });
+        Object.assign(state, { originalScope: 'Epic objective', originalScopeCaptured: true, originalScopeIsEpic: true });
+        await saveState(redis as any, state);
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { owner: 'o', repo: 'r', pr: 8, scope: 'PR body fallback' }),
+            { scope: 'Epic objective', epicPlan: '' });
+    });
+
+    test('a resolved epic objective replaces populated legacy scope and a captured empty scope', async () => {
+        const redis = createMockRedis();
+        const legacyState = createDefaultState({ owner: 'o', repo: 'r', pr: 6 });
+        legacyState.originalScope = 'Legacy objective';
+        delete legacyState.originalScopeCaptured;
+        await saveState(redis as any, legacyState);
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 6, scope: 'Epic objective', epicPlan: 'Plan',
+        }), { scope: 'Epic objective', epicPlan: 'Plan' });
+
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 7 }));
+        assert.strictEqual(await retainOriginalScope(redis as any, { owner: 'o', repo: 'r', pr: 7, scope: '' }), '');
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 7, scope: 'Epic objective', epicPlan: 'Plan',
+        }), { scope: 'Epic objective', epicPlan: 'Plan' });
     });
 
     test('tracks selected blockers through fix and resolves them on the next review', async () => {
