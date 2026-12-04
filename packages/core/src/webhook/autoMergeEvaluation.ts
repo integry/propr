@@ -6,6 +6,7 @@
  */
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
+import { resolveEpicReviewContext } from '../services/epicReviewContext.js';
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 
@@ -33,6 +34,17 @@ export interface AutoMergeEligibilityContext {
     log: ReturnType<typeof logger.withCorrelation>;
     /** Linked-issue label reader; defaults to {@link readLinkedIssueAutoMergeLabel} with the App identity. */
     readLinkedIssueLabel?: (owner: string, repoName: string, prNumber: number) => Promise<boolean | null>;
+    /**
+     * Whether an epic PR's plan is complete (every plan issue merged or
+     * skipped); null when the plan cannot be resolved. Defaults to the epic
+     * review context read from the database.
+     */
+    readEpicComplete?: (repository: string, prNumber: number, headBranch: string) => Promise<boolean | null>;
+}
+
+async function readEpicCompleteFromPlan(repository: string, prNumber: number, headBranch: string): Promise<boolean | null> {
+    const context = await resolveEpicReviewContext(repository, { number: prNumber, headBranch, headSha: null });
+    return context ? context.complete : null;
 }
 
 /**
@@ -40,7 +52,8 @@ export interface AutoMergeEligibilityContext {
  * Eligible: `pr_label` (the PR, epic or not, carries `auto-merge`) or
  * `linked_issue_label`. Ineligible: `ultrafix_failed`, `ultrafix_not_succeeded`
  * (the `ultrafix` label remains without a successful completion),
- * `epic_without_label` or `no_auto_merge_label`. Transient: `ultrafix_active`,
+ * `epic_incomplete` (an epic PR whose plan still has issues neither merged nor
+ * skipped), `epic_without_label` or `no_auto_merge_label`. Transient: `ultrafix_active`,
  * `ultrafix_state_unavailable` or `linked_issue_unavailable`.
  */
 export type AutoMergeEligibilityReason =
@@ -50,6 +63,7 @@ export type AutoMergeEligibilityReason =
     | 'ultrafix_failed'
     | 'ultrafix_state_unavailable'
     | 'ultrafix_not_succeeded'
+    | 'epic_incomplete'
     | 'epic_without_label'
     | 'linked_issue_unavailable'
     | 'no_auto_merge_label';
@@ -98,6 +112,13 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     }
 
     if (isEpicBranch(prInfo.headBranch)) {
+        // A review of an incomplete epic judged only its progress so far, so the
+        // epic merges only once its plan is done. An unresolvable plan keeps the label rule.
+        const complete = await (ctx.readEpicComplete ?? readEpicCompleteFromPlan)(`${owner}/${repoName}`, prNumber, prInfo.headBranch);
+        if (complete === false) {
+            log.info({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan has issues that are not merged, skipping auto-merge');
+            return result('ineligible', 'epic_incomplete');
+        }
         if (!prInfo.hasLabel) {
             log.debug({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR does not have auto-merge label, skipping merge');
             return result('ineligible', 'epic_without_label');

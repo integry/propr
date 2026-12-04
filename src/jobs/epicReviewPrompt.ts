@@ -62,3 +62,61 @@ export function buildEpicReviewObjective(context: EpicReviewContext): string {
     const header = `**Epic plan:** ${planName(context)}\nThis epic pull request delivers the merged plan issues below.\n`;
     return merged.length > 0 ? `${header}\n${items.join('')}---\n` : `${header}\nNo plan issue has been merged into the epic branch yet.\n`;
 }
+
+/**
+ * The plan issues merged since the previous review of the epic PR, in plan
+ * order: merged now but not in the set that review recorded. Null when there
+ * was no previous review or it recorded no merged set, so nothing can be said.
+ */
+export function epicIssuesMergedSincePreviousReview(context: EpicReviewContext): EpicReviewIssue[] | null {
+    if (!context.previousReviewHeadSha || !context.previousReviewMergedIssues) return null;
+    const before = new Set(context.previousReviewMergedIssues);
+    return context.issues.filter(issue => issue.progress === 'merged' && !before.has(issue.issueNumber));
+}
+
+/** `#12 Title` lines. */
+function issueLines(issues: readonly EpicReviewIssue[], withState = false): string {
+    return issues.map(issue => `- #${issue.issueNumber} ${issue.title}${withState ? ` (${PROGRESS_LABELS[issue.progress]})` : ''}`).join('\n');
+}
+
+/** The first line of the Overall Evaluation of a partial epic review. */
+export function partialEpicReviewLine(context: Pick<EpicReviewContext, 'issues'>): string {
+    const merged = context.issues.filter(issue => issue.progress === 'merged').length;
+    return `Partial epic review: ${merged} of ${context.issues.length} issues merged`;
+}
+
+/**
+ * The scope of an epic review: for an incomplete epic, the merged and
+ * not-yet-implemented issues with the rule that only the merged ones are
+ * judged; for a repeat review, the issues merged since the previous review.
+ * Undefined when there is nothing to add (a complete epic reviewed for the
+ * first time, or whose earlier review recorded no merged issues).
+ */
+export function formatEpicReviewScope(context: EpicReviewContext): string | undefined {
+    const parts: string[] = [];
+    if (!context.complete) {
+        const merged = context.issues.filter(issue => issue.progress === 'merged');
+        const notYet = context.issues.filter(issue => issue.progress === 'pending' || issue.progress === 'in_progress');
+        const skipped = context.issues.filter(issue => issue.progress === 'skipped');
+        parts.push(
+            `This epic is not complete: ${merged.length} of ${context.issues.length} plan issues are merged into the epic branch. `
+            + 'This is a partial epic review of the progress so far, not the final review of the epic.',
+            `Merged issues (${merged.length}; judge only these):\n${merged.length > 0 ? issueLines(merged) : '- none'}`,
+            `Not yet implemented issues (${notYet.length}; pending or in progress, not judged):\n${notYet.length > 0 ? issueLines(notYet, true) : '- none'}`,
+            ...(skipped.length > 0 ? [`Skipped issues (${skipped.length}; not part of the epic):\n${issueLines(skipped)}`] : []),
+            'Scoping rule: judge only the merged issues. Work that a not-yet-implemented issue will add — a missing consumer, '
+            + 'a stub it will fill, an interface nothing uses yet — is never a finding. Report a seam to a not-yet-implemented '
+            + 'issue only as an S# suggestion, and only when the merged code already contradicts what the plan says that issue needs.',
+        );
+    }
+    const mergedSince = epicIssuesMergedSincePreviousReview(context);
+    if (mergedSince !== null) {
+        const head = `\`${context.previousReviewHeadSha!.slice(0, 12)}\``;
+        parts.push(mergedSince.length > 0
+            ? `Issues merged since the previous review of this epic pull request (head ${head}):\n${issueLines(mergedSince)}\n`
+              + 'Concentrate this review on these issues and the seams they touch; the issues merged before were already reviewed.'
+            : `No plan issue was merged since the previous review of this epic pull request (head ${head}). `
+              + 'Concentrate on the changes made since that review.');
+    }
+    return parts.length > 0 ? parts.join('\n\n') : undefined;
+}
