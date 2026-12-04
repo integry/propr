@@ -69,6 +69,12 @@ export interface ReviewPromptOptions {
      * rendered inside the epic section after the plan. Trimmed before the plan.
      */
     epicSeams?: string;
+    /**
+     * Unresolved findings carried from the reviews of merged plan issues (see
+     * `formatEpicCarriedFindings`). Rendered only in an epic review; trimmed
+     * by the budget before the epic plan.
+     */
+    epicCarriedFindings?: string;
 }
 
 const countWords = (text: string | undefined): number => text?.trim() ? text.trim().split(/\s+/).length : 0;
@@ -155,6 +161,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         reviewPromptOverride,
         epicPlan,
         epicSeams,
+        epicCarriedFindings,
     } = options;
     const epicReview = epicPlan !== undefined;
 
@@ -192,6 +199,9 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicSeamsSection = epicSeams
         ? `\n**EPIC SEAMS (where the merged issues meet; review these closely):**\n${epicSeams}\n`
         : '';
+    const epicCarriedFindingsSection = epicReview && epicCarriedFindings
+        ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
+        : '';
     const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
 
     const checkSummarySection = checkSummary
@@ -209,7 +219,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}${epicSeamsSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}${epicSeamsSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -322,7 +332,7 @@ Do NOT modify any files. This is a read-only review.`;
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
 const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'originalTaskSpec' | 'epicPlan'
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'epicCarriedFindings' | 'originalTaskSpec' | 'epicPlan'
     | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
@@ -330,6 +340,8 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * whole changed files) goes first; the changed-code diff next; the objective,
  * review request and operator instructions only once everything else is gone.
  * The epic seam lists are navigation aids for the diff and go right after it.
+ * Findings carried from issue reviews are leads, not scope: they go after the
+ * seams and before the objective and the epic plan.
  * The epic plan and progress is scope text too: it outlasts the plan-derived
  * objective, whose issue summaries are the larger part. Authorized follow-ups
  * outlast the original objective they amend, and are listed newest first so a
@@ -341,6 +353,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['fileContents', 'changed file contents'],
     ['prDiff', 'PR diff'],
     ['epicSeams', 'epic seam files and unreviewed commits'],
+    ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
     ['authorizedFollowups', 'authorized follow-up requests'],

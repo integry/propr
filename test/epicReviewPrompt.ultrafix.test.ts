@@ -206,6 +206,11 @@ test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', 
     assert.ok(prompt.includes(shared.EPIC_INTEGRATION_REVIEW_GUIDANCE));
     assert.ok(!prompt.includes('**Change size'));
 
+    // #101 merged below its goal; this octokit double cannot list its comments, so it carries its score only.
+    const carried = prompt.slice(prompt.indexOf('**UNRESOLVED FINDINGS FROM ISSUE REVIEWS'), prompt.indexOf('**PR Diff'));
+    assert.ok(carried.includes('- Issue #101, pull request #201 (score 7/10, goal 8, 2 blockers): findings unavailable'));
+    assert.ok(!carried.includes('#100') && !carried.includes('#102'), 'a resolved issue and a pending issue carry nothing');
+
     // The plan, not the epic PR body, is the objective the Ultrafix loop retains.
     assert.equal(retainedScopes.length, 1);
     assert.ok(retainedScopes[0].startsWith('**Epic plan:** Epic reviews'));

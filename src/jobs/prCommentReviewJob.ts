@@ -37,6 +37,7 @@ import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { buildEpicReviewObjective, formatEpicReviewPlan } from './epicReviewPrompt.js';
 import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
+import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues } from './epicCarriedFindings.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -158,13 +159,18 @@ async function resolveUltrafixHistoryMeta(
  * An epic PR with a resolvable plan is reviewed as an integration of its plan
  * issues: the plan, not the epic PR body, is the objective. Every review cycle
  * (/review and Ultrafix) comes through here. Any other pull request keeps the
- * given objective and has no epic plan.
+ * given objective and has no epic plan. Merged issues whose review left its
+ * goal unreached or blockers open carry their latest review's findings.
  */
 async function resolveReviewScope(
     prData: PRData,
-    ref: { repoOwner: string; repoName: string; pullRequestNumber: number; octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; changedFiles: readonly string[] },
+    ref: {
+        repoOwner: string; repoName: string; pullRequestNumber: number;
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        changedFiles: readonly string[]; reviewer: { login: string } | null | undefined;
+    },
     objective: string, correlatedLogger: Logger,
-): Promise<{ objective: string; epicPlan?: string; epicSeams?: EpicSeams }> {
+): Promise<{ objective: string; epicPlan?: string; epicSeams?: EpicSeams; epicCarriedFindings?: string }> {
     const context = await resolveEpicReviewContext(`${ref.repoOwner}/${ref.repoName}`, {
         number: ref.pullRequestNumber, headBranch: prData.data.head.ref, headSha: prData.data.head.sha ?? null,
     });
@@ -175,7 +181,19 @@ async function resolveReviewScope(
     const epicSeams = await collectEpicSeams(ref.octokit as unknown as EpicSeamsGitHub, context, {
         repoOwner: ref.repoOwner, repoName: ref.repoName, changedFiles: ref.changedFiles, logger: correlatedLogger,
     });
-    return { objective: buildEpicReviewObjective(context), epicPlan: formatEpicReviewPlan(context), ...(epicSeams && { epicSeams }) };
+    const selection = selectEpicCarriedIssues(context);
+    const carriedFindings = await loadEpicCarriedFindings(ref.octokit, selection.carried, {
+        repoOwner: ref.repoOwner, repoName: ref.repoName, reviewerLogin: ref.reviewer?.login ?? getBotUsername(),
+        onError: (prNumber, error) => correlatedLogger.warn({ pullRequestNumber: ref.pullRequestNumber, issuePullRequest: prNumber, error: error.message },
+            'Could not read the latest review of a merged plan issue; carrying its score only'),
+    });
+    const epicCarriedFindings = formatEpicCarriedFindings(carriedFindings, selection.unreviewed);
+    return {
+        objective: buildEpicReviewObjective(context),
+        epicPlan: formatEpicReviewPlan(context),
+        ...(epicSeams && { epicSeams }),
+        ...(epicCarriedFindings && { epicCarriedFindings }),
+    };
 }
 
 async function handleSkippedPRValidation(
@@ -312,11 +330,14 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         titleContext: buildPrTaskTitleContextHistoryMetadata(titleContext),
     });
 
-    const reviewScope = await resolveReviewScope(prData!, { repoOwner, repoName, pullRequestNumber, octokit: state.octokit, changedFiles: changedFilePaths },
-        linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
+    const reviewScope = await resolveReviewScope(prData!, {
+        repoOwner, repoName, pullRequestNumber, octokit: state.octokit, changedFiles: changedFilePaths,
+        // Only reviews posted by ProPR's own identity are carried.
+        reviewer: state.startingWorkComment.data.user,
+    }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
     // The objective and the epic plan are taken together, so the objective, the integration
     // guidance and the acceptance criteria always describe the same scope.
-    const { objective: originalTaskSpec, epicPlan } = job.data.ultrafixMeta
+    const { objective: originalTaskSpec, epicPlan, epicCarriedFindings } = job.data.ultrafixMeta
         // A resolved plan replaces a fallback objective captured while the plan could not be read,
         // and a retained epic objective keeps its plan when a later cycle cannot read it.
         ? await retainOriginalReviewScope(redisClient, {
@@ -326,7 +347,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             scope: reviewScope.objective,
             workEpoch: job.data.ultrafixMeta.workEpoch ?? 0,
             epicPlan: reviewScope.epicPlan,
-        }).then(retained => ({ objective: retained.scope, epicPlan: retained.epicPlan }))
+            epicCarriedFindings: reviewScope.epicCarriedFindings,
+        }).then(retained => ({ objective: retained.scope, epicPlan: retained.epicPlan, epicCarriedFindings: retained.epicCarriedFindings }))
         : reviewScope;
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
@@ -386,6 +408,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             epicPlan,
             // Seams describe this head, so they are read on every cycle and never retained.
             ...(epicPlan !== undefined && reviewScope.epicSeams?.text && { epicSeams: reviewScope.epicSeams.text }),
+            // Rendered only with the epic plan, which the retained scope always pairs it with.
+            epicCarriedFindings,
             // The plan's merged issues are an epic review's objective, so the first linked
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
