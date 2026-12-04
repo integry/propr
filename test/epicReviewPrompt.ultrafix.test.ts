@@ -45,6 +45,12 @@ const prData = { data: {
     body: EPIC_PR_BODY, labels: [], user: { login: 'integry' }, title: 'Epic: epic reviews',
 } };
 
+// The PR's first linked issue is #102, which the plan has not merged yet; its
+// criteria are outside the epic objective (review finding F1).
+const EXCLUDED_ISSUE_CRITERION = 'Document the epic review in the planning guide.';
+const linkedIssueAcceptanceCriteria = [{ id: 'AC1', text: EXCLUDED_ISSUE_CRITERION }];
+let epicResolves = true;
+
 const prompts: string[] = [];
 const resolverCalls: Array<{ repository: string; pullRequest: unknown }> = [];
 const retainedScopes: string[] = [];
@@ -72,7 +78,7 @@ await mock.module('@propr/core', { namedExports: {
     withRetry: async (fn: () => unknown) => fn(),
     resolveEpicReviewContext: async (repository: string, pullRequest: unknown) => {
         resolverCalls.push({ repository, pullRequest });
-        return epicContext;
+        return epicResolves ? epicContext : null;
     },
 } });
 await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
@@ -81,7 +87,7 @@ await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
         const preparedDiff = preparePRDiff([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b' }], 4000000);
         return {
             allComments: [], commentHistory: '',
-            linkedIssueResult: { context: '', linkedIssueNumber: null, linkedIssueLabels: [] },
+            linkedIssueResult: { context: '', linkedIssueNumber: 102, linkedIssueLabels: [], acceptanceCriteria: linkedIssueAcceptanceCriteria },
             prDiff: preparedDiff.files[0].section, preparedDiff,
             changedFilePaths: ['src/a.ts'], fileContents: '', checkSummary: '', hasCurrentCheckFailure: false,
         };
@@ -123,9 +129,9 @@ await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: { per
 const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
 after(core.closeConnection);
 
-test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', async () => {
-    const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
-    const result = await executeReviewProcessing({
+const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
+function runUltrafixReview() {
+    return executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { workEpoch: 1 } } },
         context: { pullRequestNumber: 900, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'ultrafix-review-task', redisClient: {},
@@ -136,6 +142,10 @@ test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', 
             unprocessedComments: [{ id: 800, body: '/review', author: 'propr-dev[bot]', type: 'issue' }],
         }),
     } as never);
+}
+
+test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', async () => {
+    const result = await runUltrafixReview();
 
     assert.equal(result.status, 'complete');
     assert.deepEqual(resolverCalls, [{ repository: 'integry/propr', pullRequest: { number: 900, headBranch: EPIC_BRANCH, headSha: 'epic-head' } }]);
@@ -155,4 +165,24 @@ test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', 
     const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
     assert.ok(objective.includes('**Issue #100:** Resolve the plan') && objective.includes('**Issue #101:** Integration prompt'));
     assert.ok(!objective.includes('**Issue #102:**'), 'an issue not yet merged is not part of the objective');
+
+    // The excluded first linked issue's criteria are not merge criteria of the epic review.
+    assert.ok(!prompt.includes('**ACCEPTANCE CRITERIA'), 'no linked-issue acceptance criteria section');
+    assert.ok(!prompt.includes(EXCLUDED_ISSUE_CRITERION));
+});
+
+test('when the epic plan does not resolve, the linked issue acceptance criteria are kept', async () => {
+    epicResolves = false;
+    prompts.length = 0;
+    try {
+        const result = await runUltrafixReview();
+        assert.equal(result.status, 'complete');
+        assert.equal(prompts.length, 1);
+        const [prompt] = prompts;
+        assert.ok(!prompt.includes('**EPIC PLAN AND PROGRESS'));
+        assert.ok(prompt.includes('**ACCEPTANCE CRITERIA'));
+        assert.ok(prompt.includes(`AC1`) && prompt.includes(EXCLUDED_ISSUE_CRITERION));
+    } finally {
+        epicResolves = true;
+    }
 });
