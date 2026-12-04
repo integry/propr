@@ -1045,6 +1045,14 @@ describe('getPRAutoMergeInfo', () => {
         assert.strictEqual(await shouldAutoMergePR({ owner: 'owner', repoName: 'repo', prNumber: 42, headSha: 'abc', prInfo, log: mockLogger.withCorrelation('test-correlation') } as PRMergeContext), false);
     });
 
+    test('label removal preserves state when the state read fails', async () => {
+        resetMocks();
+        mockRedisGet.mock.mockImplementation(async () => { throw new Error('redis read failed'); });
+
+        await assert.rejects(clearUltrafixLoopStateForLabelRemoval('owner', 'repo', 42), /preserving it after label removal/);
+        assert.strictEqual(mockRedisDel.mock.callCount(), 0);
+    });
+
     test('label removal clears a running loop', async () => {
         resetMocks();
         mockRedisGet.mock.mockImplementation(async (key: string) => key.startsWith('ultrafix:state:')

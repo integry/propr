@@ -669,6 +669,15 @@ describe('shared label transition ownership', () => {
         assert.strictEqual(result, 'kept_failed');
     });
 
+    test('label removal propagates a failed state read instead of reporting it cleared', async () => {
+        await assert.rejects(clearUltrafixStateForLabelRemoval(
+            createTransitionRedis() as any,
+            { owner: 'acme', repo: 'web', pr: 42 },
+            async () => false,
+            async () => { throw new Error('Failed to load Ultrafix loop state; preserving it after label removal'); },
+        ), /preserving it after label removal/);
+    });
+
     test('confirmed current label removal clears state, while failed verification preserves it', async () => {
         const redis = createTransitionRedis();
         let clearCount = 0;
