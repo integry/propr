@@ -56,6 +56,10 @@ export interface RunReviewsContext {
     authorizedFollowups?: string;
     /** Epic plan and progress; set only for an epic PR whose plan resolved. */
     epicPlan?: string;
+    /** Epic review scope (merged and not-yet-implemented issues, issues merged since the previous review). */
+    epicScope?: string;
+    /** Required first Overall Evaluation line of a partial epic review. */
+    epicPartialLine?: string;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
     epicCarriedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
@@ -112,6 +116,7 @@ export async function runSingleReview(
             fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
             ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
+            epicScope: ctx.epicScope, epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,

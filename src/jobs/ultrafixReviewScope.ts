@@ -1,12 +1,25 @@
 import type { Redis } from 'ioredis';
 import { loadOwnedState, saveOwnedState } from './ultrafixOrchestrationService.js';
 
-interface ReviewScope { scope: string; epicPlan?: string; epicCarriedFindings?: string }
+/** The parts of an epic review, other than its plan section, derived from the same plan read. */
+export interface RetainedEpicReview {
+    epicScope?: string;
+    epicPartialLine?: string;
+    epicProgress?: { partial: boolean; mergedCount: number; totalCount: number; mergedIssues: readonly number[] };
+}
+
+interface ReviewScope { scope: string; epicPlan?: string; epicReview?: RetainedEpicReview; epicCarriedFindings?: string }
 
 /** The epic sections of a resolved review scope, or nothing for a non-epic one. */
-function epicSections(params: { epicPlan?: string; epicCarriedFindings?: string }): Omit<ReviewScope, 'scope'> {
+function epicSections(params: { epicPlan?: string; epicReview?: RetainedEpicReview; epicCarriedFindings?: string }): Omit<ReviewScope, 'scope'> {
     if (params.epicPlan === undefined) return {};
-    return { epicPlan: params.epicPlan, ...(params.epicCarriedFindings && { epicCarriedFindings: params.epicCarriedFindings }) };
+    // An epic review without scope details (a complete epic's first review) carries none.
+    const epicReview = params.epicReview && Object.keys(params.epicReview).length > 0 ? params.epicReview : undefined;
+    return {
+        epicPlan: params.epicPlan,
+        ...(epicReview && { epicReview }),
+        ...(params.epicCarriedFindings && { epicCarriedFindings: params.epicCarriedFindings }),
+    };
 }
 
 /**
@@ -15,13 +28,19 @@ function epicSections(params: { epicPlan?: string; epicCarriedFindings?: string 
  * kept. The plan section and the unresolved findings carried from issue reviews are stored
  * with it, so a later cycle whose plan cannot be resolved still reviews the retained epic
  * objective as an epic review (plan section, carried findings, integration guidance, no
- * linked-issue criteria) rather than pairing it with the fallback's review mode.
+ * linked-issue criteria) rather than pairing it with the fallback's review mode. The epic
+ * review scope, partial-review line and progress read with that plan are kept with it, so
+ * an unresolved cycle of an incomplete epic stays a partial epic review.
  */
 export async function retainOriginalReviewScope(
     redis: Redis,
-    params: { owner: string; repo: string; pr: number; scope: string; workEpoch?: number; epicPlan?: string; epicCarriedFindings?: string },
+    params: {
+        owner: string; repo: string; pr: number; scope: string; workEpoch?: number;
+        epicPlan?: string; epicReview?: RetainedEpicReview; epicCarriedFindings?: string;
+    },
 ): Promise<ReviewScope> {
-    const requested = { scope: params.scope, ...epicSections(params) };
+    const sections = epicSections(params);
+    const requested = { scope: params.scope, ...sections };
     const state = await loadOwnedState(redis, params, params.workEpoch);
     if (!state) return requested;
 
@@ -29,19 +48,22 @@ export async function retainOriginalReviewScope(
         const scope = state.originalScope ?? '';
         if (params.epicPlan === undefined) {
             return { scope, epicPlan: state.originalScopeEpicPlan ?? '',
+                ...(state.originalScopeEpicReview && { epicReview: state.originalScopeEpicReview }),
                 ...(state.originalScopeEpicCarriedFindings && { epicCarriedFindings: state.originalScopeEpicCarriedFindings }) };
         }
         // Keep the latest resolved progress for a later cycle whose plan cannot be read.
-        const carried = params.epicCarriedFindings || undefined;
-        if (state.originalScopeEpicPlan !== params.epicPlan || state.originalScopeEpicCarriedFindings !== carried) {
-            await saveOwnedState(redis, { ...state, originalScopeEpicPlan: params.epicPlan, originalScopeEpicCarriedFindings: carried }, params.workEpoch);
+        if (state.originalScopeEpicPlan !== params.epicPlan
+            || JSON.stringify(state.originalScopeEpicReview ?? null) !== JSON.stringify(sections.epicReview ?? null)
+            || state.originalScopeEpicCarriedFindings !== sections.epicCarriedFindings) {
+            await saveOwnedState(redis, { ...state, originalScopeEpicPlan: params.epicPlan,
+                originalScopeEpicReview: sections.epicReview, originalScopeEpicCarriedFindings: sections.epicCarriedFindings }, params.workEpoch);
         }
-        return { scope, ...epicSections(params) };
+        return { scope, ...sections };
     }
 
     if (params.epicPlan !== undefined) {
         Object.assign(state, { originalScope: params.scope, originalScopeIsEpic: true, originalScopeEpicPlan: params.epicPlan,
-            originalScopeEpicCarriedFindings: params.epicCarriedFindings || undefined });
+            originalScopeEpicReview: sections.epicReview, originalScopeEpicCarriedFindings: sections.epicCarriedFindings });
     } else if (state.originalScopeCaptured === true) {
         return { scope: state.originalScope ?? '' };
     } else {
@@ -50,5 +72,5 @@ export async function retainOriginalReviewScope(
     }
     const saved = await saveOwnedState(redis, { ...state, originalScopeCaptured: true }, params.workEpoch);
     if (!saved) return requested;
-    return { scope: state.originalScope ?? '', ...epicSections(params) };
+    return { scope: state.originalScope ?? '', ...sections };
 }

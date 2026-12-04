@@ -230,6 +230,8 @@ A missing `.propr/workflow.yml` is not an error: the defaults apply and only `.p
 
 **New commits.** When an armed PR receives a new head (or is retargeted to another base), ProPR evaluates the policy again. If it no longer allows auto-merge, for example because a follow-up commit touched a protected path, ProPR disables auto-merge on the PR, records a timeline event and comments. Only auto-merge that ProPR itself enabled is withdrawn; auto-merge a person or another GitHub App enabled is left alone.
 
+**Incomplete epics.** An epic pull request is not eligible for auto-merge while its plan has issues that are neither merged nor skipped, even when it carries the `auto-merge` label; the eligibility reason is `epic_incomplete`. A review of such an epic is a [partial epic review](./planning.md#reviewing-an-epic-pull-request) of the progress so far, so it never counts as reaching the goal. Once every plan issue is merged or skipped, the label rule applies as usual. An epic PR whose plan cannot be found keeps the label rule.
+
 **Epic queues.** An Epic queue advances when the head's PR is merged, not when auto-merge is armed. If auto-merge is skipped for the head's PR, the queue stays active and shows *Waiting for human merge* with the reason; it resumes as soon as a person merges the PR.
 
 ### Up-to-date branches

@@ -65,6 +65,19 @@ export interface ReviewPromptOptions {
      */
     epicPlan?: string;
     /**
+     * Scope of an epic review (see `formatEpicReviewScope`): for an incomplete
+     * epic, the merged and not-yet-implemented issues and the scoping rule; for
+     * a repeat review, the issues merged since the previous one. Bounded by the
+     * plan's issue titles, so never trimmed.
+     */
+    epicScope?: string;
+    /**
+     * First line the Overall Evaluation of a partial epic review must start
+     * with (`Partial epic review: N of M issues merged`); set only when the
+     * epic is incomplete.
+     */
+    epicPartialLine?: string;
+    /**
      * Unresolved findings carried from the reviews of merged plan issues (see
      * `formatEpicCarriedFindings`). Rendered only in an epic review; trimmed
      * by the budget before the epic plan.
@@ -155,6 +168,8 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         checkSummary,
         reviewPromptOverride,
         epicPlan,
+        epicScope,
+        epicPartialLine,
         epicCarriedFindings,
     } = options;
     const epicReview = epicPlan !== undefined;
@@ -190,6 +205,12 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicPlanSection = epicPlan
         ? `\n**EPIC PLAN AND PROGRESS (the plan issues this epic pull request integrates):**\n${epicPlan}\n`
         : '';
+    const epicScopeSection = epicReview && epicScope
+        ? `\n**EPIC REVIEW SCOPE (which plan issues this review judges):**\n${epicScope}\n`
+        : '';
+    const partialEvaluationLine = epicReview && epicPartialLine
+        ? `\nThis is a partial epic review: the first line of the Overall Evaluation must be exactly \`${epicPartialLine}\`. Judge only the merged plan issues, as the epic review scope above states.\n`
+        : '';
     const epicCarriedFindingsSection = epicReview && epicCarriedFindings
         ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
         : '';
@@ -210,7 +231,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}${epicCarriedFindingsSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -233,7 +254,7 @@ Before writing the response, silently perform a PR-scoped validation pass:
 Do not print this validation pass or turn it into a generic checklist. Report only verified results in the four required sections.
 
 ## Overall Evaluation
-${REPOSITORY_RELATIVE_SUMMARY_PATHS}
+${REPOSITORY_RELATIVE_SUMMARY_PATHS}${partialEvaluationLine}
 Provide a concise summary of the PR's purpose, approach, and overall quality. State whether the PR is ready to merge, needs minor changes, or needs significant rework. Explicitly acknowledge verified strengths in the changed implementation using one to three observations in this shape:
 
 ✅ **Short title** — Specific evidence of what the PR implements correctly or especially well.

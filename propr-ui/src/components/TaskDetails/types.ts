@@ -117,7 +117,7 @@ export interface HistoryItemMetadata {
   ultrafixScore?: number;
   ultrafixNextAction?: string;
   ultrafixStopReason?: string;
-  ultrafixOutcome?: 'goal_reached' | 'cycles_exhausted' | 'style_findings_only' | 'stopped' | 'failed';
+  ultrafixOutcome?: 'goal_reached' | 'cycles_exhausted' | 'style_findings_only' | 'stopped' | 'failed' | 'epic_incomplete';
   replacementTaskId?: string;
   attemptNumber?: number;
   syntheticRouting?: {

@@ -101,6 +101,10 @@ When the pull request is an [epic PR](./planning.md#reviewing-an-epic-pull-reque
 - **Objective.** The effective objective is the plan: its name plus each **merged** issue's title and a summary of its body (the first 600 characters). It replaces the epic PR description and linked issues, and the linked issue's acceptance criteria are left out, since they may belong to an issue that is not merged yet. The change-size comparison of the diff against the objective's word count is left out.
 - **Integration guidance.** Fixed guidance follows the review guidance and takes precedence over it on scope. Each merged issue's pull request was already reviewed against the epic branch, so the reviewer looks at the seams: interfaces one issue built and another consumes, duplicated helpers and inconsistent naming or API shape across issues, earlier work a later issue broke, bypassed or left dead, whether each merged issue's stated outcome still holds, and whole-epic concerns such as migration ordering, documentation, changelog and checks that fail only on the combined diff. A verified defect inside a single issue's change is still a blocker. The Overall Evaluation names the issues involved in each integration problem.
 
+**Partial epic reviews.** While some plan issues are still pending or in progress, the review is a partial epic review of the progress so far, not the epic's final review. The prompt adds an epic review scope section that lists the merged issues and the not-yet-implemented ones and states the rule: judge only the merged issues; work a not-yet-implemented issue will add (a missing consumer, a stub it will fill, an interface nothing uses yet) is never a finding, and a seam to such an issue is reported only as a suggestion, and only when the merged code already contradicts what the plan says that issue needs. The Overall Evaluation starts with `Partial epic review: N of M issues merged`. When an earlier review of the epic PR was recorded, the section also lists the issues merged since that review's head and asks the reviewer to concentrate on them and the seams they touch (each epic review records the issues merged when it ran, and the next review compares with that set). A complete epic's prompt has no partial wording.
+
+Each review of an epic PR records its epic progress with its scores: the `review_scores` row and the `review_scored` event carry a partial flag and the merged and total issue counts (`epicPartial`, `epicMergedCount`, `epicTotalCount` in the event). A partial review's score is stored, but its goal verdict (`goal_reached`) is always false.
+
 The output sections, finding fields and the final `Score: N/10` line are unchanged. A `pr_review_prompt` override still replaces only the built-in review guidance; the epic guidance is added after it either way. If the plan cannot be found, the epic PR is reviewed like any other pull request. The exception is an `/ultrafix` loop that has already reviewed the PR against its plan: it keeps that plan objective and the last plan and progress it read, so a cycle whose plan read fails is still an epic review.
 
 ### Review Context Budget
@@ -353,6 +357,8 @@ Or configure the loop:
 ```
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
+
+On an [epic PR](#epic-pull-requests) whose plan still has issues that are neither merged nor skipped, each review cycle is a partial epic review. A partial review that meets the goal ends the loop, but not as a success: the loop's outcome is `epic_incomplete`, its completion status is not `succeeded`, ProPR posts a stop comment saying how many plan issues are merged, and the PR does not become eligible for auto-merge through Ultrafix. Run `/ultrafix` again once every plan issue is merged or skipped. On a complete epic, a review that meets the goal ends the loop with `goal_reached` as usual.
 
 #### Parameters
 

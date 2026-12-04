@@ -1,7 +1,7 @@
 import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
-import { db, recordReviewScores, type ReviewScoreInput } from '@propr/core';
+import { db, recordReviewScores, type ReviewScoreEpicProgress, type ReviewScoreInput } from '@propr/core';
 import { effectiveReviewScore, type EffectiveReviewScore } from './reviewCommentFormatter.js';
 
 interface ScoredReviewResult {
@@ -21,6 +21,8 @@ export interface ReviewScoreContext {
     changedFilePaths?: readonly string[];
     /** The Ultrafix history metadata of the cycle; absent for a plain `/review`. */
     ultrafix?: { ultrafixCycle?: unknown; ultrafixGoal?: unknown };
+    /** Epic progress when the reviewed pull request is an epic PR whose plan resolved. */
+    epic?: ReviewScoreEpicProgress;
 }
 
 const positiveInteger = (value: unknown): number | null => {
@@ -64,7 +66,9 @@ export function buildReviewScoreInputs(
         })
         : null);
     const goal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
-    const goalReached = goal === null ? null : jobReachedGoal(results, reviews, goal);
+    // A partial epic review judged only the progress so far, so it never reaches the goal.
+    const goalReached = goal === null ? (context.epic?.partial ? false : null)
+        : !context.epic?.partial && jobReachedGoal(results, reviews, goal);
     // The rows share one timestamp and history orders ties by insertion, so
     // insert in publication order: the newest posted review is also the
     // latest stored row (the round's verdict reads every row of the job, see
@@ -92,6 +96,7 @@ export function buildReviewScoreInputs(
             goalReached,
             headSha: context.headSha ?? null,
             createdAt,
+            ...(context.epic && { epic: context.epic }),
         }];
     });
 }
