@@ -288,8 +288,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     });
 
     const reviewScope = await resolveReviewScope(prData!, {
+        repoOwner, repoName, pullRequestNumber, octokit: state.octokit, changedFiles: changedFilePaths,
         // Only reviews posted by ProPR's own identity are carried.
-        repoOwner, repoName, pullRequestNumber, octokit: state.octokit, reviewer: state.startingWorkComment.data.user,
+        reviewer: state.startingWorkComment.data.user,
     }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
     // The objective and the epic plan are taken together, so the objective, the integration
     // guidance and the acceptance criteria always describe the same scope.
@@ -353,11 +354,15 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
+            // Seams describe this head, so they are read on every cycle and never retained.
+            ...(epicPlan !== undefined && reviewScope.epicSeams?.text && { epicSeams: reviewScope.epicSeams.text }),
             // The plan's merged issues are an epic review's objective, so the first linked
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
             commandInstructions: job.data.commandInstructions,
-            preparedDiff,
+            preparedDiff: epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size
+                ? { ...preparedDiff, priorityFiles: reviewScope.epicSeams.priorityFiles }
+                : preparedDiff,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,

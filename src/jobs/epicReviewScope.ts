@@ -5,12 +5,13 @@
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
-import { epicReviewScoreProgress, getBotUsername, resolveEpicReviewContext } from '@propr/core';
+import { epicReviewScoreProgress, getBotUsername, resolveEpicReviewContext, type getAuthenticatedOctokit } from '@propr/core';
 import type { CommentJobData, ReviewScoreEpicProgress } from '@propr/core';
 import type { PRData } from './reviewContextHelpers.js';
 import { retainOriginalReviewScope } from './ultrafixReviewScope.js';
 import { buildEpicReviewObjective, formatEpicReviewPlan, formatEpicReviewScope, partialEpicReviewLine } from './epicReviewPrompt.js';
-import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues, type CarriedFindingsOctokit } from './epicCarriedFindings.js';
+import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
+import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues } from './epicCarriedFindings.js';
 
 /**
  * An epic PR with a resolvable plan is reviewed as an integration of its plan
@@ -21,18 +22,26 @@ import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIs
  */
 export async function resolveReviewScope(
     prData: PRData,
-    ref: { repoOwner: string; repoName: string; pullRequestNumber: number; octokit: CarriedFindingsOctokit; reviewer: { login: string } | null | undefined },
+    ref: {
+        repoOwner: string; repoName: string; pullRequestNumber: number;
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        changedFiles: readonly string[]; reviewer: { login: string } | null | undefined;
+    },
     objective: string, correlatedLogger: Logger,
 ): Promise<ReviewScope> {
     const context = await resolveEpicReviewContext(`${ref.repoOwner}/${ref.repoName}`, {
         number: ref.pullRequestNumber, headBranch: prData.data.head.ref, headSha: prData.data.head.sha ?? null,
     });
+    // A non-epic review makes no further GitHub calls.
     if (!context) return { objective };
     const epicProgress = epicReviewScoreProgress(context);
     correlatedLogger.info({ pullRequestNumber: ref.pullRequestNumber, draftId: context.plan.draftId, issueCount: context.issues.length,
         mergedCount: epicProgress.mergedCount, partial: epicProgress.partial },
     epicProgress.partial ? 'Reviewing incomplete epic pull request as a partial integration review of its merged plan issues'
         : 'Reviewing epic pull request as an integration of its plan issues');
+    const epicSeams = await collectEpicSeams(ref.octokit as unknown as EpicSeamsGitHub, context, {
+        repoOwner: ref.repoOwner, repoName: ref.repoName, changedFiles: ref.changedFiles, logger: correlatedLogger,
+    });
     const selection = selectEpicCarriedIssues(context);
     const carriedFindings = await loadEpicCarriedFindings(ref.octokit, selection.carried, {
         repoOwner: ref.repoOwner, repoName: ref.repoName, reviewerLogin: ref.reviewer?.login ?? getBotUsername(),
@@ -46,6 +55,7 @@ export async function resolveReviewScope(
         epicScope: formatEpicReviewScope(context),
         ...(epicProgress.partial && { epicPartialLine: partialEpicReviewLine(context) }),
         epicProgress,
+        ...(epicSeams && { epicSeams }),
         ...(epicCarriedFindings && { epicCarriedFindings }),
     };
 }
@@ -89,4 +99,6 @@ export interface ReviewScope {
     epicProgress?: ReviewScoreEpicProgress;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
     epicCarriedFindings?: string;
+    /** Seam files and unreviewed commits of this head; read on every cycle and never retained. */
+    epicSeams?: EpicSeams;
 }

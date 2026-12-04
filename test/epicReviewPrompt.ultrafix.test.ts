@@ -69,9 +69,36 @@ const registry = {
     }),
 };
 let commentId = 9000;
+// GitHub reads behind the epic seam lists (issue #4004); answered only when `seamReads` is on.
+const SEAM_ROUTE = /\/pulls\/\{pull_number\}(\/files|\/commits)?$|\/commits\/\{ref\}$/;
+const githubCalls: Array<{ route: string; params: Record<string, unknown> }> = [];
+let seamReads = false;
+function seamResponse(route: string, params: Record<string, unknown>): unknown {
+    if (route.endsWith('/files')) return [{ filename: 'src/a.ts' }];
+    if (route.endsWith('/pulls/{pull_number}/commits')) {
+        return params.pull_number === 900
+            ? [{ sha: 'squash-200', commit: { message: 'a' }, parents: [{}] }, { sha: 'squash-201', commit: { message: 'b' }, parents: [{}] },
+                { sha: 'direct-commit-sha', commit: { message: 'Resolve conflict' }, parents: [{}] }]
+            : [];
+    }
+    if (route.endsWith('/commits/{ref}')) return { files: [{ filename: 'src/a.ts' }] };
+    return { merged: true, merge_commit_sha: `squash-${params.pull_number}`, head: { sha: `head-${params.pull_number}` } };
+}
 const octokit = {
     auth: async () => ({ token: 'token' }),
-    request: async () => ({ data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } }),
+    request: async (route: string, params: Record<string, unknown> = {}) => {
+        githubCalls.push({ route, params });
+        if (SEAM_ROUTE.test(route) && route.startsWith('GET ') && params.pull_number !== 900) {
+            if (!seamReads) throw new Error('seam reads disabled');
+            return { data: seamResponse(route, params) };
+        }
+        return { data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } };
+    },
+    paginate: async (route: string, params: Record<string, unknown> = {}) => {
+        githubCalls.push({ route, params });
+        if (!seamReads) throw new Error('seam reads disabled');
+        return seamResponse(route, params);
+    },
 };
 
 await mock.module('@propr/core', { namedExports: {
@@ -274,5 +301,28 @@ test('a retained epic objective stays an epic review when a later cycle cannot r
     } finally {
         epicResolves = true;
         redisClient = createRedisDouble();
+    }
+});
+
+test('an epic review lists seam files and unreviewed commits; a non-epic review makes no seam reads', async () => {
+    const seamCalls = () => githubCalls.filter(call => SEAM_ROUTE.test(call.route) && call.route.startsWith('GET ')
+        && !(call.route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}' && call.params.pull_number === 900));
+    prompts.length = 0;
+    seamReads = true;
+    try {
+        githubCalls.length = 0;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.ok(prompts[0].includes('**EPIC SEAMS'));
+        assert.ok(prompts[0].includes('- src/a.ts — #100, #101'));
+        assert.ok(prompts[0].includes('- direct-commi Resolve conflict — files: src/a.ts'));
+        assert.ok(seamCalls().length > 0);
+
+        epicResolves = false;
+        githubCalls.length = 0;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.deepEqual(seamCalls(), [], 'a non-epic review makes no additional GitHub calls');
+    } finally {
+        seamReads = false;
+        epicResolves = true;
     }
 });
