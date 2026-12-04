@@ -9,7 +9,7 @@ import type { EpicReviewContext } from '@propr/core';
 
 const {
     findEpicSeamFiles, findUnreviewedEpicCommits, formatEpicSeams, epicPriorityFiles, collectEpicSeams, clearEpicSeamsCache,
-    EPIC_SEAM_FILES_MAX, EPIC_UNREVIEWED_COMMITS_MAX,
+    EPIC_SEAM_FILES_MAX, EPIC_UNREVIEWED_COMMITS_MAX, COMMIT_FILES_ENDPOINT_MAX, commitAuthorKey,
 } = await import('../src/jobs/epicReviewSeams.js');
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
 const { preparePRDiff, assemblePRDiff } = await import('../src/jobs/prDiffFormatting.js');
@@ -17,7 +17,7 @@ const { preparePRDiff, assemblePRDiff } = await import('../src/jobs/prDiffFormat
 type IssuePull = Parameters<typeof findEpicSeamFiles>[1][number];
 
 function pull(issueNumber: number, files: string[], extra: Partial<IssuePull> = {}): IssuePull {
-    return { issueNumber, prNumber: issueNumber + 100, files, mergeCommitSha: `merge-${issueNumber}`, commitShas: [], ...extra };
+    return { issueNumber, prNumber: issueNumber + 100, files, mergeCommitSha: `merge-${issueNumber}`, commits: [], ...extra };
 }
 
 describe('classification', () => {
@@ -44,12 +44,63 @@ describe('classification', () => {
         ];
         const unreviewed = findUnreviewedEpicCommits(commits, [
             pull(1, [], { mergeCommitSha: 'squash-1' }),
-            pull(2, [], { mergeCommitSha: 'merge-2', commitShas: ['pr2-a'] }),
+            pull(2, [], { mergeCommitSha: 'merge-2', commits: [{ sha: 'pr2-a' }] }),
         ]);
         assert.deepEqual(unreviewed, [
             { sha: 'direct', subject: 'Fix the build', merge: false },
             { sha: 'base-update', subject: "Merge branch 'main' into epic", merge: true },
         ]);
+    });
+
+    const dev = (date: string) => commitAuthorKey({ name: 'Dev', email: 'dev@example.com', date });
+    const github = commitAuthorKey({ name: 'GitHub', email: 'noreply@github.com', date: '2026-12-04T12:00:00Z' });
+
+    test('every rewritten commit of a rebase-merged issue PR is reviewed, not just its last', () => {
+        // Issue PR 1 had three commits; rebase-and-merge rewrote them to rebased-a..c and reported rebased-c as its merge commit.
+        const own = [
+            { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
+            { sha: 'orig-b', message: 'Handle empty input\n\nBody', author: dev('2026-12-01T11:00:00Z') },
+            { sha: 'orig-c', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
+        ];
+        const commits = [
+            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, author: own[0].author },
+            { sha: 'rebased-b', message: 'Handle empty input\n\nBody\n', parentCount: 1, author: own[1].author },
+            { sha: 'rebased-c', message: 'Tests', parentCount: 1, author: own[2].author },
+            { sha: 'squash-2', message: 'Issue 2 (#102)', parentCount: 1, author: github },
+            // A direct commit by the same author with a reused subject but a different author date stays unreviewed.
+            { sha: 'direct', message: 'Tests', parentCount: 1, author: dev('2026-12-03T09:00:00Z') },
+        ];
+        const unreviewed = findUnreviewedEpicCommits(commits, [
+            pull(1, [], { mergeCommitSha: 'rebased-c', commits: own }),
+            pull(2, [], { mergeCommitSha: 'squash-2', commits: [{ sha: 'pr2-a', message: 'wip', author: dev('2026-12-02T10:00:00Z') }] }),
+        ]);
+        assert.deepEqual(unreviewed, [{ sha: 'direct', subject: 'Tests', merge: false }]);
+    });
+
+    test('a rebase-merged issue PR whose rewritten commits cannot all be matched gives no classification', () => {
+        const own = [
+            { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
+            { sha: 'orig-b', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
+        ];
+        // The rewritten copy of orig-a lost its identity (its message was changed), so it cannot be attributed.
+        const commits = [
+            { sha: 'rebased-a', message: 'Add the parser\n\nSigned-off-by: Dev', parentCount: 1, author: own[0].author },
+            { sha: 'rebased-b', message: 'Tests', parentCount: 1, author: own[1].author },
+        ];
+        assert.equal(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'rebased-b', commits: own })]), null);
+    });
+
+    test('a squash-merged multi-commit issue PR is not mistaken for a rebase', () => {
+        const own = [
+            { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
+            { sha: 'orig-b', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
+        ];
+        const commits = [
+            { sha: 'squash-1', message: 'Issue 1 (#101)\n\n* Add the parser\n* Tests', parentCount: 1, author: dev('2026-12-04T12:00:00Z') },
+            { sha: 'direct', message: 'Resolve conflict', parentCount: 1, author: dev('2026-12-04T13:00:00Z') },
+        ];
+        assert.deepEqual(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'squash-1', commits: own })]),
+            [{ sha: 'direct', subject: 'Resolve conflict', merge: false }]);
     });
 
     test('unreviewed commits render with SHA, subject and files; a merge commit is listed alone', () => {
@@ -362,6 +413,88 @@ describe('collectEpicSeams', () => {
         const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles: seams.priorityFiles } });
         assert.ok(!prioritised.budgetOmittedFiles.includes('src/integration.ts'), 'the 31st commit\'s file is retained');
         assert.ok(prioritised.budgetOmittedFiles.length > 0);
+    });
+
+    test('an unreviewed commit\'s files are read across every page, and a file only on the last page keeps priority', async () => {
+        const pageSize = 100;
+        const commitFiles = [...Array.from({ length: 2 * pageSize }, (_, i) => `src/gen/f${i}.ts`), 'src/late-page.ts'];
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/commits/{ref}': (p: Record<string, unknown>) => {
+                const page = p.page as number;
+                const size = p.per_page as number;
+                assert.equal(size, pageSize);
+                return { files: commitFiles.slice((page - 1) * size, page * size).map(filename => ({ filename })) };
+            },
+        }));
+        const diffFiles = [file('src/small-a.ts', 5), file('src/small-b.ts', 6), file('src/late-page.ts', 60), file('docs/guide.md', 3)];
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: diffFiles.map(f => f.filename), logger });
+        assert.ok(seams);
+        assert.ok(seams.priorityFiles.has('src/late-page.ts'));
+        assert.deepEqual(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.page), [1, 2, 3]);
+        // The displayed count covers every page.
+        assert.ok(seams.text.includes(`…and ${commitFiles.length - 20} more`));
+
+        const prepared = preparePRDiff(diffFiles, 4_000_000);
+        const fullPrompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const section = prepared.files.find(f => f.filename === 'src/late-page.ts')!.section;
+        const budget = fullPrompt.estimatedTokens - Math.ceil(section.length / 8);
+        const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles: seams.priorityFiles } });
+        assert.ok(!prioritised.budgetOmittedFiles.includes('src/late-page.ts'), 'the last-page file is retained');
+        assert.ok(prioritised.budgetOmittedFiles.length > 0);
+    });
+
+    test('a commit past GitHub\'s file listing limit degrades to no lists', async () => {
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/commits/{ref}': (p: Record<string, unknown>) => ({
+                files: Array.from({ length: p.per_page as number }, (_, i) => ({ filename: `f${p.page}-${i}.ts` })),
+            }),
+        }));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger });
+        assert.equal(seams, null);
+        assert.equal(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').length, COMMIT_FILES_ENDPOINT_MAX / 100);
+        assert.ok(logs.some(log => log.level === 'warn' && /reviewing without them/.test(log.message)));
+    });
+
+    const author = (date: string) => ({ name: 'Dev', email: 'dev@example.com', date });
+    const rebasedIssue = (rebasedMessageA: string) => epicHandlers({
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}': (p: Record<string, unknown>) => ({
+            merged: true, merge_commit_sha: p.pull_number === 101 ? 'rebased-b' : `squash-${p.pull_number}`, head: { sha: `head-${p.pull_number}` },
+        }),
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => {
+            if (p.pull_number === 101) {
+                return [
+                    { sha: 'orig-a', commit: { message: 'Add the parser', author: author('2026-12-01T10:00:00Z') }, parents: [{}] },
+                    { sha: 'orig-b', commit: { message: 'Tests', author: author('2026-12-01T12:00:00Z') }, parents: [{}] },
+                ];
+            }
+            if (p.pull_number === 900) {
+                return [
+                    { sha: 'rebased-a', commit: { message: rebasedMessageA, author: author('2026-12-01T10:00:00Z') }, parents: [{}] },
+                    { sha: 'rebased-b', commit: { message: 'Tests', author: author('2026-12-01T12:00:00Z') }, parents: [{}] },
+                    { sha: 'squash-102', commit: { message: 'b (#102)', author: author('2026-12-04T09:00:00Z') }, parents: [{}] },
+                    { sha: 'direct-1', commit: { message: 'Resolve conflict', author: author('2026-12-04T10:00:00Z') }, parents: [{}] },
+                ];
+            }
+            return [{ sha: `own-${p.pull_number}` }];
+        },
+    });
+
+    test('the rewritten commits of a rebase-merged issue PR are not listed as unreviewed', async () => {
+        const github = fakeGitHub(rebasedIssue('Add the parser'));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts', 'src/a.ts', 'src/c.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- direct-1 Resolve conflict'));
+        assert.ok(seams.text.includes('— 1:'));
+        assert.ok(!seams.text.includes('rebased-a'));
+        assert.deepEqual(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.ref), ['direct-1']);
+    });
+
+    test('a rebase-merged issue PR whose rewritten commits cannot be attributed degrades to no lists', async () => {
+        const github = fakeGitHub(rebasedIssue('Add the parser (edited on merge)'));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger });
+        assert.equal(seams, null);
+        assert.ok(logs.some(log => log.level === 'warn' && /reviewing without them/.test(log.message)));
+        assert.ok(!github.calls.some(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}'));
     });
 
     for (const [name, route] of [

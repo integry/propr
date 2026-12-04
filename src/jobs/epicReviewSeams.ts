@@ -21,6 +21,9 @@ const GITHUB_CONCURRENCY = 4;
 /** GitHub's pull request commits endpoint returns at most this many commits, however it is paginated. */
 export const PULL_COMMITS_ENDPOINT_MAX = 250;
 const COMPARE_PAGE_SIZE = 100;
+const COMMIT_FILES_PAGE_SIZE = 100;
+/** GitHub's single-commit endpoint lists at most this many files, however it is paginated. */
+export const COMMIT_FILES_ENDPOINT_MAX = 3000;
 
 /** A merged plan issue's pull request, as read from GitHub. */
 export interface EpicIssuePull {
@@ -30,8 +33,19 @@ export interface EpicIssuePull {
     files: readonly string[];
     /** The merge, squash or last rebased commit the pull request left on the epic branch. */
     mergeCommitSha: string | null;
-    /** The pull request's own commits; on the epic branch only when it was merged with a merge commit. */
-    commitShas: readonly string[];
+    /**
+     * The pull request's own commits: on the epic branch under their own SHAs when it was merged with a merge
+     * commit, rewritten (same author, author date and message, new SHA) when it was rebase-merged.
+     */
+    commits: readonly EpicPullCommit[];
+}
+
+/** One of a merged issue pull request's own commits. */
+export interface EpicPullCommit {
+    sha: string;
+    message?: string;
+    /** Author email (or name) and author date, which a rebase keeps; null when GitHub gave no author or no date. */
+    author?: string | null;
 }
 
 /** One commit of the epic pull request. */
@@ -39,6 +53,18 @@ export interface EpicBranchCommit {
     sha: string;
     message: string;
     parentCount: number;
+    /** As `EpicPullCommit.author`. */
+    author?: string | null;
+}
+
+/** A commit's author identity as a rebase preserves it, or null when it cannot be established. */
+export function commitAuthorKey(author: { name?: string | null; email?: string | null; date?: string | null } | null | undefined): string | null {
+    const who = author?.email || author?.name;
+    return who && author?.date ? `${who}\u0000${author.date}` : null;
+}
+
+function normalizeMessage(message: string | undefined): string {
+    return (message ?? '').split('\n').map(line => line.trimEnd()).join('\n').trim();
 }
 
 export interface EpicSeamFile {
@@ -84,14 +110,36 @@ function commitSubject(message: string): string {
 
 /**
  * Epic PR commits that belong to no merged issue pull request, in branch order.
- * An issue pull request's merge or squash commit and, for a merge-commit merge,
- * the pull request's own commits are reviewed by that issue's review.
+ * An issue pull request's merge or squash commit, its own commits for a
+ * merge-commit merge, and their rewritten copies for a rebase merge are
+ * reviewed by that issue's review. A rewritten copy keeps its original's author,
+ * author date and message, and is matched on those.
+ *
+ * Returns null when an issue pull request was rebase-merged (its merge commit
+ * carries the author and author date of one of its own commits) but some of its
+ * commits match nothing on the epic branch: their copies cannot be told apart
+ * from unreviewed commits, so no classification is given.
  */
-export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], issuePulls: readonly EpicIssuePull[]): EpicUnreviewedCommit[] {
+export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], issuePulls: readonly EpicIssuePull[]): EpicUnreviewedCommit[] | null {
+    const onBranch = new Map(commits.map(commit => [commit.sha, commit]));
+    const byContent = new Map<string, EpicBranchCommit[]>();
+    for (const commit of commits) {
+        if (!commit.author) continue;
+        const key = `${commit.author}\u0000${normalizeMessage(commit.message)}`;
+        byContent.set(key, [...(byContent.get(key) ?? []), commit]);
+    }
     const reviewed = new Set<string>();
     for (const pull of issuePulls) {
         if (pull.mergeCommitSha) reviewed.add(pull.mergeCommitSha);
-        for (const sha of pull.commitShas) reviewed.add(sha);
+        const mergeCommit = pull.mergeCommitSha ? onBranch.get(pull.mergeCommitSha) : undefined;
+        const rebased = !!mergeCommit?.author && pull.commits.some(own => own.sha !== mergeCommit.sha && own.author === mergeCommit.author);
+        for (const own of pull.commits) {
+            reviewed.add(own.sha);
+            if (onBranch.has(own.sha)) continue;
+            const copies = own.author ? byContent.get(`${own.author}\u0000${normalizeMessage(own.message)}`) ?? [] : [];
+            for (const copy of copies) reviewed.add(copy.sha);
+            if (rebased && copies.length === 0) return null;
+        }
     }
     return commits
         .filter(commit => !reviewed.has(commit.sha))
@@ -163,7 +211,7 @@ export interface EpicSeamsGitHub {
     paginate(route: string, params: Record<string, unknown>): Promise<unknown[]>;
 }
 
-interface CachedIssuePull { files: string[]; commitShas: string[] }
+interface CachedIssuePull { files: string[]; commits: EpicPullCommit[] }
 
 /** Merged pull requests do not change, so their files and commits are kept per pull request and head SHA. */
 const ISSUE_PULL_CACHE_MAX = 500;
@@ -188,7 +236,11 @@ async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: 
 }
 
 interface PullData { merged?: boolean; merged_at?: string | null; merge_commit_sha?: string | null; base?: { sha?: string }; head?: { sha?: string } }
-interface CommitData { sha: string; commit?: { message?: string }; parents?: unknown[] }
+interface CommitData {
+    sha: string;
+    commit?: { message?: string; author?: { name?: string | null; email?: string | null; date?: string | null } | null };
+    parents?: unknown[];
+}
 
 async function loadIssuePull(
     github: EpicSeamsGitHub, repo: { owner: string; repo: string }, issue: { issueNumber: number; prNumber: number },
@@ -207,12 +259,12 @@ async function loadIssuePull(
         ]);
         cached = {
             files: (files as Array<{ filename: string; previous_filename?: string }>).flatMap(file => [file.filename, ...(file.previous_filename ? [file.previous_filename] : [])]),
-            commitShas: commits.map(commit => commit.sha),
+            commits: commits.map(commit => ({ sha: commit.sha, message: commit.commit?.message ?? '', author: commitAuthorKey(commit.commit?.author) })),
         };
         if (issuePullCache.size >= ISSUE_PULL_CACHE_MAX) issuePullCache.delete(issuePullCache.keys().next().value!);
         issuePullCache.set(key, cached);
     }
-    return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, commitShas: cached.commitShas };
+    return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, commits: cached.commits };
 }
 
 interface CompareData { total_commits?: number; commits?: CommitData[] }
@@ -251,6 +303,25 @@ async function loadPullCommits(
     return commits;
 }
 
+/**
+ * Every file a commit changed. The single-commit endpoint pages its file list,
+ * so pages are read until one comes back short. GitHub lists no more than
+ * `COMMIT_FILES_ENDPOINT_MAX` files, so a list that reaches it may be incomplete
+ * and throws, and `collectEpicSeams` falls back to no lists.
+ */
+async function loadCommitFiles(github: EpicSeamsGitHub, repo: { owner: string; repo: string }, sha: string): Promise<string[]> {
+    const files: string[] = [];
+    for (let page = 1; ; page++) {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...repo, ref: sha, per_page: COMMIT_FILES_PAGE_SIZE, page });
+        const pageFiles = (data as { files?: Array<{ filename: string }> }).files ?? [];
+        files.push(...pageFiles.map(file => file.filename));
+        if (files.length >= COMMIT_FILES_ENDPOINT_MAX) {
+            throw new Error(`Commit ${sha} changes at least ${COMMIT_FILES_ENDPOINT_MAX} files, more than GitHub lists`);
+        }
+        if (pageFiles.length < COMMIT_FILES_PAGE_SIZE) return [...new Set(files)];
+    }
+}
+
 export interface EpicSeams {
     /** Section text for the review prompt; empty when there are no seam files or unreviewed commits. */
     text: string;
@@ -279,15 +350,18 @@ export async function collectEpicSeams(
         const pulls = issuePulls.filter((pull): pull is EpicIssuePull => pull !== null);
         const commits = rawCommits.map(commit => ({
             sha: commit.sha, message: commit.commit?.message ?? '', parentCount: commit.parents?.length ?? 1,
+            author: commitAuthorKey(commit.commit?.author),
         }));
         const unreviewed = findUnreviewedEpicCommits(commits, pulls);
+        if (!unreviewed) {
+            throw new Error('A rebase-merged issue pull request has commits that match none on the epic branch, so unreviewed commits cannot be told apart');
+        }
         // Every unreviewed commit's files are read, not just the listed ones: they all keep priority in the diff budget,
         // and only the rendered list is capped. A merge commit's diff against its first parent is the merged branch's;
         // listing the commit alone is the cheap, honest option.
         const withFiles = await mapWithConcurrency(unreviewed, GITHUB_CONCURRENCY, async (commit): Promise<EpicUnreviewedCommitWithFiles> => {
             if (commit.merge) return { ...commit, files: null };
-            const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...repo, ref: commit.sha });
-            return { ...commit, files: ((data as { files?: Array<{ filename: string }> }).files ?? []).map(file => file.filename) };
+            return { ...commit, files: await loadCommitFiles(github, repo, commit.sha) };
         });
         const report: EpicSeamReport = {
             seamFiles: findEpicSeamFiles(params.changedFiles, pulls),
