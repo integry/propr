@@ -7,6 +7,7 @@ import { mock, test } from 'node:test';
  * `epic_incomplete`, even with the auto-merge label; an epic whose plan progress
  * cannot be read is transient (`epic_progress_unavailable`), never eligible; a
  * complete epic, an epic with no plan and non-epic pull requests are unchanged.
+ * An epic PR without the label never reads its plan.
  */
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 await mock.module('../src/utils/logger.js', { defaultExport: log });
@@ -33,7 +34,14 @@ test('an incomplete epic PR is ineligible with epic_incomplete even with the aut
   const { result, calls } = evaluate(prInfo(), 'incomplete');
   assert.deepEqual(await result, { eligibility: 'ineligible', reason: 'epic_incomplete' });
   assert.deepEqual(calls, [['acme/repo', 900, EPIC]]);
-  assert.deepEqual(await evaluate(prInfo({ hasLabel: false }), 'incomplete').result, { eligibility: 'ineligible', reason: 'epic_incomplete' });
+});
+
+test('an unlabelled epic PR is ineligible without reading its plan, whatever the plan state', async () => {
+  for (const completion of ['incomplete', 'unavailable', 'complete', 'no_plan'] as const) {
+    const { result, calls } = evaluate(prInfo({ hasLabel: false }), completion);
+    assert.deepEqual(await result, { eligibility: 'ineligible', reason: 'epic_without_label' });
+    assert.equal(calls.length, 0, `no plan read for a ${completion} plan`);
+  }
 });
 
 test('a complete epic PR, or one with no plan, keeps the label rule', async () => {
@@ -44,7 +52,6 @@ test('a complete epic PR, or one with no plan, keeps the label rule', async () =
 
 test('an epic PR whose plan progress cannot be read is transient, never eligible through its label', async () => {
   assert.deepEqual(await evaluate(prInfo(), 'unavailable').result, { eligibility: 'transient', reason: 'epic_progress_unavailable' });
-  assert.deepEqual(await evaluate(prInfo({ hasLabel: false }), 'unavailable').result, { eligibility: 'transient', reason: 'epic_progress_unavailable' });
 });
 
 test('a non-epic pull request never reads an epic plan', async () => {

@@ -319,9 +319,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         ({ allComments, commentHistory, linkedIssueResult, prDiff, preparedDiff, changedFilePaths, fileContents, checkSummary, hasCurrentCheckFailure } = reviewContext);
     }
     // The objective and the epic plan are taken together, so the objective, the integration
-    // guidance and the acceptance criteria always describe the same scope.
+    // guidance and the acceptance criteria always describe the same scope. Progress retained
+    // from an earlier cycle is reused only at the head it was read at (see retainReviewScope).
     const { objective: originalTaskSpec, epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = await retainReviewScope(
-        job, redisClient, { repoOwner, repoName, pullRequestNumber }, reviewScope);
+        job, redisClient, { repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha ?? null }, reviewScope);
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;

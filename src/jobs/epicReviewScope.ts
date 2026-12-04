@@ -9,7 +9,7 @@ import { epicReviewScoreProgress, getBotUsername, resolveEpicReviewContext, type
 import type { CommentJobData, ReviewScoreEpicProgress } from '@propr/core';
 import type { PRData } from './reviewContextHelpers.js';
 import { retainOriginalReviewScope } from './ultrafixReviewScope.js';
-import { buildEpicReviewObjective, formatEpicReviewPlan, formatEpicReviewScope, partialEpicReviewLine } from './epicReviewPrompt.js';
+import { buildEpicReviewObjective, formatEpicReviewPlan, formatEpicReviewScope, partialEpicReviewLine, type EpicReviewScopeText } from './epicReviewPrompt.js';
 import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
 import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues } from './epicCarriedFindings.js';
 
@@ -110,13 +110,30 @@ export async function resolveConsistentReviewScope<S extends EpicReviewSnapshot>
 }
 
 /**
+ * An Ultrafix cycle could not read the epic plan, and the progress retained from an earlier
+ * cycle was read at another head (or at an unknown one): it may omit issues merged since, so
+ * no verdict or merged set is published or recorded for this head. The job fails before any
+ * review runs and is retried like any other failed review.
+ */
+export class EpicReviewProgressStaleError extends Error {
+    constructor(readonly pullRequestNumber: number, readonly retainedHeadSha: string | null, readonly currentHeadSha: string | null) {
+        super(`The plan progress of epic pull request #${pullRequestNumber} could not be read at head ${currentHeadSha ?? 'unknown'}, `
+            + `and the progress retained from an earlier review describes head ${retainedHeadSha ?? 'unknown'}`);
+        this.name = 'EpicReviewProgressStaleError';
+    }
+}
+
+/**
  * An Ultrafix review keeps its scope across cycles: a resolved plan replaces a fallback
  * objective captured while the plan could not be read, and a retained epic objective keeps
- * its plan, scope, progress and carried findings when a later cycle cannot read it. A `/review`
- * uses the scope as read.
+ * its plan, scope, progress and carried findings when a later cycle cannot read it. The
+ * retained progress describes the head it was read at, so it is reused only for that same
+ * head; at any other head the cycle fails with `EpicReviewProgressStaleError` rather than
+ * judge or record the new head against an older merged set. A `/review` uses the scope as read.
  */
 export async function retainReviewScope(
-    job: Job<CommentJobData>, redisClient: Redis, ref: { repoOwner: string; repoName: string; pullRequestNumber: number }, reviewScope: ReviewScope,
+    job: Job<CommentJobData>, redisClient: Redis,
+    ref: { repoOwner: string; repoName: string; pullRequestNumber: number; headSha: string | null }, reviewScope: ReviewScope,
 ): Promise<ReviewScope> {
     if (!job.data.ultrafixMeta) return reviewScope;
     const { epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = reviewScope;
@@ -127,9 +144,14 @@ export async function retainReviewScope(
             ...(epicScope !== undefined && { epicScope }),
             ...(epicPartialLine !== undefined && { epicPartialLine }),
             ...(epicProgress !== undefined && { epicProgress }),
+            reviewedHeadSha: ref.headSha,
         } }),
     });
-    return { objective: retained.scope, epicPlan: retained.epicPlan, ...retained.epicReview, epicCarriedFindings: retained.epicCarriedFindings };
+    const { reviewedHeadSha, ...retainedReview } = retained.epicReview ?? {};
+    if (epicPlan === undefined && retained.epicPlan !== undefined && (ref.headSha === null || reviewedHeadSha !== ref.headSha)) {
+        throw new EpicReviewProgressStaleError(ref.pullRequestNumber, reviewedHeadSha ?? null, ref.headSha);
+    }
+    return { objective: retained.scope, epicPlan: retained.epicPlan, ...retainedReview, epicCarriedFindings: retained.epicCarriedFindings };
 }
 
 /** The merged and total counts of a partial epic review; undefined for any other review. */
@@ -141,7 +163,7 @@ export interface ReviewScope {
     objective: string;
     epicPlan?: string;
     /** Merged and not-yet-implemented issues and the issues merged since the previous review. */
-    epicScope?: string;
+    epicScope?: EpicReviewScopeText;
     /** Set only for an incomplete epic: the Overall Evaluation's required first line. */
     epicPartialLine?: string;
     /** Epic progress recorded with the review's scores; set only when the plan resolved. */

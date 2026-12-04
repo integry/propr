@@ -70,12 +70,21 @@ export interface ReviewPromptOptions {
      */
     epicSeams?: string;
     /**
-     * Scope of an epic review (see `formatEpicReviewScope`): for an incomplete
-     * epic, the merged and not-yet-implemented issues and the scoping rule; for
-     * a repeat review, the issues merged since the previous one. Bounded by the
-     * plan's issue titles, so never trimmed.
+     * Rules of an epic review's scope (`EpicReviewScopeText.rules`, see
+     * `formatEpicReviewScope`): the partial-review statement and scoping rule
+     * of an incomplete epic, and a repeat review's instruction to concentrate
+     * on the issues merged since the previous one. Fixed text, never trimmed.
      */
     epicScope?: string;
+    /**
+     * The issue lists of an epic review's scope (`EpicReviewScopeText.issues`):
+     * merged, not-yet-implemented, skipped and newly merged issues with their
+     * titles. Their size grows with the plan, so the budget trims them: first
+     * to `epicScopeIssuesCompact`, then with an omission notice.
+     */
+    epicScopeIssues?: string;
+    /** The same issue lists as issue numbers only (`EpicReviewScopeText.compactIssues`). */
+    epicScopeIssuesCompact?: string;
     /**
      * First line the Overall Evaluation of a partial epic review must start
      * with (`Partial epic review: N of M issues merged`); set only when the
@@ -175,6 +184,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         epicPlan,
         epicSeams,
         epicScope,
+        epicScopeIssues,
         epicPartialLine,
         epicCarriedFindings,
     } = options;
@@ -214,8 +224,9 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicSeamsSection = epicSeams
         ? `\n**EPIC SEAMS (where the merged issues meet; review these closely):**\n${epicSeams}\n`
         : '';
-    const epicScopeSection = epicReview && epicScope
-        ? `\n**EPIC REVIEW SCOPE (which plan issues this review judges):**\n${epicScope}\n`
+    const epicScopeText = [epicScope, epicScopeIssues].filter(Boolean).join('\n\n');
+    const epicScopeSection = epicReview && epicScopeText
+        ? `\n**EPIC REVIEW SCOPE (which plan issues this review judges):**\n${epicScopeText}\n`
         : '';
     const partialEvaluationLine = epicReview && epicPartialLine
         ? `\nThis is a partial epic review: the first line of the Overall Evaluation must be exactly \`${epicPartialLine}\`. Judge only the merged plan issues, as the epic review scope above states.\n`
@@ -351,10 +362,11 @@ Do NOT modify any files. This is a read-only review.`;
 }
 
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
+const EPIC_SCOPE_ISSUES_TRUNCATION_MARKER = '\n\n[Further plan issues omitted to fit the PR review context budget; the scope rules above still apply to them.]';
 const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
 type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'epicCarriedFindings' | 'originalTaskSpec' | 'epicPlan'
-    | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
+    | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
@@ -364,7 +376,9 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * Findings carried from issue reviews are leads, not scope: they go after the
  * seams and before the objective and the epic plan.
  * The epic plan and progress is scope text too: it outlasts the plan-derived
- * objective, whose issue summaries are the larger part. Authorized follow-ups
+ * objective, whose issue summaries are the larger part. The epic scope's issue
+ * lists outlast the plan, which repeats their titles; they shrink to issue
+ * numbers before anything is omitted from them. Authorized follow-ups
  * outlast the original objective they amend, and are listed newest first so a
  * prefix trim keeps the latest requested behavior.
  */
@@ -377,6 +391,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
+    ['epicScopeIssues', 'epic review scope issue lists'],
     ['authorizedFollowups', 'authorized follow-up requests'],
     ['combinedCommentBody', 'review request'],
     ['instructions', 'additional review instructions'],
@@ -461,7 +476,7 @@ function selectDiffFiles(
 
 /** Longest chunk-aligned prefix of a text section that fits, with a truncation marker. */
 function trimTextSection(key: TrimmableKey, current: string, allowance: number, estimator: ReviewTokenEstimator): string {
-    const marker = key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : TRUNCATION_MARKER;
+    const marker = key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : key === 'epicScopeIssues' ? EPIC_SCOPE_ISSUES_TRUNCATION_MARKER : TRUNCATION_MARKER;
     const prefixLength = allowance > 0 ? estimator.fitPrefixLength(current, allowance - estimator.estimate(marker)) : 0;
     if (prefixLength > 0) return `${current.slice(0, prefixLength)}${marker}`;
     return key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : '';
@@ -501,6 +516,11 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         let next: string;
         if (key === 'prDiff' && preparedDiff) {
             ({ diff: next, budgetOmittedFiles } = selectDiffFiles(preparedDiff, allowance, estimator));
+        } else if (key === 'epicScopeIssues' && mutable.epicScopeIssuesCompact) {
+            // Titles go first: the issue numbers alone keep every list whole, and only
+            // when even those do not fit are the remaining entries omitted with a notice.
+            const compact = mutable.epicScopeIssuesCompact;
+            next = estimator.estimate(compact) <= allowance ? compact : trimTextSection(key, compact, allowance, estimator);
         } else {
             next = trimTextSection(key, current, allowance, estimator);
         }

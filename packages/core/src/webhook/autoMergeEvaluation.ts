@@ -51,10 +51,11 @@ async function readEpicCompletionFromPlan(repository: string, prNumber: number, 
  * Eligible: `pr_label` (the PR, epic or not, carries `auto-merge`) or
  * `linked_issue_label`. Ineligible: `ultrafix_failed`, `ultrafix_not_succeeded`
  * (the `ultrafix` label remains without a successful completion),
- * `epic_incomplete` (an epic PR whose plan still has issues neither merged nor
- * skipped), `epic_without_label` or `no_auto_merge_label`. Transient: `ultrafix_active`,
- * `ultrafix_state_unavailable`, `epic_progress_unavailable` (an epic PR's plan
- * progress could not be read) or `linked_issue_unavailable`.
+ * `epic_without_label` (checked before the plan is read), `epic_incomplete` (a
+ * labelled epic PR whose plan still has issues neither merged nor skipped) or
+ * `no_auto_merge_label`. Transient: `ultrafix_active`, `ultrafix_state_unavailable`,
+ * `epic_progress_unavailable` (a labelled epic PR's plan progress could not be read,
+ * or several plans match its branch) or `linked_issue_unavailable`.
  */
 export type AutoMergeEligibilityReason =
     | 'pr_label'
@@ -113,9 +114,15 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     }
 
     if (isEpicBranch(prInfo.headBranch)) {
+        // An epic PR that never requested auto-merge can never be eligible: no plan read.
+        if (!prInfo.hasLabel) {
+            log.debug({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR does not have auto-merge label, skipping merge');
+            return result('ineligible', 'epic_without_label');
+        }
         // A review of an incomplete epic judged only its progress so far, so the
-        // epic merges only once its plan is done. Only a plan that cannot be found keeps the
-        // label rule; a plan whose progress cannot be read is inconclusive, never eligible.
+        // epic merges only once its plan is done. Only a plan that does not exist keeps the
+        // label rule; a plan whose progress cannot be read or decided (several plans match the
+        // branch) is inconclusive, never eligible.
         const completion = await (ctx.readEpicCompletion ?? readEpicCompletionFromPlan)(`${owner}/${repoName}`, prNumber, prInfo.headBranch);
         if (completion === 'unavailable') {
             log.warn({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan progress is unavailable, skipping auto-merge for now');
@@ -124,10 +131,6 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         if (completion === 'incomplete') {
             log.info({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan has issues that are not merged, skipping auto-merge');
             return result('ineligible', 'epic_incomplete');
-        }
-        if (!prInfo.hasLabel) {
-            log.debug({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR does not have auto-merge label, skipping merge');
-            return result('ineligible', 'epic_without_label');
         }
         return result('eligible', 'pr_label');
     }

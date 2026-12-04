@@ -118,6 +118,16 @@ describe('reading the latest review comment', () => {
         assert.deepEqual(latestReviewFindings([comment(1, clean, '2026-12-01T00:00:00Z')], BOT), []);
     });
 
+    test('a below-goal review with suggestions but no blockers is read as having no findings, not as unavailable', () => {
+        // The published fixture with its merge blockers removed: suggestion S2 and a 6/10 score remain.
+        const blockers = REVIEW_COMMENT.slice(REVIEW_COMMENT.indexOf('## Merge blockers'), REVIEW_COMMENT.indexOf('## Suggestions'));
+        const suggestionsOnly = REVIEW_COMMENT.replace(blockers, '## Merge blockers\n\nNo merge blockers.\n\n');
+        assert.ok(suggestionsOnly.includes('### S2: 🟢 Cache the plan between cycles') && suggestionsOnly.includes('Score: 6/10'));
+        assert.deepEqual(latestReviewFindings([comment(1, suggestionsOnly, '2026-12-01T00:00:00Z')], BOT), []);
+        const text = formatEpicCarriedFindings([{ issueNumber: 100, prNumber: 200, review: review(6, 8, false, 0), findings: [] }], []);
+        assert.ok(!text.includes('findings unavailable'));
+    });
+
     test('loads each pull request once, and a failed fetch degrades to null for that issue only', async () => {
         const { carried } = selectEpicCarriedIssues(CONTEXT);
         const octokit = octokitWith({ 200: [comment(1, REVIEW_COMMENT, '2026-12-01T00:00:00Z')], 202: new Error('HTTP 502') });

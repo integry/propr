@@ -63,9 +63,9 @@ describe('classification', () => {
             { sha: 'orig-c', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
         ];
         const commits = [
-            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, author: own[0].author },
-            { sha: 'rebased-b', message: 'Handle empty input\n\nBody\n', parentCount: 1, author: own[1].author },
-            { sha: 'rebased-c', message: 'Tests', parentCount: 1, author: own[2].author },
+            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, parents: ['root'], author: own[0].author },
+            { sha: 'rebased-b', message: 'Handle empty input\n\nBody\n', parentCount: 1, parents: ['rebased-a'], author: own[1].author },
+            { sha: 'rebased-c', message: 'Tests', parentCount: 1, parents: ['rebased-b'], author: own[2].author },
             { sha: 'squash-2', message: 'Issue 2 (#102)', parentCount: 1, author: github },
             // A direct commit by the same author with a reused subject but a different author date stays unreviewed.
             { sha: 'direct', message: 'Tests', parentCount: 1, author: dev('2026-12-03T09:00:00Z') },
@@ -85,8 +85,8 @@ describe('classification', () => {
             { sha: 'orig-b', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
         ];
         const commits = [
-            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, author: own[0].author },
-            { sha: 'rebased-b', message: 'Tests', parentCount: 1, author: own[1].author },
+            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, parents: ['root'], author: own[0].author },
+            { sha: 'rebased-b', message: 'Tests', parentCount: 1, parents: ['rebased-a'], author: own[1].author },
             { sha: 'revert', message: 'Revert "Add the parser"', parentCount: 1, author: dev('2026-12-03T09:00:00Z') },
             { sha: 'cherry-pick', message: 'Add the parser', parentCount: 1, author: own[0].author },
         ];
@@ -98,9 +98,9 @@ describe('classification', () => {
         // Two identical own commits take one copy each; a third copy stays unreviewed.
         const twin = [{ sha: 'orig-1', message: 'Bump', author: dev('2026-12-01T10:00:00Z') }, { sha: 'orig-2', message: 'Bump', author: dev('2026-12-01T10:00:00Z') }];
         const twins = [
-            { sha: 'copy-1', message: 'Bump', parentCount: 1, author: twin[0].author },
-            { sha: 'copy-2', message: 'Bump', parentCount: 1, author: twin[0].author },
-            { sha: 'copy-3', message: 'Bump', parentCount: 1, author: twin[0].author },
+            { sha: 'copy-1', message: 'Bump', parentCount: 1, parents: ['root'], author: twin[0].author },
+            { sha: 'copy-2', message: 'Bump', parentCount: 1, parents: ['copy-1'], author: twin[0].author },
+            { sha: 'copy-3', message: 'Bump', parentCount: 1, parents: ['copy-2'], author: twin[0].author },
         ];
         assert.deepEqual(findUnreviewedEpicCommits(twins, [pull(1, [], { mergeCommitSha: 'copy-2', commits: twin })])?.map(commit => commit.sha), ['copy-3']);
     });
@@ -112,10 +112,13 @@ describe('classification', () => {
         ];
         // The rewritten copy of orig-a lost its identity (its message was changed), so it cannot be attributed.
         const commits = [
-            { sha: 'rebased-a', message: 'Add the parser\n\nSigned-off-by: Dev', parentCount: 1, author: own[0].author },
-            { sha: 'rebased-b', message: 'Tests', parentCount: 1, author: own[1].author },
+            { sha: 'rebased-a', message: 'Add the parser\n\nSigned-off-by: Dev', parentCount: 1, parents: ['root'], author: own[0].author },
+            { sha: 'rebased-b', message: 'Tests', parentCount: 1, parents: ['rebased-a'], author: own[1].author },
         ];
         assert.equal(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'rebased-b', commits: own })]), null);
+        // A chain whose parent link is unknown cannot be verified either.
+        const unlinked = commits.map(commit => ({ ...commit, message: commit.sha === 'rebased-a' ? 'Add the parser' : commit.message, parents: undefined }));
+        assert.equal(findUnreviewedEpicCommits(unlinked, [pull(1, [], { mergeCommitSha: 'rebased-b', commits: own })]), null);
     });
 
     test('a squash-merged multi-commit issue PR is not mistaken for a rebase', () => {
@@ -129,6 +132,55 @@ describe('classification', () => {
         ];
         assert.deepEqual(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'squash-1', commits: own })]),
             [{ sha: 'direct', subject: 'Resolve conflict', merge: false }]);
+    });
+
+    test('a direct cherry-pick of an issue commit made before the issue PR squash-merged stays unreviewed', () => {
+        const own = [
+            { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
+            { sha: 'orig-b', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
+        ];
+        // orig-a was cherry-picked onto the epic branch (resolving a conflict) before the issue PR squash-merged:
+        // the pick keeps orig-a's author, author date and message under a new SHA.
+        const commits = [
+            { sha: 'picked-a', message: 'Add the parser', parentCount: 1, parents: ['root'], author: own[0].author },
+            { sha: 'squash-1', message: 'Issue 1 (#101)\n\n* Add the parser\n* Tests', parentCount: 1, parents: ['picked-a'], author: dev('2026-12-04T12:00:00Z') },
+        ];
+        const unreviewed = findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'squash-1', commits: own })]);
+        assert.deepEqual(unreviewed, [{ sha: 'picked-a', subject: 'Add the parser', merge: false }]);
+    });
+
+    test('a single-commit issue PR squash-merged with its author date and a rewritten subject keeps every list', () => {
+        // GitHub's squash of a one-commit pull request: same author and author date, subject suffixed with (#N),
+        // as returned by GET /repos/{owner}/{repo}/pulls/{pull_number}/commits and the epic PR's commit list.
+        const ownPayload = { sha: 'c0ffee1', commit: { message: 'Add the parser', author: { name: 'Dev', email: 'dev@example.com', date: '2026-12-01T10:00:00Z' } } };
+        const squashPayload = { sha: 'squash-1', parents: [{ sha: 'root' }],
+            commit: { message: 'Add the parser (#101)', author: { name: 'Dev', email: 'dev@example.com', date: '2026-12-01T10:00:00Z' } } };
+        const own = [{ sha: ownPayload.sha, message: ownPayload.commit.message, author: commitAuthorKey(ownPayload.commit.author) }];
+        const commits = [
+            { sha: squashPayload.sha, message: squashPayload.commit.message, parentCount: 1, parents: ['root'], author: commitAuthorKey(squashPayload.commit.author) },
+            { sha: 'direct', message: 'Fix the build', parentCount: 1, parents: ['squash-1'], author: dev('2026-12-04T13:00:00Z') },
+        ];
+        assert.deepEqual(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'squash-1', commits: own })]),
+            [{ sha: 'direct', subject: 'Fix the build', merge: false }]);
+    });
+
+    test('a file edited by one issue and renamed by another is a seam under its final name', () => {
+        const pulls = [
+            pull(1, ['src/old.ts', 'src/other.ts']),
+            pull(2, ['src/new.ts', 'src/old.ts'], { renames: [{ from: 'src/old.ts', to: 'src/new.ts' }] }),
+        ];
+        assert.deepEqual(findEpicSeamFiles(['src/new.ts', 'src/other.ts'], pulls), [{ path: 'src/new.ts', issues: [1, 2] }]);
+        // In either plan order, and along a chain of renames.
+        assert.deepEqual(findEpicSeamFiles(['src/new.ts', 'src/other.ts'], [...pulls].reverse()), [{ path: 'src/new.ts', issues: [1, 2] }]);
+        const chained = [
+            pull(1, ['src/a.ts']),
+            pull(2, ['src/b.ts', 'src/a.ts'], { renames: [{ from: 'src/a.ts', to: 'src/b.ts' }] }),
+            pull(3, ['src/c.ts', 'src/b.ts'], { renames: [{ from: 'src/b.ts', to: 'src/c.ts' }] }),
+        ];
+        assert.deepEqual(findEpicSeamFiles(['src/c.ts'], chained), [{ path: 'src/c.ts', issues: [1, 2, 3] }]);
+        // A path renamed away from the epic diff, or a rename cycle, contributes nothing.
+        assert.deepEqual(findEpicSeamFiles(['src/x.ts'], [pull(1, ['src/a.ts'], { renames: [{ from: 'src/a.ts', to: 'src/b.ts' }] }),
+            pull(2, ['src/b.ts'], { renames: [{ from: 'src/b.ts', to: 'src/a.ts' }] })]), []);
     });
 
     test('unreviewed commits render with SHA, subject and files; a merge commit with the files it resolved', () => {
@@ -248,10 +300,18 @@ describe('budget retention', () => {
     });
 
     test('a priority file never jumps ahead of a higher-priority tier', () => {
-        const prepared = preparePRDiff(files, 4_000_000);
+        // A large source file and a priority docs file of a lower tier; the budget keeps only one of them.
+        const tiered = [file('src/core.ts', 40), file('docs/guide.md', 40)];
+        const prepared = preparePRDiff(tiered, 4_000_000);
         const docs = prepared.files.find(f => f.filename === 'docs/guide.md')!;
-        const sourceTier = prepared.files.find(f => f.filename === 'src/small-a.ts')!.tier!;
-        assert.ok(docs.tier! > sourceTier);
+        const source = prepared.files.find(f => f.filename === 'src/core.ts')!;
+        assert.ok(docs.tier! > source.tier!);
+        const fullPrompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const budget = fullPrompt.estimatedTokens - Math.ceil(docs.section.length / 8);
+        const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles: new Set(['docs/guide.md']) } });
+        assert.deepEqual(prioritised.budgetOmittedFiles, ['docs/guide.md'], 'the higher tier keeps its file; the lower-tier priority file is omitted');
+        assert.ok(prioritised.prompt.includes('+line 0 of src/core.ts'));
+        assert.ok(!prioritised.prompt.includes('+line 0 of docs/guide.md'));
     });
 });
 
@@ -337,6 +397,18 @@ describe('collectEpicSeams', () => {
         // The in-progress issue's pull request is not read; a merge commit without parent SHAs has no resolution read.
         assert.ok(!github.calls.some(call => call.params.pull_number === 103));
         assert.deepEqual(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.ref), ['direct-1']);
+    });
+
+    test('an edit in one issue PR followed by a rename in another is a seam file with priority under the final name', async () => {
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}/files': (p: Record<string, unknown>) => (p.pull_number === 101
+                ? [{ filename: 'src/old.ts' }]
+                : [{ filename: 'src/new.ts', previous_filename: 'src/old.ts' }]),
+        }));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/new.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- src/new.ts — #1, #2'));
+        assert.ok(seams.priorityFiles.has('src/new.ts'));
     });
 
     test('issue PR files and commits are cached per pull request and head SHA', async () => {
@@ -501,8 +573,8 @@ describe('collectEpicSeams', () => {
             }
             if (p.pull_number === 900) {
                 return [
-                    { sha: 'rebased-a', commit: { message: rebasedMessageA, author: author('2026-12-01T10:00:00Z') }, parents: [{}] },
-                    { sha: 'rebased-b', commit: { message: 'Tests', author: author('2026-12-01T12:00:00Z') }, parents: [{}] },
+                    { sha: 'rebased-a', commit: { message: rebasedMessageA, author: author('2026-12-01T10:00:00Z') }, parents: [{ sha: 'root' }] },
+                    { sha: 'rebased-b', commit: { message: 'Tests', author: author('2026-12-01T12:00:00Z') }, parents: [{ sha: 'rebased-a' }] },
                     { sha: 'squash-102', commit: { message: 'b (#102)', author: author('2026-12-04T09:00:00Z') }, parents: [{}] },
                     { sha: 'direct-1', commit: { message: 'Resolve conflict', author: author('2026-12-04T10:00:00Z') }, parents: [{}] },
                 ];

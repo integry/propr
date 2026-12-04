@@ -32,8 +32,10 @@ export const COMPARE_FILES_ENDPOINT_MAX = 300;
 export interface EpicIssuePull {
     issueNumber: number;
     prNumber: number;
-    /** Files the pull request changed. */
+    /** Files the pull request changed (for a rename, both its old and its new path). */
     files: readonly string[];
+    /** Files the pull request renamed, old path to new path. */
+    renames?: readonly EpicFileRename[];
     /** The merge, squash or last rebased commit the pull request left on the epic branch. */
     mergeCommitSha: string | null;
     /**
@@ -41,6 +43,12 @@ export interface EpicIssuePull {
      * commit, rewritten (same author, author date and message, new SHA) when it was rebase-merged.
      */
     commits: readonly EpicPullCommit[];
+}
+
+/** A file an issue pull request renamed. */
+export interface EpicFileRename {
+    from: string;
+    to: string;
 }
 
 /** One of a merged issue pull request's own commits. */
@@ -98,13 +106,35 @@ export interface EpicUnreviewedCommitWithFiles extends EpicUnreviewedCommit {
     files: readonly string[] | null;
 }
 
-/** Changed files of the epic PR touched by two or more merged issue pull requests, most issues first. */
+/**
+ * Changed files of the epic PR touched by two or more merged issue pull requests, most issues first.
+ * A file one issue edited and another renamed is reported under the name the epic diff gives it:
+ * each touch is carried forward along the issues' renames to a path of the epic diff before the
+ * touches are compared, so an edit made under an earlier name still counts.
+ */
 export function findEpicSeamFiles(changedFiles: readonly string[], issuePulls: readonly EpicIssuePull[]): EpicSeamFile[] {
     const changed = new Set(changedFiles);
+    const renamedTo = new Map<string, string>();
+    for (const pull of issuePulls) {
+        for (const rename of pull.renames ?? []) if (rename.from !== rename.to) renamedTo.set(rename.from, rename.to);
+    }
+    /** The epic diff path a touched path ended up as; null when it left the epic diff. */
+    const finalPath = (path: string): string | null => {
+        const seen = new Set<string>();
+        let current = path;
+        while (!changed.has(current)) {
+            const next = renamedTo.get(current);
+            if (next === undefined || seen.has(current)) return null;
+            seen.add(current);
+            current = next;
+        }
+        return current;
+    };
     const touchedBy = new Map<string, Set<number>>();
     for (const pull of issuePulls) {
-        for (const path of pull.files) {
-            if (!changed.has(path)) continue;
+        for (const touched of pull.files) {
+            const path = finalPath(touched);
+            if (path === null) continue;
             const issues = touchedBy.get(path) ?? new Set<number>();
             issues.add(pull.issueNumber);
             touchedBy.set(path, issues);
@@ -120,50 +150,61 @@ function commitSubject(message: string): string {
     return collapseAndTruncate(message.split('\n', 1)[0] ?? '', SUBJECT_MAX_CHARS);
 }
 
+/** Whether an epic branch commit has an issue pull request commit's author, author date and message. */
+function sameContent(commit: EpicBranchCommit, own: EpicPullCommit): boolean {
+    return !!own.author && commit.author === own.author && normalizeMessage(commit.message) === normalizeMessage(own.message);
+}
+
+/**
+ * The epic branch commits a rebase merge left for an issue pull request: the
+ * first-parent chain ending at its reported merge commit, one single-parent
+ * commit per own commit, each with that own commit's author, author date and
+ * message, in the same order. Null when the chain does not verify.
+ */
+function rebasedSequence(mergeCommit: EpicBranchCommit, own: readonly EpicPullCommit[], onBranch: ReadonlyMap<string, EpicBranchCommit>): string[] | null {
+    const shas: string[] = [];
+    let current: EpicBranchCommit | undefined = mergeCommit;
+    for (let index = own.length - 1; index >= 0; index--) {
+        if (!current || current.parentCount !== 1) return null;
+        if (current.sha !== own[index].sha && !sameContent(current, own[index])) return null;
+        shas.push(current.sha);
+        if (index > 0) {
+            const parent: string | undefined = current.parents?.[0];
+            current = parent ? onBranch.get(parent) : undefined;
+        }
+    }
+    return shas;
+}
+
 /**
  * Epic PR commits that belong to no merged issue pull request, in branch order.
- * An issue pull request's merge or squash commit, its own commits for a
- * merge-commit merge, and their rewritten copies for a rebase merge are
- * reviewed by that issue's review. A rewritten copy keeps its original's author,
- * author date and message, and is matched on those, one copy per own commit:
- * the unattributed copy nearest before (or at) the pull request's merge commit,
- * where a rebase merge leaves its rewritten commits. Any other commit with the
- * same author, date and message (a later cherry-pick, say) stays unreviewed.
+ * An issue pull request's merge or squash commit and its own commits (exact
+ * SHAs) are reviewed by that issue's review. A rebase merge rewrites the own
+ * commits, so their copies are attributed too, but only along a verified rebase
+ * sequence: the first-parent chain ending at the reported merge commit, one
+ * commit per own commit with its author, author date and message, in order. A
+ * pull request is taken as rebase-merged only when its merge commit is such a
+ * copy of its last own commit; a squash (whose message GitHub rewrites) or a
+ * merge commit attributes nothing beyond its own SHAs, so a direct cherry-pick
+ * of an issue commit, even one made before the squash, stays unreviewed.
  *
- * Returns null when an issue pull request was rebase-merged (its merge commit
- * carries the author and author date of one of its own commits) but some of its
- * commits match nothing on the epic branch: their copies cannot be told apart
+ * Returns null when an issue pull request was rebase-merged but the chain
+ * behind its merge commit does not verify: its copies cannot be told apart
  * from unreviewed commits, so no classification is given.
  */
 export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], issuePulls: readonly EpicIssuePull[]): EpicUnreviewedCommit[] | null {
     const onBranch = new Map(commits.map(commit => [commit.sha, commit]));
-    const position = new Map(commits.map((commit, index) => [commit.sha, index]));
-    const byContent = new Map<string, EpicBranchCommit[]>();
-    for (const commit of commits) {
-        if (!commit.author) continue;
-        const key = `${commit.author}\u0000${normalizeMessage(commit.message)}`;
-        byContent.set(key, [...(byContent.get(key) ?? []), commit]);
-    }
     const reviewed = new Set<string>();
-    const attributed = new Set<string>();
     for (const pull of issuePulls) {
         if (pull.mergeCommitSha) reviewed.add(pull.mergeCommitSha);
+        for (const own of pull.commits) reviewed.add(own.sha);
         const mergeCommit = pull.mergeCommitSha ? onBranch.get(pull.mergeCommitSha) : undefined;
-        const mergeIndex = mergeCommit ? position.get(mergeCommit.sha)! : Infinity;
-        const rebased = !!mergeCommit?.author && pull.commits.some(own => own.sha !== mergeCommit.sha && own.author === mergeCommit.author);
-        for (const own of pull.commits) {
-            reviewed.add(own.sha);
-            if (onBranch.has(own.sha)) continue;
-            const copies = own.author ? byContent.get(`${own.author}\u0000${normalizeMessage(own.message)}`) ?? [] : [];
-            // Copies are in branch order: the last one up to the merge commit is the rewritten commit.
-            const copy = copies.filter(candidate => !attributed.has(candidate.sha) && position.get(candidate.sha)! <= mergeIndex).at(-1);
-            if (copy) {
-                attributed.add(copy.sha);
-                reviewed.add(copy.sha);
-            } else if (rebased) {
-                return null;
-            }
-        }
+        const last = pull.commits.at(-1);
+        const rebased = !!mergeCommit && !!last && !pull.commits.some(own => own.sha === mergeCommit.sha) && sameContent(mergeCommit, last);
+        if (!rebased) continue;
+        const sequence = rebasedSequence(mergeCommit, pull.commits, onBranch);
+        if (!sequence) return null;
+        for (const sha of sequence) reviewed.add(sha);
     }
     return commits
         .filter(commit => !reviewed.has(commit.sha))
@@ -236,7 +277,7 @@ export interface EpicSeamsGitHub {
     paginate(route: string, params: Record<string, unknown>): Promise<unknown[]>;
 }
 
-interface CachedIssuePull { files: string[]; commits: EpicPullCommit[] }
+interface CachedIssuePull { files: string[]; renames: EpicFileRename[]; commits: EpicPullCommit[] }
 
 /** Merged pull requests do not change, so their files and commits are kept per pull request and head SHA. */
 const ISSUE_PULL_CACHE_MAX = 500;
@@ -287,13 +328,16 @@ async function loadIssuePull(
             github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/files', params),
             loadPullCommits(github, repo, issue.prNumber, pull),
         ]);
+        const listed = files as Array<{ filename: string; previous_filename?: string }>;
         cached = {
-            files: (files as Array<{ filename: string; previous_filename?: string }>).flatMap(file => [file.filename, ...(file.previous_filename ? [file.previous_filename] : [])]),
+            files: listed.flatMap(file => [file.filename, ...(file.previous_filename ? [file.previous_filename] : [])]),
+            // Kept as pairs, so an earlier issue's edit of the old path is carried to the new one.
+            renames: listed.flatMap(file => (file.previous_filename ? [{ from: file.previous_filename, to: file.filename }] : [])),
             commits: commits.map(commit => ({ sha: commit.sha, message: commit.commit?.message ?? '', author: commitAuthorKey(commit.commit?.author) })),
         };
         setBounded(issuePullCache, ISSUE_PULL_CACHE_MAX, key, cached);
     }
-    return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, commits: cached.commits };
+    return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, renames: cached.renames, commits: cached.commits };
 }
 
 interface CompareData { total_commits?: number; commits?: CommitData[] }

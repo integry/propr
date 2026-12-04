@@ -17,9 +17,12 @@ const log = {
 };
 await mock.module('../src/db/connection.js', { namedExports: { db: database, closeConnection: async () => {} } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
-await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => {
+const unexpectedGitHubCall = async () => {
   throw new Error('Unexpected GitHub call');
-} } });
+};
+await mock.module('../src/auth/githubAuth.js', { namedExports: {
+  getAuthenticatedOctokit: unexpectedGitHubCall, getGitHubInstallationToken: unexpectedGitHubCall,
+} });
 const { buildEpicReviewContext, selectEpicReviewDraft, resolveEpicReviewContext, readEpicPlanCompletion, epicReviewIssueProgress } = await import('../src/services/epicReviewContext.js');
 type Input = Parameters<typeof buildEpicReviewContext>[0];
 
@@ -161,7 +164,7 @@ test('the loader resolves an epic PR from the database: queue skips, newest scor
       review: { score: 5, goal: null, goalReached: null, blockerCount: 3, source: 'review' } },
   ]);
   assert.equal(context.complete, false);
-  assert.equal(context.previousReviewHeadSha, 'head-1', 'the earlier review of the epic PR, not one of the current head');
+  assert.equal(context.previousReviewHeadSha, 'head-2', 'the newest earlier review of the epic PR, even one of the current head');
 });
 
 test('a plan executed without a queue resolves from plan_issues alone, and its first review has no previous head', async () => {
@@ -212,6 +215,91 @@ test('a repeat review reads the merged issues the previous epic review recorded 
   assert.equal(context.previousReviewHeadSha, 'head-1');
   assert.deepEqual(context.previousReviewMergedIssues, [100]);
   assert.deepEqual(epicReviewScoreProgress(context), { partial: true, mergedCount: 2, totalCount: 3, mergedIssues: [100, 101] });
+});
+
+test('two consecutive reviews at one head: the second compares against the first, not an older head', async () => {
+  // As the review prompt computes it (epicIssuesMergedSincePreviousReview in src/jobs/epicReviewPrompt.ts).
+  const mergedSince = (context: { issues: Array<{ issueNumber: number; progress: string }>; previousReviewMergedIssues: number[] | null }) =>
+    context.issues.filter(issue => issue.progress === 'merged' && !context.previousReviewMergedIssues!.includes(issue.issueNumber)).map(issue => issue.issueNumber);
+  await database('task_drafts').insert({ user_id: 'user-1', ...draft, repository: 'acme/repo' });
+  await database('plan_issues').insert([
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'merged', created_at: '2026-12-01T00:00:01Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 102, pr_number: 202, status: 'pending', created_at: '2026-12-01T00:00:02Z' },
+  ]);
+  const epicRow = (head: string, at: string, merged: number[]) => scoreRow(900, 7, at,
+    { head_sha: head, epic_partial: true, epic_merged_count: merged.length, epic_total_count: 3, epic_merged_issues: JSON.stringify(merged) });
+
+  // Head B was the only head ever reviewed: a second review at B is still a repeat review.
+  await database('review_scores').insert([epicRow('head-2', '2026-12-03T00:00:00.000Z', [100, 101])]);
+  let context = await resolveEpicReviewContext('acme/repo', pullRequest);
+  assert.equal(context?.previousReviewHeadSha, 'head-2');
+  assert.deepEqual(context?.previousReviewMergedIssues, [100, 101]);
+
+  // Review A (issue 100 merged), then B (issue 101 merged since): another review at B compares against B.
+  await database('review_scores').insert([epicRow('head-1', '2026-12-02T00:00:00.000Z', [100])]);
+  context = await resolveEpicReviewContext('acme/repo', pullRequest);
+  assert.ok(context);
+  assert.equal(context.previousReviewHeadSha, 'head-2');
+  assert.deepEqual(context.previousReviewMergedIssues, [100, 101], 'the merged set comes from the same row as the head');
+  assert.deepEqual(mergedSince(context), [], 'issue 101 is not reported as newly merged again');
+
+  // The newest review recorded no merged set (its plan did not resolve): nothing is said, rather than mixing rows.
+  await database('review_scores').insert([scoreRow(900, 6, '2026-12-04T00:00:00.000Z', { head_sha: 'head-2' })]);
+  context = await resolveEpicReviewContext('acme/repo', pullRequest);
+  assert.equal(context?.previousReviewHeadSha, 'head-2');
+  assert.equal(context?.previousReviewMergedIssues, null);
+});
+
+test('an epic branch held by several unlabelled plans is unavailable for auto-merge, while the review falls back to no context', async () => {
+  const { evaluateAutoMergeEligibilityWithReason } = await import('../src/webhook/autoMergeEvaluation.js');
+  for (const draftId of ['draft-a', 'draft-b']) {
+    await database('task_drafts').insert({ user_id: 'user-1', draft_id: draftId, repository: 'acme/repo', name: draftId, context_config: '{}', plan_json: null });
+    await database('plan_issues').insert([
+      { draft_id: draftId, repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
+      { draft_id: draftId, repository: 'acme/repo', issue_number: draftId === 'draft-a' ? 101 : 102, pr_number: null, status: 'pending', created_at: '2026-12-01T00:00:01Z' },
+    ]);
+  }
+  const epic = { number: 900, headBranch: EPIC };
+  assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'unavailable');
+
+  // The review resolver keeps its null and debug log for an ambiguous plan.
+  assert.equal(await resolveEpicReviewContext('acme/repo', pullRequest), null);
+  assert.match(debugLogs.at(-1)!.message, /plan not found/);
+  assert.match(String(debugLogs.at(-1)!.fields.reason), /several plans/);
+
+  // A labelled, otherwise eligible epic PR is not merged through the label rule.
+  const result = await evaluateAutoMergeEligibilityWithReason({
+    owner: 'acme', repoName: 'repo', prNumber: 900, log: log as never,
+    prInfo: { hasLabel: true, isDraft: false, baseBranch: 'main', headBranch: EPIC, mergeable: true, mergeableState: 'clean' } as never,
+  });
+  assert.deepEqual(result, { eligibility: 'transient', reason: 'epic_progress_unavailable' });
+
+  // With no plan at all, the label rule still applies.
+  await database('plan_issues').delete();
+  await database('task_drafts').delete();
+  assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'no_plan');
+});
+
+test('a plan executed in part covers only the issues its epic queue holds', async () => {
+  await database('task_drafts').insert({ user_id: 'user-1', ...draft, repository: 'acme/repo' });
+  await database('plan_issues').insert([
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'merged', created_at: '2026-12-01T00:00:01Z' },
+    // Outside the execution: never awaited, and its merge elsewhere is not a merge into this epic branch.
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 102, pr_number: null, status: 'pending', created_at: '2026-12-01T00:00:02Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 103, pr_number: 203, status: 'merged', created_at: '2026-12-01T00:00:03Z' },
+  ]);
+  await database('epic_execution_queues').insert({ draft_id: 'draft-1', execution_id: 'exec-1', repository: 'acme/repo', issues: '[100,101]',
+    status: 'active', mode: 'sequential', created_at: 1, updated_at: 1 });
+  await database('epic_execution_queue_issues').insert([100, 101].map((issue_number, position) =>
+    ({ draft_id: 'draft-1', execution_id: 'exec-1', position, created_at: 1, updated_at: 1, issue_number, state: 'done' })));
+
+  const context = await resolveEpicReviewContext('acme/repo', pullRequest);
+  assert.ok(context);
+  assert.deepEqual(context.issues.map(issue => issue.issueNumber), [100, 101]);
+  assert.equal(context.complete, true);
+  assert.equal(await readEpicPlanCompletion('acme/repo', { number: 900, headBranch: EPIC }), 'complete');
 });
 
 test('an issue closed without merge is skipped once nothing will deliver it, and held while the queue still holds it', () => {

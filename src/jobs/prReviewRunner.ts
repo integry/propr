@@ -7,6 +7,7 @@ import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings }
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
 import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
+import type { EpicReviewScopeText } from './epicReviewPrompt.js';
 import {
     analyzeReviewResponse, buildReviewErrorComment, formatReviewRejection, type ReviewRecordStartNumbers,
 } from './reviewCommentFormatter.js';
@@ -59,7 +60,7 @@ export interface RunReviewsContext {
     /** Epic seam files and unreviewed commits; set only for an epic review whose GitHub reads succeeded. */
     epicSeams?: string;
     /** Epic review scope (merged and not-yet-implemented issues, issues merged since the previous review). */
-    epicScope?: string;
+    epicScope?: EpicReviewScopeText;
     /** Required first Overall Evaluation line of a partial epic review. */
     epicPartialLine?: string;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
@@ -83,6 +84,11 @@ export interface RunReviewsContext {
     reviewBudgetSettings: ReviewBudgetSettings;
     reasoningLevel?: ReasoningLevel;
     correlatedLogger: Logger;
+}
+
+/** The prompt options of an epic review scope: fixed rules, and issue lists in full and compact form. */
+function epicScopeOptions(scope: EpicReviewScopeText | undefined): { epicScope?: string; epicScopeIssues?: string; epicScopeIssuesCompact?: string } {
+    return scope ? { epicScope: scope.rules, epicScopeIssues: scope.issues, epicScopeIssuesCompact: scope.compactIssues } : {};
 }
 
 export async function runSingleReview(
@@ -119,7 +125,9 @@ export async function runSingleReview(
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
             ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
             ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
-            epicScope: ctx.epicScope, epicPartialLine: ctx.epicPartialLine,
+            // The rules are fixed; the issue lists are budgeted separately (compacted, then cut).
+            ...epicScopeOptions(ctx.epicScope),
+            epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,

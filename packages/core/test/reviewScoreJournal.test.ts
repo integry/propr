@@ -95,7 +95,7 @@ test('a failed append does not fail the merge handling', async () => {
 
 test('a partial epic review records its progress, never reaches the goal, and journals the optional epic keys', async () => {
   const { up: addEpicProgress } = await import('../src/db/migrations/20261204000000_add_review_score_epic_progress.js');
-  const { findReviewEpicMergedIssues } = await import('../src/services/reviewScoreStore.js');
+  const { findPreviousReview } = await import('../src/services/reviewScoreStore.js');
   await addEpicProgress(database);
   await recordReviewScores(database, [
     score({ score: 9, goalReached: true, epic: { partial: true, mergedCount: 3, totalCount: 5, mergedIssues: [1, 2, 3] } }),
@@ -107,7 +107,7 @@ test('a partial epic review records its progress, never reaches the goal, and jo
   assert.deepEqual([rows[0].epic_merged_count, rows[0].epic_total_count, rows[0].epic_merged_issues], [3, 5, '[1,2,3]']);
   assert.equal(Boolean(rows[1].epic_partial), false);
   assert.equal(Boolean(rows[1].goal_reached), true, 'a complete epic keeps its verdict');
-  assert.deepEqual(await findReviewEpicMergedIssues(database, 'acme/repo', 70, 'head1'), [1, 2, 3]);
+  assert.deepEqual(await findPreviousReview(database, 'acme/repo', 70), { headSha: 'head1', mergedIssues: [1, 2, 3] });
   const events = await journal();
   assert.deepEqual(events[0].payload, { score: 9, goal: 8, goalReached: false, source: 'ultrafix', cycle: 2, reviewerModel: 'gpt-5.6',
     epicPartial: true, epicMergedCount: 3, epicTotalCount: 5 });

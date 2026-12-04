@@ -285,38 +285,27 @@ export async function loadLatestReviewScores(
     return latest;
 }
 
-/**
- * The head SHA of the newest review recorded for a pull request at another
- * head than `currentHeadSha`: the head an earlier review saw. Null when no
- * earlier review recorded a head.
- */
-export async function findPreviousReviewHeadSha(
-    database: Knex, repository: string, prNumber: number, currentHeadSha: string | null,
-): Promise<string | null> {
-    const query = database('review_scores')
-        .where({ repository_id: repository, pr_number: prNumber })
-        .whereNotNull('head_sha');
-    if (currentHeadSha) query.whereNot('head_sha', currentHeadSha);
-    const row = await query
-        .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
-        .first('head_sha') as { head_sha: string | null } | undefined;
-    return row?.head_sha ?? null;
+/** The newest earlier review of a pull request: the head it saw and the epic merged set it recorded. */
+export interface PreviousReview {
+    headSha: string;
+    /** Plan issues merged into the epic branch when that review ran; null when it recorded none. */
+    mergedIssues: number[] | null;
 }
 
 /**
- * The plan issues merged into the epic branch when the newest review of a
- * pull request at `headSha` ran, as that review recorded them. Null when no
- * review at that head recorded its epic progress.
+ * The newest review recorded for a pull request with a head SHA, whatever that
+ * head is (a repeat review at an unchanged head compares against the review
+ * just before it), with the epic merged set read from that same row. Null when
+ * no review of the pull request recorded a head.
  */
-export async function findReviewEpicMergedIssues(
-    database: Knex, repository: string, prNumber: number, headSha: string,
-): Promise<number[] | null> {
+export async function findPreviousReview(database: Knex, repository: string, prNumber: number): Promise<PreviousReview | null> {
     const row = await database('review_scores')
-        .where({ repository_id: repository, pr_number: prNumber, head_sha: headSha })
-        .whereNotNull('epic_merged_issues')
+        .where({ repository_id: repository, pr_number: prNumber })
+        .whereNotNull('head_sha')
         .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
-        .first('epic_merged_issues') as { epic_merged_issues: string | null } | undefined;
-    return parseEpicMergedIssues(row?.epic_merged_issues);
+        .first('head_sha', 'epic_merged_issues') as { head_sha: string | null; epic_merged_issues?: string | null } | undefined;
+    if (!row?.head_sha) return null;
+    return { headSha: row.head_sha, mergedIssues: parseEpicMergedIssues(row.epic_merged_issues) };
 }
 
 /** The fields of a stored score row that identify its review round and its verdict. */

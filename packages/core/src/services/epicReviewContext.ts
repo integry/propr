@@ -15,7 +15,7 @@ import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { extractFirstIssueIdFromEpicBranch, isEpicBranch } from './epicPRService.js';
 import { getEpicExecutionQueue, type EpicQueueIssueState } from './taskPlanning/epicQueueState.js';
-import { findPreviousReviewHeadSha, findReviewEpicMergedIssues, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
+import { findPreviousReview, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
 
 /** Progress of one plan issue: `merged` only once its pull request is merged into the epic branch. */
 export type EpicReviewIssueProgress = 'merged' | 'in_progress' | 'pending' | 'skipped';
@@ -53,7 +53,10 @@ export interface EpicReviewContext {
     issues: EpicReviewIssue[];
     /** True only when every issue is `merged` or `skipped`. */
     complete: boolean;
-    /** Head SHA of the most recent earlier review of this epic PR; null when there was none. */
+    /**
+     * Head SHA of the most recent earlier review of this epic PR, which may equal
+     * the current head (a repeat review of an unchanged head); null when there was none.
+     */
     previousReviewHeadSha: string | null;
     /**
      * Plan issues merged into the epic branch when the review at
@@ -127,7 +130,8 @@ function epicLabelOf(draft: EpicReviewDraftRow): string | null {
 
 export type EpicReviewDraftSelection =
     | { draft: EpicReviewDraftRow }
-    | { draft: null; reason: string };
+    /** `ambiguous` when several plans match the branch, as opposed to none. */
+    | { draft: null; reason: string; ambiguous: boolean };
 
 /**
  * The draft whose plan the epic branch belongs to, among the drafts holding
@@ -142,12 +146,12 @@ export function selectEpicReviewDraft(epicBranch: string, drafts: readonly EpicR
         return recorded === null || recorded === label;
     });
     if (candidates.length === 0) {
-        return { draft: null, reason: drafts.length === 0 ? 'no plan holds the epic branch\'s first issue' : 'no plan recorded this epic branch' };
+        return { draft: null, reason: drafts.length === 0 ? 'no plan holds the epic branch\'s first issue' : 'no plan recorded this epic branch', ambiguous: false };
     }
     if (candidates.length === 1) return { draft: candidates[0] };
     const labelled = candidates.filter(draft => epicLabelOf(draft) === label);
     if (labelled.length === 1) return { draft: labelled[0] };
-    return { draft: null, reason: `several plans match the epic branch (${candidates.map(draft => draft.draft_id).join(', ')})` };
+    return { draft: null, reason: `several plans match the epic branch (${candidates.map(draft => draft.draft_id).join(', ')})`, ambiguous: true };
 }
 
 interface PlanItemText { title: string; body: string }
@@ -269,18 +273,37 @@ interface EpicPlanRows {
 }
 
 /**
- * The plan rows of an epic branch; null when the branch names no first issue
- * or no single plan with plan issues holds it. A failed read throws.
+ * The plan issues an epic delivers: every plan issue when the plan ran without
+ * a queue, otherwise only those its epic execution queue holds. A plan can be
+ * executed in part (its other issues run elsewhere, or not at all), and an
+ * issue outside the execution is neither awaited nor merged into this epic branch.
  */
+export function epicExecutionPlanIssues<T extends Pick<EpicReviewPlanIssueRow, 'issue_number'>>(
+    planIssues: readonly T[], queue: EpicReviewQueue | null,
+): T[] {
+    if (!queue || queue.items.length === 0) return [...planIssues];
+    const executed = new Set(queue.items.map(item => Number(item.issueNumber)));
+    return planIssues.filter(row => executed.has(Number(row.issue_number)));
+}
+
+/**
+ * The outcome of looking up an epic branch's plan: its rows; `absent` when the
+ * branch names no first issue or no plan with plan issues holds it; `ambiguous`
+ * when several plans match and none can be chosen. A failed read throws.
+ */
+type EpicPlanLookup =
+    | { status: 'found'; rows: EpicPlanRows }
+    | { status: 'absent' | 'ambiguous'; reason: string };
+
 async function loadEpicPlanRows(
     database: Knex, repository: string, pullRequest: EpicReviewPullRequest,
-): Promise<EpicPlanRows | null> {
+): Promise<EpicPlanLookup> {
     const epicBranch = pullRequest.headBranch;
     const log = { repository, prNumber: pullRequest.number, epicBranch };
     const firstIssue = extractFirstIssueIdFromEpicBranch(epicBranch);
     if (firstIssue === null) {
         logger.debug(log, 'Epic review context: no first issue in the epic branch name');
-        return null;
+        return { status: 'absent', reason: 'no first issue in the epic branch name' };
     }
     const draftIds = database('plan_issues').where({ repository, issue_number: firstIssue }).whereNotNull('draft_id').distinct('draft_id');
     const drafts = await database('task_drafts').where({ repository }).whereIn('draft_id', draftIds)
@@ -288,40 +311,46 @@ async function loadEpicPlanRows(
     const selection = selectEpicReviewDraft(epicBranch, drafts);
     if (!selection.draft) {
         logger.debug({ ...log, firstIssue, reason: selection.reason }, 'Epic review context: plan not found');
-        return null;
+        // Several candidate plans are not "no plan": the epic has a plan, its progress is just undecidable.
+        return { status: selection.ambiguous ? 'ambiguous' : 'absent', reason: selection.reason };
     }
     const draft = selection.draft;
-    const planIssues = await database('plan_issues').where({ draft_id: draft.draft_id })
+    const allPlanIssues = await database('plan_issues').where({ draft_id: draft.draft_id })
         .orderBy('created_at', 'asc').orderBy('id', 'asc')
         .select('issue_number', 'pr_number', 'status', 'plan_item_id', 'depends_on_issues') as EpicReviewPlanIssueRow[];
-    if (planIssues.length === 0) {
+    if (allPlanIssues.length === 0) {
         logger.debug({ ...log, draftId: draft.draft_id }, 'Epic review context: plan has no plan issues');
-        return null;
+        return { status: 'absent', reason: 'plan has no plan issues' };
     }
     const queue = await getEpicExecutionQueue(draft.draft_id, { database });
-    return { draft, planIssues, queue: queue ? { items: queue.items } : null };
+    const queueRows = queue ? { items: queue.items } : null;
+    const planIssues = epicExecutionPlanIssues(allPlanIssues, queueRows);
+    if (planIssues.length === 0) {
+        logger.debug({ ...log, draftId: draft.draft_id }, 'Epic review context: the epic queue holds none of the plan issues');
+        return { status: 'absent', reason: 'the epic queue holds none of the plan issues' };
+    }
+    return { status: 'found', rows: { draft, planIssues, queue: queueRows } };
 }
 
 async function loadEpicReviewContext(
     database: Knex, repository: string, pullRequest: EpicReviewPullRequest,
 ): Promise<EpicReviewContext | null> {
-    const rows = await loadEpicPlanRows(database, repository, pullRequest);
-    if (!rows) return null;
+    const lookup = await loadEpicPlanRows(database, repository, pullRequest);
+    if (lookup.status !== 'found') return null;
+    const { rows } = lookup;
     const log = { repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch };
     const prNumbers = rows.planIssues.flatMap(issue => issue.pr_number === null || issue.pr_number === undefined ? [] : [Number(issue.pr_number)]);
-    const [latestReviews, previousReviewHeadSha] = await Promise.all([
+    const [latestReviews, previousReview] = await Promise.all([
         loadLatestReviewScores(database, repository, prNumbers),
-        findPreviousReviewHeadSha(database, repository, pullRequest.number, pullRequest.headSha),
-    ]);
-    // Only narrows a repeat review's focus, so a failed read leaves it unknown rather than dropping the plan.
-    const previousReviewMergedIssues = previousReviewHeadSha
-        ? await findReviewEpicMergedIssues(database, repository, pullRequest.number, previousReviewHeadSha).catch((error: Error) => {
-            logger.debug({ ...log, error: error.message }, 'Epic review context: could not read the previous review\'s merged issues');
+        // Only narrows a repeat review's focus, so a failed read leaves it unknown rather than dropping the plan.
+        findPreviousReview(database, repository, pullRequest.number).catch((error: Error) => {
+            logger.debug({ ...log, error: error.message }, 'Epic review context: could not read the previous review');
             return null;
-        })
-        : null;
+        }),
+    ]);
     return buildEpicReviewContext({
-        repository, pullRequest, ...rows, latestReviews, previousReviewHeadSha, previousReviewMergedIssues,
+        repository, pullRequest, ...rows, latestReviews,
+        previousReviewHeadSha: previousReview?.headSha ?? null, previousReviewMergedIssues: previousReview?.mergedIssues ?? null,
     });
 }
 
@@ -329,7 +358,8 @@ async function loadEpicReviewContext(
  * Whether an epic branch's plan is complete, read from its plan issues and
  * epic queue alone (never from review history): `complete` or `incomplete`
  * when the plan resolved, `no_plan` when the branch is not an epic branch or
- * no plan can be found for it, and `unavailable` when a read failed.
+ * no plan exists for it, and `unavailable` when a read failed or several plans
+ * match the branch, so completion cannot be determined.
  */
 export type EpicPlanCompletion = 'complete' | 'incomplete' | 'no_plan' | 'unavailable';
 
@@ -338,9 +368,14 @@ export async function readEpicPlanCompletion(
 ): Promise<EpicPlanCompletion> {
     if (!pullRequest.headBranch || !isEpicBranch(pullRequest.headBranch)) return 'no_plan';
     try {
-        const rows = await loadEpicPlanRows(database, repository, { ...pullRequest, headSha: null });
-        if (!rows) return 'no_plan';
-        return epicPlanComplete(rows.planIssues, rows.queue) ? 'complete' : 'incomplete';
+        const lookup = await loadEpicPlanRows(database, repository, { ...pullRequest, headSha: null });
+        if (lookup.status === 'ambiguous') {
+            logger.warn({ repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch, reason: lookup.reason },
+                'Epic plan completion: several plans match the epic branch');
+            return 'unavailable';
+        }
+        if (lookup.status !== 'found') return 'no_plan';
+        return epicPlanComplete(lookup.rows.planIssues, lookup.rows.queue) ? 'complete' : 'incomplete';
     } catch (error) {
         logger.warn({ repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch, error: (error as Error).message },
             'Epic plan completion: could not read the plan');

@@ -1,11 +1,17 @@
 import type { Redis } from 'ioredis';
 import { loadOwnedState, saveOwnedState } from './ultrafixOrchestrationService.js';
+import type { EpicReviewScopeText } from './epicReviewPrompt.js';
 
 /** The parts of an epic review, other than its plan section, derived from the same plan read. */
 export interface RetainedEpicReview {
-    epicScope?: string;
+    epicScope?: EpicReviewScopeText;
     epicPartialLine?: string;
     epicProgress?: { partial: boolean; mergedCount: number; totalCount: number; mergedIssues: readonly number[] };
+    /**
+     * Head SHA of the epic pull request the plan read was paired with: the progress
+     * describes this head only. Null or absent when the head is unknown.
+     */
+    reviewedHeadSha?: string | null;
 }
 
 interface ReviewScope { scope: string; epicPlan?: string; epicReview?: RetainedEpicReview; epicCarriedFindings?: string }
@@ -13,7 +19,7 @@ interface ReviewScope { scope: string; epicPlan?: string; epicReview?: RetainedE
 /** The epic sections of a resolved review scope, or nothing for a non-epic one. */
 function epicSections(params: { epicPlan?: string; epicReview?: RetainedEpicReview; epicCarriedFindings?: string }): Omit<ReviewScope, 'scope'> {
     if (params.epicPlan === undefined) return {};
-    // An epic review without scope details (a complete epic's first review) carries none.
+    // A resolved plan read always carries its progress; an empty set of details is never stored.
     const epicReview = params.epicReview && Object.keys(params.epicReview).length > 0 ? params.epicReview : undefined;
     return {
         epicPlan: params.epicPlan,
@@ -30,7 +36,9 @@ function epicSections(params: { epicPlan?: string; epicReview?: RetainedEpicRevi
  * issues the progress lists as merged. A later cycle whose plan cannot be resolved reuses the
  * last stored set as an epic review (plan section, carried findings, integration guidance, no
  * linked-issue criteria) rather than pairing it with the fallback's review mode, and an
- * unresolved cycle of an incomplete epic stays a partial epic review.
+ * unresolved cycle of an incomplete epic stays a partial epic review. The stored set keeps
+ * the head it was read at (`epicReview.reviewedHeadSha`); the caller decides whether it still
+ * describes the head under review.
  */
 export async function retainOriginalReviewScope(
     redis: Redis,

@@ -191,7 +191,8 @@ function createRedisDouble() {
 let redisClient: ReturnType<typeof createRedisDouble> = createRedisDouble();
 
 const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
-function runUltrafixReview() {
+function runUltrafixReview(headSha = 'epic-head') {
+    const reviewedPrData = { data: { ...prData.data, head: { ...prData.data.head, sha: headSha } } };
     return executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { workEpoch: 1 } } },
         context: { pullRequestNumber: 900, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
@@ -199,7 +200,7 @@ function runUltrafixReview() {
         stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
         state: {},
         validatePRAndComments: async () => ({
-            skip: false, prData, llm: null,
+            skip: false, prData: reviewedPrData, llm: null,
             unprocessedComments: [{ id: 800, body: '/review', author: 'propr-dev[bot]', type: 'issue' }],
         }),
     } as never);
@@ -401,5 +402,49 @@ test('an epic review whose head keeps moving fails instead of recording a mismat
     } finally {
         headReads = [];
         currentHead = 'epic-head';
+    }
+});
+
+test('progress retained at one head is never reused for another: a fallback cycle at a new head defers its verdict', async () => {
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    const original = epicContext;
+    prompts.length = 0;
+    persistedScores.length = 0;
+    try {
+        // Head A: two of three issues merged, reviewed and retained with A's head.
+        currentHead = 'head-a';
+        assert.equal((await runUltrafixReview('head-a')).status, 'complete');
+        assert.deepEqual(persistedScores.map(score => [score.headSha, (score.epic as { mergedIssues: number[] }).mergedIssues]), [['head-a', [100, 101]]]);
+        const state = await realOrchestration.loadState(redisClient as never, 'integry', 'propr', 900);
+        assert.equal(state?.originalScopeEpicReview?.reviewedHeadSha, 'head-a');
+
+        // #102 merges at head B, and the next cycle's plan read fails: A's progress must not judge B.
+        epicContext = { ...original, complete: true,
+            issues: original.issues.map(issue => issue.issueNumber === 102 ? { ...issue, progress: 'merged' as const, prNumber: 202 } : issue) };
+        epicResolves = false;
+        currentHead = 'head-b';
+        await assert.rejects(runUltrafixReview('head-b'), { name: 'EpicReviewProgressStaleError' });
+        assert.equal(prompts.length, 1, 'no review ran against the stale scope');
+        assert.equal(persistedScores.length, 1, 'no verdict or merged set was recorded for head B');
+
+        // The same failure at the retained head reuses the retained scope.
+        currentHead = 'head-a';
+        assert.equal((await runUltrafixReview('head-a')).status, 'complete');
+        assert.deepEqual(persistedScores.at(-1)?.headSha, 'head-a');
+
+        // Once the plan reads again, head B is reviewed with its own progress.
+        epicResolves = true;
+        currentHead = 'head-b';
+        assert.equal((await runUltrafixReview('head-b')).status, 'complete');
+        assert.ok(!prompts.at(-1)!.includes('Partial epic review'), 'the completed epic is not reviewed as partial');
+        assert.deepEqual(persistedScores.at(-1), { headSha: 'head-b', epic: { partial: false, mergedCount: 3, totalCount: 3, mergedIssues: [100, 101, 102] } });
+    } finally {
+        epicContext = original;
+        epicResolves = true;
+        currentHead = 'epic-head';
+        redisClient = createRedisDouble();
     }
 });
