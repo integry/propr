@@ -78,6 +78,13 @@ describe('classification', () => {
         }, ['seam.ts', 'direct.ts', 'other.ts']);
         assert.deepEqual([...priority].sort(), ['direct.ts', 'seam.ts']);
     });
+
+    test('every seam file is a priority file, beyond the display cap', () => {
+        const seamFiles = Array.from({ length: EPIC_SEAM_FILES_MAX + 1 }, (_, i) => ({ path: `seam${i}.ts`, issues: [1, 2] }));
+        const priority = epicPriorityFiles({ seamFiles, unreviewedCommits: [] }, seamFiles.map(seam => seam.path));
+        assert.equal(priority.size, EPIC_SEAM_FILES_MAX + 1);
+        assert.ok(priority.has(`seam${EPIC_SEAM_FILES_MAX}.ts`));
+    });
 });
 
 function file(filename: string, lines: number) {
@@ -128,6 +135,24 @@ describe('budget retention', () => {
         // The retained diff keeps its original order.
         const assembled = assemblePRDiff(prepared, new Set(prepared.files.map(f => f.filename).filter(name => !prioritised.budgetOmittedFiles.includes(name))));
         assert.ok(prioritised.prompt.includes(assembled.diff));
+    });
+
+    test('a seam file past the display cap is still kept ahead of an ordinary file of the same tier', () => {
+        const prepared = preparePRDiff(files, 4_000_000);
+        const fullPrompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prepared });
+        const seamSection = prepared.files.find(f => f.filename === 'src/seam.ts')!.section;
+        const budget = fullPrompt.estimatedTokens - Math.ceil(seamSection.length / 8);
+        // src/seam.ts is the 101st seam: listed only in the "…and N more" count.
+        const seamFiles = [
+            ...Array.from({ length: EPIC_SEAM_FILES_MAX }, (_, i) => ({ path: `aaa/seam${i}.ts`, issues: [1, 2, 3] })),
+            { path: 'src/seam.ts', issues: [1, 2] },
+        ];
+        const report = { seamFiles, unreviewedCommits: [] };
+        assert.ok(formatEpicSeams(report).includes('- …and 1 more seam files'));
+        const priorityFiles = epicPriorityFiles(report, [...seamFiles.map(seam => seam.path), ...prepared.files.map(f => f.filename)]);
+        const prioritised = buildReviewPromptWithinBudget(options(), budget, '', { preparedDiff: { ...prepared, priorityFiles } });
+        assert.ok(!prioritised.budgetOmittedFiles.includes('src/seam.ts'), 'the seam beyond the display cap is retained');
+        assert.ok(prioritised.budgetOmittedFiles.length > 0);
     });
 
     test('a priority file never jumps ahead of a higher-priority tier', () => {
@@ -230,6 +255,70 @@ describe('collectEpicSeams', () => {
         assert.equal(filesCalls(), 2);
         await collectEpicSeams(github, context, params);
         assert.equal(filesCalls(), 2);
+    });
+
+    test('an epic PR past the 250-commit endpoint limit is read in full through the base...head comparison', async () => {
+        const many = Array.from({ length: 260 }, (_, i) => ({ sha: `c${i}`, commit: { message: `commit ${i}` }, parents: [{}] }));
+        many[255] = { sha: 'late-direct', commit: { message: 'Late integration fix' }, parents: [{}] };
+        const reviewedShas = many.map(commit => commit.sha).filter(sha => sha !== 'late-direct');
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}': (p: Record<string, unknown>) => (p.pull_number === 900
+                ? { base: { sha: 'epic-base' }, head: { sha: 'epic-head' } }
+                : { merged: true, merge_commit_sha: `squash-${p.pull_number}`, head: { sha: `head-${p.pull_number}` } }),
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900
+                ? many.slice(0, 250)
+                // Each issue PR stays under the endpoint limit; together they own every commit but the direct one.
+                : (p.pull_number === 101 ? reviewedShas.slice(0, 200) : reviewedShas.slice(200)).map(sha => ({ sha }))),
+            'GET /repos/{owner}/{repo}/compare/{basehead}': (p: Record<string, unknown>) => {
+                assert.equal(p.basehead, 'epic-base...epic-head');
+                const page = p.page as number;
+                const size = p.per_page as number;
+                return { total_commits: many.length, commits: many.slice((page - 1) * size, page * size) };
+            },
+        }));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/c.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- late-direct Late integration fix — files: src/a.ts, src/c.ts'));
+        assert.ok(seams.priorityFiles.has('src/c.ts'));
+        assert.equal(github.calls.filter(call => call.route.includes('/compare/')).length, 3);
+    });
+
+    test('an epic commit comparison that does not account for every commit degrades to no lists', async () => {
+        const many = Array.from({ length: 250 }, (_, i) => ({ sha: `c${i}`, commit: { message: 'm' }, parents: [{}] }));
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}': (p: Record<string, unknown>) => (p.pull_number === 900
+                ? { base: { sha: 'epic-base' }, head: { sha: 'epic-head' } }
+                : { merged: true, merge_commit_sha: `squash-${p.pull_number}`, head: { sha: `head-${p.pull_number}` } }),
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900 ? many : []),
+            'GET /repos/{owner}/{repo}/compare/{basehead}': (p: Record<string, unknown>) => ({
+                total_commits: 400, commits: (p.page as number) === 1 ? many.slice(0, 100) : many.slice(100, 150),
+            }),
+        }));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger });
+        assert.equal(seams, null);
+        assert.ok(logs.some(log => log.level === 'warn' && /reviewing without them/.test(log.message)));
+    });
+
+    test('an issue PR past the 250-commit endpoint limit has all its commits counted as reviewed', async () => {
+        const own = Array.from({ length: 260 }, (_, i) => ({ sha: `own-${i}`, commit: { message: 'm' }, parents: [{}] }));
+        const github = fakeGitHub(epicHandlers({
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}': (p: Record<string, unknown>) => ({
+                merged: true, merge_commit_sha: `merge-${p.pull_number}`, base: { sha: `base-${p.pull_number}` }, head: { sha: `head-${p.pull_number}` },
+            }),
+            'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900
+                ? [own[0], own[255], { sha: 'direct-1', commit: { message: 'Direct' }, parents: [{}] }]
+                : p.pull_number === 101 ? own.slice(0, 250) : []),
+            'GET /repos/{owner}/{repo}/compare/{basehead}': (p: Record<string, unknown>) => {
+                assert.equal(p.basehead, 'base-101...head-101');
+                const page = p.page as number;
+                return { total_commits: own.length, commits: own.slice((page - 1) * 100, page * 100) };
+            },
+        }));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- direct-1 Direct'));
+        assert.ok(!seams.text.includes('own-255'));
+        assert.ok(seams.text.includes('— 1:'));
     });
 
     for (const [name, route] of [

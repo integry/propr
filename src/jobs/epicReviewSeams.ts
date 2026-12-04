@@ -18,6 +18,9 @@ export const EPIC_UNREVIEWED_COMMITS_MAX = 30;
 export const EPIC_UNREVIEWED_COMMIT_FILES_MAX = 20;
 const SUBJECT_MAX_CHARS = 120;
 const GITHUB_CONCURRENCY = 4;
+/** GitHub's pull request commits endpoint returns at most this many commits, however it is paginated. */
+export const PULL_COMMITS_ENDPOINT_MAX = 250;
+const COMPARE_PAGE_SIZE = 100;
 
 /** A merged plan issue's pull request, as read from GitHub. */
 export interface EpicIssuePull {
@@ -104,13 +107,14 @@ export interface EpicSeamReport {
 }
 
 /**
- * Changed files the diff budget keeps first within their risk tier: the listed
- * seam files and the files of the listed unreviewed commits.
+ * Changed files the diff budget keeps first within their risk tier: every seam
+ * file and the files of the listed unreviewed commits.
  */
 export function epicPriorityFiles(report: EpicSeamReport, changedFiles: readonly string[]): Set<string> {
     const changed = new Set(changedFiles);
     const priority = new Set<string>();
-    for (const seam of report.seamFiles.slice(0, EPIC_SEAM_FILES_MAX)) priority.add(seam.path);
+    // Every known seam is kept first; only the rendered list is capped.
+    for (const seam of report.seamFiles) priority.add(seam.path);
     for (const commit of report.unreviewedCommits.slice(0, EPIC_UNREVIEWED_COMMITS_MAX)) {
         for (const path of commit.files ?? []) if (changed.has(path)) priority.add(path);
     }
@@ -182,7 +186,7 @@ async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: 
     return results;
 }
 
-interface PullData { merged?: boolean; merged_at?: string | null; merge_commit_sha?: string | null; head?: { sha?: string } }
+interface PullData { merged?: boolean; merged_at?: string | null; merge_commit_sha?: string | null; base?: { sha?: string }; head?: { sha?: string } }
 interface CommitData { sha: string; commit?: { message?: string }; parents?: unknown[] }
 
 async function loadIssuePull(
@@ -198,16 +202,52 @@ async function loadIssuePull(
         const params = { ...repo, pull_number: issue.prNumber, per_page: 100 };
         const [files, commits] = await Promise.all([
             github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/files', params),
-            github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/commits', params),
+            loadPullCommits(github, repo, issue.prNumber, pull),
         ]);
         cached = {
             files: (files as Array<{ filename: string; previous_filename?: string }>).flatMap(file => [file.filename, ...(file.previous_filename ? [file.previous_filename] : [])]),
-            commitShas: (commits as CommitData[]).map(commit => commit.sha),
+            commitShas: commits.map(commit => commit.sha),
         };
         if (issuePullCache.size >= ISSUE_PULL_CACHE_MAX) issuePullCache.delete(issuePullCache.keys().next().value!);
         issuePullCache.set(key, cached);
     }
     return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, commitShas: cached.commitShas };
+}
+
+interface CompareData { total_commits?: number; commits?: CommitData[] }
+
+/**
+ * Every commit of a pull request. The pull request commits endpoint stops at
+ * 250, so a list that reaches that limit is read again by paging the base...head
+ * comparison, which covers the same range in full. A traversal that does not
+ * account for every commit throws, so `collectEpicSeams` falls back to no lists.
+ */
+async function loadPullCommits(
+    github: EpicSeamsGitHub, repo: { owner: string; repo: string }, prNumber: number, knownPull?: PullData,
+): Promise<CommitData[]> {
+    const listed = await github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/commits', { ...repo, pull_number: prNumber, per_page: 100 }) as CommitData[];
+    if (listed.length < PULL_COMMITS_ENDPOINT_MAX) return listed;
+    const pull = knownPull ?? (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...repo, pull_number: prNumber })).data as PullData;
+    const baseSha = pull.base?.sha;
+    const headSha = pull.head?.sha;
+    if (!baseSha || !headSha) throw new Error(`Pull request #${prNumber} has more than ${PULL_COMMITS_ENDPOINT_MAX} commits and no base or head SHA to compare`);
+    const commits: CommitData[] = [];
+    let total: number | undefined;
+    for (let page = 1; ; page++) {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+            ...repo, basehead: `${baseSha}...${headSha}`, per_page: COMPARE_PAGE_SIZE, page,
+        });
+        const compare = data as CompareData;
+        if (typeof compare.total_commits !== 'number') throw new Error('GitHub compare response has no total_commits');
+        total ??= compare.total_commits;
+        const pageCommits = compare.commits ?? [];
+        commits.push(...pageCommits);
+        if (commits.length >= total || pageCommits.length < COMPARE_PAGE_SIZE) break;
+    }
+    if (commits.length !== total) {
+        throw new Error(`Read ${commits.length} of ${total} commits of pull request #${prNumber}`);
+    }
+    return commits;
 }
 
 export interface EpicSeams {
@@ -233,11 +273,10 @@ export async function collectEpicSeams(
     try {
         const [issuePulls, rawCommits] = await Promise.all([
             mapWithConcurrency(mergedIssues, GITHUB_CONCURRENCY, issue => loadIssuePull(github, repo, issue)),
-            // GitHub lists at most 250 commits of a pull request.
-            github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/commits', { ...repo, pull_number: context.prNumber, per_page: 100 }),
+            loadPullCommits(github, repo, context.prNumber),
         ]);
         const pulls = issuePulls.filter((pull): pull is EpicIssuePull => pull !== null);
-        const commits = (rawCommits as CommitData[]).map(commit => ({
+        const commits = rawCommits.map(commit => ({
             sha: commit.sha, message: commit.commit?.message ?? '', parentCount: commit.parents?.length ?? 1,
         }));
         const unreviewed = findUnreviewedEpicCommits(commits, pulls);
