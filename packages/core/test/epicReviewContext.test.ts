@@ -14,6 +14,7 @@ import { up as createPullRequestState } from '../src/db/migrations/2026082901000
 import { up as createReviewScores } from '../src/db/migrations/20261006000000_create_review_scores.js';
 import { up as addReasoningLevels } from '../src/db/migrations/20261111000000_add_reasoning_level_columns.js';
 import { up as addBlockerCategories } from '../src/db/migrations/20261112000000_add_review_score_blocker_categories.js';
+import { up as addEpicProgress } from '../src/db/migrations/20261204000000_add_review_score_epic_progress.js';
 
 /**
  * The epic review context: the pure mapping from plan rows (all three
@@ -45,7 +46,7 @@ await database.schema.createTable('plan_issues', table => {
   table.string('status'); table.string('plan_item_id'); table.text('depends_on_issues'); table.string('created_at');
 });
 for (const migrate of [epicQueues, finalization, useEpic, parallel, recovery, issueStates, graph, blockedEvents,
-  createNotificationSchema, createPullRequestState, createReviewScores, addReasoningLevels, addBlockerCategories]) await migrate(database);
+  createNotificationSchema, createPullRequestState, createReviewScores, addReasoningLevels, addBlockerCategories, addEpicProgress]) await migrate(database);
 after(async () => database.destroy());
 
 beforeEach(async () => {
@@ -88,7 +89,7 @@ test('a sequential epic maps every plan issue with its progress, pull request, d
         review: { score: 6, goal: null, goalReached: null, blockerCount: 2, source: 'review' } },
       { issueNumber: 102, title: 'Third task', body: '', dependsOn: [101], prNumber: null, progress: 'pending', review: null },
     ],
-    complete: false, previousReviewHeadSha: 'head-1',
+    complete: false, previousReviewHeadSha: 'head-1', previousReviewMergedIssues: null,
   });
 });
 
@@ -220,4 +221,22 @@ test('an epic PR whose plan is missing, or whose read fails, resolves to null wi
   } finally {
     await database.schema.renameTable('plan_issues_hidden', 'plan_issues');
   }
+});
+
+test('a repeat review reads the merged issues the previous epic review recorded and lists those merged since', async () => {
+  const { epicReviewScoreProgress } = await import('../src/services/epicReviewContext.js');
+  await database('task_drafts').insert({ ...draft, repository: 'acme/repo' });
+  await database('plan_issues').insert([
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'merged', created_at: '2026-12-01T00:00:01Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 102, pr_number: 202, status: 'pending', created_at: '2026-12-01T00:00:02Z' },
+  ]);
+  await database('review_scores').insert([
+    scoreRow(900, 7, '2026-12-02T00:00:00.000Z', { head_sha: 'head-1', epic_partial: true, epic_merged_count: 1, epic_total_count: 3, epic_merged_issues: '[100]' }),
+  ]);
+  const context = await resolveEpicReviewContext('acme/repo', pullRequest);
+  assert.ok(context);
+  assert.equal(context.previousReviewHeadSha, 'head-1');
+  assert.deepEqual(context.previousReviewMergedIssues, [100]);
+  assert.deepEqual(epicReviewScoreProgress(context), { partial: true, mergedCount: 2, totalCount: 3, mergedIssues: [100, 101] });
 });

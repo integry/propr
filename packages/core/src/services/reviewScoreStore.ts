@@ -40,6 +40,22 @@ export interface ReviewScoreInput {
     goalReached?: boolean | null;
     headSha: string | null;
     createdAt?: Date;
+    /**
+     * Epic progress when the reviewed pull request is an epic PR whose plan
+     * resolved; absent for any other pull request. A partial review (the epic
+     * was incomplete) never records `goalReached` true.
+     */
+    epic?: ReviewScoreEpicProgress | null;
+}
+
+/** Progress of the epic a review judged, recorded with each of its score rows. */
+export interface ReviewScoreEpicProgress {
+    /** True when some plan issue was neither merged nor skipped: the review judged the progress so far. */
+    partial: boolean;
+    mergedCount: number;
+    totalCount: number;
+    /** Issue numbers merged into the epic branch when the review ran. */
+    mergedIssues: readonly number[];
 }
 
 export interface ReviewScoreRow {
@@ -65,6 +81,32 @@ export interface ReviewScoreRow {
     source: ReviewScoreSource;
     head_sha: string | null;
     created_at: string;
+    /** Null for rows written before epic progress and for reviews of non-epic pull requests. */
+    epic_partial?: boolean | number | null;
+    epic_merged_count?: number | null;
+    epic_total_count?: number | null;
+    /** JSON array of the issue numbers merged into the epic branch when reviewed. */
+    epic_merged_issues?: string | null;
+}
+
+/** Whether a stored score row records a partial epic review; old and non-epic rows are not partial. */
+export function isPartialEpicReviewRow(row: Pick<ReviewScoreRow, 'epic_partial'>): boolean {
+    return row.epic_partial === true || row.epic_partial === 1 || (row.epic_partial as unknown) === '1' || (row.epic_partial as unknown) === 't';
+}
+
+/** The merged issue numbers a stored epic review recorded; null when it recorded none. */
+export function parseEpicMergedIssues(value: unknown): number[] | null {
+    if (value === null || value === undefined) return null;
+    let parsed: unknown = value;
+    if (typeof value === 'string') {
+        try {
+            parsed = JSON.parse(value);
+        } catch {
+            return null;
+        }
+    }
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((number): number is number => typeof number === 'number' && Number.isSafeInteger(number) && number > 0);
 }
 
 export interface ImplementationTask {
@@ -132,6 +174,12 @@ function assertScoreInput(input: ReviewScoreInput): void {
     if (!REVIEW_SCORE_SOURCES.includes(input.source)) {
         throw new RangeError(`review score source must be one of: ${REVIEW_SCORE_SOURCES.join(', ')}`);
     }
+    if (input.epic) {
+        const { mergedCount, totalCount } = input.epic;
+        if (!Number.isSafeInteger(mergedCount) || !Number.isSafeInteger(totalCount) || mergedCount < 0 || totalCount < mergedCount) {
+            throw new RangeError('review score epic counts must be non-negative integers with merged <= total');
+        }
+    }
     const counts = Object.values(input.blockerCategoryCounts ?? {});
     if (counts.some(count => !Number.isSafeInteger(count) || count < 0)) {
         throw new RangeError('review score blocker category counts must be non-negative integers');
@@ -169,11 +217,18 @@ export async function recordReviewScores(database: Knex, inputs: readonly Review
             suggestion_count: input.suggestionCount,
             cycle_number: input.cycleNumber,
             goal: input.goal,
-            goal_reached: input.goalReached ?? null,
+            // A partial epic review judged only the progress so far: it never reaches the goal.
+            goal_reached: input.epic?.partial ? false : input.goalReached ?? null,
             source: input.source,
             head_sha: input.headSha,
             // ISO text, so period bounds compare exactly as the other stats do.
             created_at: (input.createdAt ?? new Date()).toISOString(),
+            ...(input.epic && {
+                epic_partial: input.epic.partial,
+                epic_merged_count: input.epic.mergedCount,
+                epic_total_count: input.epic.totalCount,
+                epic_merged_issues: JSON.stringify([...input.epic.mergedIssues]),
+            }),
         });
     }
     // The journal events commit with the scores they describe.
@@ -186,7 +241,12 @@ export async function recordReviewScores(database: Knex, inputs: readonly Review
                 repository: row.repository_id, domain: 'pull_request', type: 'review_scored', entityId: row.pr_number,
                 prNumber: row.pr_number, headSha: row.head_sha, occurredAt: row.created_at,
                 payload: { score: row.score, goal: row.goal, goalReached: row.goal_reached, source: row.source,
-                    cycle: row.cycle_number, reviewerModel: row.reviewer_model },
+                    cycle: row.cycle_number, reviewerModel: row.reviewer_model,
+                    ...(row.epic_partial !== undefined && {
+                        epicPartial: Boolean(row.epic_partial),
+                        epicMergedCount: row.epic_merged_count ?? null,
+                        epicTotalCount: row.epic_total_count ?? null,
+                    }) },
                 dedupeKey: scoreId === undefined ? null : `pr:${row.pr_number}:review_scored:${scoreId}`,
             });
         }
@@ -242,6 +302,22 @@ export async function findPreviousReviewHeadSha(
         .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
         .first('head_sha') as { head_sha: string | null } | undefined;
     return row?.head_sha ?? null;
+}
+
+/**
+ * The plan issues merged into the epic branch when the newest review of a
+ * pull request at `headSha` ran, as that review recorded them. Null when no
+ * review at that head recorded its epic progress.
+ */
+export async function findReviewEpicMergedIssues(
+    database: Knex, repository: string, prNumber: number, headSha: string,
+): Promise<number[] | null> {
+    const row = await database('review_scores')
+        .where({ repository_id: repository, pr_number: prNumber, head_sha: headSha })
+        .whereNotNull('epic_merged_issues')
+        .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
+        .first('epic_merged_issues') as { epic_merged_issues: string | null } | undefined;
+    return parseEpicMergedIssues(row?.epic_merged_issues);
 }
 
 /** The fields of a stored score row that identify its review round and its verdict. */

@@ -15,7 +15,7 @@ import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { extractFirstIssueIdFromEpicBranch, isEpicBranch } from './epicPRService.js';
 import { getEpicExecutionQueue, type EpicExecutionMode, type EpicQueueIssueState } from './taskPlanning/epicQueueState.js';
-import { findPreviousReviewHeadSha, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
+import { findPreviousReviewHeadSha, findReviewEpicMergedIssues, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
 
 /** Progress of one plan issue: `merged` only once its pull request is merged into the epic branch. */
 export type EpicReviewIssueProgress = 'merged' | 'in_progress' | 'pending' | 'skipped';
@@ -57,6 +57,12 @@ export interface EpicReviewContext {
     complete: boolean;
     /** Head SHA of the most recent earlier review of this epic PR; null when there was none. */
     previousReviewHeadSha: string | null;
+    /**
+     * Plan issues merged into the epic branch when the review at
+     * `previousReviewHeadSha` ran, as that review recorded them; null when
+     * there was no earlier review or it did not record its epic progress.
+     */
+    previousReviewMergedIssues: number[] | null;
 }
 
 export interface EpicReviewPullRequest {
@@ -98,6 +104,8 @@ export interface EpicReviewContextInput {
     /** Newest `review_scores` row by pull request number. */
     latestReviews: ReadonlyMap<number, Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reached' | 'blocker_count' | 'source'>>;
     previousReviewHeadSha: string | null;
+    /** Merged issues the previous review recorded; omitted or null when unknown. */
+    previousReviewMergedIssues?: readonly number[] | null;
 }
 
 function parseJson(value: unknown): unknown {
@@ -183,6 +191,19 @@ function reviewResultOf(row: Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reach
     };
 }
 
+/** Issue numbers of the plan issues merged into the epic branch, in plan order. */
+export function epicMergedIssueNumbers(context: Pick<EpicReviewContext, 'issues'>): number[] {
+    return context.issues.filter(issue => issue.progress === 'merged').map(issue => issue.issueNumber);
+}
+
+/** The epic progress a review of this context records with its scores. */
+export function epicReviewScoreProgress(context: EpicReviewContext): {
+    partial: boolean; mergedCount: number; totalCount: number; mergedIssues: number[];
+} {
+    const mergedIssues = epicMergedIssueNumbers(context);
+    return { partial: !context.complete, mergedCount: mergedIssues.length, totalCount: context.issues.length, mergedIssues };
+}
+
 /** The epic review context of one epic PR from its plan's rows. */
 export function buildEpicReviewContext(input: EpicReviewContextInput): EpicReviewContext {
     const texts = planItemTexts(input.draft);
@@ -211,6 +232,8 @@ export function buildEpicReviewContext(input: EpicReviewContextInput): EpicRevie
         issues,
         complete: issues.length > 0 && issues.every(issue => issue.progress === 'merged' || issue.progress === 'skipped'),
         previousReviewHeadSha: input.previousReviewHeadSha,
+        previousReviewMergedIssues: input.previousReviewHeadSha && input.previousReviewMergedIssues
+            ? [...input.previousReviewMergedIssues] : null,
     };
 }
 
@@ -246,10 +269,17 @@ async function loadEpicReviewContext(
         loadLatestReviewScores(database, repository, prNumbers),
         findPreviousReviewHeadSha(database, repository, pullRequest.number, pullRequest.headSha),
     ]);
+    // Only narrows a repeat review's focus, so a failed read leaves it unknown rather than dropping the plan.
+    const previousReviewMergedIssues = previousReviewHeadSha
+        ? await findReviewEpicMergedIssues(database, repository, pullRequest.number, previousReviewHeadSha).catch((error: Error) => {
+            logger.debug({ ...log, error: error.message }, 'Epic review context: could not read the previous review\'s merged issues');
+            return null;
+        })
+        : null;
     return buildEpicReviewContext({
         repository, pullRequest, draft, planIssues,
         queue: queue ? { mode: queue.mode, items: queue.items } : null,
-        latestReviews, previousReviewHeadSha,
+        latestReviews, previousReviewHeadSha, previousReviewMergedIssues,
     });
 }
 

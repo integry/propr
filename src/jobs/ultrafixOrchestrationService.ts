@@ -7,6 +7,7 @@
  */
 
 import type { Redis } from 'ioredis';
+import type { RetainedEpicReview } from './ultrafixReviewScope.js';
 import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { UltrafixEscalationState } from './ultrafixEscalationPolicy.js';
 import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
@@ -23,22 +24,10 @@ export {
     isUltrafixAutomaticWorkCurrent, saveUltrafixStateIfCurrent,
 } from './ultrafixAutomaticWorkEpoch.js';
 export {
-    claimDeferredContinuation,
-    claimDeferredContinuationIfUnchanged,
-    clearDeferredContinuation,
-    commitStartedLoopState,
-    clearRearmRetryIfClaimHeld,
-    getUltrafixRearmRetryKey,
-    listDeferredContinuationKeys,
-    listRearmRetryKeys,
-    loadDeferredContinuation,
-    loadDeferredContinuationSnapshot,
-    loadRearmRetry,
-    loadRearmRetryRaw,
-    parseDeferredKey,
-    parseRearmRetryKey,
-    saveDeferredContinuation,
-    saveRearmRetryUnlessClaimTaken,
+    claimDeferredContinuation, claimDeferredContinuationIfUnchanged, clearDeferredContinuation, commitStartedLoopState,
+    clearRearmRetryIfClaimHeld, getUltrafixRearmRetryKey, listDeferredContinuationKeys, listRearmRetryKeys,
+    loadDeferredContinuation, loadDeferredContinuationSnapshot, loadRearmRetry, loadRearmRetryRaw,
+    parseDeferredKey, parseRearmRetryKey, saveDeferredContinuation, saveRearmRetryUnlessClaimTaken,
 } from './ultrafixDeferredContinuationStore.js';
 export type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixRearmRetry } from './ultrafixDeferredContinuationStore.js';
 export {
@@ -108,6 +97,8 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields {
     originalScopeIsEpic?: boolean;
     /** The plan and progress section last resolved with the epic originalScope, reused when a later cycle cannot resolve the plan. */
     originalScopeEpicPlan?: string;
+    /** Epic review scope, partial line and progress read with originalScopeEpicPlan, reused with it. */
+    originalScopeEpicReview?: RetainedEpicReview;
     /** The unresolved findings from issue reviews last resolved with the epic plan, reused with it. */
     originalScopeEpicCarriedFindings?: string;
     /** Per-review actionable finding lifecycle, keyed by comment ID and F# ID. */

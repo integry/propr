@@ -58,6 +58,10 @@ export interface RunReviewsContext {
     epicPlan?: string;
     /** Epic seam files and unreviewed commits; set only for an epic review whose GitHub reads succeeded. */
     epicSeams?: string;
+    /** Epic review scope (merged and not-yet-implemented issues, issues merged since the previous review). */
+    epicScope?: string;
+    /** Required first Overall Evaluation line of a partial epic review. */
+    epicPartialLine?: string;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
     epicCarriedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
@@ -115,6 +119,7 @@ export async function runSingleReview(
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
             ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
             ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
+            epicScope: ctx.epicScope, epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,

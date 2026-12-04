@@ -323,6 +323,50 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls);
     });
 
+    test('a partial epic review that meets the goal ends the run with epic_incomplete, not as a success', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 47, goal: 8 }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        mockFindPlanIssueByRepoAndPR.mock.mockImplementation(async () => ({ issue_number: 99 }));
+        mockOctokitRequest.mock.mockImplementation(async (_route: string, options: Record<string, unknown>) => ({
+            data: { labels: [{ name: options.issue_number === 99 ? 'auto-merge' : 'ultrafix' }] },
+        }));
+        const enableCalls = mockEnableAutoMerge.mock.callCount();
+
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 47, completedAction: 'review',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions: '' }, redisClient: redis as never, correlatedLogger: logger as never,
+            correlationId: 'epic-partial-correlation-id', currentJobId: 'completed-epic-partial-review-job',
+            currentReviewCommentIds: [205], currentReviewResultCount: 1,
+            epicIncomplete: { mergedCount: 3, totalCount: 5 },
+        });
+
+        assert.equal(result.continued, false);
+        assert.equal(result.outcome, 'epic_incomplete');
+        assert.match(result.reason, /3 of 5 plan issues merged/);
+        const state = await loadState(redis as never, 'acme', 'web', 47);
+        assert.notEqual(state?.completionStatus, 'succeeded');
+        assert.equal(state?.completionStatus, 'failed');
+        assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls, 'a partial epic review never arms auto-merge');
+    });
+
+    test('a complete epic that meets the goal still ends with goal_reached', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 48, goal: 8 }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 48, completedAction: 'review',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions: '' }, redisClient: redis as never, correlatedLogger: logger as never,
+            correlationId: 'epic-complete-correlation-id', currentJobId: 'completed-epic-complete-review-job',
+            currentReviewCommentIds: [206], currentReviewResultCount: 1,
+        });
+        assert.equal(result.outcome, 'goal_reached');
+    });
+
     test('a partial clean review cannot complete Ultrafix or re-enable auto-merge', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 45, goal: 8 }, false);

@@ -35,6 +35,7 @@ import type {
 import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
 import { buildUltrafixStopNoticeHeader } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
+import { ULTRAFIX_EPIC_INCOMPLETE_REASON } from './ultrafixJournal.js';
 
 export {
     getUltrafixLabelState,
@@ -66,18 +67,25 @@ export async function finishUltrafixLoop(input: {
     const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
     const identity = { owner, repo, pr: pullRequestNumber };
 
-    const goalReached = completedAction === 'review'
+    const goalMet = completedAction === 'review'
         && hasReviewReachedGoal(reviewStatus, latestScore, state.goal, isPartial);
+    // A partial epic review judged only the merged plan issues: meeting the goal
+    // ends the run, but it is not the epic's final review, so it is no success.
+    const epicIncomplete = goalMet && params.epicIncomplete ? params.epicIncomplete : null;
+    const goalReached = goalMet && !epicIncomplete;
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
-    const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : blocked ? 'stopped' : styleFindingsOnly ? 'style_findings_only'
-        : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
+    const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
+        : styleFindingsOnly ? 'style_findings_only' : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
+    const completionReason = epicIncomplete
+        ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
+        : decisionReason;
     const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
         if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         const completedState = await completeLoop(redisClient, {
             ...identity,
             completionStatus: goalReached ? 'succeeded' : 'failed',
-            completionReason: decisionReason,
+            completionReason,
             finalScore: latestScore,
             workEpoch,
             outcome,
@@ -90,7 +98,9 @@ export async function finishUltrafixLoop(input: {
         if (!goalReached) {
             const cleanReviewMissedGoal = completedAction === 'review' && reviewStatus === 'valid_clean';
             const cleanPartialReview = cleanReviewMissedGoal && isPartial;
-            const manualReason = blocked
+            const manualReason = epicIncomplete
+                ? `The review met the goal, but it was a partial epic review: only ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues are merged into the epic branch, so it judged the progress so far and is not the final review of the epic. Run Ultrafix again once every plan issue is merged or skipped.`
+                : blocked
                 ? 'The fix step stopped on a blocker it could not resolve, so the loop was stopped instead of counting it as a completed fix. Resolve the blocker described in the fix comment, then restart Ultrafix.'
                 : styleFindingsOnly
                 ? 'Only stylistic findings remain, so no further fix was scheduled. Review them manually, or run `/fix` for the ones worth applying.'
@@ -130,12 +140,12 @@ export async function finishUltrafixLoop(input: {
     if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
 
     correlatedLogger.info(
-        { pullRequestNumber, reason: decisionReason, cycleCount: state.cycleCount, finalCycle, goalReached },
+        { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },
         'Ultrafix loop: loop finished',
     );
     return {
         continued: false,
-        reason: decisionReason,
+        reason: completionReason,
         score: finalScore,
         cycleCount: state.cycleCount,
         outcome,

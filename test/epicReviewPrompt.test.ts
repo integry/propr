@@ -28,7 +28,7 @@ function epicContext(overrides: Partial<EpicReviewContext> = {}): EpicReviewCont
             { issueNumber: 103, title: 'Later work', body: 'Not started.', dependsOn: [], prNumber: null, progress: 'pending', review: null },
             { issueNumber: 104, title: 'Dropped', body: 'Skipped.', dependsOn: [], prNumber: null, progress: 'skipped', review: null },
         ],
-        complete: false, previousReviewHeadSha: 'head-1',
+        complete: false, previousReviewHeadSha: 'head-1', previousReviewMergedIssues: null,
         ...overrides,
     };
 }

@@ -64,6 +64,12 @@ export interface UltrafixContinuationParams {
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
+    /**
+     * The completed review was a partial epic review: the epic PR's plan still
+     * has issues that are neither merged nor skipped. Such a review never ends
+     * the run with `goal_reached`.
+     */
+    epicIncomplete?: { mergedCount: number; totalCount: number };
 }
 
 export {
