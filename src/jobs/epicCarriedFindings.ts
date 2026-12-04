@@ -22,8 +22,9 @@ export const EPIC_CARRIED_FINDING_TITLE_MAX_CHARS = 200;
 export const EPIC_CARRIED_FINDING_LOCATION_MAX_CHARS = 160;
 /** Pull requests whose comments are read at the same time. */
 export const EPIC_CARRIED_FINDINGS_CONCURRENCY = 4;
-const COMMENTS_PER_PAGE = 100;
-const MAX_COMMENT_PAGES = 20;
+export const COMMENTS_PER_PAGE = 100;
+/** Most comment pages read per pull request; a longer history degrades to findings unavailable. */
+export const MAX_COMMENT_PAGES = 20;
 
 /** A merged issue whose latest review left its goal unreached or blockers open. */
 export interface EpicCarriedIssue {
@@ -136,6 +137,11 @@ export function latestReviewFindings(comments: readonly IssueComment[], reviewer
     return parseStructuredReview(latest.body!).status === 'valid_clean' ? [] : null;
 }
 
+/**
+ * Every comment of a pull request, oldest first. Throws when the page cap is
+ * reached without a short page, since the newest review comment may lie
+ * beyond it and a partial history would make an older review look latest.
+ */
 async function listPullRequestComments(octokit: CarriedFindingsOctokit, owner: string, repo: string, prNumber: number): Promise<IssueComment[]> {
     const comments: IssueComment[] = [];
     for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
@@ -144,9 +150,9 @@ async function listPullRequestComments(octokit: CarriedFindingsOctokit, owner: s
         });
         if (!Array.isArray(data)) throw new Error('unexpected comment list response');
         comments.push(...data as IssueComment[]);
-        if (data.length < COMMENTS_PER_PAGE) break;
+        if (data.length < COMMENTS_PER_PAGE) return comments;
     }
-    return comments;
+    throw new Error(`comment history exceeds ${MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments; the latest review comment may be beyond the pages read`);
 }
 
 /**

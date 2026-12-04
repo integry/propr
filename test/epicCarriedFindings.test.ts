@@ -15,7 +15,7 @@ after(async () => {
 });
 
 const {
-    EPIC_CARRIED_FINDINGS_MAX, EPIC_CARRIED_FINDING_TITLE_MAX_CHARS,
+    COMMENTS_PER_PAGE, EPIC_CARRIED_FINDINGS_MAX, EPIC_CARRIED_FINDING_TITLE_MAX_CHARS, MAX_COMMENT_PAGES,
     formatEpicCarriedFindings, latestReviewFindings, loadEpicCarriedFindings, selectEpicCarriedIssues,
 } = await import('../src/jobs/epicCarriedFindings.js');
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
@@ -133,6 +133,50 @@ describe('reading the latest review comment', () => {
             repoOwner: 'integry', repoName: 'propr',
         });
         assert.equal(results[0].findings, null);
+    });
+});
+
+describe('pagination', () => {
+    const CLEAN_REVIEW = '## Overall Evaluation\n\nGood.\n\n## Merge blockers\n\nNo merge blockers.\n\n## Suggestions\n\nThese are optional follow-ups and are not sent to `/fix`.\n\nNo suggestions.\n\n## Score\n\nScore: 7/10\n<!-- propr:ai-review model="x" -->';
+
+    /** A pull request with `total` comments: an older clean review first, the newest review with blockers last. */
+    function pagedOctokit(total: number) {
+        const pages: number[] = [];
+        return {
+            pages,
+            request: async (_route: string, params: Record<string, unknown>) => {
+                const page = params.page as number;
+                const perPage = params.per_page as number;
+                pages.push(page);
+                const data = [];
+                for (let index = (page - 1) * perPage; index < Math.min(total, page * perPage); index += 1) {
+                    const at = new Date(Date.UTC(2026, 0, 1) + index * 60_000).toISOString();
+                    const body = index === 0 ? CLEAN_REVIEW : index === total - 1 ? REVIEW_COMMENT : `comment ${index}`;
+                    data.push(comment(index + 1, body, at));
+                }
+                return { data };
+            },
+        };
+    }
+    const carried = () => selectEpicCarriedIssues(CONTEXT).carried.slice(0, 1);
+
+    test('a newer review beyond the page cap degrades to findings unavailable instead of the older clean review', async () => {
+        const octokit = pagedOctokit(MAX_COMMENT_PAGES * COMMENTS_PER_PAGE + 1);
+        const errors: string[] = [];
+        const results = await loadEpicCarriedFindings(octokit, carried(), {
+            repoOwner: 'integry', repoName: 'propr', reviewerLogin: BOT, onError: (_pr, error) => errors.push(error.message),
+        });
+        assert.equal(octokit.pages.length, MAX_COMMENT_PAGES, 'stops at the page cap');
+        assert.equal(results[0].findings, null);
+        assert.equal(errors.length, 1);
+        assert.ok(formatEpicCarriedFindings(results, []).includes('findings unavailable'));
+    });
+
+    test('a history ending on a short last page within the cap is read whole', async () => {
+        const octokit = pagedOctokit((MAX_COMMENT_PAGES - 1) * COMMENTS_PER_PAGE + 1);
+        const results = await loadEpicCarriedFindings(octokit, carried(), { repoOwner: 'integry', repoName: 'propr', reviewerLogin: BOT });
+        assert.equal(octokit.pages.length, MAX_COMMENT_PAGES);
+        assert.deepEqual(results[0].findings?.map(finding => finding.id), ['F3', 'F4']);
     });
 });
 
