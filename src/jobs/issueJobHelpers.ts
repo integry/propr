@@ -252,7 +252,8 @@ export async function createPullRequest(
     const visualPreviewSection = visualPreview && commitResult
         ? renderVisualPreviewSection({
             assets: [],
-            toolSuggestions: visualPreview.evidence.toolSuggestions
+            toolSuggestions: visualPreview.evidence.toolSuggestions,
+            disallowedTypes: visualPreview.evidence.disallowedTypes
         }, {})
         : '';
     const statusBlock = await initialPullRequestStatusBlock(`${issueRef.repoOwner}/${issueRef.repoName}`);

@@ -2,6 +2,7 @@ import { VISUAL_PREVIEW_DIRECTORY, VISUAL_PREVIEW_SOURCE_DIRECTORY } from '@prop
 
 export { VISUAL_PREVIEW_DIRECTORY, VISUAL_PREVIEW_SOURCE_DIRECTORY };
 export const VISUAL_PREVIEW_MANIFEST = `${VISUAL_PREVIEW_DIRECTORY}/manifest.json`;
+export const VISUAL_PREVIEW_TYPES = ['image', 'video'] as const;
 
 /**
  * Worktree-local visual preview artifacts. These paths are runtime output and

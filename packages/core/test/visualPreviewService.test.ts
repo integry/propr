@@ -118,9 +118,10 @@ test('collects only changed, selected, regular preview files and applies manifes
       '.propr/previews/manifest.json',
       'outside.png'
     ],
-    settings: { enabled: true, types: ['image'] }
+    settings: { enabled: true, types: ['image'], requestableTypes: [] }
   });
 
+  assert.deepEqual(evidence.disallowedTypes, ['video']);
   assert.deepEqual(evidence.assets.map(asset => ({
     relativePath: asset.relativePath,
     type: asset.type,
@@ -136,6 +137,37 @@ test('collects only changed, selected, regular preview files and applies manifes
     name: 'Android emulator',
     reason: 'Capture the native mobile layout.'
   }]);
+});
+
+test('publishes an explicitly requested video when Settings select only images', async () => {
+  const worktree = await createWorktree();
+  await writeFile(path.join(worktree, '.propr/previews/walkthrough.mp4'), 'video');
+
+  const evidence = await collectVisualPreviewEvidence({
+    worktreePath: worktree,
+    changedFiles: ['.propr/previews/walkthrough.mp4'],
+    settings: { enabled: true, types: ['image'] }
+  });
+
+  assert.deepEqual(evidence.assets.map(asset => asset.relativePath), ['.propr/previews/walkthrough.mp4']);
+  assert.equal(evidence.disallowedTypes, undefined);
+});
+
+test('prompt limits types outside Settings to explicit requests', () => {
+  const prompt = buildVisualPreviewPrompt({ enabled: true, types: ['image'] });
+  assert.match(prompt, /Generate focused image preview evidence/);
+  assert.match(prompt, /Create video previews only when the user explicitly asks for one in this request/);
+
+  assert.doesNotMatch(buildVisualPreviewPrompt({ enabled: true, types: ['image'], requestableTypes: ['image'] }), /explicitly asks for one/);
+  assert.doesNotMatch(buildVisualPreviewPrompt({ enabled: true, types: ['image', 'video'] }), /explicitly asks for one/);
+});
+
+test('explains a discarded preview type in the rendered section', () => {
+  const section = renderVisualPreviewSection({ assets: [], toolSuggestions: [], disallowedTypes: ['video'] }, {});
+  assert.match(section, /### Preview not published/);
+  assert.match(section, /generated a video preview, but this repository's workflow/);
+  assert.match(section, /Add `video` to `previews.types`/);
+  assert.match(renderVisualPreviewUploadFailureSection({ assets: [], toolSuggestions: [], disallowedTypes: ['video'] }), /### Preview not published/);
 });
 
 test('renders upload-ready local media without committed-file fallbacks', async () => {

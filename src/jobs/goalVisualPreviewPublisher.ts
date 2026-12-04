@@ -58,7 +58,7 @@ export async function publishGoalVisualPreviews(
 ): Promise<void> {
     const [octokit, publicationOverrides = {}] = publication;
     const { evidence } = prepared;
-    if (evidence.assets.length === 0 && evidence.toolSuggestions.length === 0) return;
+    if (evidence.assets.length === 0 && evidence.toolSuggestions.length === 0 && !evidence.disallowedTypes?.length) return;
     const [owner, repo] = goal.repository.split('/');
     let baseBody = goal.checkpoint_interval_minutes == null ? null : buildGoalPullRequestBody(goal);
     try {
