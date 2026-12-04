@@ -157,8 +157,11 @@ export async function fetchReviewContext(
     const ioGuard = resolveReviewDiffIoGuard();
     // Untrimmed apart from the I/O guard: each reviewer selects what fits its
     // own token budget when its prompt is assembled.
-    const preparedDiff = preparePRDiff(prFiles, ioGuard.maxChars);
-    const prDiff = assemblePRDiff(preparedDiff, new Set(preparedDiff.files.map(file => file.filename))).diff;
+    const prepareDiff = (priorityFiles?: ReadonlySet<string>) => {
+        const prepared = preparePRDiff(prFiles, ioGuard.maxChars, priorityFiles);
+        return { preparedDiff: prepared, prDiff: assemblePRDiff(prepared, new Set(prepared.files.map(file => file.filename))).diff };
+    };
+    const { preparedDiff, prDiff } = prepareDiff();
     correlatedLogger.info({
         pullRequestNumber,
         fileCount: prFiles.length,
@@ -196,6 +199,11 @@ export async function fetchReviewContext(
         linkedIssueResult,
         prDiff,
         preparedDiff,
+        /**
+         * Re-select this snapshot's patches under the I/O guard with priority files (an epic
+         * review's seam and unreviewed files) kept ahead of the other files of their tier.
+         */
+        prepareDiff,
         changedFilePaths: prFiles.map(file => file.filename),
         fileContents,
         ...checkContext,

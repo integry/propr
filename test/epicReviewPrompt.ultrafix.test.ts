@@ -22,7 +22,7 @@ const realRepositoryWorkflow = await import('../src/jobs/repositoryWorkflow.js')
 const realOrchestration = await import('../src/jobs/ultrafixOrchestrationService.js');
 const realReviewScope = await import('../src/jobs/ultrafixReviewScope.js');
 const realCiWaitNotice = await import('../src/jobs/ultrafixCiWaitNotice.js');
-const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+const { preparePRDiff, assemblePRDiff } = await import('../src/jobs/prDiffFormatting.js');
 const { evalUltrafixScript } = await import('./fixtures/ultrafixRedisDouble.js');
 const { getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
 
@@ -88,6 +88,10 @@ function seamResponse(route: string, params: Record<string, unknown>): unknown {
     if (route.endsWith('/commits/{ref}')) return { files: [{ filename: 'src/a.ts' }] };
     return { merged: true, merge_commit_sha: `squash-${params.pull_number}`, head: { sha: `head-${params.pull_number}` } };
 }
+type DiffFile = Parameters<typeof preparePRDiff>[0][number];
+const DEFAULT_DIFF_FILES: DiffFile[] = [{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b' }];
+let diffFiles: DiffFile[] = DEFAULT_DIFF_FILES;
+let diffIoGuardMaxChars = 4000000;
 const octokit = {
     auth: async () => ({ token: 'token' }),
     request: async (route: string, params: Record<string, unknown> = {}) => {
@@ -123,12 +127,17 @@ await mock.module('@propr/core', { namedExports: {
 await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
     ...realContextHelpers,
     fetchReviewContext: async () => {
-        const preparedDiff = preparePRDiff([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n a\n+b' }], 4000000);
+        // Mirrors the real helper: the snapshot's patches can be re-selected under the I/O guard with priority files.
+        const prepareDiff = (priorityFiles?: ReadonlySet<string>) => {
+            const prepared = preparePRDiff(diffFiles, diffIoGuardMaxChars, priorityFiles);
+            return { preparedDiff: prepared, prDiff: assemblePRDiff(prepared, new Set(prepared.files.map(file => file.filename))).diff };
+        };
+        const { preparedDiff, prDiff } = prepareDiff();
         return {
             allComments: [], commentHistory: '',
             linkedIssueResult: { context: '', linkedIssueNumber: 102, linkedIssueLabels: [], acceptanceCriteria: linkedIssueAcceptanceCriteria },
-            prDiff: preparedDiff.files[0].section, preparedDiff,
-            changedFilePaths: ['src/a.ts'], fileContents: '', checkSummary: '', hasCurrentCheckFailure: false,
+            prDiff, preparedDiff, prepareDiff,
+            changedFilePaths: diffFiles.map(file => file.filename), fileContents: '', checkSummary: '', hasCurrentCheckFailure: false,
         };
     },
 } });
@@ -338,6 +347,39 @@ test('an epic review lists seam files and unreviewed commits; a non-epic review 
     } finally {
         seamReads = false;
         epicResolves = true;
+    }
+});
+
+test('a seam file that only fits the diff size guard ahead of ordinary files of its tier is kept in an epic review', async () => {
+    const lines = (filename: string, count: number): DiffFile => ({
+        filename, status: 'modified', additions: count, deletions: 0,
+        patch: `@@ -1 +1,${count} @@\n${Array.from({ length: count }, (_, i) => `+line ${i} of ${filename}`).join('\n')}`,
+    });
+    // src/a.ts is the seam (both merged issue PRs and the direct commit touch it); the others are ordinary same-tier files.
+    diffFiles = [lines('src/a.ts', 60), lines('src/small-b.ts', 5), lines('src/small-c.ts', 6)];
+    const sections = new Map(preparePRDiff(diffFiles, 4000000).files.map(file => [file.filename, file.section.length]));
+    // Either the seam or both small files fit the guard; not all three.
+    diffIoGuardMaxChars = sections.get('src/a.ts')! + sections.get('src/small-b.ts')!;
+    assert.ok(diffIoGuardMaxChars < sections.get('src/a.ts')! + sections.get('src/small-b.ts')! + sections.get('src/small-c.ts')!);
+    assert.deepEqual(preparePRDiff(diffFiles, diffIoGuardMaxChars).ioGuardOmittedFiles, ['src/a.ts'],
+        'without priority the guard drops the larger seam file');
+    prompts.length = 0;
+    seamReads = true;
+    try {
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const [prompt] = prompts;
+        assert.ok(prompt.includes('- src/a.ts — #100, #101'));
+        const diff = prompt.slice(prompt.indexOf('**PR Diff'));
+        assert.ok(diff.includes('+line 0 of src/a.ts'), 'the seam patch reaches the reviewer');
+        assert.ok(diff.includes('+line 0 of src/small-b.ts'));
+        assert.ok(!diff.includes('+line 0 of src/small-c.ts'));
+        assert.ok(diff.includes('Exceeded the diff size safety guard (1):\n  - src/small-c.ts'), 'the ordinary file left out is named');
+        // Display order is unchanged: the smaller kept file still comes first.
+        assert.ok(diff.indexOf('## src/small-b.ts') < diff.indexOf('## src/a.ts'));
+    } finally {
+        seamReads = false;
+        diffFiles = DEFAULT_DIFF_FILES;
+        diffIoGuardMaxChars = 4000000;
     }
 });
 

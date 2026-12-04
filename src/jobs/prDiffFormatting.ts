@@ -100,7 +100,13 @@ export interface AssembledPRDiff {
     omittedFiles: string[];
 }
 
-export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): PreparedPRDiff {
+/**
+ * Prepare every patch that fits the in-memory I/O guard. Patches are selected
+ * for the guard in retention order (see `diffRetentionOrder`), so a priority
+ * file of an epic review is kept ahead of the other files of its tier; the
+ * diff text and the omission list keep the size order either way.
+ */
+export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number, priorityFiles?: ReadonlySet<string>): PreparedPRDiff {
     const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
     const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
     const prepared: PreparedPRDiff = {
@@ -109,9 +115,10 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): Prepare
         files: [],
         missingPatchFiles: [],
         ioGuardOmittedFiles: [],
+        ...(priorityFiles && priorityFiles.size > 0 && { priorityFiles }),
     };
-    let currentSize = 0;
 
+    const candidates: PreparedPRDiffFile[] = [];
     for (const file of [...files].sort(comparePRFilesForReview)) {
         // GitHub omits `patch` for text diffs that exceed its per-file limit.
         // A placeholder is not review coverage: fail closed by reporting the
@@ -120,14 +127,19 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): Prepare
             prepared.missingPatchFiles.push(file.filename);
             continue;
         }
+        candidates.push({ filename: file.filename, section: formatPRFileDiffSection(file), tier: reviewPriority(file) });
+    }
 
-        const section = formatPRFileDiffSection(file);
-        if (currentSize + section.length > ioGuardMaxChars) {
-            prepared.ioGuardOmittedFiles.push(file.filename);
-            continue;
-        }
-        prepared.files.push({ filename: file.filename, section, tier: reviewPriority(file) });
-        currentSize += section.length;
+    const kept = new Set<PreparedPRDiffFile>();
+    let currentSize = 0;
+    for (const candidate of diffRetentionOrder({ ...prepared, files: candidates })) {
+        if (currentSize + candidate.section.length > ioGuardMaxChars) continue;
+        kept.add(candidate);
+        currentSize += candidate.section.length;
+    }
+    for (const candidate of candidates) {
+        if (kept.has(candidate)) prepared.files.push(candidate);
+        else prepared.ioGuardOmittedFiles.push(candidate.filename);
     }
 
     return prepared;

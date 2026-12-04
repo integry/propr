@@ -299,6 +299,31 @@ describe('budget retention', () => {
         assert.ok(prioritised.budgetOmittedFiles.length > 0);
     });
 
+    test('under the diff size guard, a seam file is kept ahead of ordinary files of its tier and display order holds', () => {
+        const sizes = new Map(preparePRDiff(files, 4_000_000).files.map(f => [f.filename, f.section.length]));
+        // Either the seam or both small source files fit the guard, but not all of them.
+        const guard = sizes.get('src/seam.ts')! + sizes.get('src/small-a.ts')!;
+        assert.ok(guard < sizes.get('src/seam.ts')! + sizes.get('src/small-a.ts')! + sizes.get('src/small-b.ts')!);
+
+        const plain = preparePRDiff(files, guard);
+        assert.deepEqual(plain.ioGuardOmittedFiles, ['src/seam.ts'], 'without priority the guard drops the larger file');
+
+        const prioritised = preparePRDiff(files, guard, new Set(['src/seam.ts']));
+        assert.deepEqual(prioritised.files.map(f => f.filename), ['src/small-a.ts', 'src/seam.ts'], 'kept files stay in size order');
+        assert.deepEqual(prioritised.ioGuardOmittedFiles, ['src/small-b.ts', 'docs/guide.md'], 'omissions are reported in size order');
+        assert.deepEqual([...prioritised.priorityFiles!], ['src/seam.ts']);
+        const prompt = buildReviewPromptWithinBudget(options(), 1_000_000, '', { preparedDiff: prioritised });
+        assert.ok(prompt.prompt.includes('+line 0 of src/seam.ts'));
+        assert.deepEqual(prompt.ioGuardOmittedFiles, ['src/small-b.ts', 'docs/guide.md']);
+        for (const omitted of prompt.ioGuardOmittedFiles) assert.ok(prompt.prompt.includes(`  - ${omitted}`), `${omitted} is named as omitted`);
+
+        // A priority file in a lower tier does not displace a higher tier under the guard either.
+        const docsFirst = preparePRDiff(files, guard, new Set(['docs/guide.md']));
+        assert.deepEqual(docsFirst.files.map(f => f.filename), plain.files.map(f => f.filename));
+        // An empty priority set changes nothing.
+        assert.deepEqual(preparePRDiff(files, guard, new Set()), plain);
+    });
+
     test('a priority file never jumps ahead of a higher-priority tier', () => {
         // A large source file and a priority docs file of a lower tier; the budget keeps only one of them.
         const tiered = [file('src/core.ts', 40), file('docs/guide.md', 40)];

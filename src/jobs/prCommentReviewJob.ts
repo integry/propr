@@ -323,6 +323,12 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // from an earlier cycle is reused only at the head it was read at (see retainReviewScope).
     const { objective: originalTaskSpec, epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = await retainReviewScope(
         job, redisClient, { repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha ?? null }, reviewScope);
+    // Seam and unreviewed files are known only once the scope is read, so the snapshot's patches are
+    // re-selected with them: they then outrank ordinary files of their tier under the I/O guard as well
+    // as under each reviewer's token budget.
+    if (epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size) {
+        ({ preparedDiff, prDiff } = reviewContext.prepareDiff(reviewScope.epicSeams.priorityFiles));
+    }
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
@@ -387,9 +393,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
             commandInstructions: job.data.commandInstructions,
-            preparedDiff: epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size
-                ? { ...preparedDiff, priorityFiles: reviewScope.epicSeams.priorityFiles }
-                : preparedDiff,
+            preparedDiff,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,
