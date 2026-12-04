@@ -289,6 +289,41 @@ describe('immutable scope and finding lifecycle', () => {
         assert.strictEqual(state?.originalScopeCaptured, true);
     });
 
+    test('a resolved epic objective replaces a captured fallback once, then is retained', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 5 }));
+        const params = { owner: 'o', repo: 'r', pr: 5 };
+
+        // The plan could not be read: the PR-body fallback is captured.
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'PR body fallback');
+        // The plan resolves on a later cycle: its objective replaces the fallback.
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'Epic objective', epic: true }), 'Epic objective');
+        // Later epic cycles keep the first epic objective; a later fallback does not displace it.
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'Epic objective, later progress', epic: true }), 'Epic objective');
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'Epic objective');
+
+        const state = await loadState(redis as any, 'o', 'r', 5);
+        assert.strictEqual(state?.originalScope, 'Epic objective');
+        assert.strictEqual(state?.originalScopeIsEpic, true);
+    });
+
+    test('a resolved epic objective replaces populated legacy scope and a captured empty scope', async () => {
+        const redis = createMockRedis();
+        const legacyState = createDefaultState({ owner: 'o', repo: 'r', pr: 6 });
+        legacyState.originalScope = 'Legacy objective';
+        delete legacyState.originalScopeCaptured;
+        await saveState(redis as any, legacyState);
+        assert.strictEqual(await retainOriginalScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 6, scope: 'Epic objective', epic: true,
+        }), 'Epic objective');
+
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 7 }));
+        assert.strictEqual(await retainOriginalScope(redis as any, { owner: 'o', repo: 'r', pr: 7, scope: '' }), '');
+        assert.strictEqual(await retainOriginalScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 7, scope: 'Epic objective', epic: true,
+        }), 'Epic objective');
+    });
+
     test('tracks selected blockers through fix and resolves them on the next review', async () => {
         const redis = createMockRedis();
         await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 2 }));

@@ -22,6 +22,8 @@ const realRepositoryWorkflow = await import('../src/jobs/repositoryWorkflow.js')
 const realOrchestration = await import('../src/jobs/ultrafixOrchestrationService.js');
 const realCiWaitNotice = await import('../src/jobs/ultrafixCiWaitNotice.js');
 const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+const { evalUltrafixScript } = await import('./fixtures/ultrafixRedisDouble.js');
+const { getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
 
 const BOT = 'propr-dev[bot]';
 const EPIC_BRANCH = '100-epic-review-plan-abc';
@@ -104,8 +106,12 @@ await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
 } });
 await mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
     ...realOrchestration,
-    // The loop captures the first cycle's objective; record what it was offered.
-    retainOriginalScope: async (_redis: unknown, params: { scope: string }) => { retainedScopes.push(params.scope); return params.scope; },
+    // The loop captures the first cycle's objective; record what it was offered
+    // and retain it through the real helper.
+    retainOriginalScope: async (redis: never, params: { scope: string }) => {
+        retainedScopes.push(params.scope);
+        return realOrchestration.retainOriginalScope(redis, params as never);
+    },
     loadState: async () => null,
 } });
 await mock.module('../src/jobs/ultrafixCiWaitNotice.js', { namedExports: {
@@ -129,12 +135,24 @@ await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: { per
 const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
 after(core.closeConnection);
 
+function createRedisDouble() {
+    const store = new Map<string, string>();
+    return {
+        store,
+        async get(key: string) { return store.get(key) ?? null; },
+        async set(key: string, value: string) { store.set(key, value); return 'OK'; },
+        async del(key: string) { store.delete(key); return 1; },
+        async eval(script: string, _keyCount: number, ...args: string[]) { return evalUltrafixScript(store, script, args); },
+    };
+}
+let redisClient: ReturnType<typeof createRedisDouble> = createRedisDouble();
+
 const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
 function runUltrafixReview() {
     return executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { workEpoch: 1 } } },
         context: { pullRequestNumber: 900, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
-        llm: null, taskId: 'ultrafix-review-task', redisClient: {},
+        llm: null, taskId: 'ultrafix-review-task', redisClient,
         stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
         state: {},
         validatePRAndComments: async () => ({
@@ -184,5 +202,36 @@ test('when the epic plan does not resolve, the linked issue acceptance criteria 
         assert.ok(prompt.includes(`AC1`) && prompt.includes(EXCLUDED_ISSUE_CRITERION));
     } finally {
         epicResolves = true;
+    }
+});
+
+test('a fallback objective captured while the plan could not be read is replaced once the plan resolves', async () => {
+    // A live loop at work epoch 1, so the real retention helper captures scope.
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    // The resolver swallows a database read failure as null, so the first cycle falls back.
+    epicResolves = false;
+    prompts.length = 0;
+    try {
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.ok(prompts[0].includes(EPIC_PR_BODY), 'the fallback cycle reviews against the PR body');
+
+        epicResolves = true;
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+            assert.equal((await runUltrafixReview()).status, 'complete');
+            const prompt = prompts[prompts.length - 1];
+            assert.ok(prompt.includes('**EPIC PLAN AND PROGRESS'));
+            const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+            assert.ok(objective.includes('**Epic plan:** Epic reviews'), 'the plan objective replaces the retained fallback');
+            assert.ok(!prompt.includes(EPIC_PR_BODY), 'the retained fallback no longer reaches the reviewer');
+        }
+        const state = await realOrchestration.loadState(redisClient as never, 'integry', 'propr', 900);
+        assert.ok(state?.originalScope?.startsWith('**Epic plan:** Epic reviews'));
+        assert.equal(state?.originalScopeIsEpic, true);
+    } finally {
+        epicResolves = true;
+        redisClient = createRedisDouble();
     }
 });

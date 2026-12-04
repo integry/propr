@@ -104,6 +104,8 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields {
     originalScope?: string;
     /** Whether originalScope has been captured, including when it was empty. */
     originalScopeCaptured?: boolean;
+    /** Whether originalScope is a resolved epic plan objective rather than the PR body or linked-issue fallback. */
+    originalScopeIsEpic?: boolean;
     /** Per-review actionable finding lifecycle, keyed by comment ID and F# ID. */
     findingLifecycle?: Record<string, UltrafixFindingLifecycle>;
     escalation?: UltrafixEscalationState;
@@ -409,17 +411,22 @@ export async function recordAction(redis: Redis, params: { owner: string; repo: 
     return await saveOwnedState(redis, state, workEpoch) ? state : null;
 }
 
-/** Capture the original objective once; later cycles always receive this value. */
+/**
+ * Capture the original objective once; later cycles always receive this value. The first
+ * epic plan objective (`epic: true`) replaces a captured fallback or legacy scope, then is kept.
+ */
 export async function retainOriginalScope(
     redis: Redis,
-    params: { owner: string; repo: string; pr: number; scope: string; workEpoch?: number },
+    params: { owner: string; repo: string; pr: number; scope: string; workEpoch?: number; epic?: boolean },
 ): Promise<string> {
     const state = await loadOwnedState(redis, params, params.workEpoch);
     if (!state) return params.scope;
 
-    if (state.originalScopeCaptured === true) return state.originalScope ?? '';
+    const replaceWithEpic = params.epic === true && state.originalScopeIsEpic !== true;
+    if (state.originalScopeCaptured === true && !replaceWithEpic) return state.originalScope ?? '';
     // Preserve populated legacy state; an empty legacy placeholder was not captured.
-    state.originalScope ||= params.scope;
+    if (replaceWithEpic) Object.assign(state, { originalScope: params.scope, originalScopeIsEpic: true });
+    else state.originalScope ||= params.scope;
     const saved = await saveOwnedState(redis, { ...state, originalScopeCaptured: true }, params.workEpoch);
     if (!saved) return params.scope;
     return state.originalScope ?? '';

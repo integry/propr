@@ -314,6 +314,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             pr: pullRequestNumber,
             scope: originalTaskSpec,
             workEpoch: job.data.ultrafixMeta.workEpoch ?? 0,
+            // A resolved plan replaces a fallback objective captured while the plan could not be read.
+            epic: epicPlan !== undefined,
         });
     }
 
