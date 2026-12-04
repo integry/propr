@@ -24,22 +24,10 @@ export {
     isUltrafixAutomaticWorkCurrent, saveUltrafixStateIfCurrent,
 } from './ultrafixAutomaticWorkEpoch.js';
 export {
-    claimDeferredContinuation,
-    claimDeferredContinuationIfUnchanged,
-    clearDeferredContinuation,
-    commitStartedLoopState,
-    clearRearmRetryIfClaimHeld,
-    getUltrafixRearmRetryKey,
-    listDeferredContinuationKeys,
-    listRearmRetryKeys,
-    loadDeferredContinuation,
-    loadDeferredContinuationSnapshot,
-    loadRearmRetry,
-    loadRearmRetryRaw,
-    parseDeferredKey,
-    parseRearmRetryKey,
-    saveDeferredContinuation,
-    saveRearmRetryUnlessClaimTaken,
+    claimDeferredContinuation, claimDeferredContinuationIfUnchanged, clearDeferredContinuation, commitStartedLoopState,
+    clearRearmRetryIfClaimHeld, getUltrafixRearmRetryKey, listDeferredContinuationKeys, listRearmRetryKeys,
+    loadDeferredContinuation, loadDeferredContinuationSnapshot, loadRearmRetry, loadRearmRetryRaw,
+    parseDeferredKey, parseRearmRetryKey, saveDeferredContinuation, saveRearmRetryUnlessClaimTaken,
 } from './ultrafixDeferredContinuationStore.js';
 export type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixRearmRetry } from './ultrafixDeferredContinuationStore.js';
 export {
