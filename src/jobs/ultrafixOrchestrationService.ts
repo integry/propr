@@ -111,6 +111,8 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields {
     originalScopeEpicPlan?: string;
     /** Epic review scope, partial line and progress read with originalScopeEpicPlan, reused with it. */
     originalScopeEpicReview?: RetainedEpicReview;
+    /** The unresolved findings from issue reviews last resolved with the epic plan, reused with it. */
+    originalScopeEpicCarriedFindings?: string;
     /** Per-review actionable finding lifecycle, keyed by comment ID and F# ID. */
     findingLifecycle?: Record<string, UltrafixFindingLifecycle>;
     escalation?: UltrafixEscalationState;

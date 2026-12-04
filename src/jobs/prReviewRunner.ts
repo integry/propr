@@ -60,6 +60,8 @@ export interface RunReviewsContext {
     epicScope?: string;
     /** Required first Overall Evaluation line of a partial epic review. */
     epicPartialLine?: string;
+    /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
+    epicCarriedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     commandInstructions?: string;
@@ -115,6 +117,7 @@ export async function runSingleReview(
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
             ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
             epicScope: ctx.epicScope, epicPartialLine: ctx.epicPartialLine,
+            epicCarriedFindings: ctx.epicCarriedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),
