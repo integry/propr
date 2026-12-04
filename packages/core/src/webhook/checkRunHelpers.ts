@@ -780,6 +780,23 @@ export async function clearUltrafixLoopState(owner: string, repoName: string, pr
     }
 }
 
+/**
+ * Removing the `ultrafix` label stops a running loop, so its state is cleared. A loop
+ * that already finished without reaching its goal keeps its failed result: Ultrafix
+ * removes the label itself when it stops, and clearing the result then would let
+ * auto-merge merge a PR that still needs manual review.
+ */
+export async function clearUltrafixLoopStateForLabelRemoval(
+    owner: string,
+    repoName: string,
+    prNumber: number,
+): Promise<'cleared' | 'kept_failed'> {
+    const state = await getUltrafixLoopState(owner, repoName, prNumber);
+    if (state && !state.unavailable && !state.active && state.completionStatus === 'failed') return 'kept_failed';
+    await clearUltrafixLoopState(owner, repoName, prNumber);
+    return 'cleared';
+}
+
 export async function getUltrafixLoopState(
     owner: string,
     repoName: string,
