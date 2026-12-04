@@ -204,6 +204,46 @@ export async function loadPullRequestScoreHistory(
         .select('*') as ReviewScoreRow[];
 }
 
+/**
+ * The newest score row of each of the given pull requests of one repository,
+ * keyed by pull request number; a pull request never scored has no entry.
+ */
+export async function loadLatestReviewScores(
+    database: Knex, repository: string, prNumbers: readonly number[],
+): Promise<Map<number, ReviewScoreRow>> {
+    const latest = new Map<number, ReviewScoreRow>();
+    const numbers = [...new Set(prNumbers)];
+    if (numbers.length === 0) return latest;
+    const rows = await database('review_scores')
+        .where({ repository_id: repository })
+        .whereIn('pr_number', numbers)
+        .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
+        .select('*') as ReviewScoreRow[];
+    for (const row of rows) {
+        const prNumber = Number(row.pr_number);
+        if (!latest.has(prNumber)) latest.set(prNumber, row);
+    }
+    return latest;
+}
+
+/**
+ * The head SHA of the newest review recorded for a pull request at another
+ * head than `currentHeadSha`: the head an earlier review saw. Null when no
+ * earlier review recorded a head.
+ */
+export async function findPreviousReviewHeadSha(
+    database: Knex, repository: string, prNumber: number, currentHeadSha: string | null,
+): Promise<string | null> {
+    const query = database('review_scores')
+        .where({ repository_id: repository, pr_number: prNumber })
+        .whereNotNull('head_sha');
+    if (currentHeadSha) query.whereNot('head_sha', currentHeadSha);
+    const row = await query
+        .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
+        .first('head_sha') as { head_sha: string | null } | undefined;
+    return row?.head_sha ?? null;
+}
+
 /** The fields of a stored score row that identify its review round and its verdict. */
 export interface ReviewRoundRow {
     task_id: string;
