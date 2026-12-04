@@ -33,6 +33,8 @@ export interface EpicReviewIssue {
     issueNumber: number;
     /** The plan item's title; `#<number>` when the plan no longer has it. */
     title: string;
+    /** The plan item's body (the issue's stated outcome); empty when the plan no longer has it. */
+    body: string;
     /** Issue numbers this issue depends on (`plan_issues.depends_on_issues`). */
     dependsOn: number[];
     prNumber: number | null;
@@ -143,18 +145,21 @@ export function selectEpicReviewDraft(epicBranch: string, drafts: readonly EpicR
     return { draft: null, reason: `several plans match the epic branch (${candidates.map(draft => draft.draft_id).join(', ')})` };
 }
 
-/** Plan item titles of a draft, by plan item id and by published issue number. */
-function planItemTitles(draft: EpicReviewDraftRow): { byId: Map<string, string>; byIssue: Map<number, string> } {
-    const byId = new Map<string, string>();
-    const byIssue = new Map<number, string>();
+interface PlanItemText { title: string; body: string }
+
+/** Plan item titles and bodies of a draft, by plan item id and by published issue number. */
+function planItemTexts(draft: EpicReviewDraftRow): { byId: Map<string, PlanItemText>; byIssue: Map<number, PlanItemText> } {
+    const byId = new Map<string, PlanItemText>();
+    const byIssue = new Map<number, PlanItemText>();
     const items = parseJson(draft.plan_json);
     if (!Array.isArray(items)) return { byId, byIssue };
     for (const item of items) {
         if (!item || typeof item !== 'object') continue;
-        const { id, title, issue_number: issueNumber } = item as { id?: unknown; title?: unknown; issue_number?: unknown };
+        const { id, title, body, issue_number: issueNumber } = item as { id?: unknown; title?: unknown; body?: unknown; issue_number?: unknown };
         if (typeof title !== 'string' || !title.trim()) continue;
-        if (typeof id === 'string' && id) byId.set(id, title.trim());
-        if (typeof issueNumber === 'number') byIssue.set(issueNumber, title.trim());
+        const text = { title: title.trim(), body: typeof body === 'string' ? body.trim() : '' };
+        if (typeof id === 'string' && id) byId.set(id, text);
+        if (typeof issueNumber === 'number') byIssue.set(issueNumber, text);
     }
     return { byId, byIssue };
 }
@@ -180,15 +185,16 @@ function reviewResultOf(row: Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reach
 
 /** The epic review context of one epic PR from its plan's rows. */
 export function buildEpicReviewContext(input: EpicReviewContextInput): EpicReviewContext {
-    const titles = planItemTitles(input.draft);
+    const texts = planItemTexts(input.draft);
     const queueStates = new Map((input.queue?.items ?? []).map(item => [item.issueNumber, item.state]));
     const issues = input.planIssues.map((row): EpicReviewIssue => {
         const issueNumber = Number(row.issue_number);
         const prNumber = row.pr_number === null || row.pr_number === undefined ? null : Number(row.pr_number);
-        const title = (row.plan_item_id ? titles.byId.get(row.plan_item_id) : undefined) ?? titles.byIssue.get(issueNumber) ?? `#${issueNumber}`;
+        const text = (row.plan_item_id ? texts.byId.get(row.plan_item_id) : undefined) ?? texts.byIssue.get(issueNumber);
         return {
             issueNumber,
-            title,
+            title: text?.title ?? `#${issueNumber}`,
+            body: text?.body ?? '',
             dependsOn: parseDependsOnIssues(row.depends_on_issues),
             prNumber,
             progress: epicReviewIssueProgress(row.status, queueStates.get(issueNumber) ?? null),

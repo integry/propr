@@ -93,6 +93,16 @@ When the linked issue has an **Acceptance criteria** list, the review prompt lis
 
 **Settings → AI models & reasoning → Review prompt** (`pr_review_prompt`) replaces the built-in review guidance. The field is prefilled with the built-in default; clear it to restore that default. Whatever the guidance says, the required output sections (Overall Evaluation, Findings, Score) are always appended.
 
+#### Epic pull requests
+
+When the pull request is an [epic PR](./planning.md#reviewing-an-epic-pull-request) and ProPR can find its plan, the review treats it as an integration of issues that were already reviewed, rather than one large change. This applies to `/review` and to every review cycle of [`/ultrafix`](#ultrafix) on the epic PR. The prompt then has three differences:
+
+- **Plan and progress.** A section lists the plan name and every plan issue with its number, title, state (merged, in progress, pending or skipped), pull request, the issues it depends on, and its last review result (for example `7/10, goal 8, 2 blockers`).
+- **Objective.** The effective objective is the plan: its name plus each **merged** issue's title and a summary of its body (the first 600 characters). It replaces the epic PR description and linked issues. The change-size comparison of the diff against the objective's word count is left out.
+- **Integration guidance.** Fixed guidance follows the review guidance and takes precedence over it on scope. Each merged issue's pull request was already reviewed against the epic branch, so the reviewer looks at the seams: interfaces one issue built and another consumes, duplicated helpers and inconsistent naming or API shape across issues, earlier work a later issue broke, bypassed or left dead, whether each merged issue's stated outcome still holds, and whole-epic concerns such as migration ordering, documentation, changelog and checks that fail only on the combined diff. A verified defect inside a single issue's change is still a blocker. The Overall Evaluation names the issues involved in each integration problem.
+
+The output sections, finding fields and the final `Score: N/10` line are unchanged. A `pr_review_prompt` override still replaces only the built-in review guidance; the epic guidance is added after it either way. If the plan cannot be found, the epic PR is reviewed like any other pull request.
+
 ### Review Context Budget
 
 **Settings → AI models & reasoning → Review context budget** sets how much of each reviewer's *safe input capacity* a review may use, from 10% to 100% in 10% steps (`pr_review_context_budget_percent`; default 100%). The safe capacity is the routed runtime's context window minus a reserve for the review response (32K tokens) and a runtime reserve (system prompt, tool schemas, compaction headroom), so 100% never uses the reserved space. Each reviewer of a multi-model `/review`, and each model named in a `/review` command, gets its own budget; a smaller reviewer never narrows a larger one.
@@ -106,7 +116,7 @@ When the linked issue has an **Acceptance criteria** list, the review prompt lis
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first). The original objective, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 

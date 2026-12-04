@@ -1,7 +1,7 @@
 import { formatGitHubActor, formatTaskTerminalReason } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
-import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
+import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, resolveEpicReviewContext, retryConfigs, TaskStates, withRetry } from '@propr/core';
 import { prepareRepositoryWorkflow } from './repositoryWorkflow.js';
 import { runWithNetworkPolicy } from './networkEgress.js';
 import { applyWorkflowCostCap } from './runCostCap.js';
@@ -34,6 +34,7 @@ import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvide
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
+import { buildEpicReviewObjective, formatEpicReviewPlan } from './epicReviewPrompt.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -149,6 +150,24 @@ async function resolveUltrafixHistoryMeta(
     if (!job.data.ultrafixMeta) return undefined;
     return buildUltrafixHistoryMeta(job.data.ultrafixMeta,
         await loadUltrafixState(redisClient, issueRef.repoOwner, issueRef.repoName, issueRef.pullRequestNumber), job.data.commandMode);
+}
+
+/**
+ * An epic PR with a resolvable plan is reviewed as an integration of its plan
+ * issues: the plan, not the epic PR body, is the objective. Every review cycle
+ * (/review and Ultrafix) comes through here. Any other pull request keeps the
+ * given objective and has no epic plan.
+ */
+async function resolveReviewScope(
+    prData: PRData, ref: { repoOwner: string; repoName: string; pullRequestNumber: number }, objective: string, correlatedLogger: Logger,
+): Promise<{ objective: string; epicPlan?: string }> {
+    const context = await resolveEpicReviewContext(`${ref.repoOwner}/${ref.repoName}`, {
+        number: ref.pullRequestNumber, headBranch: prData.data.head.ref, headSha: prData.data.head.sha ?? null,
+    });
+    if (!context) return { objective };
+    correlatedLogger.info({ pullRequestNumber: ref.pullRequestNumber, draftId: context.plan.draftId, issueCount: context.issues.length },
+        'Reviewing epic pull request as an integration of its plan issues');
+    return { objective: buildEpicReviewObjective(context), epicPlan: formatEpicReviewPlan(context) };
 }
 
 async function handleSkippedPRValidation(
@@ -285,7 +304,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         titleContext: buildPrTaskTitleContextHistoryMetadata(titleContext),
     });
 
-    let originalTaskSpec = linkedIssueResult.context || prData!.data.body || '';
+    const reviewScope = await resolveReviewScope(prData!, { repoOwner, repoName, pullRequestNumber }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
+    const { epicPlan } = reviewScope;
+    let originalTaskSpec = reviewScope.objective;
     if (job.data.ultrafixMeta) {
         originalTaskSpec = await retainOriginalScope(redisClient, {
             owner: repoOwner,
@@ -350,6 +371,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             originalTaskSpec,
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
+            epicPlan,
             acceptanceCriteria: linkedIssueResult.acceptanceCriteria,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,

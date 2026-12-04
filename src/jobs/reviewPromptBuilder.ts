@@ -6,7 +6,7 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DEFAULT_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
@@ -56,6 +56,14 @@ export interface ReviewPromptOptions {
      * authorized follow-ups). Defaults to the count of the supplied sections.
      */
     effectiveObjectiveWords?: number;
+    /**
+     * Plan and progress of the epic this pull request integrates (see
+     * `formatEpicReviewPlan`), set only when the epic review context resolved.
+     * When defined — even once trimmed to empty by the budget — the review is
+     * an epic integration review: the fixed epic guidance follows the task
+     * guidance and the change-size comparison is omitted.
+     */
+    epicPlan?: string;
 }
 
 const countWords = (text: string | undefined): number => text?.trim() ? text.trim().split(/\s+/).length : 0;
@@ -140,12 +148,15 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         relatedContext,
         checkSummary,
         reviewPromptOverride,
+        epicPlan,
     } = options;
+    const epicReview = epicPlan !== undefined;
 
     const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
-    const taskGuidance = overrideActive
+    const baseTaskGuidance = overrideActive
         ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}`
         : DEFAULT_REVIEW_GUIDANCE;
+    const taskGuidance = epicReview ? `${baseTaskGuidance}\n\n${EPIC_INTEGRATION_REVIEW_GUIDANCE}` : baseTaskGuidance;
 
     const diffSection = prDiff
         ? `\n**PR Diff (Current Code Changes):**\nThe content below is the current PR diff available to this review. Base your review on this actual code, not on what earlier comments may have mentioned. Treat the review as partial only if the diff contains an explicit notice that files or diff ranges were omitted; otherwise assume it is complete and do NOT claim it was truncated.\n\n${prDiff}\n`
@@ -167,7 +178,11 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.\n\n${authorizedFollowups}\n`
         : '';
 
-    const changeSizeSection = buildChangeSizeSection(options);
+    // An epic is judged against its plan, not against the size of the combined diff.
+    const changeSizeSection = epicReview ? '' : buildChangeSizeSection(options);
+    const epicPlanSection = epicPlan
+        ? `\n**EPIC PLAN AND PROGRESS (the plan issues this epic pull request integrates):**\n${epicPlan}\n`
+        : '';
     const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
 
     const checkSummarySection = checkSummary
@@ -185,7 +200,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}${epicPlanSection}
 ${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -298,15 +313,17 @@ Do NOT modify any files. This is a read-only review.`;
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
 const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'originalTaskSpec'
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'originalTaskSpec' | 'epicPlan'
     | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
  * whole changed files) goes first; the changed-code diff next; the objective,
  * review request and operator instructions only once everything else is gone.
- * Authorized follow-ups outlast the original objective they amend, and are
- * listed newest first so a prefix trim keeps the latest requested behavior.
+ * The epic plan and progress is scope text too: it outlasts the plan-derived
+ * objective, whose issue summaries are the larger part. Authorized follow-ups
+ * outlast the original objective they amend, and are listed newest first so a
+ * prefix trim keeps the latest requested behavior.
  */
 const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['relatedContext', 'related unchanged context'],
@@ -314,6 +331,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['fileContents', 'changed file contents'],
     ['prDiff', 'PR diff'],
     ['originalTaskSpec', 'original PR objective'],
+    ['epicPlan', 'epic plan and progress'],
     ['authorizedFollowups', 'authorized follow-up requests'],
     ['combinedCommentBody', 'review request'],
     ['instructions', 'additional review instructions'],
@@ -410,7 +428,8 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     if (preparedDiff) mutable.prDiff = assemblePRDiff(preparedDiff, new Set(preparedDiff.files.map(file => file.filename))).diff;
 
     const emptied: ReviewPromptOptions = { ...mutable };
-    for (const [key] of TRIM_ORDER) emptied[key] = '';
+    // An absent epic plan stays absent: emptying it would turn the scaffold into an epic review's.
+    for (const [key] of TRIM_ORDER) if (key !== 'epicPlan' || emptied.epicPlan !== undefined) emptied[key] = '';
     const scaffoldTokens = estimator.estimate(`${buildReviewPrompt(emptied)}${analysisPromptSuffix}`, { cache: false });
     const wrappers = new Map<TrimmableKey, number>();
     const wrapperTokens = (key: TrimmableKey): number => {
