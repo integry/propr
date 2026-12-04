@@ -20,6 +20,7 @@ const realAgentUtils = await import('../src/jobs/prCommentAgentUtils.js');
 const realNetworkEgress = await import('../src/jobs/networkEgress.js');
 const realRepositoryWorkflow = await import('../src/jobs/repositoryWorkflow.js');
 const realOrchestration = await import('../src/jobs/ultrafixOrchestrationService.js');
+const realReviewScope = await import('../src/jobs/ultrafixReviewScope.js');
 const realCiWaitNotice = await import('../src/jobs/ultrafixCiWaitNotice.js');
 const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
 const { evalUltrafixScript } = await import('./fixtures/ultrafixRedisDouble.js');
@@ -106,13 +107,15 @@ await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
 } });
 await mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
     ...realOrchestration,
+    loadState: async () => null,
+} });
+await mock.module('../src/jobs/ultrafixReviewScope.js', { namedExports: {
     // The loop captures the first cycle's objective; record what it was offered
     // and retain it through the real helper.
-    retainOriginalScope: async (redis: never, params: { scope: string }) => {
+    retainOriginalReviewScope: async (redis: never, params: { scope: string }) => {
         retainedScopes.push(params.scope);
-        return realOrchestration.retainOriginalScope(redis, params as never);
+        return realReviewScope.retainOriginalReviewScope(redis, params as never);
     },
-    loadState: async () => null,
 } });
 await mock.module('../src/jobs/ultrafixCiWaitNotice.js', { namedExports: {
     ...realCiWaitNotice,
@@ -230,6 +233,39 @@ test('a fallback objective captured while the plan could not be read is replaced
         const state = await realOrchestration.loadState(redisClient as never, 'integry', 'propr', 900);
         assert.ok(state?.originalScope?.startsWith('**Epic plan:** Epic reviews'));
         assert.equal(state?.originalScopeIsEpic, true);
+    } finally {
+        epicResolves = true;
+        redisClient = createRedisDouble();
+    }
+});
+
+test('a retained epic objective stays an epic review when a later cycle cannot resolve the plan', async () => {
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    prompts.length = 0;
+    try {
+        epicResolves = true;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const resolvedPrompt = prompts[0];
+
+        // The resolver swallows a database read failure as null on the next cycle.
+        epicResolves = false;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const prompt = prompts[1];
+
+        const objective = prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+        assert.ok(objective.includes('**Epic plan:** Epic reviews'), 'the retained epic objective is kept');
+        assert.ok(!prompt.includes(EPIC_PR_BODY));
+        // The plan section, guidance and criteria exclusion stay consistent with that objective.
+        assert.ok(prompt.includes('**EPIC PLAN AND PROGRESS'));
+        assert.ok(prompt.includes('last review: 7/10, goal 8, 2 blockers'));
+        assert.ok(prompt.includes(shared.EPIC_INTEGRATION_REVIEW_GUIDANCE));
+        assert.ok(!prompt.includes('**Change size'));
+        assert.ok(!prompt.includes('**ACCEPTANCE CRITERIA'));
+        assert.ok(!prompt.includes(EXCLUDED_ISSUE_CRITERION), 'the excluded pending issue criteria are not restored');
+        assert.equal(prompt, resolvedPrompt, 'the unresolved cycle reviews the same scope as the resolved one');
     } finally {
         epicResolves = true;
         redisClient = createRedisDouble();

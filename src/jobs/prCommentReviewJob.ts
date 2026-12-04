@@ -24,7 +24,8 @@ import { generateSummaryTitle } from './prCommentAgentUtils.js';
 import { admitAgentCapacity } from './agentCapacityDeferral.js';
 import { continueUltrafixLoop } from './ultrafixLoopContinuation.js';
 import { buildUltrafixHistoryMeta, buildContinuationMeta, patchUltrafixContinuationMeta } from './ultrafixContinuationMeta.js';
-import { loadState as loadUltrafixState, retainOriginalScope, type UltrafixAction } from './ultrafixOrchestrationService.js';
+import { loadState as loadUltrafixState, type UltrafixAction } from './ultrafixOrchestrationService.js';
+import { retainOriginalReviewScope } from './ultrafixReviewScope.js';
 import {
     buildDeterministicPrTaskSubtitle, buildPrTaskTitle, buildPrTaskTitleContext,
     buildPrTaskTitleContextHistoryMetadata, getPrTaskWorkflowLabel, resolvePrTaskWorkflow,
@@ -305,19 +306,20 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     });
 
     const reviewScope = await resolveReviewScope(prData!, { repoOwner, repoName, pullRequestNumber }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
-    const { epicPlan } = reviewScope;
-    let originalTaskSpec = reviewScope.objective;
-    if (job.data.ultrafixMeta) {
-        originalTaskSpec = await retainOriginalScope(redisClient, {
+    // The objective and the epic plan are taken together, so the objective, the integration
+    // guidance and the acceptance criteria always describe the same scope.
+    const { objective: originalTaskSpec, epicPlan } = job.data.ultrafixMeta
+        // A resolved plan replaces a fallback objective captured while the plan could not be read,
+        // and a retained epic objective keeps its plan when a later cycle cannot read it.
+        ? await retainOriginalReviewScope(redisClient, {
             owner: repoOwner,
             repo: repoName,
             pr: pullRequestNumber,
-            scope: originalTaskSpec,
+            scope: reviewScope.objective,
             workEpoch: job.data.ultrafixMeta.workEpoch ?? 0,
-            // A resolved plan replaces a fallback objective captured while the plan could not be read.
-            epic: epicPlan !== undefined,
-        });
-    }
+            epicPlan: reviewScope.epicPlan,
+        }).then(retained => ({ objective: retained.scope, epicPlan: retained.epicPlan }))
+        : reviewScope;
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
