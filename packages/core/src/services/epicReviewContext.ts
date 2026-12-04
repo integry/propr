@@ -14,7 +14,7 @@ import { parseDependsOnIssues } from '@propr/shared';
 import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { extractFirstIssueIdFromEpicBranch, isEpicBranch } from './epicPRService.js';
-import { getEpicExecutionQueue, type EpicExecutionMode, type EpicQueueIssueState } from './taskPlanning/epicQueueState.js';
+import { getEpicExecutionQueue, type EpicQueueIssueState } from './taskPlanning/epicQueueState.js';
 import { findPreviousReviewHeadSha, findReviewEpicMergedIssues, loadLatestReviewScores, type ReviewScoreRow, type ReviewScoreSource } from './reviewScoreStore.js';
 
 /** Progress of one plan issue: `merged` only once its pull request is merged into the epic branch. */
@@ -49,8 +49,6 @@ export interface EpicReviewContext {
     epicBranch: string;
     headSha: string | null;
     plan: { draftId: string; name: string | null };
-    /** The execution mode of the plan's epic queue; null when the plan ran without one. */
-    executionMode: EpicExecutionMode | null;
     /** One entry per plan issue, in publication order. */
     issues: EpicReviewIssue[];
     /** True only when every issue is `merged` or `skipped`. */
@@ -90,7 +88,6 @@ export interface EpicReviewPlanIssueRow {
 
 /** The epic queue issue states the context reads, by issue number. */
 export interface EpicReviewQueue {
-    mode: EpicExecutionMode;
     items: ReadonlyArray<{ issueNumber: number; state: EpicQueueIssueState }>;
 }
 
@@ -172,12 +169,40 @@ function planItemTexts(draft: EpicReviewDraftRow): { byId: Map<string, PlanItemT
     return { byId, byIssue };
 }
 
-/** Progress from the plan status, with a skip recorded by the epic queue. */
+/**
+ * Progress from the plan status and the issue's state in the epic queue
+ * (null when the plan ran without a queue or the queue does not hold it).
+ *
+ * An issue closed without merge is `skipped` once nothing will deliver it: the
+ * queue skipped it, the queue settled it (`done`, as a `terminal` advance policy
+ * does for a closed issue), or no queue runs it. A closed issue the queue still
+ * holds (blocked under the `merged` advance policy, awaiting a retry or a skip)
+ * stays `in_progress`.
+ */
 export function epicReviewIssueProgress(status: string, queueState: EpicQueueIssueState | null): EpicReviewIssueProgress {
     if (status === 'merged') return 'merged';
     if (queueState === 'skipped') return 'skipped';
+    if (status === 'closed' && (queueState === null || queueState === 'done')) return 'skipped';
     if (status === 'pending') return 'pending';
     return 'in_progress';
+}
+
+function issueProgressByNumber(planIssues: readonly EpicReviewPlanIssueRow[], queue: EpicReviewQueue | null): Map<number, EpicReviewIssueProgress> {
+    const queueStates = new Map((queue?.items ?? []).map(item => [item.issueNumber, item.state]));
+    return new Map(planIssues.map(row => {
+        const issueNumber = Number(row.issue_number);
+        return [issueNumber, epicReviewIssueProgress(row.status, queueStates.get(issueNumber) ?? null)];
+    }));
+}
+
+function allSettled(progress: Iterable<EpicReviewIssueProgress>): boolean {
+    const states = [...progress];
+    return states.length > 0 && states.every(state => state === 'merged' || state === 'skipped');
+}
+
+/** Whether every plan issue is merged or skipped, from the plan issues and the epic queue alone. */
+export function epicPlanComplete(planIssues: readonly EpicReviewPlanIssueRow[], queue: EpicReviewQueue | null): boolean {
+    return allSettled(issueProgressByNumber(planIssues, queue).values());
 }
 
 function reviewResultOf(row: Pick<ReviewScoreRow, 'score' | 'goal' | 'goal_reached' | 'blocker_count' | 'source'> | undefined): EpicReviewIssueResult | null {
@@ -207,7 +232,7 @@ export function epicReviewScoreProgress(context: EpicReviewContext): {
 /** The epic review context of one epic PR from its plan's rows. */
 export function buildEpicReviewContext(input: EpicReviewContextInput): EpicReviewContext {
     const texts = planItemTexts(input.draft);
-    const queueStates = new Map((input.queue?.items ?? []).map(item => [item.issueNumber, item.state]));
+    const progress = issueProgressByNumber(input.planIssues, input.queue);
     const issues = input.planIssues.map((row): EpicReviewIssue => {
         const issueNumber = Number(row.issue_number);
         const prNumber = row.pr_number === null || row.pr_number === undefined ? null : Number(row.pr_number);
@@ -218,7 +243,7 @@ export function buildEpicReviewContext(input: EpicReviewContextInput): EpicRevie
             body: text?.body ?? '',
             dependsOn: parseDependsOnIssues(row.depends_on_issues),
             prNumber,
-            progress: epicReviewIssueProgress(row.status, queueStates.get(issueNumber) ?? null),
+            progress: progress.get(issueNumber)!,
             review: prNumber === null ? null : reviewResultOf(input.latestReviews.get(prNumber)),
         };
     });
@@ -228,18 +253,28 @@ export function buildEpicReviewContext(input: EpicReviewContextInput): EpicRevie
         epicBranch: input.pullRequest.headBranch,
         headSha: input.pullRequest.headSha,
         plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null },
-        executionMode: input.queue?.mode ?? null,
         issues,
-        complete: issues.length > 0 && issues.every(issue => issue.progress === 'merged' || issue.progress === 'skipped'),
+        complete: allSettled(issues.map(issue => issue.progress)),
         previousReviewHeadSha: input.previousReviewHeadSha,
         previousReviewMergedIssues: input.previousReviewHeadSha && input.previousReviewMergedIssues
             ? [...input.previousReviewMergedIssues] : null,
     };
 }
 
-async function loadEpicReviewContext(
+/** The plan rows of an epic: its draft, its plan issues in publication order and its epic queue. */
+interface EpicPlanRows {
+    draft: EpicReviewDraftRow;
+    planIssues: EpicReviewPlanIssueRow[];
+    queue: EpicReviewQueue | null;
+}
+
+/**
+ * The plan rows of an epic branch; null when the branch names no first issue
+ * or no single plan with plan issues holds it. A failed read throws.
+ */
+async function loadEpicPlanRows(
     database: Knex, repository: string, pullRequest: EpicReviewPullRequest,
-): Promise<EpicReviewContext | null> {
+): Promise<EpicPlanRows | null> {
     const epicBranch = pullRequest.headBranch;
     const log = { repository, prNumber: pullRequest.number, epicBranch };
     const firstIssue = extractFirstIssueIdFromEpicBranch(epicBranch);
@@ -264,7 +299,16 @@ async function loadEpicReviewContext(
         return null;
     }
     const queue = await getEpicExecutionQueue(draft.draft_id, { database });
-    const prNumbers = planIssues.flatMap(issue => issue.pr_number === null || issue.pr_number === undefined ? [] : [Number(issue.pr_number)]);
+    return { draft, planIssues, queue: queue ? { items: queue.items } : null };
+}
+
+async function loadEpicReviewContext(
+    database: Knex, repository: string, pullRequest: EpicReviewPullRequest,
+): Promise<EpicReviewContext | null> {
+    const rows = await loadEpicPlanRows(database, repository, pullRequest);
+    if (!rows) return null;
+    const log = { repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch };
+    const prNumbers = rows.planIssues.flatMap(issue => issue.pr_number === null || issue.pr_number === undefined ? [] : [Number(issue.pr_number)]);
     const [latestReviews, previousReviewHeadSha] = await Promise.all([
         loadLatestReviewScores(database, repository, prNumbers),
         findPreviousReviewHeadSha(database, repository, pullRequest.number, pullRequest.headSha),
@@ -277,10 +321,31 @@ async function loadEpicReviewContext(
         })
         : null;
     return buildEpicReviewContext({
-        repository, pullRequest, draft, planIssues,
-        queue: queue ? { mode: queue.mode, items: queue.items } : null,
-        latestReviews, previousReviewHeadSha, previousReviewMergedIssues,
+        repository, pullRequest, ...rows, latestReviews, previousReviewHeadSha, previousReviewMergedIssues,
     });
+}
+
+/**
+ * Whether an epic branch's plan is complete, read from its plan issues and
+ * epic queue alone (never from review history): `complete` or `incomplete`
+ * when the plan resolved, `no_plan` when the branch is not an epic branch or
+ * no plan can be found for it, and `unavailable` when a read failed.
+ */
+export type EpicPlanCompletion = 'complete' | 'incomplete' | 'no_plan' | 'unavailable';
+
+export async function readEpicPlanCompletion(
+    repository: string, pullRequest: Pick<EpicReviewPullRequest, 'number' | 'headBranch'>, { database = db }: { database?: Knex } = {},
+): Promise<EpicPlanCompletion> {
+    if (!pullRequest.headBranch || !isEpicBranch(pullRequest.headBranch)) return 'no_plan';
+    try {
+        const rows = await loadEpicPlanRows(database, repository, { ...pullRequest, headSha: null });
+        if (!rows) return 'no_plan';
+        return epicPlanComplete(rows.planIssues, rows.queue) ? 'complete' : 'incomplete';
+    } catch (error) {
+        logger.warn({ repository, prNumber: pullRequest.number, epicBranch: pullRequest.headBranch, error: (error as Error).message },
+            'Epic plan completion: could not read the plan');
+        return 'unavailable';
+    }
 }
 
 /**

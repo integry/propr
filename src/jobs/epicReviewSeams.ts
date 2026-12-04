@@ -10,6 +10,7 @@
 
 import type { Logger } from 'pino';
 import type { EpicReviewContext } from '@propr/core';
+import { collapseAndTruncate, mapWithConcurrency } from './epicReviewText.js';
 
 /** At most this many seam files and unreviewed commits are listed; the rest are counted. */
 export const EPIC_SEAM_FILES_MAX = 100;
@@ -24,6 +25,8 @@ const COMPARE_PAGE_SIZE = 100;
 const COMMIT_FILES_PAGE_SIZE = 100;
 /** GitHub's single-commit endpoint lists at most this many files, however it is paginated. */
 export const COMMIT_FILES_ENDPOINT_MAX = 3000;
+/** GitHub's comparison endpoint lists at most this many files. */
+export const COMPARE_FILES_ENDPOINT_MAX = 300;
 
 /** A merged plan issue's pull request, as read from GitHub. */
 export interface EpicIssuePull {
@@ -53,6 +56,8 @@ export interface EpicBranchCommit {
     sha: string;
     message: string;
     parentCount: number;
+    /** Parent SHAs, first parent first; omitted when GitHub gave none. */
+    parents?: readonly string[];
     /** As `EpicPullCommit.author`. */
     author?: string | null;
 }
@@ -76,12 +81,20 @@ export interface EpicSeamFile {
 export interface EpicUnreviewedCommit {
     sha: string;
     subject: string;
-    /** A merge commit (typically a base-branch update): its diff is not attributed to the commit. */
+    /**
+     * A merge commit (a base-branch update or a conflict resolution): only the files it
+     * resolved, differing from every parent, are attributed to it, not the merged branch's diff.
+     */
     merge: boolean;
+    /** Parent SHAs of a merge commit, when known. */
+    parents?: readonly string[];
 }
 
 export interface EpicUnreviewedCommitWithFiles extends EpicUnreviewedCommit {
-    /** Changed files; null for a merge commit, whose first-parent diff is the merged branch's. */
+    /**
+     * Changed files of an ordinary commit. For a merge commit, the epic diff's files whose merged
+     * contents differ from every parent (its resolutions); null when they could not be determined.
+     */
     files: readonly string[] | null;
 }
 
@@ -104,8 +117,7 @@ export function findEpicSeamFiles(changedFiles: readonly string[], issuePulls: r
 }
 
 function commitSubject(message: string): string {
-    const subject = (message.split('\n', 1)[0] ?? '').replace(/\s+/g, ' ').trim();
-    return subject.length <= SUBJECT_MAX_CHARS ? subject : `${subject.slice(0, SUBJECT_MAX_CHARS - 1)}…`;
+    return collapseAndTruncate(message.split('\n', 1)[0] ?? '', SUBJECT_MAX_CHARS);
 }
 
 /**
@@ -113,7 +125,10 @@ function commitSubject(message: string): string {
  * An issue pull request's merge or squash commit, its own commits for a
  * merge-commit merge, and their rewritten copies for a rebase merge are
  * reviewed by that issue's review. A rewritten copy keeps its original's author,
- * author date and message, and is matched on those.
+ * author date and message, and is matched on those, one copy per own commit:
+ * the unattributed copy nearest before (or at) the pull request's merge commit,
+ * where a rebase merge leaves its rewritten commits. Any other commit with the
+ * same author, date and message (a later cherry-pick, say) stays unreviewed.
  *
  * Returns null when an issue pull request was rebase-merged (its merge commit
  * carries the author and author date of one of its own commits) but some of its
@@ -122,6 +137,7 @@ function commitSubject(message: string): string {
  */
 export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], issuePulls: readonly EpicIssuePull[]): EpicUnreviewedCommit[] | null {
     const onBranch = new Map(commits.map(commit => [commit.sha, commit]));
+    const position = new Map(commits.map((commit, index) => [commit.sha, index]));
     const byContent = new Map<string, EpicBranchCommit[]>();
     for (const commit of commits) {
         if (!commit.author) continue;
@@ -129,35 +145,44 @@ export function findUnreviewedEpicCommits(commits: readonly EpicBranchCommit[], 
         byContent.set(key, [...(byContent.get(key) ?? []), commit]);
     }
     const reviewed = new Set<string>();
+    const attributed = new Set<string>();
     for (const pull of issuePulls) {
         if (pull.mergeCommitSha) reviewed.add(pull.mergeCommitSha);
         const mergeCommit = pull.mergeCommitSha ? onBranch.get(pull.mergeCommitSha) : undefined;
+        const mergeIndex = mergeCommit ? position.get(mergeCommit.sha)! : Infinity;
         const rebased = !!mergeCommit?.author && pull.commits.some(own => own.sha !== mergeCommit.sha && own.author === mergeCommit.author);
         for (const own of pull.commits) {
             reviewed.add(own.sha);
             if (onBranch.has(own.sha)) continue;
             const copies = own.author ? byContent.get(`${own.author}\u0000${normalizeMessage(own.message)}`) ?? [] : [];
-            for (const copy of copies) reviewed.add(copy.sha);
-            if (rebased && copies.length === 0) return null;
+            // Copies are in branch order: the last one up to the merge commit is the rewritten commit.
+            const copy = copies.filter(candidate => !attributed.has(candidate.sha) && position.get(candidate.sha)! <= mergeIndex).at(-1);
+            if (copy) {
+                attributed.add(copy.sha);
+                reviewed.add(copy.sha);
+            } else if (rebased) {
+                return null;
+            }
         }
     }
     return commits
         .filter(commit => !reviewed.has(commit.sha))
-        .map(commit => ({ sha: commit.sha, subject: commitSubject(commit.message), merge: commit.parentCount > 1 }));
+        .map(commit => ({
+            sha: commit.sha, subject: commitSubject(commit.message), merge: commit.parentCount > 1,
+            ...(commit.parentCount > 1 && commit.parents && { parents: commit.parents }),
+        }));
 }
 
 export interface EpicSeamReport {
     seamFiles: readonly EpicSeamFile[];
     /** Every unreviewed commit found, with its files; only the first `EPIC_UNREVIEWED_COMMITS_MAX` are rendered. */
     unreviewedCommits: readonly EpicUnreviewedCommitWithFiles[];
-    /** Unreviewed commits known to exist but absent from `unreviewedCommits`; counted when rendered. */
-    unreviewedCommitsOmitted?: number;
 }
 
 /**
  * Changed files the diff budget keeps first within their risk tier: every seam
- * file and every file of every unreviewed commit in the report. The display
- * caps apply only to the rendered lists.
+ * file, every file of every unreviewed commit and every file a merge commit
+ * resolved. The display caps apply only to the rendered lists.
  */
 export function epicPriorityFiles(report: EpicSeamReport, changedFiles: readonly string[]): Set<string> {
     const changed = new Set(changedFiles);
@@ -185,19 +210,19 @@ export function formatEpicSeams(report: EpicSeamReport): string {
             ...moreLine(report.seamFiles.length - listed.length, 'seam files'),
         ].join('\n'));
     }
-    const omittedCommits = report.unreviewedCommitsOmitted ?? 0;
     if (report.unreviewedCommits.length > 0) {
         const listed = report.unreviewedCommits.slice(0, EPIC_UNREVIEWED_COMMITS_MAX);
-        const total = report.unreviewedCommits.length + omittedCommits;
+        const total = report.unreviewedCommits.length;
         parts.push([
             `Unreviewed commits (on the epic branch but part of no merged issue pull request, so no issue review covered them) — ${total}:`,
             ...listed.map(commit => {
                 const head = `- ${commit.sha.slice(0, 12)} ${commit.subject || '(no subject)'}`;
-                if (commit.files === null) return `${head} — merge commit; its changes are not attributed to it`;
-                if (commit.files.length === 0) return `${head} — no changed files`;
+                if (commit.files === null) return `${head} — merge commit; the files it resolved could not be determined`;
+                if (commit.files.length === 0) return `${head} — ${commit.merge ? 'merge commit; it resolved no file of the epic diff' : 'no changed files'}`;
                 const files = commit.files.slice(0, EPIC_UNREVIEWED_COMMIT_FILES_MAX);
                 const more = commit.files.length - files.length;
-                return `${head} — files: ${files.join(', ')}${more > 0 ? `, …and ${more} more` : ''}`;
+                const label = commit.merge ? 'merge commit; resolved files (differ from every parent)' : 'files';
+                return `${head} — ${label}: ${files.join(', ')}${more > 0 ? `, …and ${more} more` : ''}`;
             }),
             ...moreLine(total - listed.length, 'unreviewed commits'),
         ].join('\n'));
@@ -216,30 +241,35 @@ interface CachedIssuePull { files: string[]; commits: EpicPullCommit[] }
 /** Merged pull requests do not change, so their files and commits are kept per pull request and head SHA. */
 const ISSUE_PULL_CACHE_MAX = 500;
 const issuePullCache = new Map<string, CachedIssuePull>();
+/** A commit's file list, and a comparison between two commits, never change, so they are kept per SHA. */
+const COMMIT_FILES_CACHE_MAX = 2000;
+const commitFilesCache = new Map<string, string[]>();
 
 /** Test hook. */
 export function clearEpicSeamsCache(): void {
     issuePullCache.clear();
+    commitFilesCache.clear();
 }
 
-async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-    const results: R[] = new Array(items.length);
-    let next = 0;
-    const worker = async (): Promise<void> => {
-        while (next < items.length) {
-            const index = next++;
-            results[index] = await fn(items[index]);
-        }
-    };
-    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-    return results;
+function setBounded<V>(cache: Map<string, V>, max: number, key: string, value: V): void {
+    if (cache.size >= max) cache.delete(cache.keys().next().value!);
+    cache.set(key, value);
+}
+
+/** A cached immutable file list, read once per key. */
+async function cachedFiles(key: string, read: () => Promise<string[]>): Promise<string[]> {
+    const cached = commitFilesCache.get(key);
+    if (cached) return cached;
+    const files = await read();
+    setBounded(commitFilesCache, COMMIT_FILES_CACHE_MAX, key, files);
+    return files;
 }
 
 interface PullData { merged?: boolean; merged_at?: string | null; merge_commit_sha?: string | null; base?: { sha?: string }; head?: { sha?: string } }
 interface CommitData {
     sha: string;
     commit?: { message?: string; author?: { name?: string | null; email?: string | null; date?: string | null } | null };
-    parents?: unknown[];
+    parents?: Array<{ sha?: string } | null | undefined>;
 }
 
 async function loadIssuePull(
@@ -261,8 +291,7 @@ async function loadIssuePull(
             files: (files as Array<{ filename: string; previous_filename?: string }>).flatMap(file => [file.filename, ...(file.previous_filename ? [file.previous_filename] : [])]),
             commits: commits.map(commit => ({ sha: commit.sha, message: commit.commit?.message ?? '', author: commitAuthorKey(commit.commit?.author) })),
         };
-        if (issuePullCache.size >= ISSUE_PULL_CACHE_MAX) issuePullCache.delete(issuePullCache.keys().next().value!);
-        issuePullCache.set(key, cached);
+        setBounded(issuePullCache, ISSUE_PULL_CACHE_MAX, key, cached);
     }
     return { ...issue, mergeCommitSha: pull.merge_commit_sha ?? null, files: cached.files, commits: cached.commits };
 }
@@ -310,16 +339,57 @@ async function loadPullCommits(
  * and throws, and `collectEpicSeams` falls back to no lists.
  */
 async function loadCommitFiles(github: EpicSeamsGitHub, repo: { owner: string; repo: string }, sha: string): Promise<string[]> {
-    const files: string[] = [];
-    for (let page = 1; ; page++) {
-        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...repo, ref: sha, per_page: COMMIT_FILES_PAGE_SIZE, page });
-        const pageFiles = (data as { files?: Array<{ filename: string }> }).files ?? [];
-        files.push(...pageFiles.map(file => file.filename));
-        if (files.length >= COMMIT_FILES_ENDPOINT_MAX) {
-            throw new Error(`Commit ${sha} changes at least ${COMMIT_FILES_ENDPOINT_MAX} files, more than GitHub lists`);
+    return cachedFiles(`${repo.owner}/${repo.repo}@${sha}`, async () => {
+        const files: string[] = [];
+        for (let page = 1; ; page++) {
+            const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...repo, ref: sha, per_page: COMMIT_FILES_PAGE_SIZE, page });
+            const pageFiles = (data as { files?: Array<{ filename: string }> }).files ?? [];
+            files.push(...pageFiles.map(file => file.filename));
+            if (files.length >= COMMIT_FILES_ENDPOINT_MAX) {
+                throw new Error(`Commit ${sha} changes at least ${COMMIT_FILES_ENDPOINT_MAX} files, more than GitHub lists`);
+            }
+            if (pageFiles.length < COMMIT_FILES_PAGE_SIZE) return [...new Set(files)];
         }
-        if (pageFiles.length < COMMIT_FILES_PAGE_SIZE) return [...new Set(files)];
+    });
+}
+
+/**
+ * Files that differ between an ancestor commit and a later one. The comparison
+ * endpoint lists at most `COMPARE_FILES_ENDPOINT_MAX` files, so a list that
+ * reaches it may be incomplete and throws.
+ */
+async function loadComparisonFiles(github: EpicSeamsGitHub, repo: { owner: string; repo: string }, base: string, head: string): Promise<string[]> {
+    return cachedFiles(`${repo.owner}/${repo.repo}@${base}...${head}`, async () => {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...repo, basehead: `${base}...${head}` });
+        const files = (data as { files?: Array<{ filename: string }> }).files;
+        if (!Array.isArray(files)) throw new Error(`GitHub comparison ${base}...${head} has no file list`);
+        if (files.length >= COMPARE_FILES_ENDPOINT_MAX) {
+            throw new Error(`Comparison ${base}...${head} changes at least ${COMPARE_FILES_ENDPOINT_MAX} files, more than GitHub lists`);
+        }
+        return [...new Set(files.map(file => file.filename))];
+    });
+}
+
+/**
+ * The epic diff's files a merge commit resolved: their merged contents differ
+ * from every parent, so neither side's reviewed change accounts for them (a
+ * conflict resolution, or both sides' edits combined). The first parent's side
+ * is the commit's own diff; each other parent's is the comparison from that
+ * parent to the merge. A file one side merely brought in matches that side and
+ * is not attributed to the merge.
+ */
+async function loadMergeResolutionFiles(
+    github: EpicSeamsGitHub, repo: { owner: string; repo: string }, merge: { sha: string; parents: readonly string[] }, changed: ReadonlySet<string>,
+): Promise<string[]> {
+    let candidates = [...changed];
+    // The other parents' comparisons are usually small (the epic's side), so they narrow the candidates first.
+    for (const parent of merge.parents.slice(1)) {
+        const differs = new Set(await loadComparisonFiles(github, repo, parent, merge.sha));
+        candidates = candidates.filter(path => differs.has(path));
+        if (candidates.length === 0) return [];
     }
+    const firstParentDiff = new Set(await loadCommitFiles(github, repo, merge.sha));
+    return candidates.filter(path => firstParentDiff.has(path)).sort();
 }
 
 export interface EpicSeams {
@@ -348,20 +418,33 @@ export async function collectEpicSeams(
             loadPullCommits(github, repo, context.prNumber),
         ]);
         const pulls = issuePulls.filter((pull): pull is EpicIssuePull => pull !== null);
-        const commits = rawCommits.map(commit => ({
-            sha: commit.sha, message: commit.commit?.message ?? '', parentCount: commit.parents?.length ?? 1,
-            author: commitAuthorKey(commit.commit?.author),
-        }));
+        const commits = rawCommits.map((commit): EpicBranchCommit => {
+            const parents = (commit.parents ?? []).map(parent => parent?.sha);
+            return {
+                sha: commit.sha, message: commit.commit?.message ?? '', parentCount: commit.parents?.length ?? 1,
+                author: commitAuthorKey(commit.commit?.author),
+                ...(parents.length > 0 && parents.every(Boolean) && { parents: parents as string[] }),
+            };
+        });
         const unreviewed = findUnreviewedEpicCommits(commits, pulls);
         if (!unreviewed) {
             throw new Error('A rebase-merged issue pull request has commits that match none on the epic branch, so unreviewed commits cannot be told apart');
         }
         // Every unreviewed commit's files are read, not just the listed ones: they all keep priority in the diff budget,
-        // and only the rendered list is capped. A merge commit's diff against its first parent is the merged branch's;
-        // listing the commit alone is the cheap, honest option.
+        // and only the rendered list is capped. A merge commit's diff against its first parent is the merged branch's,
+        // so only the files it resolved are attributed to it. Those can exceed what GitHub lists (a large base-branch
+        // update), so a merge whose resolutions cannot be read is listed as such rather than dropping the lists.
+        const changed = new Set(params.changedFiles);
         const withFiles = await mapWithConcurrency(unreviewed, GITHUB_CONCURRENCY, async (commit): Promise<EpicUnreviewedCommitWithFiles> => {
-            if (commit.merge) return { ...commit, files: null };
-            return { ...commit, files: await loadCommitFiles(github, repo, commit.sha) };
+            if (!commit.merge) return { ...commit, files: await loadCommitFiles(github, repo, commit.sha) };
+            if (!commit.parents) return { ...commit, files: null };
+            try {
+                return { ...commit, files: await loadMergeResolutionFiles(github, repo, { sha: commit.sha, parents: commit.parents }, changed) };
+            } catch (error) {
+                params.logger.warn({ pullRequestNumber: context.prNumber, mergeCommit: commit.sha, error: error instanceof Error ? error.message : String(error) },
+                    'Could not read the files an epic merge commit resolved; listing it without them');
+                return { ...commit, files: null };
+            }
         });
         const report: EpicSeamReport = {
             seamFiles: findEpicSeamFiles(params.changedFiles, pulls),

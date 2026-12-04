@@ -152,6 +152,13 @@ await mock.module('../packages/core/src/services/taskExecutionService.js', {
     }
 });
 
+// These epic PRs have no plan: their eligibility follows the label rule. Incomplete and
+// unreadable plans are covered by packages/core/test/autoMergeEpicIncomplete.test.ts.
+const realEpicReviewContext = await import('../packages/core/src/services/epicReviewContext.js');
+await mock.module('../packages/core/src/services/epicReviewContext.js', {
+    namedExports: { ...realEpicReviewContext, readEpicPlanCompletion: async () => 'no_plan' },
+});
+
 // Mock the repository auto-merge policy gate (covered by packages/core/test/autoMergeGate.test.ts)
 type PolicyDecision = { arm: boolean; reason: string; method?: 'merge' | 'squash' | 'rebase' };
 const armedDecision: PolicyDecision = { arm: true, reason: 'armed' };

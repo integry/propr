@@ -95,17 +95,17 @@ test('a failed append does not fail the merge handling', async () => {
 
 test('a partial epic review records its progress, never reaches the goal, and journals the optional epic keys', async () => {
   const { up: addEpicProgress } = await import('../src/db/migrations/20261204000000_add_review_score_epic_progress.js');
-  const { findReviewEpicMergedIssues, isPartialEpicReviewRow } = await import('../src/services/reviewScoreStore.js');
+  const { findReviewEpicMergedIssues } = await import('../src/services/reviewScoreStore.js');
   await addEpicProgress(database);
   await recordReviewScores(database, [
     score({ score: 9, goalReached: true, epic: { partial: true, mergedCount: 3, totalCount: 5, mergedIssues: [1, 2, 3] } }),
     score({ prNumber: 71, score: 9, goalReached: true, epic: { partial: false, mergedCount: 5, totalCount: 5, mergedIssues: [1, 2, 3, 4, 5] } }),
   ]);
   const rows = await database('review_scores').orderBy('id').select('*');
-  assert.equal(isPartialEpicReviewRow(rows[0]), true);
+  assert.equal(Boolean(rows[0].epic_partial), true);
   assert.equal(Boolean(rows[0].goal_reached), false, 'a partial review never reaches the goal, whatever its score');
   assert.deepEqual([rows[0].epic_merged_count, rows[0].epic_total_count, rows[0].epic_merged_issues], [3, 5, '[1,2,3]']);
-  assert.equal(isPartialEpicReviewRow(rows[1]), false);
+  assert.equal(Boolean(rows[1].epic_partial), false);
   assert.equal(Boolean(rows[1].goal_reached), true, 'a complete epic keeps its verdict');
   assert.deepEqual(await findReviewEpicMergedIssues(database, 'acme/repo', 70, 'head1'), [1, 2, 3]);
   const events = await journal();
@@ -113,5 +113,4 @@ test('a partial epic review records its progress, never reaches the goal, and jo
     epicPartial: true, epicMergedCount: 3, epicTotalCount: 5 });
   assert.deepEqual(events[1].payload, { score: 9, goal: 8, goalReached: true, source: 'ultrafix', cycle: 2, reviewerModel: 'gpt-5.6',
     epicPartial: false, epicMergedCount: 5, epicTotalCount: 5 });
-  assert.equal(isPartialEpicReviewRow({ epic_partial: null }), false, 'old rows read as not partial');
 });

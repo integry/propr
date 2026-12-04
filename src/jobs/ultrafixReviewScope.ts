@@ -23,14 +23,14 @@ function epicSections(params: { epicPlan?: string; epicReview?: RetainedEpicRevi
 }
 
 /**
- * Like retainOriginalScope, for a review whose scope may be an epic plan. The first epic
- * plan objective (`epicPlan` given) replaces a captured fallback or legacy scope, then is
- * kept. The plan section and the unresolved findings carried from issue reviews are stored
- * with it, so a later cycle whose plan cannot be resolved still reviews the retained epic
- * objective as an epic review (plan section, carried findings, integration guidance, no
- * linked-issue criteria) rather than pairing it with the fallback's review mode. The epic
- * review scope, partial-review line and progress read with that plan are kept with it, so
- * an unresolved cycle of an incomplete epic stays a partial epic review.
+ * Like retainOriginalScope, for a review whose scope may be an epic plan. An epic plan
+ * objective (`epicPlan` given) replaces a captured fallback or legacy scope. Each cycle whose
+ * plan resolves stores its objective with the plan section, scope, partial-review line,
+ * progress and carried findings of the same plan read, so the objective always names the
+ * issues the progress lists as merged. A later cycle whose plan cannot be resolved reuses the
+ * last stored set as an epic review (plan section, carried findings, integration guidance, no
+ * linked-issue criteria) rather than pairing it with the fallback's review mode, and an
+ * unresolved cycle of an incomplete epic stays a partial epic review.
  */
 export async function retainOriginalReviewScope(
     redis: Redis,
@@ -51,14 +51,16 @@ export async function retainOriginalReviewScope(
                 ...(state.originalScopeEpicReview && { epicReview: state.originalScopeEpicReview }),
                 ...(state.originalScopeEpicCarriedFindings && { epicCarriedFindings: state.originalScopeEpicCarriedFindings }) };
         }
-        // Keep the latest resolved progress for a later cycle whose plan cannot be read.
-        if (state.originalScopeEpicPlan !== params.epicPlan
+        // The objective and progress come from the same plan read; keep both for a later
+        // cycle whose plan cannot be read.
+        if (state.originalScope !== params.scope
+            || state.originalScopeEpicPlan !== params.epicPlan
             || JSON.stringify(state.originalScopeEpicReview ?? null) !== JSON.stringify(sections.epicReview ?? null)
             || state.originalScopeEpicCarriedFindings !== sections.epicCarriedFindings) {
-            await saveOwnedState(redis, { ...state, originalScopeEpicPlan: params.epicPlan,
+            await saveOwnedState(redis, { ...state, originalScope: params.scope, originalScopeEpicPlan: params.epicPlan,
                 originalScopeEpicReview: sections.epicReview, originalScopeEpicCarriedFindings: sections.epicCarriedFindings }, params.workEpoch);
         }
-        return { scope, ...sections };
+        return { scope: params.scope, ...sections };
     }
 
     if (params.epicPlan !== undefined) {

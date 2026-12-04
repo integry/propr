@@ -17,7 +17,7 @@ const MANDATORY_SECTIONS = ['## Overall Evaluation', '## Actionable Findings', '
 function epicContext(overrides: Partial<EpicReviewContext> = {}): EpicReviewContext {
     return {
         repository: 'integry/propr', prNumber: 900, epicBranch: '100-epic-review-plan-abc', headSha: 'head-2',
-        plan: { draftId: 'draft-1', name: 'Epic reviews' }, executionMode: 'graph',
+        plan: { draftId: 'draft-1', name: 'Epic reviews' },
         issues: [
             { issueNumber: 100, title: 'Resolve the plan', body: 'Add the resolver.\n\nIt reads the database only.', dependsOn: [], prNumber: 200, progress: 'merged',
                 review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },

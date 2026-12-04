@@ -34,7 +34,7 @@ import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvide
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
-import { partialEpicCounts, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
+import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -203,7 +203,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const validation = await validatePRAndComments(state.octokit, { ...context, llm });
     if (validation.skip) return handleSkippedPRValidation(params, validation.reason);
 
-    const { prData, unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
+    const { unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
+    // Replaced together with the review context when an epic head moves during the plan read.
+    let prData = validation.prData;
     state.unprocessedComments = validUnprocessed!;
     llm = resolvedLlm;
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(state.octokit, prData!, context);
@@ -246,9 +248,12 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         });
     }
 
-    const { allComments, commentHistory, linkedIssueResult, prDiff, preparedDiff, changedFilePaths, fileContents, checkSummary, hasCurrentCheckFailure } = await fetchReviewContext(
-        state.octokit, prData!, { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger }
+    const github = state.octokit;
+    const readReviewContext = (data: PRData) => fetchReviewContext(
+        github, data, { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger }
     );
+    let reviewContext = await readReviewContext(prData!);
+    let { allComments, commentHistory, linkedIssueResult, prDiff, preparedDiff, changedFilePaths, fileContents, checkSummary, hasCurrentCheckFailure } = reviewContext;
     const originalDiscussion = job.data.ultrafixMeta ? '' : await fetchOriginalContributionDiscussion(state.octokit, context, correlationId);
     job.data.reasoningLevel = resolvePrReasoningLevelOverride(prData!.data.labels, linkedIssueResult.linkedIssueLabels, {
         repoOwner, repoName, pullRequestNumber, correlatedLogger,
@@ -287,11 +292,32 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         titleContext: buildPrTaskTitleContextHistoryMetadata(titleContext),
     });
 
-    const reviewScope = await resolveReviewScope(prData!, {
-        repoOwner, repoName, pullRequestNumber, octokit: state.octokit, changedFiles: changedFilePaths,
-        // Only reviews posted by ProPR's own identity are carried.
-        reviewer: state.startingWorkComment.data.user,
-    }, linkedIssueResult.context || prData!.data.body || '', correlatedLogger);
+    // An epic review's diff and plan progress must describe the same head: the scope is
+    // resolved again with fresh PR data and diff when the head moved during the plan read.
+    const readPullRequest = async (): Promise<PRData> => (await withRetry(
+        () => github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner: repoOwner, repo: repoName, pull_number: pullRequestNumber }),
+        { ...retryConfigs.githubApi, correlationId }, 'get_pull_request_head',
+    )) as unknown as PRData;
+    // Only reviews posted by ProPR's own identity are carried.
+    const reviewer = state.startingWorkComment.data.user;
+    const consistent = await resolveConsistentReviewScope({
+        snapshot: { prData: prData!, reviewContext },
+        resolveScope: snapshot => resolveReviewScope(snapshot.prData, {
+            repoOwner, repoName, pullRequestNumber, octokit: github, changedFiles: snapshot.reviewContext.changedFilePaths, reviewer,
+        }, snapshot.reviewContext.linkedIssueResult.context || snapshot.prData.data.body || '', correlatedLogger),
+        readHeadSha: async () => (await readPullRequest()).data.head.sha ?? null,
+        refreshSnapshot: async () => {
+            const data = await readPullRequest();
+            return { prData: data, reviewContext: await readReviewContext(data) };
+        },
+        pullRequestNumber, logger: correlatedLogger,
+    });
+    const reviewScope = consistent.reviewScope;
+    if (consistent.snapshot.prData !== prData) {
+        prData = consistent.snapshot.prData;
+        reviewContext = consistent.snapshot.reviewContext;
+        ({ allComments, commentHistory, linkedIssueResult, prDiff, preparedDiff, changedFilePaths, fileContents, checkSummary, hasCurrentCheckFailure } = reviewContext);
+    }
     // The objective and the epic plan are taken together, so the objective, the integration
     // guidance and the acceptance criteria always describe the same scope.
     const { objective: originalTaskSpec, epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = await retainReviewScope(

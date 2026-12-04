@@ -6,7 +6,7 @@
  */
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
-import { resolveEpicReviewContext } from '../services/epicReviewContext.js';
+import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epicReviewContext.js';
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 
@@ -36,15 +36,14 @@ export interface AutoMergeEligibilityContext {
     readLinkedIssueLabel?: (owner: string, repoName: string, prNumber: number) => Promise<boolean | null>;
     /**
      * Whether an epic PR's plan is complete (every plan issue merged or
-     * skipped); null when the plan cannot be resolved. Defaults to the epic
-     * review context read from the database.
+     * skipped), read from its plan issues and epic queue, never from review
+     * history. Defaults to {@link readEpicPlanCompletion} on the database.
      */
-    readEpicComplete?: (repository: string, prNumber: number, headBranch: string) => Promise<boolean | null>;
+    readEpicCompletion?: (repository: string, prNumber: number, headBranch: string) => Promise<EpicPlanCompletion>;
 }
 
-async function readEpicCompleteFromPlan(repository: string, prNumber: number, headBranch: string): Promise<boolean | null> {
-    const context = await resolveEpicReviewContext(repository, { number: prNumber, headBranch, headSha: null });
-    return context ? context.complete : null;
+async function readEpicCompletionFromPlan(repository: string, prNumber: number, headBranch: string): Promise<EpicPlanCompletion> {
+    return readEpicPlanCompletion(repository, { number: prNumber, headBranch });
 }
 
 /**
@@ -54,7 +53,8 @@ async function readEpicCompleteFromPlan(repository: string, prNumber: number, he
  * (the `ultrafix` label remains without a successful completion),
  * `epic_incomplete` (an epic PR whose plan still has issues neither merged nor
  * skipped), `epic_without_label` or `no_auto_merge_label`. Transient: `ultrafix_active`,
- * `ultrafix_state_unavailable` or `linked_issue_unavailable`.
+ * `ultrafix_state_unavailable`, `epic_progress_unavailable` (an epic PR's plan
+ * progress could not be read) or `linked_issue_unavailable`.
  */
 export type AutoMergeEligibilityReason =
     | 'pr_label'
@@ -64,6 +64,7 @@ export type AutoMergeEligibilityReason =
     | 'ultrafix_state_unavailable'
     | 'ultrafix_not_succeeded'
     | 'epic_incomplete'
+    | 'epic_progress_unavailable'
     | 'epic_without_label'
     | 'linked_issue_unavailable'
     | 'no_auto_merge_label';
@@ -113,9 +114,14 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
 
     if (isEpicBranch(prInfo.headBranch)) {
         // A review of an incomplete epic judged only its progress so far, so the
-        // epic merges only once its plan is done. An unresolvable plan keeps the label rule.
-        const complete = await (ctx.readEpicComplete ?? readEpicCompleteFromPlan)(`${owner}/${repoName}`, prNumber, prInfo.headBranch);
-        if (complete === false) {
+        // epic merges only once its plan is done. Only a plan that cannot be found keeps the
+        // label rule; a plan whose progress cannot be read is inconclusive, never eligible.
+        const completion = await (ctx.readEpicCompletion ?? readEpicCompletionFromPlan)(`${owner}/${repoName}`, prNumber, prInfo.headBranch);
+        if (completion === 'unavailable') {
+            log.warn({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan progress is unavailable, skipping auto-merge for now');
+            return result('transient', 'epic_progress_unavailable');
+        }
+        if (completion === 'incomplete') {
             log.info({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan has issues that are not merged, skipping auto-merge');
             return result('ineligible', 'epic_incomplete');
         }

@@ -12,7 +12,8 @@
  */
 
 import type { EpicReviewContext, EpicReviewIssueResult } from '@propr/core';
-import { isReviewComment } from './reviewCommentFormatter.js';
+import { isErrorReviewComment, isReviewComment } from './reviewCommentFormatter.js';
+import { collapseAndTruncate, mapWithConcurrency } from './epicReviewText.js';
 import { extractActionableFindings, parseStructuredReview, stripReviewBoilerplate, type ActionableFinding } from './reviewOutputParser.js';
 
 /** Most carried findings listed in the prompt; the rest are counted. */
@@ -104,16 +105,11 @@ function findingLocation(finding: ActionableFinding): string {
     return code ? code[1].trim() : 'unspecified';
 }
 
-function truncate(text: string, max: number): string {
-    const collapsed = text.replace(/\s+/g, ' ').trim();
-    return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max).trimEnd()}…`;
-}
-
 function toCarriedFinding(finding: ActionableFinding): CarriedFinding {
     return {
         id: finding.id,
-        title: truncate(finding.title, EPIC_CARRIED_FINDING_TITLE_MAX_CHARS),
-        location: truncate(findingLocation(finding), EPIC_CARRIED_FINDING_LOCATION_MAX_CHARS),
+        title: collapseAndTruncate(finding.title, EPIC_CARRIED_FINDING_TITLE_MAX_CHARS),
+        location: collapseAndTruncate(findingLocation(finding), EPIC_CARRIED_FINDING_LOCATION_MAX_CHARS),
         category: finding.category,
     };
 }
@@ -121,11 +117,13 @@ function toCarriedFinding(finding: ActionableFinding): CarriedFinding {
 /**
  * The actionable findings of the latest review comment in a pull request's
  * comments, parsed with the review output parser; `null` when there is no
- * review comment or it carries no parseable findings.
+ * review comment or it carries no parseable findings. A failed review's
+ * comment (`error="true"`) records no score, so it never shadows the scored
+ * review behind the issue's recorded result.
  */
 export function latestReviewFindings(comments: readonly IssueComment[], reviewerLogin?: string): CarriedFinding[] | null {
     const login = reviewerLogin?.trim().toLowerCase();
-    const reviews = comments.filter(comment => comment.body && isReviewComment(comment.body)
+    const reviews = comments.filter(comment => comment.body && isReviewComment(comment.body) && !isErrorReviewComment(comment.body)
         && (!login || comment.user?.login?.toLowerCase() === login));
     if (reviews.length === 0) return null;
     const latest = reviews.reduce((newest, comment) => {
@@ -178,17 +176,8 @@ export async function loadEpicCarriedFindings(
         }
         return pending;
     };
-    const results: EpicCarriedIssueFindings[] = new Array(carried.length);
-    let next = 0;
-    const worker = async () => {
-        while (next < carried.length) {
-            const index = next++;
-            results[index] = { ...carried[index], findings: await read(carried[index].prNumber) };
-        }
-    };
-    const workers = Math.max(1, Math.min(options.concurrency ?? EPIC_CARRIED_FINDINGS_CONCURRENCY, carried.length));
-    await Promise.all(Array.from({ length: workers }, worker));
-    return results;
+    return mapWithConcurrency(carried, options.concurrency ?? EPIC_CARRIED_FINDINGS_CONCURRENCY,
+        async (issue): Promise<EpicCarriedIssueFindings> => ({ ...issue, findings: await read(issue.prNumber) }));
 }
 
 /** `score 6/10, goal 8, 2 blockers`. */

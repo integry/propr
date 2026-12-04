@@ -352,6 +352,30 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls, 'a partial epic review never arms auto-merge');
     });
 
+    test('a continuation without the review\'s epic flag is held to the partial epic progress the loop retained', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 51, goal: 8 }, false);
+        const started = await loadState(redis as never, 'acme', 'web', 51);
+        await saveState(redis as never, { ...started!, originalScope: 'Epic objective', originalScopeCaptured: true, originalScopeIsEpic: true,
+            originalScopeEpicPlan: 'Plan', originalScopeEpicReview: { epicProgress: { partial: true, mergedCount: 2, totalCount: 4, mergedIssues: [1, 2] } } });
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        const enableCalls = mockEnableAutoMerge.mock.callCount();
+
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 51, completedAction: 'review',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions: '' }, redisClient: redis as never, correlatedLogger: logger as never,
+            correlationId: 'epic-retained-correlation-id', currentJobId: 'completed-epic-retained-review-job',
+            currentReviewCommentIds: [207], currentReviewResultCount: 1,
+        });
+
+        assert.equal(result.outcome, 'epic_incomplete');
+        assert.match(result.reason, /2 of 4 plan issues merged/);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 51))?.completionStatus, 'failed');
+        assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls);
+    });
+
     test('a complete epic that meets the goal still ends with goal_reached', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 48, goal: 8 }, false);

@@ -89,11 +89,6 @@ export interface ReviewScoreRow {
     epic_merged_issues?: string | null;
 }
 
-/** Whether a stored score row records a partial epic review; old and non-epic rows are not partial. */
-export function isPartialEpicReviewRow(row: Pick<ReviewScoreRow, 'epic_partial'>): boolean {
-    return row.epic_partial === true || row.epic_partial === 1 || (row.epic_partial as unknown) === '1' || (row.epic_partial as unknown) === 't';
-}
-
 /** The merged issue numbers a stored epic review recorded; null when it recorded none. */
 export function parseEpicMergedIssues(value: unknown): number[] | null {
     if (value === null || value === undefined) return null;
@@ -274,15 +269,19 @@ export async function loadLatestReviewScores(
     const latest = new Map<number, ReviewScoreRow>();
     const numbers = [...new Set(prNumbers)];
     if (numbers.length === 0) return latest;
-    const rows = await database('review_scores')
-        .where({ repository_id: repository })
-        .whereIn('pr_number', numbers)
-        .orderBy([{ column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }])
-        .select('*') as ReviewScoreRow[];
-    for (const row of rows) {
-        const prNumber = Number(row.pr_number);
-        if (!latest.has(prNumber)) latest.set(prNumber, row);
-    }
+    // One row per pull request: the newest by creation time, then id.
+    const newest = database('review_scores as newer')
+        .select('newer.id')
+        .where('newer.repository_id', repository)
+        .whereRaw('?? = ??', ['newer.pr_number', 'scored.pr_number'])
+        .orderBy([{ column: 'newer.created_at', order: 'desc' }, { column: 'newer.id', order: 'desc' }])
+        .limit(1);
+    const rows = await database('review_scores as scored')
+        .where('scored.repository_id', repository)
+        .whereIn('scored.pr_number', numbers)
+        .where('scored.id', newest)
+        .select('scored.*') as ReviewScoreRow[];
+    for (const row of rows) latest.set(Number(row.pr_number), row);
     return latest;
 }
 

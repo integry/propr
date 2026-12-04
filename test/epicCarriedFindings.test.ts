@@ -35,7 +35,7 @@ const review = (score: number, goal: number | null, goalReached: boolean | null,
 function epicContext(issues: EpicReviewIssue[]): EpicReviewContext {
     return {
         repository: 'integry/propr', prNumber: 900, epicBranch: '100-epic-x', headSha: 'h', plan: { draftId: 'd', name: 'Epic' },
-        executionMode: 'graph', issues, complete: false, previousReviewHeadSha: null,
+        issues, complete: false, previousReviewHeadSha: null, previousReviewMergedIssues: null,
     };
 }
 
@@ -99,6 +99,16 @@ describe('reading the latest review comment', () => {
             comment(5, 'Thanks!', '2026-12-04T00:00:00Z'),
         ], BOT)!;
         assert.equal(findings[1].title, 'Missing test for the empty plan');
+    });
+
+    test('a failed review posted after the scored one does not shadow it', () => {
+        const failed = '❌ **Review failed.** The agent timed out.\n\n<!-- propr:ai-review model="x" error="true" -->';
+        const findings = latestReviewFindings([
+            comment(1, REVIEW_COMMENT, '2026-12-01T00:00:00Z'),
+            comment(2, failed, '2026-12-02T00:00:00Z'),
+        ], BOT);
+        assert.deepEqual(findings?.map(finding => finding.id), ['F3', 'F4']);
+        assert.equal(latestReviewFindings([comment(2, failed, '2026-12-02T00:00:00Z')], BOT), null, 'only a failed review: findings unavailable');
     });
 
     test('a review comment that cannot be parsed yields null; a clean one yields no findings', () => {

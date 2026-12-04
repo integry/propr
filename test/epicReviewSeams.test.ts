@@ -77,6 +77,34 @@ describe('classification', () => {
         assert.deepEqual(unreviewed, [{ sha: 'direct', subject: 'Tests', merge: false }]);
     });
 
+    test('a later commit with a rewritten commit\'s author, date and message stays unreviewed: copies are attributed one to one', () => {
+        // Issue PR 1 was rebase-merged (rebased-a, rebased-b); after a revert, orig-a was cherry-picked again with a
+        // different conflict resolution, keeping its author, author date and message.
+        const own = [
+            { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
+            { sha: 'orig-b', message: 'Tests', author: dev('2026-12-01T12:00:00Z') },
+        ];
+        const commits = [
+            { sha: 'rebased-a', message: 'Add the parser', parentCount: 1, author: own[0].author },
+            { sha: 'rebased-b', message: 'Tests', parentCount: 1, author: own[1].author },
+            { sha: 'revert', message: 'Revert "Add the parser"', parentCount: 1, author: dev('2026-12-03T09:00:00Z') },
+            { sha: 'cherry-pick', message: 'Add the parser', parentCount: 1, author: own[0].author },
+        ];
+        assert.deepEqual(findUnreviewedEpicCommits(commits, [pull(1, [], { mergeCommitSha: 'rebased-b', commits: own })]), [
+            { sha: 'revert', subject: 'Revert "Add the parser"', merge: false },
+            { sha: 'cherry-pick', subject: 'Add the parser', merge: false },
+        ]);
+
+        // Two identical own commits take one copy each; a third copy stays unreviewed.
+        const twin = [{ sha: 'orig-1', message: 'Bump', author: dev('2026-12-01T10:00:00Z') }, { sha: 'orig-2', message: 'Bump', author: dev('2026-12-01T10:00:00Z') }];
+        const twins = [
+            { sha: 'copy-1', message: 'Bump', parentCount: 1, author: twin[0].author },
+            { sha: 'copy-2', message: 'Bump', parentCount: 1, author: twin[0].author },
+            { sha: 'copy-3', message: 'Bump', parentCount: 1, author: twin[0].author },
+        ];
+        assert.deepEqual(findUnreviewedEpicCommits(twins, [pull(1, [], { mergeCommitSha: 'copy-2', commits: twin })])?.map(commit => commit.sha), ['copy-3']);
+    });
+
     test('a rebase-merged issue PR whose rewritten commits cannot all be matched gives no classification', () => {
         const own = [
             { sha: 'orig-a', message: 'Add the parser', author: dev('2026-12-01T10:00:00Z') },
@@ -103,19 +131,23 @@ describe('classification', () => {
             [{ sha: 'direct', subject: 'Resolve conflict', merge: false }]);
     });
 
-    test('unreviewed commits render with SHA, subject and files; a merge commit is listed alone', () => {
+    test('unreviewed commits render with SHA, subject and files; a merge commit with the files it resolved', () => {
         const text = formatEpicSeams({ seamFiles: [], unreviewedCommits: [
             { sha: '0123456789abcdef', subject: 'Fix the build', merge: false, files: ['src/a.ts', 'src/b.ts'] },
             { sha: 'fedcba9876543210', subject: "Merge branch 'main'", merge: true, files: null },
+            { sha: 'aaaaaaaaaaaaaaaa', subject: "Merge branch 'main' again", merge: true, files: ['src/conflict.ts'] },
+            { sha: 'bbbbbbbbbbbbbbbb', subject: 'Clean merge', merge: true, files: [] },
         ] });
         assert.ok(text.includes('- 0123456789ab Fix the build — files: src/a.ts, src/b.ts'));
-        assert.ok(text.includes("- fedcba987654 Merge branch 'main' — merge commit; its changes are not attributed to it"));
+        assert.ok(text.includes("- fedcba987654 Merge branch 'main' — merge commit; the files it resolved could not be determined"));
+        assert.ok(text.includes("- aaaaaaaaaaaa Merge branch 'main' again — merge commit; resolved files (differ from every parent): src/conflict.ts"));
+        assert.ok(text.includes('- bbbbbbbbbbbb Clean merge — merge commit; it resolved no file of the epic diff'));
     });
 
     test('lists are capped with a count of what was left out', () => {
         const seamFiles = Array.from({ length: EPIC_SEAM_FILES_MAX + 7 }, (_, i) => ({ path: `f${i}.ts`, issues: [1, 2] }));
-        const unreviewedCommits = Array.from({ length: EPIC_UNREVIEWED_COMMITS_MAX }, (_, i) => ({ sha: `c${i}`, subject: 's', merge: false, files: [] }));
-        const text = formatEpicSeams({ seamFiles, unreviewedCommits, unreviewedCommitsOmitted: 5 });
+        const unreviewedCommits = Array.from({ length: EPIC_UNREVIEWED_COMMITS_MAX + 5 }, (_, i) => ({ sha: `c${i}`, subject: 's', merge: false, files: [] }));
+        const text = formatEpicSeams({ seamFiles, unreviewedCommits });
         assert.equal(text.split('\n').filter(line => / — #1, #2$/.test(line)).length, EPIC_SEAM_FILES_MAX);
         assert.ok(text.includes('- …and 7 more seam files'));
         assert.ok(text.includes(`— ${EPIC_UNREVIEWED_COMMITS_MAX + 5}:`));
@@ -302,7 +334,7 @@ describe('collectEpicSeams', () => {
         assert.ok(seams.text.includes("- base-merge Merge branch 'main' — merge commit"));
         assert.ok(!seams.text.includes('squash-101') && !seams.text.includes('squash-102'));
         assert.deepEqual([...seams.priorityFiles].sort(), ['src/a.ts', 'src/c.ts', 'src/shared.ts']);
-        // The in-progress issue's pull request is not read; the merge commit's files are not fetched.
+        // The in-progress issue's pull request is not read; a merge commit without parent SHAs has no resolution read.
         assert.ok(!github.calls.some(call => call.params.pull_number === 103));
         assert.deepEqual(github.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.ref), ['direct-1']);
     });
@@ -495,6 +527,62 @@ describe('collectEpicSeams', () => {
         assert.equal(seams, null);
         assert.ok(logs.some(log => log.level === 'warn' && /reviewing without them/.test(log.message)));
         assert.ok(!github.calls.some(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}'));
+    });
+
+    const mergeHandlers = (compare: (p: Record<string, unknown>) => unknown) => epicHandlers({
+        'GET /repos/{owner}/{repo}/pulls/{pull_number}/commits': (p: Record<string, unknown>) => (p.pull_number === 900
+            ? [
+                { sha: 'squash-101', commit: { message: 'a (#101)' }, parents: [{ sha: 'root' }] },
+                { sha: 'squash-102', commit: { message: 'b (#102)' }, parents: [{ sha: 'squash-101' }] },
+                { sha: 'base-merge', commit: { message: "Merge branch 'main'" }, parents: [{ sha: 'squash-102' }, { sha: 'main-tip' }] },
+            ]
+            : [{ sha: `own-${p.pull_number}` }]),
+        // Against the first parent the merge brings in main's changes and the resolved file.
+        'GET /repos/{owner}/{repo}/commits/{ref}': (p: Record<string, unknown>) => {
+            assert.equal(p.ref, 'base-merge');
+            return { files: [{ filename: 'src/from-main.ts' }, { filename: 'src/a.ts' }, { filename: 'docs/main-only.md' }] };
+        },
+        'GET /repos/{owner}/{repo}/compare/{basehead}': compare,
+    });
+
+    test('a merge commit\'s resolved file, differing from both parents, is listed and keeps priority', async () => {
+        // Against main the merge differs in the epic's own files, including the resolved src/a.ts (touched by one issue only).
+        const github = fakeGitHub(mergeHandlers(p => {
+            assert.equal(p.basehead, 'main-tip...base-merge');
+            return { files: [{ filename: 'src/a.ts' }, { filename: 'src/b.ts' }, { filename: 'src/shared.ts' }] };
+        }));
+        const changedFiles = ['src/shared.ts', 'src/a.ts', 'src/b.ts', 'src/from-main.ts'];
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles, logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes("- base-merge Merge branch 'main' — merge commit; resolved files (differ from every parent): src/a.ts"));
+        // src/from-main.ts matches main (the second parent), and src/b.ts matches the epic (the first parent): neither is the merge's.
+        assert.deepEqual([...seams.priorityFiles].sort(), ['src/a.ts', 'src/shared.ts']);
+    });
+
+    test('a merge whose resolutions cannot be read is listed as such and the other lists stay', async () => {
+        const github = fakeGitHub(mergeHandlers(() => ({ files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}.ts` })) })));
+        const seams = await collectEpicSeams(github, context, { repoOwner: 'o', repoName: 'r', changedFiles: ['src/shared.ts', 'src/a.ts'], logger });
+        assert.ok(seams);
+        assert.ok(seams.text.includes('- src/shared.ts — #1, #2'));
+        assert.ok(seams.text.includes("- base-merge Merge branch 'main' — merge commit; the files it resolved could not be determined"));
+        assert.ok(logs.some(log => log.level === 'warn' && /files an epic merge commit resolved/.test(log.message)));
+    });
+
+    test('unreviewed commit file lists and merge comparisons are read once per SHA across review cycles', async () => {
+        const github = fakeGitHub(mergeHandlers(() => ({ files: [{ filename: 'src/a.ts' }] })));
+        const params = { repoOwner: 'o', repoName: 'r', changedFiles: ['src/a.ts'], logger };
+        const reads = () => github.calls.filter(call => call.route.includes('/commits/{ref}') || call.route.includes('/compare/')).length;
+        await collectEpicSeams(github, context, params);
+        const first = reads();
+        assert.equal(first, 2);
+        await collectEpicSeams(github, context, params);
+        assert.equal(reads(), first);
+
+        const direct = fakeGitHub(epicHandlers());
+        const directParams = { repoOwner: 'o', repoName: 'r', changedFiles: ['src/a.ts'], logger };
+        await collectEpicSeams(direct, context, directParams);
+        await collectEpicSeams(direct, context, directParams);
+        assert.deepEqual(direct.calls.filter(call => call.route === 'GET /repos/{owner}/{repo}/commits/{ref}').map(call => call.params.ref), ['direct-1']);
     });
 
     for (const [name, route] of [

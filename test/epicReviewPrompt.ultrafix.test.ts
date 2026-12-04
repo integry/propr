@@ -30,9 +30,9 @@ const BOT = 'propr-dev[bot]';
 const EPIC_BRANCH = '100-epic-review-plan-abc';
 const EPIC_PR_BODY = 'Epic pull request body that must not become the objective.';
 
-const epicContext: EpicReviewContext = {
+let epicContext: EpicReviewContext = {
     repository: 'integry/propr', prNumber: 900, epicBranch: EPIC_BRANCH, headSha: 'epic-head',
-    plan: { draftId: 'draft-1', name: 'Epic reviews' }, executionMode: 'sequential',
+    plan: { draftId: 'draft-1', name: 'Epic reviews' },
     issues: [
         { issueNumber: 100, title: 'Resolve the plan', body: 'Add the resolver.', dependsOn: [], prNumber: 200, progress: 'merged',
             review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
@@ -40,7 +40,7 @@ const epicContext: EpicReviewContext = {
             review: { score: 7, goal: 8, goalReached: false, blockerCount: 2, source: 'review' } },
         { issueNumber: 102, title: 'Docs', body: 'Document it.', dependsOn: [101], prNumber: null, progress: 'pending', review: null },
     ],
-    complete: false, previousReviewHeadSha: null,
+    complete: false, previousReviewHeadSha: null, previousReviewMergedIssues: null,
 };
 
 const prData = { data: {
@@ -53,6 +53,10 @@ const prData = { data: {
 const EXCLUDED_ISSUE_CRITERION = 'Document the epic review in the planning guide.';
 const linkedIssueAcceptanceCriteria = [{ id: 'AC1', text: EXCLUDED_ISSUE_CRITERION }];
 let epicResolves = true;
+// The epic head GitHub reports for pull request #900 when the job re-reads it after the plan read.
+let headReads: string[] = [];
+let currentHead = 'epic-head';
+const persistedScores: Array<{ headSha: string; epic: unknown }> = [];
 
 const prompts: string[] = [];
 const resolverCalls: Array<{ repository: string; pullRequest: unknown }> = [];
@@ -92,6 +96,11 @@ const octokit = {
             if (!seamReads) throw new Error('seam reads disabled');
             return { data: seamResponse(route, params) };
         }
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}' && params.pull_number === 900) {
+            const sha = headReads.shift() ?? currentHead;
+            currentHead = sha;
+            return { data: { ...prData.data, head: { ...prData.data.head, sha } } };
+        }
         return { data: { id: ++commentId, html_url: 'https://github.test/comment', user: { login: BOT } } };
     },
     paginate: async (route: string, params: Record<string, unknown> = {}) => {
@@ -106,9 +115,9 @@ await mock.module('@propr/core', { namedExports: {
     AgentRegistry: { getInstance: () => registry },
     getAuthenticatedOctokit: async () => octokit,
     withRetry: async (fn: () => unknown) => fn(),
-    resolveEpicReviewContext: async (repository: string, pullRequest: unknown) => {
+    resolveEpicReviewContext: async (repository: string, pullRequest: { headSha: string | null }) => {
         resolverCalls.push({ repository, pullRequest });
-        return epicResolves ? epicContext : null;
+        return epicResolves ? { ...epicContext, headSha: pullRequest.headSha } : null;
     },
 } });
 await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
@@ -160,7 +169,11 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', { namedExports:
     buildReviewCommentWithReservedRecordRanges: async () => ({ reviewCommentBody: 'review', findingCount: 0, suggestionCount: 0 }),
 } });
 await mock.module('../src/jobs/reviewResultMetrics.js', { namedExports: { recordReviewMetrics: async () => undefined } });
-await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: { persistReviewScores: async () => undefined } });
+await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: {
+    persistReviewScores: async (_results: unknown, params: { headSha: string; epic: unknown }) => {
+        persistedScores.push({ headSha: params.headSha, epic: params.epic });
+    },
+} });
 
 const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
 after(core.closeConnection);
@@ -324,5 +337,69 @@ test('an epic review lists seam files and unreviewed commits; a non-epic review 
     } finally {
         seamReads = false;
         epicResolves = true;
+    }
+});
+
+test('each resolved Ultrafix cycle reviews the objective of its own plan read, including issues merged since the first cycle', async () => {
+    redisClient = createRedisDouble();
+    redisClient.store.set(getUltrafixAutomaticWorkEpochKey('integry', 'propr', 900), '1');
+    await realOrchestration.saveState(redisClient as never,
+        realOrchestration.createDefaultState({ owner: 'integry', repo: 'propr', pr: 900, workEpoch: 1 }));
+    const original = epicContext;
+    prompts.length = 0;
+    const objectiveOf = (prompt: string) => prompt.slice(prompt.indexOf('**ORIGINAL PR OBJECTIVE'), prompt.indexOf('**EPIC PLAN AND PROGRESS'));
+    try {
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.ok(!objectiveOf(prompts[0]).includes('**Issue #102:**'), 'the pending issue is not yet an objective');
+
+        // #102 merges before the next cycle: the objective names it with its summary, as the progress does.
+        epicContext = { ...original, complete: true,
+            issues: original.issues.map(issue => issue.issueNumber === 102 ? { ...issue, progress: 'merged' as const, prNumber: 202 } : issue) };
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        const objective = objectiveOf(prompts[1]);
+        assert.ok(objective.includes('**Issue #102:** Docs') && objective.includes('**Summary:** Document it.'));
+        assert.ok(prompts[1].includes('- #102 Docs — state: merged'));
+
+        // A later cycle whose plan cannot be read reuses that objective with that progress.
+        epicResolves = false;
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.ok(objectiveOf(prompts[2]).includes('**Issue #102:** Docs'));
+        assert.ok(prompts[2].includes('- #102 Docs — state: merged'));
+    } finally {
+        epicContext = original;
+        epicResolves = true;
+        redisClient = createRedisDouble();
+    }
+});
+
+test('an epic review whose head moved during the plan read reads the diff and progress again before recording its verdict', async () => {
+    prompts.length = 0;
+    persistedScores.length = 0;
+    resolverCalls.length = 0;
+    currentHead = 'epic-head';
+    // The head moves (an issue merged) after the first diff read and before the head check.
+    headReads = ['epic-head-2', 'epic-head-2'];
+    try {
+        assert.equal((await runUltrafixReview()).status, 'complete');
+        assert.deepEqual(resolverCalls.map(call => (call.pullRequest as { headSha: string }).headSha), ['epic-head', 'epic-head-2'],
+            'the plan progress is read again for the new head');
+        assert.equal(persistedScores.length, 1);
+        assert.equal(persistedScores[0].headSha, 'epic-head-2', 'the verdict and merged set are recorded against the head the progress was read at');
+    } finally {
+        headReads = [];
+        currentHead = 'epic-head';
+    }
+});
+
+test('an epic review whose head keeps moving fails instead of recording a mismatched snapshot', async () => {
+    persistedScores.length = 0;
+    let moves = 0;
+    headReads = Array.from({ length: 20 }, () => `moving-${++moves}`);
+    try {
+        await assert.rejects(runUltrafixReview(), { name: 'EpicReviewHeadMovedError' });
+        assert.equal(persistedScores.length, 0);
+    } finally {
+        headReads = [];
+        currentHead = 'epic-head';
     }
 });

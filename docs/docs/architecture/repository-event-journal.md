@@ -94,7 +94,7 @@ The activity envelope (`packages/shared/src/activityEvents.ts`) has a `pull_requ
 | --- | --- | --- |
 | `pull_request`/`opened` | `pull_request` | `created` |
 | `pull_request`/`ultrafix_started` | `pull_request` | `started` |
-| `pull_request`/`ultrafix_ended` | `pull_request` | `completed` (goal reached), `failed` (cycles exhausted or failed), or `cancelled` (stopped) |
+| `pull_request`/`ultrafix_ended` | `pull_request` | `completed` (the loop ended on its own: goal reached, only stylistic findings left, or a partial epic review that met the goal, `epic_incomplete`, which is not a success), `failed` (cycles exhausted or failed), or `cancelled` (stopped); read the event's `outcome` to tell success apart |
 | `pull_request`/`merged`, `closed` | `pull_request` | `completed`, `cancelled` |
 | other `pull_request` events | `pull_request` | `progressed` |
 | `epic_queue`/`started`, `blocked`, `completed` | `plan` (entity: the plan id) | `started`, `blocked`, `completed` |

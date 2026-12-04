@@ -290,7 +290,7 @@ describe('immutable scope and finding lifecycle', () => {
         assert.strictEqual(state?.originalScopeCaptured, true);
     });
 
-    test('a resolved epic objective replaces a captured fallback once, then is retained', async () => {
+    test('a resolved epic objective replaces a captured fallback, and each resolved cycle refreshes it with its progress', async () => {
         const redis = createMockRedis();
         await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 5 }));
         const params = { owner: 'o', repo: 'r', pr: 5 };
@@ -300,16 +300,16 @@ describe('immutable scope and finding lifecycle', () => {
         // The plan resolves on a later cycle: its objective replaces the fallback.
         assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective', epicPlan: 'Plan v1' }),
             { scope: 'Epic objective', epicPlan: 'Plan v1' });
-        // Later epic cycles keep the first epic objective with the latest resolved progress.
+        // An issue merged since: the objective of the same plan read replaces the earlier one with its progress.
         assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective, later progress', epicPlan: 'Plan v2' }),
-            { scope: 'Epic objective', epicPlan: 'Plan v2' });
-        // A later cycle whose plan cannot be read keeps the epic objective and its last plan.
+            { scope: 'Epic objective, later progress', epicPlan: 'Plan v2' });
+        // A later cycle whose plan cannot be read reuses the last resolved objective and plan together.
         assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'PR body fallback' }),
-            { scope: 'Epic objective', epicPlan: 'Plan v2' });
-        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'Epic objective');
+            { scope: 'Epic objective, later progress', epicPlan: 'Plan v2' });
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'Epic objective, later progress');
 
         const state = await loadState(redis as any, 'o', 'r', 5);
-        assert.strictEqual(state?.originalScope, 'Epic objective');
+        assert.strictEqual(state?.originalScope, 'Epic objective, later progress');
         assert.strictEqual(state?.originalScopeIsEpic, true);
         assert.strictEqual(state?.originalScopeEpicPlan, 'Plan v2');
     });

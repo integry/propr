@@ -1,20 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
-import { up as epicQueues } from '../src/db/migrations/20261003000000_add_epic_execution_queues.js';
-import { up as finalization } from '../src/db/migrations/20261003010000_add_epic_queue_finalization.js';
-import { up as useEpic } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
-import { up as parallel } from '../src/db/migrations/20261003030000_add_epic_queue_parallel.js';
-import { up as recovery } from '../src/db/migrations/20261003040000_add_epic_queue_recovery_intent.js';
-import { up as issueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
-import { up as graph } from '../src/db/migrations/20261112140000_add_epic_queue_graph.js';
-import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
-import { up as createNotificationSchema } from '../src/db/migrations/20260802000000_create_notification_schema.js';
-import { up as createPullRequestState } from '../src/db/migrations/20260829010000_add_notification_pull_request_state.js';
-import { up as createReviewScores } from '../src/db/migrations/20261006000000_create_review_scores.js';
-import { up as addReasoningLevels } from '../src/db/migrations/20261111000000_add_reasoning_level_columns.js';
-import { up as addBlockerCategories } from '../src/db/migrations/20261112000000_add_review_score_blocker_categories.js';
-import { up as addEpicProgress } from '../src/db/migrations/20261204000000_add_review_score_epic_progress.js';
+import { fileURLToPath } from 'node:url';
 
 /**
  * The epic review context: the pure mapping from plan rows (all three
@@ -33,20 +20,11 @@ await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => {
   throw new Error('Unexpected GitHub call');
 } } });
-const { buildEpicReviewContext, selectEpicReviewDraft, resolveEpicReviewContext } = await import('../src/services/epicReviewContext.js');
+const { buildEpicReviewContext, selectEpicReviewDraft, resolveEpicReviewContext, readEpicPlanCompletion, epicReviewIssueProgress } = await import('../src/services/epicReviewContext.js');
 type Input = Parameters<typeof buildEpicReviewContext>[0];
 
-// Schema for the database-backed loader tests.
-await database.schema.createTable('task_drafts', table => {
-  table.string('draft_id').primary(); table.string('repository'); table.text('name'); table.boolean('paused').defaultTo(false);
-  table.text('context_config'); table.text('plan_json');
-});
-await database.schema.createTable('plan_issues', table => {
-  table.increments('id'); table.string('draft_id'); table.string('repository'); table.integer('issue_number'); table.integer('pr_number');
-  table.string('status'); table.string('plan_item_id'); table.text('depends_on_issues'); table.string('created_at');
-});
-for (const migrate of [epicQueues, finalization, useEpic, parallel, recovery, issueStates, graph, blockedEvents,
-  createNotificationSchema, createPullRequestState, createReviewScores, addReasoningLevels, addBlockerCategories, addEpicProgress]) await migrate(database);
+// The loader's queries run against the real schema, built from every migration.
+await database.migrate.latest({ directory: fileURLToPath(new URL('../src/db/migrations/', import.meta.url)) });
 after(async () => database.destroy());
 
 beforeEach(async () => {
@@ -76,12 +54,12 @@ const input = (overrides: Partial<Input> = {}): Input => ({
 });
 
 test('a sequential epic maps every plan issue with its progress, pull request, dependencies and latest review', () => {
-  const context = buildEpicReviewContext(input({ queue: { mode: 'sequential', items: [
+  const context = buildEpicReviewContext(input({ queue: { items: [
     { issueNumber: 100, state: 'done' }, { issueNumber: 101, state: 'dispatched' }, { issueNumber: 102, state: 'pending' },
   ] } }));
   assert.deepEqual(context, {
     repository: 'acme/repo', prNumber: 900, epicBranch: EPIC, headSha: 'head-2',
-    plan: { draftId: 'draft-1', name: 'Review plan' }, executionMode: 'sequential',
+    plan: { draftId: 'draft-1', name: 'Review plan' },
     issues: [
       { issueNumber: 100, title: 'First task', body: 'Add the parser.', dependsOn: [], prNumber: 200, progress: 'merged',
         review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
@@ -95,8 +73,7 @@ test('a sequential epic maps every plan issue with its progress, pull request, d
 
 test('a parallel epic resolves each issue independently and is complete once all are merged', () => {
   const planIssues = [row(100, 'merged', 200), row(101, 'merged', 201), row(102, 'merged', 202)];
-  const context = buildEpicReviewContext(input({ planIssues, queue: { mode: 'parallel', items: [100, 101, 102].map(issueNumber => ({ issueNumber, state: 'done' as const })) } }));
-  assert.equal(context.executionMode, 'parallel');
+  const context = buildEpicReviewContext(input({ planIssues, queue: { items: [100, 101, 102].map(issueNumber => ({ issueNumber, state: 'done' as const })) } }));
   assert.deepEqual(context.issues.map(issue => [issue.issueNumber, issue.prNumber, issue.progress, issue.dependsOn]),
     [[100, 200, 'merged', []], [101, 201, 'merged', []], [102, 202, 'merged', []]]);
   assert.equal(context.issues[2].review, null, 'a pull request never scored has no review result');
@@ -106,11 +83,10 @@ test('a parallel epic resolves each issue independently and is complete once all
 test('a graph epic keeps each issue\'s dependencies and reports processing issues as in progress', () => {
   const planIssues = [row(100, 'merged', 200), row(101, 'processing', null, [100]), row(102, 'in_refinement', 202, [100]),
     row(103, 'pending', null, [101, 102])];
-  const context = buildEpicReviewContext(input({ planIssues, queue: { mode: 'graph', items: [
+  const context = buildEpicReviewContext(input({ planIssues, queue: { items: [
     { issueNumber: 100, state: 'done' }, { issueNumber: 101, state: 'dispatched' }, { issueNumber: 102, state: 'dispatched' },
     { issueNumber: 103, state: 'pending' },
   ] } }));
-  assert.equal(context.executionMode, 'graph');
   assert.deepEqual(context.issues.map(issue => [issue.issueNumber, issue.prNumber, issue.progress, issue.dependsOn]),
     [[100, 200, 'merged', []], [101, null, 'in_progress', [100]], [102, 202, 'in_progress', [100]], [103, null, 'pending', [101, 102]]]);
   assert.equal(context.issues[3].title, '#103', 'an issue the plan has no title for falls back to its number');
@@ -119,7 +95,6 @@ test('a graph epic keeps each issue\'s dependencies and reports processing issue
 
 test('a plan executed without a queue resolves from plan_issues alone', () => {
   const context = buildEpicReviewContext(input({ queue: null }));
-  assert.equal(context.executionMode, null);
   assert.deepEqual(context.issues.map(issue => issue.progress), ['merged', 'in_progress', 'pending']);
   assert.equal(context.complete, false);
 });
@@ -128,10 +103,10 @@ test('a skipped queue issue counts as settled, so the epic is complete', () => {
   const planIssues = [row(100, 'merged', 200), row(101, 'closed', 201), row(102, 'pending', null)];
   const items = [{ issueNumber: 100, state: 'done' as const }, { issueNumber: 101, state: 'skipped' as const },
     { issueNumber: 102, state: 'skipped' as const }];
-  const context = buildEpicReviewContext(input({ planIssues, queue: { mode: 'sequential', items } }));
+  const context = buildEpicReviewContext(input({ planIssues, queue: { items } }));
   assert.deepEqual(context.issues.map(issue => issue.progress), ['merged', 'skipped', 'skipped']);
   assert.equal(context.complete, true);
-  const unskipped = buildEpicReviewContext(input({ planIssues, queue: { mode: 'sequential', items: items.slice(0, 2) } }));
+  const unskipped = buildEpicReviewContext(input({ planIssues, queue: { items: items.slice(0, 2) } }));
   assert.equal(unskipped.complete, false, 'a pending issue keeps the epic incomplete');
 });
 
@@ -154,7 +129,7 @@ const scoreRow = (pr_number: number, score: number, created_at: string, override
 });
 
 test('the loader resolves an epic PR from the database: queue skips, newest scores and the previous epic review head', async () => {
-  await database('task_drafts').insert({ ...draft, repository: 'acme/repo' });
+  await database('task_drafts').insert({ user_id: 'user-1',  ...draft, repository: 'acme/repo' });
   await database('plan_issues').insert([
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', plan_item_id: 'a', depends_on_issues: '[]', created_at: '2026-12-01T00:00:00Z' },
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'closed', plan_item_id: 'b', depends_on_issues: '[100]', created_at: '2026-12-01T00:00:01Z' },
@@ -178,7 +153,6 @@ test('the loader resolves an epic PR from the database: queue skips, newest scor
   const context = await resolveEpicReviewContext('acme/repo', pullRequest);
   assert.ok(context);
   assert.deepEqual(context.plan, { draftId: 'draft-1', name: 'Review plan' });
-  assert.equal(context.executionMode, 'graph');
   assert.deepEqual(context.issues, [
     { issueNumber: 100, title: 'First task', body: 'Add the parser.', dependsOn: [], prNumber: 200, progress: 'merged',
       review: { score: 9, goal: 8, goalReached: true, blockerCount: 0, source: 'ultrafix' } },
@@ -191,14 +165,13 @@ test('the loader resolves an epic PR from the database: queue skips, newest scor
 });
 
 test('a plan executed without a queue resolves from plan_issues alone, and its first review has no previous head', async () => {
-  await database('task_drafts').insert({ draft_id: 'draft-1', repository: 'acme/repo', name: null, context_config: null, plan_json: null });
+  await database('task_drafts').insert({ user_id: 'user-1',  draft_id: 'draft-1', repository: 'acme/repo', name: null, context_config: null, plan_json: null });
   await database('plan_issues').insert([
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'merged', created_at: '2026-12-01T00:00:01Z' },
   ]);
   const context = await resolveEpicReviewContext('acme/repo', pullRequest);
   assert.ok(context);
-  assert.equal(context.executionMode, null);
   assert.deepEqual(context.issues.map(issue => [issue.title, issue.progress, issue.dependsOn, issue.review]),
     [['#100', 'merged', [], null], ['#101', 'merged', [], null]]);
   assert.equal(context.complete, true);
@@ -225,7 +198,7 @@ test('an epic PR whose plan is missing, or whose read fails, resolves to null wi
 
 test('a repeat review reads the merged issues the previous epic review recorded and lists those merged since', async () => {
   const { epicReviewScoreProgress } = await import('../src/services/epicReviewContext.js');
-  await database('task_drafts').insert({ ...draft, repository: 'acme/repo' });
+  await database('task_drafts').insert({ user_id: 'user-1',  ...draft, repository: 'acme/repo' });
   await database('plan_issues').insert([
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
     { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'merged', created_at: '2026-12-01T00:00:01Z' },
@@ -239,4 +212,65 @@ test('a repeat review reads the merged issues the previous epic review recorded 
   assert.equal(context.previousReviewHeadSha, 'head-1');
   assert.deepEqual(context.previousReviewMergedIssues, [100]);
   assert.deepEqual(epicReviewScoreProgress(context), { partial: true, mergedCount: 2, totalCount: 3, mergedIssues: [100, 101] });
+});
+
+test('an issue closed without merge is skipped once nothing will deliver it, and held while the queue still holds it', () => {
+  assert.equal(epicReviewIssueProgress('closed', null), 'skipped', 'a plan run without a queue');
+  assert.equal(epicReviewIssueProgress('closed', 'done'), 'skipped', 'a terminal advance policy settled it');
+  assert.equal(epicReviewIssueProgress('closed', 'skipped'), 'skipped');
+  assert.equal(epicReviewIssueProgress('closed', 'blocked'), 'in_progress', 'the merged advance policy awaits a retry or a skip');
+  assert.equal(epicReviewIssueProgress('merged', 'blocked'), 'merged');
+  assert.equal(epicReviewIssueProgress('pending', null), 'pending');
+
+  const planIssues = [row(100, 'merged', 200), row(101, 'closed', 201)];
+  assert.equal(buildEpicReviewContext(input({ planIssues, queue: null })).complete, true, 'an abandoned issue does not hold a queueless epic open');
+  const held = buildEpicReviewContext(input({ planIssues, queue: { items: [{ issueNumber: 100, state: 'done' }, { issueNumber: 101, state: 'blocked' }] } }));
+  assert.deepEqual(held.issues.map(issue => issue.progress), ['merged', 'in_progress']);
+  assert.equal(held.complete, false);
+});
+
+test('plan completion is read from the plan alone: score reads never decide it, and a failed plan read is unavailable', async () => {
+  await database('task_drafts').insert({ user_id: 'user-1', ...draft, repository: 'acme/repo' });
+  await database('plan_issues').insert([
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 100, pr_number: 200, status: 'merged', created_at: '2026-12-01T00:00:00Z' },
+    { draft_id: 'draft-1', repository: 'acme/repo', issue_number: 101, pr_number: 201, status: 'pending', created_at: '2026-12-01T00:00:01Z' },
+  ]);
+  const epic = { number: 900, headBranch: EPIC };
+  assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'incomplete');
+
+  // The review context falls back to null when review history cannot be read; completion does not.
+  await database.schema.renameTable('review_scores', 'review_scores_hidden');
+  try {
+    assert.equal(await resolveEpicReviewContext('acme/repo', pullRequest), null);
+    assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'incomplete');
+  } finally {
+    await database.schema.renameTable('review_scores_hidden', 'review_scores');
+  }
+
+  await database('plan_issues').where({ issue_number: 101 }).update({ status: 'merged' });
+  assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'complete');
+  assert.equal(await readEpicPlanCompletion('acme/repo', { number: 900, headBranch: '100-feature' }), 'no_plan');
+  assert.equal(await readEpicPlanCompletion('other/repo', epic), 'no_plan');
+
+  await database.schema.renameTable('plan_issues', 'plan_issues_hidden');
+  try {
+    assert.equal(await readEpicPlanCompletion('acme/repo', epic), 'unavailable');
+  } finally {
+    await database.schema.renameTable('plan_issues_hidden', 'plan_issues');
+  }
+});
+
+test('the latest review score of each pull request is selected by the database, newest first and then by id', async () => {
+  const { loadLatestReviewScores } = await import('../src/services/reviewScoreStore.js');
+  await database('review_scores').insert([
+    scoreRow(200, 6, '2026-12-02T00:00:00.000Z'),
+    scoreRow(200, 7, '2026-12-03T00:00:00.000Z', { task_id: 'tie-1' }),
+    scoreRow(200, 8, '2026-12-03T00:00:00.000Z', { task_id: 'tie-2' }),
+    scoreRow(201, 5, '2026-12-01T00:00:00.000Z'),
+    scoreRow(201, 9, '2026-12-04T00:00:00.000Z', { repository_id: 'other/repo' }),
+    scoreRow(203, 9, '2026-12-04T00:00:00.000Z'),
+  ]);
+  const latest = await loadLatestReviewScores(database, 'acme/repo', [200, 201, 202, 200]);
+  assert.deepEqual([...latest].map(([prNumber, row]) => [prNumber, Number(row.score)]).sort((a, b) => a[0] - b[0]), [[200, 8], [201, 5]]);
+  assert.equal((await loadLatestReviewScores(database, 'acme/repo', [])).size, 0);
 });

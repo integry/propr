@@ -60,6 +60,55 @@ export async function resolveReviewScope(
     };
 }
 
+/** Reads of one review snapshot a head check retries together. */
+export interface EpicReviewSnapshot { prData: PRData }
+
+/** How often an epic review re-reads its snapshot when the epic head keeps moving. */
+export const EPIC_REVIEW_SNAPSHOT_ATTEMPTS = 3;
+
+/** The epic PR's head moved on every attempt, so no snapshot pairs its diff with its plan progress. */
+export class EpicReviewHeadMovedError extends Error {
+    constructor(readonly pullRequestNumber: number, attempts: number) {
+        super(`The head of epic pull request #${pullRequestNumber} moved during each of ${attempts} attempts to read its diff and plan progress`);
+        this.name = 'EpicReviewHeadMovedError';
+    }
+}
+
+/**
+ * The review scope of a snapshot (PR data and the diff and context read at its head),
+ * for an epic PR paired with plan progress read at that same head. A plan issue merges by
+ * moving the epic head before its plan row says merged, so a head read after the
+ * progress read that still equals the snapshot's head proves the progress names no issue
+ * whose merge the diff lacks. When the head moved, the snapshot and the progress are read
+ * again; after `EPIC_REVIEW_SNAPSHOT_ATTEMPTS` attempts the review fails rather than record
+ * a verdict and merged set against a head that did not contain them. A non-epic scope is
+ * returned at once.
+ */
+export async function resolveConsistentReviewScope<S extends EpicReviewSnapshot>(input: {
+    snapshot: S;
+    resolveScope: (snapshot: S) => Promise<ReviewScope>;
+    readHeadSha: () => Promise<string | null>;
+    refreshSnapshot: () => Promise<S>;
+    pullRequestNumber: number;
+    logger: Pick<Logger, 'warn'>;
+    attempts?: number;
+}): Promise<{ snapshot: S; reviewScope: ReviewScope }> {
+    const attempts = input.attempts ?? EPIC_REVIEW_SNAPSHOT_ATTEMPTS;
+    let snapshot = input.snapshot;
+    for (let attempt = 1; ; attempt++) {
+        const reviewScope = await input.resolveScope(snapshot);
+        // Only a resolved plan read has progress to pair with the head.
+        if (!reviewScope.epicProgress) return { snapshot, reviewScope };
+        const reviewedHead = snapshot.prData.data.head.sha ?? null;
+        const currentHead = await input.readHeadSha();
+        if (reviewedHead !== null && currentHead === reviewedHead) return { snapshot, reviewScope };
+        input.logger.warn({ pullRequestNumber: input.pullRequestNumber, reviewedHead, currentHead, attempt },
+            'Epic pull request head moved while its plan progress was read; reading the diff and progress again');
+        if (attempt >= attempts) throw new EpicReviewHeadMovedError(input.pullRequestNumber, attempts);
+        snapshot = await input.refreshSnapshot();
+    }
+}
+
 /**
  * An Ultrafix review keeps its scope across cycles: a resolved plan replaces a fallback
  * objective captured while the plan could not be read, and a retained epic objective keeps

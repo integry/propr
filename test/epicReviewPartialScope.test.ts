@@ -20,7 +20,7 @@ function context(progress: Array<EpicReviewIssue['progress']>, overrides: Partia
     const issues = progress.map((state, index) => issue(index + 1, state));
     return {
         repository: 'integry/propr', prNumber: 900, epicBranch: '1-epic-plan-abc', headSha: 'head-2',
-        plan: { draftId: 'draft-1', name: 'Epic' }, executionMode: 'sequential', issues,
+        plan: { draftId: 'draft-1', name: 'Epic' }, issues,
         complete: issues.every(item => item.progress === 'merged' || item.progress === 'skipped'),
         previousReviewHeadSha: null, previousReviewMergedIssues: null, ...overrides,
     };

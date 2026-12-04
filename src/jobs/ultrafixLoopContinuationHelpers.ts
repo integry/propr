@@ -47,6 +47,12 @@ export {
     type UltrafixLabelState,
 } from './ultrafixLoopGithub.js';
 
+/** The merged and total counts of the partial epic review the loop state retained; null for any other scope. */
+export function retainedPartialEpic(state: Pick<UltrafixLoopState, 'originalScopeIsEpic' | 'originalScopeEpicReview'>): { mergedCount: number; totalCount: number } | null {
+    const progress = state.originalScopeIsEpic === true ? state.originalScopeEpicReview?.epicProgress : undefined;
+    return progress?.partial ? { mergedCount: progress.mergedCount, totalCount: progress.totalCount } : null;
+}
+
 /** Finish a loop without allowing an older automatic job to clean up newer work. */
 export async function finishUltrafixLoop(input: {
     params: UltrafixContinuationParams;
@@ -71,7 +77,9 @@ export async function finishUltrafixLoop(input: {
         && hasReviewReachedGoal(reviewStatus, latestScore, state.goal, isPartial);
     // A partial epic review judged only the merged plan issues: meeting the goal
     // ends the run, but it is not the epic's final review, so it is no success.
-    const epicIncomplete = goalMet && params.epicIncomplete ? params.epicIncomplete : null;
+    // The loop state keeps the progress of the last epic review, so a caller that
+    // finishes from a recorded score (recovery, re-arm) is held to it too.
+    const epicIncomplete = goalMet ? params.epicIncomplete ?? retainedPartialEpic(state) : null;
     const goalReached = goalMet && !epicIncomplete;
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;

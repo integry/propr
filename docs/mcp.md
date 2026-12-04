@@ -1377,8 +1377,8 @@ The policy is read only when the PR or its linked issue carries the
 verdict. `autoMerge` reports eligibility as `eligible`, `ineligible` or
 `transient`, with a reason: `pr_label`, `linked_issue_label`,
 `no_auto_merge_label`, `epic_without_label`, `epic_incomplete`, `ultrafix_active`,
-`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable` or
-`linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
+`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable`,
+`epic_progress_unavailable` or `linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
 requested. `checks` repeats the CI reason, with the names in `blockingFailed`
 and `blockingPending` and the `nonBlockingCount`. The same verdict is served
 at `GET /api/pull-requests/{number}/readiness?repository=owner/repo` and by
