@@ -91,3 +91,56 @@ test('keeps reading a lower-bound spend every minute after a failed read', async
   await expect.poll(() => reads).toBeGreaterThan(afterFailure);
   await expect(line).toContainText('Spent so far: at least $15.50');
 });
+
+test('keeps the last total and polling when a plan read returns no spend', async ({ page }) => {
+  await page.clock.install();
+  await spendPlan(page, { width: 1440, height: 900 });
+  let reads = 0;
+  let response: 'initial' | 'no-spend' | 'updated' = 'initial';
+  // The server isolates a failed spend read: the plan read succeeds with `spend: null`.
+  const withoutSpend = { ...draft, spend: null };
+  const updated = { ...draft, spend: { ...spend, totalUsd: 15.5 } };
+  await page.route(`**/api/planner/drafts/${draftId}`, route => {
+    reads++;
+    if (response === 'no-spend') return route.fulfill({ json: withoutSpend });
+    return route.fulfill({ json: response === 'updated' ? updated : draft });
+  });
+  await page.goto(`/studio/${draftId}`);
+  const line = page.getByTestId('plan-spend-line');
+  await expect(line).toContainText('Spent so far: at least $14.37');
+
+  response = 'no-spend';
+  const beforeUnavailable = reads;
+  await page.clock.runFor(60_000);
+  await expect.poll(() => reads).toBeGreaterThan(beforeUnavailable);
+  await expect(line).toContainText('Spent so far: at least $14.37');
+
+  response = 'updated';
+  const afterUnavailable = reads;
+  await page.clock.runFor(60_000);
+  await expect.poll(() => reads).toBeGreaterThan(afterUnavailable);
+  await expect(line).toContainText('Spent so far: at least $15.50');
+});
+
+test('reads a settled total again so new work on an existing pull request shows up', async ({ page }) => {
+  await page.clock.install();
+  await spendPlan(page, { width: 1440, height: 900 });
+  let reads = 0;
+  const settled = { ...draft, spend: { ...spend, lowerBound: false, pendingTaskCount: 0 } };
+  // A review starts on PR #4202: issue statuses and PR numbers stay the same.
+  const reviewed = { ...draft, spend: { ...spend, totalUsd: 16.1 } };
+  let current = settled;
+  await page.route(`**/api/planner/drafts/${draftId}`, route => {
+    reads++;
+    return route.fulfill({ json: current });
+  });
+  await page.goto(`/studio/${draftId}`);
+  const line = page.getByTestId('plan-spend-line');
+  await expect(line).toContainText('Spent so far: $14.37');
+
+  current = reviewed;
+  const beforeRefresh = reads;
+  await page.clock.runFor(5 * 60_000);
+  await expect.poll(() => reads).toBeGreaterThan(beforeRefresh);
+  await expect(line).toContainText('Spent so far: at least $16.10');
+});

@@ -114,7 +114,7 @@ All three show the same numbers. The total has three parts:
 - **Implementation**: every implementation attempt of every plan issue, including retries and provider replacements, not only the latest task of each issue.
 - **Pull requests**: follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the plan issues' pull requests, and the reviews and fixes of the epic pull request itself.
 
-`spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request), and `spend.epicPullRequest` the work on the epic pull request, so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least".
+`spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request), and `spend.epicPullRequest` the work on the epic pull request, so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least". Planner Studio reads the total again every minute while it is a lower bound or could not be read (keeping the last known total meanwhile), and every five minutes once it has settled, so new reviews or fixes on an existing pull request show up too.
 
 How work is linked to a plan:
 

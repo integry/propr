@@ -3,8 +3,14 @@ import { getDraft } from '../../api/plannerApi';
 import type { PlanSpend } from '../../api/plannerTypes';
 import type { PlanIssue } from '../../api/planIssuesApi';
 
-/** While a linked task runs, the total grows: read it again this often. */
+/** While a linked task runs, or the spend could not be read, read it again this often. */
 const RUNNING_REFRESH_MS = 60_000;
+/**
+ * A settled total still changes when new work starts on an existing pull
+ * request (a review or a fix) without changing any issue's status or PR, so
+ * it is read again periodically too, just less often.
+ */
+const SETTLED_REFRESH_MS = 5 * 60_000;
 
 /** USD with cents, or more precision for amounts under a cent. */
 export function formatSpendUsd(value: number): string {
@@ -14,13 +20,18 @@ export function formatSpendUsd(value: number): string {
 
 /**
  * The plan's spend, read with the plan. It is read again when an issue's
- * status or pull request changes, on an explicit refresh, and every minute
- * while a linked task is still running, including after a failed read.
+ * status or pull request changes, on an explicit refresh, every minute while
+ * the total is a lower bound or could not be read (a failed request, or a plan
+ * read whose spend is null), and every five minutes once it has settled.
+ * An unavailable read keeps the last known total.
  */
 export function usePlanSpend(draftId: string, issues: readonly PlanIssue[], refreshKey?: number): PlanSpend | null {
-  const [spend, setSpend] = useState<PlanSpend | null>(null);
+  // Keyed by plan so another plan's total is never shown while switching plans.
+  const [known, setKnown] = useState<{ draftId: string; spend: PlanSpend } | null>(null);
+  // Whether the latest read failed or returned no spend.
+  const [unavailable, setUnavailable] = useState(false);
   const [tick, setTick] = useState(0);
-  // Bumped whenever a read settles, successful or not, so polling rearms after a failed read.
+  // Bumped whenever a read settles, successful or not, so the next refresh is always scheduled.
   const [settled, setSettled] = useState(0);
   const signature = useMemo(
     () => issues.map(issue => `${issue.issue_number}:${issue.status}:${issue.pr_number ?? ''}`).join(','),
@@ -31,20 +42,26 @@ export function usePlanSpend(draftId: string, issues: readonly PlanIssue[], refr
     getDraft(draftId)
       .then(draft => {
         if (cancelled) return;
-        setSpend(draft.spend ?? null);
+        // A null spend means the server could not read it: keep the last value and retry.
+        if (draft.spend) setKnown({ draftId, spend: draft.spend });
+        setUnavailable(!draft.spend);
         setSettled(value => value + 1);
       })
       .catch(() => {
-        // The spend is informational: keep the last value, and keep polling while it is a lower bound.
-        if (!cancelled) setSettled(value => value + 1);
+        // The spend is informational: keep the last value and retry.
+        if (cancelled) return;
+        setUnavailable(true);
+        setSettled(value => value + 1);
       });
     return () => { cancelled = true; };
   }, [draftId, signature, refreshKey, tick]);
+  const spend = known?.draftId === draftId ? known.spend : null;
+  const delay = unavailable || !spend || spend.lowerBound ? RUNNING_REFRESH_MS : SETTLED_REFRESH_MS;
   useEffect(() => {
-    if (!spend?.lowerBound) return undefined;
-    const timer = window.setTimeout(() => setTick(value => value + 1), RUNNING_REFRESH_MS);
+    if (settled === 0) return undefined;
+    const timer = window.setTimeout(() => setTick(value => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [draftId, spend, settled]);
+  }, [draftId, delay, settled]);
   return spend;
 }
 
