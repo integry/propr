@@ -190,6 +190,9 @@ export interface PlanExecutionQueue {
   executionMode?: PlanExecutionMode;
   /** Most issues in flight at once (1 for sequential, null when unbounded). */
   maxParallel?: number | null;
+  /** Whether the execution runs as an epic, and whether its PRs auto-merge. Older servers omit them. */
+  useEpic?: boolean;
+  autoMerge?: boolean;
   /** Per-issue state in queue order; blocked issues carry a structured reason kind. */
   issueStates?: Array<{
     issue: number;
