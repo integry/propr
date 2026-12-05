@@ -19,6 +19,7 @@ import type { IssueCommentEvent, PullRequestReviewCommentEvent, Label } from '@o
 import { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels, modelLabelPrefix } from './commentEventHelpers.js';
 import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
+import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
@@ -288,6 +289,14 @@ async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<Com
 
     if ('warning' in commandMeta && commandMeta.warning) {
         correlatedLogger.warn({ pullRequestNumber: prNumber, commentId: comment.id, commentAuthor }, commandMeta.warning);
+    }
+
+    // A scope decision is recorded by its acknowledgement alone: no job, no fence.
+    if (commandMeta.mode === 'scope') {
+        return handleScopeCommand(
+            { owner, repo, prNumber, comment, commentAuthor, text: commandMeta.text, edited: (payload as { action?: string }).action === 'edited' },
+            { redisClient, correlatedLogger },
+        );
     }
 
     if (commandMeta.mode === 'ultrafix') {
@@ -917,7 +926,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
-    // Parse slash commands (/review, /fix, /merge, /switch, /use) before generic follow-up logic
+    // Parse slash commands (/review, /fix, /merge, /switch, /use, /ultrafix, /scope) before generic follow-up logic
     if (parsedCommand) {
         return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
     }

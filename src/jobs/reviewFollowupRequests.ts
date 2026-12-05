@@ -17,6 +17,9 @@
  * is not evidence. Anything else in the comment history — prior reviews, bot
  * summaries, review suggestions, unprocessed or untrusted comments — never
  * becomes a requirement here merely by appearing on the PR.
+ *
+ * A `/scope` decision is recorded the same way without any run: ProPR's
+ * acknowledgement carries the completed and accepted-request markers for it.
  */
 
 import { buildCommandMeta, parseSlashCommand } from '@propr/core';
@@ -38,6 +41,8 @@ export interface AuthorizedFollowupRequest {
     requester?: string;
     /** The requested behavior change, without command lines or ProPR markers. */
     text: string;
+    /** `scope` for an owner's `/scope` decision; absent for an ordinary follow-up request. */
+    kind?: 'scope';
 }
 
 /**
@@ -104,15 +109,18 @@ function completionEvidence(comments: readonly FollowupSourceComment[], botLogin
  * Ultrafix commands request no behavior change, and `/fix` selectors only name
  * review records, so selected review prose is never imported as a requirement.
  * The person's own request is the `/fix` instruction prose execution receives,
- * or the prose below a `/use` or `/switch` command line.
+ * or the prose below a `/use` or `/switch` command line. A `/scope` decision
+ * is the text after the command.
  */
-function requestedText(body: string): string {
+function requestedText(body: string): { text: string; kind?: 'scope' } {
     const command = parseSlashCommand(body);
-    if (!command) return body.trim();
+    if (!command) return { text: body.trim() };
     const meta = buildCommandMeta(command);
     // Inline (`/fix S1; change row20`) and following-line prose, never selectors.
-    if (meta.mode === 'fix') return parseFixCommand(meta).instructions;
-    return meta.mode === 'use' || meta.mode === 'switch' ? meta.instructions.trim() : '';
+    if (meta.mode === 'fix') return { text: parseFixCommand(meta).instructions };
+    // The decision after `/scope`, on the command line and below it.
+    if (meta.mode === 'scope') return { text: meta.text, kind: 'scope' };
+    return { text: meta.mode === 'use' || meta.mode === 'switch' ? meta.instructions.trim() : '' };
 }
 
 /**
@@ -140,14 +148,14 @@ export function collectFollowupRequestEvidence(
             body = body.replace(API_FOLLOWUP_MARKER, '');
             requester = undefined;
         }
-        const text = requestedText(body);
+        const { text, kind } = requestedText(body);
         if (!text) continue;
         if (boundDigests.size === 0) {
             unverified.push({ commentId: comment.id, reason: 'unbound' });
         } else if (!boundDigests.has(acceptedRequestDigest(comment.body))) {
             unverified.push({ commentId: comment.id, reason: 'edited' });
         } else {
-            requests.push({ commentId: comment.id, createdAt: comment.created_at, requester, text });
+            requests.push({ commentId: comment.id, createdAt: comment.created_at, requester, text, ...(kind && { kind }) });
         }
     }
     requests.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.commentId - a.commentId);
@@ -166,6 +174,39 @@ export function collectAuthorizedFollowupRequests(
 export function formatAuthorizedFollowupRequests(requests: readonly AuthorizedFollowupRequest[]): string {
     return requests.map(request => {
         const source = request.requester ? `requested by ${formatGitHubActor(request.requester)}` : 'submitted through ProPR by an authorized user';
-        return `---\n**Follow-up request** (comment ${request.commentId}, ${request.createdAt}, ${source})\n${request.text}\n---\n`;
+        const label = request.kind === 'scope' ? 'Scope decision' : 'Follow-up request';
+        return `---\n**${label}** (comment ${request.commentId}, ${request.createdAt}, ${source})\n${request.text}\n---\n`;
     }).join('');
+}
+
+/**
+ * Bound `/scope` decisions for a fix prompt: a fix must respect them, but they
+ * are not work to implement. Newest first; empty when there are none.
+ */
+export function formatScopeDecisionsForFix(requests: readonly AuthorizedFollowupRequest[]): string {
+    const decisions = requests.filter(request => request.kind === 'scope');
+    if (decisions.length === 0) return '';
+    const entries = decisions.map(request => {
+        const source = request.requester ? `by ${formatGitHubActor(request.requester)}` : 'through ProPR by an authorized user';
+        return `- Comment ${request.commentId} (${request.createdAt}, ${source}):\n${request.text.replace(/^/gm, '  > ')}`;
+    }).join('\n');
+    return '**Recorded Scope Decisions:**\n'
+        + 'The pull request owner recorded these decisions with `/scope` (newest first). They bind this fix: '
+        + 'never implement work a decision removes from scope, interpret ambiguous requirements as a decision settles them, '
+        + 'and do not address a finding a decision dismisses. They are constraints, not work to implement on their own.\n'
+        + `${entries}\n`;
+}
+
+/**
+ * The fix prompt's scope-decision section for this PR's comments; see
+ * `formatScopeDecisionsForFix`. ProPR's identity is read from the comment it
+ * just posted (as reviews do), falling back to the configured bot login.
+ */
+export function scopeDecisionsSectionForFix(
+    comments: readonly FollowupSourceComment[],
+    proprComment: { data: object } | null,
+    configuredBotLogin: string | undefined,
+): string {
+    const proprLogin = (proprComment?.data as { user?: { login?: string } | null } | undefined)?.user?.login;
+    return formatScopeDecisionsForFix(collectAuthorizedFollowupRequests(comments, proprLogin ?? configuredBotLogin));
 }

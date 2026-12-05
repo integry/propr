@@ -27,6 +27,7 @@ To **take over an existing PR** for ongoing work (so that natural follow-up comm
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
 | `/ultrafix` | You want an automated review-fix loop | Yes | [`/ultrafix`](#ultrafix) |
+| `/scope <decision>` | You want reviews and fixes to respect a scope decision | No — it starts no run | [`/scope`](#scope) |
 
 ## Syntax Rules
 
@@ -87,7 +88,7 @@ Focus on security and error handling.
 
 Reviews are read-only — the agent is instructed to leave files untouched.
 
-A review judges the PR against its *effective objective*: the original objective (the linked issue, or the PR description) as amended by follow-up requests ProPR accepted and completed on the PR — GitHub follow-up comments, `/fix` instructions (after the selectors on the command line, or on the lines below), prose written below a `/use` or `/switch` command, and follow-ups sent from the Web UI or Desktop. A request counts only while its comment still reads exactly as it did when ProPR accepted it: editing a comment after it was completed removes it from the effective objective, and requests completed before ProPR recorded that binding are not included. A completed request that explicitly changes an original requirement supersedes it, so the review does not ask to undo it; every original requirement the request leaves untouched is still enforced. Earlier reviews and their suggestions, bot summaries, `/fix` selections and comments ProPR did not act on are shown as context only and never become requirements.
+A review judges the PR against its *effective objective*: the original objective (the linked issue, or the PR description) as amended by follow-up requests ProPR accepted and completed on the PR — GitHub follow-up comments, `/fix` instructions (after the selectors on the command line, or on the lines below), prose written below a `/use` or `/switch` command, follow-ups sent from the Web UI or Desktop, and decisions recorded with [`/scope`](#scope). A request counts only while its comment still reads exactly as it did when ProPR accepted it: editing a comment after it was completed removes it from the effective objective, and requests completed before ProPR recorded that binding are not included. A completed request that explicitly changes an original requirement supersedes it, so the review does not ask to undo it; every original requirement the request leaves untouched is still enforced. Earlier reviews and their suggestions, bot summaries, `/fix` selections and comments ProPR did not act on are shown as context only and never become requirements.
 
 When the linked issue has an **Acceptance criteria** list, the review prompt lists each criterion with the id the implementation run reported against (`AC1`, `AC2`, ...; see [Acceptance criteria](./pr-templates.md#acceptance-criteria)). The reviewer verifies every criterion against the diff, and each unmet criterion is a merge blocker with category `requirement` whose title names its id.
 
@@ -281,6 +282,33 @@ Two separate time windows govern which comments `/fix` touches:
 
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.
 - **30-day processed-state retention**: once a review comment is applied, its processed state is kept for 30 days, so each suggestion is applied at most once and a later `/fix` skips it.
+
+### `/scope`
+
+Use `/scope` to record a decision about the pull request's scope that reviews must accept, without starting a run:
+
+```text
+/scope The retry cap moves to a separate PR.
+```
+
+Typical uses:
+
+- **Narrowing the pull request:** `/scope The retry cap moves to a separate PR.`
+- **Settling an ambiguous criterion:** `/scope Criterion 3 means every issue in the epic's execution.`
+- **Dismissing a finding:** `/scope F17 is not required: renames after a direct commit are out of scope.`
+
+The decision is the text after `/scope` on the command line plus any lines below it. A plain comment that says the same thing without the command is treated as an ordinary follow-up request, as before.
+
+`/scope` starts no agent run and queues nothing. ProPR replies with a short acknowledgement that quotes the decision. The reply binds the decision to the comment as it reads at that moment, the same binding a completed follow-up request gets (see [`/review`](#review)). From then on:
+
+- Every review, manual or an [`/ultrafix`](#ultrafix) cycle, lists the decision under the authorized follow-up requests, marked as a scope decision, with the same precedence rules: newest first, and a decision that explicitly changes an original requirement supersedes it.
+- Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do.
+
+Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: reviews stop seeing it, and ProPR replies once to say so. The edited comment is not recorded again; post a new `/scope` comment to record the changed decision. A `/scope` comment that was never recorded, such as one refused for having no text, is recorded when you edit it to add the decision.
+
+`/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
+
+The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
 
 ## Model Routing
 

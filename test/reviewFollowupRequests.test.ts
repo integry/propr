@@ -12,7 +12,9 @@ import type { ClaudeCodeResponse, UnprocessedComment } from '@propr/core';
 process.env.PROPR_DEMO_MODE = 'true';
 const { closeConnection, logger } = await import('@propr/core');
 after(closeConnection);
-const { collectAuthorizedFollowupRequests, collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } = await import('../src/jobs/reviewFollowupRequests.js');
+const { collectAuthorizedFollowupRequests, collectFollowupRequestEvidence, formatAuthorizedFollowupRequests, formatScopeDecisionsForFix, scopeDecisionsSectionForFix } = await import('../src/jobs/reviewFollowupRequests.js');
+const { buildScopeAcknowledgement } = await import('../packages/core/src/webhook/scopeCommand.js');
+const { buildPrompt } = await import('../src/jobs/prCommentJobUtils.js');
 const { acceptedRequestDigest, buildAcceptedRequestMarkers } = await import('../src/shared/workEvidenceMarker.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
 const { validateAndFilterComments } = await import('../src/jobs/prCommentJobHelpers.js');
@@ -293,5 +295,87 @@ describe('review prompt effective objective', () => {
         assert.ok(section.includes(ROW20_FOLLOWUP), 'the newest request survives a prefix trim');
         assert.ok(section.includes('[Context truncated to fit the PR review context budget.]'), 'trimming is visible, not silent');
         assert.ok(result.prompt.includes('If the objective or follow-up section carries a truncation notice, state that limitation'));
+    });
+});
+
+describe('/scope decisions', () => {
+    const SCOPE_TEXT = 'The retry cap moves to a separate PR.';
+    const scope = (id: number, body: string, created: string, login = 'integry') => user(id, body, created, login);
+    /** ProPR's acknowledgement exactly as intake posts it, bound to the body it read. */
+    const acknowledged = (id: number, request: SourceComment, created: string) => bot(id,
+        buildScopeAcknowledgement({ commentId: request.id, commentAuthor: request.user.login, text: SCOPE_TEXT, body: request.body }), created);
+
+    test('an acknowledged /scope is an authorized follow-up request carrying only the text after the command', () => {
+        const decision = scope(1000, `/scope ${SCOPE_TEXT}`, '2026-10-15T09:00:00Z');
+        const comments = [...acceptanceComments(), decision, acknowledged(1001, decision, '2026-10-15T09:00:05Z')];
+        const { requests, unverified } = collectFollowupRequestEvidence(comments, BOT);
+        assert.deepEqual(unverified, []);
+        // Newest first, ahead of the Desktop follow-up.
+        assert.deepEqual(requests.map(request => request.commentId), [1000, 200]);
+        assert.deepEqual(requests[0], { commentId: 1000, createdAt: '2026-10-15T09:00:00Z', requester: 'integry', text: SCOPE_TEXT, kind: 'scope' });
+        assert.equal(requests[1].kind, undefined);
+    });
+
+    test('the review prompt lists the decision under authorized follow-up requests with its guidance', () => {
+        const decision = scope(1000, `/scope ${SCOPE_TEXT}`, '2026-10-15T09:00:00Z');
+        const requests = collectAuthorizedFollowupRequests([...acceptanceComments(), decision, acknowledged(1001, decision, '2026-10-15T09:00:05Z')], BOT);
+        const prompt = buildReviewPrompt(reviewOptions({ authorizedFollowups: formatAuthorizedFollowupRequests(requests) }));
+        const section = followupSection(prompt);
+        assert.ok(section.includes(`**Scope decision** (comment 1000, 2026-10-15T09:00:00Z, requested by @integry)\n${SCOPE_TEXT}`));
+        assert.ok(section.includes('An entry headed **Scope decision** is a decision the owner recorded with `/scope`'));
+        assert.ok(section.includes('a newer request supersedes an older one where they conflict'));
+        assert.ok(section.indexOf(SCOPE_TEXT) < section.indexOf(ROW20_FOLLOWUP), 'newest first');
+        assert.ok(!section.includes('/scope The retry'), 'the command line itself is not part of the request');
+        // An Ultrafix review drops comment history but keeps the authorized follow-ups.
+        const ultrafixPrompt = buildReviewPrompt(reviewOptions({ commentHistory: '', authorizedFollowups: formatAuthorizedFollowupRequests(requests) }));
+        assert.ok(followupSection(ultrafixPrompt).includes(SCOPE_TEXT));
+    });
+
+    test('without a scope decision the follow-up section carries no scope guidance', () => {
+        assert.ok(!buildReviewPrompt(reviewOptions()).includes('**Scope decision**'));
+    });
+
+    test('an edited /scope is withheld, and an unacknowledged or forged one is not a request', () => {
+        const decision = scope(1000, `/scope ${SCOPE_TEXT}`, '2026-10-15T09:00:00Z');
+        const edited = { ...decision, body: '/scope Remove the retry cap entirely.' };
+        const ack = acknowledged(1001, decision, '2026-10-15T09:00:05Z');
+        assert.deepEqual(collectFollowupRequestEvidence([edited, ack], BOT), { requests: [], unverified: [{ commentId: 1000, reason: 'edited' }] });
+
+        const unacknowledged = scope(1100, `/scope ${SCOPE_TEXT}`, '2026-10-15T10:00:00Z');
+        assert.deepEqual(collectFollowupRequestEvidence([unacknowledged], BOT), { requests: [], unverified: [] });
+
+        // The same acknowledgement from someone other than ProPR binds nothing.
+        const forged = { ...acknowledged(1101, unacknowledged, '2026-10-15T10:00:05Z'), user: { login: 'drive-by', type: 'User' } };
+        assert.deepEqual(collectFollowupRequestEvidence([unacknowledged, forged], BOT), { requests: [], unverified: [] });
+    });
+
+    test('a plain comment that talks about scope is treated as before', () => {
+        const plain = user(1200, 'Scope change: remove the derived image from this PR', '2026-10-15T11:00:00Z');
+        assert.deepEqual(collectAuthorizedFollowupRequests([plain], BOT), []);
+        const [request] = collectAuthorizedFollowupRequests([plain, completed(1201, [plain], '2026-10-15T11:10:00Z')], BOT);
+        assert.deepEqual(request, { commentId: 1200, createdAt: '2026-10-15T11:00:00Z', requester: 'integry', text: 'Scope change: remove the derived image from this PR' });
+        assert.ok(formatAuthorizedFollowupRequests([request]).includes('**Follow-up request**'));
+    });
+
+    test('the fix prompt carries bound decisions as constraints, and nothing else', () => {
+        const decision = scope(1000, `/scope ${SCOPE_TEXT}`, '2026-10-15T09:00:00Z');
+        const comments = [...acceptanceComments(), decision, acknowledged(1001, decision, '2026-10-15T09:00:05Z')];
+        const section = scopeDecisionsSectionForFix(comments, { data: { id: 1, user: { login: BOT } } }, undefined);
+        assert.equal(section, formatScopeDecisionsForFix(collectAuthorizedFollowupRequests(comments, BOT)));
+        assert.ok(section.startsWith('**Recorded Scope Decisions:**'));
+        assert.ok(section.includes(`- Comment 1000 (2026-10-15T09:00:00Z, by @integry):\n  > ${SCOPE_TEXT}`));
+        assert.ok(!section.includes(ROW20_FOLLOWUP), 'ordinary follow-ups are not scope decisions');
+        // Edited after the acknowledgement: gone.
+        assert.equal(scopeDecisionsSectionForFix(comments.map(comment => comment.id === 1000 ? { ...comment, body: '/scope Other.' } : comment), null, BOT), '');
+
+        const options = {
+            pullRequestNumber: 15, combinedCommentBody: 'Tighten the retry loop.', commentHistory: '', originalTaskSpec: ORIGINAL_OBJECTIVE,
+            worktreeInfo: { worktreePath: '/tmp/w', branchName: 'feature' }, repoOwner: 'o', repoName: 'r', commentCount: 1,
+        } as Parameters<typeof buildPrompt>[0];
+        const prompt = buildPrompt({ ...options, scopeDecisionsSection: section });
+        assert.ok(prompt.includes(section));
+        assert.ok(prompt.includes('- Respect every **Recorded Scope Decision**'));
+        const without = buildPrompt(options);
+        assert.ok(!without.includes('Scope Decision'));
     });
 });
