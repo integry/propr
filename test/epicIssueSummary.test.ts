@@ -10,6 +10,20 @@ const {
     EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, EPIC_ISSUE_SUMMARY_MAX_CHARS, EPIC_ISSUE_SUMMARY_MIN_CHARS, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER,
 } = await import('../src/jobs/epicIssueSummary.js');
 
+function escape(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A whole summary made of repeated whole `sentence`s, then possibly the
+ * excerpt that takes it to the floor (the start of the next sentence ended by
+ * `…`, or for a shortfall of a character or two the mark alone), then `after`
+ * the opening.
+ */
+function openingToFloor(sentence: string, after: string): RegExp {
+    return new RegExp(`^(?:${escape(sentence)} )*${escape(sentence)}(?: ?[^\\n.]*…)?\\n\\n${escape(after)}$`);
+}
+
 function issueBody(filler: number): string {
     return [
         '## Problem',
@@ -76,6 +90,24 @@ describe('cutAtBoundary', () => {
         assert.equal(cutAtBoundary('- The provider must\nlazily continue here\n- Next', 30), '');
     });
 
+    test('a list item with a nested child does not end at its own first line', () => {
+        const condition = `the target has a verified domain and an approved release ${'and nothing else blocks it '.repeat(25)}`.trim();
+        // The parent text alone is no whole item while its nested condition follows, with a blank line between or not.
+        assert.equal(cutAtBoundary(`- Enable deployment only if\n  - ${condition}\n- Second item.`, 100), '');
+        assert.equal(cutAtBoundary(`- Enable deployment only if\n\n  - ${condition}\n\n- Second item.`, 100), '');
+        // A heading indented into the item belongs to it too.
+        assert.equal(cutAtBoundary('- Document usage:\n  ## Examples\n  - Include a working example\n- Next', 20), '');
+        // A nested child item that ends where a sibling child starts is a whole list item.
+        assert.equal(cutAtBoundary('- Parent:\n  - Child one\n  - Child two goes on and on', 25), '- Parent:\n  - Child one');
+    });
+
+    test('an HTML comment block is cut whole or not at all', () => {
+        const text = 'Intro.\n<!--\n## Acceptance criteria\n- Obsolete.\n-->\nAfter.';
+        // Neither the commented heading, its item nor its sentence end is a place to cut.
+        assert.equal(cutAtBoundary(text, 49), 'Intro.');
+        assert.equal(cutAtBoundary(text, 50), 'Intro.\n<!--\n## Acceptance criteria\n- Obsolete.\n-->');
+    });
+
     test('the period of an ordered-list marker is not a sentence end', () => {
         assert.equal(cutAtBoundary(`1. ${'word '.repeat(50)}`, 100), '');
         assert.equal(cutAtBoundary('  12. item text goes on and on', 20), '');
@@ -114,11 +146,12 @@ describe('summarizeEpicIssueBody', () => {
         const summary = summarizeEpicIssueBody(body, 700);
         assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= 700, `${summary.length}`);
         assert.match(summary, /\n- Criterion number \d+ must be satisfied by the change\.\n\n\[Summary shortened/);
-        // At the floor the criteria end at the last whole item; the next one is not started.
+        // At the floor the criteria keep their last whole item; with nothing else left out, the next one is the
+        // excerpt that takes the summary to the floor, visibly unfinished.
         const atFloor = summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.ok(atFloor.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${atFloor.length}`);
-        assert.ok(atFloor.endsWith(`\n- Criterion number 0 must be satisfied by the change.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), atFloor);
-        assert.ok(!atFloor.includes('…') && !atFloor.includes('Criterion number 1'));
+        assert.equal(atFloor.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.match(atFloor, /\n- Criterion number 0 must be satisfied by the change\.\n- Criterion number 1 [^\n.]*…\n\n\[Summary shortened/);
+        assert.ok(!atFloor.includes('Criterion number 2'));
     });
 
     test('fitting criteria keep their room when the opening is long', () => {
@@ -127,11 +160,12 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= 700, `${summary.length}`);
         assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
         assert.ok(summary.endsWith(`Opening sentence.\n\nAcceptance criteria:\n- Preserve compatibility.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-        // At the floor the opening keeps whole sentences only; no partial sentence is added to fill it.
+        // At the floor the opening's whole sentences are followed by the start of the next one, up to the floor
+        // exactly; the criteria stay whole after it, so the summary still ends at a list item.
         const atFloor = summarizeEpicIssueBody(body, 600);
-        assert.ok(atFloor.length <= 600 && atFloor.length > 600 - 'Opening sentence. '.length, `${atFloor.length}`);
-        assert.ok(atFloor.endsWith(`Opening sentence.\n\nAcceptance criteria:\n- Preserve compatibility.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-        assert.ok(!atFloor.includes('…'));
+        assert.equal(atFloor.length, 600);
+        assert.match(atFloor, openingToFloor('Opening sentence.', `Acceptance criteria:\n- Preserve compatibility.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+        assert.ok(!atFloor.includes('[…]'));
     });
 
     test('criteria beyond the extractor\'s reporting limits are kept when they fit', () => {
@@ -150,20 +184,27 @@ describe('summarizeEpicIssueBody', () => {
     test('an opening list item whose lines do not all fit is left out, not cut', () => {
         const body = `- The provider must\n  ${'get a plugin when it has a public API and users ask for it '.repeat(12).trim()}.\n\nThe rest follows. ${'More detail here. '.repeat(40)}`;
         const summary = summarizeEpicIssueBody(body, 600);
-        assert.ok(summary.length <= 600);
+        assert.equal(summary.length, 600);
         assert.ok(!summary.includes('The provider must'), summary);
         assert.ok(summary.startsWith('The rest follows.'));
-        assert.match(summary, /\.\n\n\[Summary shortened/);
+        // The floor is reached by continuing the kept text, not by starting the unfinished item.
+        assert.match(summary, /More detail here\. [^\n.]*…\n\n\[Summary shortened/);
     });
 
     test('a prose acceptance section keeps its room when the opening is long', () => {
         const body = `${'Opening sentence. '.repeat(100).trim()}\n\n## Acceptance criteria\n\nExisting URLs remain valid.\n\n## Notes\n\nNothing else.`;
         for (const allowance of [600, 700]) {
             const summary = summarizeEpicIssueBody(body, allowance);
-            assert.ok(summary.length > allowance - 'Opening sentence. '.length && summary.length <= allowance, `${summary.length}`);
+            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length > allowance - 'Opening sentence. '.length, `${summary.length}`);
+            assert.ok(summary.length <= allowance, `${summary.length}`);
             assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
             assert.ok(summary.endsWith(`\n\nAcceptance criteria:\nExisting URLs remain valid.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
-            assert.ok(!summary.includes('## Acceptance criteria') && !summary.includes('…'));
+            assert.ok(!summary.includes('## Acceptance criteria'));
+            // Only at the floor do whole sentences fall short, so only there is the next one excerpted.
+            assert.equal(summary.includes('…'), allowance === EPIC_ISSUE_SUMMARY_MIN_CHARS, summary);
+            if (allowance === EPIC_ISSUE_SUMMARY_MIN_CHARS) {
+                assert.match(summary, openingToFloor('Opening sentence.', `Acceptance criteria:\nExisting URLs remain valid.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+            }
         }
         // A prose section is carried once, after the rest of the body.
         const short = `Goal sentence.\n\n## Acceptance criteria\n\nExisting URLs remain valid.\n\n## Notes\n\n${'Note sentence. '.repeat(100)}`;
@@ -177,9 +218,8 @@ describe('summarizeEpicIssueBody', () => {
             const body = `${'Opening sentence. '.repeat(100)}\n\nAcceptance criteria\n${underline}\n\nExisting URLs remain valid.`;
             for (const allowance of [600, 700]) {
                 const summary = summarizeEpicIssueBody(body, allowance);
-                assert.ok(summary.length <= allowance, `${summary.length}`);
-                assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
-                assert.ok(summary.endsWith(`Opening sentence.\n\nAcceptance criteria:\nExisting URLs remain valid.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
+                assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+                assert.match(summary, openingToFloor('Opening sentence.', `Acceptance criteria:\nExisting URLs remain valid.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
                 assert.ok(!summary.includes(`Acceptance criteria\n${underline}`));
             }
         }
@@ -193,50 +233,65 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(summarizeEpicIssueBody(titled, 700).startsWith('Problem\n=======\n\nThe goal is stated here.'));
     });
 
-    test('a summary with whole sentences below the floor is not continued mid-sentence', () => {
+    test('whole sentences short of the floor are taken to it by an excerpt of the next one, marked unfinished', () => {
         const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join(' ');
         const summary = summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.ok(!summary.includes('…'), summary);
-        const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
-        assert.ok(body.startsWith(kept) && kept.endsWith('correctly.'), kept);
-        // The next whole sentence would not have fit.
-        const next = body.slice(kept.length).trimStart().split('. ')[0];
-        assert.ok(summary.length + next.length + 2 > EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.ok(summary.endsWith(`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
+        const kept = summary.slice(0, -`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`.length);
+        assert.ok(body.startsWith(kept), kept);
+        // Every sentence before the excerpt is whole; the excerpt is the start of the next one, not all of it.
+        const whole = kept.slice(0, kept.lastIndexOf('correctly.') + 'correctly.'.length);
+        const next = body.slice(whole.length + 1).split('. ')[0];
+        assert.ok(kept.length > whole.length && `${next}.`.startsWith(kept.slice(whole.length + 1)) && kept.length < whole.length + 1 + next.length + 1);
+        assert.ok(!summary.includes('[…]'));
     });
 
-    test('an incomplete opening ordered-list item is not emitted', () => {
-        const summary = summarizeEpicIssueBody(`1. ${'word '.repeat(500)}`, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        // No part of the unfinished item is kept: not its marker, not a prefix of its words.
-        assert.equal(summary, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
-        assert.ok(!summary.includes('word') && !summary.includes('…'));
+    test('an unfinished ordered-list item is kept only as the marked excerpt that reaches the floor', () => {
+        const item = `1. ${'word '.repeat(500)}`;
+        const summary = summarizeEpicIssueBody(item, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.match(summary, /^1\. word word [^\n]*…\n\n\[Summary shortened/);
+        // Below the floor it is left out whole: not its marker, not a prefix of its words.
+        assert.equal(summarizeEpicIssueBody(item, 500), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
         const items = `1. First item is complete.\n2. ${'Second item goes on and on '.repeat(40)}`;
-        // The first item is whole; the second, with no boundary in reach, is not started.
+        // The first item is whole; the second is excerpted to the floor, ending at a word with room to spare.
         const listed = summarizeEpicIssueBody(items, 1_000);
-        assert.equal(listed, `1. First item is complete.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
+        assert.ok(listed.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && listed.length < EPIC_ISSUE_SUMMARY_MIN_CHARS + 'Second '.length, `${listed.length}`);
+        assert.match(listed, /^1\. First item is complete\.\n2\. Second item goes on and on (?:\w+ )*\w+…\n\n\[Summary shortened/);
     });
 
-    test('with no complete sentence or list item in reach, nothing is cut mid-sentence', () => {
-        for (const allowance of [400, 600, 1_000]) {
-            assert.equal(summarizeEpicIssueBody('word '.repeat(500), allowance), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
-        }
-        // A goal sentence is kept whole; the unfinished text after it is not continued to reach the floor.
-        assert.equal(summarizeEpicIssueBody(`Goal. ${'word '.repeat(500)}`, 600), `Goal.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
-        assert.equal(summarizeEpicIssueBody('word '.repeat(500), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length - 1), '');
+    test('with no complete sentence or list item in reach, the floor is an excerpt marked unfinished', () => {
+        const body = 'word '.repeat(500);
+        // Below the floor (a plan past 50 issues) nothing is cut inside a sentence.
+        assert.equal(summarizeEpicIssueBody(body, 400), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
+        const atFloor = summarizeEpicIssueBody(body, 600);
+        assert.equal(atFloor.length, 600);
+        assert.ok(body.startsWith(atFloor.slice(0, -`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`.length)));
+        assert.ok(atFloor.endsWith(`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+        // With room past the floor, the excerpt ends at the end of a word.
+        const roomy = summarizeEpicIssueBody(body, 1_000);
+        assert.ok(roomy.length >= 600 && roomy.length < 600 + 'word '.length, `${roomy.length}`);
+        assert.ok(roomy.endsWith(`word…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), roomy);
+        // A goal sentence is kept whole and the unfinished text after it is excerpted to the floor.
+        const goal = summarizeEpicIssueBody(`Goal. ${body}`, 600);
+        assert.equal(goal.length, 600);
+        assert.match(goal, /^Goal\. word word [^\n]*…\n\n\[Summary shortened/);
+        assert.equal(summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length - 1), '');
     });
 
-    test('below the floor, later whole sentences that fit are added with the gap marked', () => {
+    test('below the floor, later whole sentences that fit are added with the gap marked, then an excerpt reaches the floor', () => {
         const long = `${'long '.repeat(140)}ends.`;
         const body = `Goal. ${long} ${'Short one. '.repeat(60)}`;
         const summary = summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
-        // Filled up to less than one more whole sentence short of the floor.
-        assert.ok(summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Short one. '.length, `${summary.length}`);
-        assert.ok(summary.startsWith('Goal.\n[…]\nShort one. Short one.'), summary);
-        assert.ok(!summary.includes('long'), 'the sentence that does not fit is left out whole');
+        assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        // The sentence that does not fit is left out whole but for the excerpt of its start taking the summary to the
+        // floor, where it was left out; the whole short sentences after it are kept.
+        assert.match(summary, /^Goal\.(?: (?:long )*(?:l|lo|lon|long)?…)?\n\[…\]\nShort one\. Short one\./);
+        assert.ok(!summary.includes('ends.'), 'the sentence that does not fit is never kept whole');
         assert.ok(summary.endsWith(`Short one.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
         // Above the floor, the cut at the first boundary out of reach is kept as it is.
-        assert.equal(summarizeEpicIssueBody(`${'Opening sentence. '.repeat(40)}${long} ${'Short one. '.repeat(100)}`, 1_000).includes('[…]'), false);
+        assert.equal(summarizeEpicIssueBody(`${'Opening sentence. '.repeat(40)}${long} ${'Short one. '.repeat(100)}`, 1_000).includes('…'), false);
     });
 
     test('a mixed acceptance section keeps its prose requirements beside its list items', () => {
@@ -269,9 +324,8 @@ describe('summarizeEpicIssueBody', () => {
         for (const [section, criteria] of cases) {
             for (const allowance of [600, 700]) {
                 const summary = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n${section}`, allowance);
-                assert.ok(summary.length <= allowance, `${summary.length}`);
-                assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
-                assert.ok(summary.endsWith(`Opening sentence.\n\nAcceptance criteria:\n${criteria}\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
+                assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+                assert.match(summary, openingToFloor('Opening sentence.', `Acceptance criteria:\n${criteria}\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
             }
         }
     });
@@ -284,9 +338,8 @@ describe('summarizeEpicIssueBody', () => {
         for (const section of [atx, setext]) {
             for (const allowance of [600, 700]) {
                 const summary = summarizeEpicIssueBody(`${opening}\n\n${section.join('\n')}`, allowance);
-                assert.ok(summary.length <= allowance, `${summary.length}`);
-                assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
-                assert.ok(summary.endsWith(`Opening sentence.\n\n${criteria}`), summary);
+                assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+                assert.match(summary, openingToFloor('Opening sentence.', criteria));
             }
         }
         // A heading outside the list still ends the section: after a paragraph ends the list (nothing continues a
@@ -297,6 +350,64 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(!ended.split('Acceptance criteria:')[1].includes('Not this'), ended);
         const nested = summarizeEpicIssueBody(`${opening}\n\n- Notes:\n  ## Acceptance criteria\n  - First\n  ## Out of scope\n  - Not this\n`, 600);
         assert.ok(nested.endsWith(`Acceptance criteria:\n- First\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), nested);
+    });
+
+    test('a commented-out acceptance section before the real one neither replaces nor hides its criteria', () => {
+        const opening = 'Opening sentence. '.repeat(100);
+        // The reviewer's case: the commented heading is not the section, so the real one keeps its room.
+        const body = `${opening}\n\n<!--\n## Acceptance criteria\n- Obsolete.\n-->\n\n## Acceptance criteria\n\n- Keep URLs working.`;
+        for (const allowance of [600, 700]) {
+            const summary = summarizeEpicIssueBody(body, allowance);
+            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+            assert.match(summary, openingToFloor('Opening sentence.', `Acceptance criteria:\n- Keep URLs working.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+            assert.ok(!summary.includes('Obsolete'), summary);
+        }
+        // Inside the real section, a commented-out heading does not end it and commented items are no criteria.
+        const inside = `${opening}\n\n## Acceptance criteria\n- Keep URLs working.\n<!--\n## Old criteria\n- Obsolete.\n-->\n- Old links redirect.\n<!-- - Also obsolete. -->`;
+        for (const allowance of [600, 700]) {
+            const summary = summarizeEpicIssueBody(inside, allowance);
+            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+            assert.match(summary, openingToFloor('Opening sentence.', `Acceptance criteria:\n- Keep URLs working.\n- Old links redirect.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+            assert.ok(!summary.includes('Obsolete') && !summary.includes('Old criteria'), summary);
+        }
+        // Left in the rest of the body, the commented section is kept whole or not at all: never an unclosed `<!--`
+        // that would read as hiding the real criteria after it.
+        const rest = `Goal sentence here.\n\n${'Detail sentence. '.repeat(40)}\n\n<!--\n## Acceptance criteria\n- Obsolete.\n-->\n\n## Acceptance criteria\n\n- Keep URLs working.\n\n## Notes\n\n${'Note. '.repeat(80)}`;
+        for (let allowance = 600; allowance < rest.trim().length; allowance += 7) {
+            const summary = summarizeEpicIssueBody(rest, allowance);
+            assert.ok(summary.endsWith(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
+            assert.equal(summary.split('<!--').length, summary.split('-->').length, `${allowance}: ${summary}`);
+            assert.ok(summary.includes('Acceptance criteria:\n- Keep URLs working.'), `${allowance}: ${summary}`);
+        }
+        // A comment opening the body with a blank line in it, as issue templates write them, is one block too: the
+        // opening never takes its first half, leaving a `<!--` open before the criteria.
+        const template = `<!--\nDescribe the problem.\n\n${'Template guidance sentence. '.repeat(30)}\n-->\n\n## Problem\n\n${'The goal is stated here. '.repeat(60)}\n\n## Acceptance criteria\n\n- Keep URLs working.`;
+        for (const allowance of [600, 900]) {
+            const summary = summarizeEpicIssueBody(template, allowance);
+            assert.equal(summary.split('<!--').length, summary.split('-->').length, `${allowance}: ${summary}`);
+            assert.ok(summary.endsWith(`Acceptance criteria:\n- Keep URLs working.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), `${allowance}: ${summary}`);
+        }
+    });
+
+    test('a parent list item is never kept without its nested condition, whether cut or filled', () => {
+        const condition = `the target has a verified domain and an approved release ${'and nothing else blocks it '.repeat(25)}`.trim();
+        const nested = `- Enable deployment only if\n  - ${condition}.\n- Second item.`;
+        const more = `More text. ${'Detail sentence. '.repeat(50)}`;
+        const bodies = [
+            // The reviewer's case: the list opens the body, so its cut uses the boundaries.
+            `${nested}\n\n${more}`,
+            // A blank line before the condition keeps it in the item, so the opening is not split there.
+            `- Enable deployment only if\n\n  - ${condition}.\n\n- Second item.\n\n${more}`,
+            // After the opening, the list is reached by the fill, which uses the same boundaries.
+            `Goal. ${'x '.repeat(10)}\n\n${nested}\n\n${more}`,
+        ];
+        for (const body of bodies) {
+            for (const allowance of [600, 700]) {
+                const summary = summarizeEpicIssueBody(body, allowance);
+                assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length <= allowance, `${summary.length}`);
+                assert.doesNotMatch(summary, /- Enable deployment only if(?!\n\n? {2}- the target|…)/, summary);
+            }
+        }
     });
 
     test('a summary cut at boundaries above the floor is not filled', () => {
@@ -323,13 +434,17 @@ describe('summarizeEpicIssueBodies', () => {
         }
     });
 
-    test('50 long bodies with no boundary in reach stay within the total and are never cut mid-sentence', () => {
+    test('50 long bodies with no boundary in reach stay within the total and each summary has the floor', () => {
         for (const body of ['word '.repeat(500), `1. ${'word '.repeat(500)}`, '😀'.repeat(2000), `a${'😀'.repeat(2000)}`]) {
             const summaries = summarizeEpicIssueBodies(new Array(50).fill(body));
             const total = summaries.reduce((sum, summary) => sum + summary.length, 0);
             assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
             for (const summary of summaries) {
-                assert.equal(summary, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
+                // The reviewer's case: not the marker alone, but the floor exactly, its excerpt marked unfinished.
+                assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+                const excerpt = summary.slice(0, -`\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`.length);
+                assert.ok(summary.endsWith(`\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`) && excerpt.endsWith('…'));
+                assert.ok(body.startsWith(excerpt.replace(/ ?…$/, '')), 'the excerpt is the body as written');
                 assert.ok(summary.isWellFormed(), 'no surrogate pair is split');
             }
         }

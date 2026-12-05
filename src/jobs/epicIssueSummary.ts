@@ -7,16 +7,26 @@
  * allowance is carried exactly as written. A longer one keeps, in this order
  * of priority, its opening (the goal), its acceptance criteria and then the
  * rest of the body from the top, each cut at a sentence or list-item
- * boundary, and ends with a marker saying the summary is shortened. Text is
- * only ever kept in whole sentences or list items. While a summary is below
- * the floor (or its allowance, when that is smaller), later whole sentences
- * and list items that still fit are added, in the same order of priority,
- * with `[…]` where text between them is left out. A summary can still end
- * below the floor when no further whole sentence or list item fits; a body
- * with none in reach is summarised by the marker alone.
+ * boundary, and ends with a marker saying the summary is shortened. While a
+ * summary is below the floor (or its allowance, when that is smaller), later
+ * whole sentences and list items that still fit are added, in the same order
+ * of priority, with `[…]` where text between them is left out.
+ *
+ * The floor and whole-unit cutting conflict: 50 long issues share the budget
+ * at exactly the floor each, and whole sentences rarely end exactly there (a
+ * body with no sentence end in reach has none to keep). Where the allowance
+ * holds the floor, the floor wins for the shortfall only: the first text left
+ * out is excerpted up to the floor, cut inside its sentence or list item and
+ * marked with `…`, so it reads as unfinished. Everything else is kept whole.
+ * Below the floor (a plan past 50 issues, where the budget cannot hold it)
+ * text is only kept whole, and a body with no whole sentence or list item in
+ * reach is summarised by the marker alone.
  */
 
 import { extractAcceptanceCriteria } from '@propr/shared';
+import { FENCE, LIST_ITEM, boundaryUnits, cutAtBoundary, headingAt, listContainment, readLine, splitBlocks } from './epicIssueMarkdown.js';
+
+export { cutAtBoundary } from './epicIssueMarkdown.js';
 
 /** Total characters of issue summaries in one epic objective. */
 export const EPIC_ISSUE_SUMMARIES_TOTAL_CHARS = 30_000;
@@ -62,139 +72,15 @@ export function allocateEpicIssueSummaryAllowances(
     return allowances;
 }
 
-const BLOCK_START = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|\||>|```|~~~)/;
-/**
- * Sentence punctuation followed by blank space. The period of an ordered-list
- * marker (`1. `, also after quote or bullet markers) is not a sentence end.
- */
-const SENTENCE_END = /(?<!^[ \t>]*(?:[-*+][ \t]+)*\d{1,9})[.!?]["')\]`*_]*(?=\s|$)/gm;
-
-/**
- * The offsets in `text` where a sentence or list item ends, ascending: each
- * sentence end, and the end of a line followed by a blank line, a new block or
- * a list item, so a list item ends only where all its lines end. The end of
- * the text is always one.
- */
-function boundaries(text: string): number[] {
-    const ends = new Set<number>([text.length]);
-    for (const match of text.matchAll(SENTENCE_END)) ends.add(match.index + match[0].length);
-    const lines = text.split('\n');
-    let offset = 0;
-    for (let index = 0; index < lines.length - 1; index++) {
-        const end = offset + lines[index].length;
-        if (lines[index].trim() && BLOCK_START.test(lines[index + 1])) ends.add(end);
-        offset = end + 1;
-    }
-    return [...ends].sort((a, b) => a - b);
-}
-
-/**
- * The longest prefix of `text`, at most `max` characters, that ends at a
- * sentence end or at the end of a line followed by a blank line, a new block
- * or a list item, so a list item ends only where all its lines end. Empty
- * when there is no such boundary.
- */
-export function cutAtBoundary(text: string, max: number): string {
-    if (text.length <= max) return text;
-    if (max <= 0) return '';
-    let best = 0;
-    for (const end of boundaries(text)) {
-        if (end > max) break;
-        best = end;
-    }
-    return text.slice(0, best).trimEnd();
-}
-
-/** The whole sentences and list items of `text`, in order, with their offsets, surrounding blank space trimmed. */
-function boundaryUnits(text: string): Array<{ start: number; end: number }> {
-    const units: Array<{ start: number; end: number }> = [];
-    let previous = 0;
-    for (const boundary of boundaries(text)) {
-        const slice = text.slice(previous, boundary);
-        const start = previous + (slice.length - slice.trimStart().length);
-        const end = previous + slice.trimEnd().length;
-        if (end > start) units.push({ start, end });
-        previous = boundary;
-    }
-    return units;
-}
-
-/** Fenced code opener or closer. */
-const FENCE = /^\s{0,3}(```|~~~)/;
-const ATX_HEADING = /^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$/;
-/** Setext underline: `=` for level 1, `-` for level 2. */
-const SETEXT_UNDERLINE = /^\s{0,3}(=+|-+)\s*$/;
-/** Lines that cannot be the text of a setext heading. */
-const NOT_PARAGRAPH = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|>|```|~~~|<)|^\s{4}/;
-
-/**
- * The heading starting at line `index`, ATX or setext, with its level, text
- * and number of lines; null when the line starts none. A setext heading's text
- * is one paragraph line not continuing a paragraph above it.
- */
-function headingAt(lines: readonly string[], index: number): { level: number; text: string; size: number } | null {
-    const atx = ATX_HEADING.exec(lines[index]);
-    if (atx) return { level: atx[1].length, text: atx[2] ?? '', size: 1 };
-    const underline = index + 1 < lines.length ? SETEXT_UNDERLINE.exec(lines[index + 1]) : null;
-    if (!underline || NOT_PARAGRAPH.test(lines[index])) return null;
-    if (index > 0 && lines[index - 1].trim() && !ATX_HEADING.test(lines[index - 1])) return null;
-    return { level: underline[1][0] === '=' ? 1 : 2, text: lines[index].trim(), size: 2 };
-}
-
 function isAcceptanceHeadingText(text: string): boolean {
     return text.replace(/[*_`]/g, '').replace(/:\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase() === 'acceptance criteria';
 }
 
-/** A list item marker with the indentation before it and the blank space after it. */
-const LIST_MARKER = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+(?=\S)|[ \t]*$)/;
-/** `---`, `* * *` and the like: a thematic break, not a list item. */
-const THEMATIC_BREAK = /^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-
-/**
- * Tracks the list items open at each line, by the column their content starts
- * at, so a line indented into an item (a heading in it, say) is told apart
- * from one that ends the list. A line less indented than an item's content
- * closes it, unless it lazily continues the item's paragraph; nothing
- * continues a heading or another block lazily.
- */
-function listContainment(): { depth(line: string, startsBlock: boolean): number; markParagraph(paragraph: boolean): void; markBlank(): void } {
-    const contentColumns: number[] = [];
-    let paragraph = false;
-    let afterBlank = false;
-    return {
-        /**
-         * How many list items `line` is nested in (0 outside lists); `startsBlock` says it cannot continue
-         * a paragraph lazily. Opens the item a marker on the line starts, which counts for later lines only.
-         */
-        depth(line, startsBlock) {
-            const indent = /^[ \t]*/.exec(line)![0].length;
-            const lazy = paragraph && !afterBlank && !startsBlock;
-            if (!lazy) while (contentColumns.length > 0 && indent < contentColumns[contentColumns.length - 1]) contentColumns.pop();
-            const depth = contentColumns.length;
-            const marker = THEMATIC_BREAK.test(line) ? null : LIST_MARKER.exec(line);
-            if (marker && !lazy) {
-                const spaces = marker[3].length;
-                // An empty item, or one whose text is indented as code, has its content one space after the marker.
-                const gap = spaces === 0 || spaces > 4 || marker[0].length === line.length ? 1 : spaces;
-                contentColumns.push(marker[1].length + marker[2].length + gap);
-            }
-            afterBlank = false;
-            return depth;
-        },
-        markParagraph(value) {
-            paragraph = value;
-        },
-        markBlank() {
-            afterBlank = true;
-            paragraph = false;
-        },
-    };
-}
-
 /**
  * The body without its "Acceptance criteria" section (ATX or setext), when one is found
- * outside code, and that section's content; `section` is null when there is
- * no such heading. The section runs to the next heading of the same or a
+ * outside code and HTML comments, and that section's content; `section` is null when there is
+ * no such heading. A heading inside an HTML comment, such as a commented-out
+ * old section, neither starts nor ends one. The section runs to the next heading of the same or a
  * higher level that is not nested deeper in list items than the section's
  * own heading: a heading inside one of the section's list items belongs to
  * that item, as `extractAcceptanceCriteria` reads it.
@@ -217,13 +103,10 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
             lists.markBlank();
             continue;
         }
-        const heading = fenceMatch ? null : headingAt(lines, index);
-        const depth = lists.depth(lines[index], !!fenceMatch || !!heading || BLOCK_START.test(lines[index]));
-        lists.markParagraph(!fenceMatch && !heading);
-        if (fenceMatch) {
-            fence = fenceMatch[1];
-            continue;
-        }
+        const { fence: opened, heading, depth, commentEnd } = readLine(lines, index, lists);
+        // A heading in an HTML comment neither starts nor ends a section.
+        if (commentEnd >= 0) index = commentEnd;
+        fence = opened;
         if (!heading) continue;
         if (start < 0) {
             if (isAcceptanceHeadingText(heading.text)) {
@@ -243,9 +126,6 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
     if (start < 0) return { body, section: null };
     return { body: lines.slice(0, start).join('\n').trim(), section: lines.slice(start + size).join('\n').trim() };
 }
-
-/** A list item marker opening a line. */
-const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/;
 
 /**
  * Whether a non-blank line outside fenced code goes on in the `current` block:
@@ -269,7 +149,8 @@ function continuesBlock(
  * one) as written, so prose requirements beside a list are not lost. A list
  * ends where Markdown ends it: at a line outside its items that is not a lazy
  * continuation of an item's paragraph, such as a heading, a fence or a
- * paragraph after a heading, with or without a blank line before it.
+ * paragraph after a heading, with or without a blank line before it. HTML
+ * comment blocks are left out, with the headings and items in them.
  */
 function acceptanceCriteriaBody(section: string): string {
     const blocks: Array<{ list: boolean; lines: string[] }> = [];
@@ -292,17 +173,20 @@ function acceptanceCriteriaBody(section: string): string {
             current?.lines.push(line);
             continue;
         }
-        const fenceMatch = FENCE.exec(line);
-        const heading = fenceMatch ? null : headingAt(lines, index);
-        const startsItem = !fenceMatch && LIST_ITEM.test(line);
-        const depth = lists.depth(line, !!fenceMatch || !!heading || BLOCK_START.test(line));
-        lists.markParagraph(!fenceMatch && !heading);
-        if (!continuesBlock(current, { startsItem, depth, afterBlank, fence: !!fenceMatch })) {
+        const read = readLine(lines, index, lists);
+        if (read.commentEnd >= 0) {
+            // Hidden text, as the extractor drops it; it ends a paragraph as a blank line would.
+            index = read.commentEnd;
+            afterBlank = true;
+            continue;
+        }
+        const startsItem = !read.fence && LIST_ITEM.test(line);
+        if (!continuesBlock(current, { startsItem, depth: read.depth, afterBlank, fence: !!read.fence })) {
             current = { list: startsItem, lines: [] };
             blocks.push(current);
         }
         current!.lines.push(line);
-        if (fenceMatch) fence = fenceMatch[1];
+        fence = read.fence;
         afterBlank = false;
     }
     return blocks.map(block => {
@@ -326,23 +210,53 @@ function isHeadingBlock(block: string): boolean {
 
 /** The leading headings plus the first paragraph or list of the body, and the blocks after it. */
 function splitOpening(body: string): { opening: string; rest: string } {
-    const blocks = body.split(/\n\s*\n/).map(block => block.trim()).filter(Boolean);
+    const blocks = splitBlocks(body);
     let end = 0;
     while (end < blocks.length && isHeadingBlock(blocks[end])) end++;
     end = Math.min(blocks.length, end + 1);
     return { opening: blocks.slice(0, end).join(SEPARATOR), rest: blocks.slice(end).join(SEPARATOR) };
 }
 
-/** One part of a shortened summary: `body` cut to `kept`, which ends at offset `end` of it, shown after `head`. */
+/** Ends the excerpt that takes a summary up to the floor, cut inside a sentence or list item. */
+const CUT = '…';
+
+/**
+ * A kept stretch of a piece's body: whole sentences and list items or, with
+ * `cut`, the start of one ended by that mark. `joiner`, when set, is written
+ * before it in place of the text between it and the stretch before.
+ */
+interface Span {
+    start: number;
+    end: number;
+    cut?: string;
+    joiner?: string;
+}
+
+/** One part of a shortened summary: the kept `spans` of `body`, in order, shown after `head`. */
 interface SummaryPiece {
     head: string;
     body: string;
-    kept: string;
-    end: number;
+    spans: Span[];
 }
 
 function piece(head: string, body: string, kept: string): SummaryPiece {
-    return { head, body, kept, end: kept.length };
+    return { head, body, spans: kept ? [{ start: 0, end: kept.length }] : [] };
+}
+
+/** The kept text of `part`: its spans, with the text between two of them as written, or `[…]` where any is left out. */
+function keptText(part: SummaryPiece): string {
+    return part.spans.map((span, index) => {
+        const previous = part.spans[index - 1];
+        const between = previous ? part.body.slice(previous.end, span.start) : '';
+        const lead = previous ? span.joiner ?? (between.trim() ? GAP : between) : '';
+        return `${lead}${part.body.slice(span.start, span.end)}${span.cut ?? ''}`;
+    }).join('');
+}
+
+/** The pieces with kept text, in `layout` order, followed by the truncation marker. */
+function joinSummary(layout: readonly SummaryPiece[]): string {
+    return [...layout.filter(part => part.spans.length > 0).map(part => `${part.head}${keptText(part)}`), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER]
+        .join(SEPARATOR);
 }
 
 /**
@@ -353,11 +267,16 @@ function piece(head: string, body: string, kept: string): SummaryPiece {
  * marker. The acceptance criteria are the section's list items and its other
  * blocks, such as requirement paragraphs, in source order (under an ATX or
  * setext heading). Criteria that fit whole beside the marker have their room
- * reserved before the opening is cut. Text is kept only in whole sentences
- * and list items, never cut inside one; while the summary is below the floor
+ * reserved before the opening is cut. While the summary is below the floor
  * (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the allowance when smaller), later
- * whole ones that fit are added (see `fillToFloor`). With not one in reach
- * the summary is the marker alone. It is empty when not even the marker fits.
+ * whole sentences and list items that fit are added (see `fillToFloor`).
+ * When the allowance holds the floor and whole ones still fall short of it,
+ * the first text left out is excerpted up to the floor, cut inside its
+ * sentence or list item and marked with `…` (see `excerptToFloor`): the floor
+ * wins over whole-unit cutting for that shortfall only. Below the floor, as in
+ * a plan past 50 issues, text is kept only whole, and with not one sentence or
+ * list item in reach the summary is the marker alone. It is empty when not
+ * even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -393,7 +312,10 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     const openingPiece = piece('', opening, keptOpening);
     const criteriaPiece = piece(criteriaHead, criteriaBody, keptCriteria);
     const restPiece = piece('', rest, keptRest);
-    return fillToFloor([openingPiece, restPiece, criteriaPiece], [openingPiece, criteriaPiece, restPiece], allowance);
+    const layout = [openingPiece, restPiece, criteriaPiece];
+    const summary = fillToFloor(layout, [openingPiece, criteriaPiece, restPiece], allowance);
+    // A cut criterion is the likeliest to be misread, so criteria are excerpted only when nothing else is left out.
+    return excerptToFloor(layout, [[openingPiece, restPiece], [criteriaPiece]], allowance, summary);
 }
 
 /**
@@ -401,35 +323,132 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
  * While that is shorter than the floor (or `allowance`, when smaller), each
  * piece in `priority` order takes the whole sentences and list items after
  * its kept text that still fit within `allowance`, skipping any that do not
- * and marking text left out between two kept ones with `[…]`. Nothing is ever
- * cut inside a sentence or list item, so the summary may stay below the floor
- * when no further whole one fits.
+ * and marking text left out between two kept ones with `[…]`. Nothing is cut
+ * inside a sentence or list item here.
  */
 function fillToFloor(layout: readonly SummaryPiece[], priority: readonly SummaryPiece[], allowance: number): string {
-    const join = () => [...layout.filter(part => part.kept).map(part => `${part.head}${part.kept}`), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER].join(SEPARATOR);
     const target = Math.min(allowance, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-    let summary = join();
+    let summary = joinSummary(layout);
     for (const part of priority) {
-        if (summary.length >= target) break;
         for (const unit of boundaryUnits(part.body)) {
-            if (summary.length >= target) break;
-            if (unit.start < part.end) continue;
-            const between = part.body.slice(part.end, unit.start);
-            const kept = !part.kept
-                ? part.body.slice(unit.start, unit.end)
-                : `${part.kept}${between.trim() ? GAP : between}${part.body.slice(unit.start, unit.end)}`;
-            const previous = { kept: part.kept, end: part.end };
-            part.kept = kept;
-            part.end = unit.end;
-            const candidate = join();
+            if (summary.length >= target) return summary;
+            if (unit.start < (part.spans.at(-1)?.end ?? 0)) continue;
+            part.spans.push({ start: unit.start, end: unit.end });
+            const candidate = joinSummary(layout);
             if (candidate.length <= allowance) summary = candidate;
-            else {
-                part.kept = previous.kept;
-                part.end = previous.end;
-            }
+            else part.spans.pop();
         }
     }
     return summary;
+}
+
+/** Where text of a piece is left out: the first sentence or list item there, the span index an excerpt of it takes, and whether it follows kept text. */
+interface Omission {
+    part: SummaryPiece;
+    index: number;
+    start: number;
+    /** The longest excerpt of the unit that is still not all of it. */
+    max: number;
+    continues: boolean;
+}
+
+function omissions(part: SummaryPiece): Omission[] {
+    const units = boundaryUnits(part.body);
+    const found: Omission[] = [];
+    let from = 0;
+    [...part.spans, { start: part.body.length, end: part.body.length }].forEach((span, index) => {
+        const unit = units.find(candidate => candidate.start >= from && candidate.start < span.start);
+        if (unit) found.push({ part, index, start: unit.start, max: unit.end - unit.start - 1, continues: index > 0 });
+        from = span.end;
+    });
+    return found;
+}
+
+function isHighSurrogate(code: number): boolean {
+    return code >= 0xd800 && code <= 0xdbff;
+}
+
+/**
+ * The excerpt of `body` from `start`: at least `need` and at most `max`
+ * characters long, at the end of a word when there is one in that range, else
+ * exactly `need`, with the mark that ends it. A surrogate pair is never split:
+ * the excerpt takes the whole pair when `max` allows, else drops it and the
+ * mark takes a space before `…`, so the length is the same.
+ */
+function excerptEnd(body: string, start: number, { need, max }: { need: number; max: number }): { end: number; cut: string } {
+    for (let length = Math.max(need, 1); length <= max; length++) {
+        if (/\s/.test(body[start + length]) && !/\s/.test(body[start + length - 1])) return { end: start + length, cut: CUT };
+    }
+    if (need === 0 || !isHighSurrogate(body.charCodeAt(start + need - 1))) return { end: start + need, cut: CUT };
+    return need + 1 <= max ? { end: start + need + 1, cut: CUT } : { end: start + need - 1, cut: ` ${CUT}` };
+}
+
+/**
+ * The excerpt of `omission` placed in its piece, when its length can take the
+ * summary to exactly the floor (or past it to the end of a word, within the
+ * allowance); null when it cannot. Written as in the source, after the kept
+ * text it continues, or as a new piece. `compact` tries the forms with less
+ * around the excerpt, for a shortfall too small for the others: a shorter
+ * joiner, no `[…]` after a leading excerpt, no criteria heading.
+ */
+function placeExcerpt(layout: readonly SummaryPiece[], omission: Omission, compact: boolean, allowance: number): string | null {
+    const { part, index, start } = omission;
+    const next = part.spans[index];
+    const variants: Array<{ joiner?: string; nextJoiner?: string; headless?: boolean }> = !compact
+        ? [{}]
+        : omission.continues ? [{ joiner: ' ' }, { joiner: '' }] : next ? [{ nextJoiner: '\n' }] : part.head ? [{ headless: true }] : [];
+    for (const variant of variants) {
+        const saved = { head: part.head, nextJoiner: next?.joiner };
+        const span: Span = { start, end: start, cut: CUT, joiner: variant.joiner };
+        part.spans.splice(index, 0, span);
+        if (variant.headless) part.head = '';
+        if (next && variant.nextJoiner !== undefined) next.joiner = variant.nextJoiner;
+        const base = joinSummary(layout).length;
+        const need = EPIC_ISSUE_SUMMARY_MIN_CHARS - base;
+        const max = Math.min(omission.max, allowance - base);
+        if (need >= 0 && need <= max) {
+            Object.assign(span, excerptEnd(part.body, start, { need, max }));
+            return joinSummary(layout);
+        }
+        part.spans.splice(index, 1);
+        part.head = saved.head;
+        if (next) next.joiner = saved.nextJoiner;
+    }
+    return null;
+}
+
+/**
+ * The summary taken up to the floor when its allowance holds the floor and
+ * whole sentences and list items fall short of it (every summary of a plan of
+ * up to 50 issues has at least the floor): the first text left out, by `tiers` of pieces
+ * and in layout order within one, preferring text that continues kept text,
+ * is excerpted from the start of its sentence or list item, cut inside it and
+ * ended with `…`, so the shortfall reads as unfinished text, never as a whole
+ * sentence or requirement. Kept whole text is untouched, so a summary still
+ * ends at a sentence or list-item boundary whenever kept text follows the
+ * excerpt. A shortfall of one or two characters that no excerpt fits is made
+ * up with `…` after the kept text. Unchanged at or above the floor, below an
+ * allowance smaller than it, or with nothing left out.
+ */
+function excerptToFloor(layout: readonly SummaryPiece[], tiers: readonly (readonly SummaryPiece[])[], allowance: number, summary: string): string {
+    const shortfall = EPIC_ISSUE_SUMMARY_MIN_CHARS - summary.length;
+    if (allowance < EPIC_ISSUE_SUMMARY_MIN_CHARS || shortfall <= 0) return summary;
+    const ordered = tiers.flatMap(tier => {
+        const found = tier.flatMap(omissions);
+        return [...found.filter(omission => omission.continues), ...found.filter(omission => !omission.continues)];
+    });
+    if (ordered.length === 0) return summary;
+    for (const compact of [false, true]) {
+        for (const omission of ordered) {
+            const excerpt = placeExcerpt(layout, omission, compact, allowance);
+            if (excerpt !== null) return excerpt;
+        }
+    }
+    const last = [...layout].reverse().find(part => part.spans.length > 0);
+    if (!last || shortfall > 2) return summary;
+    const end = last.spans[last.spans.length - 1].end;
+    last.spans.push({ start: end, end, cut: CUT, joiner: shortfall === 2 ? ' ' : '' });
+    return joinSummary(layout);
 }
 
 /** The summary of each issue body, in the given order, within the shared budget. */

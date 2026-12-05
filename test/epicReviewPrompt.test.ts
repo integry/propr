@@ -94,7 +94,7 @@ describe('epic objective', () => {
         assert.ok(!objective.includes('**Issue #99:**'), 'not-yet-merged issues stay out');
     });
 
-    test('a 50-issue plan stays within the total budget, each issue getting the floor as its allowance', () => {
+    test('a 50-issue plan stays within the total budget and each summary has at least the floor', () => {
         const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join(' ');
         const issues = Array.from({ length: 50 }, (_, index) => ({
             issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
@@ -107,22 +107,23 @@ describe('epic objective', () => {
         const total = summaries.reduce((sum, summary) => sum + summary.length, 0);
         assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
         for (const summary of summaries) {
-            assert.ok(summary.endsWith(`\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
-            // The floor is met up to less than one whole sentence: a further sentence would not fit and none is cut.
-            assert.ok(summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Requirement 39: the service does thing 39 correctly. '.length, `${summary.length}`);
-            const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
-            // Every whole sentence that fits the floor allowance is kept, ending at a sentence, never mid-sentence.
-            assert.ok(kept.endsWith('correctly.') && !kept.includes('…'), kept);
-            assert.ok(body.startsWith(kept));
-            const next = body.slice(kept.length).trimStart().split('. ')[0];
-            assert.ok(summary.length + next.length + 2 > EPIC_ISSUE_SUMMARY_MIN_CHARS, 'the next sentence would not fit');
+            // At least the floor; the budget holds no more than the floor for each, so exactly the floor.
+            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+            assert.ok(summary.endsWith(`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
+            const kept = summary.slice(0, -`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`.length);
+            assert.ok(body.startsWith(kept), kept);
+            // Every sentence that fits is kept whole; only the shortfall to the floor is the start of the next one,
+            // marked unfinished, never presented as a whole sentence.
+            const whole = kept.slice(0, kept.lastIndexOf('correctly.') + 'correctly.'.length);
+            const next = body.slice(whole.length + 1).split('. ')[0];
+            assert.ok(kept.length > whole.length && kept.length < whole.length + 1 + next.length + 1, kept);
+            assert.ok(`${whole} ${next}`.length + 2 + 1 + EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length > EPIC_ISSUE_SUMMARY_MIN_CHARS, 'the next sentence would not fit whole');
         }
         assert.deepEqual(allocateEpicIssueSummaryAllowances(new Array(50).fill(body.length)), new Array(50).fill(EPIC_ISSUE_SUMMARY_MIN_CHARS));
         assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);
     });
 
-    test('a 50-issue plan fills each summary toward the floor with whole sentences past one that does not fit', () => {
+    test('a 50-issue plan fills each summary to the floor with whole sentences past one that does not fit', () => {
         const body = `Goal. ${'long '.repeat(140)}ends. ${'Short one. '.repeat(60)}`;
         const issues = Array.from({ length: 50 }, (_, index) => ({
             issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
@@ -134,8 +135,9 @@ describe('epic objective', () => {
         assert.equal(summaries.length, 50);
         assert.ok(summaries.reduce((sum, summary) => sum + summary.length, 0) <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS);
         for (const summary of summaries) {
-            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Short one. '.length, `${summary.length}`);
-            assert.ok(summary.endsWith(`Short one.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`) && !summary.includes('long'));
+            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+            // The short sentences after the one that does not fit are whole, and the summary ends at one of them.
+            assert.ok(summary.endsWith(`Short one.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`) && !summary.includes('ends.'), summary);
         }
     });
 
