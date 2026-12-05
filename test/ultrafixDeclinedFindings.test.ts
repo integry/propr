@@ -71,6 +71,47 @@ await mock.module('@propr/core', {
         },
         withRetry: async (operation: () => Promise<unknown>) => operation(),
         recoverCiFailureFollowups: async () => undefined,
+        // Publication recovery and the fix job helpers it continues the loop through.
+        TaskStates: { PROCESSING: 'processing', COMPLETED: 'completed', FAILED: 'failed', CANCELLED: 'cancelled' },
+        ensureGitRepository: async () => undefined,
+        issueQueue: {},
+    },
+});
+
+/**
+ * Publication recovery: a saved completion whose post-execution step returns the
+ * fix's accepted declines. Git, GitHub and the database are not involved.
+ */
+let recoveredCompletion: Record<string, unknown> | undefined;
+let recoveredDeclines: Array<{ findingId: string; commentId: number; reason: string; explanation: string }> = [];
+await mock.module('../src/jobs/prContinuation.js', {
+    namedExports: {
+        findPRContinuation: async () => ({ publication_completion: JSON.stringify(recoveredCompletion) }),
+        savePublicationCheckpoint: async () => undefined,
+    },
+});
+await mock.module('../src/jobs/prPublication.js', {
+    namedExports: {
+        PullRequestPublication: class {
+            continuation: unknown;
+            get pendingCompletion() { return recoveredCompletion; }
+            async reconcilePublication() {}
+            async announce() {}
+            async finishCompletion() {}
+        },
+    },
+});
+await mock.module('../src/jobs/prCommentPostExecution.js', {
+    namedExports: {
+        handlePostExecution: async () => ({ commitHash: undefined, partial: false, declinedFindings: recoveredDeclines }),
+    },
+});
+await mock.module('../src/jobs/prContinuationReview.js', { namedExports: { stopOriginalPRReviewCycle: async () => false } });
+await mock.module('../src/jobs/prPendingComments.js', { namedExports: { restorePendingComments: async () => undefined } });
+await mock.module('../src/jobs/prCommentCollisionRecovery.js', { namedExports: { createPRCommentTaskStateIfMissing: async () => undefined } });
+await mock.module('../src/jobs/ultrafixContinuationMeta.js', {
+    namedExports: {
+        buildUltrafixHistoryMeta: () => ({}), buildContinuationMeta: () => ({}), patchUltrafixContinuationMeta: async () => undefined,
     },
 });
 
@@ -97,6 +138,7 @@ const {
     resumeDeferredContinuation,
     setCheckRunDeps,
 } = await import('../src/jobs/ultrafixLoopContinuation.js');
+const { recoverPendingPublication } = await import('../src/jobs/prPublicationRecovery.js');
 const { acquireResumeClaim } = await import('../src/jobs/ultrafixResumeClaim.js');
 const { enqueueNextStep, getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
 const {
@@ -291,6 +333,49 @@ describe('Ultrafix loop with declined findings', () => {
         assert.match(body, /^  - Implementer: `contradicts_decision`: The issue says the cache is unbounded\. See the scope note\.$/m);
         assert.match(body, /^  - Reviewer: The cache still has no cap: Requirement of The cache still has no cap$/m);
         assert.match(body, /A person must decide: fix it \(for example with `\/fix F4`\), or record the decision with `\/scope`/);
+    });
+
+    test('a declining fix completed by publication recovery keeps its declines, and a third raise reports both positions', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 7;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        await completeReview(redis, pr, 171, FIRST);
+        await markFindingsSelected(redis as never, { owner: 'acme', repo: 'web', pr,
+            findings: FIRST.map(finding => ({ id: finding.id, sourceCommentId: 171, title: finding.title })) });
+        // The fix ran and declined both findings, but its publication was left for recovery.
+        recoveredDeclines = DECLINE_ALL.map(decline => ({ ...decline, commentId: 171 }));
+        recoveredCompletion = {
+            taskId: 'fix-171', instructionCommentIds: [], claudeResult: { success: true },
+            jobData: { repoOwner: 'acme', repoName: 'web', pullRequestNumber: pr, commandMode: 'fix', correlationId: 'declines', ultrafixMeta: meta },
+            authorsText: '', unprocessedComments: [], startingWorkComment: null, unprocessedReviewComments: [], taskUrl: '',
+        };
+        const stateManager = { getTaskState: async () => ({ state: 'processing' }), updateTaskState: async () => undefined };
+
+        await recoverPendingPublication({
+            job: { id: 'request-172', data: {} } as never, llm: null, taskId: 'request-172', stateManager: stateManager as never,
+            state: { octokit: {} } as never, lockKey: 'lock', lockToken: 'token',
+            context: { repoOwner: 'acme', repoName: 'web', pullRequestNumber: pr, correlationId: 'declines',
+                correlatedLogger: logger, commentsToProcess: [] } as never,
+        }, redis as never);
+
+        let state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.deepEqual(Object.values(state!.findingLifecycle!).map(finding => [finding.id, finding.status]), [['F1', 'declined'], ['F2', 'declined']]);
+        assert.deepEqual(state!.findingLifecycle!['171:F2'].decline,
+            { reason: 'contradicts_decision', explanation: 'The issue says the cache is unbounded. See the scope note.' });
+        assert.equal(lastQueued()?.commandMode, 'review', 'a review follows the recovered declining fix');
+
+        const second: Finding[] = [{ id: 'F1', title: 'Cap the cache, it grows per request', reraises: 'F2' }];
+        await completeReview(redis, pr, 172, second);
+        state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['172:F1'].reraisesKey, '171:F2');
+        await completeFix(redis, pr, 172, second);
+
+        const result = await completeReview(redis, pr, 173, [{ id: 'F4', title: 'The cache still has no cap', reraises: 'F2' }]);
+
+        assert.equal(result.outcome, 'findings_disputed');
+        const body = stopComment() ?? '';
+        assert.match(body, /^  - Implementer: `contradicts_decision`: The issue says the cache is unbounded\. See the scope note\.$/m);
+        assert.doesNotMatch(body, /not recorded/);
     });
 
     test('a third raise naming the id the finding was raised again under is the same chain', async () => {

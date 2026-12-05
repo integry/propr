@@ -223,7 +223,7 @@ async function completePendingPublication(
         job: originalJob, stateManager, taskId: completion.taskId, redisClient,
         repoOwner: originalContext.repoOwner, repoName: originalContext.repoName,
         pullRequestNumber: originalContext.pullRequestNumber, correlatedLogger: context.correlatedLogger,
-        correlationId: originalContext.correlationId,
+        correlationId: originalContext.correlationId, declinedFindings: result.declinedFindings,
     });
     const completedIds = new Set(completion.instructionCommentIds);
     context.commentsToProcess = context.commentsToProcess.filter(comment => !completedIds.has(comment.id));
