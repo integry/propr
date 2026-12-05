@@ -52,6 +52,17 @@ redis.call('expire', KEYS[2], ARGV[2])
 return 1
 `;
 
+/** Fenced like the script above: removes members from a record set while the lock is held. */
+export const CLEAR_REVIEW_FINDING_RECORDS_SCRIPT = `
+if redis.call('get', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+for index = 2, #ARGV do
+    redis.call('srem', KEYS[2], ARGV[index])
+end
+return 1
+`;
+
 export interface AIReviewComment {
     id: number;
     /** Actionable-only rendering retained for backwards-compatible callers. */
@@ -350,10 +361,47 @@ export async function markReviewFindingsProcessed(
         }
         await addFencedSetMembers(getProcessedReviewFindingsKey(repoOwner, repoName, pullRequestNumber), keys, options);
         correlatedLogger.info({ pullRequestNumber, findingCount: keys.length }, 'Marked selected AI review findings as processed');
+        await clearAddressedDeclines(keys, declined, options);
     } catch (err) {
         if (err instanceof PRProcessingLeaseLostError) throw err;
         correlatedLogger.warn({ error: (err as Error).message }, 'Failed to mark selected review findings as processed in Redis');
     }
+}
+
+/**
+ * A selected finding this run did not decline was addressed, so an earlier
+ * decline of it no longer applies: drop its decline membership so it is not
+ * offered again as declined (selectable by name). Declines recorded by this
+ * run are kept. The set is read first so runs without stale declines make no
+ * extra write; the removal itself is fenced by the PR processing lock.
+ */
+async function clearAddressedDeclines(
+    keys: string[],
+    declinedThisRun: string[],
+    options: Pick<GatherOptions, 'repoOwner' | 'repoName' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger'> & {
+        prProcessingLockKey: string;
+        prProcessingLockToken: string;
+    },
+): Promise<void> {
+    const declinedKey = getDeclinedReviewFindingsKey(options.repoOwner, options.repoName, options.pullRequestNumber);
+    const keep = new Set(declinedThisRun);
+    const addressed = keys.filter(key => key.includes(':F:') && !keep.has(key));
+    if (addressed.length === 0) return;
+    const existing = new Set(await options.redisClient.smembers(declinedKey) ?? []);
+    const stale = addressed.filter(key => existing.has(key));
+    if (stale.length === 0) return;
+    const cleared = await options.redisClient.eval(
+        CLEAR_REVIEW_FINDING_RECORDS_SCRIPT,
+        2,
+        options.prProcessingLockKey,
+        declinedKey,
+        options.prProcessingLockToken,
+        ...stale,
+    );
+    if (Number(cleared) !== 1) {
+        throw new PRProcessingLeaseLostError('PR processing lock changed before addressed review findings were cleared from declines');
+    }
+    options.correlatedLogger.info({ pullRequestNumber: options.pullRequestNumber, cleared: stale }, 'Cleared declines of AI review findings addressed by this run');
 }
 
 /** Adds members to a record set only while this attempt still holds the PR processing lock. */

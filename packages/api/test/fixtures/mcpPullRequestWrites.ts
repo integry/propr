@@ -36,6 +36,11 @@ export function leaseRedis() {
     consume: (record: string) => { consumedRecords.add(record); },
     /** Mark one `<commentId>:F:<id>` record consumed and declined, as a run that declined it would. */
     decline: (record: string) => { consumedRecords.add(record); declinedRecords.add(record); },
+    /**
+     * Mark one `<commentId>:F:<id>` record addressed by a run that did not decline it:
+     * the worker's `markReviewFindingsProcessed` consumes it and clears its decline.
+     */
+    implement: (record: string) => { consumedRecords.add(record); declinedRecords.delete(record); },
     set: async (key: string, value: string, options?: { NX?: boolean; PX?: number }) => {
       if (options?.NX && held(key)) return null;
       leases.set(key, { token: value, expiresAt: options?.PX ? clock + options.PX : Infinity });
@@ -620,6 +625,17 @@ export async function verifyPullRequestWrites(
     assert.equal(addressed.result.error.code, 'FINDINGS_UNAVAILABLE');
     assert.deepEqual(addressed.result.error.details.unavailable, [{ id: 'F20', kind: 'finding', reason: 'consumed' }]);
     assert.deepEqual(addressed.result.error.details.offeredFindingIds, ['F21']);
+
+    // The explicit `/fix F21` run implements it: no longer declined, so no longer selectable.
+    redis.implement(`${reviewCommentId}:F:F21`);
+    const afterImplement = await call('get_pull_request_discussion', { repository: 'acme/repo', pullRequest: 42, commentId: reviewCommentId });
+    assert.deepEqual(afterImplement.comments[0].review.selectableFindingIds, []);
+    assert.equal(afterImplement.comments[0].review.actionableFindings.find((finding: { id: string }) => finding.id === 'F21').declined, false);
+    const postedBefore = posted();
+    const reimplemented = await mutate('fix_review_findings', { ...pull, reviewCommentId, findingIds: ['F21'] });
+    assert.equal(reimplemented.result.error.code, 'FINDINGS_UNAVAILABLE');
+    assert.deepEqual(reimplemented.result.error.details.unavailable, [{ id: 'F21', kind: 'finding', reason: 'consumed' }]);
+    assert.equal(posted(), postedBefore);
   });
 
   await t.test('close_pull_request posts the reason, closes only the examined head and refuses merged or closed pull requests', async () => {

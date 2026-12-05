@@ -80,3 +80,15 @@ test('the outcome line names addressed, declined and suggestion records separate
   assert.equal(describeReviewFeedbackOutcome({ findingIds: ['F3'], suggestionIds: [] }, ['F3']), 'Declined F3');
   assert.equal(describeReviewFeedbackOutcome({ findingIds: ['F1'], suggestionIds: [] }, []), 'Addressed finding F1');
 });
+
+test('a blocker line right after a decline ends its explanation and stays in the prose', () => {
+  const message = [
+    'Fixed F3 and added a regression test.',
+    'PROPR_DECLINED: F1 | already_fixed | Existing code handles F1.',
+    'PROPR_BLOCKED: Missing credentials prevent fixing F2.',
+  ].join('\n');
+  const { reports, prose } = extractDeclinedFindings(message);
+  assert.deepEqual(reports, [{ id: 'F1', reason: 'already_fixed', explanation: 'Existing code handles F1.' }]);
+  assert.equal(prose, 'Fixed F3 and added a regression test.\nPROPR_BLOCKED: Missing credentials prevent fixing F2.');
+  assert.equal(stripDeclinedFindingLines(message), prose);
+});

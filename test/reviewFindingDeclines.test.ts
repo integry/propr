@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { closeConnection } from '@propr/core';
 import { extractDeclinedFindings } from '@propr/shared';
 
-const { gatherUnprocessedReviewComments, markReviewFindingsProcessed } = await import('../src/jobs/reviewCommentGatherer.js');
+const { gatherUnprocessedReviewComments, markReviewFindingsProcessed, CLEAR_REVIEW_FINDING_RECORDS_SCRIPT } = await import('../src/jobs/reviewCommentGatherer.js');
 const { resolveReviewFeedback, parseFixSelection, selectedReviewFeedbackIds, formatReviewCommentsSection } = await import('../src/jobs/reviewFindingSelector.js');
 const { resolveDeclinedFindings } = await import('../src/jobs/reviewFindingDeclines.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
@@ -55,9 +55,10 @@ function harness() {
     const redis = {
         async smembers(key: string) { return [...(sets.get(key) ?? [])]; },
         async expire() { return 1; },
-        async eval(_script: string, _keyCount: number, _lockKey: string, key: string, _token: string, _ttl: number, ...members: string[]) {
+        async eval(script: string, _keyCount: number, _lockKey: string, key: string, _token: string, ...args: string[]) {
             const values = sets.get(key) ?? new Set<string>();
-            members.forEach(member => values.add(member));
+            if (script === CLEAR_REVIEW_FINDING_RECORDS_SCRIPT) args.forEach(member => values.delete(member));
+            else args.slice(1).forEach(member => values.add(member));
             sets.set(key, values);
             return 1;
         },
@@ -167,5 +168,43 @@ describe('declined review findings', () => {
         const again = resolveDeclinedFindings(extractDeclinedFindings('PROPR_DECLINED: F3 | immaterial | Still minor.').reports, explicit.comments, logger as any);
         assert.deepEqual(again, []);
         assert.match(warnings.at(-1)!, /may not be declined/);
+    });
+
+    test('a declined finding implemented by an explicit /fix <id> loses its decline and cannot be selected again', async () => {
+        const { sets, logger, options } = harness();
+        const first = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection(''));
+        const declined = resolveDeclinedFindings(extractDeclinedFindings(AGENT_MESSAGE).reports, first.comments, logger as any);
+        await markReviewFindingsProcessed(first.comments, { ...options, declined });
+
+        const explicit = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection('F3'));
+        assert.deepEqual(explicit.selected.findingIds, ['F3']);
+        // The explicit run implements F3 without declining it.
+        await markReviewFindingsProcessed(explicit.comments, options);
+        assert.deepEqual([...sets.get('processed-review-comments:o:r:1:declined')!], []);
+        assert.ok(sets.get('processed-review-comments:o:r:1:findings')!.has(`${REVIEW_COMMENT_ID}:F:F3`));
+
+        const regathered = await gatherUnprocessedReviewComments(reviewComments(), options);
+        assert.equal(regathered.some(comment => comment.declinedFindings?.length), false);
+        const again = resolveReviewFeedback(regathered, parseFixSelection('F3'));
+        assert.deepEqual(again.selected.findingIds, []);
+        assert.deepEqual(again.unresolved.findingIds, ['F3']);
+    });
+
+    test('a run that declines one finding keeps that decline while clearing an earlier decline it addressed', async () => {
+        const { sets, logger, options } = harness();
+        const first = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection('F1'));
+        await markReviewFindingsProcessed(first.comments, {
+            ...options,
+            declined: resolveDeclinedFindings(extractDeclinedFindings('PROPR_DECLINED: F1 | immaterial | Minor.').reports, first.comments, logger as any),
+        });
+        assert.deepEqual([...sets.get('processed-review-comments:o:r:1:declined')!], [`${REVIEW_COMMENT_ID}:F:F1`]);
+
+        // `/fix F1 F2`: F1 is implemented, F2 is declined in this run.
+        const second = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection('F1 F2'));
+        assert.deepEqual([...second.selected.findingIds].sort(), ['F1', 'F2']);
+        const declined = resolveDeclinedFindings(extractDeclinedFindings('PROPR_DECLINED: F2 | immaterial | Minor.').reports, second.comments, logger as any);
+        assert.deepEqual(declined.map(decline => decline.findingId), ['F2']);
+        await markReviewFindingsProcessed(second.comments, { ...options, declined });
+        assert.deepEqual([...sets.get('processed-review-comments:o:r:1:declined')!], [`${REVIEW_COMMENT_ID}:F:F2`]);
     });
 });

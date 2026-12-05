@@ -10,6 +10,13 @@ import { topLevelMarkerLineIndexes } from './agentMarkerLines.js';
 export const DECLINE_MARKER = 'PROPR_DECLINED:';
 
 /** The only reasons a selected finding may be declined for. */
+/**
+ * The `PROPR_BLOCKED:` marker (core's `BLOCKER_MARKER`). A top-level blocker
+ * line ends a decline's explanation and is never removed with it, so blocker
+ * detection still sees it in the published message.
+ */
+const BLOCKER_MARKER_LINE = 'PROPR_BLOCKED:';
+
 export const DECLINE_REASONS = ['not_reproduced', 'already_fixed', 'contradicts_decision', 'immaterial'] as const;
 
 export type DeclineReason = typeof DECLINE_REASONS[number];
@@ -54,8 +61,9 @@ function parseDeclineLine(text: string): DeclinedFindingReport {
 
 /**
  * Extracts the decline lines from an agent's final message. A decline's
- * explanation continues on the following non-blank lines until a blank line or
- * the next decline. Every extracted line is removed from the returned prose,
+ * explanation continues on the following non-blank lines until a blank line,
+ * the next decline or a top-level `PROPR_BLOCKED:` line (which stays in the
+ * prose). Every extracted line is removed from the returned prose,
  * whether or not its id and reason turn out to be valid; a message without
  * decline lines is returned unchanged.
  */
@@ -64,12 +72,12 @@ export function extractDeclinedFindings(message: string | null | undefined): Dec
     const lines = message.replace(/\r\n?/g, '\n').split('\n');
     const starts = topLevelMarkerLineIndexes(lines, DECLINE_MARKER);
     if (starts.length === 0) return { reports: [], prose: message };
-    const startSet = new Set(starts);
+    const stops = new Set([...starts, ...topLevelMarkerLineIndexes(lines, BLOCKER_MARKER_LINE)]);
     const removed = new Set<number>();
     const reports = starts.map(start => {
         const parts = [lines[start].trimStart().slice(DECLINE_MARKER.length)];
         removed.add(start);
-        for (let index = start + 1; index < lines.length && lines[index].trim() && !startSet.has(index); index++) {
+        for (let index = start + 1; index < lines.length && lines[index].trim() && !stops.has(index); index++) {
             parts.push(lines[index]);
             removed.add(index);
         }
