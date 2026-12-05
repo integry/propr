@@ -193,10 +193,10 @@ test('/deploy queues one task with the skill and both servers only when the writ
   assert.equal((await f.resolve('/deploy', { target: 'issue' })).status, 'none');
 });
 
-test('/deploy production: the instruction states preview only until "Allow production deploys from commands" is on, from the installation\'s saved settings', async t => {
+test('/deploy production: the Vercel instruction states preview only until "Allow production deploys from commands" is on, from the installation\'s saved settings', async t => {
   const f = await fixture(t);
-  await f.setUp[CF]();
-  await f.plugins.setCommandWrite('1', CF, 'deploy', true);
+  await f.setUp[VC]();
+  await f.plugins.setCommandWrite('1', VC, 'deploy', true);
   const instruction = async (body: string) => {
     const resolved = await f.resolve(body);
     assert.equal(resolved.status, 'resolved');
@@ -206,12 +206,29 @@ test('/deploy production: the instruction states preview only until "Allow produ
   assert.match(off, /^- Allowed target: preview only\. "Allow production deploys from commands" is off, so refuse a production request and explain how to allow it\.$/m);
   assert.match(off, /^- Default project per repository for owner\/app: not set$/m);
 
-  await f.plugins.updateSettings('1', CF, { accountId: '0123456789abcdef0123456789abcdef', projects: { 'Owner/App': 'app-pages' }, allowProductionDeploys: true });
+  await f.plugins.updateSettings('1', VC, { teamId: 'team_1', projects: { 'Owner/App': 'app-site' }, allowProductionDeploys: true });
   const on = await instruction('/deploy production');
   assert.match(on, /^- Allowed target: preview by default; production only when the argument explicitly asks for production/m);
-  assert.match(on, /^- Account ID: "0123456789abcdef0123456789abcdef"$/m);
-  assert.match(on, /^- Default project per repository for owner\/app: "app-pages"$/m);
+  assert.match(on, /^- Default project per repository for owner\/app: "app-site"$/m);
   assert.doesNotMatch(on, /Allowed target: preview only/);
+});
+
+test('/deploy production on Cloudflare: previews only, no production switch to save, and the instruction never offers production', async t => {
+  const f = await fixture(t);
+  await f.setUp[CF]();
+  for (const command of ['deploy', 'deploy-cloudflare']) await f.plugins.setCommandWrite('1', CF, command, true);
+  await assert.rejects(f.plugins.updateSettings('1', CF, { allowProductionDeploys: true }), /allowProductionDeploys is not a setting of this plugin/);
+  await f.plugins.updateSettings('1', CF, { accountId: '0123456789abcdef0123456789abcdef', projects: { 'Owner/App': 'app-pages' } });
+  for (const command of ['deploy', 'deploy-cloudflare']) {
+    const resolved = await f.resolve(`/${command} production`);
+    assert.equal(resolved.status, 'resolved');
+    const text = resolved.status === 'resolved' ? resolved.run.instruction : '';
+    assert.match(text, /The target is always a preview: this command never deploys to production, whatever the argument says/);
+    assert.match(text, /When the argument asks for production, deploy nothing: reply that this command deploys previews only, that production follows the merge/);
+    assert.doesNotMatch(text, /Allowed target|Allow production deploys|production only when|when production is allowed/i);
+    assert.match(text, /^- Account ID: "0123456789abcdef0123456789abcdef"$/m);
+    assert.match(text, /^- Default project per repository for owner\/app: "app-pages"$/m);
+  }
 });
 
 test('with Cloudflare and Vercel enabled the specific commands work and plain /deploy follows the shared-command owner setting', async t => {

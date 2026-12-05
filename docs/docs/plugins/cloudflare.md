@@ -1,7 +1,7 @@
 ---
 sidebar_label: "Cloudflare"
 title: "Cloudflare plugin"
-description: "Deploy a pull request as a Cloudflare Pages or Workers preview from a /deploy comment, through Cloudflare's API MCP server: setup, the API token permissions to grant, production deploys, rollbacks and a smoke test."
+description: "Deploy a pull request as a Cloudflare Pages or Workers preview from a /deploy comment, through Cloudflare's API MCP server: setup, the API token permissions to grant, why production follows the merge, rollbacks and a smoke test."
 ---
 # Cloudflare
 
@@ -24,8 +24,8 @@ apply as to any write server.
   write access gets it, for that one run. The agent makes every API call of
   the deploy through it, the reads included.
 - **Skill** `cloudflare-deploy`: detect a Pages project or a Worker and the
-  framework, never create a project, deploy a preview unless production is
-  allowed and asked for, report the URL and how to roll back.
+  framework, never create a project, deploy a preview (never production),
+  report the URL and how to roll back.
 - **Commands** `/deploy` (shared with other deployment plugins) and
   `/deploy-cloudflare`, on pull requests.
 - **Automation template** "Deploy preview when review reaches the goal
@@ -41,9 +41,8 @@ apply as to any write server.
 | Worker with Workers Builds | A push to a non-production branch already builds a Preview: the agent finds the build of exactly the head commit (not another build of the same branch name) and reports its Preview URL. A build of the production branch is never reported as a preview. |
 | Direct Upload Pages project, or a Worker deployed with Wrangler only | Nothing is deployed: that needs Wrangler on a build machine. The reply says the project needs a Git connection or Workers Builds. |
 
-Cloudflare builds **production** from the project's production branch only.
-Even with production allowed, the agent never deploys a pull request branch to
-production; it replies that production follows the merge.
+Cloudflare builds **production** from the project's production branch only,
+so the plugin deploys previews only (see [Production](#production)).
 
 ## Write access and who can run it
 
@@ -56,12 +55,13 @@ production; it replies that production follows the merge.
 Otherwise ProPR replies with which of the two is missing and starts nothing.
 See [Plugin Commands](../features/pr-commands.md#plugin-commands).
 
-## Production deploys
+## Production
 
-**Allow production deploys from commands** is off by default. While it is off,
-the task's instruction states "Allowed target: preview only", and
-`/deploy production` is refused with a reply naming the setting. Deploys spend
-your Cloudflare account's resources; keep previews as the default.
+`/deploy` and `/deploy-cloudflare` deploy previews only; there is no setting
+that allows production. Cloudflare builds production from the project's
+production branch, so production follows the merge of the pull request.
+`/deploy production` deploys nothing and replies that the command deploys
+previews only and that production follows the merge.
 
 ## Permissions to grant
 
@@ -86,8 +86,7 @@ token needs Account Settings Read only (for `whoami`).
 3. **Connections**: set both tokens.
 4. **Settings**: **Account ID**, **Default project per repository** (`owner/repo`
    → Pages project or Worker name; unmapped repositories use the `name` in
-   their Wrangler configuration), and **Allow production deploys from
-   commands** (off).
+   their Wrangler configuration).
 5. Optional: limit the plugin to the repositories deployed with Cloudflare.
 6. **Enable**, then switch on write access for `/deploy` and
    `/deploy-cloudflare` under **Commands**.

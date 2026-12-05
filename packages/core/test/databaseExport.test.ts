@@ -87,6 +87,8 @@ test('real WAL writer: coherent restorable customer database, integrity, metadat
   let grantId: string;
   try {
     await createCommandSettings(grants);
+    // A grant is made only while its command's write switch is on.
+    await grants('plugin_command_settings').insert({ plugin_id: 'example-pack', command: 'deploy', allow_write: true, updated_by: '1', updated_at: Date.now() });
     grantId = await createPluginCommandWriteGrant(grants, {
       pluginId: 'example-pack', command: 'deploy', repository: 'acme/app', number: 42, actor: '1', servers: ['example-write'],
     });

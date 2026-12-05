@@ -6,7 +6,7 @@ import {
 import logger from '../utils/logger.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
-import { commandKey, createPluginCommandWriteGrant, discardPluginCommandWriteGrant, readPluginCommandAccess, type PluginCommandAccess } from './pluginCommandSettings.js';
+import { PluginCommandWriteRevokedError, commandKey, createPluginCommandWriteGrant, discardPluginCommandWriteGrant, readPluginCommandAccess, type PluginCommandAccess } from './pluginCommandSettings.js';
 
 /**
  * Slash commands contributed by plugins (`contributes.commands`), resolved
@@ -188,14 +188,14 @@ export const githubWritePermission: RepositoryWritePermission = async (repositor
 };
 
 const writeNeeded = (run: Pick<PluginCommandRun, 'command' | 'pluginName'>) => `/${run.command} of the ${run.pluginName} plugin needs write access`;
+const writeSwitchOff = (run: Pick<PluginCommandRun, 'command' | 'pluginName'>) =>
+  `${writeNeeded(run)}, and an administrator has not allowed it: "Allow this command to use write access" is off for /${run.command} on the Plugins page. Nothing was started.`;
 
 /** Why a `needsWrite` command may not run for this comment from what ProPR stores, or null when only the commenter's permission is left to check. */
 function storedWriteRefusal(request: PluginCommandRequest, match: Match, access: PluginCommandAccess): string | null {
   const { manifest, command } = match;
   const who = writeNeeded({ command: command.name, pluginName: manifest.name });
-  if (!access.writeAllowed.has(commandKey(manifest.id, command.name))) {
-    return `${who}, and an administrator has not allowed it: "Allow this command to use write access" is off for /${command.name} on the Plugins page. Nothing was started.`;
-  }
+  if (!access.writeAllowed.has(commandKey(manifest.id, command.name))) return writeSwitchOff({ command: command.name, pluginName: manifest.name });
   if (!request.author || request.number === undefined) return `${who}, and ProPR could not tell who ran it. Nothing was started.`;
   return null;
 }
@@ -257,7 +257,9 @@ export async function matchPluginCommand(request: PluginCommandRequest, deps: Pl
  * Settle a matched command's pending write authorization: refused unless the
  * commenter has write permission on the repository; otherwise its single-use
  * write grant is created and the run carries it. Any other resolution is
- * returned unchanged. A failed permission read or grant write throws.
+ * returned unchanged. The grant is made only while the command's write switch
+ * is still on: a switch-off since the match refuses the command. A failed
+ * permission read or grant write throws.
  */
 export async function authorizePluginCommandWrite<R extends MatchedPluginCommand>(resolution: R, deps: Pick<PluginCommandDependencies, 'database' | 'writePermission' | 'now'>): Promise<R | WriteAuthorizationOutcome> {
   if (resolution.status !== 'resolved' || !resolution.pendingWrite) return resolution;
@@ -266,7 +268,13 @@ export async function authorizePluginCommandWrite<R extends MatchedPluginCommand
     return { status: 'refused', pluginId: run.pluginId, pluginName: run.pluginName, command: run.command, message: `${writeNeeded(run)}: only people with write permission on ${write.repository} can run it. Nothing was started.` };
   }
   const scope = { pluginId: run.pluginId, command: run.command, repository: write.repository, number: write.number };
-  const id = await createPluginCommandWriteGrant(deps.database, { ...scope, actor: write.author, servers: write.servers }, deps.now?.());
+  let id: string;
+  try {
+    id = await createPluginCommandWriteGrant(deps.database, { ...scope, actor: write.author, servers: write.servers }, deps.now?.());
+  } catch (error) {
+    if (!(error instanceof PluginCommandWriteRevokedError)) throw error;
+    return { status: 'refused', pluginId: run.pluginId, pluginName: run.pluginName, command: run.command, message: writeSwitchOff(run) };
+  }
   return { status: 'resolved', run: { ...run, writeGrant: { id, repository: write.repository, number: write.number, servers: write.servers } } };
 }
 

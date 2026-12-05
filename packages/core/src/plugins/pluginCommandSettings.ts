@@ -13,7 +13,10 @@ import { PluginError } from './pluginState.js';
  *   when several enabled plugins offer it for a repository.
  * - A write grant: made when a `needsWrite` command is accepted (the switch is
  *   on and the commenter has write permission) and consumed once, by the run
- *   it was made for. A retry or a later follow-up finds it consumed.
+ *   it was made for. A retry or a later follow-up finds it consumed. Switching
+ *   the command's write access off deletes its unused grants, so a run queued
+ *   before the switch-off starts with read servers only, even after the
+ *   switch is turned on again.
  */
 
 /** How long an accepted command's write grant waits for its run to start. */
@@ -69,7 +72,12 @@ export async function pluginCommandSettingViews(database: Knex, manifest: Plugin
   });
 }
 
-/** Switch a `needsWrite` command's write access on or off. Returns the audit detail. */
+/**
+ * Switch a `needsWrite` command's write access on or off. Returns the audit
+ * detail. Switching it off also deletes the command's unused write grants in
+ * the same transaction: an accepted run that has not started yet loses its
+ * write access with the switch (`revokedGrants` in the detail).
+ */
 // eslint-disable-next-line max-params -- the transaction, manifest, command, switch, actor and time are explicit inputs
 export async function setPluginCommandWrite(trx: Knex, manifest: PluginManifest, name: unknown, allowed: unknown, actor: string, now: number): Promise<Record<string, unknown>> {
   if (typeof allowed !== 'boolean') throw new PluginError(400, 'allowed must be true or false');
@@ -79,7 +87,8 @@ export async function setPluginCommandWrite(trx: Knex, manifest: PluginManifest,
   const previous = await trx('plugin_command_settings').where({ plugin_id: manifest.id, command: command.name }).first('allow_write') as Pick<SettingRow, 'allow_write'> | undefined;
   await trx('plugin_command_settings').insert({ plugin_id: manifest.id, command: command.name, allow_write: allowed, updated_by: actor, updated_at: now })
     .onConflict(['plugin_id', 'command']).merge();
-  return { command: command.name, allowWrite: allowed, previous: Boolean(previous?.allow_write) };
+  const revokedGrants = allowed ? 0 : await trx('plugin_command_write_grants').where({ plugin_id: manifest.id, command: command.name }).whereNull('consumed_at').delete();
+  return { command: command.name, allowWrite: allowed, previous: Boolean(previous?.allow_write), ...(allowed ? {} : { revokedGrants }) };
 }
 
 /**
@@ -113,13 +122,34 @@ export async function deletePluginCommandSettings(trx: Knex, pluginId: string): 
 /** What a write grant is bound to: the command run it was made for. */
 export interface PluginCommandWriteGrantScope { pluginId: string; command: string; repository: string; number: number }
 
-/** Record the explicit write authorization of one accepted `needsWrite` command run; returns its id. */
+/** Raised when a command's write access was switched off after intake read it: no grant is made. */
+export class PluginCommandWriteRevokedError extends Error {
+  constructor(readonly pluginId: string, readonly command: string) { super(`Write access of /${command} (${pluginId}) is off`); }
+}
+
+/** Is the command's write switch on now (inside `trx`, holding its row until the transaction ends)? */
+async function commandWriteOn(trx: Knex, pluginId: string, command: string): Promise<boolean> {
+  const query = trx('plugin_command_settings').where({ plugin_id: pluginId, command, allow_write: true });
+  const row = await (trx.client.config.client === 'better-sqlite3' ? query : query.forUpdate()).first('plugin_id');
+  return Boolean(row);
+}
+
+/**
+ * Record the explicit write authorization of one accepted `needsWrite` command
+ * run; returns its id. The switch is read again in the same transaction as the
+ * insert (its row held until commit), so a switch-off made while intake
+ * checked the commenter's permission is never followed by a new grant: that
+ * throws `PluginCommandWriteRevokedError` instead.
+ */
 export async function createPluginCommandWriteGrant(database: Knex, scope: PluginCommandWriteGrantScope & { actor: string; servers: string[] }, now: number = Date.now()): Promise<string> {
   const id = randomUUID();
-  await database('plugin_command_write_grants').where('expires_at', '<=', now).delete();
-  await database('plugin_command_write_grants').insert({
-    id, plugin_id: scope.pluginId, command: scope.command, repository: scope.repository.toLowerCase(), number: scope.number, actor: scope.actor,
-    servers: JSON.stringify(scope.servers), created_at: now, expires_at: now + PLUGIN_COMMAND_WRITE_GRANT_TTL_MS,
+  await database.transaction(async trx => {
+    if (!await commandWriteOn(trx, scope.pluginId, scope.command)) throw new PluginCommandWriteRevokedError(scope.pluginId, scope.command);
+    await trx('plugin_command_write_grants').where('expires_at', '<=', now).delete();
+    await trx('plugin_command_write_grants').insert({
+      id, plugin_id: scope.pluginId, command: scope.command, repository: scope.repository.toLowerCase(), number: scope.number, actor: scope.actor,
+      servers: JSON.stringify(scope.servers), created_at: now, expires_at: now + PLUGIN_COMMAND_WRITE_GRANT_TTL_MS,
+    });
   });
   return id;
 }
@@ -135,13 +165,15 @@ export async function discardPluginCommandWriteGrant(database: Knex, id: string)
 /**
  * Consume a write grant for the run starting now: the write servers it
  * covers, or null when it was already consumed (a retry or a later run), has
- * expired, or was made for another command run. Single use: of concurrent
- * callers only one gets the servers.
+ * expired, was made for another command run, or its command's write access
+ * is off now. Single use: of concurrent callers only one gets the servers.
  */
 export async function consumePluginCommandWriteGrant(database: Knex, id: unknown, scope: PluginCommandWriteGrantScope & { taskId: string }, now: number = Date.now()): Promise<string[] | null> {
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) return null;
   const where = { id, plugin_id: scope.pluginId, command: scope.command, repository: scope.repository.toLowerCase(), number: scope.number };
   const updated = await database('plugin_command_write_grants').where(where).whereNull('consumed_at').where('expires_at', '>', now)
+    .whereExists(q => q.select('plugin_id').from('plugin_command_settings')
+      .where({ plugin_id: scope.pluginId, command: scope.command, allow_write: true }))
     .update({ consumed_at: now, consumed_by: scope.taskId.slice(0, 255) });
   if (updated !== 1) return null;
   const row = await database('plugin_command_write_grants').where({ id }).first('servers') as { servers: string } | undefined;

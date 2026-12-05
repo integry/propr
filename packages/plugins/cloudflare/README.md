@@ -4,7 +4,8 @@ Deploy a pull request to Cloudflare from a comment. `/deploy` (or
 `/deploy-cloudflare`) on a pull request queues one follow-up task in which the
 agent deploys the pull request's branch as a **Cloudflare Pages or Workers
 preview** through Cloudflare's API MCP server and replies with the URL and how
-to roll back. Production only when an administrator allows it. The plugin is
+to roll back. Previews only: production follows the merge into the
+project's production branch. The plugin is
 declarative: a manifest, a skill and an automation template; no handlers.
 User documentation:
 [`docs/docs/plugins/cloudflare.md`](../../../docs/docs/plugins/cloudflare.md).
@@ -14,12 +15,12 @@ User documentation:
 | File | What it is |
 | --- | --- |
 | `manifest.json` | Two API token connections, the read server `cloudflare` and the deploy server `cloudflare-write` (both Cloudflare's API MCP server), the skill, the template, `/deploy` and `/deploy-cloudflare`, and the settings. |
-| `skills/cloudflare-deploy/` | How to deploy this repository type: detect Pages or Worker and the framework, never create a project, deploy a preview unless production is allowed and asked for, report the URL and how to roll back. |
+| `skills/cloudflare-deploy/` | How to deploy this repository type: detect Pages or Worker and the framework, never create a project, deploy a preview (never production), report the URL and how to roll back. |
 | `automation-templates/deploy-preview-ready/` | "Deploy preview when review reaches the goal (Cloudflare)": a dry-run report of pull requests whose review reached the goal. It cannot check for an existing preview (the read server cannot read deployments) and never deploys. |
 | `fixtures/tools.json` | The tools of Cloudflare's API MCP server as its README lists them, with their access, captured 2026-11-17. |
 
 Tests: `packages/plugins/test/deployPlugins.test.ts` (manifest, allow-lists
-against the fixture, the instruction `/deploy` queues for each setting, the
+against the fixture, the instruction `/deploy` queues, the
 skill and the template) and `packages/core/test/deployPlugins.test.ts`
 (install, connect and enable give both items, only the read item auto-applied; `/deploy` write authorization; two deployment plugins sharing
 `/deploy`; the template offered only while enabled).
@@ -43,9 +44,8 @@ skill and the template) and `packages/core/test/deployPlugins.test.ts`
 - **Skill `cloudflare-deploy`** and the **template**.
 - **Commands** (`prompt`, pull requests only, `needsWrite`): `/deploy` (shared
   with other deployment plugins) and `/deploy-cloudflare`. The task's
-  instruction states the account id, the repository's default project and the
-  **allowed target**: preview only, unless "Allow production deploys from
-  commands" is on.
+  instruction states the account id and the repository's default project;
+  the target is always a preview.
 
 How a preview is made: a **Git-connected Pages project** gets a deployment of
 the pull request's branch through Pages' "create deployment" endpoint (with
@@ -63,8 +63,9 @@ commit. Projects without a Git connection (Direct Upload, or a
 Worker deployed with Wrangler only) are not deployed: that needs Wrangler on a
 build machine, which the agent does not run. Cloudflare builds production from
 the production branch only, so the agent never deploys a pull request branch
-to production, even when production is allowed; it says that production
-follows the merge.
+to production; a `/deploy production` request deploys nothing, and the reply
+says that the command deploys previews only and production follows the
+merge.
 
 ## Settings
 
@@ -72,7 +73,6 @@ follows the merge.
 | --- | --- | --- |
 | Account ID (`accountId`) | none | The account the projects are in, passed as `account_id`. |
 | Default project per repository (`projects`) | none | `owner/repo` → Pages project or Worker name. Unmapped repositories use the `name` in their Wrangler configuration. |
-| Allow production deploys from commands (`allowProductionDeploys`) | off | Off: `/deploy production` is refused with an explanation. |
 
 ## Permissions to grant (narrowest that allow preview deploys)
 
@@ -97,8 +97,7 @@ the account id from an account token.
 1. In Cloudflare, create the two tokens above.
 2. In ProPR, **Plugins → Cloudflare → Install**. It asks for no permissions.
 3. **Connections**: set **Read-only API token** and **Deploy API token**.
-4. **Settings**: the account id, the default project per repository, and leave
-   **Allow production deploys from commands** off unless you want it.
+4. **Settings**: the account id and the default project per repository.
 5. Optional: **Repositories**, limit the plugin to the repositories deployed
    with Cloudflare.
 6. **Enable**. Then, under **Commands**, switch on **Allow this command to use
@@ -147,8 +146,9 @@ before a release:
       branch name also exists in the connected repository: nothing is
       deployed, and the reply says the project is connected to a different
       repository.
-- [ ] Comment `/deploy production` with the production setting off: the reply
-      refuses and names the setting; no deployment is created.
+- [ ] Comment `/deploy production`: the reply says the command deploys
+      previews only and production follows the merge; no deployment is
+      created.
 - [ ] Map a repository to a project that does not exist: nothing is
       deployed, and no project is created (check the account's projects).
 - [ ] Remove the deploy token's Cloudflare Pages Edit permission: the reply

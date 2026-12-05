@@ -79,7 +79,7 @@ test('a needsWrite command is refused until an administrator allows it, and then
   await f.store.setCommandWrite('1', ONE, 'deploy-one-release', false);
   assert.equal((await f.resolve('/deploy-one-release')).status, 'refused');
   assert.deepEqual((await f.audit(ONE)).filter(e => e.action === 'set_command_write').map(e => e.detail), [
-    { command: 'deploy-one-release', allowWrite: false, previous: true },
+    { command: 'deploy-one-release', allowWrite: false, previous: true, revokedGrants: 1 },
     { command: 'deploy-one-release', allowWrite: true, previous: false },
   ]);
 });
@@ -139,6 +139,68 @@ test('the write grant is consumed once, by the run it was made for: a retry or a
   const late = await f.resolve('/deploy-one-release');
   if (late.status !== 'resolved') return assert.fail('resolved');
   assert.equal(await consumePluginCommandWriteGrant(f.database, late.run.writeGrant!.id, { ...scope, taskId: 'task-2' }, Date.now() + 25 * 60 * 60 * 1000), null);
+});
+
+test('switching a command\'s write access off revokes its accepted, unstarted grants: the queued run starts with read servers only, even after the switch is on again', async t => {
+  const f = await fixture(t);
+  await f.enable(ONE);
+  await f.enable(TWO);
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', true);
+  await f.store.setCommandWrite('1', TWO, 'deploy-two-release', true);
+  const scope = { pluginId: ONE, command: 'deploy-one-release', repository: 'owner/app', number: 42 };
+  const accept = async (body = '/deploy-one-release') => {
+    const resolved = await f.resolve(body);
+    if (resolved.status !== 'resolved' || !resolved.run.writeGrant) return assert.fail('accepted with a write grant');
+    return resolved.run.writeGrant;
+  };
+  const row = (id: string) => f.database('plugin_command_write_grants').where({ id }).first();
+
+  // Accepted, then switched off before the job starts: the first redemption gets nothing.
+  const queued = await accept();
+  const started = await accept();
+  assert.deepEqual(await consumePluginCommandWriteGrant(f.database, started.id, { ...scope, taskId: 'already-running' }), started.servers);
+  const otherCommand = await accept('/deploy-two-release');
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', false);
+  assert.equal(await row(queued.id), undefined, 'the unused grant is deleted with the switch-off');
+  assert.equal(await consumePluginCommandWriteGrant(f.database, queued.id, { ...scope, taskId: 'queued-run' }), null);
+  assert.equal((await row(started.id)).consumed_by, 'already-running', 'a consumed grant stays as the record of its run');
+  assert.ok(await row(otherCommand.id), 'another command\'s grant is untouched');
+  assert.deepEqual((await f.audit(ONE)).find(e => e.action === 'set_command_write')?.detail, { command: 'deploy-one-release', allowWrite: false, previous: true, revokedGrants: 1 });
+
+  // Accepted, switched off, then on again: the grant accepted before the switch-off stays revoked.
+  const beforeOff = await accept().catch(() => null);
+  assert.equal(beforeOff, null, 'refused while off');
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', true);
+  const again = await accept();
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', false);
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', true);
+  assert.equal(await consumePluginCommandWriteGrant(f.database, again.id, { ...scope, taskId: 'queued-run-2' }), null, 'switching on again does not restore it');
+  // A command accepted after the switch is on again gets its own working grant.
+  const fresh = await accept();
+  assert.deepEqual(await consumePluginCommandWriteGrant(f.database, fresh.id, { ...scope, taskId: 'fresh-run' }), fresh.servers);
+});
+
+test('a switch-off while intake checks the commenter\'s permission refuses the command with no grant, and a grant is never redeemed while the switch is off', async t => {
+  const f = await fixture(t);
+  await f.enable(ONE);
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', true);
+  const grants = async () => Number((await f.database('plugin_command_write_grants').count({ n: '*' }).first())?.n);
+  const matched = await f.match('/deploy-one-release');
+  assert.equal(matched.status, 'resolved');
+  // The administrator switches it off while GitHub is being asked about the commenter.
+  const racing = { ...f.deps, writePermission: async () => { await f.store.setCommandWrite('1', ONE, 'deploy-one-release', false); return true; } };
+  const outcome = await authorizePluginCommandWrite(matched, racing);
+  assert.equal(outcome.status, 'refused');
+  if (outcome.status === 'refused') assert.match(outcome.message, /an administrator has not allowed it: "Allow this command to use write access" is off for \/deploy-one-release on the Plugins page\. Nothing was started\.$/);
+  assert.equal(await grants(), 0);
+
+  // Redemption itself requires the switch to be on, whatever row is left.
+  await f.store.setCommandWrite('1', ONE, 'deploy-one-release', true);
+  const accepted = await f.resolve('/deploy-one-release');
+  if (accepted.status !== 'resolved') return assert.fail('resolved');
+  await f.database('plugin_command_settings').where({ plugin_id: ONE, command: 'deploy-one-release' }).update({ allow_write: false });
+  const scope = { pluginId: ONE, command: 'deploy-one-release', repository: 'owner/app', number: 42 };
+  assert.equal(await consumePluginCommandWriteGrant(f.database, accepted.run.writeGrant!.id, { ...scope, taskId: 'run' }), null);
 });
 
 test('an unused write grant of a command that was not queued is deleted; a consumed grant stays as the record of its run', async t => {

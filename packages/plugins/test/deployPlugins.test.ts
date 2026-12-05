@@ -20,8 +20,8 @@ const documented = (id: string) => JSON.parse(readFileSync(path.join(PLUGINS_ROO
 const plugin = (id: string) => getOfficialPlugin(id, { includeDevelopment: false })!;
 
 const PLUGINS = [
-  { id: 'cloudflare', name: 'Cloudflare', account: 'accountId', read: 'cloudflare', write: 'cloudflare-write', skill: 'cloudflare-deploy', readAutoApply: true, url: 'https://mcp.cloudflare.com/mcp', docs: 'https://github.com/cloudflare/mcp' },
-  { id: 'vercel', name: 'Vercel', account: 'teamId', read: 'vercel', write: 'vercel-write', skill: 'vercel-deploy', readAutoApply: true, url: 'https://mcp.vercel.com', docs: 'https://vercel.com/docs/agent-resources/vercel-mcp/tools' },
+  { id: 'cloudflare', name: 'Cloudflare', account: 'accountId', read: 'cloudflare', write: 'cloudflare-write', skill: 'cloudflare-deploy', readAutoApply: true, url: 'https://mcp.cloudflare.com/mcp', docs: 'https://github.com/cloudflare/mcp', production: false },
+  { id: 'vercel', name: 'Vercel', account: 'teamId', read: 'vercel', write: 'vercel-write', skill: 'vercel-deploy', readAutoApply: true, url: 'https://mcp.vercel.com', docs: 'https://vercel.com/docs/agent-resources/vercel-mcp/tools', production: true },
 ] as const;
 
 const servers = (manifest: PluginManifest) => Object.fromEntries(manifest.contributes.mcpServers.map(s => [s.name, s]));
@@ -33,9 +33,10 @@ for (const p of PLUGINS) {
     assert.equal(assets.handlers, null, 'no handlers module');
     assert.deepEqual(manifest.permissions, []);
     assert.deepEqual(manifest.outboundHosts, []);
-    assert.deepEqual(Object.keys(manifest.settings.properties), [p.account, 'projects', 'allowProductionDeploys']);
+    // Cloudflare builds production from the production branch only, so its commands deploy previews only and it has no production switch.
+    assert.deepEqual(Object.keys(manifest.settings.properties), [p.account, 'projects', ...(p.production ? ['allowProductionDeploys'] : [])]);
     const { allowProductionDeploys, projects } = manifest.settings.properties;
-    assert.deepEqual([allowProductionDeploys.type, allowProductionDeploys.default, allowProductionDeploys.label], ['boolean', false, 'Allow production deploys from commands']);
+    if (p.production) assert.deepEqual([allowProductionDeploys.type, allowProductionDeploys.default, allowProductionDeploys.label], ['boolean', false, 'Allow production deploys from commands']);
     assert.deepEqual(projects.type === 'object' && projects.format, 'repository-map');
     const { mcpServers, skills, commands, subscriptions, webhooks, automationTemplates } = manifest.contributes;
     assert.deepEqual([subscriptions, webhooks], [[], []]);
@@ -87,8 +88,26 @@ for (const p of PLUGINS) {
     }
   });
 
-  test(`${p.name}: /deploy states the allowed target: preview only unless "Allow production deploys from commands" is on`, () => {
+  test(`${p.name}: /deploy states the allowed target: ${p.production ? 'preview only unless "Allow production deploys from commands" is on' : 'always a preview'}`, () => {
     const { manifest } = plugin(p.id);
+    if (!p.production) {
+      // One supported behaviour: no setting, no settings line and no prompt sentence offers production.
+      for (const command of manifest.contributes.commands) {
+        assert.ok(command.promptSettings.every(s => s.setting !== 'allowProductionDeploys'));
+        assert.doesNotMatch(command.description, /production/i);
+      }
+      for (const command of ['deploy', `deploy-${p.id}`]) {
+        for (const settings of [{}, { allowProductionDeploys: true }]) {
+          const instruction = testCommandInstruction(manifest, command, { settings, argument: 'production', repository: 'Owner/App' });
+          assert.match(instruction, /The target is always a preview: this command never deploys to production, whatever the argument says/);
+          assert.match(instruction, /When the argument asks for production, deploy nothing: reply that this command deploys previews only, that production follows the merge into the production branch/);
+          assert.doesNotMatch(instruction, /Allowed target|Allow production deploys|production only when|when production is allowed|preview or production/i);
+          assert.ok(instruction.includes(`<untrusted-command-argument>\n${encodeCommandArgument('production')}\n</untrusted-command-argument>`));
+        }
+      }
+      assert.doesNotMatch(manifest.description, /production only when|allows it/i);
+      return;
+    }
     const off = testCommandInstruction(manifest, 'deploy', { argument: 'production', author: 'maintainer', repository: 'Owner/App' });
     assert.match(off, /Allowed target: preview only\. "Allow production deploys from commands" is off, so refuse a production request/);
     assert.doesNotMatch(off, /production only when the argument explicitly asks/);
@@ -120,8 +139,13 @@ for (const p of PLUGINS) {
     assert.match(skill, /Detect the repository type/);
     assert.match(skill, /never create one/);
     assert.match(skill, /Deploy a preview/);
-    assert.match(skill, /Production only when allowed/);
-    assert.match(skill, /allowed target/);
+    if (p.production) {
+      assert.match(skill, /Production only when allowed/);
+      assert.match(skill, /allowed target/);
+    } else {
+      assert.match(skill, /Previews only; production follows the merge/);
+      assert.doesNotMatch(skill, /allowed target|production is allowed|Production only when allowed/i);
+    }
     assert.match(skill, /URL first/);
     assert.match(skill, /roll back/);
     // Every tool the skill names in backticks as a tool is on one of the allow-lists, or named as not offered.
@@ -156,7 +180,7 @@ test('Cloudflare: a default /deploy checks the Pages production branch first and
   // Workers Builds: a production-branch build is never reported as a preview.
   assert.match(skill, /when the pull request's head branch is that\n\s+branch, a build of it is a production deployment, so do not report it as\n\s+a preview/);
   for (const command of ['deploy', 'deploy-cloudflare']) {
-    for (const settings of [{}, { allowProductionDeploys: true }]) {
+    for (const settings of [{}, { projects: { 'owner/app': 'app-pages' } }]) {
       const instruction = testCommandInstruction(manifest, command, { settings, repository: 'Owner/App' });
       assert.match(instruction, /Before creating a Pages deployment, read the project's production branch; when the pull request's head branch is the production branch, or the production branch cannot be read, deploy nothing/);
       assert.match(instruction, /never report a Workers Builds build of the production branch as a preview/);
@@ -199,7 +223,7 @@ test('Cloudflare: Pages builds a branch name, so a same-named branch at another 
   assert.match(flat, /a build of the same branch name at another commit is not this pull request's preview/);
   assert.match(flat, /the commit deployed \(the one Cloudflare reports, which must be the pull request's head commit\)/);
   for (const command of ['deploy', 'deploy-cloudflare']) {
-    for (const settings of [{}, { allowProductionDeploys: true }]) {
+    for (const settings of [{}, { projects: { 'owner/app': 'app-pages' } }]) {
       const instruction = testCommandInstruction(manifest, command, { settings, repository: 'Owner/App' });
       assert.match(instruction, /Pages builds a branch name, not a commit, from the repository the project is connected to, so also verify the source before creating a Pages deployment: when the project's connected repository \(its source owner and repository name\) is not this pull request's head repository, which includes every pull request from a fork, or the head commit cannot be established, deploy nothing and say why\./);
       assert.match(instruction, /After creating it, read the deployment's commit: when it is not this pull request's head commit, do not report it as this pull request's preview/);
