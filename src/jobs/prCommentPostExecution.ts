@@ -37,10 +37,7 @@ import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
 import { declinesForLoop, resolveDeclineReports, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import type { AIReviewComment } from './reviewCommentGatherer.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
-import {
-    isVisualPreviewUploadAuthenticationError,
-    publishPullRequestCommentVisualPreviews,
-} from '../github/visualPreviewAttachments.js';
+import { isVisualPreviewUploadAuthenticationError, publishPullRequestCommentVisualPreviews } from '../github/visualPreviewAttachments.js';
 import type { PullRequestPublication, PublicationSalvage } from './prPublication.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
 import { normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
