@@ -140,7 +140,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists. The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 
@@ -315,6 +315,36 @@ A declined finding is consumed like an addressed one: a later bare `/fix` or
 `/fix all` does not select it again. Naming it explicitly (`/fix F3`) selects
 it again, and that run must implement it or report a blocker; it may not
 decline it a second time.
+
+The next review honours the decline. Every review — a `/review` and each
+[`/ultrafix`](#ultrafix) review cycle — reads ProPR's own fix summary comments on
+the pull request and, when they record declines, adds a **Declined findings**
+section to the review prompt. It lists each declined finding with its id, the
+title and required behavior from the review that raised it, the reason and the
+agent's explanation (only the id, reason and explanation when that review
+comment is gone). A decline counts only while both its hidden marker and its
+item under **Declined Findings** are in the comment: delete the item to
+withdraw the decline; an edited explanation is used as edited. The section
+lists at most 30 declines, the most recent ones, each shortened, and says how
+many were left out. It is trimmed by the [review context budget](#review-context-budget)
+before the original objective.
+
+Fixed rules for the reviewer go with the section, and a `pr_review_prompt`
+override does not replace them:
+
+- A declined finding is not a blocker by default. The reviewer does not report
+  it again and does not lower the score for it.
+- It may be raised again only with new evidence that answers its reason:
+  a concrete reproduction for `not_reproduced`; why the named code does not
+  resolve it for `already_fixed`; why the decision does not cover it for
+  `contradicts_decision`; a reachable trigger and a consequence that matters
+  for `immaterial`.
+- A finding raised again is a new `F#` record with an extra
+  `reraises: <declined id>` field, published as `- **Reraises:** F3`.
+- The Overall Evaluation lists each declined finding on one line as accepted
+  or raised again.
+
+A pull request without declines gets exactly the prompt it got before.
 
 Two separate time windows govern which comments `/fix` touches:
 
