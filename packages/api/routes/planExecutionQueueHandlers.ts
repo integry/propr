@@ -30,7 +30,11 @@ export function createQueueRemainingHandler(deps: PlanIssueDeps) {
       const { settings, error } = parseImplementationSettingsOverrides(req.body ?? {});
       if (error) { res.status(400).json({ error }); return; }
       const contextConfig = parseContextConfig(ownership.draft!.context_config);
-      const { useEpic, autoMerge } = resolveImplementationSettings(settings, contextConfig);
+      // An active execution is extended on its own terms; the request's toggles cannot redefine it.
+      const active = await getEpicExecutionQueue(draftId);
+      const { useEpic, autoMerge } = active?.status === 'active'
+        ? { useEpic: active.useEpic, autoMerge: active.autoMerge }
+        : resolveImplementationSettings(settings, contextConfig);
       const result = await enqueueRemainingBehindRunning({ draftId, repository: `${repositoryParts.owner}/${repositoryParts.repo}`,
         useEpic, autoMerge, contextConfig });
       res.json({ ...result, queue: summarizeEpicQueue(await getEpicExecutionQueue(draftId)) });

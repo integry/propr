@@ -3,6 +3,8 @@ import { GitHubRateLimitError, withGitHubCaller } from '../auth/githubRateLimit.
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { loadValidTriggerLabels } from '../config/configManager.js';
 import {
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    loadAutoResolveMergeConflictsMaxAttempts,
     loadAutoResolveRepositoryConfigs,
     loadEffectiveAutoResolveMergeConflicts,
     loadInstanceAutoResolveMergeConflicts,
@@ -80,7 +82,7 @@ export interface MergeConflictRedis {
 export const MERGEABILITY_POLL_DELAYS_MS: readonly number[] = [2000, 5000, 10000, 20000];
 export const CONFLICT_DEDUP_TTL_SECONDS = 30 * 60;
 export const CONFLICT_ATTEMPT_WINDOW_SECONDS = 24 * 3600;
-export const MAX_CONFLICT_ATTEMPTS_PER_WINDOW = 3;
+export const MAX_CONFLICT_ATTEMPTS_PER_WINDOW = DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS;
 /** Open PRs evaluated per base-branch push or sweep, per repository. */
 export const MAX_PULL_REQUESTS_PER_FANOUT = 30;
 /** How long a fan-out page cursor survives without being advanced. */
@@ -190,6 +192,8 @@ export interface MaybeQueueConflictResolutionOptions {
     correlationId: string;
     /** Pre-evaluated setting (fan-out evaluates it once per repository). */
     setting?: EffectiveAutoResolveMergeConflicts;
+    /** Pre-loaded 24h per-PR attempt cap (defaults to `auto_resolve_merge_conflicts_max_attempts`). */
+    maxAttemptsPerWindow?: number;
     /** A PR read that already happened (e.g. the priming read of a fan-out). */
     pullRequest?: ConflictPullRequest;
     octokit?: Octokit;
@@ -243,11 +247,12 @@ return 1
 /** Reserves a resolution attempt for one conflict state, atomically enforcing the per-PR allowance. */
 async function reserveAttempt(
     redisClient: MergeConflictRedis,
-    keys: { dedupKey: string; attemptsKey: string }
+    keys: { dedupKey: string; attemptsKey: string },
+    maxAttemptsPerWindow: number,
 ): Promise<'reserved' | 'already_queued' | 'attempt_limit'> {
     const result = await redisClient.eval(
         RESERVE_CONFLICT_ATTEMPT_SCRIPT, 2, keys.dedupKey, keys.attemptsKey,
-        Date.now().toString(), CONFLICT_DEDUP_TTL_SECONDS, MAX_CONFLICT_ATTEMPTS_PER_WINDOW, CONFLICT_ATTEMPT_WINDOW_SECONDS,
+        Date.now().toString(), CONFLICT_DEDUP_TTL_SECONDS, maxAttemptsPerWindow, CONFLICT_ATTEMPT_WINDOW_SECONDS,
     );
     if (result === 'reserved' || result === 'already_queued' || result === 'attempt_limit') return result;
     throw new Error(`Unexpected merge conflict reservation result: ${String(result)}`);
@@ -295,13 +300,18 @@ export async function maybeQueueConflictResolution(options: MaybeQueueConflictRe
         return skip(log, context, 'not_conflicted', { mergeableState: pr.mergeable_state ?? null });
     }
 
+    const maxAttempts = options.maxAttemptsPerWindow ?? await loadAutoResolveMergeConflictsMaxAttempts();
     const keys = {
         dedupKey: getMergeConflictIdempotencyKey({ owner, repo: repoName, prNumber, headSha: pr.head.sha, baseSha: pr.base.sha }),
         attemptsKey: getMergeConflictAttemptsKey({ owner, repo: repoName, prNumber }),
     };
-    const reservation = await reserveAttempt(redisClient, keys);
+    const reservation = await reserveAttempt(redisClient, keys, maxAttempts);
     if (reservation !== 'reserved') {
-        return skip(log, context, reservation, { headSha: pr.head.sha, baseSha: pr.base.sha });
+        return skip(log, context, reservation, {
+            headSha: pr.head.sha,
+            baseSha: pr.base.sha,
+            ...(reservation === 'attempt_limit' ? { maxAttempts } : {}),
+        });
     }
 
     const jobData: MergeConflictJobData = {
@@ -382,6 +392,7 @@ interface FanoutOptions {
     redisClient: MergeConflictRedis;
     correlationId: string;
     setting?: EffectiveAutoResolveMergeConflicts;
+    maxAttemptsPerWindow?: number;
     deps?: MergeConflictDetectionDeps;
 }
 
@@ -421,6 +432,7 @@ export async function evaluateOpenPullRequests(options: FanoutOptions): Promise<
         return [];
     }
 
+    const maxAttemptsPerWindow = options.maxAttemptsPerWindow ?? await loadAutoResolveMergeConflictsMaxAttempts();
     const octokit = await getAuthenticatedOctokit();
     const candidates = await withGitHubCaller('merge_conflict_sweep', () => listFanoutPage(octokit, options, log), true);
     log.info({ repository, baseBranch, trigger, prCount: candidates.length }, 'Merge conflict auto-resolve: evaluating open pull requests');
@@ -429,7 +441,7 @@ export async function evaluateOpenPullRequests(options: FanoutOptions): Promise<
         try {
             results.push(await maybeQueueConflictResolution({
                 owner, repoName, prNumber: candidate.number, trigger, redisClient, correlationId,
-                setting, octokit, deps: { ...deps, pollDelaysMs: [] }, pullRequest: candidate,
+                setting, maxAttemptsPerWindow, octokit, deps: { ...deps, pollDelaysMs: [] }, pullRequest: candidate,
             }));
         } catch (error) {
             log.error({ repository, pullNumber: candidate.number, trigger, error: (error as Error).message }, 'Merge conflict auto-resolve: error evaluating pull request');
@@ -451,9 +463,10 @@ export async function sweepConflictedPullRequests(options: {
 }): Promise<ConflictDetectionResult[]> {
     const correlationId = options.correlationId ?? generateCorrelationId();
     const log = logger.withCorrelation(correlationId);
-    const [repos, instanceDefault] = await Promise.all([
+    const [repos, instanceDefault, maxAttemptsPerWindow] = await Promise.all([
         loadAutoResolveRepositoryConfigs(),
         loadInstanceAutoResolveMergeConflicts(),
+        loadAutoResolveMergeConflictsMaxAttempts(),
     ]);
     const results: ConflictDetectionResult[] = [];
     for (const repository of new Set(options.repositories.map(name => name.trim()).filter(Boolean))) {
@@ -466,7 +479,7 @@ export async function sweepConflictedPullRequests(options: {
         }
         try {
             results.push(...await evaluateOpenPullRequests({
-                owner, repoName, trigger: 'sweep', redisClient: options.redisClient, correlationId, setting, deps: options.deps,
+                owner, repoName, trigger: 'sweep', redisClient: options.redisClient, correlationId, setting, maxAttemptsPerWindow, deps: options.deps,
             }));
         } catch (error) {
             if (error instanceof GitHubRateLimitError) break;

@@ -83,6 +83,14 @@ test('usage pause percent and unproductive-run threshold are readable and writab
   for (const value of ['0', '51', '2.5', 'three', '']) {
     assert.throws(() => parseSettingValue('automation_unproductive_run_threshold', value), /automation_unproductive_run_threshold: must be an integer from 1 to 50/);
   }
+
+  assert.equal(isValidSettingKey('auto_resolve_merge_conflicts_max_attempts'), true);
+  assert.equal(parseSettingValue('auto_resolve_merge_conflicts_max_attempts', '1'), 1);
+  assert.equal(parseSettingValue('auto_resolve_merge_conflicts_max_attempts', '6'), 6);
+  assert.equal(parseSettingValue('auto_resolve_merge_conflicts_max_attempts', '50'), 50);
+  for (const value of ['0', '51', '2.5', 'six', '', '-3']) {
+    assert.throws(() => parseSettingValue('auto_resolve_merge_conflicts_max_attempts', value), /auto_resolve_merge_conflicts_max_attempts: must be an integer from 1 to 50/);
+  }
 });
 
 test('every scalar setting the API saves is a CLI setting key', async () => {

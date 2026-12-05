@@ -1,8 +1,15 @@
-/** Shared by webhook dispatch, App registration, and installation diagnostics. */
+/** Every event webhook dispatch accepts. */
 export const SUPPORTED_WEBHOOK_EVENTS = [
   'issues', 'issue_comment', 'pull_request_review_comment',
   'pull_request', 'check_run', 'check_suite', 'push', 'status',
 ] as const;
+
+/**
+ * The subscriptions of a new App, required by installation diagnostics.
+ * `check_run` is still accepted from Apps that send it, but `check_suite`
+ * covers everything ProPR does with it at a fraction of the traffic.
+ */
+export const GITHUB_APP_DEFAULT_EVENTS = SUPPORTED_WEBHOOK_EVENTS.filter(event => event !== 'check_run');
 
 export const GITHUB_APP_PERMISSIONS = {
   contents: 'write',
@@ -61,7 +68,7 @@ export function buildGithubAppManifest(options: GithubAppManifestOptions) {
     ...(options.setupUrl ? { setup_url: options.setupUrl } : {}),
     callback_urls: [`${base}/api/auth/github/callback`],
     public: false,
-    default_events: [...SUPPORTED_WEBHOOK_EVENTS],
+    default_events: [...GITHUB_APP_DEFAULT_EVENTS],
     default_permissions: {
       ...GITHUB_APP_PERMISSIONS,
       ...(options.allowWorkflowChanges ? { workflows: 'write' as const } : {}),

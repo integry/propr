@@ -18,12 +18,13 @@ import {
 import {
     extractCheckRunFailure,
     extractStatusFailure,
-    postCiFailureFollowup,
+    postCiFailureFollowups,
     type CiFailureEvidence,
 } from './ciFailureFollowup.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
-import { isActedCheckRunAction, isActedCheckSuiteAction, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE } from './webhookEventGates.js';
+import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE } from './webhookEventGates.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
+import { readCheckSuiteFailures } from './checkSuiteFailure.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
 import {
     evaluatePullRequestAutoMerge, resolveDirectMergeMethod, withdrawNativeAutoMergeForUpToDate, withdrawNativeAutoMergeIfUpToDateRequired,
@@ -317,11 +318,6 @@ export async function reevaluatePRAutoMerge(
 }
 
 /**
- * Handles check_run webhook events.
- * Successful check runs drive auto-merge/Ultrafix. Failed check runs can post an
- * automatic follow-up comment when that repository has opted in.
- */
-/**
  * A failure from a check the repository marked non-blocking starts no
  * follow-up; GitHub still shows it, and the check keeps its own history.
  */
@@ -332,6 +328,28 @@ async function unlessNonBlocking(failure: CiFailureEvidence | null, owner: strin
     return null;
 }
 
+/** Reports failures on a PR whose current head they belong to; a failed report is only logged. */
+async function followUpOnFailures(ctx: PRContext, failures: CiFailureEvidence[], correlationId: string): Promise<void> {
+    const { owner, repoName, prNumber, log } = ctx;
+    const { sha } = failures[0];
+    try {
+        const currentPrHead = await getCurrentPRHead(owner, repoName, prNumber);
+        if (currentPrHead !== sha) {
+            log.debug({ owner, repoName, prNumber, failedCiSha: sha, currentPrHead }, 'Failed CI SHA does not match current PR head, skipping follow-up');
+            return;
+        }
+        await postCiFailureFollowups({ owner, repo: repoName, prNumber }, failures, correlationId);
+    } catch (error) {
+        log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Failed to post automatic failed-CI follow-up');
+    }
+}
+
+/**
+ * Handles check_run webhook events, which only Apps subscribed to them send;
+ * check_suite leads to the same work. Successful check runs drive
+ * auto-merge/Ultrafix. Failed check runs can post an automatic follow-up
+ * comment when that repository has opted in.
+ */
 export async function handleCheckRunEvent(
     payload: CheckRunEvent,
     correlationId: string
@@ -365,25 +383,7 @@ export async function handleCheckRunEvent(
     const failure = await unlessNonBlocking(extractCheckRunFailure(payload), owner, repoName);
     if (failure) {
         for (const pr of targetPRs) {
-            try {
-                const currentPrHead = await getCurrentPRHead(owner, repoName, pr.number);
-                if (currentPrHead !== failure.sha) {
-                    log.debug({
-                        owner,
-                        repoName,
-                        prNumber: pr.number,
-                        failedCiSha: failure.sha,
-                        currentPrHead,
-                    }, 'Failed check run SHA does not match current PR head, skipping follow-up');
-                    continue;
-                }
-                await postCiFailureFollowup({ owner, repo: repoName, prNumber: pr.number, evidence: failure }, correlationId);
-            } catch (error) {
-                log.warn(
-                    { owner, repoName, prNumber: pr.number, error: (error as Error).message },
-                    'Failed to post automatic failed-CI follow-up',
-                );
-            }
+            await followUpOnFailures({ owner, repoName, prNumber: pr.number, log }, [failure], correlationId);
         }
         return;
     }
@@ -440,7 +440,9 @@ async function processGreenCheckForPR(ctx: PRContext, headSha: string): Promise<
 
 /**
  * Handles check_suite webhook events. A completed, green suite drives the same
- * auto-merge evaluation and Ultrafix wake-up as a successful check run.
+ * auto-merge evaluation and Ultrafix wake-up as a successful check run, and so
+ * does a suite only non-blocking checks failed. A failing suite posts one
+ * follow-up listing its failed check runs, deduplicated with check_run events.
  */
 export async function handleCheckSuiteEvent(
     payload: CheckSuiteEvent,
@@ -460,8 +462,16 @@ export async function handleCheckSuiteEvent(
 
     if (!isActedCheckSuiteAction(payload.action)) return;
 
-    if (!isPassingCheckSuiteConclusion(suite.conclusion)) {
-        log.debug({ owner, repoName, conclusion: suite.conclusion }, 'check_suite skipped: not success/neutral/skipped');
+    let failures: CiFailureEvidence[] = [];
+    if (isFailingCheckSuiteConclusion(suite.conclusion)) {
+        const read = await readCheckSuiteFailures(owner, repoName, suite);
+        failures = read.failures;
+        if (failures.length === 0 && !read.onlyNonBlocking) {
+            log.debug({ owner, repoName, conclusion: suite.conclusion }, 'check_suite skipped: no failed check run to follow up on');
+            return;
+        }
+    } else if (!isPassingCheckSuiteConclusion(suite.conclusion)) {
+        log.debug({ owner, repoName, conclusion: suite.conclusion }, 'check_suite skipped: neither passing nor failing');
         return;
     }
 
@@ -475,6 +485,10 @@ export async function handleCheckSuiteEvent(
     }
 
     for (const pr of targetPRs) {
+        if (failures.length > 0) {
+            await followUpOnFailures({ owner, repoName, prNumber: pr.number, log }, failures, correlationId);
+            continue;
+        }
         log.debug({ owner, repoName, prNumber: pr.number, conclusion: suite.conclusion }, 'Processing check suite completion for PR');
         await processGreenCheckForPR({ owner, repoName, prNumber: pr.number, log }, suite.head_sha);
     }
@@ -506,25 +520,7 @@ export async function handleStatusEvent(
 
     for (const pr of prs) {
         if (failure) {
-            try {
-                const currentPrHead = await getCurrentPRHead(owner, repoName, pr.number);
-                if (currentPrHead !== failure.sha) {
-                    log.debug({
-                        owner,
-                        repoName,
-                        prNumber: pr.number,
-                        failedCiSha: failure.sha,
-                        currentPrHead,
-                    }, 'Failed status SHA does not match current PR head, skipping follow-up');
-                    continue;
-                }
-                await postCiFailureFollowup({ owner, repo: repoName, prNumber: pr.number, evidence: failure }, correlationId);
-            } catch (error) {
-                log.warn(
-                    { owner, repoName, prNumber: pr.number, error: (error as Error).message },
-                    'Failed to post automatic failed-CI status follow-up',
-                );
-            }
+            await followUpOnFailures({ owner, repoName, prNumber: pr.number, log }, [failure], correlationId);
             continue;
         }
 

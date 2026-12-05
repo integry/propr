@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { CheckRunEvent } from '@octokit/webhooks-types';
 import type { Redis } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getBotUsername, getNonBlockingChecksForRepository, isAutoCiFollowupEnabledForRepository } from '../daemon/configLoader.js';
@@ -11,27 +10,34 @@ import {
     appendCheckToCiFailureComment,
     buildCiFailureHeadMarker,
     editCiFailureComment,
+    oneAtATime,
     scanCiFailureComments,
     type CiFailureCommentScan,
 } from './ciFailureCommentGrouping.js';
-import { buildAnnotationExcerpt, buildCheckSection, buildCommentContent, checkTitle, joinUsefulText } from './ciFailureCommentText.js';
+import { buildAnnotationExcerpt, buildCheckSection, buildCommentContent, checkTitle, countChecksWithinCommentLimit, renderWithinCommentLimit, type ReportedCheck } from './ciFailureCommentText.js';
+import type { CiFailureEvidence } from './ciFailureEvidence.js';
 import { isInfrastructureOnlyFailure } from './ciFailureInfrastructureCheck.js';
 import { loadFailedJobDependencies } from './ciFailureJobDependencies.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
-import { isActedCheckRunAction, isFailureStatusState } from './webhookEventGates.js';
 
 export { buildAnnotationExcerpt } from './ciFailureCommentText.js';
+export {
+    buildCheckRunEvidence,
+    extractCheckRunFailure,
+    extractStatusFailure,
+    isFailingCheckRunConclusion,
+    type CiFailureEvidence,
+    type FailedCheckRunFields,
+} from './ciFailureEvidence.js';
 
 export const CI_FAILURE_FOLLOWUP_MARKER_PREFIX = '<!-- propr:ci-failure-followup';
 const CI_FAILURE_FOLLOWUP_MARKER_RE = /\n?<!-- propr:ci-failure-(?:followup key="[a-f0-9]{64}"|head sha="[^"]*") -->/gu;
 const DEDUPE_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-const FAILING_CHECK_RUN_CONCLUSIONS = new Set([
-    'action_required',
-    'failure',
-    'startup_failure',
-    'timed_out',
-]);
+/** At most this many checks of one report are related to the failed jobs they need; every check is reported. */
+const MAX_CHECKS_WITH_DEPENDENCIES = 30;
+/** Checks read from GitHub at a time, so a large report does not outlive the head it is about. */
+const PREPARE_CONCURRENCY = 10;
 
 export interface CiFailureAnnotation {
     annotation_level?: string | null;
@@ -43,22 +49,13 @@ export interface CiFailureAnnotation {
     raw_details?: string | null;
 }
 
-export interface CiFailureEvidence {
-    kind: 'check_run' | 'status';
-    name: string;
-    state: string;
-    sha: string;
-    url: string;
-    source: string;
-    fallbackExcerpt?: string;
-    checkRunId?: number;
-    annotationsCount?: number;
-}
-
-export interface CiFailureFollowupRequest {
+export interface CiFailureFollowupTarget {
     owner: string;
     repo: string;
     prNumber: number;
+}
+
+export interface CiFailureFollowupRequest extends CiFailureFollowupTarget {
     evidence: CiFailureEvidence;
 }
 
@@ -87,56 +84,6 @@ export interface CiFailureFollowupResult {
      */
     reason: 'posted' | 'updated' | 'disabled' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
     body?: string;
-}
-
-interface StatusFailurePayload {
-    sha: string;
-    state: string;
-    context?: string;
-    description?: string | null;
-    target_url?: string | null;
-    repository: { full_name: string };
-}
-
-export function isFailingCheckRunConclusion(conclusion: string | null | undefined): boolean {
-    return conclusion != null && FAILING_CHECK_RUN_CONCLUSIONS.has(conclusion.toLowerCase());
-}
-
-export function extractCheckRunFailure(payload: CheckRunEvent): CiFailureEvidence | null {
-    if (!isActedCheckRunAction(payload.action) || !isFailingCheckRunConclusion(payload.check_run.conclusion)) return null;
-
-    const output = payload.check_run.output;
-    const fallbackExcerpt = joinUsefulText([output.title, output.summary, output.text]);
-    const [owner, repo] = payload.repository.full_name.split('/');
-    return {
-        kind: 'check_run',
-        name: payload.check_run.name || 'Unnamed check run',
-        state: payload.check_run.conclusion as string,
-        sha: payload.check_run.head_sha,
-        url: payload.check_run.details_url
-            || payload.check_run.html_url
-            || `https://github.com/${owner}/${repo}/commit/${payload.check_run.head_sha}`,
-        source: `check-run:${payload.check_run.name || payload.check_run.id}`,
-        fallbackExcerpt: fallbackExcerpt || undefined,
-        checkRunId: payload.check_run.id,
-        annotationsCount: output.annotations_count,
-    };
-}
-
-export function extractStatusFailure(payload: StatusFailurePayload): CiFailureEvidence | null {
-    if (!isFailureStatusState(payload.state)) return null;
-    const state = payload.state.toLowerCase();
-
-    const context = payload.context?.trim() || 'Commit status';
-    return {
-        kind: 'status',
-        name: context,
-        state,
-        sha: payload.sha,
-        url: payload.target_url || `https://github.com/${payload.repository.full_name}/commit/${payload.sha}`,
-        source: `status:${context}`,
-        fallbackExcerpt: payload.description?.trim() || undefined,
-    };
 }
 
 export function buildCiFailureDedupeKey(request: CiFailureFollowupRequest): string {
@@ -171,71 +118,127 @@ export function buildCiFailureFollowupComment(
     dedupeKey = buildCiFailureDedupeKey(request),
     dependsOn: readonly string[] = [],
 ): string {
+    return renderComment(request, [{ evidence: request.evidence, excerpt: failureExcerpt, dependsOn }], [buildCiFailureFollowupMarker(dedupeKey)]);
+}
+
+function renderComment(target: CiFailureFollowupTarget, checks: ReportedCheck[], markers: string[]): string {
     return [
-        ...buildCommentContent(request, [{ evidence: request.evidence, excerpt: failureExcerpt, dependsOn }]),
+        ...buildCommentContent(target, checks),
         '',
-        buildCiFailureFollowupMarker(dedupeKey),
-        buildCiFailureHeadMarker(request.evidence.sha),
+        ...markers,
+        buildCiFailureHeadMarker(checks[0].evidence.sha),
     ].join('\n');
 }
 
-/**
- * Reports a failing CI source in one bot-authored comment per head commit. A
- * Redis NX claim closes redelivery races for the same source, while the marker
- * scan makes deduplication survive process restarts and Redis expiry. When a
- * comment for the same head exists, the check is added to it instead of
- * posting (best effort: near-simultaneous deliveries may both post, or the
- * later edit may drop the earlier check's entry).
- */
+interface PreparedFailure extends ReportedCheck {
+    request: CiFailureFollowupRequest;
+    dedupeKey: string;
+}
+
+interface FollowupContext {
+    octokit: CiFailureOctokit;
+    redis: DedupeRedis;
+    dependencies: CiFailureFollowupDependencies;
+    correlationId: string;
+    log: ReturnType<typeof logger.withCorrelation>;
+}
+
+/** Reports one failing CI source; see {@link postCiFailureFollowups}. */
 export async function postCiFailureFollowup(
     request: CiFailureFollowupRequest,
     correlationId: string,
     dependencies: CiFailureFollowupDependencies = {},
 ): Promise<CiFailureFollowupResult> {
+    return postCiFailureFollowups(request, [request.evidence], correlationId, dependencies);
+}
+
+/**
+ * Reports failing CI sources of one head commit in one bot-authored comment
+ * per head, or in further ones when they do not fit even without output. A Redis NX claim per source closes redelivery races (and those
+ * between check_run and check_suite), while the marker scan makes
+ * deduplication survive process restarts and Redis expiry. When a comment for
+ * the same head exists, the checks are added to it instead of posting (best
+ * effort: near-simultaneous deliveries in separate processes may both post, or
+ * the later edit may drop the earlier check's entry).
+ * When nothing is reported, the reason is the first source's.
+ */
+export async function postCiFailureFollowups(
+    target: CiFailureFollowupTarget,
+    evidence: readonly CiFailureEvidence[],
+    correlationId: string,
+    dependencies: CiFailureFollowupDependencies = {},
+): Promise<CiFailureFollowupResult> {
+    const { owner, repo, prNumber } = target;
     const log = logger.withCorrelation(correlationId);
     const isEnabled = dependencies.isEnabled ?? isAutoCiFollowupEnabledForRepository;
-    if (!await isEnabled(request.owner, request.repo)) {
-        log.debug({ owner: request.owner, repo: request.repo, prNumber: request.prNumber }, 'Automatic failed-CI follow-up is disabled');
+    if (!await isEnabled(owner, repo)) {
+        log.debug({ owner, repo, prNumber }, 'Automatic failed-CI follow-up is disabled');
         return { posted: false, reason: 'disabled' };
     }
 
     const getOctokit = dependencies.getOctokit
         ?? (async () => await getAuthenticatedOctokit() as unknown as CiFailureOctokit);
     const octokit = await getOctokit();
-    const dedupeKey = buildCiFailureDedupeKey(request);
     const redis = dependencies.redisClient ?? getUltrafixStateRedis();
-    const redisKey = `ci-failure-followup:${dedupeKey}`;
+    const ctx: FollowupContext = { octokit, redis, dependencies, correlationId, log };
+
+    const prepared: PreparedFailure[] = [];
+    let refusal: CiFailureFollowupResult['reason'] | undefined;
+    for (let start = 0; start < evidence.length; start += PREPARE_CONCURRENCY) {
+        const outcomes = await Promise.all(evidence.slice(start, start + PREPARE_CONCURRENCY).map((item, offset) =>
+            prepareFailure(ctx, { owner, repo, prNumber, evidence: item }, start + offset < MAX_CHECKS_WITH_DEPENDENCIES)));
+        for (const outcome of outcomes) {
+            if (typeof outcome === 'string') refusal ??= outcome;
+            else prepared.push(outcome);
+        }
+    }
+    if (prepared.length === 0) return { posted: false, reason: refusal ?? 'duplicate' };
+
+    const headKey = [owner, repo, prNumber, prepared[0].evidence.sha].join('/').toLowerCase();
+    return oneAtATime(headKey, () => claimAndReport(ctx, target, prepared));
+}
+
+/** Reads what the report says about one failure, or why it starts no follow-up. Claims nothing. */
+async function prepareFailure(ctx: FollowupContext, request: CiFailureFollowupRequest, withDependencies: boolean): Promise<PreparedFailure | 'duplicate' | 'cancellation_induced' | 'infrastructure'> {
+    const { octokit, redis, dependencies, log } = ctx;
+    const dedupeKey = buildCiFailureDedupeKey(request);
     // This read is only a cheap pre-check. Concurrent first deliveries still
-    // need provenance followed by the atomic NX claim below.
+    // need provenance followed by the atomic NX claim in claimAndReport.
     try {
-        if (await redis.get(redisKey) !== null) return { posted: false, reason: 'duplicate' };
+        if (await redis.get(claimKey(dedupeKey)) !== null) return 'duplicate';
     } catch (error) {
         log.warn({ error: (error as Error).message }, 'Could not pre-check failed-CI follow-up claim');
     }
-    if (await isCancellationInduced(octokit, request, dependencies, log)) {
-        return { posted: false, reason: 'cancellation_induced' };
-    }
+    if (await isCancellationInduced(octokit, request, dependencies, log)) return 'cancellation_induced';
     const annotations = await loadAnnotations(octokit, request, log);
-    if (await isInfrastructureOnlyFailure(octokit, request, annotations, log)) {
-        return { posted: false, reason: 'infrastructure' };
-    }
-    const annotationExcerpt = annotations ? buildAnnotationExcerpt(annotations) : undefined;
-    const dependsOn = await loadReportedDependencies(octokit, request, dependencies, log);
-    let claimed = false;
+    if (await isInfrastructureOnlyFailure(octokit, request, annotations, log)) return 'infrastructure';
+    const excerpt = annotations ? buildAnnotationExcerpt(annotations) : undefined;
+    const dependsOn = withDependencies ? await loadReportedDependencies(octokit, request, dependencies, log) : [];
+    return { request, evidence: request.evidence, dedupeKey, excerpt, dependsOn };
+}
 
+function claimKey(dedupeKey: string): string {
+    return `ci-failure-followup:${dedupeKey}`;
+}
+
+/** Reports the failures no other delivery claimed; an error releases the claims of those not yet reported. */
+async function claimAndReport(ctx: FollowupContext, target: CiFailureFollowupTarget, prepared: PreparedFailure[]): Promise<CiFailureFollowupResult> {
+    const { redis, log } = ctx;
+    const claimed: PreparedFailure[] = [];
+    const reported = new Set<PreparedFailure>();
     try {
-        const claim = await redis.set(redisKey, Date.now().toString(), 'EX', DEDUPE_TTL_SECONDS, 'NX');
-        if (claim !== 'OK') {
-            log.debug({ ...failureLogContext(request), dedupeKey }, 'Automatic failed-CI follow-up already claimed');
-            return { posted: false, reason: 'duplicate' };
+        for (const failure of prepared) {
+            const claim = await redis.set(claimKey(failure.dedupeKey), Date.now().toString(), 'EX', DEDUPE_TTL_SECONDS, 'NX');
+            if (claim === 'OK') claimed.push(failure);
+            else log.debug({ ...failureLogContext(failure.request), dedupeKey: failure.dedupeKey }, 'Automatic failed-CI follow-up already claimed');
         }
-        claimed = true;
-
-        return await reportClaimedFailure({ octokit, request, dedupeKey, correlationId, log, annotationExcerpt, dependsOn });
+        if (claimed.length === 0) return { posted: false, reason: 'duplicate' };
+        return await reportClaimedFailures(ctx, target, claimed, reported);
     } catch (error) {
-        if (claimed) {
+        for (const failure of claimed) {
+            if (reported.has(failure)) continue;
             try {
-                await redis.del(redisKey);
+                await redis.del(claimKey(failure.dedupeKey));
             } catch (cleanupError) {
                 log.warn({ cleanupError }, 'Failed to release failed-CI follow-up dedupe claim after an error');
             }
@@ -244,58 +247,72 @@ export async function postCiFailureFollowup(
     }
 }
 
-/** Lists a claimed failure on the same head's comment, or posts a new one. */
-async function reportClaimedFailure(
-    { octokit, request, dedupeKey, correlationId, log, annotationExcerpt, dependsOn }: {
-        octokit: CiFailureOctokit;
-        request: CiFailureFollowupRequest;
-        dedupeKey: string;
-        correlationId: string;
-        log: ReturnType<typeof logger.withCorrelation>;
-        annotationExcerpt: string | undefined;
-        /** The failed jobs of the same run this job needs; named in its section's dependency line. */
-        dependsOn: readonly string[];
-    },
+/** Lists claimed failures on the same head's comment, and posts those that do not fit there; `reported` collects them. */
+async function reportClaimedFailures(
+    ctx: FollowupContext, target: CiFailureFollowupTarget, claimed: PreparedFailure[], reported: Set<PreparedFailure>,
 ): Promise<CiFailureFollowupResult> {
-    let scan: CiFailureCommentScan = { duplicate: false, sameHead: null };
+    const { octokit, log } = ctx;
+    const { owner, repo, prNumber } = target;
+    const render = (checks: PreparedFailure[]) =>
+        renderComment(target, checks, checks.map(check => buildCiFailureFollowupMarker(check.dedupeKey)));
+    let failures = claimed;
+    let sameHead: CiFailureCommentScan['sameHead'] = null;
     try {
-        scan = await scanExistingComments(octokit, request, dedupeKey);
+        const scans = await scanExistingComments(octokit, claimed);
+        sameHead = scans[0].sameHead;
+        failures = claimed.filter((_, index) => !scans[index].duplicate);
     } catch (error) {
         // The atomic Redis claim still protects concurrent/redelivered
         // events. A transient comment-list failure should not hide a new CI
         // failure from the agent: it is posted as a new comment.
         log.warn({ error: (error as Error).message }, 'Could not scan PR comments for an existing failed-CI follow-up');
     }
-    if (scan.duplicate) {
-        log.debug({ ...failureLogContext(request), dedupeKey }, 'Automatic failed-CI follow-up comment already exists');
+    if (failures.length === 0) {
+        log.debug({ owner, repo, prNumber }, 'Automatic failed-CI follow-up comment already exists');
         return { posted: false, reason: 'duplicate' };
     }
 
-    if (scan.sameHead) {
-        const updated = appendCheckToCiFailureComment(scan.sameHead.body, {
-            title: checkTitle(request.evidence),
-            section: buildCheckSection({ evidence: request.evidence, excerpt: annotationExcerpt, dependsOn }),
-            marker: buildCiFailureFollowupMarker(dedupeKey),
-        });
-        if (await editCiFailureComment(octokit, { ...request, commentId: scan.sameHead.id, body: updated }, log)) {
-            return { posted: false, reason: 'updated', body: updated };
+    if (sameHead) {
+        const existing = sameHead;
+        const append = (checks: PreparedFailure[]) => checks.reduce((body, check) => appendCheckToCiFailureComment(body, {
+            title: checkTitle(check.evidence),
+            section: buildCheckSection(check),
+            marker: buildCiFailureFollowupMarker(check.dedupeKey),
+        }), existing.body);
+        const listed = failures.slice(0, countChecksWithinCommentLimit(failures, append));
+        const updated = renderWithinCommentLimit(listed, append);
+        if (listed.length > 0 && await editCiFailureComment(octokit, { owner, repo, commentId: existing.id, body: updated }, log)) {
+            listed.forEach(failure => reported.add(failure));
+            failures = failures.slice(listed.length);
+            if (failures.length === 0) return { posted: false, reason: 'updated', body: updated };
         }
     }
-    const body = buildCiFailureFollowupComment(request, annotationExcerpt, dedupeKey, dependsOn);
+    let firstBody: string | undefined;
+    while (failures.length > 0) {
+        // A check too long on its own is still attempted, as GitHub's limit is above ours.
+        const count = Math.max(1, countChecksWithinCommentLimit(failures, render));
+        const listed = failures.slice(0, count);
+        const body = renderWithinCommentLimit(listed, render);
+        await postComment(ctx, target, body);
+        listed.forEach(failure => reported.add(failure));
+        firstBody ??= body;
+        log.info({ owner, repo, prNumber, sha: listed[0].evidence.sha, sources: listed.map(failure => failure.evidence.source) }, 'Posted automatic failed-CI follow-up comment');
+        failures = failures.slice(count);
+    }
+    return { posted: true, reason: 'posted', body: firstBody };
+}
 
+async function postComment({ octokit, correlationId }: FollowupContext, { owner, repo, prNumber }: CiFailureFollowupTarget, body: string): Promise<void> {
     await withRetry(
         () => octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-            owner: request.owner,
-            repo: request.repo,
-            issue_number: request.prNumber,
+            owner,
+            repo,
+            issue_number: prNumber,
             body,
         }),
         { maxAttempts: 3, baseDelay: 1000, maxDelay: 5000, exponentialBase: 2, correlationId },
-        `post_ci_failure_followup_${request.owner}_${request.repo}_${request.prNumber}`,
+        `post_ci_failure_followup_${owner}_${repo}_${prNumber}`,
     );
-
-    log.info({ ...failureLogContext(request), dedupeKey }, 'Posted automatic failed-CI follow-up comment');
-    return { posted: true, reason: 'posted', body };
 }
 
 /**
@@ -390,22 +407,20 @@ async function isCancellationInduced(
     }
 }
 
-async function scanExistingComments(
-    octokit: CiFailureOctokit,
-    request: CiFailureFollowupRequest,
-    dedupeKey: string,
-): Promise<CiFailureCommentScan> {
-    if (!octokit.paginate) return { duplicate: false, sameHead: null };
+/** One scan per failure; all are of the same head, so they agree on its comment. */
+async function scanExistingComments(octokit: CiFailureOctokit, failures: PreparedFailure[]): Promise<CiFailureCommentScan[]> {
+    if (!octokit.paginate) return failures.map(() => ({ duplicate: false, sameHead: null }));
+    const { owner, repo, prNumber } = failures[0].request;
     const comments = await octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-        owner: request.owner,
-        repo: request.repo,
-        issue_number: request.prNumber,
+        owner,
+        repo,
+        issue_number: prNumber,
         per_page: 100,
     });
     const botUsernames = new Set(
         [getBotUsername(), 'propr-dev[bot]'].filter((name): name is string => Boolean(name)),
     );
-    return scanCiFailureComments(comments, { dedupeKey, sha: request.evidence.sha, botUsernames });
+    return failures.map(({ dedupeKey, evidence }) => scanCiFailureComments(comments, { dedupeKey, sha: evidence.sha, botUsernames }));
 }
 
 function failureLogContext(request: CiFailureFollowupRequest): Record<string, unknown> {

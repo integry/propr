@@ -92,11 +92,11 @@ test('manifest permissions snapshot and handler dispatch stay aligned', () => {
   const manifest = buildGithubAppManifest({ publicUrl });
   assert.equal(manifest.name, 'ProPR-propr-example-com');
   assert.deepEqual(manifest.default_permissions, { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read', checks: 'read', statuses: 'read', actions: 'write' });
-  assert.deepEqual(manifest.default_events, [...SUPPORTED_WEBHOOK_EVENTS]);
+  assert.deepEqual(manifest.default_events, SUPPORTED_WEBHOOK_EVENTS.filter(event => event !== 'check_run'));
   const handler = readFileSync(new URL('../../../core/src/webhook/webhookHandler.ts', import.meta.url), 'utf8');
   assert.match(handler, /export \{ SUPPORTED_WEBHOOK_EVENTS \} from '@propr\/shared'/);
   const cases = [...handler.matchAll(/case '([^']+)':/g)].map(match => match[1]);
-  assert.deepEqual([...new Set(cases)].sort(), [...manifest.default_events].sort(), 'newly accepted webhook events must be included in the manifest');
+  assert.deepEqual([...new Set(cases)].sort(), [...SUPPORTED_WEBHOOK_EVENTS].sort(), 'dispatch must handle exactly the supported events');
   assert.equal(buildGithubAppManifest({ publicUrl, allowWorkflowChanges: true }).default_permissions.workflows, 'write');
   assert.equal(manifest.hook_attributes.url, `${publicUrl}/webhook`);
   assert.deepEqual(manifest.callback_urls, [`${publicUrl}/api/auth/github/callback`]);
