@@ -115,8 +115,16 @@ export function getCommentRevisionIdentity(comment: Pick<PRComment, 'body'> & { 
     return comment.updated_at ? `${comment.updated_at}:${contentDigest}` : contentDigest;
 }
 
-async function claimCommentForProcessing(redisClient: Redis, key: string): Promise<boolean> {
-    const result = await redisClient.set(key, Date.now().toString(), 'EX', 86400, 'NX');
+const COMMENT_PROCESSED_TTL_SECONDS = 86400;
+/**
+ * A `/scope` claim only guards an attempt in progress: the handler confirms a
+ * recorded decision from its acknowledgement, so a worker that dies mid-attempt
+ * must not block the retry for a day.
+ */
+const SCOPE_ATTEMPT_CLAIM_TTL_SECONDS = 600;
+
+async function claimCommentForProcessing(redisClient: Redis, key: string, ttlSeconds = COMMENT_PROCESSED_TTL_SECONDS): Promise<boolean> {
+    const result = await redisClient.set(key, Date.now().toString(), 'EX', ttlSeconds, 'NX');
     return result === 'OK';
 }
 
@@ -764,7 +772,8 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
     // Claiming first also keeps a redelivery of a handled command from paying
     // for the assignment gate's GitHub read again.
     const slashCommentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
-    const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey);
+    const isScope = parsedCommand.command === 'scope';
+    const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey, isScope ? SCOPE_ATTEMPT_CLAIM_TTL_SECONDS : COMMENT_PROCESSED_TTL_SECONDS);
     if (!claimed) {
         correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: prNumber, commentId: comment.id }, 'Slash command comment already processed, skipping redelivery');
         return { status: 'ignored', reason: 'duplicate_delivery' };
@@ -795,6 +804,8 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
         }
 
         await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData });
+        // The attempt completed: keep the claim like any processed command.
+        if (isScope) await redisClient.set(slashCommentTrackingKey, Date.now().toString(), 'EX', COMMENT_PROCESSED_TTL_SECONDS);
     } catch (error) {
         await redisClient.del(slashCommentTrackingKey);
         throw error;

@@ -42,6 +42,16 @@ const mockRequest = mock.fn(async (route: string, parameters: Record<string, unk
         github.posted.push({ issue_number: Number(parameters.issue_number), body: String(parameters.body) });
         return { data: { id: 1 } };
     }
+    if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}/comments') {
+        // What ProPR posted, as GitHub lists it: ProPR's acknowledgements are durable evidence.
+        const number = Number(parameters.issue_number);
+        const perPage = Number(parameters.per_page ?? 30);
+        const page = Number(parameters.page ?? 1);
+        const listed = github.posted
+            .filter(posted => posted.issue_number === number)
+            .map((posted, index) => ({ id: 90000 + index, user: { login: BOT_LOGIN, type: 'Bot' }, body: posted.body }));
+        return { data: listed.slice((page - 1) * perPage, page * perPage) };
+    }
     if (route.includes('/comments')) return { data: [] };
     return { data: { head: { ref: 'feature-branch' }, labels: [{ name: 'AI' }] } };
 });
@@ -168,7 +178,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', {
 const { runMigrations, closeConnection } = await import('../packages/core/src/db/connection.js');
 const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
-const { SCOPE_USAGE_REPLY, SCOPE_EDITED_REPLY, scopeBodyDigest, handleScopeCommand } = await import('../packages/core/src/webhook/scopeCommand.js');
+const { SCOPE_USAGE_REPLY, SCOPE_EDITED_REPLY, scopeBodyDigest, scopeRecordedKey, acknowledgedScopeDigests, handleScopeCommand } = await import('../packages/core/src/webhook/scopeCommand.js');
 const { collectFollowupRequestEvidence } = await import('../src/jobs/reviewFollowupRequests.js');
 const { acceptedRequestDigest } = await import('../src/shared/workEvidenceMarker.js');
 const { receiptConsumesRequest } = await import('../src/jobs/requestReceipts.js');
@@ -384,6 +394,83 @@ describe('/scope through webhook intake', () => {
         assert.ok(!github.posted.some(posted => posted.body.includes('Scope decision recorded')));
     });
 
+    test('an attempt interrupted before its acknowledgement posted is retried once its claim lapses', async () => {
+        const redisClient = createMockRedis();
+        const event = prCommentEvent('/scope Remove the derived image from this PR.', ALICE);
+        const claimKey = `pr-comment-processed:${OWNER}:${REPO}:${PR}:${event.comment.id}`;
+        const recordedKey = scopeRecordedKey(OWNER, REPO, PR, event.comment.id);
+        // What an interrupted attempt leaves: an in-progress claim and (from an earlier build) a bare record write, but no acknowledgement.
+        redisClient._store.set(claimKey, '1');
+        redisClient._store.set(recordedKey, '1733360000000');
+        assert.deepEqual(await processCommentEvent(event, 'issue_comment', 's17', createConfig(redisClient)), { status: 'ignored', reason: 'duplicate_delivery' });
+
+        redisClient._store.delete(claimKey); // the short attempt claim lapsed
+        assert.equal((await processCommentEvent(event, 'issue_comment', 's18', createConfig(redisClient))).status, 'accepted');
+        assert.equal(github.posted.length, 1);
+        assert.equal(collectFollowupRequestEvidence(reviewComments(event), BOT_LOGIN).requests.length, 1);
+        assert.equal(redisClient._store.get(recordedKey), `acknowledged:${acceptedRequestDigest(event.comment.body)}`);
+    });
+
+    test('a /scope attempt claims the comment briefly and keeps the claim once it completes', async () => {
+        const redisClient = createMockRedis();
+        const event = prCommentEvent('/scope Remove the derived image from this PR.', ALICE);
+        const claimKey = `pr-comment-processed:${OWNER}:${REPO}:${PR}:${event.comment.id}`;
+        await processCommentEvent(event, 'issue_comment', 's19', createConfig(redisClient));
+        const claimTtls = redisClient.set.mock.calls
+            .filter(call => call.arguments[0] === claimKey)
+            .map(call => call.arguments[call.arguments.indexOf('EX') + 1]);
+        assert.deepEqual(claimTtls, [600, 86400]);
+    });
+
+    test('an attempt interrupted after its acknowledgement posted is reconciled from GitHub, not posted again', async () => {
+        const redisClient = createMockRedis();
+        const event = prCommentEvent('/scope Remove the derived image from this PR.', ALICE);
+        const claimKey = `pr-comment-processed:${OWNER}:${REPO}:${PR}:${event.comment.id}`;
+        const recordedKey = scopeRecordedKey(OWNER, REPO, PR, event.comment.id);
+        await processCommentEvent(event, 'issue_comment', 's20', createConfig(redisClient));
+        // The worker died after posting: neither the record nor the completed claim was written.
+        redisClient._store.delete(claimKey);
+        redisClient._store.delete(recordedKey);
+        assert.equal((await processCommentEvent(event, 'issue_comment', 's21', createConfig(redisClient))).status, 'accepted');
+        assert.equal(github.posted.length, 1);
+        assert.equal(redisClient._store.get(recordedKey), `acknowledged:${acceptedRequestDigest(event.comment.body)}`);
+    });
+
+    test('editing an acknowledged /scope after its Redis record expired is still not recorded again', async () => {
+        const redisClient = createMockRedis();
+        const event = prCommentEvent('/scope Remove the derived image from this PR.', ALICE);
+        await processCommentEvent(event, 'issue_comment', 's22', createConfig(redisClient));
+        const ack = github.posted[0].body;
+        redisClient._store.clear(); // every TTL lapsed
+
+        const edited = editedEvent(event, '/scope Keep the derived image; drop the thumbnails instead.');
+        await processCommentEvent(edited, 'issue_comment', 's23', createConfig(redisClient));
+        assert.equal(github.posted.length, 2);
+        assert.equal(github.posted[1].body, `@alice ${SCOPE_EDITED_REPLY}`);
+        const afterEdit = [
+            { id: event.comment.id, user: { login: 'alice', type: 'User' }, body: edited.comment.body, created_at: event.comment.created_at },
+            ...github.posted.map((posted, index) => ({ id: 90000 + index, user: { login: BOT_LOGIN, type: 'Bot' }, body: posted.body, created_at: '2026-12-05T10:00:05Z' })),
+        ];
+        assert.equal(afterEdit[1].body, ack);
+        assert.deepEqual(collectFollowupRequestEvidence(afterEdit, BOT_LOGIN), {
+            requests: [], unverified: [{ commentId: event.comment.id, reason: 'edited' }],
+        });
+    });
+
+    test('a redelivered edit that was itself recorded is not refused or recorded twice', async () => {
+        const redisClient = createMockRedis();
+        const event = prCommentEvent('/scope', ALICE);
+        const claimKey = `pr-comment-processed:${OWNER}:${REPO}:${PR}:${event.comment.id}`;
+        await processCommentEvent(event, 'issue_comment', 's24', createConfig(redisClient));
+        redisClient._store.delete(claimKey);
+        const edited = editedEvent(event, '/scope The retry cap moves to a separate PR.');
+        await processCommentEvent(edited, 'issue_comment', 's25', createConfig(redisClient));
+        redisClient._store.clear();
+        await processCommentEvent(edited, 'issue_comment', 's26', createConfig(redisClient));
+        assert.equal(github.posted.length, 2);
+        assert.equal(collectFollowupRequestEvidence(reviewComments(edited), BOT_LOGIN).requests.length, 1);
+    });
+
     test('a failed acknowledgement fails the delivery and releases the record so a redelivery retries', async () => {
         const redisClient = createMockRedis();
         const event = prCommentEvent('/scope Remove the derived image from this PR.', ALICE);
@@ -401,12 +488,20 @@ describe('handleScopeCommand', () => {
         assert.equal(scopeBodyDigest('/scope a\nb'), acceptedRequestDigest('/scope a\nb'));
     });
 
+    test('only ProPR\'s own completing footer counts as an acknowledgement', () => {
+        const footer = (id: number) => `ok\n<!-- propr:work-evidence phase=completed trigger-comment-ids=${id} -->\n<!-- propr:accepted-request comment-id=${id} body-sha256=${'a'.repeat(64)} -->`;
+        assert.deepEqual([...acknowledgedScopeDigests([{ user: { login: BOT_LOGIN }, body: footer(7) }], 7)], ['a'.repeat(64)]);
+        assert.equal(acknowledgedScopeDigests([{ user: { login: 'mallory' }, body: footer(7) }], 7).size, 0);
+        assert.equal(acknowledgedScopeDigests([{ user: { login: BOT_LOGIN }, body: footer(8) }], 7).size, 0);
+        assert.equal(acknowledgedScopeDigests([{ user: { login: BOT_LOGIN }, body: `${footer(7)}\ntrailing prose` }], 7).size, 0);
+    });
+
     test('an API-posted /scope quotes the decision without the registration marker', async () => {
         const posted: string[] = [];
         const body = '/scope Keep the API stable.\n\n<!-- propr-api-followup:0f8b6c1e-3d2a-4b5c-9e7f-1a2b3c4d5e6f -->';
         await handleScopeCommand(
             { owner: OWNER, repo: REPO, prNumber: PR, comment: { id: 7, body }, commentAuthor: BOT_LOGIN, text: 'Keep the API stable.\n\n<!-- propr-api-followup:0f8b6c1e-3d2a-4b5c-9e7f-1a2b3c4d5e6f -->', edited: false },
-            { redisClient: createMockRedis() as never, correlatedLogger: mockLoggerInstance, github: { request: async (_route, parameters) => { posted.push(String(parameters.body)); return {}; } } },
+            { redisClient: createMockRedis() as never, correlatedLogger: mockLoggerInstance, github: { request: async (route, parameters) => { if (route.startsWith('POST')) posted.push(String(parameters.body)); return { data: [] }; } } },
         );
         assert.equal(posted.length, 1);
         assert.ok(!posted[0].split('\n').some(line => line.startsWith('>') && line.includes('propr-api-followup')));
