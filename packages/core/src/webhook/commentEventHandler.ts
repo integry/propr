@@ -19,6 +19,7 @@ import type { IssueCommentEvent, PullRequestReviewCommentEvent, Label } from '@o
 import { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels, modelLabelPrefix } from './commentEventHelpers.js';
 import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
+import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
@@ -114,8 +115,16 @@ export function getCommentRevisionIdentity(comment: Pick<PRComment, 'body'> & { 
     return comment.updated_at ? `${comment.updated_at}:${contentDigest}` : contentDigest;
 }
 
-async function claimCommentForProcessing(redisClient: Redis, key: string): Promise<boolean> {
-    const result = await redisClient.set(key, Date.now().toString(), 'EX', 86400, 'NX');
+const COMMENT_PROCESSED_TTL_SECONDS = 86400;
+/**
+ * A `/scope` claim only guards an attempt in progress: the handler confirms a
+ * recorded decision from its acknowledgement, so a worker that dies mid-attempt
+ * must not block the retry for a day.
+ */
+const SCOPE_ATTEMPT_CLAIM_TTL_SECONDS = 600;
+
+async function claimCommentForProcessing(redisClient: Redis, key: string, ttlSeconds = COMMENT_PROCESSED_TTL_SECONDS): Promise<boolean> {
+    const result = await redisClient.set(key, Date.now().toString(), 'EX', ttlSeconds, 'NX');
     return result === 'OK';
 }
 
@@ -288,6 +297,14 @@ async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<Com
 
     if ('warning' in commandMeta && commandMeta.warning) {
         correlatedLogger.warn({ pullRequestNumber: prNumber, commentId: comment.id, commentAuthor }, commandMeta.warning);
+    }
+
+    // A scope decision is recorded by its acknowledgement alone: no job, no fence.
+    if (commandMeta.mode === 'scope') {
+        return handleScopeCommand(
+            { owner, repo, prNumber, comment, commentAuthor, text: commandMeta.text, edited: (payload as { action?: string }).action === 'edited' },
+            { redisClient, correlatedLogger },
+        );
     }
 
     if (commandMeta.mode === 'ultrafix') {
@@ -755,7 +772,8 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
     // Claiming first also keeps a redelivery of a handled command from paying
     // for the assignment gate's GitHub read again.
     const slashCommentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
-    const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey);
+    const isScope = parsedCommand.command === 'scope';
+    const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey, isScope ? SCOPE_ATTEMPT_CLAIM_TTL_SECONDS : COMMENT_PROCESSED_TTL_SECONDS);
     if (!claimed) {
         correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: prNumber, commentId: comment.id }, 'Slash command comment already processed, skipping redelivery');
         return { status: 'ignored', reason: 'duplicate_delivery' };
@@ -786,6 +804,8 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
         }
 
         await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData });
+        // The attempt completed: keep the claim like any processed command.
+        if (isScope) await redisClient.set(slashCommentTrackingKey, Date.now().toString(), 'EX', COMMENT_PROCESSED_TTL_SECONDS);
     } catch (error) {
         await redisClient.del(slashCommentTrackingKey);
         throw error;
@@ -917,7 +937,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
-    // Parse slash commands (/review, /fix, /merge, /switch, /use) before generic follow-up logic
+    // Parse slash commands (/review, /fix, /merge, /switch, /use, /ultrafix, /scope) before generic follow-up logic
     if (parsedCommand) {
         return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
     }

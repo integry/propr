@@ -106,13 +106,13 @@ This contract keeps policy local, adds no preflight latency or new request path,
 
 To spare the relay from storing and forwarding deliveries your instance would discard anyway, the daemon declares its *delivery interest* (capability `delivery_interest.v1`). The declaration rides on the routing `hello` and is resent as an `interest` frame when it changes, for example after you add or remove a monitored repository. A changed declaration is sent at most once every 5 seconds, and an unchanged one is never resent as an `interest` frame. The periodic heartbeat `hello` repeats the current declaration and counts toward the 5-second spacing. A newly added repository can therefore take up to about 5 seconds (plus the config reload) before the relay forwards its deliveries.
 
-The declaration only describes deliveries the local handlers already ignore on every code path, and it is built from the same checks those handlers use:
+Apart from `check_run`, the declaration only describes deliveries the local handlers already ignore on every code path. It is built from the same checks those handlers use:
 
 | Event | Declared filter | Why the dropped deliveries never led to work |
 | --- | --- | --- |
 | All events | repositories: your monitored repositories, lowercased | The webhook handler ignores any other repository (`repository_not_monitored`) before anything else runs. |
-| `check_run` | action `completed` | Auto-merge, Ultrafix wake-up and failed-CI follow-up only read completed runs. The filter is left out when a custom check-run processor is registered. |
-| `check_suite` | action `completed`; conclusion `success`, `neutral` or `skipped` | Only a green, completed suite drives auto-merge and Ultrafix. |
+| `check_run` | not wanted | `check_suite` starts the same work once the suite completes. All of them are wanted when a custom check-run processor is registered. |
+| `check_suite` | action `completed`; conclusion `success`, `neutral`, `skipped`, `failure`, `timed_out`, `action_required`, `cancelled` or `startup_failure` | Green suites drive auto-merge and Ultrafix; the others can hold failed check runs for a failed-CI follow-up. |
 | `status` | state `success`, `failure` or `error` | `pending` statuses are ignored. |
 | `push` | ref under `refs/heads/`, not deleted | Only branch updates can conflict an open pull request. |
 | `issues`, `issue_comment`, `pull_request`, `pull_request_review_comment` | none | Many actions matter (intent withdrawal, Ultrafix label removal, plan tracking, merged-PR handling, notifications). |

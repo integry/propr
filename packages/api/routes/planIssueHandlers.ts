@@ -36,7 +36,7 @@ import {
   type UpdateIssueRequestBody,
   validateUpdateIssueRequest
 } from './planIssueRouteUtils.js';
-import { enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
+import { assertConsistentWithRunningEpic, enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
@@ -304,6 +304,23 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
   res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to implement issue' });
 }
 
+/**
+ * Per-request useEpic/autoMerge overrides describe how this start runs; store them on the draft so
+ * Planner Studio shows the most recent start's settings. The start already happened, so a failure only logs.
+ */
+async function recordStartedImplementationSettings(
+  draftId: string,
+  overrides: ReturnType<typeof parseImplementationSettingsOverrides>['settings']
+): Promise<void> {
+  if (overrides.useEpic === undefined && overrides.autoMerge === undefined) return;
+  try {
+    const { persistDraftExecutionSettings } = await import('./plannerExecutionSettings.js');
+    await persistDraftExecutionSettings(db, draftId, { useEpic: overrides.useEpic, autoMerge: overrides.autoMerge });
+  } catch (error) {
+    logger.warn({ draftId, err: error instanceof Error ? error.message : String(error) }, 'Failed to record execution settings for the started plan');
+  }
+}
+
 export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics = true }: { enqueueEpics?: boolean } = {}) {
   return async function implementIssue(req: FlatRequest, res: Response): Promise<void> {
     const draftId = req.params.id;
@@ -318,10 +335,12 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
       const queued = { draftId, issueNumber, repository: `${target.owner}/${target.repo}`, contextConfig: target.contextConfig, implement,
         headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
+      if (enqueueEpics) await assertConsistentWithRunningEpic(draftId, Boolean(useEpic));
       let result: unknown;
       if (enqueueEpics && useEpic) result = await enqueueEpicImplementation({ ...queued, autoMerge, scheduling });
       else if (enqueueEpics && autoMerge) result = await enqueueAutoMergeImplementation(queued);
       else result = await implement();
+      await recordStartedImplementationSettings(draftId, target.implementationSettings);
       res.json(result);
     } catch (error) {
       sendImplementIssueError(res, error);

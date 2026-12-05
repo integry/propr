@@ -1,4 +1,5 @@
 import type { UltrafixOutcome } from '@propr/shared';
+import { ULTRAFIX_FINDINGS_DISPUTED_REASON } from './ultrafixFindingDisputes.js';
 
 /**
  * Journals Ultrafix loop start and end into the repository event journal.
@@ -52,6 +53,7 @@ export function ultrafixOutcomeFromCompletion(completionStatus: 'succeeded' | 'f
     if (completionStatus === 'succeeded') return 'goal_reached';
     const text = reason ?? '';
     if (text.startsWith(ULTRAFIX_EPIC_INCOMPLETE_REASON)) return 'epic_incomplete';
+    if (text.startsWith(ULTRAFIX_FINDINGS_DISPUTED_REASON)) return 'findings_disputed';
     if (text.startsWith(CI_TIMEOUT_REASON) || /escalation/i.test(text)) return 'failed';
     if (/blocker|stopped by|cancel/i.test(text)) return 'stopped';
     return 'cycles_exhausted';

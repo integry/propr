@@ -194,7 +194,8 @@ export type { CommentPayload, CommentEventConfig, CommentEventType, UltrafixDeps
 export * from './webhook/followupAssignmentGate.js';
 export { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels } from './webhook/commentEventHelpers.js';
 export { parseSlashCommand, buildCommandMeta } from './webhook/slashCommandParser.js';
-export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta } from './webhook/slashCommandParser.js';
+export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
+export { buildScopeAcknowledgement, scopeBodyDigest } from './webhook/scopeCommand.js';
 export { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } from './webhook/mergeConflictDetector.js';
 export type { ConflictDetectionOutcome, ConflictDetectionResult, ConflictSkipReason, HandleMergeCommandOptions } from './webhook/mergeConflictDetector.js';
 export {
@@ -212,11 +213,18 @@ export {
 export type { ConflictPullRequest, ConflictTrigger, Mergeability, MergeConflictRedis } from './webhook/mergeConflictAutoResolve.js';
 export {
     AUTO_RESOLVE_MERGE_CONFLICTS_CONFIG_KEY,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    loadAutoResolveMergeConflictsMaxAttempts,
     loadEffectiveAutoResolveMergeConflicts,
     loadInstanceAutoResolveMergeConflicts,
     normalizeAutoResolveMergeConflictsOverride,
+    parseAutoResolveMergeConflictsMaxAttempts,
     parseBooleanSetting,
     resolveAutoResolveMergeConflicts,
+    resolveAutoResolveMergeConflictsMaxAttempts,
     resolveRepositoryAutoResolveMergeConflictsOverride,
 } from './config/mergeConflictSettings.js';
 export type { AutoResolveMergeConflictsSource, EffectiveAutoResolveMergeConflicts } from './config/mergeConflictSettings.js';

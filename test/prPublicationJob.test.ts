@@ -224,6 +224,7 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: (...args: Parameters<typeof realPending.applyPendingCommentCommandContext>) => { if (realReentryHelpers) realPending.applyPendingCommentCommandContext(...args); },
     },
     prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
+    reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
     prCommentAgentUtils: {
         generateSummaryTitle: noOp, resolvePRCommentModelName: async () => 'model',
         resolvePRCommentRuntime: async () => spriteRuntime ?? { kind: 'docker' },
@@ -765,7 +766,7 @@ test('PR follow-up publication receives the preview settings restricted by the r
     resolvedWorkflow = { revision: 'base-sha', baseBranch: 'main', fileRevision: 'blob-sha', config: { previews: { types: [] } }, timeoutMs: 1000, maxParallelTasks: 1 };
     agentResult = { claudeResult: { success: true }, agentType: 'agent' };
     await assert.rejects(processPullRequestCommentJob(job() as never), /post-execution stopped by test/);
-    assert.deepEqual(postExecutionParams?.visualPreviewSettings, { enabled: false, types: [], instructions: undefined });
+    assert.deepEqual(postExecutionParams?.visualPreviewSettings, { enabled: false, types: [], requestableTypes: [], instructions: undefined });
 });
 
 test('legacy abort-only PR jobs return the canonical user cancellation reason', async () => {

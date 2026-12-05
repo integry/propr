@@ -34,6 +34,7 @@ import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvide
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
+import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
 import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
@@ -349,7 +350,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
     // Completion evidence counts only from the identity that posted it, as for review record numbers.
-    const followupRequests = collectLoggedFollowupRequests(allComments, startingWorkComment.data.user?.login ?? getBotUsername(), pullRequestNumber, correlatedLogger);
+    const proprLogin = startingWorkComment.data.user?.login ?? getBotUsername();
+    const followupRequests = collectLoggedFollowupRequests(allComments, proprLogin, pullRequestNumber, correlatedLogger);
+    // Read from ProPR's own fix summaries, so Ultrafix reviews (without comment history) honour declines too.
+    const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
@@ -394,6 +398,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             originalTaskSpec,
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
+            declinedFindings,
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
@@ -402,6 +407,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // The plan's merged issues are an epic review's objective, so the first linked
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
+            acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
             tokenStats: new ReviewTokenStatsCache(),

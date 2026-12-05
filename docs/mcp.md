@@ -793,9 +793,11 @@ plus stable `artifacts` such as submission, task, comment and pull-request
 identities. Its `progress` is tool-specific. For `run_ultrafix` and `start_ultrafix`, progress names
 the goal, maximum cycles, current `cycle`, phase, last score, per-cycle review
 and fix task IDs, and terminal outcome (`goal_reached`, `cycles_exhausted`,
-`style_findings_only`, `epic_incomplete`, `stopped` or `failed`). `epic_incomplete`
+`style_findings_only`, `epic_incomplete`, `findings_disputed`, `stopped` or `failed`). `epic_incomplete`
 means a partial review of an epic PR whose plan issues were not all merged met
-the goal; it is not a success. `style_findings_only` means the
+the goal; it is not a success. `findings_disputed` means a finding a fix cycle
+declined was raised a third time by a review, so the loop stopped for a person
+to decide (fix it, or record the decision with `/scope`); it is not a success. `style_findings_only` means the
 latest review's remaining blockers were all stylistic, so no further fix
 was scheduled. The lifecycle summary distinguishes reaching the goal from merely
 exhausting the allowed cycles.

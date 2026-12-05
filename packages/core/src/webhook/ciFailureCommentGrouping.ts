@@ -5,7 +5,8 @@
  * a ProPR-authored CI-failure comment carrying the same head-commit marker is
  * edited to list the new check instead of posting a second comment (which
  * would start a second follow-up run for the same commit). This is best
- * effort: two deliveries arriving together can both post, or both edit from
+ * effort: reports in one process take turns per head (see oneAtATime), but two
+ * deliveries arriving together in separate processes can both post, or both edit from
  * the same snapshot so the later edit drops the earlier check's entry; that is
  * accepted. Any read or edit failure falls back to posting, so no failure
  * report is dropped.
@@ -20,6 +21,25 @@ const MARKER_BLOCK_START = '\n<!-- propr:ci-failure-';
 const SINGLE_FAILURE_INSTRUCTION = 'Please investigate and fix this CI failure.';
 const MULTIPLE_FAILURES_INSTRUCTION = 'Please investigate and fix these CI failures.';
 
+/** Reports currently in flight per pull request head; see {@link oneAtATime}. */
+const headReports = new Map<string, Promise<unknown>>();
+
+/**
+ * Reports for one pull request head run one after another in this process: a
+ * check_run and its check_suite arrive together, and the later report must
+ * find the earlier one's comment instead of posting a second follow-up.
+ */
+export async function oneAtATime<T>(key: string, report: () => Promise<T>): Promise<T> {
+    const previous = headReports.get(key) ?? Promise.resolve();
+    const current = previous.then(report, report);
+    headReports.set(key, current);
+    try {
+        return await current;
+    } finally {
+        if (headReports.get(key) === current) headReports.delete(key);
+    }
+}
+
 export interface ExistingCiFailureComment {
     id: number;
     body: string;
@@ -28,7 +48,7 @@ export interface ExistingCiFailureComment {
 export interface CiFailureCommentScan {
     /** A ProPR comment already reports this exact check on this head. */
     duplicate: boolean;
-    /** The ProPR CI-failure comment for the same head commit, if any. */
+    /** The last ProPR CI-failure comment for the same head commit, if any; earlier ones may be full. */
     sameHead: ExistingCiFailureComment | null;
 }
 
@@ -49,7 +69,7 @@ export function scanCiFailureComments(
         const { id, body, user } = comment as { id?: unknown; body?: unknown; user?: { login?: unknown } | null };
         if (typeof body !== 'string' || typeof user?.login !== 'string' || !botUsernames.has(user.login)) continue;
         if (body.includes(keyMarker)) scan.duplicate = true;
-        if (!scan.sameHead && typeof id === 'number' && body.includes(headMarker)) scan.sameHead = { id, body };
+        if (typeof id === 'number' && body.includes(headMarker)) scan.sameHead = { id, body };
     }
     return scan;
 }

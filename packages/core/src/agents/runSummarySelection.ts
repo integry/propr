@@ -11,6 +11,7 @@ import { runLightweightLLMAnalysis } from '../claude/claudeService.js';
 import logger from '../utils/logger.js';
 import type { AgentExecutionResult } from './types.js';
 import { generateCommitSubject } from './commitSubjectGeneration.js';
+import { stripDeclinedFindingLines } from '@propr/shared';
 
 export const NO_RUN_SUMMARY_TEXT = 'The agent did not provide a summary.';
 export const MAX_SUMMARY_CANDIDATES = 6;
@@ -65,8 +66,11 @@ function assistantText(entry: LogEntry): string | null {
  * ("use the last message") is always the text the run reported.
  */
 export function buildSummaryCandidates(conversationLog: unknown[] | undefined, reportedSummary?: string | null): string[] {
-    const texts = (conversationLog ?? []).map(entry => assistantText(entry as LogEntry)).filter((text): text is string => Boolean(text));
-    const reported = reportedSummary?.trim();
+    // `PROPR_DECLINED:` lines are machine output for the host, never part of a published summary.
+    const texts = (conversationLog ?? []).map(entry => assistantText(entry as LogEntry))
+        .map(text => text && stripDeclinedFindingLines(text))
+        .filter((text): text is string => Boolean(text));
+    const reported = reportedSummary && stripDeclinedFindingLines(reportedSummary).trim();
     if (reported && texts[texts.length - 1] !== reported) texts.push(reported);
     return texts.slice(-MAX_SUMMARY_CANDIDATES);
 }

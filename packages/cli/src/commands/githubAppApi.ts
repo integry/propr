@@ -1,5 +1,5 @@
 import { createSign } from 'node:crypto';
-import { GITHUB_APP_PERMISSIONS, SUPPORTED_WEBHOOK_EVENTS } from '@propr/shared';
+import { GITHUB_APP_DEFAULT_EVENTS, GITHUB_APP_PERMISSIONS } from '@propr/shared';
 
 export interface AppCredentials {
   id: number;
@@ -79,9 +79,9 @@ export function installationChecks(installation: AppInstallation): AppCheck[] {
     out.push({ name: `GitHub ${permission}`, status: ok ? 'ok' : 'warn',
       detail: ok ? `${permission}: ${actual}` : `${permission}: requires ${required}; ${permission === 'actions' ? 'CI cancellation is inert without Actions write access. ' : ''}Update App permissions and approve them on the installation.` });
   }
-  const missing = SUPPORTED_WEBHOOK_EVENTS.filter(event => !installation.events?.includes(event));
+  const missing = GITHUB_APP_DEFAULT_EVENTS.filter(event => !installation.events?.includes(event));
   out.push({ name: 'GitHub events', status: missing.length ? 'warn' : 'ok',
-    detail: missing.length ? `Missing subscriptions: ${missing.join(', ')}. Update the App's event subscriptions.` : 'All supported webhook events are subscribed.' });
+    detail: missing.length ? `Missing subscriptions: ${missing.join(', ')}. Update the App's event subscriptions.` : 'All required webhook events are subscribed.' });
   if (installation.permissions?.workflows !== 'write') {
     out.push({ name: 'GitHub workflows', status: 'warn', detail: 'Workflows write is absent: pushes that create or modify .github/workflows/* will fail. Enable it in App settings or create with --allow-workflow-changes.' });
   }

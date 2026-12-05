@@ -274,6 +274,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
           auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.'
         },
         auto_resolve_merge_conflicts: autoResolveMergeConflicts,
+        auto_resolve_merge_conflicts_max_attempts: await configManager.loadAutoResolveMergeConflictsMaxAttempts({ readConfig: (key, fallback) => configStore.getConfig(key, fallback) }),
         usage_tips_enabled: parseUsageTipsSettings({ usage_tips_enabled: await configStore.getConfig('usage_tips_enabled', true) }).enabled,
         // Experimental and opt-in: only an explicitly saved true turns it on.
         dashboard_summary_enabled: (await configStore.getConfig('dashboard_summary_enabled', false)) === true,

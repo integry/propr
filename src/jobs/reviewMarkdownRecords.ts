@@ -102,6 +102,7 @@ export const MACHINE_FINDING_FIELDS: ReadonlySet<string> = new Set([
     'introducedbypr',
     'requiredformerge',
     'minimumcorrection',
+    'reraises',
 ]);
 
-export const PUBLIC_FINDING_FIELDS: ReadonlySet<string> = new Set(['category', 'requiredbehavior', 'evidence', 'minimumfix']);
+export const PUBLIC_FINDING_FIELDS: ReadonlySet<string> = new Set(['category', 'requiredbehavior', 'evidence', 'minimumfix', 'reraises']);
