@@ -254,6 +254,12 @@ function commentAdmissionProof(comment: PRComment, context: CommentContext, numb
     };
 }
 
+/** Whether the comment is a `/scope` command, read as `parseSlashCommand` reads the first line. */
+export function isScopeCommandComment(body: string | null): boolean {
+    const firstLine = (body ?? '').split('\n', 1)[0].trim();
+    return /^\/scope(?:\s|$)/.test(firstLine);
+}
+
 async function collectUnprocessedComments(
     commentsByTime: PRComment[],
     pr: PullRequest,
@@ -273,7 +279,8 @@ async function collectUnprocessedComments(
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
 
     const ignoreKeywords = await loadFollowupIgnoreKeywords();
-    const readyComments = commentsByTime.filter(comment => comment.body?.trim() !== '<!-- propr-parent-execution-pending -->');
+    // A `/scope` decision is recorded by its acknowledgement, never by a run.
+    const readyComments = commentsByTime.filter(comment => comment.body?.trim() !== '<!-- propr-parent-execution-pending -->' && !isScopeCommandComment(comment.body));
     for (const comment of readyComments) {
         const commentAuthor = comment.user.login;
         const filterResult = filterCommentByAuthor(commentAuthor, correlationId);

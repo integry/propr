@@ -11,6 +11,15 @@ import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDi
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 
+/** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
+const SCOPE_DECISION_HEADING = '**Scope decision**';
+const SCOPE_DECISION_GUIDANCE = ' An entry headed **Scope decision** is a decision the owner recorded with `/scope`, under the same rules: it may narrow the objective, settle how a requirement is read, or dismiss a review finding. Do not report work it removes from scope, or a finding it dismisses, as a blocker, unless a newer conflicting request puts that work back in scope.';
+
+/** Extra reviewer guidance, only when a `/scope` decision is among the authorized follow-ups. */
+function scopeDecisionGuidance(authorizedFollowups: string): string {
+    return authorizedFollowups.includes(SCOPE_DECISION_HEADING) ? SCOPE_DECISION_GUIDANCE : '';
+}
+
 export interface ReviewPromptOptions {
     pullRequestNumber: number;
     combinedCommentBody: string;
@@ -213,7 +222,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         : '';
 
     const followupSection = authorizedFollowups
-        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.\n\n${authorizedFollowups}\n`
+        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.${scopeDecisionGuidance(authorizedFollowups)}\n\n${authorizedFollowups}\n`
         : '';
 
     // An epic is judged against its plan, not against the size of the combined diff.
