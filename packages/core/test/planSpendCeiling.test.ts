@@ -17,7 +17,27 @@ let spentUsd = 0;
 let spendReads = 0;
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 
-await mock.module('../src/db/connection.js', { namedExports: { db: database } });
+/**
+ * The database the services use. `interleaveAfterNextRead` runs another writer right after the
+ * next `.first()` read through it resolves, so a test can commit a concurrent change between a
+ * service's read and its write.
+ */
+let afterNextRead: (() => Promise<void>) | null = null;
+const interleaveAfterNextRead = (run: () => Promise<void>) => { afterNextRead = run; };
+const serviceDb = new Proxy(database, {
+  apply(target, _thisArg, args: Parameters<typeof database>) {
+    const query = target(...args);
+    if (afterNextRead) {
+      const run = afterNextRead;
+      afterNextRead = null;
+      const first = query.first.bind(query);
+      (query as unknown as { first: (...a: unknown[]) => Promise<unknown> }).first = (...a: unknown[]) =>
+        (first as (...b: unknown[]) => Promise<unknown>)(...a).then(async row => { await run(); return row; });
+    }
+    return query;
+  },
+});
+await mock.module('../src/db/connection.js', { namedExports: { db: serviceDb } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishActivity: async () => true }) } });
 await mock.module('../src/services/taskPlanning/epicIssueLabelHandoff.js', { namedExports: { releaseEpicIssueLabels: async () => {} } });
@@ -48,7 +68,8 @@ await mock.module('../src/services/taskPlanning/planSpendCeilingNotify.js', { na
 } });
 
 const { resolveRunCostCap } = await import('../src/budget/runCostCap.js');
-const { decidePlanSpendDispatch, resolvePlanSpendCeiling, planSpendCeilingMessage, gatePlanDispatch, deliverPendingPlanSpendCeilingNotifications } =
+const { decidePlanSpendDispatch, resolvePlanSpendCeiling, planSpendCeilingMessage, gatePlanDispatch, deliverPendingPlanSpendCeilingNotifications,
+  pausePlanForSpendCeiling } =
   await import('../src/services/taskPlanning/planSpendCeiling.js');
 const { createEpicExecutionQueue, getEpicExecutionQueue, startEpicQueueHead, onPlanIssueStatusChanged, reconcileEpicExecutionQueues } =
   await import('../src/services/taskPlanning/epicExecutionQueue.js');
@@ -65,7 +86,7 @@ beforeEach(async () => {
   await database('plan_issues').delete();
   await database('task_drafts').delete();
   await database('repository_events').delete();
-  starts.length = 0; notifications.length = 0; budgets.length = 0; spentUsd = 0; spendReads = 0; notifyFailure = null;
+  afterNextRead = null; starts.length = 0; notifications.length = 0; budgets.length = 0; spentUsd = 0; spendReads = 0; notifyFailure = null;
 });
 
 async function seed(contextConfig: Record<string, unknown> = { maxPlanCostUsd: 10 }, issues = [10, 30, 40]) {
@@ -257,6 +278,48 @@ test('a manual pause records no reason and is distinguishable from a spend pause
   spentUsd = 50;
   assert.equal((await resumeDraft(DRAFT)).success, true);
   assert.equal(notifications.length, 0);
+});
+
+test('a manual pause racing a spend-ceiling pause keeps the spend pause, its amounts and its owed notification', async () => {
+  await seed();
+  const details = { spentUsd: 12, ceilingUsd: 10, source: 'plan' as const };
+  notifyFailure = new Error('notification store unavailable');
+  // The owner's pause reads the plan unpaused; the queue's ceiling pause commits (its delivery fails) before the manual write.
+  interleaveAfterNextRead(async () => { assert.equal(await pausePlanForSpendCeiling(DRAFT, details, { database }), true); });
+  const paused = await pauseDraft(DRAFT);
+  const draft = await draftRow();
+  assert.equal(paused.success, true);
+  assert.equal(paused.paused, true);
+  assert.equal(paused.pauseReason, 'spend_ceiling');
+  assert.deepEqual(paused.pauseDetails, details);
+  assert.equal(paused.pausedAt, draft.paused_at);
+  assert.equal(draft.pause_reason, 'spend_ceiling');
+  assert.deepEqual(JSON.parse(draft.pause_details), details);
+  assert.equal(Boolean(draft.pause_notification_pending), true, 'the failed delivery stays owed');
+  assert.equal((await getDraftPauseState(DRAFT)).pauseReason, 'spend_ceiling');
+
+  notifyFailure = null;
+  assert.equal(await deliverPendingPlanSpendCeilingNotifications({ database, now: () => Date.now() + 120_000 }), 1);
+  assert.equal(notifications.length, 1);
+});
+
+test('a stale resume does not clear a spend-ceiling pause committed after its read', async () => {
+  await seed();
+  spentUsd = 12;
+  await pauseDraft(DRAFT);
+  notifyFailure = new Error('notification store unavailable');
+  // This resume reads the manual pause; meanwhile another resume clears it and the ceiling pauses the plan.
+  interleaveAfterNextRead(async () => {
+    await database('task_drafts').where({ draft_id: DRAFT }).update({ paused: false, paused_at: null });
+    assert.equal(await pausePlanForSpendCeiling(DRAFT, { spentUsd: 12, ceilingUsd: 10, source: 'plan' }, { database }), true);
+  });
+  const resumed = await resumeDraft(DRAFT);
+  assert.equal(resumed.success, false);
+  assert.equal(resumed.code, 'PLAN_SPEND_CEILING_REACHED');
+  const draft = await draftRow();
+  assert.equal(Boolean(draft.paused), true);
+  assert.equal(draft.pause_reason, 'spend_ceiling');
+  assert.equal(Boolean(draft.pause_notification_pending), true);
 });
 
 test('a plan without a ceiling, with the instance default off, never reads its spend and dispatches as before', async () => {

@@ -76,8 +76,10 @@ export async function pauseDraft(draftId: string): Promise<PauseResumeResult> {
     }
 
     const pausedAt = new Date().toISOString();
-    await db('task_drafts')
-      .where({ draft_id: draftId })
+    // Guarded on `paused = false` like the spend-ceiling pause: a pause another process committed
+    // since the read above (with its reason, amounts and owed notification) is kept, not overwritten.
+    const changed = await db('task_drafts')
+      .where({ draft_id: draftId, paused: false })
       .update({
         paused: true,
         paused_at: pausedAt,
@@ -86,6 +88,16 @@ export async function pauseDraft(draftId: string): Promise<PauseResumeResult> {
         pause_details: null,
         updated_at: db.fn.now()
       });
+    if (!changed) {
+      const current = await db('task_drafts')
+        .where({ draft_id: draftId })
+        .select('paused', 'paused_at', 'pause_reason', 'pause_details')
+        .first();
+      if (current?.paused) {
+        return { success: true, paused: true, pausedAt: current.paused_at || null, ...pauseReasonOf(current) };
+      }
+      return { success: false, paused: false, pausedAt: null, error: current ? 'The plan was paused and resumed concurrently; try again' : 'Draft not found' };
+    }
 
     logger.info({ draftId, pausedAt }, 'Draft execution paused');
     return { success: true, paused: true, pausedAt, pauseReason: null, pauseDetails: null };
@@ -110,43 +122,55 @@ export async function resumeDraft(draftId: string, deps: PlanSpendCeilingDeps = 
   }
 
   try {
-    const draft = await db('task_drafts')
-      .where({ draft_id: draftId })
-      .select('paused', 'paused_at', 'pause_reason', 'pause_details')
-      .first();
+    for (let attempt = 0; attempt < RESUME_ATTEMPTS; attempt++) {
+      const draft = await db('task_drafts')
+        .where({ draft_id: draftId })
+        .select('paused', 'paused_at', 'pause_reason', 'pause_details')
+        .first();
 
-    if (!draft) {
-      return { success: false, paused: false, pausedAt: null, error: 'Draft not found' };
-    }
+      if (!draft) {
+        return { success: false, paused: false, pausedAt: null, error: 'Draft not found' };
+      }
 
-    const refusal = draft.paused ? await spendCeilingResumeRefusal(draftId, draft, deps) : null;
-    if (refusal) return refusal;
+      const refusal = draft.paused ? await spendCeilingResumeRefusal(draftId, draft, deps) : null;
+      if (refusal) return refusal;
 
-    if (!draft.paused) {
-      await resumeEpicQueue(draftId);
-      // Already not paused
-      return { success: true, paused: false, pausedAt: null };
-    }
+      if (!draft.paused) {
+        await resumeEpicQueue(draftId);
+        // Already not paused
+        return { success: true, paused: false, pausedAt: null };
+      }
 
-    await db('task_drafts')
-      .where({ draft_id: draftId })
-      .update({
+      // Clears only the pause read and checked above: a different pause committed since (a
+      // spend-ceiling pause after a concurrent resume) keeps its reason and owed notification,
+      // and is evaluated again on the next attempt.
+      const pauseQuery = db('task_drafts').where({ draft_id: draftId, paused: true, paused_at: draft.paused_at });
+      if (draft.pause_reason === null || draft.pause_reason === undefined) pauseQuery.whereNull('pause_reason');
+      else pauseQuery.where({ pause_reason: draft.pause_reason });
+      const changed = await pauseQuery.update({
         paused: false,
         paused_at: null,
         pause_reason: null,
         pause_details: null,
         updated_at: db.fn.now()
       });
+      if (!changed) continue;
 
-    await resumeEpicQueue(draftId);
-    logger.info({ draftId, previousPausedAt: draft.paused_at }, 'Draft execution resumed');
-    return { success: true, paused: false, pausedAt: null };
+      await resumeEpicQueue(draftId);
+      logger.info({ draftId, previousPausedAt: draft.paused_at }, 'Draft execution resumed');
+      return { success: true, paused: false, pausedAt: null };
+    }
+    const current = await getDraftPauseState(draftId);
+    return { success: false, ...current, error: 'The plan\'s pause changed concurrently; try again' };
   } catch (error) {
     const err = error as Error;
     logger.error({ draftId, error: err.message }, 'Failed to resume draft');
     return { success: false, paused: true, pausedAt: null, error: err.message };
   }
 }
+
+/** Reads of a pause that keeps changing under a resume before it gives up. */
+const RESUME_ATTEMPTS = 3;
 
 function pauseReasonOf(row: { pause_reason?: unknown; pause_details?: unknown } | undefined): Pick<PauseResumeResult, 'pauseReason' | 'pauseDetails'> {
   const pauseReason = typeof row?.pause_reason === 'string' ? row.pause_reason : null;
