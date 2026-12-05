@@ -1,4 +1,4 @@
-import { afterEach, test } from 'node:test';
+import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -237,6 +237,73 @@ test('no token is spent when the replacement cannot be persisted', async (t) => 
     assert.equal(calls, 0);
 });
 
+/** Reject replacing the credential file itself, as a sticky directory does for a non-owner. */
+function denyReplacement(t: TestContext, file: string): void {
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === file) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+        return rename(from, to);
+    });
+}
+
+const rotationFiles = (dir: string) => fs.readdirSync(dir).filter(name => name.endsWith('.rotation'));
+
+test('a rotation that cannot replace the file is saved and installed later without a new token', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+    };
+    denyReplacement(t, file);
+
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'unwritable');
+    assert.equal(calls, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-1');
+    assert.equal(rotationFiles(dir).length, 1);
+    assert.equal(fs.readdirSync(dir).length, 2);
+    // Still not replaceable: the saved rotation is kept and no token is spent.
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'unwritable');
+    assert.equal(calls, 1);
+
+    t.mock.restoreAll();
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'refreshed');
+    assert.equal(calls, 1);
+    assert.equal(readOauth(file).accessToken, 'new');
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { other: number }).other, 1);
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a sticky directory that forbids replacing the file is detected before a token is requested', async (t) => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    fs.chmodSync(dir, 0o1777);
+    const owner = fs.statSync(dir).uid;
+    t.mock.method(process as { getuid: () => number }, 'getuid', () => owner + 4242);
+    let calls = 0;
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => { calls += 1; return new Response('{}'); },
+    }), 'unwritable');
+    assert.equal(calls, 0);
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a login after a rotation was saved makes the saved rotation obsolete', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    denyReplacement(t, file);
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 })),
+    }), 'unwritable');
+    t.mock.restoreAll();
+
+    writeExpired(dir, Date.now() + 3_600_000, 'relogin');
+    assert.equal(await ensureFreshClaudeCredentials(dir), 'fresh');
+    assert.equal(readOauth(file).refreshToken, 'relogin');
+});
+
 for (const [label, expiresIn, expected] of [['fresh', 3_600_000, 'fresh'], ['expired', -1_000, 'failed']] as const) {
     test(`a ${label} login that lands during the refresh is not overwritten`, async () => {
         const dir = makeTempDir();
@@ -310,4 +377,21 @@ test('a host refresh without a result blocks further token requests but not fres
     assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'cooldown');
     writeExpired(dir, Date.now() + 3_600_000);
     assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'fresh');
+});
+
+test('the host refresh program installs a rotation saved by an unprivileged run without a token request', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    denyReplacement(t, file);
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 })),
+    }), 'unwritable');
+    t.mock.restoreAll();
+
+    // Nothing listens on this endpoint: any token request would fail the run.
+    const stdout = await runHostScript(dir, 'http://127.0.0.1:1/');
+    assert.doesNotMatch(stdout, /refresh-2|new/);
+    assert.equal(settleClaudeHostRefresh(dir, stdout), 'refreshed');
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
 });
