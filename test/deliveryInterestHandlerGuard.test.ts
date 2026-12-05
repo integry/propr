@@ -45,6 +45,7 @@ await mock.module('../packages/core/src/config/mergeConflictSettings.js', { name
     ...resolution,
     loadInstanceAutoResolveMergeConflicts: async () => false,
     loadAutoResolveRepositoryConfigs: async () => [],
+    loadAutoResolveMergeConflictsMaxAttempts: async () => resolution.DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
     loadEffectiveAutoResolveMergeConflicts: async () => { touch('merge-conflict-settings'); return { enabled: false, source: 'instance' }; },
 } });
 
