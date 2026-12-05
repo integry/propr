@@ -62,6 +62,7 @@ export function useSettingsState() {
     ultrafix_max_cycles: 5,
     ultrafix_pause_seconds: 60,
     default_max_cost_usd: '',
+    default_max_plan_cost_usd: '',
     plan_unattended_max_issues: '',
     agent_stall_timeout_ms: null,
     agent_tool_stall_timeout_ms: null,

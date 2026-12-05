@@ -188,6 +188,8 @@ export interface UpdateExecutionSettingsOptions {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /** The plan spend ceiling in USD; null or 0 clears it. */
+  maxPlanCostUsd?: number | null;
 }
 
 export interface UpdateExecutionSettingsResponse {
@@ -197,6 +199,7 @@ export interface UpdateExecutionSettingsResponse {
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;
+  maxPlanCostUsd?: number | null;
 }
 
 /**

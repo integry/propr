@@ -3,11 +3,9 @@ import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
-import { safeUpdateLabels } from '../../utils/github/labelOperations.js';
 import { PlanIssueStatus, type PlanIssue } from '../../config/planIssueManager.js';
 import { isTerminalStatus, isInProgressStatus } from '../../webhook/statusMachine.js';
 import { labelPlanIssueForProcessing, finalizeEpicPlanIfComplete, reconcileTerminalInProgressIssues } from '../../webhook/planIssueTrigger.js';
-import { queuedModelLabel } from './epicQueueModelLabel.js';
 import { releaseEpicIssueLabels } from './epicIssueLabelHandoff.js';
 import {
   EPIC_QUEUE_ISSUES, SETTLED_STATES, UNSTARTED_EPIC_REASON, blockQueueIssue, clearQueueIssueBlock, clearedBlock, completeSettledExecution, epicQueueHead,
@@ -15,11 +13,13 @@ import {
   reopenParallelQueueIssue, unblockQueueIssue, writeQueueIssue, type EpicAdvancePolicy, type EpicExecutionMode, type EpicExecutionQueue, type EpicQueueIssue,
 } from './epicQueueState.js';
 import { assertGraphInput, clearedGraphColumns, driveGraphExecution, recordObservedGraphStart } from './epicQueueGraph.js';
-import { persistRecoveredEpicLabel, recoverOwedEpicLabel } from './epicQueueLabelRecovery.js';
+import { recoverOwedEpicLabel } from './epicQueueLabelRecovery.js';
+import { repairQueueSetup } from './epicQueueSetupRepair.js';
 import { deliverPendingEpicQueueBlockedEvents, withBlockedEvents } from './epicQueueBlockedEvents.js';
 import { dispatchRetriedParallelChildren } from './epicQueueParallelRetry.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { epicQueueAdvancedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
+import { gatePlanDispatch } from './planSpendCeiling.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';
@@ -294,6 +294,9 @@ async function dispatchPendingQueueHead(queue: EpicExecutionQueue, head: EpicQue
   const issueNumber = head.issueNumber;
   const timestamp = (deps.now ?? Date.now)();
   if (head.dispatchedAt !== null && timestamp - head.dispatchedAt < RETRY_PENDING_AFTER_MS) return;
+  // The plan spend ceiling: once reached, the plan is paused and this issue is not claimed.
+  const startIssue = await gatePlanDispatch(draftId, deps.startIssue ?? labelPlanIssueForProcessing, { database, now: deps.now });
+  if (!startIssue) return;
   // Compare-and-set on this occurrence's own claim: two observers can never dispatch it twice,
   // and an observer of an earlier occurrence never claims the requeued one. A blocker it clears is resolved.
   const changed = await writeQueueIssue(database, { owner: queue, item: head, resolution: 'cleared', timestamp }, trx => {
@@ -311,7 +314,7 @@ async function dispatchPendingQueueHead(queue: EpicExecutionQueue, head: EpicQue
   if (!changed) return;
   const context = typeof contextConfig === 'string' ? JSON.parse(contextConfig || '{}') : contextConfig;
   try {
-    await (deps.startIssue ?? labelPlanIssueForProcessing)({ draftId, repository: queue.repository, issueNumber,
+    await startIssue({ draftId, repository: queue.repository, issueNumber,
       epicLabel: queue.useEpic && typeof context?.epicLabel === 'string' ? context.epicLabel : undefined, autoMerge: queue.autoMerge });
   } catch (error) {
     // Keep the claim after failure: the external outcome may be uncertain, and recovery retries after fifteen minutes.
@@ -319,73 +322,6 @@ async function dispatchPendingQueueHead(queue: EpicExecutionQueue, head: EpicQue
       reason: `Could not start issue #${issueNumber}: ${(error as Error).message}`, guard: query => query.where({ dispatched_at: timestamp }) });
     throw error;
   }
-}
-
-/** Recover a crash during initial selector configuration without publishing processing labels. */
-async function repairQueueSetup(queue: EpicExecutionQueue): Promise<boolean> {
-  const [owner, repo] = queue.repository.split('/');
-  const octokit = await getAuthenticatedOctokit();
-  const head = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-    owner, repo, issue_number: queue.issues[0],
-  });
-  const selection = queue.headSelection ?? await db('plan_issues').where({ draft_id: queue.draftId, issue_number: queue.issues[0] }).first('agent_alias', 'model_name');
-  if (!selection?.agent_alias || !selection?.model_name) return false;
-  const labels = head.data.labels.map(label => typeof label === 'string' ? label : label.name);
-  const selectors = await verifiedQueueHeadSelectors(queue, selection, labels);
-  if (!selectors) return false;
-  const restored = await db('plan_issues').where({ draft_id: queue.draftId, issue_number: queue.issues[0] })
-    .whereExists(db('epic_execution_queues').select('draft_id').where({ draft_id: queue.draftId,
-      execution_id: queue.executionId, status: 'active', ready: false }))
-    .update({ agent_alias: selection.agent_alias, model_name: selection.model_name });
-  if (!restored) return false;
-  // Finalization reads the saved selector; setup is not repaired until the recovered one is durable.
-  if (selectors.epicLabel && !await persistRecoveredEpicLabel(db, queue, selectors.epicLabel, { status: 'active', ready: false })) return false;
-  for (const issueNumber of queue.issues.slice(1)) {
-    if (!await repairQueuedIssueSetup(queue, issueNumber, { selection, ...selectors }, octokit)) return false;
-  }
-  return true;
-}
-
-async function repairQueuedIssueSetup(queue: EpicExecutionQueue, issueNumber: number,
-  { selection, epicLabel, modelLabel }: { selection: { agent_alias: string; model_name: string }; epicLabel?: string; modelLabel: string },
-  octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
-): Promise<boolean> {
-  const [owner, repo] = queue.repository.split('/');
-  const issue = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber });
-  const existing = issue.data.labels.map(label => typeof label === 'string' ? label : label.name)
-    .filter((label): label is string => !!label);
-  const configured = await db('plan_issues').where({ draft_id: queue.draftId, issue_number: issueNumber }).first('agent_alias', 'model_name');
-  // UI queues retain each issue's selection. MCP persists its shared selection when claiming issues.
-  const { resolvePlanIssueDefaultSelection } = await import('../../config/planIssueDefaults.js');
-  const issueSelection = configured?.agent_alias && configured?.model_name ? configured : await resolvePlanIssueDefaultSelection(configured);
-  if (!issueSelection.agent_alias || !issueSelection.model_name) return false;
-  const issueModelLabel = issueSelection.agent_alias === selection.agent_alias && issueSelection.model_name === selection.model_name
-    ? modelLabel : await queuedModelLabel(issueSelection);
-  if (!issueModelLabel) return false;
-  const remove = existing.filter(label => (label.startsWith('base-') && label !== epicLabel)
-    || (label.startsWith('llm-') && label !== issueModelLabel) || (!queue.autoMerge && label === 'auto-merge'));
-  const { updatePlanIssue } = await import('../../config/planIssueManager.js');
-  const current = await getEpicExecutionQueue(queue.draftId);
-  if (current?.executionId !== queue.executionId || current.status !== 'active' || current.ready) return false;
-  await updatePlanIssue(queue.draftId, issueNumber, issueSelection);
-  const result = await safeUpdateLabels({ octokit, owner, repo, issueNumber,
-    logger: logger.withCorrelation(`epic-setup-repair-${queue.draftId}`) }, remove,
-  [...(epicLabel ? [epicLabel] : []), issueModelLabel, ...(queue.autoMerge ? ['auto-merge'] : [])]);
-  if (!result.success) throw new Error(result.errors.join('; '));
-  return true;
-}
-
-async function verifiedQueueHeadSelectors(queue: EpicExecutionQueue,
-  selection: { agent_alias: string; model_name: string }, labels: (string | undefined)[]
-): Promise<{ epicLabel?: string; modelLabel: string } | null> {
-  const draft = await db('task_drafts').where({ draft_id: queue.draftId }).first('context_config');
-  const context = typeof draft?.context_config === 'string' ? JSON.parse(draft.context_config || '{}') : draft?.context_config;
-  const epicLabel = queue.useEpic ? (typeof context?.epicLabel === 'string' ? context.epicLabel : labels.find(label => label?.startsWith('base-'))) : undefined;
-  const modelLabel = await queuedModelLabel(selection);
-  // If dispatch never established selectors, its external outcome is uncertain.
-  // Do not silently create an epic or choose a default model during recovery.
-  if (!modelLabel || !labels.includes(modelLabel) || (queue.useEpic && (!epicLabel || !labels.includes(epicLabel)))) return null;
-  return { epicLabel, modelLabel };
 }
 
 async function reconcileQueueHead(draftId: string, deps: EpicQueueDependencies): Promise<void> {

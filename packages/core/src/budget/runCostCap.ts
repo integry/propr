@@ -16,6 +16,12 @@ export interface RunCostCapInputs {
     workflow?: unknown;
     /** Instance `default_max_cost_usd`. */
     instanceDefault?: unknown;
+    /**
+     * What is left of the plan spend ceiling when a plan dispatched the issue. It never
+     * raises the cap: it applies only when it is lower than the cap the levels above
+     * resolve (or when none sets one), and is then reported as an override.
+     */
+    planBudget?: unknown;
 }
 
 const DECIMAL_AMOUNT = /^\s*\d+(?:\.\d+)?\s*$/;
@@ -43,7 +49,8 @@ export function parseCostCapUsd(value: unknown, field: string): number | undefin
 /**
  * Resolves the cap that applies to one run. The highest-precedence level with
  * a valid positive amount wins; levels that are unset, zero or malformed are
- * skipped. Returns null when no level sets a cap.
+ * skipped. A remaining plan budget lower than that cap replaces it. Returns null
+ * when no level sets a cap.
  */
 export function resolveRunCostCap(inputs: RunCostCapInputs): RunCostCap | null {
     const levels: Array<[RunCostCapSource, unknown, string]> = [
@@ -51,11 +58,14 @@ export function resolveRunCostCap(inputs: RunCostCapInputs): RunCostCap | null {
         ['workflow', inputs.workflow, 'limits.max_cost_usd'],
         ['instance_default', inputs.instanceDefault, 'default_max_cost_usd'],
     ];
+    let resolved: RunCostCap | null = null;
     for (const [source, value, field] of levels) {
         const capUsd = parseCostCapUsd(value, field);
-        if (capUsd !== undefined) return { capUsd, source };
+        if (capUsd !== undefined) { resolved = { capUsd, source }; break; }
     }
-    return null;
+    const planBudget = parseCostCapUsd(inputs.planBudget, 'planBudget');
+    if (planBudget !== undefined && (!resolved || planBudget < resolved.capUsd)) return { capUsd: planBudget, source: 'override' };
+    return resolved;
 }
 
 /**

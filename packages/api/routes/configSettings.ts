@@ -17,6 +17,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   ultrafix_max_cycles?: unknown;
   ultrafix_pause_seconds?: unknown;
   default_max_cost_usd?: unknown;
+  default_max_plan_cost_usd?: unknown;
   plan_unattended_max_issues?: unknown;
   agent_run_usage_pause_percent?: unknown;
   automation_unproductive_run_threshold?: unknown;
@@ -47,6 +48,7 @@ export type SettingSaveName =
   | 'ultrafix_max_cycles'
   | 'ultrafix_pause_seconds'
   | 'default_max_cost_usd'
+  | 'default_max_plan_cost_usd'
   | 'plan_unattended_max_issues'
   | 'agent_run_usage_pause_percent'
   | 'automation_unproductive_run_threshold'
@@ -177,6 +179,12 @@ function extractRunLimitSettingSaves(fields: SettingFields, result: SettingSaves
     if (v === null) return { error: `default_max_cost_usd must be a number from 0 (no cap) to ${MAX_RUN_COST_CAP_USD}`, saves: [], normalized };
     normalized.default_max_cost_usd = v;
     saves.push({ name: 'default_max_cost_usd' });
+  }
+  if (fields.default_max_plan_cost_usd !== undefined) {
+    const v = validateCostCapUsd(fields.default_max_plan_cost_usd);
+    if (v === null) return { error: `default_max_plan_cost_usd must be a number from 0 (no ceiling) to ${MAX_RUN_COST_CAP_USD}`, saves: [], normalized };
+    normalized.default_max_plan_cost_usd = v;
+    saves.push({ name: 'default_max_plan_cost_usd' });
   }
   if (fields.plan_unattended_max_issues !== undefined) {
     const v = validateStrictInt(fields.plan_unattended_max_issues, 0, MAX_PLAN_UNATTENDED_MAX_ISSUES);

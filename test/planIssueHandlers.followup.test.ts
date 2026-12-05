@@ -35,6 +35,15 @@ await mock.module('@propr/core', {
     // Unattended starts run the plan preflight; these fixtures pass it.
     evaluatePlanPreflight: async () => ({ ok: true, errors: [], warnings: [], assumes: { issues: [], executionMode: 'sequential' } }),
     recordPlanPreflightAcknowledged: async () => ({ status: 'appended', seq: 1 }),
+    // No plan spend ceiling applies to these fixtures.
+    readPlanSpendCeilingStatus: async () => null,
+    storeIssuePlanBudget: async () => undefined,
+    parseContextConfigRecord: () => ({}),
+    parsePlanPauseDetails: () => null,
+    planSpendCeilingMessage: () => '',
+    PLAN_PAUSE_REASON_SPEND_CEILING: 'spend_ceiling',
+    PLAN_SPEND_CEILING_REACHED: 'PLAN_SPEND_CEILING_REACHED',
+    MAX_RUN_COST_CAP_USD: 100000,
     safeUpdateLabels: mockSafeUpdateLabels,
     logger: {
       withCorrelation: mockLoggerWithCorrelation,

@@ -92,6 +92,7 @@ function getSettingDescription(key: SettingKey): string {
     ultrafix_max_cycles: "Maximum number of ultrafix cycles",
     ultrafix_pause_seconds: "Pause duration between ultrafix cycles",
     default_max_cost_usd: "Default per-run spend cap in USD (0 = no cap; task override and workflow.yml take precedence)",
+    default_max_plan_cost_usd: "Default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none); a plan that reaches it pauses",
     plan_unattended_max_issues: "Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25)",
     ultrafix_ci_wait_timeout_ms: "Milliseconds an Ultrafix review waits for blocking CI before stopping (default 7200000)",
     goal_question_max_wait_ms: "Milliseconds a Claude goal question waits for an operator answer (default 86400000; bounded by the agent timeout)",

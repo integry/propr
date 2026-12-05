@@ -125,6 +125,25 @@ export async function saveDefaultMaxCostUsd(amount: number): Promise<boolean> {
     return true;
 }
 
+/**
+ * Instance default plan spend ceiling in USD, for plans that do not set their own
+ * `maxPlanCostUsd`. 0 (the default) means no ceiling; a malformed stored value is
+ * logged and also means no ceiling.
+ */
+export async function loadDefaultMaxPlanCostUsd(): Promise<number> {
+    const stored = await getConfig<unknown>('default_max_plan_cost_usd', 0);
+    return parseCostCapUsd(stored, 'default_max_plan_cost_usd') ?? 0;
+}
+
+export async function saveDefaultMaxPlanCostUsd(amount: number): Promise<boolean> {
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0 || amount > MAX_RUN_COST_CAP_USD) {
+        throw new Error(`default_max_plan_cost_usd must be a number from 0 (no ceiling) to ${MAX_RUN_COST_CAP_USD}`);
+    }
+    await saveConfig('default_max_plan_cost_usd', amount);
+    logger.info({ default_max_plan_cost_usd: amount }, 'Successfully saved default plan spend ceiling');
+    return true;
+}
+
 // --- Unattended plan size ---
 
 /** Default largest selection an unattended plan start (epic or auto-merge) accepts without acknowledgement. */

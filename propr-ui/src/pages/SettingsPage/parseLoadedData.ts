@@ -44,6 +44,7 @@ interface SettingsApiData {
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
   default_max_cost_usd?: number;
+  default_max_plan_cost_usd?: number;
   plan_unattended_max_issues?: number;
   agent_stall_timeout_ms?: number | null;
   agent_tool_stall_timeout_ms?: number | null;
@@ -101,6 +102,14 @@ export function costCapToSave(value: string): { default_max_cost_usd?: number } 
   return Number.isFinite(amount) && amount >= 0 ? { default_max_cost_usd: amount } : {};
 }
 
+/** Sends the typed plan spend ceiling as a USD amount (empty = 0, no ceiling); a value that is not one is left unsaved. */
+export function planCostCeilingToSave(value: string): { default_max_plan_cost_usd?: number } {
+  const trimmed = value.trim();
+  if (!trimmed) return { default_max_plan_cost_usd: 0 };
+  const amount = Number(trimmed);
+  return Number.isFinite(amount) && amount >= 0 ? { default_max_plan_cost_usd: amount } : {};
+}
+
 /** Sends the typed plan issue limit (empty = default 25); a value outside 0-1000 is left unsaved. */
 export function planIssueLimitToSave(value: string): { plan_unattended_max_issues?: number } {
   const trimmed = value.trim();
@@ -113,6 +122,7 @@ export function planIssueLimitToSave(value: string): { plan_unattended_max_issue
 export function runLimitSettingsToSave(settings: Settings) {
   return {
     ...costCapToSave(settings.default_max_cost_usd),
+    ...planCostCeilingToSave(settings.default_max_plan_cost_usd),
     ...planIssueLimitToSave(settings.plan_unattended_max_issues),
     agent_stall_timeout_ms: settings.agent_stall_timeout_ms,
     agent_tool_stall_timeout_ms: settings.agent_tool_stall_timeout_ms,
@@ -152,6 +162,7 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
     ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
     default_max_cost_usd: costCapInput(settingsData.default_max_cost_usd),
+    default_max_plan_cost_usd: costCapInput(settingsData.default_max_plan_cost_usd),
     plan_unattended_max_issues: planIssueLimitInput(settingsData.plan_unattended_max_issues),
     agent_stall_timeout_ms: watchdogOverride(settingsData.agent_stall_timeout_ms),
     agent_tool_stall_timeout_ms: watchdogOverride(settingsData.agent_tool_stall_timeout_ms),

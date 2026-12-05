@@ -124,6 +124,7 @@ export const ImplementPlanIssueRequest = component('ImplementPlanIssueRequest', 
   epicExecution: z.enum(['sequential', 'graph']).optional(),
   maxParallel: z.number().int().min(1).max(20).optional(),
   max_cost_usd: z.number().min(0).optional(),
+  maxPlanCostUsd: z.number().min(0).nullable().optional().describe('Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`).'),
   acknowledgePreflight: ACKNOWLEDGE,
 }).loose());
 

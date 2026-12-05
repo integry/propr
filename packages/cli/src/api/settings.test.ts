@@ -106,3 +106,13 @@ test('every scalar setting the API saves is a CLI setting key', async () => {
   assert.ok(names.includes('agent_run_usage_pause_percent'));
   for (const name of names) assert.equal(isValidSettingKey(name), true, `${name} must be a CLI setting key`);
 });
+
+test('default plan spend ceiling accepts a USD amount from 0 (no ceiling) to 100000', async () => {
+  const { isValidSettingKey, parseSettingValue } = await import('./settings.js');
+  assert.equal(isValidSettingKey('default_max_plan_cost_usd'), true);
+  assert.equal(parseSettingValue('default_max_plan_cost_usd', '0'), 0);
+  assert.equal(parseSettingValue('default_max_plan_cost_usd', '$12.50'), 12.5);
+  for (const value of ['-1', '100001', 'many']) {
+    assert.throws(() => parseSettingValue('default_max_plan_cost_usd', value), /default_max_plan_cost_usd: must be a USD amount from 0 \(no ceiling\) to 100000/);
+  }
+});

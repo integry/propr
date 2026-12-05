@@ -535,6 +535,18 @@ export interface ErrorEnvelope {
   hint?: string;
 }
 
+/** The plan's execution settings after the update. */
+export interface ExecutionSettings {
+  success: boolean;
+  useEpic: boolean;
+  autoMerge: boolean;
+  runUltrafix: boolean;
+  ultrafixGoal: number | null;
+  ultrafixMaxCycles: number | null;
+  /** The plan's own spend ceiling; null when it has none. */
+  maxPlanCostUsd: number | null;
+}
+
 export interface ExtensionItemEnabledRequest {
   item: {
     kind: "server";
@@ -994,6 +1006,8 @@ export interface ImplementPlanIssueRequest {
   epicExecution?: "sequential" | "graph";
   maxParallel?: number;
   max_cost_usd?: number;
+  /** Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`). */
+  maxPlanCostUsd?: number | null;
   /** Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history. */
   acknowledgePreflight?: boolean;
   [key: string]: unknown;
@@ -1194,6 +1208,9 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
+/** A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state. */
+export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal;
+
 /** What one plan issue has cost so far. */
 export interface PlanIssueSpend {
   issueNumber: number;
@@ -1206,6 +1223,15 @@ export interface PlanIssueSpend {
   /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
   pullRequestUsd: number;
   taskCount: number;
+}
+
+/** The plan's pause state after a pause or resume. */
+export interface PlanPauseState {
+  paused: boolean;
+  pausedAt: string | null;
+  /** `spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused. */
+  pauseReason: string | null;
+  pauseDetails: PlanSpendPauseDetails | null;
 }
 
 /** One finding of the plan start preflight. */
@@ -1250,6 +1276,16 @@ export interface PlanPreflightReport {
   };
 }
 
+/** A resume refused because the plan, paused by its spend ceiling, still spent at least the ceiling. */
+export interface PlanResumeRefusal {
+  /** Names the spend and the ceiling. */
+  error: string;
+  code: "PLAN_SPEND_CEILING_REACHED";
+  /** `spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused. */
+  pauseReason: string | null;
+  pauseDetails: PlanSpendPauseDetails | null;
+}
+
 /** What a plan has cost so far, in USD. */
 export interface PlanSpend {
   draftId: string;
@@ -1278,6 +1314,36 @@ export interface PlanSpend {
   taskCount: number;
 }
 
+/** A start refused because the plan's spend already reached its ceiling; nothing was dispatched. */
+export interface PlanSpendCeilingRefusal {
+  /** Names the spend and the ceiling. */
+  error: string;
+  code: "PLAN_SPEND_CEILING_REACHED";
+  spendCeiling: PlanSpendCeilingStatus;
+}
+
+/** The plan spend ceiling that applies, with the spend. */
+export interface PlanSpendCeilingStatus {
+  /** The ceiling that applies. */
+  ceilingUsd: number;
+  /** `plan`: the plan's own `maxPlanCostUsd`; `instance_default`: the instance `default_max_plan_cost_usd`. */
+  source: "plan" | "instance_default";
+  /** The plan's spend (`spend.totalUsd`). */
+  spentUsd: number;
+  /** What the plan may still spend; each started issue's run cap is lowered to it when it is lower. */
+  remainingUsd: number;
+  /** True once spend is at or above the ceiling: the plan pauses instead of starting its next issue, and a start or resume is refused. */
+  reached: boolean;
+}
+
+/** The spend and the ceiling when the spend ceiling paused the plan. */
+export interface PlanSpendPauseDetails {
+  spentUsd: number;
+  ceilingUsd: number;
+  /** `plan`: the plan's own `maxPlanCostUsd`; `instance_default`: the instance `default_max_plan_cost_usd`. */
+  source: "plan" | "instance_default";
+}
+
 /** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
 export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
 
@@ -1289,6 +1355,13 @@ export interface PlannerDraft {
   status: string;
   /** What the plan has cost so far; null when it could not be read. */
   spend: PlanSpend | null;
+  /** The spend ceiling that applies with the spend; null without a ceiling. */
+  spendCeiling: PlanSpendCeilingStatus | null;
+  paused?: boolean | number;
+  /** `spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused. */
+  pause_reason: string | null;
+  /** Present for a `spend_ceiling` pause. */
+  pause_details: PlanSpendPauseDetails | null;
   /** For a published plan that has not finished and still has pending issues; null otherwise. */
   preflight: PlanPreflightReport | null;
   [key: string]: unknown;
@@ -1708,6 +1781,17 @@ export interface TaskSummary {
   [key: string]: unknown;
 }
 
+/** Execution settings of a plan; omitted fields keep their value. */
+export interface UpdateExecutionSettingsRequest {
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  runUltrafix?: boolean | null;
+  ultrafixGoal?: number | null;
+  ultrafixMaxCycles?: number | null;
+  /** Plan spend ceiling in USD; null or 0 clears it (the instance `default_max_plan_cost_usd` then applies); omitted keeps it. */
+  maxPlanCostUsd?: number | null;
+}
+
 /** Query parameters of `deleteTask`, `deleteTaskLegacyPath`. */
 export interface DeleteTaskQuery {
   /** Delete even when the task is still active. */
@@ -1792,7 +1876,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -1835,7 +1919,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

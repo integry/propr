@@ -13,8 +13,8 @@ import { IssueCreationProgressIndicator } from './IssueCreationProgressIndicator
 import { ExecutionOptionsToolbar, TasksBeingCreated } from './PlanIssuesManagerToolbar';
 import PlanIntentConfirmationDialog from './PlanIntentConfirmationDialog';
 import ExecuteAllBar from './ExecuteAllBar';
-import { PlanSpendLine } from './PlanSpendLine';
-import { issueSpendUsd, usePlanSpend } from './planSpend';
+import { PlanSpendSection } from './PlanSpendCeilingPanel';
+import { issueSpendUsd, usePlanSpendRead, type PlanPauseState } from './planSpend';
 import { useExecuteAll } from './useExecuteAll';
 import {
   describePlanPrBehavior,
@@ -52,6 +52,8 @@ interface PlanIssuesManagerProps {
   isReadOnly?: boolean;
   notificationIntent?: PlanNotificationIntent | null;
   onNotificationIntentConsumed?: () => void;
+  /** Reports the pause state read with the spend (a spend-ceiling pause happens on the server). */
+  onPauseStateChange?: (pause: PlanPauseState) => void;
 }
 
 interface ExecutionIntentDetails {
@@ -132,8 +134,10 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
   isReadOnly = false,
   notificationIntent = null,
   onNotificationIntentConsumed,
+  onPauseStateChange,
 }) => {
   const [showMerged, setShowMerged] = useState(false);
+
   const [showSequenceWarning, setShowSequenceWarning] = useState(false);
   const [pendingImplementIssue, setPendingImplementIssue] = useState<number | null>(null);
   const [pendingImplementModels, setPendingImplementModels] = useState<AgentModelPair[] | undefined>(undefined);
@@ -157,7 +161,8 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
   } = usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoMerge, draftStatus, onCreationComplete });
 
   useEffect(() => { onCreationProgressChange?.(issueCreationProgress); }, [issueCreationProgress, onCreationProgressChange]);
-  const spend = usePlanSpend(draftId, issues, refreshKey);
+  const spendRead = usePlanSpendRead(draftId, issues, refreshKey, onPauseStateChange);
+  const { spend } = spendRead;
 
   const handleImplementWithWarning = useCallback((issueNumber: number, models?: AgentModelPair[]) => {
     if (isReadOnly) return;
@@ -334,7 +339,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
           disableImplementation={isSavingExecutionSettings || isReadOnly}
         />
       )}
-      <PlanSpendLine spend={spend} />
+      <PlanSpendSection draftId={draftId} read={spendRead} isReadOnly={isReadOnly} />
       {activeIssues.length > 0 && (
         <div className={ISSUE_LIST_CLASS_NAME} data-testid="plan-execution-matrix">
           {activeIssues.map(issue => (

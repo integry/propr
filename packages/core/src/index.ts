@@ -542,7 +542,7 @@ export {
 export { RunUsageTally, type RunTokenTotals } from './budget/runUsageTally.js';
 export {
     storeIssueCostCapOverride, readIssueCostCapOverride, storeResolvedRunCostCap, readRecordedTaskSpend,
-    issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
+    storeIssuePlanBudget, readIssuePlanBudget, issuePlanBudgetKey, issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
 } from './budget/runCostCapStore.js';
 export { ClaudeAgent } from './agents/impl/ClaudeAgent.js';
 export { CodexAgent } from './agents/impl/CodexAgent.js';
@@ -753,6 +753,8 @@ export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
 export * from './services/taskPlanning/planPreflight.js';
 export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planSpendCeiling.js';
+export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';
 export * from './services/agents/agentRunReports.js';
