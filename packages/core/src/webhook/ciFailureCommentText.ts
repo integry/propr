@@ -22,13 +22,41 @@ export function buildDependencyLine(dependsOn: readonly string[]): string {
     return `${DEPENDENCY_LINE_PREFIX}${dependsOn.map(formatJobName).join(', ')}${DEPENDENCY_LINE_SUFFIX}`;
 }
 
+/** GitHub rejects comment bodies above 65,536 characters; some room is left for later edits. */
+const MAX_COMMENT_LENGTH = 60_000;
+const OMITTED_EXCERPT = 'Output omitted to keep this comment short; open the run above.';
+
+/** Renders the checks, omitting output from the last ones until the comment fits GitHub's limit. */
+export function renderWithinCommentLimit<T extends ReportedCheck>(checks: readonly T[], render: (checks: T[]) => string): string {
+    const fitted = [...checks];
+    let body = render(fitted);
+    for (let index = fitted.length - 1; index >= 0 && body.length > MAX_COMMENT_LENGTH; index -= 1) {
+        fitted[index] = { ...fitted[index], excerpt: OMITTED_EXCERPT };
+        body = render(fitted);
+    }
+    return body;
+}
+
+/** How many of the first checks fit in one comment when their output may be omitted. */
+export function countChecksWithinCommentLimit<T extends ReportedCheck>(checks: readonly T[], render: (checks: T[]) => string): number {
+    const bare = checks.map(check => ({ ...check, excerpt: OMITTED_EXCERPT }));
+    let fitting = 0;
+    let tooMany = checks.length + 1;
+    while (tooMany - fitting > 1) {
+        const count = Math.floor((fitting + tooMany) / 2);
+        if (render(bare.slice(0, count)).length <= MAX_COMMENT_LENGTH) fitting = count;
+        else tooMany = count;
+    }
+    return fitting;
+}
+
 function formatJobName(name: string): string {
     return `\`${escapeInlineCode(name)}\``;
 }
 
 /** Title, instruction and each check's section; the commit follows the first check's result. */
-export function buildCommentContent(request: CiFailureFollowupRequest, checks: ReportedCheck[]): string[] {
-    const { sha } = request.evidence;
+export function buildCommentContent(request: Pick<CiFailureFollowupRequest, 'owner' | 'repo'>, checks: ReportedCheck[]): string[] {
+    const { sha } = checks[0].evidence;
     const commitUrl = `https://github.com/${encodeURIComponent(request.owner)}/${encodeURIComponent(request.repo)}/commit/${encodeURIComponent(sha)}`;
     const commitLine = `- Commit: [\`${sha.slice(0, 12)}\`](${commitUrl}) (\`${escapeInlineCode(sha)}\`)`;
     const [first, ...others] = checks;

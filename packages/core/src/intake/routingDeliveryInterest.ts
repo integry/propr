@@ -4,7 +4,7 @@
  * can act on so the relay drops the rest before storing or forwarding them.
  *
  * The declaration may only exclude what the client already discards on every
- * code path, so each rule is built from the same gates the handlers use
+ * code path (or, for check_run, also receives through check_suite), so each rule is built from the same gates the handlers use
  * (webhook/webhookEventGates.ts) and the repository list mirrors the webhook
  * handler's repository filter. Relays that do not know the capability ignore
  * the extra hello field and frame, so older relays keep forwarding everything.
@@ -14,9 +14,8 @@ import logger from '../utils/logger.js';
 import { ACCOUNT_STATUS_CAPABILITY } from './routingConnectAccountStatus.js';
 import type { MinimalWebSocket } from './routingWebSocketProtocol.js';
 import {
-    CHECK_RUN_ACTED_ACTIONS,
     CHECK_SUITE_ACTED_ACTIONS,
-    CHECK_SUITE_PASSING_CONCLUSIONS,
+    CHECK_SUITE_ACTED_CONCLUSIONS,
     PUSH_BRANCH_REF_PREFIX,
     STATUS_ACTED_STATES,
 } from '../webhook/webhookEventGates.js';
@@ -74,19 +73,21 @@ type SupportedEvent = (typeof SUPPORTED_WEBHOOK_EVENTS)[number];
  * before dispatch (isSupportedEventType), so leaving them out drops nothing.
  * Issue, comment and pull_request events stay unfiltered: intent withdrawal,
  * Ultrafix label removal, plan tracking, merged-PR handling and notifications
- * read many of their actions.
+ * read many of their actions. `null` declares an event unwanted: the work a
+ * check_run starts also follows from its completed check_suite.
  */
-function eventRules(checkRunProcessorRegistered: boolean): Record<SupportedEvent, DeliveryInterestEventRule> {
-    return {
+function eventRules(checkRunProcessorRegistered: boolean): Record<string, DeliveryInterestEventRule> {
+    const rules: Record<SupportedEvent, DeliveryInterestEventRule | null> = {
         issues: {},
         issue_comment: {},
         pull_request_review_comment: {},
         pull_request: {},
-        check_run: checkRunProcessorRegistered ? {} : { actions: [...CHECK_RUN_ACTED_ACTIONS] },
-        check_suite: { actions: [...CHECK_SUITE_ACTED_ACTIONS], conclusions: [...CHECK_SUITE_PASSING_CONCLUSIONS] },
+        check_run: checkRunProcessorRegistered ? {} : null,
+        check_suite: { actions: [...CHECK_SUITE_ACTED_ACTIONS], conclusions: [...CHECK_SUITE_ACTED_CONCLUSIONS] },
         push: { refPrefixes: [PUSH_BRANCH_REF_PREFIX], excludeDeleted: true },
         status: { states: [...STATUS_ACTED_STATES] },
     };
+    return Object.fromEntries(Object.entries(rules).filter((entry): entry is [string, DeliveryInterestEventRule] => entry[1] !== null));
 }
 
 /** Wants every supported delivery from every repository; used when the inputs are unreadable. */

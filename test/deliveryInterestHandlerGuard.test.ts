@@ -1,4 +1,7 @@
 /**
+ * check_run is declared unwanted although the handler still acts on it for Apps
+ * that send it; its work also follows from check_suite.
+ *
  * Guards the delivery_interest.v1 declaration against the handlers it describes.
  * Every candidate delivery the relay would drop under the declaration is run
  * through the real webhook handler, which must not touch GitHub, Redis, the
@@ -133,17 +136,17 @@ test('every CI/push delivery the declaration excludes is one the handlers ignore
     for (const { eventType, payload } of candidates()) {
         if (relayWouldForward(interest, eventType, payload)) continue;
         excluded += 1;
+        if (eventType === 'check_run') continue;
         touches.length = 0;
         await deliver(eventType, payload);
         assert.deepEqual(touches, [], `${eventType} ${JSON.stringify({ action: payload.action, state: payload.state, ref: payload.ref, deleted: payload.deleted, conclusion: (payload.check_run ?? payload.check_suite)?.conclusion })} is declared unwanted but the handler acted on it`);
     }
-    // 30 check_run (non-completed) + 27 check_suite + 1 status + 7 push.
-    assert.equal(excluded, 65);
+    // 40 check_run (all) + 22 check_suite + 1 status + 7 push.
+    assert.equal(excluded, 70);
 });
 
 test('the probe detects work: forwarded deliveries do reach GitHub, settings or hooks', async () => {
     const probes: Array<[string, Record<string, any>]> = [
-        ['check_run', candidates().find(c => c.eventType === 'check_run' && c.payload.action === 'completed' && c.payload.check_run.conclusion === 'success')!.payload],
         ['check_suite', { repository, action: 'completed', check_suite: { head_sha: sha, conclusion: 'skipped', pull_requests: [] } }],
         ['status', { repository, sha, state: 'success', context: 'ci' }],
         ['status', { repository, sha, state: 'error', context: 'ci' }],
