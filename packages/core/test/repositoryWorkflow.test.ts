@@ -111,6 +111,14 @@ test('preview refinements cannot enable disabled types or discard instance instr
     assert.equal(refineWorkflowPreviews({ ...defaults, enabled: true }, policy('previews: { types: [video] }')).enabled, false);
 });
 
+test('workflow preview types also bound explicitly requested types', () => {
+    const settings = { enabled: true, types: ['image' as const] };
+    assert.equal(refineWorkflowPreviews(settings, policy('previews: { instructions: "x" }')).requestableTypes, undefined);
+    assert.deepEqual(refineWorkflowPreviews(settings, policy('previews: { types: [image] }')).requestableTypes, ['image']);
+    assert.deepEqual(refineWorkflowPreviews(settings, policy('previews: { types: [image, video] }')).requestableTypes, ['image', 'video']);
+    assert.deepEqual(refineWorkflowPreviews({ ...settings, requestableTypes: ['image'] }, policy('previews: { types: [image, video] }')).requestableTypes, ['image']);
+});
+
 test('published editor schema agrees with runtime on supported fields and rejects extra privileges', async () => {
     const require = createRequire(import.meta.url);
     const Ajv = require('ajv');

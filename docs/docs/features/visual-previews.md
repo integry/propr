@@ -60,6 +60,8 @@ Capture separate desktop and mobile views. Open the new settings dialog and focu
 
 The setting is repository-wide. If the same repository has entries for multiple base branches, ProPR keeps their preview policy synchronized.
 
+The selected types are the ones agents capture on their own. A type you didn't select is still captured and published when a request explicitly asks for it, for example a follow-up comment asking for a video walkthrough when only **Images** is selected. A repository workflow's `previews.types` is a hard limit: when an agent produces a type that list excludes, the file is discarded and the PR or comment says so under **Preview not published**.
+
 The CLI can turn previews on or off and set capture options:
 
 ```bash

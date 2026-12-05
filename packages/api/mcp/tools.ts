@@ -13,6 +13,7 @@ import {
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
+import { persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { createGoalRoutes } from '../routes/goalRoutes.js';
 import type { createTaskSubmissionRoutes } from '../routes/taskSubmissionRoutes.js';
 import type { ReadinessEvaluator } from '../routes/pullRequestReadinessRoutes.js';
@@ -699,6 +700,7 @@ export function addPlanImplementationTool(
       const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
       const queued = new Set(dispatch.queued);
       const ultrafixGoal = args.runUltrafix ? await resolveUltrafixGoal(args.ultrafixGoal) : null;
+      const ultrafixMaxCycles = args.runUltrafix ? args.ultrafixMaxCycles : null;
       const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
         const previous = await getEpicExecutionQueue(args.planId, { database: tx });
         if (previous?.unstarted) {
@@ -719,12 +721,15 @@ export function addPlanImplementationTool(
             // The head keeps its prior selection until its handler replaces that model label.
             ...(queued.has(number) ? args.models[0] : {}),
             run_ultrafix: args.runUltrafix, ultrafix_goal: ultrafixGoal,
-            ultrafix_max_cycles: args.runUltrafix ? args.ultrafixMaxCycles : null,
+            ultrafix_max_cycles: ultrafixMaxCycles,
           });
         }
         // A plan holds one execution queue: a chain or graph cannot start beside a running one. Checked after
         // the claims, so an issue that queue already owns is refused as already requested; this transaction rolls back.
         if (queuedMode && previous?.status === 'active') throw activeEpicQueueRefusal(previous);
+        // Planner Studio reads these from the draft; record what this start runs with, committed with the start itself.
+        await persistDraftExecutionSettings(tx, args.planId, { useEpic: args.useEpic, autoMerge: args.autoMerge,
+          runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles });
         if (queuedMode) {
           const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
             issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,

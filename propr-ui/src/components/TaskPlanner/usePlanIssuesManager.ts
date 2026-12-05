@@ -119,6 +119,12 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     return new Set(issues.filter(issue => issue.status === 'pending' && waiting.has(issue.issue_number)).map(issue => issue.issue_number));
   }, [executionQueue, issues]);
 
+  // An active execution runs with the settings it started with (an MCP start or an earlier session may differ
+  // from these toggles); actions on the plan send those, so they never contradict the running execution.
+  const actionSettings = useMemo(() => executionQueue?.status === 'active' && typeof executionQueue.useEpic === 'boolean'
+    ? { useEpic: executionQueue.useEpic, autoMerge: executionQueue.autoMerge ?? autoMerge }
+    : { useEpic, autoMerge }, [executionQueue, useEpic, autoMerge]);
+
   // A graph or parallel execution starts issues by readiness, not by position, so earlier unmerged issues are no ordering hazard.
   const chainExecution = useMemo(() => isChainExecution(executionQueue), [executionQueue]);
 
@@ -253,6 +259,7 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
 
   const handleImplementIssue = useCallback(async function implement(issueNumber: number, models?: AgentModelPair[], acknowledgePreflight = false): Promise<void> {
     setImplementingIssue(issueNumber);
+    const { useEpic, autoMerge } = actionSettings;
     try {
       const acknowledged = acknowledgePreflight ? { acknowledgePreflight } : {};
       const options = models && models.length > 0 ? { models, useEpic, autoMerge, ...acknowledged }
@@ -275,12 +282,12 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     } finally {
       setImplementingIssue(null);
     }
-  }, [draftId, fetchIssues, onRefresh, useEpic, autoMerge, offerPreflight]);
+  }, [draftId, fetchIssues, onRefresh, actionSettings, offerPreflight]);
 
   const handleQueueRemaining = useCallback(async function queueRemaining(acknowledgePreflight = false): Promise<void> {
     setQueueingRemaining(true);
     try {
-      const result = await queueRemainingIssues(draftId, { useEpic, autoMerge, ...(acknowledgePreflight ? { acknowledgePreflight } : {}) });
+      const result = await queueRemainingIssues(draftId, { ...actionSettings, ...(acknowledgePreflight ? { acknowledgePreflight } : {}) });
       setExecutionQueue(result.queue);
       await fetchIssues();
       onRefresh?.();
@@ -291,7 +298,7 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     } finally {
       setQueueingRemaining(false);
     }
-  }, [draftId, fetchIssues, onRefresh, useEpic, autoMerge, offerPreflight]);
+  }, [draftId, fetchIssues, onRefresh, actionSettings, offerPreflight]);
 
   const getDefaultModelForAgent = useCallback((agentAlias: string | null): string | null => {
     if (!agentAlias) return null;

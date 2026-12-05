@@ -2,6 +2,7 @@ import { isScalar, parseDocument } from 'yaml';
 import { buildWorkflowWrapper, WORKFLOW_MARKER_TEMPLATE } from './workflowExecution.js';
 import { RepositoryWorkflowPolicyError } from './workflowPolicyError.js';
 import type { VisualPreviewSettings, VisualPreviewType } from '../config/configManager.js';
+import { VISUAL_PREVIEW_TYPES } from '../services/visualPreviewPaths.js';
 import { validateAutoMergeConfig, validatePathGlobList, type AutoMergeConfig } from './autoMergePolicy.js';
 import type { ReviewConfig } from './reviewDigest.js';
 import { parseCostCapUsd } from '../budget/runCostCap.js';
@@ -183,7 +184,12 @@ export function refineWorkflowPreviews(settings: VisualPreviewSettings, workflow
     if (!workflow?.config.previews) return settings;
     const previews = workflow.config.previews;
     const types = previews.types ? settings.types.filter(type => previews.types!.includes(type)) : settings.types;
+    // The workflow's list is a hard limit: it also bounds what a user may request explicitly.
+    const requestableTypes = previews.types
+        ? (settings.requestableTypes ?? [...VISUAL_PREVIEW_TYPES]).filter(type => previews.types!.includes(type))
+        : settings.requestableTypes;
     return { ...settings, enabled: settings.enabled && types.length > 0, types,
+        ...(requestableTypes ? { requestableTypes } : {}),
         instructions: [settings.instructions, previews.instructions].filter(Boolean).join('\n\n') || undefined };
 }
 

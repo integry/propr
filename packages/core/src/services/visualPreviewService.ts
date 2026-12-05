@@ -8,6 +8,8 @@ import {
   VISUAL_PREVIEW_DIRECTORY,
   VISUAL_PREVIEW_MANIFEST,
   VISUAL_PREVIEW_RUNTIME_DIRECTORIES,
+  VISUAL_PREVIEW_TYPES,
+  publishableVisualPreviewTypes,
   redactVisualPreviewPaths,
 } from './visualPreviewPaths.js';
 
@@ -16,6 +18,8 @@ export {
   VISUAL_PREVIEW_MANIFEST,
   VISUAL_PREVIEW_RUNTIME_DIRECTORIES,
   VISUAL_PREVIEW_SOURCE_DIRECTORY,
+  VISUAL_PREVIEW_TYPES,
+  publishableVisualPreviewTypes,
   redactVisualPreviewValue,
   redactVisualPreviewPaths,
 } from './visualPreviewPaths.js';
@@ -102,6 +106,8 @@ export interface VisualPreviewEvidence {
   taskId?: string;
   assets: VisualPreviewAsset[];
   toolSuggestions: VisualPreviewToolSuggestion[];
+  /** Preview types the agent produced that this run is not allowed to publish. */
+  disallowedTypes?: VisualPreviewType[];
 }
 
 interface VisualPreviewManifestEntry {
@@ -264,11 +270,15 @@ export async function collectVisualPreviewEvidence({
   const manifest = await readManifest(worktreePath, normalizedChangedFiles);
   const manifestEntries = manifestEntriesByPath(manifest);
   const toolSuggestions = manifestToolSuggestions(manifest);
-  const candidates = [...normalizedChangedFiles]
+  const publishableTypes = publishableVisualPreviewTypes(settings);
+  const typedCandidates = [...normalizedChangedFiles]
     .filter(filePath => filePath.startsWith(`${VISUAL_PREVIEW_DIRECTORY}/`))
     .map(filePath => ({ filePath, type: previewTypeForPath(filePath) }))
-    .filter((candidate): candidate is { filePath: string; type: VisualPreviewType } => candidate.type !== null)
-    .filter(candidate => settings.types.includes(candidate.type))
+    .filter((candidate): candidate is { filePath: string; type: VisualPreviewType } => candidate.type !== null);
+  const disallowedTypes = VISUAL_PREVIEW_TYPES.filter(type => !publishableTypes.includes(type)
+    && typedCandidates.some(candidate => candidate.type === type));
+  const candidates = typedCandidates
+    .filter(candidate => publishableTypes.includes(candidate.type))
     .sort((left, right) => left.filePath.localeCompare(right.filePath))
     .slice(0, MAX_PREVIEW_ASSETS);
 
@@ -293,7 +303,8 @@ export async function collectVisualPreviewEvidence({
     });
   }
 
-  return { assets, toolSuggestions: toolSuggestions.slice(0, 5), githubAttachmentCapacity: capacity, originalCapacity };
+  const disallowed = disallowedTypes.length > 0 ? { disallowedTypes } : {};
+  return { assets, toolSuggestions: toolSuggestions.slice(0, 5), githubAttachmentCapacity: capacity, originalCapacity, ...disallowed };
 }
 
 function safeTemporaryName(taskId: string): string {
@@ -414,8 +425,13 @@ export async function cleanupPreparedVisualPreviewEvidence(
 export function buildVisualPreviewPrompt(settings: VisualPreviewSettings): string {
   if (!settings.enabled) return '';
   const githubCapacity = resolveGitHubAttachmentCapacity(settings.githubAttachmentPlan, settings.githubAttachmentCapacity?.detectedPlan);
+  const publishableTypes = publishableVisualPreviewTypes(settings);
+  const onRequestTypes = publishableTypes.filter(type => !settings.types.includes(type));
   const capacityInstructions = describeVisualPreviewOriginalCapacity(
-    settings.originalEvidenceCapability, githubCapacity, settings.types);
+    settings.originalEvidenceCapability, githubCapacity, publishableTypes);
+  const onRequestInstructions = onRequestTypes.length > 0
+    ? `\n- Create ${onRequestTypes.join(' or ')} previews only when the user explicitly asks for one in this request; otherwise do not create them.`
+    : '';
   const additionalInstructions = settings.instructions
     ? `\nRepository-specific capture instructions (apply only to preview generation):\n${settings.instructions}\n`
     : '';
@@ -424,7 +440,7 @@ export function buildVisualPreviewPrompt(settings: VisualPreviewSettings): strin
 **VISUAL PREVIEW REQUIREMENT:**
 Visual previews are enabled for this repository. After implementing and testing, decide whether the result is perceptible visually to a user. If it is not visually perceptible, do not create preview files. If it is visually perceptible:
 - Treat previews as evidence only: never expand the implementation scope. Do not create or update preview files when the current request produces no implementation changes, unless the user explicitly asks to generate or refresh previews for changes already present on the branch.
-- Generate focused ${settings.types.join(' and ')} preview evidence of the current change using the project’s existing, relevant tooling (for example a headless browser, Storybook, an Android/iOS emulator, or a project-native renderer).
+- Generate focused ${settings.types.join(' and ')} preview evidence of the current change using the project’s existing, relevant tooling (for example a headless browser, Storybook, an Android/iOS emulator, or a project-native renderer).${onRequestInstructions}
 - Capture the changed state itself, not generic application screens. Use realistic viewport/device states and follow the repository-specific instructions below when present.
 - Store each preview under the transient runtime directory \`${VISUAL_PREVIEW_DIRECTORY}/\`; never commit that directory yourself. Use portable filenames and only these formats: PNG/JPEG/GIF/SVG/WebP for images; MP4/MOV/WebM for videos. For video, prefer H.264 in MP4 for browser compatibility.
 - GitHub inline publication limits: images at or below 10 MiB; videos at or below ${githubCapacity.videoLimitBytes / MIB} MiB. These are publication limits, separate from original-evidence staging eligibility.

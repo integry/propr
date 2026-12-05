@@ -1503,3 +1503,64 @@ test('preflight: both 409 shapes of the REST start and Queue Remaining match the
   assert.equal(PlanStartRefusal.safeParse(nothingPending.body).success, true);
   assert.equal(PlanPreflightRefusal.safeParse(nothingPending.body).success, false);
 });
+
+// Planner Studio initialises its Execution toggles from the draft's context_config.
+const storedExecutionSettings = async () => {
+  const draft = await database('task_drafts').where({ draft_id: planId }).first('context_config');
+  return JSON.parse(draft.context_config) as Record<string, unknown>;
+};
+
+test('implement_plan records the epic, auto-merge and Ultrafix settings it starts with on the draft', async () => {
+  await run({ epicExecution: 'graph', maxParallel: 3, autoMerge: true, runUltrafix: true, ultrafixGoal: 8, ultrafixMaxCycles: 5 });
+  const stored = await storedExecutionSettings();
+  assert.deepEqual([stored.useEpic, stored.autoMerge, stored.runUltrafix, stored.ultrafixGoal, stored.ultrafixMaxCycles], [true, true, true, 8, 5]);
+  // Unrelated draft configuration survives the merge.
+  assert.equal(stored.epicLabel, 'base-epic');
+});
+
+test('implement_plan with useEpic false records individual tasks and clears earlier Ultrafix overrides', async () => {
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({
+    epicLabel: 'base-epic', useEpic: true, autoMerge: true, runUltrafix: true, ultrafixGoal: 9, ultrafixMaxCycles: 4 }) });
+  await run({ useEpic: false, models: [...models, ...models] });
+  const stored = await storedExecutionSettings();
+  assert.deepEqual([stored.useEpic, stored.autoMerge, stored.runUltrafix, stored.ultrafixGoal, stored.ultrafixMaxCycles], [false, false, false, null, null]);
+});
+
+test('a refused implement_plan leaves the stored settings unchanged', async () => {
+  await run({ issues: [10, 30] });
+  const before = await storedExecutionSettings();
+  await assert.rejects(run({ issues: [40], idempotencyKey: 'epic-request-2', autoMerge: true }),
+    error => error instanceof McpError && error.code === 'EPIC_EXECUTION_ACTIVE');
+  assert.deepEqual(await storedExecutionSettings(), before);
+});
+
+test('REST implement records per-request useEpic and autoMerge overrides on the draft', async () => {
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  assert.equal((await startFromUI(10, true, false)).status, 200);
+  const stored = await storedExecutionSettings();
+  assert.deepEqual([stored.useEpic, stored.autoMerge], [false, true]);
+});
+
+test('UI actions on a plan with an active epic queue cannot run it as individual tasks', async () => {
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  await run({ issues: [10, 30] });
+  const queue = await core.getEpicExecutionQueue(planId);
+  // Implement with stale individual-task toggles is refused rather than started outside the epic branch.
+  for (const autoMerge of [false, true]) {
+    const refused = await startFromUI(40, autoMerge, false);
+    assert.equal(refused.status, 409);
+    assert.match((refused.body as { error: string }).error, /running as an epic/);
+  }
+  assert.deepEqual(dispatches, [10]);
+  assert.equal((await storedExecutionSettings()).useEpic, true);
+  // Queue remaining extends the running epic on its own terms, whatever toggles the request carries.
+  const queued = await queueRemainingFromUI({ useEpic: false, autoMerge: false });
+  assert.equal(queued.status, 200);
+  const extended = await core.getEpicExecutionQueue(planId);
+  assert.equal(extended?.executionId, queue?.executionId);
+  assert.equal(extended?.useEpic, true);
+  assert.deepEqual(extended?.issues, [10, 30, 20, 40]);
+  assert.deepEqual(issueLabels.get(20)?.sort(), ['base-epic', 'llm-model']);
+  const summary = (queued.body as { queue: { useEpic: boolean; autoMerge: boolean } }).queue;
+  assert.deepEqual([summary.useEpic, summary.autoMerge], [true, false]);
+});
