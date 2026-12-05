@@ -162,6 +162,8 @@ test('find_setting returns the instance default and the repository override for 
   assert.deepEqual(repository?.mcp, { read: 'get_repository_configuration', write: 'update_repository_configuration' });
   const instance = SETTINGS_CATALOG.find(entry => entry.id === 'automation.auto_resolve_merge_conflicts');
   assert.match(instance?.label ?? '', /default/i);
+  const maxAttemptsIds = (await findSetting('merge conflict attempt limit')).matches.map(match => match.id);
+  assert.ok(maxAttemptsIds.includes('automation.auto_resolve_merge_conflicts_max_attempts'), maxAttemptsIds.join(', '));
 });
 
 test('find_setting finds held follow-ups, the extension library and the 0.9.2 settings with their locations', async () => {

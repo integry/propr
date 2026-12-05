@@ -683,3 +683,11 @@ export * from './flyLaunch.js';
 export * from './githubDeviceFlow.js';
 export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';
 export { resolveWorkerConcurrency } from './workerConcurrency.js';
+export {
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+  DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+  parseAutoResolveMergeConflictsMaxAttempts,
+  isAutoResolveMergeConflictsMaxAttempts,
+} from './mergeConflictSettings.js';
