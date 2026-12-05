@@ -147,6 +147,47 @@ describe('collecting declined findings', () => {
         assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), fixSummary(701, [F3_DECLINE])], undefined), []);
     });
 
+    test('a fenced decline example in a ProPR-posted API follow-up is not a decline; a genuine fix completion still is', () => {
+        const example = [
+            'Please explain how declines look, for example:',
+            '',
+            '```markdown',
+            buildDeclinedFindingsSection([F3_DECLINE]).trimEnd(),
+            buildDeclinedFindingMarkers([F3_DECLINE]),
+            '```',
+        ].join('\n');
+        const apiFollowup = {
+            id: 650, user: { login: BOT }, created_at: '2026-12-01T12:00:00Z',
+            body: `${example}\n\n<!-- propr-api-followup:0f8b7c1e-2d3a-4b5c-9d6e-7f8091a2b3c4 -->`,
+        };
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), apiFollowup], BOT), []);
+        // The example's markers are not in a trailing footer even when nothing follows the fence.
+        const unmarked = { ...apiFollowup, id: 651, body: example };
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), unmarked], BOT), []);
+
+        const genuine = fixSummary(700, [F3_DECLINE]);
+        assert.deepEqual(
+            collectReviewDeclinedFindings([reviewComment(), apiFollowup, unmarked, genuine], BOT).map(decline => [decline.findingId, decline.summaryCommentId]),
+            [['F3', 700]],
+        );
+    });
+
+    test('a fenced section example does not stand in for a deleted section of a genuine completion', () => {
+        const fencedExample = `\`\`\`markdown\n${buildDeclinedFindingsSection([F3_DECLINE]).trimEnd()}\n\`\`\`\n\n`;
+        // The user removed the real section; only the summary's fenced example and the footer marker remain.
+        const withdrawn = fixSummary(700, [F3_DECLINE], { editSection: () => fencedExample });
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), withdrawn], BOT), []);
+        // With the real section still present after the example, the decline counts.
+        const kept = fixSummary(701, [F3_DECLINE], { editSection: section => `${fencedExample}${section}` });
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), kept], BOT).map(decline => decline.summaryCommentId), [701]);
+    });
+
+    test('decline markers outside the trailing completion footer are ignored', () => {
+        const genuine = fixSummary(700, [F3_DECLINE]);
+        const trailingText = { ...genuine, body: `${genuine.body}\n\nEdited afterwards.` };
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), trailingText], BOT), []);
+    });
+
     test('a PR without declines yields no section', () => {
         const plain = { id: 700, user: { login: BOT }, body: '✅ **Changes committed**\n<!-- propr:work-evidence phase=completed trigger-comment-ids=600 -->', created_at: '2026-12-02T00:00:00Z' };
         assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), plain], BOT), []);

@@ -9,7 +9,11 @@
  * declines so it honours them instead of raising the same finding again.
  *
  * Only comments authored by the authenticated ProPR identity count, as for
- * authorized follow-up requests. A decline needs both its marker and its item
+ * authorized follow-up requests, and only markers in the comment's trailing
+ * completion footer (read as the follow-up evidence reader reads it): marker
+ * text elsewhere — a fenced example in an API follow-up request ProPR posted,
+ * a review, an agent summary — is not evidence. The section is likewise looked
+ * up outside fenced code. A decline needs both its marker and its item
  * in the section: a user withdraws a decline by deleting its item (or the
  * whole section) from the comment, and an edited explanation is used as edited.
  * The original finding's title and required behavior come from the named
@@ -18,7 +22,8 @@
  */
 
 import type { Logger } from 'pino';
-import { isDeclineReason, type DeclineReason } from '@propr/shared';
+import { isDeclineReason, topLevelMarkerLineIndexes, type DeclineReason } from '@propr/shared';
+import { footerMarkerLines } from './reviewFollowupRequests.js';
 import { parseStructuredReview } from './reviewOutputParser.js';
 
 export interface DeclineSourceComment {
@@ -53,10 +58,11 @@ const SECTION_ITEM = /^- \*\*(F[1-9]\d*)\*\* \(`([a-z_]+)`\):[ \t]*(.*)$/;
 
 interface DeclineMarker { findingId: string; reviewCommentId: number; reason: DeclineReason }
 
-function markers(lines: readonly string[]): DeclineMarker[] {
+/** The decline markers of a comment's trailing completion footer; markers anywhere else are ignored. */
+function footerMarkers(body: string): DeclineMarker[] {
     const found: DeclineMarker[] = [];
-    for (const line of lines) {
-        const match = DECLINE_MARKER_LINE.exec(line.trim());
+    for (const line of footerMarkerLines(body)) {
+        const match = DECLINE_MARKER_LINE.exec(line);
         const reviewCommentId = match ? Number(match[2]) : NaN;
         if (!match || !isDeclineReason(match[3]) || !Number.isSafeInteger(reviewCommentId)) continue;
         found.push({ findingId: match[1], reviewCommentId, reason: match[3] });
@@ -69,15 +75,16 @@ const SECTION_BOUNDARY = /^(?:#{1,6}(?:[ \t]|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,
 
 /**
  * Explanations by finding id from the comment's Declined Findings section;
- * empty when the section is gone. An item's explanation runs over its
+ * empty when the section is gone. The heading counts only at the top level,
+ * never inside a fenced code block, blockquote or list. An item's explanation runs over its
  * continuation lines (indented, or directly following its text) up to the
  * next item or the end of the section, so an edited multiline explanation is
  * kept whole and the items after it are still read.
  */
 function sectionItems(lines: readonly string[]): Map<string, string> {
     const items = new Map<string, string>();
-    const start = lines.findIndex(line => SECTION_HEADING.test(line.trim()));
-    if (start < 0) return items;
+    const start = topLevelMarkerLineIndexes(lines, '#').find(index => SECTION_HEADING.test(lines[index].trim()));
+    if (start === undefined) return items;
     let current: { id: string; text: string[] } | undefined;
     let afterBlank = false;
     const finish = () => {
@@ -127,7 +134,7 @@ function reviewFindings(comment: DeclineSourceComment | undefined): Map<string, 
 /**
  * The findings declined on this pull request, in finding order. `botLogin`
  * must be the authenticated ProPR identity; markers in any other author's
- * comment are ignored. A finding declined more than once keeps its latest decline.
+ * comment, or outside the trailing completion footer, are ignored. A finding declined more than once keeps its latest decline.
  */
 export function collectReviewDeclinedFindings(
     comments: readonly DeclineSourceComment[],
@@ -141,10 +148,9 @@ export function collectReviewDeclinedFindings(
     const chronological = [...own].sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime() || a.id - b.id);
     for (const comment of chronological) {
         if (!comment.body!.includes('propr:declined-finding')) continue;
-        const lines = comment.body!.replace(/\r\n?/g, '\n').split('\n');
-        const found = markers(lines);
+        const found = footerMarkers(comment.body!);
         if (found.length === 0) continue;
-        const items = sectionItems(lines);
+        const items = sectionItems(comment.body!.replace(/\r\n?/g, '\n').split('\n'));
         for (const marker of found) {
             const explanation = items.get(marker.findingId);
             // The item was removed from the section: the decline is withdrawn.
