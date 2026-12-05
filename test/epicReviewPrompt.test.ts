@@ -9,7 +9,10 @@ import type { EpicReviewContext } from '@propr/core';
 import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from '@propr/shared';
 
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
-const { buildEpicReviewObjective, formatEpicReviewPlan, EPIC_ISSUE_SUMMARY_MAX_CHARS } = await import('../src/jobs/epicReviewPrompt.js');
+const {
+    buildEpicReviewObjective, formatEpicReviewPlan, EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, EPIC_ISSUE_SUMMARY_MAX_CHARS, EPIC_ISSUE_SUMMARY_MIN_CHARS,
+    EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER,
+} = await import('../src/jobs/epicReviewPrompt.js');
 
 const OUTPUT_CONTRACT_TRANSITION = 'Regardless of the guidance above, you MUST use the exact output format specified below.';
 const MANDATORY_SECTIONS = ['## Overall Evaluation', '## Actionable Findings', '## Suggestions and Follow-ups', '## Score'];
@@ -69,24 +72,47 @@ describe('epic plan and progress', () => {
 });
 
 describe('epic objective', () => {
-    test('is the plan name plus each merged issue\'s title and capped body summary', () => {
+    test('is the plan name plus each merged issue\'s title and body summary', () => {
         const objective = buildEpicReviewObjective(epicContext());
         assert.ok(objective.startsWith('**Epic plan:** Epic reviews\n'));
-        assert.ok(objective.includes('**Issue #100:** Resolve the plan\n**Summary:** Add the resolver. It reads the database only.'));
-        assert.ok(objective.includes('**Issue #101:** Integration prompt'));
+        assert.ok(objective.includes('**Issue #100:** Resolve the plan\n**Summary:** Add the resolver.\n\nIt reads the database only.\n'), 'a short body is unchanged');
+        assert.ok(objective.includes(`**Issue #101:** Integration prompt\n**Summary:** Render the epic section. ${'x'.repeat(2000)}\n`), 'a body within its allowance is whole');
         for (const unmerged of ['#102', '#103', '#104']) assert.ok(!objective.includes(`**Issue ${unmerged}:**`), `${unmerged} is not merged`);
-        const longSummary = objective.split('\n').find(line => line.startsWith('**Summary:** Render the epic section.'))!;
-        assert.ok(longSummary.length <= '**Summary:** '.length + EPIC_ISSUE_SUMMARY_MAX_CHARS + 1, 'each issue summary is capped');
-        assert.ok(longSummary.endsWith('…'));
+        assert.ok(!objective.includes(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
     });
 
-    test('a 50-issue plan stays small', () => {
+    test('a 5-issue epic with 3,000-character bodies carries every body in full', () => {
+        const bodies = Array.from({ length: 5 }, (_, index) => `Goal of issue ${index}. ${'Some requirement sentence. '.repeat(200)}`.slice(0, 3000).trim());
+        assert.ok(bodies.every(body => body.length >= 2990));
+        const issues = bodies.map((body, index) => ({
+            issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index, progress: 'merged' as const, review: null,
+        }));
+        const objective = buildEpicReviewObjective(epicContext({ issues: [...issues, { ...issues[0], issueNumber: 99, progress: 'pending' as const }] }));
+        for (const body of bodies) assert.ok(objective.includes(`**Summary:** ${body}\n`));
+        assert.ok(!objective.includes(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
+        assert.ok(!objective.includes('**Issue #99:**'), 'not-yet-merged issues stay out');
+    });
+
+    test('a 50-issue plan stays within the total budget with at least the floor per issue', () => {
+        const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join(' ');
         const issues = Array.from({ length: 50 }, (_, index) => ({
-            issueNumber: index + 1, title: `Issue ${index + 1}`, body: 'y '.repeat(5000), dependsOn: [], prNumber: 1000 + index,
+            issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
             progress: 'merged' as const, review: null,
         }));
         const objective = buildEpicReviewObjective(epicContext({ issues }));
-        assert.ok(objective.length < 50 * (EPIC_ISSUE_SUMMARY_MAX_CHARS + 100));
+        const summaries = objective.split('\n---\n').map(item => item.split('**Summary:** ')[1]).filter((summary): summary is string => !!summary)
+            .map(summary => summary.replace(/\n(?:---\n)?$/, ''));
+        assert.equal(summaries.length, 50);
+        const total = summaries.reduce((sum, summary) => sum + summary.length, 0);
+        assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
+        for (const summary of summaries) {
+            assert.ok(summary.endsWith(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
+            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS - 80, `summary uses most of its floor (${summary.length})`);
+            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS);
+            const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
+            assert.ok(kept.endsWith('correctly.'), 'cut at a sentence boundary');
+        }
+        assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);
     });
 
     test('says so when no issue has been merged yet', () => {
