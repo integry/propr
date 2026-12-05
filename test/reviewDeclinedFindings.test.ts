@@ -94,6 +94,20 @@ describe('collecting declined findings', () => {
         assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), sectionRemoved], BOT), []);
     });
 
+    test('withdrawing a middle decline by blanking its line keeps the declines after it', () => {
+        const f1: Decline = { ...F3_DECLINE, findingId: 'F1', reason: 'immaterial', explanation: 'Only reachable from a debug flag.' };
+        const f2: Decline = { ...F3_DECLINE, findingId: 'F2', reason: 'already_fixed', explanation: 'Fixed by the earlier commit.' };
+        const blanked = fixSummary(700, [f1, f2, F3_DECLINE], {
+            editSection: section => section.split('\n').map(line => line.startsWith('- **F2**') ? '' : line).join('\n'),
+        });
+        assert.ok(/- \*\*F1\*\*[^\n]*\n\n- \*\*F3\*\*/.test(blanked.body), 'a blank line separates F1 and F3');
+        const declines = collectReviewDeclinedFindings([reviewComment(), blanked], BOT);
+        assert.deepEqual(declines.map(decline => [decline.findingId, decline.explanation]), [
+            ['F1', f1.explanation],
+            ['F3', F3_DECLINE.explanation],
+        ]);
+    });
+
     test('without the original review comment, the id, reason and explanation are shown', () => {
         const declines = collectReviewDeclinedFindings([fixSummary(700, [F3_DECLINE])], BOT);
         assert.equal(declines.length, 1);

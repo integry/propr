@@ -69,10 +69,11 @@ function sectionItems(lines: readonly string[]): Map<string, string> {
     const items = new Map<string, string>();
     const start = lines.findIndex(line => SECTION_HEADING.test(line.trim()));
     if (start < 0) return items;
-    let index = start + 1;
-    while (index < lines.length && !lines[index].trim()) index++;
-    for (; index < lines.length; index++) {
-        const match = SECTION_ITEM.exec(lines[index].trim());
+    for (let index = start + 1; index < lines.length; index++) {
+        const line = lines[index].trim();
+        // Blank lines do not end the section: deleting one item's text leaves one between the others.
+        if (!line) continue;
+        const match = SECTION_ITEM.exec(line);
         if (!match) break;
         if (!items.has(match[1])) items.set(match[1], match[3].trim());
     }
