@@ -608,7 +608,7 @@ Several plugins can offer the same command name when each marks it **shared**, f
 - When several do, `/deploy` runs the plugin an administrator chose on the Plugins page (**Commands** → **Plugin that /deploy runs when several plugins offer it**).
 - When several do and none was chosen, ProPR replies naming the specific commands, for example "/deploy is offered by more than one plugin here: use /vercel-deploy (Vercel) or /netlify-deploy (Netlify) instead", and starts nothing.
 
-Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
+Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
 
 ## Completion Comments
 
