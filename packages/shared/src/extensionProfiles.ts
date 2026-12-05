@@ -37,9 +37,24 @@ export interface ExtensionCatalogEntry {
   transport?: 'stdio' | 'https';
   secrets: { count: number; configured: boolean };
 }
+/** Strict Git branch name validator for opt-in branch-tracked GitHub skills (no refs/ prefix, traversal, whitespace, or control chars). */
+export function isValidGitBranchName(branch: string): boolean {
+  if (typeof branch !== 'string' || !branch.length || branch.length > 256) return false;
+  if (branch.startsWith('refs/') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.')) return false;
+  // Git applies these rules to every slash-separated ref component, not just the whole name.
+  if (branch.split('/').some(component => component.startsWith('.') || component.endsWith('.lock'))) return false;
+  if (branch.includes('..') || branch.includes('//') || branch.includes('@{')) return false;
+  return Array.from(branch).every(ch => {
+    const code = ch.charCodeAt(0);
+    return code > 32 && code !== 127 && !'~^:?*[\\'.includes(ch);
+  });
+}
+
 export interface ExtensionSkillBundle {
   id: string; instanceId: string; digest: string; name: string; files: number; bytes: number;
-  source: { kind: 'archive'; filename: string } | { kind: 'github'; repository: string; commit: string; directory: string };
+  source:
+    | { kind: 'archive'; filename: string }
+    | { kind: 'github'; repository: string; commit: string; directory: string; trackingBranch?: string };
   requirements: string[]; createdAt: number; auditActor: string;
 }
 /**

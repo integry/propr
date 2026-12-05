@@ -75,6 +75,8 @@ export interface ExtensionLibraryRevision extends ExtensionLibraryItems {
    * acknowledged that those values are readable inside the task container.
    */
   acknowledgements?: Record<string, ExtensionSecretAcknowledgement>;
+  /** Bundle ids replaced by syncing a tracked skill, with the library bundle that replaced each; explicit references follow it. */
+  replacedSkills?: Record<string, string>;
 }
 
 /** Library items an automation adds on top of what applies automatically. */

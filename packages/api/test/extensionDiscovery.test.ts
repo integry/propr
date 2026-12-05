@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import test, { after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
@@ -19,6 +20,8 @@ const repositoryChecks: string[] = [];
 const gitRequests: Array<{ route: string; params: Record<string, string | number> }> = [];
 let beforeGitReply = async () => {};
 const sha = 'a'.repeat(40);
+let currentBranchSha = sha;
+let currentSkillMarkdown = '---\nname: pinned-test\ndescription: Pinned skill fixture\n---\nReview documentation.';
 await mock.module('../githubMetadataAuth.js', { namedExports: {
   resolveGitHubMetadataToken: async () => 'synthetic',
   verifyGitHubRepositoryAccess: async (repository: string) => { repositoryChecks.push(repository); },
@@ -29,8 +32,8 @@ await mock.module('@octokit/core', { namedExports: { Octokit: class {
     gitRequests.push({ route, params }); await beforeGitReply();
     if (route.endsWith('/git/commits/{commit_sha}')) return { data: { sha: params.commit_sha, tree: { sha: 'c'.repeat(40) } } };
     if (route.endsWith('/git/trees/{tree_sha}')) return { data: { truncated: false, tree: [{ path: 'skills/test/SKILL.md', type: 'blob', mode: '100644', sha: 'd'.repeat(40), size: 100 }] } };
-    if (route.endsWith('/git/blobs/{file_sha}')) return { data: { encoding: 'base64', content: Buffer.from('---\nname: pinned-test\ndescription: Pinned skill fixture\n---\nReview documentation.').toString('base64') } };
-    return { data: route.endsWith('/branches') ? [{ name: 'main' }] : route.endsWith('/tags') ? [{ name: 'v1' }] : { sha } };
+    if (route.endsWith('/git/blobs/{file_sha}')) return { data: { encoding: 'base64', content: Buffer.from(currentSkillMarkdown).toString('base64') } };
+    return { data: route.endsWith('/branches') ? [{ name: 'main' }] : route.endsWith('/tags') ? [{ name: 'v1' }] : { sha: currentBranchSha } };
   }
 } } });
 const { createExtensionLibraryRoutes } = await import('../routes/extensionProfileRoutes.js');
@@ -43,7 +46,7 @@ test('admin discovery is secret-free and bounded; Git refs resolve separately fr
   await database.schema.createTable('instance_members', c => { c.string('github_user_id'); c.string('role'); });
   await database.schema.createTable('agent_definitions', c => c.string('id').primary());
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' }); await up(database);
-  const store = new ExtensionLibraryStore(database); const routes = createExtensionLibraryRoutes(store);
+  const store = new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-test-custody-root' }); const routes = createExtensionLibraryRoutes(store);
   const app = express();
   // Match production: bound requests before parsing and authorization.
   app.use(createApiRequestRateLimiter({ PROPR_API_RATE_LIMIT_MAX: '15' }));
@@ -144,4 +147,181 @@ test('MCP transport dials vetted addresses while retaining endpoint Host, TLS id
   addresses = [{ address: '10.0.0.2', family: 4 }];
   await assert.rejects(requestExtensionMcp('https://catalog.internal/mcp%2Ftools', {}, undefined, { internalAddresses: ['10.0.0.1'] }), /authorized/);
   assert.equal(calls, 3);
+});
+
+test('opt-in branch-tracked GitHub skills sync to resolved commits and fail closed on invalid bundles', async t => {
+  beforeGitReply = async () => {};
+  currentBranchSha = sha;
+  currentSkillMarkdown = '---\nname: pinned-test\ndescription: Pinned skill fixture\n---\nReview documentation.';
+  const { up: upLibrary } = await import('../../core/src/db/migrations/20261113000000_extension_library.js');
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  await database.schema.createTable('config', c => { c.string('key').primary(); c.text('value'); });
+  await database.schema.createTable('instance_members', c => { c.string('github_user_id'); c.string('role'); });
+  await database.schema.createTable('agent_definitions', c => { c.string('id').primary(); c.string('name'); c.integer('revision'); c.bigInteger('updated_at'); });
+  await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
+  await up(database);
+  await upLibrary(database);
+  const store = new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-test-custody-root' });
+  const routes = createExtensionLibraryRoutes(store);
+  const app = express();
+  app.use(createApiRequestRateLimiter({ PROPR_API_RATE_LIMIT_MAX: '100' }));
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.user = { id: '1' } as typeof req.user;
+    req.authorization = { role: 'admin', permissions: ['instance.manage_settings'], source: 'local' };
+    next();
+  });
+  app.post('/import', routes.importGithub);
+  app.post('/sync', routes.syncGithub);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(r => server.once('listening', r));
+  t.after(async () => {
+    currentBranchSha = sha;
+    currentSkillMarkdown = '---\nname: pinned-test\ndescription: Pinned skill fixture\n---\nReview documentation.';
+    beforeGitReply = async () => {};
+    await new Promise<void>(r => server.close(() => r()));
+    await database.destroy();
+  });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const headers = { 'content-type': 'application/json', 'x-propr-extensions': '1' };
+  const post = (path: string, body: unknown) => fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
+
+  // Invalid trackingBranch values are rejected before touching GitHub.
+  for (const bad of ['', 'refs/heads/main', 'main..dev', 'bad branch', 'main.lock', 'feature/.hidden', 'release.lock/stable', 'team/release.lock/stable']) {
+    assert.equal((await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: bad })).status, 400);
+  }
+
+  // Non-tracked pinned skills cannot be synced.
+  const pinnedRes = await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test' });
+  assert.equal(pinnedRes.status, 200);
+  const pinnedBundle = (await pinnedRes.json()).bundle;
+  assert.equal(pinnedBundle.source.trackingBranch, undefined);
+  assert.equal((await post('/sync', { bundleId: pinnedBundle.id })).status, 400);
+
+  // Opt-in branch-tracked skill preserves exact commit + trackingBranch and saves into the library.
+  currentBranchSha = sha;
+  const trackedRes = await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: 'main' });
+  assert.equal(trackedRes.status, 200);
+  const trackedBundle = (await trackedRes.json()).bundle;
+  assert.deepEqual(trackedBundle.source, { kind: 'github', repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: 'main' });
+
+  const libBefore = await store.saveLibrary('1', {
+    version: 1,
+    servers: [],
+    skills: [{ bundleId: trackedBundle.id, enabled: true, repositories: ['team/app'], agents: ['claude'], autoApply: true }],
+  }, {}, (await store.readLibrary('1')).revision);
+
+  // Sync when branch HEAD has not moved -> up_to_date no-op.
+  const sameRes = await post('/sync', { bundleId: trackedBundle.id });
+  assert.equal(sameRes.status, 200);
+  const sameBody = await sameRes.json();
+  assert.equal(sameBody.status, 'up_to_date');
+  assert.equal(sameBody.commit, sha);
+  assert.equal((await store.readLibrary('1')).revision, libBefore.revision);
+
+  // Advance branch HEAD to a new valid commit -> updated bundle & atomic library revision swap.
+  const nextSha = 'b'.repeat(40);
+  currentBranchSha = nextSha;
+  currentSkillMarkdown = '---\nname: pinned-test\ndescription: Updated skill fixture v2\n---\nUpdated review documentation.';
+  const updatedRes = await post('/sync', { bundleId: trackedBundle.id });
+  assert.equal(updatedRes.status, 200);
+  const updatedBody = await updatedRes.json();
+  assert.equal(updatedBody.status, 'updated');
+  assert.equal(updatedBody.previousCommit, sha);
+  assert.equal(updatedBody.commit, nextSha);
+  assert.deepEqual(updatedBody.bundle.source, { kind: 'github', repository: 'team/repo', commit: nextSha, directory: 'skills/test', trackingBranch: 'main' });
+  assert.notEqual(updatedBody.bundle.id, trackedBundle.id);
+  const libAfter = await store.readLibrary('1');
+  assert.equal(libAfter.revision, libBefore.revision + 1);
+  assert.deepEqual(libAfter.skills, [{ bundleId: updatedBody.bundle.id, enabled: true, repositories: ['team/app'], agents: ['claude'], autoApply: true }]);
+
+  // Explicit consumers follow the sync, including runs created with the replaced id and repeated syncs.
+  const other = randomUUID();
+  await store.saveLibrary('1', { version: 1, servers: [], skills: [{ ...libAfter.skills[0], autoApply: false }] }, {}, libAfter.revision);
+  await database('agent_definitions').insert([
+    { id: 'explicit', name: 'Explicit', revision: 3, updated_at: 1, extensions: JSON.stringify({ servers: ['docs'], skills: [other, updatedBody.bundle.id] }) },
+    { id: 'unrelated', name: 'Unrelated', revision: 3, updated_at: 1, extensions: JSON.stringify({ servers: [], skills: [other] }) },
+    { id: 'corrupt', name: 'Corrupt', revision: 3, updated_at: 1, extensions: 'not json' },
+  ]);
+  const explicitLaunch = async (skill: string) => {
+    const { set } = await store.resolveLaunch({ agentAlias: 'claude', runtime: 'claude', repositories: ['team/app'], allowWrite: false, additional: { servers: [], skills: [skill] } });
+    return { skills: set.skills.map(s => s.bundleId), skipped: set.skipped };
+  };
+  const ids = [trackedBundle.id, updatedBody.bundle.id];
+  for (const [index, commit] of ['c'.repeat(40), '1'.repeat(40)].entries()) {
+    currentBranchSha = commit;
+    const res = await post('/sync', { bundleId: ids.at(-1) });
+    assert.equal(res.status, 200);
+    ids.push((await res.json()).bundle.id);
+    const rows = Object.fromEntries((await database('agent_definitions')).map(r => [r.id, r]));
+    assert.deepEqual(JSON.parse(rows.explicit.extensions), { servers: ['docs'], skills: [other, ids.at(-1)] });
+    assert.equal(rows.explicit.revision, 4 + index, 'a stale editor is refused');
+    assert.deepEqual([rows.unrelated.revision, rows.corrupt.revision, rows.corrupt.extensions], [3, 3, 'not json']);
+    for (const id of ids) assert.deepEqual(await explicitLaunch(id), { skills: [ids.at(-1)], skipped: [] });
+  }
+  // Stale or unsaved bundles are conflicts, not successful syncs, whether or not the branch moved.
+  const bundleCount = async () => (await store.listSkillBundles('1')).length;
+  const assertConflict = async (bundleId: string) => {
+    const before = { library: await store.readLibrary('1'), bundles: await bundleCount() };
+    const res = await post('/sync', { bundleId });
+    assert.equal(res.status, 409);
+    assert.match((await res.json()).error, /refresh/);
+    assert.deepEqual({ library: await store.readLibrary('1'), bundles: await bundleCount() }, before);
+  };
+  await assertConflict(trackedBundle.id);
+  currentBranchSha = sha;
+  await assertConflict(trackedBundle.id);
+  const unsaved = (await (await post('/import', { repository: 'team/repo', commit: sha, directory: 'skills/test', trackingBranch: 'main' })).json()).bundle;
+  await assertConflict(unsaved.id);
+
+  // Competing syncs of the same bundle: the loser conflicts whether it lost while fetching or just before its swap.
+  for (const [index, window] of (['resolve', 'fetch', 'swap'] as const).entries()) {
+    const original = ids.at(-1)!;
+    const winner = String(index + 2).repeat(40);
+    const compete = async () => {
+      beforeGitReply = async () => {};
+      currentBranchSha = winner;
+      const res = await post('/sync', { bundleId: original });
+      assert.equal(res.status, 200);
+      ids.push((await res.json()).bundle.id);
+    };
+    // Losing on the commit request resolves the branch to the original's own commit (up_to_date path).
+    currentBranchSha = window === 'resolve' ? ((await store.getSkillBundle('1', original))!.source as { commit: string }).commit : 'f'.repeat(40);
+    const loserCommit = currentBranchSha;
+    const importSkill = store.importSkill.bind(store);
+    if (window === 'swap') {
+      store.importSkill = async (...args) => { store.importSkill = importSkill; const imported = await importSkill(...args); await compete(); return imported; };
+    } else {
+      beforeGitReply = async () => {
+        if (gitRequests.at(-1)!.route.endsWith(window === 'resolve' ? '/commits/{ref}' : '/git/blobs/{file_sha}')) {
+          await compete();
+          currentBranchSha = loserCommit;
+        }
+      };
+    }
+    const loser = await post('/sync', { bundleId: original });
+    assert.equal(loser.status, 409, window);
+    const active = await store.readLibrary('1');
+    assert.deepEqual(active.skills.map(s => s.bundleId), [ids.at(-1)]);
+    assert.equal(((await store.getSkillBundle('1', ids.at(-1)!))!.source as { commit: string }).commit, winner);
+    assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, ids.at(-1)]);
+    assert.deepEqual(await explicitLaunch(original), { skills: [ids.at(-1)], skipped: [] });
+  }
+  // A replacement that cannot be written leaves the automations as they were.
+  await assert.rejects(store.replaceSkillBundle('1', ids.at(-1)!, randomUUID()), /unavailable/);
+  const rejecting = new ExtensionLibraryStore(database, {});
+  Object.assign(rejecting, { writeRevision: async () => { throw new Error('revision write failed'); } });
+  await assert.rejects(rejecting.replaceSkillBundle('1', ids.at(-1)!, pinnedBundle.id), /revision write failed/);
+  assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, ids.at(-1)]);
+  const synced = await store.readLibrary('1');
+  await assert.rejects(store.saveLibrary('1', { version: 1, servers: [], skills: [] }, {}, synced.revision), /"Explicit"/);
+
+  // Fail closed: if a newer commit has invalid SKILL.md, sync fails with 400 and preserves the previous known-good bundle.
+  currentBranchSha = 'e'.repeat(40);
+  currentSkillMarkdown = 'not valid frontmatter';
+  const badSync = await post('/sync', { bundleId: ids.at(-1) });
+  assert.equal(badSync.status, 400);
+  const libUnchanged = await store.readLibrary('1');
+  assert.equal(libUnchanged.revision, synced.revision);
+  assert.equal(libUnchanged.skills[0].bundleId, ids.at(-1));
 });

@@ -1,8 +1,9 @@
+/* eslint-disable max-lines -- library revisions, skill imports and swaps, resolution and run grants share one transactional store boundary */
 import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import { EXTENSION_LIMITS, EXTENSION_LIBRARY_VERSION, agentRuntimeSupportsExtensions, extensionItemSkipReason, unsupportedExtensionRuntimeMessage, extensionLibraryInputSchema, publicExtensionProfile, resolveExtensionSet } from '@propr/shared';
+import { EXTENSION_LIMITS, EXTENSION_LIBRARY_VERSION, agentRuntimeSupportsExtensions, extensionItemSkipReason, unsupportedExtensionRuntimeMessage, extensionLibraryInputSchema, isValidGitBranchName, publicExtensionProfile, resolveExtensionSet } from '@propr/shared';
 import type { AutomationExtensions, ExtensionLibraryInput, ExtensionLibraryItems, ExtensionLibraryRevision, ExtensionLibraryServer, ExtensionLibrarySkill, ExtensionResolutionContext, ExtensionSkillBundle, LegacyExtensionProfileRevision, ResolvedExtensionSet, TaskExtensionsPreview } from '@propr/shared';
 import { extensionEndpoint, resolveExtensionEndpoint } from './endpointPolicy.js';
 import { sealExtensionSecrets, unsealExtensionSecrets } from './privateSecrets.js';
@@ -11,6 +12,7 @@ import { extensionResolutionReason, type ExtensionResolutionEvent } from './exte
 import { discardStaleOAuthConnections, withOAuthStates } from './extensionOAuthState.js';
 import { bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses } from './extensionCredentials.js';
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements } from './extensionPackageLibrary.js';
+import { currentSkillIds, migrateAutomationSkill, nextSkillReplacements } from './skillReplacement.js';
 import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
@@ -126,6 +128,43 @@ export class ExtensionLibraryStore {
     await this.authorize(actor);
     return rows.map(row => JSON.parse(row.descriptor) as ExtensionSkillBundle);
   }
+  async getSkillBundle(actor: string, bundleId: string): Promise<ExtensionSkillBundle | null> {
+    await this.authorize(actor);
+    const row = await this.database('extension_skill_bundles').where({ id: bundleId, instance_id: await this.instanceId() }).first('descriptor');
+    await this.authorize(actor);
+    return row ? JSON.parse(row.descriptor) as ExtensionSkillBundle : null;
+  }
+  private assertActiveSkill(library: ExtensionLibraryRevision, bundleId: string): void {
+    if (!library.skills.some(s => s.bundleId === bundleId)) throw new ExtensionError(409, 'Skill bundle is not in the current extension library; refresh and retry');
+  }
+  /** Refuse with a 409 when the current library does not reference `bundleId`, for example because a sync replaced it. */
+  async assertSkillActive(actor: string, bundleId: string): Promise<void> {
+    this.assertActiveSkill(await this.readLibrary(actor), bundleId);
+  }
+  /**
+   * Atomically swap a library skill entry to a newly imported immutable bundle
+   * (preserving enabled state, repository/agent scope, and autoApply), moving
+   * the automations that add it explicitly to the new bundle. The revision
+   * records the swap, so runs already created with the previous id resolve to
+   * the new bundle too. The library's write lock is taken first, so an
+   * automation adding the previous bundle is either moved here or refused. Throws
+   * a 409 when the library does not (or no longer) reference the previous bundle.
+   */
+  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string): Promise<ExtensionLibraryRevision> {
+    await this.authorize(actor);
+    return this.database.transaction(async trx => {
+      await this.authorize(actor, trx);
+      await trx('extension_library').update({ revision: trx.ref('revision') });
+      const instanceId = await this.instanceId(trx);
+      const head = await this.head(trx);
+      this.assertActiveSkill(head.snapshot, previousBundleId);
+      const nextRow = await trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: instanceId }).first('id');
+      if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
+      await migrateAutomationSkill(trx, previousBundleId, nextBundleId);
+      const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, bundleId: nextBundleId } : s));
+      return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', { from: previousBundleId, to: nextBundleId });
+    });
+  }
   /** Automations whose `extensions` name any of the given items. */
   async automationsAdding(items: { servers: string[]; skills: string[] }, database: Knex = this.database): Promise<{ id: string; name: string; servers: string[]; skills: string[] }[]> {
     if (!items.servers.length && !items.skills.length) return [];
@@ -192,8 +231,8 @@ export class ExtensionLibraryStore {
    * credentials and their statuses carry over without decryption; they stay
    * bound to the same Bearer servers and endpoints.
    */
-  // eslint-disable-next-line max-params -- the transaction, actor, base head, items, credentials, catalog status and acknowledgements are explicit revision inputs
-  private async writeRevision(trx: Knex.Transaction, actor: string, head: Head, items: ExtensionLibraryItems, secrets: Record<string, string> | typeof UNCHANGED_CREDENTIALS, catalogSecrets: Map<string, { count: number; configured: boolean }>, acknowledged: readonly string[] | 'carry' = 'carry'): Promise<ExtensionLibraryRevision> {
+  // eslint-disable-next-line max-params -- the transaction, actor, base head, items, credentials, catalog status, acknowledgements and skill replacement are explicit revision inputs
+  private async writeRevision(trx: Knex.Transaction, actor: string, head: Head, items: ExtensionLibraryItems, secrets: Record<string, string> | typeof UNCHANGED_CREDENTIALS, catalogSecrets: Map<string, { count: number; configured: boolean }>, acknowledged: readonly string[] | 'carry' = 'carry', replaced?: { from: string; to: string }): Promise<ExtensionLibraryRevision> {
     const { instanceId } = head.snapshot; const previous = head.snapshot; const revision = previous.revision + 1; const now = Date.now();
     const bundleIds = items.skills.map(s => s.bundleId);
     const bundleRows = bundleIds.length ? await trx('extension_skill_bundles').where({ instance_id: instanceId }).whereIn('id', bundleIds) : [];
@@ -209,6 +248,8 @@ export class ExtensionLibraryStore {
     };
     const acknowledgements = secretAcknowledgements(previous, items.servers, acknowledged, actor, now);
     if (Object.keys(acknowledgements).length) snapshot.acknowledgements = acknowledgements;
+    const replacedSkills = nextSkillReplacements(previous, items, replaced);
+    if (Object.keys(replacedSkills).length) snapshot.replacedSkills = replacedSkills;
     const sealed = unchanged ? carriedSecrets(head) : sealExtensionSecrets(Object.fromEntries(Object.entries(secrets).filter(([name, token]) => token && Object.hasOwn(statuses, credentialOwner(name)))), libraryIdentity(instanceId, revision), this.environment);
     if (previous.revision === 0 && !await trx('extension_library').where({ instance_id: instanceId }).first()) await trx('extension_library').insert({ instance_id: instanceId, revision });
     else if (!await trx('extension_library').where({ instance_id: instanceId, revision: previous.revision }).update({ revision })) throw new ExtensionError(409, 'Library revision changed; refresh before saving');
@@ -299,9 +340,15 @@ export class ExtensionLibraryStore {
   async importSkill(actor: string, files: SkillFile[], source: ExtensionSkillBundle['source']): Promise<ExtensionSkillBundle> {
     await this.authorize(actor); const validated = validateSkillFiles(files);
     if (source.kind === 'github' && !/^[0-9a-f]{40}$/.test(source.commit)) throw new ExtensionError(400, 'Skill source must pin an exact Git commit');
+    if (source.kind === 'github' && source.trackingBranch !== undefined && !isValidGitBranchName(source.trackingBranch)) {
+      throw new ExtensionError(400, 'Invalid Git tracking branch name');
+    }
     // Project provenance explicitly; TypeScript structural types cannot exclude extra runtime fields.
     const publicSource: ExtensionSkillBundle['source'] = source.kind === 'github'
-      ? { kind: 'github', repository: source.repository, commit: source.commit, directory: source.directory }
+      ? {
+          kind: 'github', repository: source.repository, commit: source.commit, directory: source.directory,
+          ...(source.trackingBranch !== undefined ? { trackingBranch: source.trackingBranch } : {}),
+        }
       : { kind: 'archive', filename: source.filename };
     const descriptor: ExtensionSkillBundle = { id: randomUUID(), instanceId: await this.instanceId(), digest: validated.digest, name: validated.name, files: files.length, bytes: validated.bytes, source: publicSource, requirements: validated.requirements, createdAt: Date.now(), auditActor: actor };
     await this.authorize(actor);
@@ -353,7 +400,13 @@ export class ExtensionLibraryStore {
     const { snapshot, set } = await this.resolveCurrent(resolutionContext(context)); return { snapshot, set: { ...set, servers: [], skills: [] } };
   }
   private async resolveCurrent(context: ExtensionResolutionContext) {
-    const { snapshot } = await this.head(); return { snapshot, set: resolveExtensionSet(await withOAuthStates(this.database, await this.withCurrentCatalogSecrets(snapshot)), context) };
+    const { snapshot } = await this.head();
+    const additional = context.additional && { ...context.additional, skills: currentSkillIds(context.additional.skills ?? [], snapshot) };
+    return { snapshot, set: resolveExtensionSet(await withOAuthStates(this.database, await this.withCurrentCatalogSecrets(snapshot)), { ...context, additional }) };
+  }
+  /** Explicitly added skill ids, following bundles a sync replaced to the current library's. */
+  async currentSkills(skills: string[]): Promise<string[]> {
+    return skills.length ? currentSkillIds(skills, (await this.head()).snapshot) : skills;
   }
   /**
    * The library view resolution uses: catalog credential availability is read
