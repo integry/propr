@@ -7,13 +7,13 @@
  * allowance is carried exactly as written. A longer one keeps, in this order
  * of priority, its opening (the goal), its acceptance criteria and then the
  * rest of the body from the top, each cut at a sentence or list-item
- * boundary, and ends with a marker saying the summary is shortened. Text
- * past the last boundary in reach is never added, so a summary with any
- * complete sentence or list item may end below the floor by less than its
- * next sentence. Only when not one boundary is in reach, which would leave the
- * marker alone, is the body continued up to a word (or a character) and ended
- * with an ellipsis, filling the summary to the floor (or its allowance, when
- * that is smaller).
+ * boundary, and ends with a marker saying the summary is shortened. Text is
+ * only ever kept in whole sentences or list items. While a summary is below
+ * the floor (or its allowance, when that is smaller), later whole sentences
+ * and list items that still fit are added, in the same order of priority,
+ * with `[…]` where text between them is left out. A summary can still end
+ * below the floor when no further whole sentence or list item fits; a body
+ * with none in reach is summarised by the marker alone.
  */
 
 import { extractAcceptanceCriteria } from '@propr/shared';
@@ -70,6 +70,25 @@ const BLOCK_START = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|\||>|```|~~~)
 const SENTENCE_END = /(?<!^[ \t>]*(?:[-*+][ \t]+)*\d{1,9})[.!?]["')\]`*_]*(?=\s|$)/gm;
 
 /**
+ * The offsets in `text` where a sentence or list item ends, ascending: each
+ * sentence end, and the end of a line followed by a blank line, a new block or
+ * a list item, so a list item ends only where all its lines end. The end of
+ * the text is always one.
+ */
+function boundaries(text: string): number[] {
+    const ends = new Set<number>([text.length]);
+    for (const match of text.matchAll(SENTENCE_END)) ends.add(match.index + match[0].length);
+    const lines = text.split('\n');
+    let offset = 0;
+    for (let index = 0; index < lines.length - 1; index++) {
+        const end = offset + lines[index].length;
+        if (lines[index].trim() && BLOCK_START.test(lines[index + 1])) ends.add(end);
+        offset = end + 1;
+    }
+    return [...ends].sort((a, b) => a - b);
+}
+
+/**
  * The longest prefix of `text`, at most `max` characters, that ends at a
  * sentence end or at the end of a line followed by a blank line, a new block
  * or a list item, so a list item ends only where all its lines end. Empty
@@ -79,20 +98,25 @@ export function cutAtBoundary(text: string, max: number): string {
     if (text.length <= max) return text;
     if (max <= 0) return '';
     let best = 0;
-    for (const match of text.matchAll(SENTENCE_END)) {
-        const end = match.index + match[0].length;
+    for (const end of boundaries(text)) {
         if (end > max) break;
-        best = Math.max(best, end);
-    }
-    const lines = text.split('\n');
-    let offset = 0;
-    for (let index = 0; index < lines.length - 1; index++) {
-        const end = offset + lines[index].length;
-        if (end > max) break;
-        if (lines[index].trim() && BLOCK_START.test(lines[index + 1])) best = Math.max(best, end);
-        offset = end + 1;
+        best = end;
     }
     return text.slice(0, best).trimEnd();
+}
+
+/** The whole sentences and list items of `text`, in order, with their offsets, surrounding blank space trimmed. */
+function boundaryUnits(text: string): Array<{ start: number; end: number }> {
+    const units: Array<{ start: number; end: number }> = [];
+    let previous = 0;
+    for (const boundary of boundaries(text)) {
+        const slice = text.slice(previous, boundary);
+        const start = previous + (slice.length - slice.trimStart().length);
+        const end = previous + slice.trimEnd().length;
+        if (end > start) units.push({ start, end });
+        previous = boundary;
+    }
+    return units;
 }
 
 /** Fenced code opener or closer. */
@@ -160,25 +184,56 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
     return { body: lines.slice(0, start).join('\n').trim(), section: lines.slice(start + size).join('\n').trim() };
 }
 
-const CRITERIA_HEADING = 'Acceptance criteria:';
-const ELLIPSIS = '…';
+/** A list item marker opening a line. */
+const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/;
 
 /**
- * The longest prefix of `text` of at most `max` characters that ends before
- * blank space, or, when that is shorter than `min`, the first `max`
- * characters; never splits a surrogate pair.
+ * The criteria of an acceptance section, in source order: each list's items,
+ * one `- ` line per top-level item worded as `extractAcceptanceCriteria`
+ * reads it, and every other block (a standalone requirement paragraph, for
+ * one) as written, so prose requirements beside a list are not lost.
  */
-function cutAtWord(text: string, max: number, min: number): string {
-    if (text.length <= max) return text;
-    if (max <= 0) return '';
-    let end = max;
-    while (end > 0 && !/\s/.test(text[end])) end--;
-    const atWord = text.slice(0, end).trimEnd();
-    if (atWord.length >= min) return atWord;
-    end = max;
-    if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-    return text.slice(0, end);
+function acceptanceCriteriaBody(section: string): string {
+    const blocks: Array<{ list: boolean; lines: string[] }> = [];
+    let current: { list: boolean; lines: string[] } | null = null;
+    let fence: string | null = null;
+    let afterBlank = false;
+    for (const line of section.split('\n')) {
+        if (fence !== null && current) {
+            current.lines.push(line);
+            const close = FENCE.exec(line);
+            if (close && close[1] === fence) fence = null;
+            continue;
+        }
+        if (!line.trim()) {
+            afterBlank = true;
+            current?.lines.push(line);
+            continue;
+        }
+        const fenceMatch = FENCE.exec(line);
+        const startsItem = !fenceMatch && LIST_ITEM.test(line);
+        // A list goes on with its items, their indented lines and, before a blank line, lazy continuation lines.
+        const continuesList = current?.list && (startsItem || /^\s{2,}\S/.test(line) || !afterBlank);
+        const continuesProse = current && !current.list && !afterBlank && !startsItem && !fenceMatch;
+        if (!continuesList && !continuesProse) {
+            current = { list: startsItem, lines: [] };
+            blocks.push(current);
+        }
+        current!.lines.push(line);
+        if (fenceMatch) fence = fenceMatch[1];
+        afterBlank = false;
+    }
+    return blocks.map(block => {
+        const text = block.lines.join('\n').trim();
+        if (!block.list) return text;
+        return extractAcceptanceCriteria(`## Acceptance criteria\n\n${text}`, { maxCriteria: Infinity, maxLength: Infinity })
+            .map(criterion => `- ${criterion.text}`).join('\n');
+    }).filter(Boolean).join(SEPARATOR);
 }
+
+const CRITERIA_HEADING = 'Acceptance criteria:';
+/** Stands for whole sentences or list items left out between two kept ones. */
+const GAP = '\n[…]\n';
 
 /** A block that is one ATX or setext heading and nothing else. */
 function isHeadingBlock(block: string): boolean {
@@ -196,20 +251,31 @@ function splitOpening(body: string): { opening: string; rest: string } {
     return { opening: blocks.slice(0, end).join(SEPARATOR), rest: blocks.slice(end).join(SEPARATOR) };
 }
 
+/** One part of a shortened summary: `body` cut to `kept`, which ends at offset `end` of it, shown after `head`. */
+interface SummaryPiece {
+    head: string;
+    body: string;
+    kept: string;
+    end: number;
+}
+
+function piece(head: string, body: string, kept: string): SummaryPiece {
+    return { head, body, kept, end: kept.length };
+}
+
 /**
  * The summary of one issue body within `allowance` characters: the body
  * exactly as written when it fits; otherwise, from its normalised text, the
  * opening, the acceptance criteria and the rest of the body from the top,
  * each cut at a sentence or list-item boundary, followed by the truncation
- * marker. The acceptance criteria are the section's list items or, when it
- * has none, its prose (under an ATX or setext heading). Criteria that fit
- * whole beside the marker have their room reserved before the opening is cut.
- * A piece with no complete sentence or list item within its room is left out,
- * never cut mid-sentence. Only when no piece has one, so the marker would
- * stand alone, is the body continued up to a word, or a character when no
- * word ends in reach, and ended with an ellipsis, so the summary reaches the
- * floor (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the allowance when smaller). It is
- * empty when not even the marker fits.
+ * marker. The acceptance criteria are the section's list items and its other
+ * blocks, such as requirement paragraphs, in source order (under an ATX or
+ * setext heading). Criteria that fit whole beside the marker have their room
+ * reserved before the opening is cut. Text is kept only in whole sentences
+ * and list items, never cut inside one; while the summary is below the floor
+ * (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the allowance when smaller), later
+ * whole ones that fit are added (see `fillToFloor`). With not one in reach
+ * the summary is the marker alone. It is empty when not even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -218,13 +284,15 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     // Only line endings and surrounding blank space differ, so nothing is omitted.
     if (text.length <= allowance) return text;
 
-    // Every criterion, whole: the summary allowance, not the extractor's reporting limits, bounds them.
-    const criteria = extractAcceptanceCriteria(text, { maxCriteria: Infinity, maxLength: Infinity });
     const acceptance = splitAcceptanceSection(text);
-    // A section written as prose has no list items for the extractor; its text is the criteria.
-    const criteriaBody = criteria.length > 0 ? criteria.map(criterion => `- ${criterion.text}`).join('\n') : acceptance.section ?? '';
+    // Every criterion, whole: the summary allowance, not the extractor's reporting limits, bounds them.
+    const criteria = acceptance.section === null ? extractAcceptanceCriteria(text, { maxCriteria: Infinity, maxLength: Infinity }) : [];
+    const criteriaBody = acceptance.section !== null
+        ? acceptanceCriteriaBody(acceptance.section)
+        : criteria.map(criterion => `- ${criterion.text}`).join('\n');
     const { opening, rest } = splitOpening(criteria.length > 0 || acceptance.section !== null ? acceptance.body : text);
-    const criteriaText = criteriaBody ? `${CRITERIA_HEADING}\n${criteriaBody}` : '';
+    const criteriaHead = `${CRITERIA_HEADING}\n`;
+    const criteriaText = criteriaBody ? `${criteriaHead}${criteriaBody}` : '';
 
     // Characters left for the pieces, each of which takes a separator before the marker.
     let room = allowance - EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length;
@@ -235,45 +303,51 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     const keptOpening = cutAtBoundary(opening, room - reserved - SEPARATOR.length);
     if (keptOpening) room -= keptOpening.length + SEPARATOR.length;
 
-    let keptCriteria = '';
-    if (fullCriteriaFits) keptCriteria = criteriaText;
-    else if (criteriaText) {
-        keptCriteria = cutAtBoundary(criteriaText, room - SEPARATOR.length);
-        // A heading without a single criterion under it says nothing.
-        if (keptCriteria.length <= CRITERIA_HEADING.length) keptCriteria = '';
-    }
-    if (keptCriteria) room -= keptCriteria.length + SEPARATOR.length;
+    // A heading without a single criterion under it says nothing, so the criteria are cut below their heading.
+    const keptCriteria = fullCriteriaFits ? criteriaBody : criteriaBody ? cutAtBoundary(criteriaBody, room - SEPARATOR.length - criteriaHead.length) : '';
+    if (keptCriteria) room -= criteriaHead.length + keptCriteria.length + SEPARATOR.length;
 
     const keptRest = rest ? cutAtBoundary(rest, room - SEPARATOR.length) : '';
-    return joinToFloor([
-        { kept: keptOpening, full: opening }, { kept: keptRest, full: rest }, { kept: keptCriteria, full: criteriaText },
-    ], allowance);
+    const openingPiece = piece('', opening, keptOpening);
+    const criteriaPiece = piece(criteriaHead, criteriaBody, keptCriteria);
+    const restPiece = piece('', rest, keptRest);
+    return fillToFloor([openingPiece, restPiece, criteriaPiece], [openingPiece, criteriaPiece, restPiece], allowance);
 }
 
 /**
- * The kept pieces followed by the truncation marker. Text past a boundary is
- * never added to a kept piece. Only when no piece kept anything, so the
- * marker would stand alone, is the first piece continued up to a word (or a
- * character, never splitting a surrogate pair) and ended with an ellipsis,
- * filling the summary to the floor (or `allowance`, when smaller) and at most
- * `allowance`.
+ * The kept pieces, in `layout` order, followed by the truncation marker.
+ * While that is shorter than the floor (or `allowance`, when smaller), each
+ * piece in `priority` order takes the whole sentences and list items after
+ * its kept text that still fit within `allowance`, skipping any that do not
+ * and marking text left out between two kept ones with `[…]`. Nothing is ever
+ * cut inside a sentence or list item, so the summary may stay below the floor
+ * when no further whole one fits.
  */
-function joinToFloor(pieces: Array<{ kept: string; full: string }>, allowance: number): string {
-    const join = () => [...pieces.map(piece => piece.kept).filter(Boolean), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER].join(SEPARATOR);
-    const summary = join();
-    if (pieces.some(candidate => candidate.kept)) return summary;
+function fillToFloor(layout: readonly SummaryPiece[], priority: readonly SummaryPiece[], allowance: number): string {
+    const join = () => [...layout.filter(part => part.kept).map(part => `${part.head}${part.kept}`), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER].join(SEPARATOR);
     const target = Math.min(allowance, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-    const piece = pieces.find(candidate => candidate.full);
-    if (summary.length >= target || !piece) return summary;
-    const extra = SEPARATOR.length + ELLIPSIS.length;
-    const continued = cutAtWord(piece.full, allowance - summary.length - extra, target - summary.length - extra);
-    if (!continued) return summary;
-    piece.kept = `${continued}${ELLIPSIS}`;
-    const filled = join();
-    if (filled.length >= target) return filled;
-    // Keeping a surrogate pair whole left the cut one character short of the floor.
-    piece.kept = `${continued} ${ELLIPSIS}`;
-    return join();
+    let summary = join();
+    for (const part of priority) {
+        if (summary.length >= target) break;
+        for (const unit of boundaryUnits(part.body)) {
+            if (summary.length >= target) break;
+            if (unit.start < part.end) continue;
+            const between = part.body.slice(part.end, unit.start);
+            const kept = !part.kept
+                ? part.body.slice(unit.start, unit.end)
+                : `${part.kept}${between.trim() ? GAP : between}${part.body.slice(unit.start, unit.end)}`;
+            const previous = { kept: part.kept, end: part.end };
+            part.kept = kept;
+            part.end = unit.end;
+            const candidate = join();
+            if (candidate.length <= allowance) summary = candidate;
+            else {
+                part.kept = previous.kept;
+                part.end = previous.end;
+            }
+        }
+    }
+    return summary;
 }
 
 /** The summary of each issue body, in the given order, within the shared budget. */

@@ -205,28 +205,55 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(summary.length + next.length + 2 > EPIC_ISSUE_SUMMARY_MIN_CHARS);
     });
 
-    test('an opening ordered-list marker is not cut as a sentence', () => {
+    test('an incomplete opening ordered-list item is not emitted', () => {
         const summary = summarizeEpicIssueBody(`1. ${'word '.repeat(500)}`, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.ok(!summary.startsWith(`1.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-        assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-        assert.match(summary, /^1\. word word /);
+        // No part of the unfinished item is kept: not its marker, not a prefix of its words.
+        assert.equal(summary, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
+        assert.ok(!summary.includes('word') && !summary.includes('…'));
         const items = `1. First item is complete.\n2. ${'Second item goes on and on '.repeat(40)}`;
         // The first item is whole; the second, with no boundary in reach, is not started.
         const listed = summarizeEpicIssueBody(items, 1_000);
         assert.equal(listed, `1. First item is complete.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
     });
 
-    test('with no complete sentence or list item in reach, the summary is filled to the floor up to a word', () => {
-        const summary = summarizeEpicIssueBody('word '.repeat(500), 600);
-        assert.equal(summary.length, 600);
-        assert.ok(summary.startsWith('word word '));
-        assert.ok(summary.endsWith(`…\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-        // Above the floor only the floor is guaranteed; a roomier allowance is not filled.
-        const roomy = summarizeEpicIssueBody('word '.repeat(500), 1_000);
-        assert.ok(roomy.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS && roomy.length <= 1_000, `${roomy.length}`);
-        // Below the floor (a plan past 50 issues) the allowance is the floor.
-        assert.equal(summarizeEpicIssueBody('word '.repeat(500), 400).length, 400);
+    test('with no complete sentence or list item in reach, nothing is cut mid-sentence', () => {
+        for (const allowance of [400, 600, 1_000]) {
+            assert.equal(summarizeEpicIssueBody('word '.repeat(500), allowance), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
+        }
+        // A goal sentence is kept whole; the unfinished text after it is not continued to reach the floor.
+        assert.equal(summarizeEpicIssueBody(`Goal. ${'word '.repeat(500)}`, 600), `Goal.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
         assert.equal(summarizeEpicIssueBody('word '.repeat(500), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length - 1), '');
+    });
+
+    test('below the floor, later whole sentences that fit are added with the gap marked', () => {
+        const long = `${'long '.repeat(140)}ends.`;
+        const body = `Goal. ${long} ${'Short one. '.repeat(60)}`;
+        const summary = summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
+        // Filled up to less than one more whole sentence short of the floor.
+        assert.ok(summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Short one. '.length, `${summary.length}`);
+        assert.ok(summary.startsWith('Goal.\n[…]\nShort one. Short one.'), summary);
+        assert.ok(!summary.includes('long'), 'the sentence that does not fit is left out whole');
+        assert.ok(summary.endsWith(`Short one.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
+        // Above the floor, the cut at the first boundary out of reach is kept as it is.
+        assert.equal(summarizeEpicIssueBody(`${'Opening sentence. '.repeat(40)}${long} ${'Short one. '.repeat(100)}`, 1_000).includes('[…]'), false);
+    });
+
+    test('a mixed acceptance section keeps its prose requirements beside its list items', () => {
+        const section = '## Acceptance criteria\n\nExisting URLs remain valid.\n\n- Document usage.\n- [ ] Keep the tests green.\n\nOld links redirect.';
+        for (const allowance of [600, 700]) {
+            const body = `${'Opening sentence. '.repeat(100).trim()}\n\n${section}\n\n## Notes\n\n${'Note sentence. '.repeat(40)}`;
+            const summary = summarizeEpicIssueBody(body, allowance);
+            assert.ok(summary.length <= allowance, `${summary.length}`);
+            assert.ok(summary.endsWith(
+                'Acceptance criteria:\nExisting URLs remain valid.\n\n- Document usage.\n- Keep the tests green.\n\nOld links redirect.'
+                + `\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`,
+            ), summary);
+            assert.ok(!summary.includes('## Acceptance criteria') && !summary.includes('[ ]'));
+        }
+        // List-looking lines inside fenced code stay code, carried as written.
+        const fenced = `${'Opening sentence. '.repeat(100).trim()}\n\n## Acceptance criteria\n\n- Document usage.\n\n\`\`\`\n- not an item\n\n\`\`\``;
+        assert.ok(summarizeEpicIssueBody(fenced, 700).includes('Acceptance criteria:\n- Document usage.\n\n```\n- not an item\n\n```'));
     });
 
     test('a summary cut at boundaries above the floor is not filled', () => {
@@ -253,14 +280,13 @@ describe('summarizeEpicIssueBodies', () => {
         }
     });
 
-    test('50 long bodies with no boundary in reach each get at least the floor within the total', () => {
+    test('50 long bodies with no boundary in reach stay within the total and are never cut mid-sentence', () => {
         for (const body of ['word '.repeat(500), `1. ${'word '.repeat(500)}`, '😀'.repeat(2000), `a${'😀'.repeat(2000)}`]) {
             const summaries = summarizeEpicIssueBodies(new Array(50).fill(body));
             const total = summaries.reduce((sum, summary) => sum + summary.length, 0);
             assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
             for (const summary of summaries) {
-                assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
-                assert.ok(summary.endsWith(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
+                assert.equal(summary, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER);
                 assert.ok(summary.isWellFormed(), 'no surrogate pair is split');
             }
         }

@@ -109,6 +109,8 @@ describe('epic objective', () => {
         for (const summary of summaries) {
             assert.ok(summary.endsWith(`\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
             assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
+            // The floor is met up to less than one whole sentence: a further sentence would not fit and none is cut.
+            assert.ok(summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Requirement 39: the service does thing 39 correctly. '.length, `${summary.length}`);
             const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
             // Every whole sentence that fits the floor allowance is kept, ending at a sentence, never mid-sentence.
             assert.ok(kept.endsWith('correctly.') && !kept.includes('…'), kept);
@@ -118,6 +120,23 @@ describe('epic objective', () => {
         }
         assert.deepEqual(allocateEpicIssueSummaryAllowances(new Array(50).fill(body.length)), new Array(50).fill(EPIC_ISSUE_SUMMARY_MIN_CHARS));
         assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);
+    });
+
+    test('a 50-issue plan fills each summary toward the floor with whole sentences past one that does not fit', () => {
+        const body = `Goal. ${'long '.repeat(140)}ends. ${'Short one. '.repeat(60)}`;
+        const issues = Array.from({ length: 50 }, (_, index) => ({
+            issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
+            progress: 'merged' as const, review: null,
+        }));
+        const summaries = buildEpicReviewObjective(epicContext({ issues })).split('\n---\n')
+            .map(item => item.split('**Summary:** ')[1]).filter((summary): summary is string => !!summary)
+            .map(summary => summary.replace(/\n(?:---\n)?$/, ''));
+        assert.equal(summaries.length, 50);
+        assert.ok(summaries.reduce((sum, summary) => sum + summary.length, 0) <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS);
+        for (const summary of summaries) {
+            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS && summary.length > EPIC_ISSUE_SUMMARY_MIN_CHARS - 'Short one. '.length, `${summary.length}`);
+            assert.ok(summary.endsWith(`Short one.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`) && !summary.includes('long'));
+        }
     });
 
     test('says so when no issue has been merged yet', () => {
