@@ -38,6 +38,7 @@ import {
 } from './planIssueRouteUtils.js';
 import { enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
+import { PlanPreflightRefusedError, restStartPreflight } from './planPreflightGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
 }
@@ -143,6 +144,8 @@ function sendIssueConfigSyncReconciliationError(res: Response, error: IssueConfi
 type ImplementationModel = { agent_alias: string; model_name: string };
 interface ImplementIssueBody {
   repository?: unknown;
+  /** Start despite preflight errors of an epic or auto-merge start; the acknowledgement is journaled. */
+  acknowledgePreflight?: unknown;
   /** Per-task spend cap in USD for this implementation; 0 clears an earlier one. */
   max_cost_usd?: unknown;
   useEpic?: unknown;
@@ -296,6 +299,10 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
     res.status(409).json({ error: error.message });
     return;
   }
+  if (error instanceof PlanPreflightRefusedError) {
+    res.status(error.status).json({ error: error.message, code: error.code, preflight: error.preflight });
+    return;
+  }
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
     res.status(error.status).json({ error: error.message });
     return;
@@ -316,13 +323,16 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
-      const queued = { draftId, issueNumber, repository: `${target.owner}/${target.repo}`, contextConfig: target.contextConfig, implement,
+      const repository = `${target.owner}/${target.repo}`;
+      // Only the unattended (epic or auto-merge) paths call it; one issue started by hand runs no preflight.
+      const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? scheduling.mode : 'auto-merge', body: target.body });
+      const queued = { draftId, issueNumber, repository, contextConfig: target.contextConfig, implement, preflight: preflight.run,
         headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
       let result: unknown;
       if (enqueueEpics && useEpic) result = await enqueueEpicImplementation({ ...queued, autoMerge, scheduling });
       else if (enqueueEpics && autoMerge) result = await enqueueAutoMergeImplementation(queued);
       else result = await implement();
-      res.json(result);
+      res.json(await preflight.finish(result, req.user!.login || req.user!.id));
     } catch (error) {
       sendImplementIssueError(res, error);
     }

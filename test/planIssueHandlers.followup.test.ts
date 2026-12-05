@@ -32,6 +32,9 @@ await mock.module('@propr/core', {
     getEpicExecutionQueue: async () => null,
     summarizeEpicQueue: () => null,
     storeIssueCostCapOverride: async () => undefined,
+    // Unattended starts run the plan preflight; these fixtures pass it.
+    evaluatePlanPreflight: async () => ({ ok: true, errors: [], warnings: [], assumes: { issues: [], executionMode: 'sequential' } }),
+    recordPlanPreflightAcknowledged: async () => ({ status: 'appended', seq: 1 }),
     safeUpdateLabels: mockSafeUpdateLabels,
     logger: {
       withCorrelation: mockLoggerWithCorrelation,

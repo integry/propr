@@ -135,6 +135,9 @@ export function repositoryEventActivity(event: RepositoryEventInput): {
     if (event.domain === 'epic_queue' && event.planId) {
         return { domain: 'plan', change: EPIC_QUEUE_CHANGES[event.type] ?? 'progressed', entityId: event.planId, repository: event.repository };
     }
+    if (event.domain === 'plan' && event.planId) {
+        return { domain: 'plan', change: 'progressed', entityId: event.planId, repository: event.repository };
+    }
     return null;
 }
 

@@ -1,6 +1,6 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
-  EpicQueueSkipRequest, PlanIssuesQuery } from './schemasPlanQueue.js';
+  EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlannerDraft, PlanPreflightRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
 import type { RouteDoc } from './types.js';
 
 const PLAN_ID = 'The plan (draft) id.';
@@ -21,6 +21,42 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       201: { description: 'The draft was created.', schema: CreatedPlannerDraft },
       400: { description: 'The draft input was invalid.' },
+    },
+  },
+  'GET /api/planner/drafts/:id': {
+    operationId: 'getPlannerDraft',
+    summary: 'Read a plan draft',
+    description: 'The draft with its parsed plan and settings. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    responses: {
+      200: { description: 'The draft.', schema: PlannerDraft },
+      404: { description: 'No such draft.' },
+    },
+  },
+  'POST /api/planner/drafts/:id/issues/:issueNumber/implement': {
+    operationId: 'implementPlanIssue',
+    summary: 'Start a plan issue',
+    description: 'Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID, issueNumber: 'GitHub issue number of a plan issue.' },
+    requestBody: { schema: ImplementPlanIssueRequest },
+    responses: {
+      200: { description: 'The issue was started; `preflight` is present when the start ran one.' },
+      400: { description: 'The body is invalid.' },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED`, with every error and warning), or by the plan or queue state.', schema: PlanPreflightRefusal },
+    },
+  },
+  'POST /api/planner/drafts/:id/execution-queue': {
+    operationId: 'queueRemainingPlanIssues',
+    summary: 'Queue the remaining plan issues behind the running ones',
+    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    requestBody: { schema: QueueRemainingRequest },
+    responses: {
+      200: { description: 'The issues were queued; `preflight` reports what the check found.' },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED`), or by the plan or queue state.', schema: PlanPreflightRefusal },
     },
   },
   'GET /api/planner/drafts/:id/issues': {
