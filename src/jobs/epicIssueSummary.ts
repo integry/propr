@@ -7,9 +7,10 @@
  * allowance is carried exactly as written. A longer one is read as Markdown
  * and keeps whole top-level blocks, sliced from the body as written, in this
  * order of priority: the opening paragraph, the acceptance criteria section,
- * then the rest from the top. A block that does not fit is left out whole. The
- * kept blocks appear in their original order, followed by a marker saying the
- * summary is shortened. A summary may be
+ * then the rest from the top. A block that does not fit is left out whole,
+ * except an opening paragraph larger than the whole allowance, which is cut.
+ * The kept blocks appear in their original order, followed by a marker saying
+ * the summary is shortened. A summary may be
  * shorter than its allowance: the floor bounds the allowance, not the text.
  */
 
@@ -79,16 +80,20 @@ function priorityGroups(blocks: readonly MarkdownBlock[]): number[][] {
     return [opening >= 0 ? [opening] : [], criteria, blocks.map((_, index) => index)];
 }
 
-/** The kept blocks of `text` in their original order: as written between neighbours, separated by a blank line where blocks are left out. */
-function joinBlocks(text: string, blocks: readonly MarkdownBlock[], kept: ReadonlySet<number>): string {
+/**
+ * The kept blocks of `text` in their original order: as written between
+ * neighbours, separated by a blank line where blocks are left out or cut.
+ * A block in `cuts` is replaced by its cut text.
+ */
+function joinBlocks(text: string, blocks: readonly MarkdownBlock[], kept: ReadonlySet<number>, cuts: ReadonlyMap<number, string>): string {
     let joined = '';
     let previous = -1;
     for (const index of [...kept].sort((a, b) => a - b)) {
         if (previous >= 0) {
-            const between = previous === index - 1 ? text.slice(blocks[previous].end, blocks[index].start) : '';
+            const between = previous === index - 1 && !cuts.has(previous) ? text.slice(blocks[previous].end, blocks[index].start) : '';
             joined += between && !between.trim() ? between : SEPARATOR;
         }
-        joined += text.slice(blocks[index].start, blocks[index].end);
+        joined += cuts.get(index) ?? text.slice(blocks[index].start, blocks[index].end);
         previous = index;
     }
     return joined;
@@ -112,10 +117,12 @@ function cutParagraph(paragraph: string, room: number): string {
  * normalised text, kept in priority order (see `priorityGroups`) while they
  * fit, emitted in their original order and followed by the truncation
  * marker. A block that does not fit is left out whole and selection goes on
- * with the next; an acceptance heading is not kept without a block of its
- * section. Only when no block fits is the opening paragraph, being larger
- * than the whole allowance, cut (see `cutParagraph`); without one the summary
- * is the marker alone. Empty when not even the marker fits.
+ * with the next. The opening paragraph, considered first, is the exception:
+ * when it is larger than the whole allowance it is cut (see `cutParagraph`)
+ * and selection goes on with the room it leaves. After selection, an
+ * acceptance heading kept without any block of its section is dropped. A
+ * summary that keeps nothing is the marker alone; empty when not even the
+ * marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -130,20 +137,29 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     const blocks = markdownBlocks(text);
     const groups = priorityGroups(blocks);
     const kept = new Set<number>();
+    const cuts = new Map<number, string>();
+    const [openingGroup, criteria] = groups;
     for (const group of groups) {
-        const before = new Set(kept);
         for (const index of group) {
             if (kept.has(index)) continue;
             kept.add(index);
-            if (joinBlocks(text, blocks, kept).length > room) kept.delete(index);
+            if (joinBlocks(text, blocks, kept, cuts).length <= room) continue;
+            kept.delete(index);
+            // The opening paragraph is considered first, so nothing else is kept yet.
+            if (group === openingGroup && kept.size === 0) {
+                const cut = cutParagraph(text.slice(blocks[index].start, blocks[index].end), room);
+                if (cut) {
+                    cuts.set(index, cut);
+                    kept.add(index);
+                }
+            }
         }
-        // A criteria heading alone says nothing.
-        const heading = group === groups[1] ? group[0] : undefined;
-        if (heading !== undefined && blocks[heading].type === 'heading' && !before.has(heading) && kept.has(heading)
-            && group.slice(1).every(index => before.has(index) || !kept.has(index))) kept.delete(heading);
     }
-    const opening = groups[0][0];
-    const summary = kept.size > 0 ? joinBlocks(text, blocks, kept) : opening === undefined ? '' : cutParagraph(text.slice(blocks[opening].start, blocks[opening].end), room);
+    // A criteria heading alone says nothing, whichever pass kept it.
+    const heading = criteria[0];
+    if (heading !== undefined && blocks[heading].type === 'heading' && kept.has(heading)
+        && criteria.slice(1).every(index => !kept.has(index))) kept.delete(heading);
+    const summary = joinBlocks(text, blocks, kept, cuts);
     return summary ? `${summary}${SEPARATOR}${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}` : EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER;
 }
 

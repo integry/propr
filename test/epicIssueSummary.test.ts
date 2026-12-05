@@ -113,6 +113,26 @@ describe('summarizeEpicIssueBody', () => {
         assert.equal(summarizeEpicIssueBody(`- ${'item '.repeat(200)}`, 600), MARKER);
     });
 
+    test('cuts an oversized opening paragraph even when a heading before it fits', () => {
+        const body = `## Problem\n\n${'x'.repeat(2000)}`;
+        const summary = summarizeEpicIssueBody(body, 600);
+        assert.ok(summary.length <= 600, `${summary.length}`);
+        const kept = keptText(summary);
+        assert.ok(/^x+$/.test(kept) && kept.length === 600 - MARKER.length - 2, kept);
+
+        const lines = Array.from({ length: 200 }, (_, index) => `line ${index}`).join('\n');
+        const withHeading = keptText(summarizeEpicIssueBody(`## Problem\n\n${lines}\n\nShort note.`, 600));
+        assert.ok(withHeading.includes('line 0\nline 1\n'), 'the opening paragraph is cut, not dropped');
+        assert.ok(withHeading.length <= 600 - MARKER.length - 2);
+    });
+
+    test('drops an acceptance heading left without its section, even when a later pass keeps it', () => {
+        const criteria = `## Acceptance criteria\n\n- [ ] ${'A long criterion. '.repeat(60).trim()}`;
+        const body = [OPENING, criteria, '## Notes', 'Constants are enough.'].join('\n\n');
+        const kept = keptText(summarizeEpicIssueBody(body, 600));
+        assert.equal(kept, `${OPENING}\n\n## Notes\n\nConstants are enough.`);
+    });
+
     test('is the marker alone when only it fits, and empty when not even the marker fits', () => {
         const body = 'word '.repeat(400);
         assert.equal(summarizeEpicIssueBody(body, MARKER.length), MARKER);
