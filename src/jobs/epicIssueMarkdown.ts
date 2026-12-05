@@ -13,6 +13,27 @@ export const BLOCK_START = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|\||>|`
  */
 const SENTENCE_END = /(?<!^[ \t>]*(?:[-*+][ \t]+)*\d{1,9})[.!?]["')\]`*_]*(?=\s|$)/gm;
 
+/** Abbreviations whose period ends no sentence: text always follows them (`e.g. GitHub`, `Dr. Lee`). Titles and labels only as capitalised. */
+const ABBREVIATION = /(?<![\p{L}\p{N}.])(?:(?:e\.g|i\.e|cf|vs|viz|approx|incl|excl)\.$|(?:Mr|Mrs|Ms|Dr|Prof|Fig|Eq)\.$)/u;
+const ABBREVIATION_ANY_CASE = /(?<![\p{L}\p{N}.])(?:e\.g|i\.e|cf|vs|viz|approx|incl|excl)\.$/iu;
+/** Abbreviations that may also close a sentence: their period ends one unless the text goes on in lower case (`etc. and so on`). */
+const CLOSING_ABBREVIATION = /(?<![\p{L}\p{N}.])(?:etc|et al|Inc|Ltd|Co|Corp|[ap]\.m|U\.S|U\.K|Jr|Sr|St)\.$/u;
+const GOES_ON_LOWER_CASE = /^[ \t]*\n?[ \t]*\p{Ll}/u;
+/** Longest abbreviation above, with the character before it. */
+const ABBREVIATION_REACH = 8;
+
+/**
+ * Whether the sentence punctuation at `index` of `text`, with `after` the
+ * offset just past it and its closing quotes, is the period of an
+ * abbreviation rather than a sentence end.
+ */
+function endsAbbreviation(text: string, index: number, after: number): boolean {
+    if (text[index] !== '.') return false;
+    const before = text.slice(Math.max(0, index - ABBREVIATION_REACH), index + 1);
+    if (ABBREVIATION.test(before) || ABBREVIATION_ANY_CASE.test(before)) return true;
+    return CLOSING_ABBREVIATION.test(before) && GOES_ON_LOWER_CASE.test(text.slice(after, after + 80));
+}
+
 /**
  * Per line: `goesOn`, whether the next non-blank line after it goes on inside
  * a list item open at it (a nested child item, or a paragraph or block
@@ -30,6 +51,7 @@ function lineStructure(lines: readonly string[]): { goesOn: boolean[]; commentEn
     let fence: Fence | null = null;
     for (let index = 0; index < lines.length; index++) {
         const line = lines[index];
+        if (fence !== null && leavesFence(line, fence)) fence = null;
         if (fence !== null) {
             // Code lines open no item; the lines of a fence inside an item stay in it.
             if (closesFence(line, fence)) fence = null;
@@ -57,7 +79,8 @@ function lineStructure(lines: readonly string[]): { goesOn: boolean[]; commentEn
  * item, is not such an end: `- Deploy only if` is no whole item while its
  * nested condition follows. An HTML comment block is one unit, ending with its
  * last line: nothing in it, such as a commented-out heading, is cut at. The
- * end of the text is always one.
+ * period of a common abbreviation (`e.g.`, `i.e.`, `etc.` before lower-case
+ * text) ends no sentence. The end of the text is always one.
  */
 function boundaries(text: string): number[] {
     const lines = text.split('\n');
@@ -75,6 +98,7 @@ function boundaries(text: string): number[] {
     const ends = new Set<number>([text.length]);
     for (const match of text.matchAll(SENTENCE_END)) {
         const end = match.index + match[0].length;
+        if (endsAbbreviation(text, match.index, end)) continue;
         if (!comments.some(([start, stop]) => start < end && end < stop)) ends.add(end);
     }
     for (let index = 0; index < lines.length - 1; index++) {
@@ -117,31 +141,55 @@ export function boundaryUnits(text: string): Array<{ start: number; end: number 
     return units;
 }
 
-/** A fenced code delimiter run opening a line: three or more backticks or tildes. */
-const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
-/** A line that is a fence delimiter run and nothing else but blank space. */
-const FENCE_CLOSE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
+/** A fenced code delimiter run opening a line's content: three or more backticks or tildes. */
+const FENCE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+/** Content that is a fence delimiter run and nothing else but blank space. */
+const FENCE_CLOSE = /^[ \t]{0,3}(`{3,}|~{3,})\s*$/;
+/** What may precede a line's content in its list items: indentation and the markers of items the line opens. */
+const CONTAINER_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]*)*$/;
 
-/** An open fenced code block: its delimiter character and how many of it opened the block. */
+/**
+ * An open fenced code block: its delimiter character, how many of it opened
+ * the block, and the column its list item's content starts at (0 outside
+ * lists), which its delimiters are read from.
+ */
 export interface Fence {
     char: string;
     length: number;
+    column: number;
 }
 
-/** The fence `line`, outside fenced code, opens; null when it opens none. Text after the run is its info string. */
-function fenceOpenedBy(line: string): Fence | null {
-    const match = FENCE.exec(line);
-    return match ? { char: match[1][0], length: match[1].length } : null;
+/**
+ * The fence `line`, outside fenced code, opens; null when it opens none. The
+ * delimiter run is read from `column`, where the content of the innermost
+ * list item open at the line starts (0 outside lists), so a run after an item
+ * marker (`- \`\`\`text`) or indented into an item opens one. Text after the
+ * run is its info string.
+ */
+function fenceOpenedBy(line: string, column: number): Fence | null {
+    if (!CONTAINER_PREFIX.test(line.slice(0, column))) return null;
+    const match = FENCE.exec(line.slice(column));
+    return match ? { char: match[1][0], length: match[1].length, column } : null;
 }
 
 /**
  * Whether `line` closes `fence`: a run of the same character at least as long
- * as the one that opened it, with nothing but blank space after it. Anything
- * else, such as ```` ``` example ```` or a shorter run, is a code line.
+ * as the one that opened it, read from the fence's list item column, with
+ * nothing but blank space after it. Anything else, such as
+ * ```` ``` example ```` or a shorter run, is a code line.
  */
 export function closesFence(line: string, fence: Fence): boolean {
-    const match = FENCE_CLOSE.exec(line);
+    const match = FENCE_CLOSE.exec(line.slice(fence.column));
     return !!match && match[1][0] === fence.char && match[1].length >= fence.length;
+}
+
+/**
+ * Whether non-blank `line` is outside the list item `fence` was opened in,
+ * being less indented than the item's content: the item ends there and its
+ * unclosed fence with it, so the line is read as any line outside code.
+ */
+export function leavesFence(line: string, fence: Fence): boolean {
+    return !!line.trim() && indentOf(line) < fence.column;
 }
 
 const ATX_HEADING = /^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$/;
@@ -223,19 +271,27 @@ export function listContainment(): {
         },
         /**
          * How many list items `line` is nested in (0 outside lists); `startsBlock` says it cannot continue
-         * a paragraph lazily. Opens the item a marker on the line starts, which counts for later lines only.
+         * a paragraph lazily. Opens the items the markers on the line start (`- 1. text` opens two), which
+         * count for later lines only.
          */
         depth(line, startsBlock) {
             const indent = indentOf(line);
             const lazy = paragraph && !afterBlank && !startsBlock;
             if (!lazy) while (contentColumns.length > 0 && indent < contentColumns[contentColumns.length - 1]) contentColumns.pop();
             const depth = contentColumns.length;
-            const marker = THEMATIC_BREAK.test(line) ? null : LIST_MARKER.exec(line);
-            if (marker && !lazy) {
+            let content = line;
+            let column = 0;
+            while (!lazy) {
+                const marker = THEMATIC_BREAK.test(content) ? null : LIST_MARKER.exec(content);
+                // A marker after another one starts the outer item's content; indented there, it is code.
+                if (!marker || (column > 0 && marker[1].length > 0)) break;
                 const spaces = marker[3].length;
                 // An empty item, or one whose text is indented as code, has its content one space after the marker.
-                const gap = spaces === 0 || spaces > 4 || marker[0].length === line.length ? 1 : spaces;
-                contentColumns.push(marker[1].length + marker[2].length + gap);
+                const gap = spaces === 0 || spaces > 4 || marker[0].length === content.length ? 1 : spaces;
+                const width = marker[1].length + marker[2].length + gap;
+                column += width;
+                contentColumns.push(column);
+                content = content.slice(width);
             }
             afterBlank = false;
             return depth;
@@ -263,16 +319,18 @@ export interface LineReading {
 
 /**
  * Reads the non-blank line `index` of `lines`, outside fenced code, into
- * `lists`: the fence it opens, the heading it starts, the list items it is
+ * `lists`: the fence it opens (in a list item or not), the heading it starts, the list items it is
  * nested in and the HTML comment block it opens, which hides its headings
  * and list items and which nothing continues lazily.
  */
 export function readLine(lines: readonly string[], index: number, lists: ReturnType<typeof listContainment>): LineReading {
     const line = lines[index];
-    const fence = fenceOpenedBy(line);
-    const comment = !fence && COMMENT_OPEN.test(line);
-    const heading = fence || comment ? null : headingAt(lines, index);
-    const depth = lists.depth(line, !!fence || comment || !!heading || BLOCK_START.test(line));
+    const comment = COMMENT_OPEN.test(line);
+    const heading = comment ? null : headingAt(lines, index);
+    // A fence starts a block wherever it is indented (`BLOCK_START`), so it never continues a paragraph lazily.
+    const depth = lists.depth(line, comment || !!heading || BLOCK_START.test(line));
+    // Read from the content of the items open at the line, the ones its own markers open included.
+    const fence = comment || heading ? null : fenceOpenedBy(line, lists.column());
     if (comment && opensComment(line, lists.column())) {
         lists.markBlank();
         return { fence: null, heading: null, depth, commentEnd: commentEnd(lines, index) };

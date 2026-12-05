@@ -23,7 +23,7 @@
  */
 
 import { extractAcceptanceCriteria } from '@propr/shared';
-import { LIST_ITEM, boundaryUnits, closesFence, cutAtBoundary, headingAt, listContainment, readLine, splitBlocks, type Fence } from './epicIssueMarkdown.js';
+import { LIST_ITEM, boundaryUnits, closesFence, cutAtBoundary, headingAt, leavesFence, listContainment, readLine, splitBlocks, type Fence } from './epicIssueMarkdown.js';
 
 export { cutAtBoundary } from './epicIssueMarkdown.js';
 
@@ -93,6 +93,7 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
     let size = 1;
     let startDepth = 0;
     for (let index = 0; index < lines.length; index++) {
+        if (fence !== null && leavesFence(lines[index], fence)) fence = null;
         if (fence !== null) {
             if (closesFence(lines[index], fence)) fence = null;
             continue;
@@ -159,6 +160,7 @@ function acceptanceCriteriaBody(section: string): string {
     const lists = listContainment();
     for (let index = 0; index < lines.length; index++) {
         const line = lines[index];
+        if (fence !== null && leavesFence(line, fence)) fence = null;
         if (fence !== null && current) {
             current.lines.push(line);
             if (closesFence(line, fence)) fence = null;
@@ -177,7 +179,8 @@ function acceptanceCriteriaBody(section: string): string {
             afterBlank = true;
             continue;
         }
-        const startsItem = !read.fence && LIST_ITEM.test(line);
+        // An item may open with a fence (`- ```text`): it is an item of the list all the same.
+        const startsItem = LIST_ITEM.test(line);
         if (!continuesBlock(current, { startsItem, depth: read.depth, afterBlank, fence: !!read.fence })) {
             current = { list: startsItem, lines: [] };
             blocks.push(current);
@@ -300,7 +303,7 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     const restPiece = piece('', rest, keptRest);
     const layout = [openingPiece, restPiece, criteriaPiece];
     const summary = fillToFloor(layout, [openingPiece, criteriaPiece, restPiece], allowance);
-    return padToFloor(summary, allowance, layout.some(leavesOut));
+    return padToFloor(summary, allowance);
 }
 
 /**
@@ -327,11 +330,6 @@ function fillToFloor(layout: readonly SummaryPiece[], priority: readonly Summary
     return summary;
 }
 
-/** Whether any whole sentence or list item of `part` is left out of its kept text. */
-function leavesOut(part: SummaryPiece): boolean {
-    return boundaryUnits(part.body).some(unit => !part.spans.some(span => span.start <= unit.start && unit.end <= span.end));
-}
-
 /**
  * The summary taken to the floor when its allowance holds the floor (every
  * summary of a plan of up to 50 issues) and the whole sentences and list items
@@ -340,12 +338,14 @@ function leavesOut(part: SummaryPiece): boolean {
  * the floor, and a body with no sentence end in reach has none to keep, so
  * the floor is met without cutting into a sentence or list item: no source
  * text is added, and the kept text still ends at a sentence or list-item
- * boundary. Unchanged at or above the floor, below an allowance smaller than
- * it, or with nothing of the body left out.
+ * boundary. This holds for every shortened body, also one whose kept pieces
+ * are all whole because the summary carries less than the body does (the
+ * criteria as extracted, HTML comments removed). Unchanged at or above the
+ * floor, or below an allowance smaller than it.
  */
-function padToFloor(summary: string, allowance: number, omitted: boolean): string {
+function padToFloor(summary: string, allowance: number): string {
     const shortfall = EPIC_ISSUE_SUMMARY_MIN_CHARS - summary.length;
-    if (allowance < EPIC_ISSUE_SUMMARY_MIN_CHARS || shortfall <= 0 || !omitted) return summary;
+    if (allowance < EPIC_ISSUE_SUMMARY_MIN_CHARS || shortfall <= 0) return summary;
     const tail = summary === EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER ? summary : `${SEPARATOR}${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`;
     return `${summary.slice(0, summary.length - tail.length)}${' '.repeat(shortfall)}${tail}`;
 }

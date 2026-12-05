@@ -141,6 +141,33 @@ describe('cutAtBoundary', () => {
         assert.equal(cutAtBoundary('Intro.\n1. First item ends.\n2. Second item goes on', 30), 'Intro.\n1. First item ends.');
         assert.equal(cutAtBoundary('Version 2. The rest goes on and on', 15), 'Version 2.');
     });
+
+    test('the period of an abbreviation is not a sentence end', () => {
+        for (const abbreviation of ['e.g.', 'E.g.', 'i.e.', 'cf.', 'vs.', '(e.g.', 'Dr.', 'Fig.']) {
+            assert.equal(cutAtBoundary(`Support ${abbreviation} GitHub and the other providers of the plan`, 30), '', abbreviation);
+            assert.equal(cutAtBoundary(`Intro. Support ${abbreviation} GitHub and the other providers of the plan`, 40), 'Intro.', abbreviation);
+        }
+        // One that may also close a sentence ends it unless the text goes on in lower case.
+        assert.equal(cutAtBoundary('Support GitHub, GitLab etc. when their APIs are available', 40), '');
+        assert.equal(cutAtBoundary('Support GitHub, GitLab etc.\nwhen their APIs are available', 40), '');
+        assert.equal(cutAtBoundary('Support GitHub, GitLab etc. Their APIs are all available', 40), 'Support GitHub, GitLab etc.');
+        assert.equal(cutAtBoundary('Support GitHub, GitLab etc.\n\n- their APIs are all available', 40), 'Support GitHub, GitLab etc.');
+        // Words that only end like an abbreviation are sentence ends.
+        assert.equal(cutAtBoundary('Keep the config. The rest goes on and on', 20), 'Keep the config.');
+        assert.equal(cutAtBoundary('It takes 5 ms. The rest goes on and on', 20), 'It takes 5 ms.');
+    });
+
+    test('a fence opened on a list item line or indented into an item hides its lines up to its close', () => {
+        const comment = '<!--\nOld note. More old text that goes on.\n-->';
+        // Read as code, the closing run opens no fence over the comment, which is then cut whole or not at all.
+        for (const fence of ['- ```text\n  example\n  ```', '1. ~~~\n   example\n   ~~~', '- - ```text\n    example\n    ```', '- item\n\n  - child\n\n    ```text\n    example\n    ```']) {
+            const text = `Intro sentence.\n\n${fence}\n\n${comment}\n\nAfter the comment.`;
+            assert.equal(cutAtBoundary(text, text.indexOf('Old note.') + 'Old note.'.length), `Intro sentence.\n\n${fence}`, fence);
+        }
+        // An unclosed fence ends with its list item: the comment after the item is still one unit.
+        const unclosed = `Intro sentence.\n\n- \`\`\`text\n  example\n\n${comment}\n\nAfter the comment.`;
+        assert.equal(cutAtBoundary(unclosed, unclosed.indexOf('Old note.') + 'Old note.'.length), 'Intro sentence.\n\n- ```text\n  example');
+    });
 });
 
 describe('summarizeEpicIssueBody', () => {
@@ -457,6 +484,46 @@ describe('summarizeEpicIssueBody', () => {
         const summary = summarizeEpicIssueBody(body, 1_200);
         assert.equal(summary, `${keptText(summary)}\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
     });
+
+    test('prose acceptance criteria after a fence in a list item are kept', () => {
+        const opening = 'Opening sentence. '.repeat(100).trim();
+        for (const example of ['- ```text\n  example\n  ```', '- Example:\n  ```text\n  example\n  ```', '1. Example:\n\n   - ~~~\n     ## Acceptance criteria\n     ~~~']) {
+            const summary = summarizeEpicIssueBody(`${opening}\n\n${example}\n\n## Acceptance criteria\n\nExisting URLs remain valid.`, 600);
+            assert.ok(summary.length <= 600, `${summary.length}`);
+            assert.ok(keptText(summary).endsWith('Acceptance criteria:\nExisting URLs remain valid.'), `${example}: ${summary}`);
+        }
+        // An acceptance list whose item opens with a fence is still a list, and the criterion after it is kept.
+        const listed = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n\n- \`\`\`text\n  ## Notes\n  \`\`\`\n- Existing URLs remain valid.\n\n## Notes\n\nNothing.`, 600);
+        assert.ok(keptText(listed).includes('- Existing URLs remain valid.'), listed);
+    });
+
+    test('a sentence is not cut or filled from at an abbreviation', () => {
+        const providers = Array.from({ length: 80 }, (_, index) => `Provider${index}`).join(', ');
+        const sentence = `Support e.g. ${providers} when their APIs are available.`;
+        // The one sentence does not fit: none of it is kept, rather than its start up to `e.g.`.
+        const alone = summarizeEpicIssueBody(sentence, 600);
+        assert.equal(alone.length, 600);
+        assert.equal(keptText(alone), '');
+        // Filling to the floor skips the sentence whole too, and takes the whole one after it.
+        const filled = summarizeEpicIssueBody(`Intro. ${sentence} Later sentence i.e. the last one.`, 600);
+        assert.equal(keptText(filled), 'Intro.\n[…]\nLater sentence i.e. the last one.');
+    });
+
+    test('a shortened body whose summary carries less than it has reaches the floor', () => {
+        // The comment is removed and the rest fits whole, so no kept piece leaves anything out.
+        const commented = `Goal.\n\n## Acceptance criteria\n<!-- ${'x'.repeat(1000)} -->\n- Works.`;
+        // The criteria as extracted are shorter than the section as written.
+        const extracted = `Goal.\n\n## Acceptance criteria\n\n${Array.from({ length: 12 }, (_, index) => `- [ ]${' '.repeat(60)}Criterion ${index}.`).join('\n')}`;
+        for (const body of [commented, extracted]) {
+            assert.ok(body.length > 600);
+            const summary = summarizeEpicIssueBody(body, 600);
+            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+            assert.ok(keptText(summary).startsWith('Goal.\n\nAcceptance criteria:\n- '), summary);
+        }
+        assert.equal(keptText(summarizeEpicIssueBody(commented, 600)), 'Goal.\n\nAcceptance criteria:\n- Works.');
+        // Below the floor nothing is added.
+        assert.equal(summarizeEpicIssueBody(commented, 599), `Goal.\n\nAcceptance criteria:\n- Works.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`);
+    });
 });
 
 describe('summarizeEpicIssueBodies', () => {
@@ -497,6 +564,16 @@ describe('summarizeEpicIssueBodies', () => {
             assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
             const kept = keptText(summary);
             assert.ok(body.startsWith(kept) && kept.endsWith('correctly.') && !body.startsWith(`${kept}.`), kept);
+        }
+    });
+
+    test('50 long bodies that fit once their comments are removed stay within the total and each summary has the floor', () => {
+        const body = `Goal.\n\n## Acceptance criteria\n<!-- ${'x'.repeat(1000)} -->\n- Works.`;
+        const summaries = summarizeEpicIssueBodies(new Array(50).fill(body));
+        assert.ok(summaries.reduce((sum, summary) => sum + summary.length, 0) <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS);
+        for (const summary of summaries) {
+            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+            assert.equal(keptText(summary), 'Goal.\n\nAcceptance criteria:\n- Works.');
         }
     });
 });
