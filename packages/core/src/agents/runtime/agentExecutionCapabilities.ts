@@ -130,10 +130,13 @@ export async function previewRuntimeExtensions(
     ) : { set };
     const droppedExtensions = [...(filtered.dropped?.servers ?? []), ...(filtered.dropped?.skills ?? [])];
     const droppedCatalogStdio = droppedExtensions.filter(name => catalogStdio.has(name));
+    const droppedPypi = set.servers.filter(server => server.kind === 'package' && server.ecosystem === 'pypi'
+        && filtered.dropped?.servers.includes(server.name)).map(server => server.name);
     const runtimeHints = executionRuntime && droppedExtensions.length ? {
         runtime: executionRuntime,
         droppedExtensions,
         ...(droppedCatalogStdio.length && { droppedCatalogStdio }),
+        ...(droppedPypi.length && { droppedPypi }),
     } : undefined;
     return {
         qualified: true,

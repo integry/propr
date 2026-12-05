@@ -315,7 +315,7 @@ export interface TaskExtensionsPreview {
   revision: number;
   servers: { name: string; capability: 'read' | 'write' }[];
   skills: { name: string }[];
-  runtimeHints?: { runtime: string; restrictedNetwork?: 'refused' | 'dns-allowlist'; droppedExtensions?: string[]; droppedCatalogStdio?: string[] };
+  runtimeHints?: { runtime: string; restrictedNetwork?: 'refused' | 'dns-allowlist'; droppedExtensions?: string[]; droppedCatalogStdio?: string[]; droppedPypi?: string[] };
   /** Present when the agent's runtime cannot receive extensions but library items would otherwise apply. */
   unsupported?: { agentAlias: string; runtime: string };
 }

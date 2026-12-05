@@ -17771,6 +17771,10 @@ components:
               type: array
               items:
                 type: string
+            droppedPypi:
+              type: array
+              items:
+                type: string
           required:
             - runtime
           additionalProperties: false
