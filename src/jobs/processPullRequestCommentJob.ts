@@ -57,6 +57,7 @@ import { recoverPendingPublication, type ProcessingState, type ExecuteProcessing
 import { findPRContinuation, type Contribution } from './prContinuation.js';
 import { suspendObsoleteValidationForImplementation } from './followupCiSuspension.js';
 import { stoppedReviewRecap } from './notificationRecap.js';
+import { scopeDecisionsSectionForFix } from './reviewFollowupRequests.js';
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
@@ -309,8 +310,10 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             titleContext: buildPrTaskTitleContextHistoryMetadata(titleContext),
         });
 
+        // Bound `/scope` decisions constrain every fix; ProPR's own identity authored their acknowledgements.
+        const scopeDecisionsSection = scopeDecisionsSectionForFix(allComments, state.startingWorkComment, getBotUsername());
         const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
-        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', reviewCommentsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
+        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', reviewCommentsSection, scopeDecisionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
@@ -358,7 +361,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             ref: context, continuation: publication.continuation, commandMode: job.data.commandMode,
             ultrafix: Boolean(job.data.ultrafixMeta), redis: redisClient, octokit,
         });
-        if (!stopped) await handleUltrafixContinuation('fix', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, blocked: postResult.blocked });
+        if (!stopped) await handleUltrafixContinuation('fix', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, blocked: postResult.blocked, declinedFindings: postResult.declinedFindings, unresolvedFindings: postResult.unresolvedFindings });
         await publication.finishCompletion();
         // The owed commit, push and completion comment are published; the handoff
         // is retained at cleanup_pending until worktree cleanup frees the branch.

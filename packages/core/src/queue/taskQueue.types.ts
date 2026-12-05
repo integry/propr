@@ -162,6 +162,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     ultrafixMeta?: UltrafixCommandMeta;
     /** The plugin `prompt` command this one-shot follow-up carries out; its instruction replaces the comment text. */
     pluginCommand?: PluginCommandRun;
+    /** Ultrafix fix step: findings raised again after a decline, which this run may not decline again. */
+    ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }>;
     /** Reasoning level override resolved from PR or linked issue level-* labels. */
     reasoningLevel?: ReasoningLevel;
     /** Internal PR lease token for the most recent execution of this job. */

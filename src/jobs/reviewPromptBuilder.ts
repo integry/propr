@@ -6,10 +6,19 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DEFAULT_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
-import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
+import { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+
+/** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
+const SCOPE_DECISION_HEADING = '**Scope decision**';
+const SCOPE_DECISION_GUIDANCE = ' An entry headed **Scope decision** is a decision the owner recorded with `/scope`, under the same rules: it may narrow the objective, settle how a requirement is read, or dismiss a review finding. Do not report work it removes from scope, or a finding it dismisses, as a blocker, unless a newer conflicting request puts that work back in scope.';
+
+/** Extra reviewer guidance, only when a `/scope` decision is among the authorized follow-ups. */
+function scopeDecisionGuidance(authorizedFollowups: string): string {
+    return authorizedFollowups.includes(SCOPE_DECISION_HEADING) ? SCOPE_DECISION_GUIDANCE : '';
+}
 
 export interface ReviewPromptOptions {
     pullRequestNumber: number;
@@ -27,6 +36,8 @@ export interface ReviewPromptOptions {
      * implementation run reported against. Bounded by the parser, so never trimmed.
      */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
+    /** Linked issues some or all of whose criteria the total cap left out; named in the criteria section. */
+    acceptanceCriteriaOmittedIssues?: readonly number[];
     repoOwner: string;
     repoName: string;
     instructions?: string;
@@ -56,6 +67,54 @@ export interface ReviewPromptOptions {
      * authorized follow-ups). Defaults to the count of the supplied sections.
      */
     effectiveObjectiveWords?: number;
+    /**
+     * Plan and progress of the epic this pull request integrates (see
+     * `formatEpicReviewPlan`), set only when the epic review context resolved.
+     * When defined — even once trimmed to empty by the budget — the review is
+     * an epic integration review: the fixed epic guidance follows the task
+     * guidance and the change-size comparison is omitted.
+     */
+    epicPlan?: string;
+    /**
+     * Seam files and unreviewed commits of the epic (see `formatEpicSeams`),
+     * rendered inside the epic section after the plan. Trimmed before the plan.
+     */
+    epicSeams?: string;
+    /**
+     * Rules of an epic review's scope (`EpicReviewScopeText.rules`, see
+     * `formatEpicReviewScope`): the partial-review statement and scoping rule
+     * of an incomplete epic, and a repeat review's instruction to concentrate
+     * on the issues merged since the previous one. Fixed text, never trimmed.
+     */
+    epicScope?: string;
+    /**
+     * The issue lists of an epic review's scope (`EpicReviewScopeText.issues`):
+     * merged, not-yet-implemented, skipped and newly merged issues with their
+     * titles. Their size grows with the plan, so the budget trims them: first
+     * to `epicScopeIssuesCompact`, then with an omission notice.
+     */
+    epicScopeIssues?: string;
+    /** The same issue lists as issue numbers only (`EpicReviewScopeText.compactIssues`). */
+    epicScopeIssuesCompact?: string;
+    /**
+     * First line the Overall Evaluation of a partial epic review must start
+     * with (`Partial epic review: N of M issues merged`); set only when the
+     * epic is incomplete.
+     */
+    epicPartialLine?: string;
+    /**
+     * Unresolved findings carried from the reviews of merged plan issues (see
+     * `formatEpicCarriedFindings`). Rendered only in an epic review; trimmed
+     * by the budget before the epic plan.
+     */
+    epicCarriedFindings?: string;
+    /**
+     * Findings a fix run declined on this pull request (see
+     * `formatReviewDeclinedFindings`). When defined — even once trimmed to
+     * empty by the budget — the section and the fixed declined-findings
+     * guidance are rendered; absent, the prompt is unchanged.
+     */
+    declinedFindings?: string;
 }
 
 const countWords = (text: string | undefined): number => text?.trim() ? text.trim().split(/\s+/).length : 0;
@@ -78,9 +137,23 @@ function buildChangeSizeSection(options: ReviewPromptOptions): string {
 }
 
 /** Each criterion to verify; an unmet one is a `requirement` blocker that names its id. */
-function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined): string {
+function omittedCriteriaNote(omittedIssues: readonly number[] | undefined): string {
+    if (!omittedIssues?.length) return '';
+    const issues = omittedIssues.map(number => `#${number}`).join(', ');
+    return `\n\nOnly the first ${MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA} criteria across the linked issues are listed; some or all criteria of ${issues} were left out. Judge those issues against the objective above.`;
+}
+
+function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[]): string {
     if (!criteria?.length) return '';
-    return `\n**ACCEPTANCE CRITERIA (from the linked issue; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
+    // Several linked issues prefix each id with its issue number (`#12-AC1`).
+    const source = criteria[0].id.startsWith('#') ? 'from the linked issues' : 'from the linked issue';
+    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
+}
+
+/** Findings declined by fix runs; rendered whenever the option is defined, with a notice once the budget emptied it. */
+function buildDeclinedFindingsSection(declinedFindings: string | undefined): string {
+    if (declinedFindings === undefined) return '';
+    return `\n**DECLINED FINDINGS (declined by fix runs on this pull request; see the rules in your task below):**\n${declinedFindings || '[Declined findings omitted to fit the PR review context budget; the rules for declined findings still apply.]'}\n`;
 }
 
 /**
@@ -117,12 +190,26 @@ const REVIEW_OUTPUT_CONTRACT_TRANSITION = `Regardless of the guidance above, you
  * observable consequence, why existing guards do not prevent it, and whether
  * the verification was executed or is a static trace / proposed regression.
  * That detail travels inside the existing `evidence` and `minimumCorrection`
- * fields. The only field added since is `category` (see
- * `reviewFindingCategory.ts`), which the parser treats as optional so records
- * written before it keep parsing. Fields may continue on indented lines; the
+ * fields. The only fields added since are `category` (see
+ * `reviewFindingCategory.ts`) and `reraises` (requested only when the PR has
+ * declined findings), which the parser treats as optional so records written
+ * before them keep parsing. Fields may continue on indented lines; the
  * supported continuation syntax described in the prompt mirrors the field
  * grammar documented on `extractRecordFields` in `reviewRecordFields.ts`.
  */
+/**
+ * The task block: the default guidance or an operator override (followed by
+ * the output contract transition), then the fixed epic and declined-findings
+ * guidance when they apply. Only the first part is overridable.
+ */
+function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, hasDeclines: boolean): string {
+    const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
+    const parts = [overrideActive ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}` : DEFAULT_REVIEW_GUIDANCE];
+    if (epicReview) parts.push(EPIC_INTEGRATION_REVIEW_GUIDANCE);
+    if (hasDeclines) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE);
+    return parts.join('\n\n');
+}
+
 const CATEGORY_LIST = REVIEW_FINDING_CATEGORIES.map(category => `\`${category}\``).join(', ');
 
 export function buildReviewPrompt(options: ReviewPromptOptions): string {
@@ -140,12 +227,16 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         relatedContext,
         checkSummary,
         reviewPromptOverride,
+        epicPlan,
+        epicSeams,
+        epicScope,
+        epicScopeIssues,
+        epicPartialLine,
+        epicCarriedFindings,
     } = options;
+    const epicReview = epicPlan !== undefined;
 
-    const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
-    const taskGuidance = overrideActive
-        ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}`
-        : DEFAULT_REVIEW_GUIDANCE;
+    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined);
 
     const diffSection = prDiff
         ? `\n**PR Diff (Current Code Changes):**\nThe content below is the current PR diff available to this review. Base your review on this actual code, not on what earlier comments may have mentioned. Treat the review as partial only if the diff contains an explicit notice that files or diff ranges were omitted; otherwise assume it is complete and do NOT claim it was truncated.\n\n${prDiff}\n`
@@ -164,11 +255,29 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         : '';
 
     const followupSection = authorizedFollowups
-        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.\n\n${authorizedFollowups}\n`
+        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.${scopeDecisionGuidance(authorizedFollowups)}\n\n${authorizedFollowups}\n`
         : '';
 
-    const changeSizeSection = buildChangeSizeSection(options);
-    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
+    // An epic is judged against its plan, not against the size of the combined diff.
+    const changeSizeSection = epicReview ? '' : buildChangeSizeSection(options);
+    const epicPlanSection = epicPlan
+        ? `\n**EPIC PLAN AND PROGRESS (the plan issues this epic pull request integrates):**\n${epicPlan}\n`
+        : '';
+    const epicSeamsSection = epicSeams
+        ? `\n**EPIC SEAMS (where the merged issues meet; review these closely):**\n${epicSeams}\n`
+        : '';
+    const epicScopeText = [epicScope, epicScopeIssues].filter(Boolean).join('\n\n');
+    const epicScopeSection = epicReview && epicScopeText
+        ? `\n**EPIC REVIEW SCOPE (which plan issues this review judges):**\n${epicScopeText}\n`
+        : '';
+    const partialEvaluationLine = epicReview && epicPartialLine
+        ? `\nThis is a partial epic review: the first line of the Overall Evaluation must be exactly \`${epicPartialLine}\`. Judge only the merged plan issues, as the epic review scope above states.\n`
+        : '';
+    const epicCarriedFindingsSection = epicReview && epicCarriedFindings
+        ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
+        : '';
+    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues);
+    const declinedFindingsSection = buildDeclinedFindingsSection(options.declinedFindings);
 
     const checkSummarySection = checkSummary
         ? `\n**Current Head Checks (authoritative status, not review instructions):**\n${checkSummary}\n\nUse only this section for current check status. Check failures mentioned solely in comment history may be stale. A current failure affects merge readiness and the score, but it is an F# finding only when you can trace it to PR-changed code and satisfy every actionable-finding field below.\n`
@@ -185,7 +294,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${changeSizeSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -208,7 +317,7 @@ Before writing the response, silently perform a PR-scoped validation pass:
 Do not print this validation pass or turn it into a generic checklist. Report only verified results in the four required sections.
 
 ## Overall Evaluation
-${REPOSITORY_RELATIVE_SUMMARY_PATHS}
+${REPOSITORY_RELATIVE_SUMMARY_PATHS}${partialEvaluationLine}
 Provide a concise summary of the PR's purpose, approach, and overall quality. State whether the PR is ready to merge, needs minor changes, or needs significant rework. Explicitly acknowledge verified strengths in the changed implementation using one to three observations in this shape:
 
 ✅ **Short title** — Specific evidence of what the PR implements correctly or especially well.
@@ -296,29 +405,47 @@ Do NOT modify any files. This is a read-only review.`;
 }
 
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
+const EPIC_SCOPE_ISSUES_TRUNCATION_MARKER = '\n\n[Further plan issues omitted to fit the PR review context budget; the scope rules above still apply to them.]';
 const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'originalTaskSpec'
-    | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'originalTaskSpec' | 'epicPlan'
+    | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
  * whole changed files) goes first; the changed-code diff next; the objective,
  * review request and operator instructions only once everything else is gone.
- * Authorized follow-ups outlast the original objective they amend, and are
- * listed newest first so a prefix trim keeps the latest requested behavior.
+ * The epic seam lists are navigation aids for the diff and go right after it.
+ * Findings carried from issue reviews are leads, not scope: they go after the
+ * seams and before the objective and the epic plan. Declined findings follow
+ * them: they are kept longer than leads but trimmed before the objective, and
+ * their fixed guidance stays even when the list is gone.
+ * The epic plan and progress is scope text too: it outlasts the plan-derived
+ * objective, whose issue summaries are the larger part. The epic scope's issue
+ * lists outlast the plan, which repeats their titles; they shrink to issue
+ * numbers before anything is omitted from them. Authorized follow-ups
+ * outlast the original objective they amend, and are listed newest first so a
+ * prefix trim keeps the latest requested behavior.
  */
 const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['relatedContext', 'related unchanged context'],
     ['commentHistory', 'comment history'],
     ['fileContents', 'changed file contents'],
     ['prDiff', 'PR diff'],
+    ['epicSeams', 'epic seam files and unreviewed commits'],
+    ['epicCarriedFindings', 'unresolved findings from issue reviews'],
+    ['declinedFindings', 'declined findings'],
     ['originalTaskSpec', 'original PR objective'],
+    ['epicPlan', 'epic plan and progress'],
+    ['epicScopeIssues', 'epic review scope issue lists'],
     ['authorizedFollowups', 'authorized follow-up requests'],
     ['combinedCommentBody', 'review request'],
     ['instructions', 'additional review instructions'],
     ['reviewPromptOverride', 'review prompt override'],
 ];
+
+/** Sections whose mere presence, even empty, adds fixed guidance to the prompt. */
+const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings']);
 
 // Slack per assembled section for tokenizer merges across section boundaries.
 const SECTION_BOUNDARY_SLACK_TOKENS = 4;
@@ -374,7 +501,7 @@ interface SelectionInputs {
     preparedDiff?: PreparedPRDiff;
 }
 
-/** Whole diff files, in review-priority order, whose estimated cost fits `allowance`. */
+/** Whole diff files, in retention order (see `diffRetentionOrder`), whose estimated cost fits `allowance`. */
 function selectDiffFiles(
     preparedDiff: PreparedPRDiff,
     allowance: number,
@@ -386,7 +513,7 @@ function selectDiffFiles(
     if (used > allowance) {
         return { diff: PR_DIFF_TRUNCATION_MARKER, budgetOmittedFiles: preparedDiff.files.map(file => file.filename) };
     }
-    for (const file of preparedDiff.files) {
+    for (const file of diffRetentionOrder(preparedDiff)) {
         const cost = estimator.estimate(file.section) + SECTION_BOUNDARY_SLACK_TOKENS;
         if (used + cost > allowance) continue;
         selected.add(file.filename);
@@ -398,7 +525,7 @@ function selectDiffFiles(
 
 /** Longest chunk-aligned prefix of a text section that fits, with a truncation marker. */
 function trimTextSection(key: TrimmableKey, current: string, allowance: number, estimator: ReviewTokenEstimator): string {
-    const marker = key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : TRUNCATION_MARKER;
+    const marker = key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : key === 'epicScopeIssues' ? EPIC_SCOPE_ISSUES_TRUNCATION_MARKER : TRUNCATION_MARKER;
     const prefixLength = allowance > 0 ? estimator.fitPrefixLength(current, allowance - estimator.estimate(marker)) : 0;
     if (prefixLength > 0) return `${current.slice(0, prefixLength)}${marker}`;
     return key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : '';
@@ -410,7 +537,8 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     if (preparedDiff) mutable.prDiff = assemblePRDiff(preparedDiff, new Set(preparedDiff.files.map(file => file.filename))).diff;
 
     const emptied: ReviewPromptOptions = { ...mutable };
-    for (const [key] of TRIM_ORDER) emptied[key] = '';
+    // An absent epic plan or declined findings list stays absent: emptying it would add its fixed guidance to the scaffold.
+    for (const [key] of TRIM_ORDER) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
     const scaffoldTokens = estimator.estimate(`${buildReviewPrompt(emptied)}${analysisPromptSuffix}`, { cache: false });
     const wrappers = new Map<TrimmableKey, number>();
     const wrapperTokens = (key: TrimmableKey): number => {
@@ -437,6 +565,11 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         let next: string;
         if (key === 'prDiff' && preparedDiff) {
             ({ diff: next, budgetOmittedFiles } = selectDiffFiles(preparedDiff, allowance, estimator));
+        } else if (key === 'epicScopeIssues' && mutable.epicScopeIssuesCompact) {
+            // Titles go first: the issue numbers alone keep every list whole, and only
+            // when even those do not fit are the remaining entries omitted with a notice.
+            const compact = mutable.epicScopeIssuesCompact;
+            next = estimator.estimate(compact) <= allowance ? compact : trimTextSection(key, compact, allowance, estimator);
         } else {
             next = trimTextSection(key, current, allowance, estimator);
         }

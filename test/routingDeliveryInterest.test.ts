@@ -43,14 +43,13 @@ test('the declaration covers exactly the supported events with the handler-deriv
     const interest = interestFor(['Acme/Widgets ', 'acme/widgets', 'zeta/app', 'beta/lib', ' ']);
     assert.equal(interest.version, 1);
     assert.deepEqual(interest.repositories, ['acme/widgets', 'beta/lib', 'zeta/app']);
-    assert.deepEqual(Object.keys(interest.events).sort(), [...SUPPORTED_WEBHOOK_EVENTS].sort());
+    assert.deepEqual(Object.keys(interest.events).sort(), SUPPORTED_WEBHOOK_EVENTS.filter(event => event !== 'check_run').sort());
     assert.deepEqual(interest.events, {
         issues: {},
         issue_comment: {},
         pull_request_review_comment: {},
         pull_request: {},
-        check_run: { actions: ['completed'] },
-        check_suite: { actions: ['completed'], conclusions: ['success', 'neutral', 'skipped'] },
+        check_suite: { actions: ['completed'], conclusions: ['success', 'neutral', 'skipped', 'failure', 'timed_out', 'action_required', 'cancelled', 'startup_failure'] },
         push: { refPrefixes: ['refs/heads/'], excludeDeleted: true },
         status: { states: ['success', 'failure', 'error'] },
     });

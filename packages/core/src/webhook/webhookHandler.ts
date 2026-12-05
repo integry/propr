@@ -6,7 +6,7 @@ import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
 import { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevaluatePRAutoMerge } from './checkRunHandler.js';
-import { clearUltrafixLoopState, getUltrafixStateRedis } from './checkRunHelpers.js';
+import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './checkRunHelpers.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
@@ -212,8 +212,9 @@ async function clearStateForCurrentUltrafixLabelRemoval(
                 throw error;
             }
         },
-        () => clearUltrafixLoopState(owner, repo, prNumber),
+        () => clearUltrafixLoopStateForLabelRemoval(owner, repo, prNumber),
     );
+    if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
     if (result === 'label_present') {
         log.info(
             { owner, repo, prNumber },

@@ -22,6 +22,7 @@ import {
     type UltrafixLoopState,
     type StartLoopOptions,
 } from '../src/jobs/ultrafixOrchestrationService.js';
+import { retainOriginalReviewScope } from '../src/jobs/ultrafixReviewScope.js';
 import {
     clearUltrafixStateForLabelRemoval,
     withUltrafixLabelTransition,
@@ -287,6 +288,56 @@ describe('immutable scope and finding lifecycle', () => {
         }), 'Legacy objective');
         const state = await loadState(redis as any, 'o', 'r', 4);
         assert.strictEqual(state?.originalScopeCaptured, true);
+    });
+
+    test('a resolved epic objective replaces a captured fallback, and each resolved cycle refreshes it with its progress', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 5 }));
+        const params = { owner: 'o', repo: 'r', pr: 5 };
+
+        // The plan could not be read: the PR-body fallback is captured.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'PR body fallback' }), { scope: 'PR body fallback' });
+        // The plan resolves on a later cycle: its objective replaces the fallback.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective', epicPlan: 'Plan v1' }),
+            { scope: 'Epic objective', epicPlan: 'Plan v1' });
+        // An issue merged since: the objective of the same plan read replaces the earlier one with its progress.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'Epic objective, later progress', epicPlan: 'Plan v2' }),
+            { scope: 'Epic objective, later progress', epicPlan: 'Plan v2' });
+        // A later cycle whose plan cannot be read reuses the last resolved objective and plan together.
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { ...params, scope: 'PR body fallback' }),
+            { scope: 'Epic objective, later progress', epicPlan: 'Plan v2' });
+        assert.strictEqual(await retainOriginalScope(redis as any, { ...params, scope: 'PR body fallback' }), 'Epic objective, later progress');
+
+        const state = await loadState(redis as any, 'o', 'r', 5);
+        assert.strictEqual(state?.originalScope, 'Epic objective, later progress');
+        assert.strictEqual(state?.originalScopeIsEpic, true);
+        assert.strictEqual(state?.originalScopeEpicPlan, 'Plan v2');
+    });
+
+    test('a retained epic objective captured without a stored plan is still an epic scope', async () => {
+        const redis = createMockRedis();
+        const state = createDefaultState({ owner: 'o', repo: 'r', pr: 8 });
+        Object.assign(state, { originalScope: 'Epic objective', originalScopeCaptured: true, originalScopeIsEpic: true });
+        await saveState(redis as any, state);
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, { owner: 'o', repo: 'r', pr: 8, scope: 'PR body fallback' }),
+            { scope: 'Epic objective', epicPlan: '' });
+    });
+
+    test('a resolved epic objective replaces populated legacy scope and a captured empty scope', async () => {
+        const redis = createMockRedis();
+        const legacyState = createDefaultState({ owner: 'o', repo: 'r', pr: 6 });
+        legacyState.originalScope = 'Legacy objective';
+        delete legacyState.originalScopeCaptured;
+        await saveState(redis as any, legacyState);
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 6, scope: 'Epic objective', epicPlan: 'Plan',
+        }), { scope: 'Epic objective', epicPlan: 'Plan' });
+
+        await saveState(redis as any, createDefaultState({ owner: 'o', repo: 'r', pr: 7 }));
+        assert.strictEqual(await retainOriginalScope(redis as any, { owner: 'o', repo: 'r', pr: 7, scope: '' }), '');
+        assert.deepStrictEqual(await retainOriginalReviewScope(redis as any, {
+            owner: 'o', repo: 'r', pr: 7, scope: 'Epic objective', epicPlan: 'Plan',
+        }), { scope: 'Epic objective', epicPlan: 'Plan' });
     });
 
     test('tracks selected blockers through fix and resolves them on the next review', async () => {
@@ -658,6 +709,26 @@ describe('shared label transition ownership', () => {
         assert.strictEqual(cleared, false);
     });
 
+    test('label removal reports a preserved failed result', async () => {
+        const result = await clearUltrafixStateForLabelRemoval(
+            createTransitionRedis() as any,
+            { owner: 'acme', repo: 'web', pr: 42 },
+            async () => false,
+            async () => 'kept_failed' as const,
+        );
+
+        assert.strictEqual(result, 'kept_failed');
+    });
+
+    test('label removal propagates a failed state read instead of reporting it cleared', async () => {
+        await assert.rejects(clearUltrafixStateForLabelRemoval(
+            createTransitionRedis() as any,
+            { owner: 'acme', repo: 'web', pr: 42 },
+            async () => false,
+            async () => { throw new Error('Failed to load Ultrafix loop state; preserving it after label removal'); },
+        ), /preserving it after label removal/);
+    });
+
     test('confirmed current label removal clears state, while failed verification preserves it', async () => {
         const redis = createTransitionRedis();
         let clearCount = 0;
@@ -677,5 +748,49 @@ describe('shared label transition ownership', () => {
         assert.strictEqual(clearedResult, 'cleared');
         assert.strictEqual(unverifiedResult, 'unverified');
         assert.strictEqual(clearCount, 1);
+    });
+});
+
+describe('declined findings in the finding lifecycle', () => {
+    const identity = { owner: 'o', repo: 'r', pr: 77 };
+
+    test('state written before declines were tracked keeps working', async () => {
+        const redis = createMockRedis();
+        const legacy = { ...createDefaultState(identity), lastAction: 'review' as const, findingLifecycle: {
+            '5:F1': { id: 'F1', sourceCommentId: 5, title: 'Old', status: 'selected' as const, firstSeenCycle: 0, lastSeenCycle: 0 },
+        } };
+        await saveState(redis as never, legacy);
+        const afterFix = await recordAction(redis as never, { ...identity, action: 'fix' });
+        assert.equal(afterFix!.findingLifecycle!['5:F1'].status, 'addressed');
+        const afterReview = await recordReviewFindings(redis as never, { ...identity, findings: [{ id: 'F1', sourceCommentId: 6, title: 'New', reraises: 'F9' }] });
+        // A raise of a decline this loop never saw starts its own chain.
+        assert.equal(afterReview!.findingLifecycle!['5:F1'].status, 'resolved');
+        assert.equal(afterReview!.findingLifecycle!['6:F1'].reraisesKey, '0:F9');
+        assert.equal(afterReview!.findingLifecycle!['6:F1'].reraiseCount, 1);
+    });
+
+    test('recording the same review twice counts a raise once', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as never, { ...createDefaultState(identity), findingLifecycle: {
+            '5:F2': { id: 'F2', sourceCommentId: 5, title: 'Declined', status: 'declined' as const, firstSeenCycle: 0, lastSeenCycle: 0 },
+        } });
+        const findings = [{ id: 'F1', sourceCommentId: 6, title: 'Again', reraises: 'f2' }];
+        await recordReviewFindings(redis as never, { ...identity, findings });
+        const state = await recordReviewFindings(redis as never, { ...identity, findings });
+        assert.equal(state!.findingLifecycle!['6:F1'].reraiseCount, 1);
+        assert.equal(state!.findingLifecycle!['5:F2'].reraiseCount, 1);
+        assert.equal(state!.findingLifecycle!['5:F2'].status, 'declined');
+    });
+
+    test('determineNextAction stops on disputed findings before the style and cycle rules', () => {
+        const state = { ...createDefaultState(identity), lastAction: 'review' as const, fixCount: 9 };
+        const disputed = [{ id: 'F4', declinedId: 'F2', title: 'Cap', reviewerPosition: 'Cap it' }];
+        const decision = determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['style'], disputedFindings: disputed });
+        assert.equal(decision.action, null);
+        assert.deepEqual(decision.disputedFindings, disputed);
+        assert.match(decision.reason, /^Findings stayed disputed after a decline: F4/);
+        // Without disputes the existing rules apply unchanged.
+        assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['style'] }).styleFindingsOnly, true);
+        assert.equal(determineNextAction({ ...state, fixCount: 0 }, 6, 'valid_with_blockers', {}).action, 'fix');
     });
 });

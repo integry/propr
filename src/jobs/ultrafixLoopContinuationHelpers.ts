@@ -18,6 +18,7 @@ import {
     hasFollowUpJobsForPR,
     hasPendingBatchedComments,
     isUltrafixAutomaticWorkCurrent,
+    loadState,
     type UltrafixCiObservation,
     type UltrafixLoopState,
     type UltrafixReadinessResult,
@@ -33,8 +34,10 @@ import type {
     GetCheckRunsStatusFn,
 } from './ultrafixLoopContinuation.js';
 import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
-import { buildUltrafixStopNoticeHeader } from './ultrafixStopNotice.js';
+import { buildUltrafixStopNoticeHeader, stopNoticeExplanation } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
+import { ULTRAFIX_EPIC_INCOMPLETE_REASON } from './ultrafixJournal.js';
+import { loadSecretRedaction, mustImplementFindings, type UltrafixDisputedFinding } from './ultrafixFindingDisputes.js';
 
 export {
     getUltrafixLabelState,
@@ -45,6 +48,12 @@ export {
     updatePrComment,
     type UltrafixLabelState,
 } from './ultrafixLoopGithub.js';
+
+/** The merged and total counts of the partial epic review the loop state retained; null for any other scope. */
+export function retainedPartialEpic(state: Pick<UltrafixLoopState, 'originalScopeIsEpic' | 'originalScopeEpicReview'>): { mergedCount: number; totalCount: number } | null {
+    const progress = state.originalScopeIsEpic === true ? state.originalScopeEpicReview?.epicProgress : undefined;
+    return progress?.partial ? { mergedCount: progress.mergedCount, totalCount: progress.totalCount } : null;
+}
 
 /** Finish a loop without allowing an older automatic job to clean up newer work. */
 export async function finishUltrafixLoop(input: {
@@ -58,26 +67,39 @@ export async function finishUltrafixLoop(input: {
     blocked?: boolean;
     /** The review left only stylistic blockers, so no fix was scheduled. */
     styleFindingsOnly?: boolean;
+    /** Findings raised a third time after a decline: the loop ends with `findings_disputed`. */
+    disputedFindings?: readonly UltrafixDisputedFinding[];
     /** Plain-words reason for the stop notice when none of the cases above applies. */
     stopExplanation?: string;
 }): Promise<ContinuationResult> {
-    const { params, state, latestScore, reviewStatus, isPartial, decisionReason, blocked, styleFindingsOnly, stopExplanation } = input;
+    const { params, state, latestScore, reviewStatus, isPartial, decisionReason, blocked, styleFindingsOnly } = input;
+    const disputed = input.disputedFindings?.length ? input.disputedFindings : null;
     const { owner, repo, pullRequestNumber, completedAction, redisClient, correlatedLogger } = params;
     const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
     const identity = { owner, repo, pr: pullRequestNumber };
 
-    const goalReached = completedAction === 'review'
+    const goalMet = completedAction === 'review'
         && hasReviewReachedGoal(reviewStatus, latestScore, state.goal, isPartial);
+    // A partial epic review judged only the merged plan issues: meeting the goal
+    // ends the run, but it is not the epic's final review, so it is no success.
+    // The loop state keeps the progress of the last epic review, so a caller that
+    // finishes from a recorded score (recovery, re-arm) is held to it too.
+    const epicIncomplete = goalMet ? params.epicIncomplete ?? retainedPartialEpic(state) : null;
+    const goalReached = goalMet && !epicIncomplete;
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
-    const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : blocked ? 'stopped' : styleFindingsOnly ? 'style_findings_only'
-        : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
+    const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
+        : disputed ? 'findings_disputed'
+        : styleFindingsOnly ? 'style_findings_only' : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
+    const completionReason = epicIncomplete
+        ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
+        : decisionReason;
     const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
         if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         const completedState = await completeLoop(redisClient, {
             ...identity,
             completionStatus: goalReached ? 'succeeded' : 'failed',
-            completionReason: decisionReason,
+            completionReason,
             finalScore: latestScore,
             workEpoch,
             outcome,
@@ -88,20 +110,8 @@ export async function finishUltrafixLoop(input: {
         finalScore = completedState.finalScore;
         finalCycle = completedState.finalCycle ?? finalCycle;
         if (!goalReached) {
-            const cleanReviewMissedGoal = completedAction === 'review' && reviewStatus === 'valid_clean';
-            const cleanPartialReview = cleanReviewMissedGoal && isPartial;
-            const manualReason = blocked
-                ? 'The fix step stopped on a blocker it could not resolve, so the loop was stopped instead of counting it as a completed fix. Resolve the blocker described in the fix comment, then restart Ultrafix.'
-                : styleFindingsOnly
-                ? 'Only stylistic findings remain, so no further fix was scheduled. Review them manually, or run `/fix` for the ones worth applying.'
-                : state.escalation?.exhausted
-                ? 'All available escalation models and reasoning levels stalled. Manual review and merge are now required.'
-                : cleanPartialReview
-                ? 'The latest review had partial diff coverage, so it cannot establish merge readiness. Manual review and merge are now required.'
-                : cleanReviewMissedGoal
-                ? 'The review has no actionable blockers, so no fix was scheduled. Manual review and merge are now required.'
-                : stopExplanation
-                ?? 'Max cycles were exhausted, so manual review and merge are now required.';
+            const redact = disputed ? await loadSecretRedaction() : (text: string) => text;
+            const manualReason = stopNoticeExplanation({ ...input, completedAction, epicIncomplete, disputed, redact });
             await postPrComment({
                 owner,
                 repo,
@@ -130,12 +140,12 @@ export async function finishUltrafixLoop(input: {
     if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
 
     correlatedLogger.info(
-        { pullRequestNumber, reason: decisionReason, cycleCount: state.cycleCount, finalCycle, goalReached },
+        { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },
         'Ultrafix loop: loop finished',
     );
     return {
         continued: false,
-        reason: decisionReason,
+        reason: completionReason,
         score: finalScore,
         cycleCount: state.cycleCount,
         outcome,
@@ -182,6 +192,21 @@ function ultrafixAdmissionParent(params: UltrafixContinuationParams): string | u
 }
 
 /**
+ * Job data of a fix step: the loop's open findings raised again after a decline.
+ * A failed state read is thrown, never treated as "none": a fix queued without
+ * these findings could decline them again, so no job is queued and the step fails.
+ */
+async function mustImplementJobData(
+    params: UltrafixContinuationParams,
+    nextAction: UltrafixAction,
+): Promise<{ ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
+    if (nextAction !== 'fix') return {};
+    const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
+    const required = mustImplementFindings(state?.findingLifecycle);
+    return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
+}
+
+/**
  * Enqueue the next Ultrafix step. `stepNumber` is the ordinal of the step
  * being enqueued for its action (completed count + 1).
  *
@@ -204,6 +229,9 @@ export async function enqueueNextStep(
     const requestedModels = nextAction === 'review' && ultrafixMeta?.reviewModel
         ? [ultrafixMeta.reviewModel]
         : undefined;
+
+    // Findings raised again after a decline: this fix may not decline them a second time.
+    const mustImplement = await mustImplementJobData(params, nextAction);
 
     const issueQueue = await getIssueQueue();
     // BullMQ silently ignores an add whose ID is retained in any state. A
@@ -244,6 +272,7 @@ export async function enqueueNextStep(
                 ultrafixMeta,
             }],
             ...(requestedModels && { requestedModels }),
+            ...mustImplement,
         }, {
             jobId,
             delay: delayMs,

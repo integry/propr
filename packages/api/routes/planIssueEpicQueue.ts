@@ -57,6 +57,18 @@ function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[]
   return { order: graph.order, dependsOn };
 }
 
+/**
+ * A plan whose epic execution is running keeps running as that epic: an individual-task request
+ * (useEpic false) would start an issue outside the epic branch, contradicting the running execution.
+ */
+export async function assertConsistentWithRunningEpic(draftId: string, useEpic: boolean): Promise<void> {
+  if (useEpic) return;
+  const running = await core.getEpicExecutionQueue(draftId);
+  if (running?.status === 'active' && running.useEpic) {
+    throw new EpicQueueRequestError('This plan is running as an epic. Add the remaining issues to the epic with Queue remaining, or wait for the epic to finish before starting individual tasks.');
+  }
+}
+
 /** UI/API epic requests claim the remaining published issues before dispatching the head. */
 export async function enqueueEpicImplementation(params: {
   draftId: string;

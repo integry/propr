@@ -27,6 +27,7 @@ To **take over an existing PR** for ongoing work (so that natural follow-up comm
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
 | `/ultrafix` | You want an automated review-fix loop | Yes | [`/ultrafix`](#ultrafix) |
+| `/scope <decision>` | You want reviews and fixes to respect a scope decision | No — it starts no run | [`/scope`](#scope) |
 
 Enabled [plugins](./plugins.md) can add their own commands, which work on pull requests, issues or both. See [Plugin Commands](#plugin-commands).
 
@@ -89,11 +90,44 @@ Focus on security and error handling.
 
 Reviews are read-only — the agent is instructed to leave files untouched.
 
-A review judges the PR against its *effective objective*: the original objective (the linked issue, or the PR description) as amended by follow-up requests ProPR accepted and completed on the PR — GitHub follow-up comments, `/fix` instructions (after the selectors on the command line, or on the lines below), prose written below a `/use` or `/switch` command, and follow-ups sent from the Web UI or Desktop. A request counts only while its comment still reads exactly as it did when ProPR accepted it: editing a comment after it was completed removes it from the effective objective, and requests completed before ProPR recorded that binding are not included. A completed request that explicitly changes an original requirement supersedes it, so the review does not ask to undo it; every original requirement the request leaves untouched is still enforced. Earlier reviews and their suggestions, bot summaries, `/fix` selections and comments ProPR did not act on are shown as context only and never become requirements.
+A review judges the PR against its *effective objective*: the original objective (the linked issue, or the PR description) as amended by follow-up requests ProPR accepted and completed on the PR — GitHub follow-up comments, `/fix` instructions (after the selectors on the command line, or on the lines below), prose written below a `/use` or `/switch` command, follow-ups sent from the Web UI or Desktop, and decisions recorded with [`/scope`](#scope). A request counts only while its comment still reads exactly as it did when ProPR accepted it: editing a comment after it was completed removes it from the effective objective, and requests completed before ProPR recorded that binding are not included. A completed request that explicitly changes an original requirement supersedes it, so the review does not ask to undo it; every original requirement the request leaves untouched is still enforced. Earlier reviews and their suggestions, bot summaries, `/fix` selections and comments ProPR did not act on are shown as context only and never become requirements.
 
-When the linked issue has an **Acceptance criteria** list, the review prompt lists each criterion with the id the implementation run reported against (`AC1`, `AC2`, ...; see [Acceptance criteria](./pr-templates.md#acceptance-criteria)). The reviewer verifies every criterion against the diff, and each unmet criterion is a merge blocker with category `requirement` whose title names its id.
+The original objective includes every issue the PR links (its closing references, or the `Closes #n` lines of its description when those cannot be read), in link order: each issue's title, author and body, followed by its clarifying comments. In a review, each issue body is included in full up to 12,000 characters and each comment up to 1,000; anything longer is cut with a truncation notice. `/fix` and follow-up runs keep the 1,000-character cap for issue bodies too.
+
+When a linked issue has an **Acceptance criteria** list, the review prompt lists each criterion, read from the issue's full body rather than the capped copy in the objective (see [Acceptance criteria](./pr-templates.md#acceptance-criteria)):
+
+- **One linked issue.** Criteria keep the ids the implementation run reported against: `AC1`, `AC2`, ...
+- **Several linked issues.** Every issue's criteria are listed, in link order, with each id prefixed by its issue number (`#4003-AC1`, `#4003-AC2`, `#4004-AC1`, ...). Each issue contributes at most 20 criteria and at most 60 are listed in total; when the total cap leaves criteria out, the prompt names the issues whose criteria are missing, so they are judged against the objective instead.
+
+The reviewer verifies every listed criterion against the diff, and each unmet criterion is a merge blocker with category `requirement` whose title names its id, prefix included.
 
 **Settings → AI models & reasoning → Review prompt** (`pr_review_prompt`) replaces the built-in review guidance. The field is prefilled with the built-in default; clear it to restore that default. Whatever the guidance says, the required output sections (Overall Evaluation, Findings, Score) are always appended.
+
+#### Epic pull requests
+
+When the pull request is an [epic PR](./planning.md#reviewing-an-epic-pull-request) and ProPR can find its plan, the review treats it as an integration of issues that were already reviewed, rather than one large change. This applies to `/review` and to every review cycle of [`/ultrafix`](#ultrafix) on the epic PR. The prompt then has five differences:
+
+- **Plan and progress.** A section lists the plan name and every plan issue with its number, title, state (merged, in progress, pending or skipped), pull request, the issues it depends on, and its last review result (for example `7/10, goal 8, 2 blockers`). An issue closed without merge is skipped when no epic queue runs it or the queue settled it (as the `terminal` advance policy does); while the queue still holds it (blocked under the `merged` advance policy) it stays in progress until you skip or retry it in the queue.
+- **Objective.** The effective objective is the plan: its name plus each **merged** issue's title and a summary of its body (the first 600 characters). It replaces the epic PR description and linked issues, and the linked issue's acceptance criteria are left out, since they may belong to an issue that is not merged yet. The change-size comparison of the diff against the objective's word count is left out.
+- **Integration guidance.** Fixed guidance follows the review guidance and takes precedence over it on scope. Each merged issue's pull request was already reviewed against the epic branch, so the reviewer looks at the seams: interfaces one issue built and another consumes, duplicated helpers and inconsistent naming or API shape across issues, earlier work a later issue broke, bypassed or left dead, whether each merged issue's stated outcome still holds, and whole-epic concerns such as migration ordering, documentation, changelog and checks that fail only on the combined diff. A verified defect inside a single issue's change is still a blocker. The Overall Evaluation names the issues involved in each integration problem.
+- **Seams and unreviewed commits.** After the plan, the prompt lists the **seam files**, changed by the pull requests of two or more merged issues, with the issues that touched each (for example `packages/api/x.ts — #3543, #3548`), and the **unreviewed commits**: commits on the epic branch that belong to no merged issue pull request, such as direct commits and conflict resolutions, with their SHA, subject and files. A merge commit, such as a base-branch update, is listed with only the epic diff's files it resolved: files whose merged contents differ from every parent, so neither side's reviewed change accounts for them. The merged branch's own changes are not attributed to it. When those files can't be read (for example, a comparison longer than GitHub lists), the merge is listed and says so. The lists stop at 100 seam files and 30 commits and say how many more there are. When the diff does not fit the review budget, seam files and files of unreviewed commits (including resolved merge files and those past the list limits) are kept ahead of other files of the same priority; when it fits, the diff is unchanged. ProPR reads these from GitHub (each merged issue pull request's files and commits, the epic pull request's commits, and every page of each unreviewed commit's files) and keeps each commit's file list, which never changes, for later review cycles. A rebase-merged issue pull request's rewritten commits are matched to its own commits by author, author date and message, one copy per commit, taking the copy nearest before the pull request's merge commit. Any other commit with the same author, date and message, such as a later cherry-pick, stays listed as unreviewed. If a read fails, or those rewritten commits can't all be matched, the review goes ahead without the lists.
+- **Unresolved findings from issue reviews.** For each merged issue whose last review missed its goal or left blockers open, the prompt lists the issue and pull request, the score and goal, and the actionable findings (id, title, location, category) of that pull request's latest successful ProPR review comment. A failed review posted later does not hide them. The reviewer checks each one against the current epic code: a finding that still holds becomes an F# finding of the epic review that cites the originating issue, and a finding fixed later is noted as resolved in the Overall Evaluation. If the comment can't be read or parsed, the issue is carried with its score only. For example:
+
+  ```text
+  - Issue #3548, pull request #3561 (score 6/10, goal 8, 2 blockers):
+    - F2: Cache key ignores the repository — location: src/cache.ts:41; category: correctness
+    - F5: Missing test for the empty plan — location: test/plan.test.ts; category: tests
+  - Issue #3550, pull request #3566 (score 7/10, goal 8, 1 blocker): findings unavailable (the latest review comment could not be read or parsed).
+  Merged without a recorded review: #3552.
+  ```
+
+  If F2 still holds, the epic review reports it as its own finding, for example `F1: Cache key ignores the repository (from #3548's review)`.
+
+**Partial epic reviews.** While some plan issues are still pending or in progress, the review is a partial epic review of the progress so far, not the epic's final review. The prompt adds an epic review scope section that lists the merged issues and the not-yet-implemented ones and states the rule: judge only the merged issues; work a not-yet-implemented issue will add (a missing consumer, a stub it will fill, an interface nothing uses yet) is never a finding, and a seam to such an issue is reported only as a suggestion, and only when the merged code already contradicts what the plan says that issue needs. The Overall Evaluation starts with `Partial epic review: N of M issues merged`. When an earlier review of the epic PR was recorded, the section also lists the issues merged since that review's head and asks the reviewer to concentrate on them and the seams they touch (each epic review records the issues merged when it ran, and the next review compares with that set). A complete epic's prompt has no partial wording.
+
+Each review of an epic PR records its epic progress with its scores: the `review_scores` row and the `review_scored` event carry a partial flag and the merged and total issue counts (`epicPartial`, `epicMergedCount`, `epicTotalCount` in the event). A partial review's score is stored, but its goal verdict (`goal_reached`) is always false. The progress is recorded against the head whose diff was reviewed: after reading the plan, ProPR checks the epic PR's head again, and if an issue merged in between (the head moved) it reads the pull request, diff and progress again. If the head keeps moving after three attempts, the review fails rather than record a verdict for a mismatched snapshot.
+
+The output sections, finding fields and the final `Score: N/10` line are unchanged. A `pr_review_prompt` override still replaces only the built-in review guidance; the epic guidance is added after it either way. If the plan cannot be found, the epic PR is reviewed like any other pull request. The exception is an `/ultrafix` loop that has already reviewed the PR against its plan. Each of its cycles whose plan resolves takes the objective, plan, progress and carried findings from that same read, so an issue merged mid-loop joins the objective with its summary. A cycle whose plan read fails reuses the last set it read and is still an epic review.
 
 ### Review Context Budget
 
@@ -108,7 +142,7 @@ When the linked issue has an **Acceptance criteria** list, the review prompt lis
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first). The original objective, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 
@@ -253,10 +287,100 @@ skips, by name, any whose cited files were deleted since the review when no
 surviving file gained lines the code could have moved into. Passing
 `expectedHead` keeps the stricter behaviour and refuses a moved head.
 
+#### Declining a finding
+
+The agent may decline a selected finding instead of implementing it, but never
+skip one silently. A decline needs one of these reasons, each with evidence:
+
+| Reason | Evidence required |
+| --- | --- |
+| `not_reproduced` | What was run or traced, and what happened instead of the reported failure |
+| `already_fixed` | The commit or code that already resolves it |
+| `contradicts_decision` | The issue text, authorized follow-up request or `/scope` decision it conflicts with |
+| `immaterial` | How likely the trigger is in this product, and the consequence if it happens |
+
+Difficulty, size or disagreement with style are not reasons, and a finding that
+is partly right is fixed for the part that is right.
+
+The agent reports each decline on its own line of its final message:
+`PROPR_DECLINED: <id> | <reason> | <one-paragraph explanation>`. ProPR removes
+these lines from the published summary. A line naming a record outside the
+selection, or a reason outside the table, is ignored and logged, and the finding
+counts as addressed. The completion comment then reads, for example,
+`> Addressed findings F1, F2 · declined F3 · suggestion S4`, lists each declined
+finding with its reason and explanation under **Declined Findings**, and carries
+one hidden `<!-- propr:declined-finding … -->` marker per decline in its footer.
+When every selected finding is declined and nothing is committed, the comment
+keeps the "Analyzed the follow-up request" headline.
+
+A declined finding is consumed like an addressed one: a later bare `/fix` or
+`/fix all` does not select it again. Naming it explicitly (`/fix F3`) selects
+it again, and that run must implement it or report a blocker; it may not
+decline it a second time. In an [`/ultrafix`](#ultrafix) loop, the fix cycle
+after a review that raised a declined finding again follows the same rule for
+that finding.
+
+The next review honours the decline. Every review — a `/review` and each
+[`/ultrafix`](#ultrafix) review cycle — reads ProPR's own fix summary comments on
+the pull request and, when they record declines, adds a **Declined findings**
+section to the review prompt. It lists each declined finding with its id, the
+title and required behavior from the review that raised it, the reason and the
+agent's explanation (only the id, reason and explanation when that review
+comment is gone). A decline counts only while both its hidden marker and its
+item under **Declined Findings** are in the comment: delete the item to
+withdraw the decline; an edited explanation is used as edited. The section
+lists at most 30 declines, the most recent ones, each shortened, and says how
+many were left out. It is trimmed by the [review context budget](#review-context-budget)
+before the original objective.
+
+Fixed rules for the reviewer go with the section, and a `pr_review_prompt`
+override does not replace them:
+
+- A declined finding is not a blocker by default. The reviewer does not report
+  it again and does not lower the score for it.
+- It may be raised again only with new evidence that answers its reason:
+  a concrete reproduction for `not_reproduced`; why the named code does not
+  resolve it for `already_fixed`; why the decision does not cover it for
+  `contradicts_decision`; a reachable trigger and a consequence that matters
+  for `immaterial`.
+- A finding raised again is a new `F#` record with an extra
+  `reraises: <declined id>` field, published as `- **Reraises:** F3`.
+- The Overall Evaluation lists each declined finding on one line as accepted
+  or raised again.
+
+A pull request without declines gets exactly the prompt it got before.
+
 Two separate time windows govern which comments `/fix` touches:
 
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.
 - **30-day processed-state retention**: once a review comment is applied, its processed state is kept for 30 days, so each suggestion is applied at most once and a later `/fix` skips it.
+
+### `/scope`
+
+Use `/scope` to record a decision about the pull request's scope that reviews must accept, without starting a run:
+
+```text
+/scope The retry cap moves to a separate PR.
+```
+
+Typical uses:
+
+- **Narrowing the pull request:** `/scope The retry cap moves to a separate PR.`
+- **Settling an ambiguous criterion:** `/scope Criterion 3 means every issue in the epic's execution.`
+- **Dismissing a finding:** `/scope F17 is not required: renames after a direct commit are out of scope.`
+
+The decision is the text after `/scope` on the command line plus any lines below it. A plain comment that says the same thing without the command is treated as an ordinary follow-up request, as before.
+
+`/scope` starts no agent run and queues nothing. ProPR replies with a short acknowledgement that quotes the decision. The reply binds the decision to the comment as it reads at that moment, the same binding a completed follow-up request gets (see [`/review`](#review)). From then on:
+
+- Every review, manual or an [`/ultrafix`](#ultrafix) cycle, lists the decision under the authorized follow-up requests, marked as a scope decision, with the same precedence rules: newest first, and a decision that explicitly changes an original requirement supersedes it.
+- Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do. A newer conflicting request supersedes it there just as in reviews, whether that request is a later `/scope`, a later follow-up ProPR completed, or the run's own request, so the run also receives the completed follow-ups posted after the decision. They are context only: a `/fix` run still implements only the records it selected.
+
+Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: reviews stop seeing it, and ProPR replies once to say so. The edited comment is not recorded again; post a new `/scope` comment to record the changed decision. A `/scope` comment that was never recorded, such as one refused for having no text, is recorded when you edit it to add the decision.
+
+`/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
+
+The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
 
 ## Model Routing
 
@@ -346,6 +470,16 @@ Or configure the loop:
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
 
+A fix cycle may [decline](#declining-a-finding) findings instead of implementing them. Declines are handled like this:
+
+- A fix cycle that declines some or all of its findings is always followed by a review cycle, even when it declined everything and committed nothing. A decline is neither a stall nor progress for [automatic escalation](#automatic-escalation).
+- The loop tracks a declined finding as declined, separately from addressed findings.
+- If that review accepts the decline and has no blockers left, the loop ends exactly as after any clean review.
+- If the review raises the declined finding again (a new F# record with `reraises`), the next fix cycle must implement it or report it as blocked: it is listed under **Must be implemented or reported as blocked**, and a `PROPR_DECLINED` line for it is ignored. The loop follows the finding through each `reraises` link, so it keeps its identity although every review gives it a new id.
+- If that fix cycle still does not resolve it and the following review raises it a third time, the implementer and the reviewer disagree. The loop stops with the outcome `findings_disputed` instead of cycling. Its completion status is not `succeeded`, so the PR does not become eligible for auto-merge through Ultrafix. The stop comment names each disputed finding, gives the implementer's position (the decline reason and explanation) and the reviewer's position on one line each, and says a person must decide: fix it (for example with `/fix F7`), or record the decision with [`/scope`](#scope).
+
+On an [epic PR](#epic-pull-requests) whose plan still has issues that are neither merged nor skipped, each review cycle is a partial epic review. A partial review that meets the goal ends the loop, but not as a success: the loop's outcome is `epic_incomplete`, its completion status is not `succeeded`, ProPR posts a stop comment saying how many plan issues are merged, and the PR does not become eligible for auto-merge through Ultrafix. The loop keeps the progress of its last epic review, so a loop that recovery or a re-arm finishes from a recorded score also ends with `epic_incomplete`. Run `/ultrafix` again once every plan issue is merged or skipped. On a complete epic, a review that meets the goal ends the loop with `goal_reached` as usual.
+
 #### Parameters
 
 | Parameter | Meaning | Constraints | Default |
@@ -395,7 +529,7 @@ A loop paused on red CI does not need to be restarted by hand once CI is fixed:
 
 1. **Pause.** An automatic fix lands, CI on its commit fails, and the next review is deferred, as described in [Waiting Rules](#waiting-rules). The loop stays active and keeps its `ultrafix` label.
 2. **Follow-up fix.** A [CI-failure follow-up](./pr-followup.md#automatic-follow-up-for-failed-ci), a `/fix`, or a developer push fixes the build. Each new piece of automatic work starts a new work epoch, which retires the old deferred step so a stale continuation cannot run against the new commit. The loop itself stays active and is not lost.
-3. **Green checks wake the loop.** When the checks on the current PR head pass (a head with no checks at all counts as passing), ProPR re-evaluates the loop. Three triggers can do this: `check_run` events (including runs GitHub delivers without a PR number, which are matched to open PRs by commit), successful `check_suite` events, and the polling cycle's reconciliation for PRs labelled `ultrafix`, which covers missed webhooks.
+3. **Green checks wake the loop.** When the checks on the current PR head pass (a head with no checks at all counts as passing), ProPR re-evaluates the loop. Three triggers can do this: successful `check_suite` events (including suites GitHub delivers without a PR number, which are matched to open PRs by commit), `check_run` events when the GitHub App still sends them, and the polling cycle's reconciliation for PRs labelled `ultrafix`, which covers missed webhooks.
 4. **Resume.** If the loop is still active and the PR is idle, ProPR moves the loop to a new work epoch of its own and schedules the next review after the configured `pause`. A later `/fix`, `/review`, or follow-up therefore supersedes that review just like any other automatic step. From there the loop continues as normal. The resumed review and later fixes keep the instructions you wrote beneath `/ultrafix`.
 
 If a wake-up finds the PR idle but the checks on the new head still red or running, the loop moves to a new work epoch and its review is deferred again. The usual [CI wait](#waiting-rules) applies: one notice per head, and the loop stops with "CI did not settle" once the CI wait timeout passes.
@@ -426,7 +560,7 @@ The loop is controlled by the visible `ultrafix` PR label, which acts as a circu
 #### Completion
 
 - **Goal reached**: the `ultrafix` label is removed. If the PR belongs to a planned issue labeled `auto-merge`, ProPR re-enables GitHub auto-merge on the PR.
-- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. Start `/ultrafix` again to run a new loop.
+- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
 - **Style-only findings**: when every merge blocker in the latest review has category `style`, Ultrafix schedules no further fix and stops with the "stopped before reaching its goal" comment, which says only stylistic findings remain. The goal is not counted as reached, because the review still has blockers. Review the remaining findings yourself, or run [`/fix`](#fix) for the ones worth applying. A review that mixes `style` blockers with any other category continues the loop as usual.
 
 Reserve `/ultrafix` for stronger cleanup passes. For small edits and direct changes, a normal PR comment is usually better.

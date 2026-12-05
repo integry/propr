@@ -235,6 +235,8 @@ export function summarizeEpicQueue(queue: EpicExecutionQueue | null) {
   return { executionId: queue.executionId, issues: queue.issues, cursor: queue.cursor,
     head: queue.mode === 'sequential' ? queue.issues[queue.cursor] ?? null : null,
     status: queue.status, advanceOn: queue.advanceOn, blockedReason: queue.blockedReason,
+    // The settings the execution runs with, so callers act on a running execution without contradicting it.
+    useEpic: queue.useEpic, autoMerge: queue.autoMerge,
     executionMode: queue.mode, maxParallel: executionLimit(queue.mode, queue.maxParallel),
     issueStates: queue.items.map((item, index) => {
       const waitingOn = schedule.waiting.get(item.issueNumber) ?? [];

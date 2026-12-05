@@ -163,6 +163,17 @@ function appendToolSuggestions(parts: string[], evidence: VisualPreviewEvidence)
     .join('\n'));
 }
 
+function appendDisallowedTypesNotice(parts: string[], evidence: VisualPreviewEvidence): void {
+  const types = evidence.disallowedTypes ?? [];
+  if (types.length === 0) return;
+  const noun = types.map(type => (type === 'image' ? 'image' : 'video')).join(' and ');
+  parts.push('### Preview not published');
+  parts.push(
+    `The agent generated a ${noun} preview, but this repository's workflow (\`.propr/workflow.yml\` \`previews.types\`) `
+    + `does not allow ${noun} previews, so it was discarded. Add ${types.map(type => `\`${type}\``).join(' and ')} to \`previews.types\` to publish it.`,
+  );
+}
+
 function appendRestorePreviewUploadsGuidance(parts: string[]): void {
   parts.push('### Restore preview uploads');
   parts.push(
@@ -177,7 +188,8 @@ export function renderVisualPreviewSection(
 ): string {
   const published = options.published?.[publishedMetadataBrand] === true ? options.published.assets : [];
   const localAssets = options.useLocalPaths ? evidence.assets : [];
-  if (localAssets.length === 0 && published.length === 0 && evidence.toolSuggestions.length === 0) return '';
+  if (localAssets.length === 0 && published.length === 0 && evidence.toolSuggestions.length === 0
+    && !evidence.disallowedTypes?.length) return '';
   const parts = [VISUAL_PREVIEW_MARKER, '## Visual preview'];
 
   for (const asset of localAssets) appendLocalAsset(parts, asset);
@@ -185,6 +197,7 @@ export function renderVisualPreviewSection(
   if (published.some(item => item.unavailableReason === 'github-authentication-failed')) {
     appendRestorePreviewUploadsGuidance(parts);
   }
+  appendDisallowedTypesNotice(parts, evidence);
   appendToolSuggestions(parts, evidence);
   return parts.join('\n\n');
 }
@@ -203,6 +216,7 @@ export function renderVisualPreviewUploadFailureSection(
   if (options.authenticationFailure) {
     appendRestorePreviewUploadsGuidance(parts);
   }
+  appendDisallowedTypesNotice(parts, evidence);
   appendToolSuggestions(parts, evidence);
   return parts.join('\n\n');
 }

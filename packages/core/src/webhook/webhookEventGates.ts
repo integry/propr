@@ -3,6 +3,7 @@
  * delivery can lead to any work. They are shared with the routing relay's
  * delivery-interest declaration (intake/routingDeliveryInterest.ts), so the
  * relay is only ever asked to drop deliveries these exact gates already ignore.
+ * check_run is the exception: its work also follows from check_suite.
  * Widening a handler means widening its gate here, which widens the declaration.
  */
 import type { CheckRunEvent, CheckSuiteEvent, StatusEvent } from '@octokit/webhooks-types';
@@ -19,6 +20,16 @@ export const CHECK_SUITE_ACTED_ACTIONS = ['completed'] as const satisfies readon
  * types omit it).
  */
 export const CHECK_SUITE_PASSING_CONCLUSIONS = ['success', 'neutral', 'skipped'] as const;
+
+/**
+ * check_suite conclusions that may hold a failed check run. A cancelled suite
+ * can hold a job that failed on its own; its check runs decide, so the
+ * cancelled ones start nothing.
+ */
+export const CHECK_SUITE_FAILING_CONCLUSIONS = ['failure', 'timed_out', 'action_required', 'cancelled', 'startup_failure'] as const;
+
+/** check_suite: every conclusion handleCheckSuiteEvent acts on. */
+export const CHECK_SUITE_ACTED_CONCLUSIONS = [...CHECK_SUITE_PASSING_CONCLUSIONS, ...CHECK_SUITE_FAILING_CONCLUSIONS] as const;
 
 /** status: a success wakes the Ultrafix hook. */
 export const STATUS_SUCCESS_STATE = 'success' satisfies StatusEvent['state'];
@@ -42,6 +53,10 @@ export function isActedCheckSuiteAction(action: string): boolean {
 
 export function isPassingCheckSuiteConclusion(conclusion: string | null | undefined): boolean {
     return conclusion != null && (CHECK_SUITE_PASSING_CONCLUSIONS as readonly string[]).includes(conclusion);
+}
+
+export function isFailingCheckSuiteConclusion(conclusion: string | null | undefined): boolean {
+    return conclusion != null && (CHECK_SUITE_FAILING_CONCLUSIONS as readonly string[]).includes(conclusion);
 }
 
 /** GitHub sends lowercase states; the comparison stays case-insensitive as before. */

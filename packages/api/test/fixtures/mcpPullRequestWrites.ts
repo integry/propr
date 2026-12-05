@@ -22,6 +22,7 @@ export function leaseRedis() {
   // Record-level consumption the worker writes and `projectDiscussionComment`
   // reads, so a consumed suggestion can be exercised without a live Redis.
   const consumedRecords = new Set<string>();
+  const declinedRecords = new Set<string>();
   let clock = 0;
   const held = (key: string) => {
     const lease = leases.get(key);
@@ -30,9 +31,16 @@ export function leaseRedis() {
   };
   return {
     get: async () => null,
-    sMembers: async (key: string) => (key.endsWith(':findings') ? [...consumedRecords] : []),
+    sMembers: async (key: string) => (key.endsWith(':findings') ? [...consumedRecords] : key.endsWith(':declined') ? [...declinedRecords] : []),
     /** Mark one `<commentId>:F|S:<id>` record consumed, as a finished /fix run would. */
     consume: (record: string) => { consumedRecords.add(record); },
+    /** Mark one `<commentId>:F:<id>` record consumed and declined, as a run that declined it would. */
+    decline: (record: string) => { consumedRecords.add(record); declinedRecords.add(record); },
+    /**
+     * Mark one `<commentId>:F:<id>` record addressed by a run that did not decline it:
+     * the worker's `markReviewFindingsProcessed` consumes it and clears its decline.
+     */
+    implement: (record: string) => { consumedRecords.add(record); declinedRecords.delete(record); },
     set: async (key: string, value: string, options?: { NX?: boolean; PX?: number }) => {
       if (options?.NX && held(key)) return null;
       leases.set(key, { token: value, expiresAt: options?.PX ? clock + options.PX : Infinity });
@@ -602,6 +610,32 @@ export async function verifyPullRequestWrites(
     assert.equal(notAReview.result.error.details.reviewCommentId, plainCommentId);
 
     assert.equal(posted(), before, 'no rejected selection may reach GitHub');
+
+    // A finding an earlier run declined leaves the current set but stays selectable
+    // by name, as a typed `/fix F21` would; an addressed one is still refused.
+    redis.decline(`${reviewCommentId}:F:F21`);
+    const afterDecline = await call('get_pull_request_discussion', { repository: 'acme/repo', pullRequest: 42, commentId: reviewCommentId });
+    assert.deepEqual(afterDecline.comments[0].review.currentFindingIds, ['F20']);
+    assert.deepEqual(afterDecline.comments[0].review.selectableFindingIds, ['F20', 'F21']);
+    const reselected = await mutate('fix_review_findings', { ...pull, reviewCommentId, findingIds: ['F21'] });
+    assert.equal(reselected.state, 'posted', JSON.stringify(reselected));
+    assert.equal(comments.at(-1)!.body.split('\n')[0], '/fix F21');
+    redis.consume(`${reviewCommentId}:F:F20`);
+    const addressed = await mutate('fix_review_findings', { ...pull, reviewCommentId, findingIds: ['F20'] });
+    assert.equal(addressed.result.error.code, 'FINDINGS_UNAVAILABLE');
+    assert.deepEqual(addressed.result.error.details.unavailable, [{ id: 'F20', kind: 'finding', reason: 'consumed' }]);
+    assert.deepEqual(addressed.result.error.details.offeredFindingIds, ['F21']);
+
+    // The explicit `/fix F21` run implements it: no longer declined, so no longer selectable.
+    redis.implement(`${reviewCommentId}:F:F21`);
+    const afterImplement = await call('get_pull_request_discussion', { repository: 'acme/repo', pullRequest: 42, commentId: reviewCommentId });
+    assert.deepEqual(afterImplement.comments[0].review.selectableFindingIds, []);
+    assert.equal(afterImplement.comments[0].review.actionableFindings.find((finding: { id: string }) => finding.id === 'F21').declined, false);
+    const postedBefore = posted();
+    const reimplemented = await mutate('fix_review_findings', { ...pull, reviewCommentId, findingIds: ['F21'] });
+    assert.equal(reimplemented.result.error.code, 'FINDINGS_UNAVAILABLE');
+    assert.deepEqual(reimplemented.result.error.details.unavailable, [{ id: 'F21', kind: 'finding', reason: 'consumed' }]);
+    assert.equal(posted(), postedBefore);
   });
 
   await t.test('close_pull_request posts the reason, closes only the examined head and refuses merged or closed pull requests', async () => {

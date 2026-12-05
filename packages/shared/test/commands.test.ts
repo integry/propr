@@ -5,7 +5,7 @@ import {
 } from '../src/commands.js';
 
 test('the built-in command list is the one the comment parser has always recognized', () => {
-  assert.deepEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'merge', 'switch', 'use', 'ultrafix']);
+  assert.deepEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
   assert.ok(BUILT_IN_COMMANDS.every(command => command.description.length > 0 && command.where.length > 0));
   assert.equal(isBuiltInCommandName('review'), true);
   assert.equal(isBuiltInCommandName('Review'), false);

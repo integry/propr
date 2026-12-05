@@ -1,7 +1,7 @@
 /**
  * Slash command parser for PR comment intake.
  *
- * Recognizes `/review`, `/fix`, `/merge`, `/switch`, `/use`, and `/ultrafix` commands from PR comments.
+ * Recognizes `/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix` and `/scope` commands from PR comments.
  * Splits the comment into command name, arguments, and trailing multiline instructions.
  */
 
@@ -92,7 +92,17 @@ export interface UltrafixCommandMeta {
     warning?: string;
 }
 
-export type CommandMeta = ReviewCommandMeta | FixCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
+/**
+ * `/scope <text>` records an owner's scope decision for later reviews and
+ * fixes. It never starts an agent run: ProPR only acknowledges it.
+ */
+export interface ScopeCommandMeta {
+    mode: 'scope';
+    /** The decision: the text after `/scope` on the command line, then the lines below it. Empty when none was given. */
+    text: string;
+}
+
+export type CommandMeta = ScopeCommandMeta | ReviewCommandMeta | FixCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
 
 const SLASH_COMMANDS = new Set<SlashCommandName>(BUILT_IN_COMMAND_NAMES);
 
@@ -142,6 +152,7 @@ function normalizeModelLabel(label: string): string {
  * For `/switch`: extracts single model target and optional instructions.
  * For `/use`: extracts single model for one-time override and optional instructions.
  * For `/ultrafix`: parses positional goal or named key=value arguments.
+ * For `/scope`: the decision text, from the command line and the lines below it.
  */
 export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
     switch (parsed.command) {
@@ -194,6 +205,8 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
         case 'ultrafix': {
             return parseUltrafixArgs(parsed);
         }
+        case 'scope':
+            return { mode: 'scope', text: [parsed.args.join(' '), parsed.instructions].filter(Boolean).join('\n').trim() };
     }
 }
 

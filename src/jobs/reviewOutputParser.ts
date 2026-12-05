@@ -35,6 +35,8 @@ export interface ActionableFinding {
     introducedByPRExplanation: string;
     requiredForMerge: true;
     minimumCorrection: string;
+    /** The declined finding (e.g. `F3`) this record raises again with new evidence; absent on ordinary records. */
+    reraises?: string;
 }
 
 export interface StructuredReviewResult {
@@ -75,6 +77,17 @@ function invalidReview(): StructuredReviewResult {
     return { status: 'invalid', actionableFindings: [], suggestions: [], score: null };
 }
 
+/**
+ * The optional `reraises` field: the id of a declined finding this record
+ * raises again. `undefined` when absent, `null` when present but not a single
+ * F# id (backticks and bold around the id are accepted).
+ */
+function parseReraises(value: string | undefined): string | undefined | null {
+    if (value === undefined) return undefined;
+    const match = /^[`*]*(F[1-9]\d*)[`*]*\.?$/i.exec(value.trim());
+    return match ? match[1].toUpperCase() : null;
+}
+
 function parseMachineActionableRecords(section: string, diagnostics?: ParseDiagnostics): ActionableFinding[] | null {
     const sectionName = 'Actionable Findings';
     const records = extractMarkdownRecords(section, 'F');
@@ -113,6 +126,10 @@ function parseMachineActionableRecords(section: string, diagnostics?: ParseDiagn
                 rule: '`introducedByPR` and `requiredForMerge` must both be true',
             });
         }
+        const reraises = parseReraises(fields.get('reraises'));
+        if (reraises === null) {
+            return reject(diagnostics, { section: sectionName, record: record.id, rule: '`reraises` must name one finding id such as `F3`' });
+        }
         findings.push({
             id: record.id,
             title: record.title,
@@ -123,6 +140,7 @@ function parseMachineActionableRecords(section: string, diagnostics?: ParseDiagn
             introducedByPRExplanation,
             requiredForMerge: true,
             minimumCorrection,
+            ...(reraises && { reraises }),
         });
     }
     return findings;
@@ -148,7 +166,8 @@ function parsePublicActionableRecords(section: string): ActionableFinding[] | nu
         const evidence = fields.get('evidence') ?? '';
         const minimumCorrection = fields.get('minimumfix') ?? '';
         const category = parseReviewFindingCategory(fields.get('category'));
-        if (fields.size !== (fields.has('category') ? 4 : 3) || !category) return null;
+        const reraises = parseReraises(fields.get('reraises'));
+        if (fields.size !== 3 + Number(fields.has('category')) + Number(fields.has('reraises')) || !category || reraises === null) return null;
         if (!violatedRequirement || !evidence || !minimumCorrection) return null;
         findings.push({
             id: record.id,
@@ -160,6 +179,7 @@ function parsePublicActionableRecords(section: string): ActionableFinding[] | nu
             introducedByPRExplanation: 'Classified as introduced by this PR in the Merge blockers section.',
             requiredForMerge: true,
             minimumCorrection,
+            ...(reraises && { reraises }),
         });
     }
     return findings;
@@ -294,6 +314,7 @@ function formatPublicFindings(findings: ActionableFinding[]): string {
             ['Required behavior', finding.violatedRequirement],
             ['Evidence', finding.evidence],
             ['Minimum fix', finding.minimumCorrection],
+            ...(finding.reraises ? [['Reraises', finding.reraises] as [string, string]] : []),
         ]),
     ].join('\n')).join('\n\n');
 }

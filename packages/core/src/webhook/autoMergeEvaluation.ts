@@ -6,6 +6,7 @@
  */
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
+import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epicReviewContext.js';
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 
@@ -33,6 +34,16 @@ export interface AutoMergeEligibilityContext {
     log: ReturnType<typeof logger.withCorrelation>;
     /** Linked-issue label reader; defaults to {@link readLinkedIssueAutoMergeLabel} with the App identity. */
     readLinkedIssueLabel?: (owner: string, repoName: string, prNumber: number) => Promise<boolean | null>;
+    /**
+     * Whether an epic PR's plan is complete (every plan issue merged or
+     * skipped), read from its plan issues and epic queue, never from review
+     * history. Defaults to {@link readEpicPlanCompletion} on the database.
+     */
+    readEpicCompletion?: (repository: string, prNumber: number, headBranch: string) => Promise<EpicPlanCompletion>;
+}
+
+async function readEpicCompletionFromPlan(repository: string, prNumber: number, headBranch: string): Promise<EpicPlanCompletion> {
+    return readEpicPlanCompletion(repository, { number: prNumber, headBranch });
 }
 
 /**
@@ -40,8 +51,11 @@ export interface AutoMergeEligibilityContext {
  * Eligible: `pr_label` (the PR, epic or not, carries `auto-merge`) or
  * `linked_issue_label`. Ineligible: `ultrafix_failed`, `ultrafix_not_succeeded`
  * (the `ultrafix` label remains without a successful completion),
- * `epic_without_label` or `no_auto_merge_label`. Transient: `ultrafix_active`,
- * `ultrafix_state_unavailable` or `linked_issue_unavailable`.
+ * `epic_without_label` (checked before the plan is read), `epic_incomplete` (a
+ * labelled epic PR whose plan still has issues neither merged nor skipped) or
+ * `no_auto_merge_label`. Transient: `ultrafix_active`, `ultrafix_state_unavailable`,
+ * `epic_progress_unavailable` (a labelled epic PR's plan progress could not be read,
+ * or several plans match its branch) or `linked_issue_unavailable`.
  */
 export type AutoMergeEligibilityReason =
     | 'pr_label'
@@ -50,6 +64,8 @@ export type AutoMergeEligibilityReason =
     | 'ultrafix_failed'
     | 'ultrafix_state_unavailable'
     | 'ultrafix_not_succeeded'
+    | 'epic_incomplete'
+    | 'epic_progress_unavailable'
     | 'epic_without_label'
     | 'linked_issue_unavailable'
     | 'no_auto_merge_label';
@@ -98,9 +114,23 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     }
 
     if (isEpicBranch(prInfo.headBranch)) {
+        // An epic PR that never requested auto-merge can never be eligible: no plan read.
         if (!prInfo.hasLabel) {
             log.debug({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR does not have auto-merge label, skipping merge');
             return result('ineligible', 'epic_without_label');
+        }
+        // A review of an incomplete epic judged only its progress so far, so the
+        // epic merges only once its plan is done. Only a plan that does not exist keeps the
+        // label rule; a plan whose progress cannot be read or decided (several plans match the
+        // branch) is inconclusive, never eligible.
+        const completion = await (ctx.readEpicCompletion ?? readEpicCompletionFromPlan)(`${owner}/${repoName}`, prNumber, prInfo.headBranch);
+        if (completion === 'unavailable') {
+            log.warn({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan progress is unavailable, skipping auto-merge for now');
+            return result('transient', 'epic_progress_unavailable');
+        }
+        if (completion === 'incomplete') {
+            log.info({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan has issues that are not merged, skipping auto-merge');
+            return result('ineligible', 'epic_incomplete');
         }
         return result('eligible', 'pr_label');
     }

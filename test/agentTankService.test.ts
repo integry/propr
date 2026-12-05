@@ -29,6 +29,8 @@ await mock.module('../packages/core/src/config/configManager.js', {
 });
 
 let scheduledRefreshes = 0;
+let refreshCalls: Array<{ force?: boolean; phase?: 'pre-call' | 'post-call' } | undefined> = [];
+let onRefreshBundledStatuses: (() => void) | undefined;
 let bundledSnapshot: Record<string, AgentStatusResponse> | undefined;
 /**
  * Snapshots keyed by the alias whose credentials produced them - the runner only
@@ -40,7 +42,11 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
     namedExports: {
         getBundledStatusesForDelta: () => bundledSnapshot,
         getBundledStatusForAlias: (alias: string) => bundledSnapshotsByAlias[alias],
-        refreshBundledStatuses: async () => bundledSnapshot,
+        refreshBundledStatuses: async (options?: { force?: boolean; phase?: 'pre-call' | 'post-call' }) => {
+            refreshCalls.push(options);
+            onRefreshBundledStatuses?.();
+            return bundledSnapshot;
+        },
         scheduleBundledRefresh: () => { scheduledRefreshes += 1; },
     },
 });
@@ -67,6 +73,8 @@ let fetchCalls: string[] = [];
 beforeEach(() => {
     mode = 'disabled';
     scheduledRefreshes = 0;
+    refreshCalls = [];
+    onRefreshBundledStatuses = undefined;
     bundledSnapshot = undefined;
     bundledSnapshotsByAlias = {};
     fetchCalls = [];
@@ -259,4 +267,48 @@ test('external per-call probes keep the provider endpoint when given a custom ac
     mode = 'external';
     await getStatus('antigravity', undefined, 'antigravity-secondary');
     assert.deepEqual(fetchCalls, ['http://0.0.0.0:3456/status/agy']);
+});
+
+test('bundled mode warms a cold alias-specific cache on demand for synthetic routing', async () => {
+    mode = 'bundled';
+    const refreshed: AgentStatusResponse = {
+        name: 'claude',
+        usage: { session: { percent: 12 }, weekly: { percent: 34 } },
+        lastUpdated: new Date().toISOString(),
+    };
+    onRefreshBundledStatuses = () => {
+        bundledSnapshot = { claude: refreshed };
+        bundledSnapshotsByAlias = { claude: refreshed };
+    };
+
+    const snapshot = await new AliasSpecificAgentTankSnapshotProvider().getSnapshot('claude');
+
+    assert.deepEqual(refreshCalls, [{ phase: 'pre-call' }]);
+    assert.equal(snapshot?.directAgentAlias, 'claude');
+    assert.equal(snapshot?.sessionPercent, 12);
+    assert.equal(snapshot?.weeklyPercent, 34);
+    assert.deepEqual(fetchCalls, []);
+});
+
+test('bundled mode does not refresh again for an uninspected alias when a fresh snapshot already exists', async () => {
+    mode = 'bundled';
+    const status: AgentStatusResponse = {
+        name: 'claude',
+        usage: { session: { percent: 5 } },
+        lastUpdated: new Date().toISOString(),
+    };
+    bundledSnapshot = { claude: status };
+    bundledSnapshotsByAlias = { 'claude-secondary': status };
+
+    await assert.rejects(() => getStatusForAlias('claude'), /No fresh bundled Agent Tank snapshot for alias claude/);
+    assert.deepEqual(refreshCalls, []);
+});
+
+test('bundled mode still fails closed when an on-demand refresh yields no snapshot for the alias', async () => {
+    mode = 'bundled';
+    bundledSnapshot = undefined;
+    bundledSnapshotsByAlias = {};
+
+    await assert.rejects(() => getStatusForAlias('claude'), /No fresh bundled Agent Tank snapshot for alias claude/);
+    assert.deepEqual(refreshCalls, [{ phase: 'pre-call' }]);
 });
