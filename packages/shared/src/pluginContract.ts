@@ -73,6 +73,10 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   'epic_queue.blocked': { headIssue: 'number | null', blockedReason: 'string' },
   'epic_queue.completed': { 'fromIssue?': 'number', cursor: 'number' },
   'plan_issue.status_changed': { from: 'string | null', to: 'string' },
+  'plan.preflight_acknowledged': {
+    codes: 'string[]', errorIssues: 'number[]', warningCodes: 'string[]', issueCount: 'number', acknowledgedBy: 'string', source: 'string',
+  },
+  'plan.paused': { reason: 'string', spentUsd: 'number', ceilingUsd: 'number', source: 'string' },
   'task.queued': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },
   'task.started': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },
   'task.completed': taskTerminalFields(),

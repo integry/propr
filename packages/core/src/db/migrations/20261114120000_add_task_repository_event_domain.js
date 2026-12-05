@@ -9,7 +9,9 @@
  * recreated. `repository_event_floors` and the journal identity are untouched,
  * so existing cursors stay valid.
  */
-const DOMAINS_BEFORE = ['pull_request', 'epic_queue', 'plan_issue'];
+// `plan` comes from 20261205000000_allow_plan_repository_events, which may run
+// before or after this migration; keep it so neither rebuild drops the other's domain.
+const DOMAINS_BEFORE = ['pull_request', 'epic_queue', 'plan_issue', 'plan'];
 const DOMAINS_AFTER = [...DOMAINS_BEFORE, 'task'];
 
 async function rebuild(knex, domains) {

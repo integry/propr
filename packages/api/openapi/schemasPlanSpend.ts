@@ -1,0 +1,107 @@
+import { z } from 'zod';
+import { MAX_RUN_COST_CAP_USD } from '@propr/shared';
+import { apiSchemas } from './schemas.js';
+import { PlanPreflightReport, PlanStartRefusal } from './schemasPlanQueue.js';
+
+/** Schemas of a plan read with its spend (`GET /api/planner/drafts/:id`, MCP `get_plan`). */
+function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
+  const described = (description ? schema.describe(description) : schema) as T;
+  apiSchemas.add(described, { id });
+  return described;
+}
+
+const usd = z.number().nonnegative();
+
+export const PlanIssueSpend = component('PlanIssueSpend', z.object({
+  issueNumber: z.number().int().positive(),
+  repository: z.string(),
+  prNumber: z.number().int().positive().nullable(),
+  totalUsd: usd.describe('Implementation attempts plus the work on the issue\'s pull request.'),
+  implementationUsd: usd.describe('Every implementation attempt, retries and provider replacements included.'),
+  pullRequestUsd: usd.describe('Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue\'s pull request.'),
+  taskCount: z.number().int().nonnegative(),
+}), 'What one plan issue has cost so far.');
+
+export const PlanSpend = component('PlanSpend', z.object({
+  draftId: z.string(),
+  totalUsd: usd.describe('Planning plus implementation plus pull request work.'),
+  breakdown: z.object({
+    planningUsd: usd.describe('Plan generation and refinement.'),
+    implementationUsd: usd,
+    pullRequestsUsd: usd.describe('Work on the plan issues\' pull requests and on the epic pull request.'),
+  }),
+  issues: z.array(PlanIssueSpend).describe('Per plan issue, in publication order.'),
+  epicPullRequest: z.object({
+    prNumber: z.number().int().positive().nullable().describe('Null when the plan has no epic pull request known to ProPR.'),
+    totalUsd: usd,
+    taskCount: z.number().int().nonnegative(),
+  }).describe('Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`.'),
+  lowerBound: z.boolean().describe('True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound.'),
+  pendingTaskCount: z.number().int().nonnegative(),
+  taskCount: z.number().int().nonnegative().describe('Every linked task, all attempts included.'),
+}), 'What a plan has cost so far, in USD.');
+
+const ceilingSource = z.enum(['plan', 'instance_default']).describe('`plan`: the plan\'s own `maxPlanCostUsd`; `instance_default`: the instance `default_max_plan_cost_usd`.');
+
+export const PlanSpendCeilingStatus = component('PlanSpendCeilingStatus', z.object({
+  ceilingUsd: usd.describe('The ceiling that applies.'),
+  source: ceilingSource,
+  spentUsd: usd.describe('The plan\'s spend (`spend.totalUsd`).'),
+  remainingUsd: usd.describe('What the plan may still spend; each started issue\'s run cap is lowered to it when it is lower.'),
+  reached: z.boolean().describe('True once spend is at or above the ceiling: the plan pauses instead of starting its next issue, and a start or resume is refused.'),
+}), 'The plan spend ceiling that applies, with the spend.');
+
+export const PlanSpendPauseDetails = component('PlanSpendPauseDetails', z.object({
+  spentUsd: usd, ceilingUsd: usd, source: ceilingSource,
+}), 'The spend and the ceiling when the spend ceiling paused the plan.');
+
+const pauseReason = z.string().nullable().describe('`spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused.');
+
+export const PlannerDraft = component('PlannerDraft', z.object({
+  draft_id: z.string(), repository: z.string(), name: z.string().nullable(),
+  status: z.string(),
+  spend: PlanSpend.nullable().describe('What the plan has cost so far; null when it could not be read.'),
+  spendCeiling: PlanSpendCeilingStatus.nullable().describe('The spend ceiling that applies with the spend; null without a ceiling.'),
+  paused: z.union([z.boolean(), z.number().int()]).optional(),
+  pause_reason: pauseReason,
+  pause_details: PlanSpendPauseDetails.nullable().describe('Present for a `spend_ceiling` pause.'),
+  preflight: PlanPreflightReport.nullable().describe('For a published plan that has not finished and still has pending issues; null otherwise.'),
+}).loose(), 'A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.');
+
+export const PlanPauseState = component('PlanPauseState', z.object({
+  paused: z.boolean(),
+  pausedAt: z.string().nullable(),
+  pauseReason,
+  pauseDetails: PlanSpendPauseDetails.nullable(),
+}), 'The plan\'s pause state after a pause or resume.');
+
+export const PlanResumeRefusal = component('PlanResumeRefusal', z.object({
+  error: z.string().describe('Names the spend and the ceiling.'),
+  code: z.literal('PLAN_SPEND_CEILING_REACHED'),
+  pauseReason, pauseDetails: PlanSpendPauseDetails.nullable(),
+}), 'A resume refused because the plan, paused by its spend ceiling, still spent at least the ceiling.');
+
+export const PlanSpendCeilingRefusal = component('PlanSpendCeilingRefusal', z.object({
+  error: z.string().describe('Names the spend and the ceiling.'),
+  code: z.literal('PLAN_SPEND_CEILING_REACHED'),
+  spendCeiling: PlanSpendCeilingStatus,
+}), 'A start refused because the plan\'s spend already reached its ceiling; nothing was dispatched.');
+
+export const UpdateExecutionSettingsRequest = component('UpdateExecutionSettingsRequest', z.object({
+  useEpic: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  runUltrafix: z.boolean().nullable().optional(),
+  ultrafixGoal: z.number().int().min(1).max(10).nullable().optional(),
+  ultrafixMaxCycles: z.number().int().min(1).nullable().optional(),
+  maxPlanCostUsd: z.number().min(0).max(MAX_RUN_COST_CAP_USD).nullable().optional()
+    .describe('Plan spend ceiling in USD; null or 0 clears it (the instance `default_max_plan_cost_usd` then applies); omitted keeps it.'),
+}), 'Execution settings of a plan; omitted fields keep their value.');
+
+export const ExecutionSettings = component('ExecutionSettings', z.object({
+  success: z.boolean(), useEpic: z.boolean(), autoMerge: z.boolean(), runUltrafix: z.boolean(),
+  ultrafixGoal: z.number().int().nullable(), ultrafixMaxCycles: z.number().int().nullable(),
+  maxPlanCostUsd: z.number().nullable().describe('The plan\'s own spend ceiling; null when it has none.'),
+}), 'The plan\'s execution settings after the update.');
+
+export const PlanImplementRefusal = component('PlanImplementRefusal', z.union([PlanStartRefusal, PlanSpendCeilingRefusal]),
+  'A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state.');

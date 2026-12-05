@@ -18,9 +18,9 @@ This page covers the storage, the writer and the event catalog. Clients read and
 | --- | --- |
 | `seq` | `INTEGER PRIMARY KEY AUTOINCREMENT`, used as the cursor. It only increases, and a position is never reused, even after retention deletes rows. |
 | `repository` | `owner/repo`. Every read is scoped to one repository. |
-| `domain` | `pull_request`, `epic_queue`, `plan_issue` or `task`. |
+| `domain` | `pull_request`, `epic_queue`, `plan_issue`, `plan` or `task`. |
 | `type` | The event type within the domain (see below). |
-| `entity_id` | PR number, epic execution id, plan issue id, or task id, as text. |
+| `entity_id` | PR number, epic execution id, plan issue id, plan id, or task id, as text. |
 | `pr_number`, `issue_number`, `plan_id`, `head_sha` | Optional identifiers to filter on. `plan_id` is the plan (draft) id. |
 | `payload` | Small JSON object (at most 4 KiB). |
 | `dedupe_key` | Optional key, unique per repository. |
@@ -87,6 +87,17 @@ A `blocked` event is appended only when the explanation changes, so rewriting th
 | `status_changed` | `updatePlanIssue`, `updatePlanIssueStatus`, `updatePlanIssueByPR` | `from`, `to` |
 
 Each writer reads the rows it changes, with their prior status, in the same transaction as its guarded update and the append. One event is written per changed row, and nothing for rows its filters excluded or rows already at the new status (a redelivered webhook). There is no dedupe key, so a transition that repeats within one clock tick is still its own event. These writers already publish a `plan` activity event, so the journal does not publish a second one.
+
+### `plan`
+
+`entity_id` and `plan_id` are the plan (draft) id.
+
+| Type | Written by | Payload |
+| --- | --- | --- |
+| `preflight_acknowledged` | `recordPlanPreflightAcknowledged`, after an epic or auto-merge start that passed `acknowledgePreflight: true` over preflight errors went ahead | `codes` (acknowledged error codes), `errorIssues`, `warningCodes`, `issueCount`, `acknowledgedBy`, `source` (`mcp` or `rest`) |
+| `paused` | `pausePlanForSpendCeiling`, when the plan's spend reached its [spend ceiling](../features/planning.md#spend-ceiling) before it started an issue | `reason` (`spend_ceiling`), `spentUsd`, `ceilingUsd`, `source` (`plan` or `instance_default`) |
+
+Each acknowledged start appends one event (no dedupe key). A `paused` event is appended in the same transaction as the guarded write that paused the plan, so repeated observers of the ceiling append one. The append publishes a `plan` activity event with change `progressed`.
 
 ### `task`
 

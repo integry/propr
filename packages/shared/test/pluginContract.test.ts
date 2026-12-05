@@ -199,15 +199,15 @@ test('adding an SDK error code or an event domain in the source is an addition; 
   const added = comparePluginContract(snapshot, withCode);
   assert.deepEqual(added.breaking, []);
   for (const message of ['sdk: type PluginSdkErrorCode now includes "rate_limited"', 'sdk: error code: rate_limited was added']) assert.ok(added.additions.includes(message), added.additions.join('\n'));
-  const domains = "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'task'] as const;";
-  const domain = readPluginContractSource({ overrides: editedSource(REPOSITORY_EVENTS_SOURCE, domains, "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'task', 'deployment'] as const;") });
+  const domains = "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task'] as const;";
+  const domain = readPluginContractSource({ overrides: editedSource(REPOSITORY_EVENTS_SOURCE, domains, "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task', 'deployment'] as const;") });
   const addedDomain = comparePluginContract(snapshot, buildSourcePluginContract(domain));
   assert.deepEqual(addedDomain.breaking, []);
   assert.deepEqual(addedDomain.additions, ['event envelope: field domain now includes "deployment"', 'sdk: type RepositoryEventDomain now includes "deployment"']);
   // Removals, and changing what the alias is declared as, are still breaking changes.
   const removedCode = breakingAfterEdit(PLUGIN_SDK_SOURCE, "'state_limit',", '');
   assert.deepEqual(removedCode.breaking, ['sdk: type PluginSdkErrorCode no longer includes "state_limit"']);
-  const removedDomain = breakingAfterEdit(REPOSITORY_EVENTS_SOURCE, domains, "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'task'] as const;");
+  const removedDomain = breakingAfterEdit(REPOSITORY_EVENTS_SOURCE, domains, "export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan', 'task'] as const;");
   assert.deepEqual(removedDomain.breaking, ['event envelope: field domain no longer includes "plan_issue"', 'sdk: type RepositoryEventDomain no longer includes "plan_issue"']);
   const widened = breakingAfterEdit(PLUGIN_SDK_SOURCE, 'export type PluginSdkErrorCode = typeof PLUGIN_SDK_ERROR_CODES[number];', 'export type PluginSdkErrorCode = typeof PLUGIN_SDK_ERROR_CODES[number] | string;');
   assert.equal(widened.breaking.length, 1, widened.breaking.join('\n'));

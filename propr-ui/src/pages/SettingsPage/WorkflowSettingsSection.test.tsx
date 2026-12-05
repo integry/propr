@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import WorkflowSettingsSection from './WorkflowSettingsSection';
 import UltrafixSettingsSection from './UltrafixSettingsSection';
-import { parseLoadedData } from './parseLoadedData';
+import { parseLoadedData, planIssueLimitToSave } from './parseLoadedData';
 import { expectExistingDocsRoute } from './docsRoutes.testUtils';
 
 const SETTINGS = {
@@ -11,6 +11,8 @@ const SETTINGS = {
   auto_resolve_merge_conflicts: false,
   followup_requires_assignment: false,
   default_max_cost_usd: '',
+  default_max_plan_cost_usd: '',
+  plan_unattended_max_issues: '',
 };
 
 const ULTRAFIX_SETTINGS = {
@@ -50,6 +52,28 @@ it('groups follow-up and merge defaults apart from processing limits', () => {
   expect(defaults).toContainElement(screen.getByLabelText('Auto-resolve merge conflicts (default for repositories)'));
   expect(defaults).toContainElement(screen.getByLabelText('Follow-ups only from assigned users'));
   expect(screen.queryByLabelText(/Max cycles/)).toBeNull();
+});
+
+it('shows the unattended plan issue limit next to the spend cap', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const input = screen.getByLabelText('Unattended plan issue limit');
+  expect(screen.getByRole('region', { name: 'Processing' })).toContainElement(input);
+  expect(input).toHaveAttribute('placeholder', '25');
+  expect(screen.getByText('Largest number of issues a plan may start as an epic or with auto-merge without acknowledging the preflight. 0 disables the check.')).toBeInTheDocument();
+  fireEvent.change(input, { target: { value: '40' } });
+  expect(onSettingChange.mock.calls[0][0].target.name).toBe('plan_unattended_max_issues');
+});
+
+it('loads and saves the unattended plan issue limit, empty meaning the default', () => {
+  const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
+  expect(load({}).plan_unattended_max_issues).toBe('');
+  expect(load({ plan_unattended_max_issues: 0 }).plan_unattended_max_issues).toBe('0');
+  expect(load({ plan_unattended_max_issues: 40 }).plan_unattended_max_issues).toBe('40');
+  expect(planIssueLimitToSave('')).toEqual({ plan_unattended_max_issues: 25 });
+  expect(planIssueLimitToSave(' 0 ')).toEqual({ plan_unattended_max_issues: 0 });
+  expect(planIssueLimitToSave('1000')).toEqual({ plan_unattended_max_issues: 1000 });
+  for (const value of ['1001', '-1', '2.5', 'many']) expect(planIssueLimitToSave(value)).toEqual({});
 });
 
 it('names the ultrafix goal a target review score out of 10', () => {

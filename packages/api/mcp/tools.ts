@@ -35,6 +35,9 @@ import { callWorkflow, type WorkflowHandler } from './adapter.js';
 import { addTaskSubmissionTools, trackTaskSubmission } from './toolsTaskSubmissions.js';
 import { addPlanningTools } from './toolsPlanning.js';
 import { planEpicDispatch, type EpicDispatch } from './epicDispatchPolicy.js';
+import { implementPlanPreflight } from './implementPlanPreflight.js';
+import { implementPlanSpendCeiling, maxPlanCostUsdSchema } from './implementPlanSpendCeiling.js';
+import type { PlanPreflightOutcome } from '../routes/planPreflightGate.js';
 import { addPullRequestTools } from './toolsPullRequests.js';
 import { addContextTools, assertRelativePath } from './toolsContext.js';
 import { addAdministrationTools } from './toolsAdministration.js';
@@ -647,9 +650,15 @@ function graphQueueOptions(dispatch: EpicDispatch) {
   return dispatch.mode === 'graph' ? { mode: 'graph' as const, maxParallel: dispatch.maxParallel, dependsOn: dispatch.dependsOn } : {};
 }
 
+/** The Ultrafix settings a start records on its issues; none without runUltrafix. */
+async function implementationUltrafix(args: Args): Promise<{ ultrafixGoal: number | null; ultrafixMaxCycles: number | null }> {
+  if (!args.runUltrafix) return { ultrafixGoal: null, ultrafixMaxCycles: null };
+  return { ultrafixGoal: await resolveUltrafixGoal(args.ultrafixGoal), ultrafixMaxCycles: args.ultrafixMaxCycles };
+}
+
 /** A graph starts every ready issue up to its limit once ready; report what the queue holds now. */
-async function implementationResponse({ planId, issues, dispatch, executionId, results }: {
-  planId: string; issues: number[]; dispatch: EpicDispatch; executionId?: string; results: unknown[];
+async function implementationResponse({ planId, issues, dispatch, executionId, results, preflight }: {
+  planId: string; issues: number[]; dispatch: EpicDispatch; executionId?: string; results: unknown[]; preflight?: PlanPreflightOutcome;
 }) {
   const graphQueue = dispatch.mode === 'graph' ? await getEpicExecutionQueue(planId) : null;
   const started = graphQueue && graphQueue.executionId === executionId
@@ -657,7 +666,7 @@ async function implementationResponse({ planId, issues, dispatch, executionId, r
   return { status: 202, data: { planId, issues, executionMode: dispatch.mode,
     ...(executionId ? { executionId } : {}), ...(dispatch.mode === 'graph' ? { maxParallel: dispatch.maxParallel } : {}),
     advanceOn: dispatch.advanceOn, started, queued: [...dispatch.dispatchNow, ...dispatch.queued].filter(number => !started.includes(number)), results,
-    message: implementationMessage(dispatch.mode) } };
+    ...(preflight ? { preflight } : {}), message: implementationMessage(dispatch.mode) } };
 }
 
 function implementationMessage(mode: string): string {
@@ -684,18 +693,21 @@ export function addPlanImplementationTool(
   tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>, target: McpTool['target'],
 ): void {
   const { db, policy } = deps;
-  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. Paused plans hold the next issue. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal.', scope: 'execute', target,
-    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3) }).strict(), run: async ({ principal, args, operationId }) => {
+  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. Paused plans hold the next issue. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue.', scope: 'execute', target,
+    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
       const available = await validatePlanImplementation(principal, args, deps);
       const graphInput = await planGraphInput(db, args);
       const dispatch = planEpicDispatch({ issues: args.issues, planOrder: available.map(issue => issue.issue_number),
         useEpic: args.useEpic, epicExecution: args.epicExecution, epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length,
         maxParallel: args.maxParallel, ...graphInput });
+      // Stores maxPlanCostUsd and refuses a plan whose spend reached its ceiling; the preflight then reads the stored ceiling.
+      await implementPlanSpendCeiling(args);
+      // Refuses before any claim, queue row or dispatch.
+      const preflight = await implementPlanPreflight(args, dispatch);
       // A chain and a graph dispatch only their head now; the queue starts the rest.
       const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
       const queued = new Set(dispatch.queued);
-      const ultrafixGoal = args.runUltrafix ? await resolveUltrafixGoal(args.ultrafixGoal) : null;
-      const ultrafixMaxCycles = args.runUltrafix ? args.ultrafixMaxCycles : null;
+      const { ultrafixGoal, ultrafixMaxCycles } = await implementationUltrafix(args);
       const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
         const previous = await getEpicExecutionQueue(args.planId, { database: tx });
         if (previous?.unstarted) {
@@ -749,6 +761,7 @@ export function addPlanImplementationTool(
         return {};
       });
       const executionId = claimed.executionId;
+      await preflight?.recordAcknowledgement(principal.user.login || principal.user.id);
       const results = [];
       const prepareIssue = async (number: number) => {
         await policy.repository(principal, args.repository, true);
@@ -794,6 +807,6 @@ export function addPlanImplementationTool(
         }
         await readyEpicExecutionQueue(args.planId, executionId);
       }
-      return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results });
+      return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results, preflight: preflight?.outcome });
     } });
 }

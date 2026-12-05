@@ -7,7 +7,7 @@ import {
 import { REPOSITORY_EVENT_ALL_TYPES, isRepositoryEventDomain } from '../src/repositoryEventWait.js';
 
 test('the task domain is appended after the existing domains with its five event types', () => {
-  assert.deepEqual([...REPOSITORY_EVENT_DOMAINS], ['pull_request', 'epic_queue', 'plan_issue', 'task']);
+  assert.deepEqual([...REPOSITORY_EVENT_DOMAINS], ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task']);
   assert.deepEqual([...TASK_EVENT_TYPES], ['queued', 'started', 'completed', 'failed', 'cancelled']);
   assert.equal(REPOSITORY_EVENT_TYPES.task, TASK_EVENT_TYPES);
   assert.deepEqual([...TASK_TERMINAL_EVENT_TYPES], ['completed', 'failed', 'cancelled']);

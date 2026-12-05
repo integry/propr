@@ -132,6 +132,7 @@ const DRAFT_CONTEXT_FIELD_VALIDATORS = {
   runUltrafix: (value: unknown) => typeof value === 'boolean',
   ultrafixGoal: (value: unknown) => value === null || isFiniteNumber(value),
   ultrafixMaxCycles: (value: unknown) => value === null || isFiniteNumber(value),
+  maxPlanCostUsd: (value: unknown) => value === null || isFiniteNumber(value),
   epicLabel: (value: unknown) => typeof value === 'string',
 } satisfies Record<keyof DraftContextConfig, DraftFieldValidator>;
 

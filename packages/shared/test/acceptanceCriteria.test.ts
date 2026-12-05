@@ -4,6 +4,7 @@ import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
   MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA,
   evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, formatAcceptanceCriteriaList,
+  markdownBlocks,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -450,6 +451,29 @@ test('keeps the whitespace within a criterion and its evidence as written', () =
   assert.deepEqual(extractAcceptanceCriteria(body)[0], { id: 'AC1', text: 'Preserve the exact string `a  b`.' });
   const [result] = evaluateAcceptanceCriteria(extractAcceptanceCriteria(body).slice(0, 1), '- AC1: met — `test/a  b.test.ts` and `x\t\ty`');
   assert.equal(result.evidence, '`test/a  b.test.ts` and `x\t\ty`');
+});
+
+test('markdownBlocks slices the top-level blocks out of the text as written', () => {
+  const body = 'Goal.\n\nAcceptance criteria\n---\n- one\n  ```\n  code\n  ```\n\n<!-- note -->\n\n| a |\n| - |\n| 1 |';
+  const blocks = markdownBlocks(body);
+  assert.deepEqual(blocks.map(block => [block.type, body.slice(block.start, block.end)]), [
+    ['paragraph', 'Goal.'],
+    ['heading', 'Acceptance criteria\n---'],
+    ['list', '- one\n  ```\n  code\n  ```'],
+    ['html', '<!-- note -->'],
+    ['table', '| a |\n| - |\n| 1 |'],
+  ]);
+  assert.deepEqual(blocks.map(block => [block.depth, block.acceptanceHeading]), [[0, false], [2, true], [0, false], [0, false], [0, false]]);
+});
+
+test('markdownBlocks marks the block an acceptance heading is nested in', () => {
+  const body = 'Goal.\n\n- Plan\n  ## Acceptance criteria\n  - one';
+  assert.deepEqual(markdownBlocks(body).map(block => [block.type, block.acceptanceHeading]), [['paragraph', false], ['list', true]]);
+});
+
+test('markdownBlocks leaves out the last block the parse bounds may have cut', () => {
+  const body = `Goal.\n\n${Array.from({ length: 2_100 }, (_, index) => `line ${index}`).join('\n')}`;
+  assert.deepEqual(markdownBlocks(body).map(block => body.slice(block.start, block.end)), ['Goal.']);
 });
 
 const criteriaBody = (...items: string[]) => `## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;

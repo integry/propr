@@ -2,6 +2,7 @@ import React from 'react';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
 import { SETTINGS_CONTROL } from './settingsStyles';
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, MAX_PROVIDER_REPLACEMENTS_LIMIT } from '@propr/shared';
+import { DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES } from './parseLoadedData';
 
 interface WorkflowSettings {
   worker_concurrency: string;
@@ -9,6 +10,8 @@ interface WorkflowSettings {
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
   default_max_cost_usd: string;
+  default_max_plan_cost_usd: string;
+  plan_unattended_max_issues: string;
 }
 
 interface WorkflowSettingsSectionProps {
@@ -58,6 +61,45 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
           min={0}
           step="0.01"
           placeholder="No cap"
+          className={SETTINGS_CONTROL}
+        />
+      </SettingsField>
+
+      <SettingsField
+        label="Default plan spend ceiling (USD)"
+        htmlFor="default_max_plan_cost_usd"
+        helperText="Pauses a plan instead of starting its next issue once its spend reaches this amount, for plans without their own ceiling. Running work is not stopped. Empty or 0 means no ceiling."
+      >
+        <input
+          type="number"
+          id="default_max_plan_cost_usd"
+          name="default_max_plan_cost_usd"
+          value={settings.default_max_plan_cost_usd}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          min={0}
+          step="0.01"
+          placeholder="No ceiling"
+          className={SETTINGS_CONTROL}
+        />
+      </SettingsField>
+
+      <SettingsField
+        label="Unattended plan issue limit"
+        htmlFor="plan_unattended_max_issues"
+        helperText="Largest number of issues a plan may start as an epic or with auto-merge without acknowledging the preflight. 0 disables the check."
+      >
+        <input
+          type="number"
+          id="plan_unattended_max_issues"
+          name="plan_unattended_max_issues"
+          value={settings.plan_unattended_max_issues}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          min={0}
+          max={MAX_PLAN_UNATTENDED_MAX_ISSUES}
+          step={1}
+          placeholder={String(DEFAULT_PLAN_UNATTENDED_MAX_ISSUES)}
           className={SETTINGS_CONTROL}
         />
       </SettingsField>

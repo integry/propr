@@ -15,6 +15,7 @@ import {
 } from './epicMergeProgressRetry.js';
 import { getUltrafixStateRedis } from './checkRunHelpers.js';
 import { db } from '../db/connection.js';
+import { recordPlanEpicPullRequest } from '../services/taskPlanning/planSpendSources.js';
 import type { PlanIssue } from '../config/planIssueManager.js';
 import { buildEpicPRBody, fetchIssueDetails, loadEpicBodyIssueNumbers } from './epicPRBody.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
@@ -349,9 +350,21 @@ async function applyEpicMergeProgress(
     // Even an unchanged comment must not release an obligation using a target
     // that became invalid during the awaited progress reads/writes.
     await assertCurrentTarget();
+    await recordEpicPullRequestQuietly(repository, epicBranch, epicPrNumber, correlatedLogger);
     // The count changed: the epic's title, status block and progress comment activity follow in one status update.
     requestPullRequestStatusSync(repository, epicPrNumber);
     return true;
+}
+
+/** Records the epic PR number on its plan, for the plan spend; a failed write is logged, never thrown. */
+async function recordEpicPullRequestQuietly(
+    repository: string, epicBranch: string, prNumber: number, correlatedLogger: ReturnType<typeof logger.withCorrelation>,
+): Promise<void> {
+    try {
+        await recordPlanEpicPullRequest(db, { repository, epicBranch, prNumber });
+    } catch (error) {
+        correlatedLogger.debug({ repository, epicBranch, prNumber, error: (error as Error).message }, 'Could not record the epic PR number on its plan');
+    }
 }
 
 /**

@@ -970,6 +970,8 @@ bodies, comments, prompts, logs or diffs.
 | `epic_queue.blocked` | The queue head is blocked | `headIssue`, `blockedReason` |
 | `epic_queue.completed` | The queue finished | `fromIssue`, `cursor` |
 | `plan_issue.status_changed` | A plan issue changed status | `from`, `to` |
+| `plan.preflight_acknowledged` | An unattended plan start overrode its preflight errors | `codes`, `errorIssues`, `warningCodes`, `issueCount`, `acknowledgedBy`, `source` |
+| `plan.paused` | The plan spend ceiling paused the plan | `reason`, `spentUsd`, `ceilingUsd`, `source` |
 | `task.queued`, `task.started` | A task was queued, or started running | `taskId`, `kind`, `issueNumber`, `prNumber`, `agent`, `model`, `attempts` |
 | `task.completed`, `task.failed`, `task.cancelled` | A task finished | The `task.queued` fields and `status`, `terminalReason`, `durationMs`, `pullRequest`, `failureCategory` |
 

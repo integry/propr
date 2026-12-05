@@ -26,7 +26,7 @@ export function blockedNotificationKey(event: Pick<EpicQueueBlockedEvent, 'execu
 
 type Draft = { user_id?: string | null; repository?: string | null; name?: string | null };
 
-async function repositoryNotificationsEnabled(repository: string): Promise<boolean> {
+export async function repositoryNotificationsEnabled(repository: string): Promise<boolean> {
   const { loadMonitoredReposRaw } = await import('../../config/configManager.js');
   const entries = (await loadMonitoredReposRaw()).filter(entry => entry.name.toLowerCase() === repository.toLowerCase());
   // Mirrors the Inbox projection: disabled only when every configured entry opts out.
@@ -43,9 +43,9 @@ async function recipientsFor(database: Knex, draft: Draft): Promise<Array<{ user
   return [...ids].map(userId => ({ userId, pushEnabled: true }));
 }
 
-function planLabel(draft: Draft): string {
+export function planLabel(draft: Draft, fallback = 'an epic plan'): string {
   const name = typeof draft.name === 'string' ? draft.name.trim() : '';
-  return name && name !== 'Untitled Plan' ? name : 'an epic plan';
+  return name && name !== 'Untitled Plan' ? name : fallback;
 }
 
 async function notify(database: Knex, event: EpicQueueBlockedEvent, draft: Draft): Promise<void> {

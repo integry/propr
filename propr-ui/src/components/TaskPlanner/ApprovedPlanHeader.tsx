@@ -19,7 +19,9 @@ interface PlanHeaderActionsProps {
   /** Issues are being written to GitHub; revising now would race the run and orphan issues. */
   isCreatingIssues?: boolean;
 }
-const PlanStatusBadges: React.FC<{ draftStatus: string; isPaused: boolean; iconOnly?: boolean }> = ({ draftStatus, isPaused, iconOnly = false }) => (
+/** A pause the plan spend ceiling made reads differently from a manual one. */
+const pauseLabel = (pauseReason?: string | null) => pauseReason === 'spend_ceiling' ? 'Paused: spend ceiling' : 'Paused';
+const PlanStatusBadges: React.FC<{ draftStatus: string; isPaused: boolean; pauseReason?: string | null; iconOnly?: boolean }> = ({ draftStatus, isPaused, pauseReason = null, iconOnly = false }) => (
   <>
     {draftStatus === 'merged' && (
       <span className="px-2 py-1 rounded text-xs font-medium bg-slate-100 text-slate-600 flex items-center gap-1 flex-shrink-0" title="Merged">
@@ -27,8 +29,9 @@ const PlanStatusBadges: React.FC<{ draftStatus: string; isPaused: boolean; iconO
       </span>
     )}
     {isPaused && (
-      <span className="px-2 py-1 rounded text-xs font-medium bg-orange-100 text-orange-700 flex items-center gap-1 flex-shrink-0" title="Paused">
-        <Pause size={12} />{!iconOnly && <span>Paused</span>}
+      <span data-testid="plan-paused-badge" className="px-2 py-1 rounded text-xs font-medium bg-orange-100 text-orange-700 flex items-center gap-1 flex-shrink-0"
+        title={pauseReason === 'spend_ceiling' ? 'Paused because the plan reached its spend ceiling' : 'Paused manually'}>
+        <Pause size={12} />{!iconOnly && <span>{pauseLabel(pauseReason)}</span>}
       </span>
     )}
   </>
@@ -111,11 +114,13 @@ interface PlanHeaderSummaryProps {
   planName: string;
   draftStatus: string;
   isPaused: boolean;
+  /** `spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause. */
+  pauseReason?: string | null;
   repository: string;
   baseBranch: string;
   initialPrompt?: string | null;
 }
-const PlanHeaderSummary: React.FC<PlanHeaderSummaryProps> = ({ planName, draftStatus, isPaused, repository, baseBranch, initialPrompt }) => (
+const PlanHeaderSummary: React.FC<PlanHeaderSummaryProps> = ({ planName, draftStatus, isPaused, pauseReason, repository, baseBranch, initialPrompt }) => (
   // One header line: the title takes all the room the chips and the step switcher leave, and the actions
   // give up their labels before the title gives up its text.
   <div className="flex min-w-0 flex-1 items-center gap-x-4">
@@ -135,7 +140,7 @@ const PlanHeaderSummary: React.FC<PlanHeaderSummaryProps> = ({ planName, draftSt
     <h1 className="min-w-0 flex-1 truncate text-lg font-semibold text-gray-900" title={planName}>
       {planName}
     </h1>
-    <PlanStatusBadges draftStatus={draftStatus} isPaused={isPaused} />
+    <PlanStatusBadges draftStatus={draftStatus} isPaused={isPaused} pauseReason={pauseReason} />
     {/* Clusters are separated by the row's flex gap alone; no drawn or typed dividers between them. */}
     {initialPrompt && (
       <div className="hidden md:block"><OriginalPromptPopover prompt={initialPrompt} buttonClassName={HEADER_TOOLBAR_BUTTON_CLASS} labelClassName="hidden 2xl:inline" /></div>
@@ -173,12 +178,12 @@ function buildMobileMenuItems({ draftStatus, isPaused, isPauseLoading, isRevisin
  * on its own line with a compact GitHub link and the "…" menu.
  */
 const MobilePlanHeader: React.FC<ApprovedPlanHeaderProps> = (props) => {
-  const { planName, draftStatus, isPaused, repository, baseBranch, repoUrl, isDeleting, isReadOnly = false, onDelete } = props;
+  const { planName, draftStatus, isPaused, pauseReason, repository, baseBranch, repoUrl, isDeleting, isReadOnly = false, onDelete } = props;
   return (
     <div data-testid="approved-plan-mobile-header" className="flex flex-col gap-1.5 border-b border-gray-200 bg-gray-100 px-4 py-2 flex-shrink-0">
       <div className="flex items-center gap-2">
         {repository && <StudioScopePill repository={repository} baseBranch={baseBranch} />}
-        <PlanStatusBadges draftStatus={draftStatus} isPaused={isPaused} iconOnly />
+        <PlanStatusBadges draftStatus={draftStatus} isPaused={isPaused} pauseReason={pauseReason} iconOnly />
         <StudioPhaseSwitcher className="ml-auto" />
       </div>
       <div className="flex items-center gap-1">
@@ -212,10 +217,10 @@ const MobilePlanHeader: React.FC<ApprovedPlanHeaderProps> = (props) => {
 export const ApprovedPlanHeader: React.FC<ApprovedPlanHeaderProps> = (props) => {
   const isMobile = useIsMobile(768);
   if (isMobile) return <MobilePlanHeader {...props} />;
-  const { planName, draftStatus, isPaused, repository, baseBranch, initialPrompt, ...actions } = props;
+  const { planName, draftStatus, isPaused, pauseReason, repository, baseBranch, initialPrompt, ...actions } = props;
   return (
     <div data-testid="approved-plan-header" className="flex items-center justify-between gap-x-4 border-b border-gray-200 bg-gray-100 px-6 py-2 flex-shrink-0">
-      <PlanHeaderSummary planName={planName} draftStatus={draftStatus} isPaused={isPaused} repository={repository} baseBranch={baseBranch} initialPrompt={initialPrompt} />
+      <PlanHeaderSummary planName={planName} draftStatus={draftStatus} isPaused={isPaused} pauseReason={pauseReason} repository={repository} baseBranch={baseBranch} initialPrompt={initialPrompt} />
       <PlanHeaderActions draftStatus={draftStatus} isPaused={isPaused} {...actions} />
     </div>
   );

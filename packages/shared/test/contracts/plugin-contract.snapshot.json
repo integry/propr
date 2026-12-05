@@ -945,7 +945,7 @@
     "envelope": {
       "seq": "number",
       "repository": "string",
-      "domain": "\"epic_queue\" | \"plan_issue\" | \"pull_request\" | \"task\"",
+      "domain": "\"epic_queue\" | \"plan\" | \"plan_issue\" | \"pull_request\" | \"task\"",
       "type": "string",
       "entityId": "string",
       "prNumber": "number | null",
@@ -1022,6 +1022,20 @@
       "plan_issue.status_changed": {
         "from": "string | null",
         "to": "string"
+      },
+      "plan.preflight_acknowledged": {
+        "codes": "string[]",
+        "errorIssues": "number[]",
+        "warningCodes": "string[]",
+        "issueCount": "number",
+        "acknowledgedBy": "string",
+        "source": "string"
+      },
+      "plan.paused": {
+        "reason": "string",
+        "spentUsd": "number",
+        "ceilingUsd": "number",
+        "source": "string"
       },
       "task.queued": {
         "taskId": "string",
@@ -1334,7 +1348,7 @@
       "RepositoryEvent.repository": "string",
       "RepositoryEvent.seq": "number",
       "RepositoryEvent.type": "string",
-      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"task\"",
+      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"plan\" | \"task\"",
       "clampPluginRetryAfter()": "(ms: number) => number",
       "definePluginHandler()": "<I extends PluginHandlerInput, R extends PluginHandlerResultValue = void>(handler: PluginHandler<I, R>) => PluginHandler<I, R>",
       "definePluginWebhookResponder()": "(responder: PluginWebhookResponder) => PluginWebhookResponder",

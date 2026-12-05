@@ -34,6 +34,8 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
     await database('plan_issues').where({ draft_id: draftId, issue_number: issueNumber }).update(updates);
   },
 } });
+// The real start stores (or, without a spend ceiling, clears) the plan budget in Redis.
+await mock.module('../src/budget/runCostCapStore.js', { namedExports: { storeIssuePlanBudget: async () => {} } });
 await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryProcessingLabels: () => ['AI'] } });
 await mock.module('../src/agents/AgentRegistry.js', { namedExports: { AgentRegistry: { getInstance: () => ({
   ensureInitialized: async () => {}, getAgentByAlias: () => undefined, getAllAgents: () => [],

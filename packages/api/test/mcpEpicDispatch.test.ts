@@ -52,6 +52,9 @@ const githubRoutes: GithubRoute[] = [
     return { data };
   }],
 ];
+// Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
+const budgetStore = await import('../../core/src/budget/runCostCapStore.js');
+await mock.module('../../core/src/budget/runCostCapStore.js', { namedExports: { ...budgetStore, storeIssuePlanBudget: async () => {} } });
 const auth = await import('../../core/src/auth/githubAuth.js');
 await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth,
   getAuthenticatedOctokit: async () => {
@@ -166,11 +169,16 @@ async function completePlanIssue(issueNumber: number) {
 }
 
 
+const PREFLIGHT_READY_BODY = `${'Describe the change in enough detail for an unattended run. '.repeat(4)}\n\n## Acceptance criteria\n\n- [ ] It works.\n`;
+
 beforeEach(async () => {
+  await database('repository_events').where({ domain: 'plan' }).delete();
   await database('task_drafts').delete();
   await database('mcp_records').delete();
   await database('mcp_operations').delete();
-  await database('task_drafts').insert({ draft_id: planId, user_id: 'user', repository, status: 'executed', context_config: JSON.stringify({ epicLabel: 'base-epic' }) });
+  // Published items with parseable acceptance criteria, so unattended starts pass their preflight.
+  await database('task_drafts').insert({ draft_id: planId, user_id: 'user', repository, status: 'executed', context_config: JSON.stringify({ epicLabel: 'base-epic' }),
+    plan_json: JSON.stringify([10, 20, 30, 40].map(issue_number => ({ title: `Issue ${issue_number}`, body: PREFLIGHT_READY_BODY, implementation: 'x', issue_number }))) });
   await database('plan_issues').insert([10, 20, 30, 40].map(issue_number => ({ draft_id: planId, repository, issue_number, status: 'pending' })));
   dispatches.length = 0; headSelections.length = 0; updates.length = 0; githubCalls.length = 0; labelCalls.length = 0; issueLabels.clear();
   for (const number of [10, 20, 30, 40]) issueLabels.set(number, ['llm-old', 'base-old', 'auto-merge']);
@@ -527,7 +535,10 @@ test('a sparse imported plan publishes and executes as an epic', async () => {
   await database('plan_issues').where({ draft_id: planId }).update(models[0]);
 
   epicPR = { number: 999, labels: [] };
-  assert.equal((await startFromUI(10, true)).status, 200);
+  // Sparse items carry no acceptance criteria: the preflight refuses until the start acknowledges it.
+  assert.equal((await startFromUI(10, true)).status, 409);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+  assert.equal((await startFromUI(10, true, true, { acknowledgePreflight: true })).status, 200);
   assert.deepEqual((await core.getEpicExecutionQueue(planId))?.issues, [10, 20]);
   for (const number of [10, 20]) {
     await completePlanIssue(number);
@@ -1290,6 +1301,207 @@ test('implement_plan for a new issue is accepted once the plan\'s epic queue has
   const result = await run({ issues: [40], idempotencyKey: 'epic-request-2' });
   assert.equal(result.status, 202);
   assert.deepEqual(dispatches, [10, 40]);
+});
+
+// --- Unattended start preflight -------------------------------------------------------------
+
+async function setPlanBodies(bodies: Record<number, string>) {
+  const plan = JSON.parse((await database('task_drafts').where({ draft_id: planId }).first()).plan_json) as Array<{ issue_number: number; body: string }>;
+  await database('task_drafts').where({ draft_id: planId }).update({ plan_json: JSON.stringify(plan.map(item => ({ ...item, body: bodies[item.issue_number] ?? item.body }))) });
+}
+
+async function preflightEvents() {
+  return (await database('repository_events').where({ domain: 'plan', type: 'preflight_acknowledged', plan_id: planId }))
+    .map(row => JSON.parse(row.payload) as { codes: string[]; errorIssues: number[]; acknowledgedBy: string; source: string });
+}
+
+const preflightRefusal = (error: unknown) => {
+  assert.ok(error instanceof McpError);
+  assert.equal(error.code, 'PREFLIGHT_FAILED');
+  assert.equal(error.status, 409);
+  return (error.details as { preflight: { errors: Array<{ code: string; issueNumber: number | null }>; warnings: Array<{ code: string }> } }).preflight;
+};
+
+test('preflight: a 30-issue epic start with the default limit is refused and nothing starts', async () => {
+  const numbers = Array.from({ length: 30 }, (_, index) => 101 + index);
+  await database('plan_issues').where({ draft_id: planId }).delete();
+  await database('plan_issues').insert(numbers.map(issue_number => ({ draft_id: planId, repository, issue_number, status: 'pending' })));
+  await database('task_drafts').where({ draft_id: planId }).update({ plan_json: JSON.stringify(numbers.map(issue_number => ({
+    title: `Issue ${issue_number}`, body: PREFLIGHT_READY_BODY, implementation: 'x', issue_number }))) });
+  let preflight: ReturnType<typeof preflightRefusal> | undefined;
+  await assert.rejects(run({ issues: numbers }), error => { preflight = preflightRefusal(error); return true; });
+  assert.deepEqual(preflight!.errors.map(entry => entry.code), ['ISSUE_COUNT_EXCEEDED']);
+  assert.deepEqual(dispatches, []);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+});
+
+test('preflight: plan_unattended_max_issues 0 disables only the count check', async () => {
+  await core.savePlanUnattendedMaxIssues(0);
+  try {
+    const numbers = Array.from({ length: 30 }, (_, index) => 101 + index);
+    await database('plan_issues').where({ draft_id: planId }).delete();
+    await database('plan_issues').insert(numbers.map(issue_number => ({ draft_id: planId, repository, issue_number, status: 'pending' })));
+    await database('task_drafts').where({ draft_id: planId }).update({ plan_json: JSON.stringify(numbers.map(issue_number => ({
+      title: `Issue ${issue_number}`, body: issue_number === 105 ? 'none' : PREFLIGHT_READY_BODY, implementation: 'x', issue_number }))) });
+    let preflight: ReturnType<typeof preflightRefusal> | undefined;
+    await assert.rejects(run({ issues: numbers }), error => { preflight = preflightRefusal(error); return true; });
+    assert.deepEqual(preflight!.errors.map(entry => [entry.code, entry.issueNumber]), [['MISSING_ACCEPTANCE_CRITERIA', 105]]);
+  } finally {
+    await core.savePlanUnattendedMaxIssues(25);
+  }
+});
+
+test('preflight: MCP refuses an issue without acceptance criteria, naming it, then proceeds when acknowledged', async () => {
+  await setPlanBodies({ 30: `${'No criteria here. '.repeat(20)}` });
+  let preflight: ReturnType<typeof preflightRefusal> | undefined;
+  await assert.rejects(run(), error => { preflight = preflightRefusal(error); return true; });
+  assert.deepEqual(preflight!.errors.map(entry => [entry.code, entry.issueNumber]), [['MISSING_ACCEPTANCE_CRITERIA', 30]]);
+  assert.deepEqual(dispatches, []);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+
+  const result = await run({ acknowledgePreflight: true });
+  assert.equal(result.status, 202);
+  assert.deepEqual(dispatches, [10]);
+  const data = result.data as { preflight: { acknowledged: boolean; errors: Array<{ code: string }> } };
+  assert.equal(data.preflight.acknowledged, true);
+  assert.deepEqual(data.preflight.errors.map(entry => entry.code), ['MISSING_ACCEPTANCE_CRITERIA']);
+  const events = await preflightEvents();
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].codes, ['MISSING_ACCEPTANCE_CRITERIA']);
+  assert.deepEqual(events[0].errorIssues, [30]);
+  assert.equal(events[0].acknowledgedBy, 'user');
+  assert.equal(events[0].source, 'mcp');
+});
+
+test('preflight: warnings alone never refuse and are returned with the start', async () => {
+  await setPlanBodies({ 10: '## Acceptance criteria\n\n- It works.\n' });
+  const result = await run();
+  assert.equal(result.status, 202);
+  const data = result.data as { preflight: { acknowledged: boolean; errors: unknown[]; warnings: Array<{ code: string; issueNumber: number | null }> } };
+  assert.deepEqual(data.preflight.errors, []);
+  assert.equal(data.preflight.acknowledged, false);
+  assert.deepEqual(data.preflight.warnings.map(entry => [entry.code, entry.issueNumber]), [['SHORT_ISSUE_BODY', 10], ['NO_SPEND_CEILING', null]]);
+  assert.deepEqual(await preflightEvents(), []);
+});
+
+test('preflight: an MCP start without useEpic or autoMerge runs none', async () => {
+  await setPlanBodies({ 10: 'no criteria' });
+  const result = await run({ issues: [10], useEpic: false });
+  assert.equal(result.status, 202);
+  assert.equal((result.data as Record<string, unknown>).preflight, undefined);
+  assert.deepEqual(dispatches, [10]);
+});
+
+test('preflight: an MCP auto-merge start without an epic is checked', async () => {
+  await setPlanBodies({ 10: 'no criteria' });
+  await assert.rejects(run({ issues: [10], useEpic: false, autoMerge: true }), error => {
+    assert.deepEqual(preflightRefusal(error).errors.map(entry => entry.issueNumber), [10]);
+    return true;
+  });
+  assert.deepEqual(dispatches, []);
+});
+
+test('preflight: a dependency neither selected nor merged refuses the start', async () => {
+  await database('plan_issues').where({ draft_id: planId, issue_number: 30 }).update({ depends_on_issues: JSON.stringify([20]) });
+  await assert.rejects(run({ issues: [10, 30] }), error => {
+    assert.deepEqual(preflightRefusal(error).errors.map(entry => [entry.code, entry.issueNumber]), [['UNMET_DEPENDENCY', 30]]);
+    return true;
+  });
+  await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).update({ status: 'merged' });
+  assert.equal((await run({ issues: [10, 30] })).status, 202);
+});
+
+test('preflight: get_plan reports the same errors and warnings a start would', async () => {
+  await setPlanBodies({ 20: 'missing' });
+  const read = (await getPlan.run({ principal, args: { repository, planId } } as never)).data as {
+    preflight: { errors: unknown[]; warnings: unknown[]; assumes: { issues: number[]; executionMode: string } } };
+  let preflight: ReturnType<typeof preflightRefusal> | undefined;
+  await assert.rejects(run({ issues: [10, 20, 30, 40] }), error => { preflight = preflightRefusal(error); return true; });
+  assert.deepEqual(read.preflight.assumes, { issues: [10, 20, 30, 40], executionMode: 'sequential' });
+  assert.deepEqual(read.preflight.errors, preflight!.errors);
+  assert.deepEqual(read.preflight.warnings, preflight!.warnings);
+});
+
+test('preflight: the REST epic start is refused, then proceeds when acknowledged', async () => {
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  await setPlanBodies({ 40: 'missing' });
+  const refused = await startFromUI(10);
+  assert.equal(refused.status, 409);
+  const body = refused.body as { code: string; preflight: { errors: Array<{ code: string; issueNumber: number }> } };
+  assert.equal(body.code, 'PREFLIGHT_FAILED');
+  assert.deepEqual(body.preflight.errors.map(entry => [entry.code, entry.issueNumber]), [['MISSING_ACCEPTANCE_CRITERIA', 40]]);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+  assert.equal(labelCalls.some(call => call.labels.includes('AI')), false);
+
+  const started = await startFromUI(10, false, true, { acknowledgePreflight: true });
+  assert.equal(started.status, 200);
+  assert.equal((started.body as { preflight: { acknowledged: boolean } }).preflight.acknowledged, true);
+  assert.deepEqual((await core.getEpicExecutionQueue(planId))?.issues, [10, 20, 30, 40]);
+  const events = await preflightEvents();
+  assert.deepEqual(events.map(event => [event.codes, event.source]), [[['MISSING_ACCEPTANCE_CRITERIA'], 'rest']]);
+});
+
+test('preflight: a REST start with warnings only succeeds and returns them', async () => {
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  const started = await startFromUI(10, true, false);
+  assert.equal(started.status, 200);
+  const preflight = (started.body as { preflight: { errors: unknown[]; warnings: Array<{ code: string }> } }).preflight;
+  assert.deepEqual(preflight.errors, []);
+  assert.deepEqual(preflight.warnings.map(entry => entry.code), ['NO_SPEND_CEILING']);
+});
+
+test('preflight: a single REST start without useEpic or autoMerge runs none', async () => {
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  await setPlanBodies({ 10: 'missing', 20: 'missing' });
+  const started = await startFromUI(10, false, false);
+  assert.equal(started.status, 200);
+  assert.equal((started.body as Record<string, unknown> | undefined)?.preflight, undefined);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+});
+
+test('preflight: REST Queue Remaining is refused before any queue row, and an invalid acknowledgement is a 400', async () => {
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ useEpic: true, epicLabel: 'base-epic' }) });
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  await database('plan_issues').where({ draft_id: planId, issue_number: 10 }).update({ status: 'processing' });
+  await setPlanBodies({ 30: 'missing' });
+  const refused = await queueRemainingFromUI();
+  assert.equal(refused.status, 409);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+  assert.equal((await queueRemainingFromUI({ acknowledgePreflight: 'yes' })).status, 400);
+  const queued = await queueRemainingFromUI({ acknowledgePreflight: true });
+  assert.equal(queued.status, 200);
+  assert.deepEqual(queued.body.queued, [20, 30, 40]);
+});
+
+test('preflight: both 409 shapes of the REST start and Queue Remaining match the documented PlanStartRefusal', async () => {
+  const { PlanPreflightRefusal, PlanStartRefusal } = await import('../openapi/schemasPlanQueue.js');
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+
+  const notFirst = await startFromUI(20);
+  assert.equal(notFirst.status, 409);
+  assert.equal(PlanStartRefusal.safeParse(notFirst.body).success, true);
+  assert.equal(PlanPreflightRefusal.safeParse(notFirst.body).success, false);
+
+  await setPlanBodies({ 40: 'missing' });
+  const preflightRefused = await startFromUI(10);
+  assert.equal(preflightRefused.status, 409);
+  assert.equal(PlanPreflightRefusal.safeParse(preflightRefused.body).success, true);
+  assert.equal(PlanStartRefusal.safeParse(preflightRefused.body).success, true);
+
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ useEpic: true, epicLabel: 'base-epic' }) });
+  await database('plan_issues').where({ draft_id: planId, issue_number: 10 }).update({ status: 'processing' });
+  const queueRefused = await queueRemainingFromUI();
+  assert.equal(queueRefused.status, 409);
+  assert.equal(PlanPreflightRefusal.safeParse(queueRefused.body).success, true);
+  assert.equal(PlanStartRefusal.safeParse(queueRefused.body).success, true);
+
+  await database('plan_issues').where({ draft_id: planId }).whereNot({ issue_number: 10 }).update({ status: 'completed' });
+  const nothingPending = await queueRemainingFromUI();
+  assert.equal(nothingPending.status, 409);
+  assert.equal(nothingPending.body.error, 'There are no pending issues to queue.');
+  assert.equal(PlanStartRefusal.safeParse(nothingPending.body).success, true);
+  assert.equal(PlanPreflightRefusal.safeParse(nothingPending.body).success, false);
 });
 
 // Planner Studio initialises its Execution toggles from the draft's context_config.

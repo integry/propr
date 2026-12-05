@@ -9,6 +9,7 @@ import {
   getAuthenticatedOctokit,
   logger,
   storeIssueCostCapOverride,
+  storeIssuePlanBudget,
   type PlanIssue
 } from '@propr/core';
 import { PlanIssueStatus } from '@propr/core';
@@ -38,6 +39,8 @@ import {
 } from './planIssueRouteUtils.js';
 import { assertConsistentWithRunningEpic, enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
+import { restStartPreflight, sendPlanPreflightError } from './planPreflightGate.js';
+import { applyRequestPlanSpendCeiling, sendPlanSpendCeilingError } from './planSpendCeilingGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
 }
@@ -143,8 +146,12 @@ function sendIssueConfigSyncReconciliationError(res: Response, error: IssueConfi
 type ImplementationModel = { agent_alias: string; model_name: string };
 interface ImplementIssueBody {
   repository?: unknown;
+  /** Start despite preflight errors of an epic or auto-merge start; the acknowledgement is journaled. */
+  acknowledgePreflight?: unknown;
   /** Per-task spend cap in USD for this implementation; 0 clears an earlier one. */
   max_cost_usd?: unknown;
+  /** The plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. */
+  maxPlanCostUsd?: unknown;
   useEpic?: unknown;
   autoMerge?: unknown;
   models?: unknown;
@@ -262,6 +269,8 @@ async function implementLoadedIssue(params: {
   body: ImplementIssueBody;
   models?: ImplementationModel[];
   planIssue: PlanIssue;
+  /** What is left of the plan spend ceiling, or null without one. */
+  planBudgetUsd: number | null;
 }): Promise<unknown> {
   const { draftId, issueNumber, userId, owner, repo, draft, contextConfig, implementationSettings, body, models, planIssue } = params;
   const maxCostUsd = parseImplementationCostCap(body.max_cost_usd, message => new ImplementationRequestError(400, message));
@@ -281,6 +290,9 @@ async function implementLoadedIssue(params: {
   const effectivePlanIssue = buildEffectivePlanIssue(issueForImplementation, body);
   // Stored before the trigger label so whichever worker picks the issue up applies it.
   if (maxCostUsd !== undefined) await storeIssueCostCapOverride(`${owner}/${repo}`, issueNumber, maxCostUsd);
+  // Under a plan spend ceiling the run is capped at the remaining plan budget when that is lower;
+  // without one (null) a budget an earlier start of this issue stored is cleared.
+  await storeIssuePlanBudget(`${owner}/${repo}`, issueNumber, params.planBudgetUsd);
   return runIssueImplementation({ ...context, draftId, planIssue: effectivePlanIssue, models });
 }
 function parseIssueNumberParam(req: FlatRequest, res: Response): number | null {
@@ -296,6 +308,7 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
     res.status(409).json({ error: error.message });
     return;
   }
+  if (sendPlanSpendCeilingError(res, error) || sendPlanPreflightError(res, error)) return;
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
     res.status(error.status).json({ error: error.message });
     return;
@@ -329,11 +342,16 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
-      const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber });
+      // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
+      const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
+      const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
-      const queued = { draftId, issueNumber, repository: `${target.owner}/${target.repo}`, contextConfig: target.contextConfig, implement,
+      const repository = `${target.owner}/${target.repo}`;
+      // Only the unattended (epic or auto-merge) paths call it; one issue started by hand runs no preflight.
+      const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? scheduling.mode : 'auto-merge', body: target.body });
+      const queued = { draftId, issueNumber, repository, contextConfig: target.contextConfig, implement, preflight: preflight.run,
         headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
       if (enqueueEpics) await assertConsistentWithRunningEpic(draftId, Boolean(useEpic));
       let result: unknown;
@@ -341,7 +359,7 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       else if (enqueueEpics && autoMerge) result = await enqueueAutoMergeImplementation(queued);
       else result = await implement();
       await recordStartedImplementationSettings(draftId, target.implementationSettings);
-      res.json(result);
+      res.json(await preflight.finish(result, req.user!.login || req.user!.id));
     } catch (error) {
       sendImplementIssueError(res, error);
     }

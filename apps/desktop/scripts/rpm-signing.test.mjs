@@ -26,7 +26,19 @@ async function key(root, name, historical = false) {
   await mkdir(home, { mode: 0o700 });
   const args = ['--homedir', home, ...(historical ? ['--faked-system-time', '1577836800'] : []), '--batch', '--pinentry-mode', 'loopback', '--passphrase-fd', '0'];
   const passphrase = 'disposable-test-passphrase';
-  run('gpg', [...args, '--quick-generate-key', `${name} <${name}@example.invalid>`, 'rsa2048', 'sign', '1d'], { input: passphrase });
+  const generate = () => run('gpg', [...args, '--quick-generate-key', `${name} <${name}@example.invalid>`, 'rsa2048', 'sign', '1d'], { input: passphrase });
+  try {
+    generate();
+  } catch (error) {
+    // GnuPG has intermittently failed to self-sign these disposable keys in CI.
+    // Retry only this generation error once, with a fresh keyring at the same
+    // path because callers address the key home as join(root, name).
+    if (error.status !== 2 || !/^gpg: key generation failed: Corrupted protection$/m.test(error.stderr)) throw error;
+    spawnSync('gpgconf', ['--homedir', home, '--kill', 'gpg-agent'], { stdio: 'ignore' });
+    await rm(home, { recursive: true, force: true });
+    await mkdir(home, { mode: 0o700 });
+    generate();
+  }
   const listing = run('gpg', ['--homedir', home, '--with-colons', '--list-keys']);
   const fingerprint = listing.split('\n').find(line => line.startsWith('fpr:')).split(':')[9];
   const publicKey = run('gpg', ['--homedir', home, '--armor', '--export', fingerprint]);
