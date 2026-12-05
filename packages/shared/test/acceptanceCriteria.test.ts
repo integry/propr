@@ -234,6 +234,13 @@ test('bounds the count and the length of each criterion', () => {
   assert.ok(long.text.endsWith('…'));
 });
 
+test('the count and length bounds can be lifted', () => {
+  const many = ['## Acceptance criteria', ...Array.from({ length: MAX_ACCEPTANCE_CRITERIA + 5 }, (_, index) => `- item ${index + 1}`)].join('\n');
+  assert.equal(extractAcceptanceCriteria(many, { maxCriteria: Infinity }).length, MAX_ACCEPTANCE_CRITERIA + 5);
+  const text = 'x'.repeat(MAX_ACCEPTANCE_CRITERION_LENGTH * 3);
+  assert.deepEqual(extractAcceptanceCriteria(`## Acceptance criteria\n- ${text}`, { maxLength: Infinity }), [{ id: 'AC1', text }]);
+});
+
 test('parses adversarial bodies in linear time', () => {
   const started = Date.now();
   extractAcceptanceCriteria(`## Acceptance criteria\n- ${'<!--'.repeat(20_000)}${' #'.repeat(20_000)}\n${'#'.repeat(30_000)}`);

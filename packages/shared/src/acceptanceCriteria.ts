@@ -205,11 +205,15 @@ function joinParts(parts: readonly string[]): string {
  * criteria" (case-insensitive, any ATX or setext level), up to the next heading
  * of the same or a higher level. Each item is one criterion, worded as in the
  * source; nested items and headings inside the item are folded into it. Code,
- * HTML (including comments) and block quotes are dropped. At most
+ * HTML (including comments) and block quotes are dropped. By default at most
  * MAX_ACCEPTANCE_CRITERIA criteria of at most MAX_ACCEPTANCE_CRITERION_LENGTH
- * characters each.
+ * characters each; `limits` overrides either bound (`Infinity` for none).
  */
-export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
+export function extractAcceptanceCriteria(
+    body: string | null | undefined,
+    limits: { maxCriteria?: number; maxLength?: number } = {},
+): AcceptanceCriterion[] {
+    const { maxCriteria = MAX_ACCEPTANCE_CRITERIA, maxLength = MAX_ACCEPTANCE_CRITERION_LENGTH } = limits;
     if (!body) return [];
     const document = parse(body);
     const heading = findAcceptanceHeading(document.tree);
@@ -220,8 +224,8 @@ export function extractAcceptanceCriteria(body: string | null | undefined): Acce
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
         .filter(text => !EMPTY_TASK.test(text))
         .filter(Boolean)
-        .slice(0, MAX_ACCEPTANCE_CRITERIA)
-        .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
+        .slice(0, maxCriteria)
+        .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, maxLength) }));
 }
 
 /** `- AC1: text` lines for prompts; empty without criteria. */

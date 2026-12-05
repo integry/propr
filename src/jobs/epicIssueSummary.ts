@@ -4,8 +4,8 @@
  * The summaries share a total character budget, divided across the merged
  * issues with a floor and a ceiling per issue; an issue shorter than its
  * share leaves the rest to the others. An issue body that fits its
- * allowance is carried unchanged. A longer one keeps, in this order of
- * priority, its opening (the goal), its acceptance criteria and then the
+ * allowance is carried exactly as written. A longer one keeps, in this order
+ * of priority, its opening (the goal), its acceptance criteria and then the
  * rest of the body from the top, each cut at a sentence or list-item
  * boundary, and ends with a marker saying the summary is shortened.
  */
@@ -14,7 +14,10 @@ import { extractAcceptanceCriteria } from '@propr/shared';
 
 /** Total characters of issue summaries in one epic objective. */
 export const EPIC_ISSUE_SUMMARIES_TOTAL_CHARS = 30_000;
-/** Smallest allowance of one issue summary, however many issues the plan has. */
+/**
+ * Smallest allowance of one issue summary while the total budget can hold it,
+ * i.e. for up to TOTAL / MIN (50) issues; larger plans split the total evenly.
+ */
 export const EPIC_ISSUE_SUMMARY_MIN_CHARS = 600;
 /** Largest allowance of one issue summary, however few issues the plan has. */
 export const EPIC_ISSUE_SUMMARY_MAX_CHARS = 4_000;
@@ -32,33 +35,35 @@ export function normalizeIssueBody(body: string | null | undefined): string {
 /**
  * Per-issue allowances for bodies of the given lengths: the total budget is
  * shared out evenly, an issue shorter than its share takes only its length,
- * and every allowance is clamped to the floor and the ceiling.
+ * and no allowance exceeds the ceiling. The total is never exceeded: every
+ * allowance reaches the floor whenever the plan is small enough for the
+ * budget to hold it (50 long issues at the default constants); past that, the
+ * budget is split evenly below the floor rather than overrun.
  */
 export function allocateEpicIssueSummaryAllowances(
     lengths: readonly number[],
     total = EPIC_ISSUE_SUMMARIES_TOTAL_CHARS,
-    min = EPIC_ISSUE_SUMMARY_MIN_CHARS,
     max = EPIC_ISSUE_SUMMARY_MAX_CHARS,
 ): number[] {
     const allowances = new Array<number>(lengths.length).fill(0);
     const order = lengths.map((length, index) => ({ length, index })).sort((a, b) => a.length - b.length);
     let remaining = total;
     order.forEach(({ length, index }, position) => {
-        const share = Math.min(max, Math.max(min, Math.floor(remaining / (order.length - position))));
+        const share = Math.min(max, Math.floor(remaining / (order.length - position)));
         allowances[index] = Math.min(length, share);
-        remaining = Math.max(0, remaining - allowances[index]);
+        remaining -= allowances[index];
     });
     return allowances;
 }
 
-const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])\s/;
 const BLOCK_START = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|\||>|```|~~~)/;
 const SENTENCE_END = /[.!?]["')\]`*_]*(?=\s|$)/g;
 
 /**
  * The longest prefix of `text`, at most `max` characters, that ends at a
- * sentence end, at the end of a line followed by a new block or list item,
- * or at the end of a list item. Empty when there is no such boundary.
+ * sentence end or at the end of a line followed by a blank line, a new block
+ * or a list item, so a list item ends only where all its lines end. Empty
+ * when there is no such boundary.
  */
 export function cutAtBoundary(text: string, max: number): string {
     if (text.length <= max) return text;
@@ -74,7 +79,7 @@ export function cutAtBoundary(text: string, max: number): string {
     for (let index = 0; index < lines.length - 1; index++) {
         const end = offset + lines[index].length;
         if (end > max) break;
-        if (lines[index].trim() && (LIST_ITEM.test(lines[index]) || BLOCK_START.test(lines[index + 1]))) best = Math.max(best, end);
+        if (lines[index].trim() && BLOCK_START.test(lines[index + 1])) best = Math.max(best, end);
         offset = end + 1;
     }
     return text.slice(0, best).trimEnd();
@@ -125,51 +130,53 @@ function splitOpening(body: string): { opening: string; rest: string } {
     return { opening: blocks.slice(0, end).join(SEPARATOR), rest: blocks.slice(end).join(SEPARATOR) };
 }
 
-/** A word-boundary prefix with `…`, for text that has no sentence or list-item boundary within `max`. */
-function cutAtWord(text: string, max: number): string {
-    if (max <= 1) return '';
-    const slice = text.slice(0, max - 1);
-    const space = slice.search(/\s\S*$/);
-    return `${(space > 0 ? slice.slice(0, space) : slice).trimEnd()}…`;
-}
-
 /**
  * The summary of one issue body within `allowance` characters: the body
- * unchanged when it fits; otherwise the opening, the rest of the body from
- * the top and the acceptance criteria, chosen in the order opening, criteria,
- * rest, each cut at a boundary, followed by the truncation marker.
+ * exactly as written when it fits; otherwise, from its normalised text, the
+ * opening, the acceptance criteria and the rest of the body from the top,
+ * each cut at a sentence or list-item boundary, followed by the truncation
+ * marker. Criteria that fit whole beside the marker have their room reserved
+ * before the opening is cut. A piece with no complete sentence or list item
+ * within its room is left out, never cut mid-sentence; when nothing fits, the
+ * summary is the marker alone, and empty when not even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
-    const text = normalizeIssueBody(body);
+    const original = body ?? '';
+    if (original.length <= allowance) return original;
+    const text = normalizeIssueBody(original);
+    // Only line endings and surrounding blank space differ, so nothing is omitted.
     if (text.length <= allowance) return text;
 
-    const criteria = extractAcceptanceCriteria(text);
+    // Every criterion, whole: the summary allowance, not the extractor's reporting limits, bounds them.
+    const criteria = extractAcceptanceCriteria(text, { maxCriteria: Infinity, maxLength: Infinity });
     const { opening, rest } = splitOpening(criteria.length > 0 ? withoutAcceptanceSection(text) : text);
     const criteriaText = criteria.length > 0 ? `Acceptance criteria:\n${criteria.map(criterion => `- ${criterion.text}`).join('\n')}` : '';
 
-    // Room for the pieces, with a separator reserved before each of them and the marker.
-    let room = allowance - EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length - 3 * SEPARATOR.length;
-    if (room <= 0) return '';
+    // Characters left for the pieces, each of which takes a separator before the marker.
+    let room = allowance - EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length;
+    if (room < 0) return '';
+    const fullCriteriaFits = !!criteriaText && criteriaText.length + SEPARATOR.length <= room;
+    const reserved = fullCriteriaFits ? criteriaText.length + SEPARATOR.length : 0;
 
-    let keptOpening = cutAtBoundary(opening, room);
-    if (!keptOpening) keptOpening = cutAtWord(opening, room);
-    room -= keptOpening.length;
+    const keptOpening = cutAtBoundary(opening, room - reserved - SEPARATOR.length);
+    if (keptOpening) room -= keptOpening.length + SEPARATOR.length;
 
     let keptCriteria = '';
-    if (criteriaText) {
-        keptCriteria = cutAtBoundary(criteriaText, room);
+    if (fullCriteriaFits) keptCriteria = criteriaText;
+    else if (criteriaText) {
+        keptCriteria = cutAtBoundary(criteriaText, room - SEPARATOR.length);
         // A heading without a single criterion under it says nothing.
         if (!keptCriteria.includes('\n- ')) keptCriteria = '';
-        room -= keptCriteria.length;
     }
+    if (keptCriteria) room -= keptCriteria.length + SEPARATOR.length;
 
-    const keptRest = rest ? cutAtBoundary(rest, room) : '';
+    const keptRest = rest ? cutAtBoundary(rest, room - SEPARATOR.length) : '';
     const pieces = [keptOpening, keptRest, keptCriteria].filter(Boolean);
     return [...pieces, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER].join(SEPARATOR);
 }
 
 /** The summary of each issue body, in the given order, within the shared budget. */
 export function summarizeEpicIssueBodies(bodies: readonly (string | null | undefined)[]): string[] {
-    const allowances = allocateEpicIssueSummaryAllowances(bodies.map(body => normalizeIssueBody(body).length));
+    const allowances = allocateEpicIssueSummaryAllowances(bodies.map(body => (body ?? '').length));
     return bodies.map((body, index) => summarizeEpicIssueBody(body, allowances[index]));
 }

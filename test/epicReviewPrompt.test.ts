@@ -9,6 +9,7 @@ import type { EpicReviewContext } from '@propr/core';
 import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from '@propr/shared';
 
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
+const { allocateEpicIssueSummaryAllowances } = await import('../src/jobs/epicIssueSummary.js');
 const {
     buildEpicReviewObjective, formatEpicReviewPlan, EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, EPIC_ISSUE_SUMMARY_MAX_CHARS, EPIC_ISSUE_SUMMARY_MIN_CHARS,
     EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER,
@@ -107,11 +108,15 @@ describe('epic objective', () => {
         assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
         for (const summary of summaries) {
             assert.ok(summary.endsWith(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER));
-            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS - 80, `summary uses most of its floor (${summary.length})`);
             assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS);
             const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
             assert.ok(kept.endsWith('correctly.'), 'cut at a sentence boundary');
+            // The floor is each summary's allowance; within it the summary keeps every whole sentence that fits.
+            assert.ok(body.startsWith(kept));
+            const nextEnd = body.indexOf('correctly.', kept.length) + 'correctly.'.length;
+            assert.ok(nextEnd + 2 + EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length > EPIC_ISSUE_SUMMARY_MIN_CHARS, `no further sentence fits (${summary.length})`);
         }
+        assert.deepEqual(allocateEpicIssueSummaryAllowances(new Array(50).fill(body.length)), new Array(50).fill(EPIC_ISSUE_SUMMARY_MIN_CHARS));
         assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);
     });
 
