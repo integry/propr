@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+    buildClaudeRefreshInput,
     buildClaudeRefreshScript,
     CLAUDE_TOKEN_EXPIRY_BUFFER_MS,
     ensureFreshClaudeCredentials,
@@ -428,16 +429,104 @@ for (const [label, expiresIn, expected] of [['fresh', 3_600_000, 'fresh'], ['exp
     });
 }
 
-/** Run the container program in a plain Node process against a local token endpoint. */
-async function runHostScript(dir: string, endpoint: string): Promise<string> {
-    const child = spawn(process.execPath, ['-e', buildClaudeRefreshScript(dir, dir, endpoint)], {
-        env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'],
-    });
+/**
+ * Run the container program in a plain Node process against a local token
+ * endpoint, handing it this process's rotations as the runner does.
+ */
+async function runHostScript(
+    dir: string,
+    endpoint: string,
+    { preload, input = buildClaudeRefreshInput(dir) }: { preload?: string; input?: string } = {},
+): Promise<string> {
+    const child = spawn(process.execPath, [
+        ...(preload ? ['--require', preload] : []), '-e', buildClaudeRefreshScript(dir, dir, endpoint),
+    ], { env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'] });
+    child.stdin.end(input);
     let stdout = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     await new Promise(resolve => child.on('close', resolve));
     return stdout;
 }
+
+/** A `--require` module failing the populated temporary write, as a full disk would. */
+function populatedWriteFailurePreload(): string {
+    const file = path.join(makeTempDir(), 'fail-populated-write.cjs');
+    fs.writeFileSync(file, [
+        'const fs = require("node:fs");',
+        'const write = fs.writeFileSync;',
+        'fs.writeFileSync = (...args) => {',
+        '  if (String(args[0]).endsWith(".tmp") && args[1] !== "") {',
+        '    throw Object.assign(new Error("no space left"), { code: "ENOSPC" });',
+        '  }',
+        '  return write(...args);',
+        '};',
+    ].join('\n'));
+    return file;
+}
+
+test('a rotation the host refresh program cannot write outlives it and is installed without a new token', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+        requests += 1;
+        res.writeHead(200).end(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+    const stdout = await runHostScript(dir, endpoint, { preload: populatedWriteFailurePreload() });
+    assert.equal(settleClaudeHostRefresh(dir, stdout), 'failed');
+    assert.equal(requests, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-1');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    // The rotation goes to this process only on the program's stdin, never as an argument.
+    const input = buildClaudeRefreshInput(dir);
+    assert.match(input, /refresh-2/);
+    assert.doesNotMatch(buildClaudeRefreshScript(dir, dir, endpoint), /refresh-2/);
+
+    // Unknown results leave the held rotation in place.
+    assert.equal(settleClaudeHostRefresh(dir, ''), 'failed');
+    assert.equal(buildClaudeRefreshInput(dir), input);
+
+    // Still unwritable: held again, and the spent token is not sent.
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint, { preload: populatedWriteFailurePreload() })), 'failed');
+    assert.equal(requests, 1);
+    assert.equal(buildClaudeRefreshInput(dir), input);
+
+    // Writable again: installed during the cooldown, with no token request.
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint)), 'refreshed');
+    assert.equal(requests, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.equal(readOauth(file).accessToken, 'new');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    assert.equal(buildClaudeRefreshInput(dir), JSON.stringify({ retained: [] }));
+});
+
+test('the host refresh program requests no token without the backend\'s retained rotations', async () => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    // Nothing listens on this endpoint, yet the outcome names the missing input.
+    const stdout = await runHostScript(dir, 'http://127.0.0.1:1/', { input: '' });
+    assert.equal((JSON.parse(stdout) as { detail: string }).detail, 'no retained rotations received');
+    assert.equal(settleClaudeHostRefresh(dir, stdout), 'failed');
+});
+
+test('a rotation retained by this process is handed to the host refresh program', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { counter, fetchImpl } = rotatingFetch();
+    failPopulatedTmpWrite(t);
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    t.mock.restoreAll();
+
+    // Nothing listens on this endpoint: any token request would fail the run.
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'refreshed');
+    assert.equal(counter.calls, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
 
 test('the host refresh program persists rotation, honours cooldowns and prints no credentials', async (t) => {
     const dir = makeTempDir();

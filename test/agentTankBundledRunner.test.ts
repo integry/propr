@@ -27,6 +27,8 @@ await mock.module('../packages/core/src/utils/logger.js', {
 });
 
 let dockerRuns: string[][] = [];
+/** The stdin each run was handed, in run order. */
+let dockerStdin: Array<string | undefined> = [];
 let dockerResult: ExecutionResult = {
     exitCode: 0,
     stdout: '{}',
@@ -77,8 +79,9 @@ function configEnvValue(args: string[]): string {
 
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
     namedExports: {
-        executeDockerCommand: async (_command: string, args: string[]): Promise<ExecutionResult> => {
+        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }): Promise<ExecutionResult> => {
             dockerRuns.push(args);
+            dockerStdin.push(options?.stdinData);
             if (dockerGate) await dockerGate;
             return dockerResultQueue.shift() ?? dockerResult;
         },
@@ -158,6 +161,7 @@ const SAMPLE_OUTPUT = JSON.stringify({
 beforeEach(() => {
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
+    dockerStdin = [];
     dockerGate = undefined;
     dockerResultQueue = [];
     dockerResult = { exitCode: 0, stdout: SAMPLE_OUTPUT, stderr: '', messageTimestamps: new Map() };
@@ -644,6 +648,41 @@ test('a failed host refresh hands its cooldown to the next one', async () => {
 
     assert.match(dockerRuns[0].at(-1)!, /"priorFailure":null/);
     assert.match(dockerRuns[2].at(-1)!, /"priorFailure":\{"mtimeMs":1,"retryAt":\d+\}/);
+});
+
+test('a rotation the host refresh could not persist is handed back to the next host refresh on stdin', async () => {
+    configureHostOnlyClaude();
+    const rotationName = '.credentials.json.0123456789abcdef.rotation';
+    const rotated = { accessToken: 'new', refreshToken: 'refresh-2', expiresAt: Date.now() + 3_600_000 };
+    dockerResultQueue = [{
+        exitCode: 0,
+        stdout: `${JSON.stringify({ status: 'failed', mtimeMs: 1, detail: 'rotation retained: Error', retained: [[rotationName, rotated]] })}\n`,
+        stderr: '', messageTimestamps: new Map(),
+    }];
+    await refreshBundledStatuses({ force: true });
+    // A run with no result tells nothing about the rotation: it stays held.
+    dockerResultQueue = [{ exitCode: 1, stdout: '', stderr: '', messageTimestamps: new Map() }];
+    await refreshBundledStatuses({ force: true });
+    dockerResultQueue = [{
+        ...hostRefreshResult('refreshed'),
+        stdout: `${JSON.stringify({ status: 'refreshed', mtimeMs: 2, retained: [] })}\n`,
+    }];
+    await refreshBundledStatuses({ force: true });
+
+    const hostRuns = dockerRuns.map((args, index) => ({ args, stdin: dockerStdin[index] }))
+        .filter(({ args }) => bindMounts(args).includes(writableMountSpec(HOST_ONLY_CLAUDE)));
+    assert.equal(hostRuns.length, 3);
+    for (const { args } of hostRuns) {
+        assert.ok(args.includes('-i'), 'the host refresh must keep stdin open');
+        assert.doesNotMatch(args.join(' '), /refresh-2/, 'rotations must never travel as arguments');
+    }
+    assert.deepEqual(JSON.parse(hostRuns[0].stdin!), { retained: [] });
+    assert.deepEqual(JSON.parse(hostRuns[1].stdin!), { retained: [[rotationName, rotated]] });
+    assert.deepEqual(JSON.parse(hostRuns[2].stdin!), { retained: [[rotationName, rotated]] });
+    // The run that installed it reported none held, which releases it.
+    dockerResultQueue = [hostRefreshResult('fresh')];
+    await refreshBundledStatuses({ force: true });
+    assert.deepEqual(JSON.parse(dockerStdin.at(-2)!), { retained: [] });
 });
 
 test('a containerized backend judges Claude by the daemon store, not a same-path local file', async (t) => {

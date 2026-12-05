@@ -43,8 +43,9 @@ const FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
  * - `unwritable`: expired, but a replacement could not be persisted from here.
  *   Either no token was requested, or the rotation that was received is saved
  *   beside the file and installed by the next run that can replace it.
- *   A rotation that could not be written to any file is held in memory and
- *   reported as `failed`; the next run of this process installs it first.
+ *   A rotation that could not be written to any file is held in this
+ *   process's memory (a host refresh container hands it back on stdout) and
+ *   reported as `failed`; the next run for the file installs it first.
  * - `unrefreshable`: readable, but holds nothing a probe could refresh.
  * - `fresh` / `refreshed`: usable by the disposable probe as is.
  * - `cooldown` / `failed`: expired, and the probe must not refresh it either.
@@ -86,8 +87,8 @@ interface RefreshDependencies {
     fetchImpl: typeof fetch;
     now: () => number;
     /**
-     * Rotations received by this process that no file holds yet, keyed by
-     * their rotation path. Absent in the host refresh container, which exits.
+     * Rotations received that no file holds yet, keyed by their rotation path.
+     * The host refresh container gets the backend's and hands them back.
      */
     retained?: Map<string, Record<string, unknown>>;
 }
@@ -376,10 +377,77 @@ export async function ensureFreshClaudeCredentials(
     return settleOutcome(credentialsPath, outcome, now, options.cooldownMs ?? FAILURE_COOLDOWN_MS);
 }
 
+/** Rotation file names paired with the OAuth entries no file holds yet. */
+type RetainedEntries = Array<[string, Record<string, unknown>]>;
+
+interface HostRefreshResult extends RefreshOutcome {
+    /** The rotations still held when the run ended; absent when unknown. */
+    retained?: RetainedEntries;
+}
+
+const ROTATION_NAME = /^\.credentials\.json\.[0-9a-f]{16}\.rotation$/;
+
+/**
+ * The host refresh container's program. Its container exits with it, so the
+ * rotations the backend holds arrive on stdin and those still held at the end
+ * go back on stdout. Serialized like `refreshCredentialsFile`: self-contained.
+ */
+async function runHostRefresh(
+    request: RefreshRequest,
+    input: string,
+    deps: Omit<RefreshDependencies, 'retained'>,
+    refresh: typeof refreshCredentialsFile,
+): Promise<HostRefreshResult> {
+    const { path } = deps;
+    const dir = path.dirname(request.credentialsPath);
+    const isRecord = (value: unknown): value is Record<string, unknown> =>
+        typeof value === 'object' && value !== null && !Array.isArray(value);
+    let handed: unknown;
+    try { handed = JSON.parse(input); } catch { /* checked below */ }
+    const entries = isRecord(handed) ? handed.retained : undefined;
+    // Without the backend's rotations the token in the file may be spent.
+    if (!Array.isArray(entries)) return { status: 'failed', mtimeMs: null, detail: 'no retained rotations received' };
+    const retained = new Map<string, Record<string, unknown>>();
+    for (const entry of entries) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && /^\.credentials\.json\.[0-9a-f]{16}\.rotation$/.test(entry[0])
+            && isRecord(entry[1])) {
+            retained.set(path.join(dir, entry[0]), entry[1]);
+        }
+    }
+    let outcome: RefreshOutcome;
+    try {
+        outcome = await refresh(request, { ...deps, retained });
+    } catch (error) {
+        outcome = { status: 'failed', mtimeMs: null, detail: (error as Error).name };
+    }
+    return {
+        ...outcome,
+        retained: [...retained].map(([key, oauth]): [string, Record<string, unknown>] => [path.basename(key), oauth]),
+    };
+}
+
+/** Whether a retained rotation key belongs to the credential directory. */
+function isRotationIn(hostConfigPath: string, key: string): boolean {
+    return path.dirname(key) === path.dirname(path.join(hostConfigPath, '.credentials.json'))
+        && ROTATION_NAME.test(path.basename(key));
+}
+
+/**
+ * The stdin of the host refresh container: the rotations this process holds
+ * for the directory. Credential material, so never pass it as an argument.
+ */
+export function buildClaudeRefreshInput(hostConfigPath: string): string {
+    const retained: RetainedEntries = [...retainedRotations]
+        .filter(([key]) => isRotationIn(hostConfigPath, key))
+        .map(([key, oauth]) => [path.basename(key), oauth]);
+    return JSON.stringify({ retained });
+}
+
 /**
  * A `node -e` program performing the same refresh inside a container that
  * mounts the credential directory at `containerConfigPath`. It carries no
- * credentials and prints only a `RefreshOutcome`.
+ * credentials: held rotations come from `buildClaudeRefreshInput` on stdin,
+ * and it prints a `RefreshOutcome` with the rotations it still holds.
  */
 export function buildClaudeRefreshScript(
     hostConfigPath: string,
@@ -394,12 +462,29 @@ export function buildClaudeRefreshScript(
     return [
         // Development transpilers wrap named functions in this helper.
         'const __name = fn => fn;',
-        `(${refreshCredentialsFile.toString()})(${JSON.stringify(request)}, {`,
+        `(${runHostRefresh.toString()})(${JSON.stringify(request)}, require("node:fs").readFileSync(0, "utf8"), {`,
         '  fs: require("node:fs"), path: require("node:path"),',
         '  randomBytes: require("node:crypto").randomBytes, createHash: require("node:crypto").createHash,',
         '  fetchImpl: fetch, now: Date.now,',
-        '}).then(outcome => console.log(JSON.stringify(outcome)));',
+        `}, (${refreshCredentialsFile.toString()})).then(outcome => console.log(JSON.stringify(outcome)));`,
     ].join('\n');
+}
+
+/**
+ * Take over the rotations a host refresh run still holds. Its list replaces
+ * the directory's entries, since the run received them all; without one, the
+ * entries stay as they are.
+ */
+function adoptHostRetained(hostConfigPath: string, retained: unknown): void {
+    if (!Array.isArray(retained)) return;
+    const dir = path.dirname(path.join(hostConfigPath, '.credentials.json'));
+    const adopted = retained.filter((entry): entry is [string, Record<string, unknown>] =>
+        Array.isArray(entry) && typeof entry[0] === 'string' && ROTATION_NAME.test(entry[0])
+        && typeof entry[1] === 'object' && entry[1] !== null && !Array.isArray(entry[1]));
+    for (const key of [...retainedRotations.keys()]) {
+        if (isRotationIn(hostConfigPath, key)) retainedRotations.delete(key);
+    }
+    for (const [name, oauth] of adopted) retainedRotations.set(path.join(dir, name), oauth);
 }
 
 /**
@@ -411,7 +496,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
     const key = path.join(hostConfigPath, '.credentials.json');
     let outcome: RefreshOutcome = { status: 'failed', mtimeMs: null, detail: 'no result from host refresh' };
     try {
-        const parsed = JSON.parse(stdout.trim()) as Partial<RefreshOutcome> | null;
+        const parsed = JSON.parse(stdout.trim()) as Partial<HostRefreshResult> | null;
         const status = REFRESH_STATUSES.find(candidate => candidate === parsed?.status);
         if (parsed && status) {
             outcome = {
@@ -419,6 +504,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
                 mtimeMs: typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : null,
                 ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
             };
+            adoptHostRetained(hostConfigPath, parsed.retained);
         }
     } catch { /* keep the unknown outcome */ }
     return settleOutcome(key, outcome, Date.now, FAILURE_COOLDOWN_MS);
