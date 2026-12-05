@@ -18,7 +18,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
 
 // Public, non-secret request parameters of Claude Code's refresh flow. They are
@@ -83,7 +83,7 @@ interface RefreshDependencies {
     fs: typeof fs;
     path: typeof path;
     randomBytes: typeof randomBytes;
-    createHash: typeof createHash;
+    scryptSync: typeof scryptSync;
     fetchImpl: typeof fetch;
     now: () => number;
     /**
@@ -115,7 +115,7 @@ export function resetClaudeOAuthRefreshState(): void {
  * it must stay self-contained: no module-level references other than types.
  */
 async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDependencies): Promise<RefreshOutcome> {
-    const { fs, path, randomBytes, createHash, fetchImpl, now, retained } = deps;
+    const { fs, path, randomBytes, scryptSync, fetchImpl, now, retained } = deps;
     const { credentialsPath } = request;
     const dir = path.dirname(credentialsPath);
     const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -133,9 +133,19 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
     };
 
     // A rotation received for a refresh token that could not replace the file.
-    // Named by the consumed token, so a login makes it obsolete.
-    const rotationPathFor = (token: string) => path.join(dir, `.credentials.json.${
-        createHash('sha256').update(token).digest('hex').slice(0, 16)}.rotation`);
+    // Named by the consumed token, so a login makes it obsolete. The name is
+    // derived with a key-derivation function so the file name never exposes a
+    // cheaply reversible digest of the token.
+    const rotationNames = new Map<string, string>();
+    const rotationPathFor = (token: string) => {
+        let name = rotationNames.get(token);
+        if (name === undefined) {
+            name = path.join(dir, `.credentials.json.${
+                scryptSync(token, 'propr-claude-oauth-rotation', 8).toString('hex')}.rotation`);
+            rotationNames.set(token, name);
+        }
+        return name;
+    };
     /** The saved rotation's OAuth entry, null when none, or undefined when unreadable. */
     const loadRotation = (token: string): Record<string, unknown> | null | undefined => {
         if (!token) return null;
@@ -370,7 +380,7 @@ export async function ensureFreshClaudeCredentials(
     const outcome = await refreshCredentialsFile(
         refreshRequest(credentialsPath, failureCooldowns.get(credentialsPath), options.endpoint),
         {
-            fs, path, randomBytes, createHash, fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
+            fs, path, randomBytes, scryptSync, fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
             retained: retainedRotations,
         },
     );
@@ -464,7 +474,7 @@ export function buildClaudeRefreshScript(
         'const __name = fn => fn;',
         `(${runHostRefresh.toString()})(${JSON.stringify(request)}, require("node:fs").readFileSync(0, "utf8"), {`,
         '  fs: require("node:fs"), path: require("node:path"),',
-        '  randomBytes: require("node:crypto").randomBytes, createHash: require("node:crypto").createHash,',
+        '  randomBytes: require("node:crypto").randomBytes, scryptSync: require("node:crypto").scryptSync,',
         '  fetchImpl: fetch, now: Date.now,',
         `}, (${refreshCredentialsFile.toString()})).then(outcome => console.log(JSON.stringify(outcome)));`,
     ].join('\n');
