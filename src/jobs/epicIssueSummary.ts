@@ -145,34 +145,94 @@ function isAcceptanceHeadingText(text: string): boolean {
     return text.replace(/[*_`]/g, '').replace(/:\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase() === 'acceptance criteria';
 }
 
+/** A list item marker with the indentation before it and the blank space after it. */
+const LIST_MARKER = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+(?=\S)|[ \t]*$)/;
+/** `---`, `* * *` and the like: a thematic break, not a list item. */
+const THEMATIC_BREAK = /^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+
+/**
+ * Tracks the list items open at each line, by the column their content starts
+ * at, so a line indented into an item (a heading in it, say) is told apart
+ * from one that ends the list. A line less indented than an item's content
+ * closes it, unless it lazily continues the item's paragraph; nothing
+ * continues a heading or another block lazily.
+ */
+function listContainment(): { depth(line: string, startsBlock: boolean): number; markParagraph(paragraph: boolean): void; markBlank(): void } {
+    const contentColumns: number[] = [];
+    let paragraph = false;
+    let afterBlank = false;
+    return {
+        /**
+         * How many list items `line` is nested in (0 outside lists); `startsBlock` says it cannot continue
+         * a paragraph lazily. Opens the item a marker on the line starts, which counts for later lines only.
+         */
+        depth(line, startsBlock) {
+            const indent = /^[ \t]*/.exec(line)![0].length;
+            const lazy = paragraph && !afterBlank && !startsBlock;
+            if (!lazy) while (contentColumns.length > 0 && indent < contentColumns[contentColumns.length - 1]) contentColumns.pop();
+            const depth = contentColumns.length;
+            const marker = THEMATIC_BREAK.test(line) ? null : LIST_MARKER.exec(line);
+            if (marker && !lazy) {
+                const spaces = marker[3].length;
+                // An empty item, or one whose text is indented as code, has its content one space after the marker.
+                const gap = spaces === 0 || spaces > 4 || marker[0].length === line.length ? 1 : spaces;
+                contentColumns.push(marker[1].length + marker[2].length + gap);
+            }
+            afterBlank = false;
+            return depth;
+        },
+        markParagraph(value) {
+            paragraph = value;
+        },
+        markBlank() {
+            afterBlank = true;
+            paragraph = false;
+        },
+    };
+}
+
 /**
  * The body without its "Acceptance criteria" section (ATX or setext), when one is found
  * outside code, and that section's content; `section` is null when there is
- * no such heading.
+ * no such heading. The section runs to the next heading of the same or a
+ * higher level that is not nested deeper in list items than the section's
+ * own heading: a heading inside one of the section's list items belongs to
+ * that item, as `extractAcceptanceCriteria` reads it.
  */
 function splitAcceptanceSection(body: string): { body: string; section: string | null } {
     const lines = body.split('\n');
+    const lists = listContainment();
     let fence: string | null = null;
     let start = -1;
     let level = 0;
     let size = 1;
+    let startDepth = 0;
     for (let index = 0; index < lines.length; index++) {
         const fenceMatch = FENCE.exec(lines[index]);
-        if (fenceMatch) {
-            if (fence === null) fence = fenceMatch[1];
-            else if (fence === fenceMatch[1]) fence = null;
+        if (fence !== null) {
+            if (fenceMatch && fence === fenceMatch[1]) fence = null;
             continue;
         }
-        if (fence !== null) continue;
-        const heading = headingAt(lines, index);
+        if (!lines[index].trim()) {
+            lists.markBlank();
+            continue;
+        }
+        const heading = fenceMatch ? null : headingAt(lines, index);
+        const depth = lists.depth(lines[index], !!fenceMatch || !!heading || BLOCK_START.test(lines[index]));
+        lists.markParagraph(!fenceMatch && !heading);
+        if (fenceMatch) {
+            fence = fenceMatch[1];
+            continue;
+        }
         if (!heading) continue;
         if (start < 0) {
             if (isAcceptanceHeadingText(heading.text)) {
                 start = index;
                 level = heading.level;
                 size = heading.size;
+                startDepth = depth;
             }
-        } else if (heading.level <= level) {
+        } else if (heading.level <= level && depth <= startDepth) {
             return {
                 body: [...lines.slice(0, start), ...lines.slice(index)].join('\n').trim(),
                 section: lines.slice(start + size, index).join('\n').trim(),

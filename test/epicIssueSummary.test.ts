@@ -256,6 +256,27 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(summarizeEpicIssueBody(fenced, 700).includes('Acceptance criteria:\n- Document usage.\n\n```\n- not an item\n\n```'));
     });
 
+    test('a heading inside an acceptance list item does not end the section, so the criteria after it keep their room', () => {
+        const opening = 'Opening sentence. '.repeat(100);
+        const criteria = `Acceptance criteria:\n- Document usage: Examples; Include a working example.\n- Add automated tests.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`;
+        const atx = ['## Acceptance criteria', '- Document usage:', '  ## Examples', '  - Include a working example.', '- Add automated tests.'];
+        const setext = ['## Acceptance criteria', '- Document usage:', '', '  Examples', '  ---', '  - Include a working example.', '- Add automated tests.'];
+        for (const section of [atx, setext]) {
+            for (const allowance of [600, 700]) {
+                const summary = summarizeEpicIssueBody(`${opening}\n\n${section.join('\n')}`, allowance);
+                assert.ok(summary.length <= allowance, `${summary.length}`);
+                assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
+                assert.ok(summary.endsWith(`Opening sentence.\n\n${criteria}`), summary);
+            }
+        }
+        // A heading outside the list still ends the section: after a paragraph ends the list (nothing continues a
+        // heading lazily), and when the section's own heading is inside a list item, a heading in that same item.
+        const ended = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n- First\n  ## Examples\nNot a criterion.\n  ## Out of scope\n- Not this\n`, 600);
+        assert.ok(ended.includes('Acceptance criteria:\n- First; Examples\n\n') && !ended.includes('Not this'), ended);
+        const nested = summarizeEpicIssueBody(`${opening}\n\n- Notes:\n  ## Acceptance criteria\n  - First\n  ## Out of scope\n  - Not this\n`, 600);
+        assert.ok(nested.endsWith(`Acceptance criteria:\n- First\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), nested);
+    });
+
     test('a summary cut at boundaries above the floor is not filled', () => {
         const body = issueBody(60);
         const summary = summarizeEpicIssueBody(body, 1_200);

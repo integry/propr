@@ -94,7 +94,7 @@ describe('epic objective', () => {
         assert.ok(!objective.includes('**Issue #99:**'), 'not-yet-merged issues stay out');
     });
 
-    test('a 50-issue plan stays within the total budget with at least the floor per issue', () => {
+    test('a 50-issue plan stays within the total budget, each issue getting the floor as its allowance', () => {
         const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join(' ');
         const issues = Array.from({ length: 50 }, (_, index) => ({
             issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
