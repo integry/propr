@@ -98,7 +98,7 @@ const {
     setCheckRunDeps,
 } = await import('../src/jobs/ultrafixLoopContinuation.js');
 const { acquireResumeClaim } = await import('../src/jobs/ultrafixResumeClaim.js');
-const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
+const { enqueueNextStep, getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
 const {
     createDefaultState,
     getUltrafixAutomaticWorkEpoch,
@@ -306,6 +306,24 @@ describe('Ultrafix loop with declined findings', () => {
 
         assert.equal(result.outcome, 'findings_disputed');
         assert.match(stopComment() ?? '', /Implementer: `immaterial`: Uploads are retried by the client already\./);
+    });
+
+    test('a fix step is not queued without its must-implement findings when the loop state cannot be read', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 6, goal: 8 }, false);
+        await completeReview(redis, PR + 6, 161, FIRST);
+        await completeFix(redis, PR + 6, 161, FIRST, DECLINE_ALL);
+        await completeReview(redis, PR + 6, 162, [{ id: 'F1', title: 'Cap the cache, it grows per request', reraises: 'F2' }]);
+        assert.deepEqual(lastQueued()?.ultrafixMustImplementFindings, [{ sourceCommentId: 162, id: 'F1' }]);
+        const queuedBefore = mockQueueAdd.mock.callCount();
+
+        const failing = { ...redis, get: async () => { throw new Error('Connection is closed.'); } };
+        await assert.rejects(
+            enqueueNextStep({ ...base(failing as never, PR + 6), completedAction: 'review' }, 'fix', 60_000, 3),
+            /Connection is closed/,
+        );
+
+        assert.equal(mockQueueAdd.mock.callCount(), queuedBefore, 'no unconstrained fix job is queued');
     });
 
     test('a loop with no declines records addressed findings and requires nothing extra of its fixes', async () => {

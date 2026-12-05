@@ -191,21 +191,19 @@ function ultrafixAdmissionParent(params: UltrafixContinuationParams): string | u
     });
 }
 
-/** Job data of a fix step: the loop's open findings raised again after a decline; none when the state cannot be read. */
+/**
+ * Job data of a fix step: the loop's open findings raised again after a decline.
+ * A failed state read is thrown, never treated as "none": a fix queued without
+ * these findings could decline them again, so no job is queued and the step fails.
+ */
 async function mustImplementJobData(
     params: UltrafixContinuationParams,
     nextAction: UltrafixAction,
 ): Promise<{ ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
     if (nextAction !== 'fix') return {};
-    try {
-        const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
-        const required = mustImplementFindings(state?.findingLifecycle);
-        return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
-    } catch (err) {
-        params.correlatedLogger.warn({ error: (err as Error).message, pullRequestNumber: params.pullRequestNumber },
-            'Ultrafix loop: could not read findings raised again after a decline');
-        return {};
-    }
+    const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
+    const required = mustImplementFindings(state?.findingLifecycle);
+    return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
 }
 
 /**
