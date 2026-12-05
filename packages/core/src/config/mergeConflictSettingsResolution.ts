@@ -1,10 +1,30 @@
 // Pure resolution logic, kept free of database imports so it can be unit tested
 // without opening a connection that keeps the process alive.
 
+import {
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    parseAutoResolveMergeConflictsMaxAttempts,
+} from '@propr/shared';
 import type { RepoToMonitor } from './configManager.js';
 
 /** Instance-wide default stored as its own `system_configs` row. */
 export const AUTO_RESOLVE_MERGE_CONFLICTS_CONFIG_KEY = 'auto_resolve_merge_conflicts';
+
+export {
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    parseAutoResolveMergeConflictsMaxAttempts,
+};
+
+/** Resolves a stored max-attempts value, falling back to the built-in default when unset or invalid. */
+export function resolveAutoResolveMergeConflictsMaxAttempts(value: unknown): number {
+    return parseAutoResolveMergeConflictsMaxAttempts(value) ?? DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS;
+}
 
 export type AutoResolveMergeConflictsSource = 'repository' | 'instance';
 
