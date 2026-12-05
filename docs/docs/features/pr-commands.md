@@ -314,7 +314,9 @@ keeps the "Analyzed the follow-up request" headline.
 A declined finding is consumed like an addressed one: a later bare `/fix` or
 `/fix all` does not select it again. Naming it explicitly (`/fix F3`) selects
 it again, and that run must implement it or report a blocker; it may not
-decline it a second time.
+decline it a second time. In an [`/ultrafix`](#ultrafix) loop, the fix cycle
+after a review that raised a declined finding again follows the same rule for
+that finding.
 
 The next review honours the decline. Every review — a `/review` and each
 [`/ultrafix`](#ultrafix) review cycle — reads ProPR's own fix summary comments on
@@ -466,6 +468,14 @@ Or configure the loop:
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
 
+A fix cycle may [decline](#declining-a-finding) findings instead of implementing them. Declines are handled like this:
+
+- A fix cycle that declines some or all of its findings is always followed by a review cycle, even when it declined everything and committed nothing. A decline is neither a stall nor progress for [automatic escalation](#automatic-escalation).
+- The loop tracks a declined finding as declined, separately from addressed findings.
+- If that review accepts the decline and has no blockers left, the loop ends exactly as after any clean review.
+- If the review raises the declined finding again (a new F# record with `reraises`), the next fix cycle must implement it or report it as blocked: it is listed under **Must be implemented or reported as blocked**, and a `PROPR_DECLINED` line for it is ignored. The loop follows the finding through each `reraises` link, so it keeps its identity although every review gives it a new id.
+- If that fix cycle still does not resolve it and the following review raises it a third time, the implementer and the reviewer disagree. The loop stops with the outcome `findings_disputed` instead of cycling. Its completion status is not `succeeded`, so the PR does not become eligible for auto-merge through Ultrafix. The stop comment names each disputed finding, gives the implementer's position (the decline reason and explanation) and the reviewer's position on one line each, and says a person must decide: fix it (for example with `/fix F7`), or record the decision with [`/scope`](#scope).
+
 On an [epic PR](#epic-pull-requests) whose plan still has issues that are neither merged nor skipped, each review cycle is a partial epic review. A partial review that meets the goal ends the loop, but not as a success: the loop's outcome is `epic_incomplete`, its completion status is not `succeeded`, ProPR posts a stop comment saying how many plan issues are merged, and the PR does not become eligible for auto-merge through Ultrafix. The loop keeps the progress of its last epic review, so a loop that recovery or a re-arm finishes from a recorded score also ends with `epic_incomplete`. Run `/ultrafix` again once every plan issue is merged or skipped. On a complete epic, a review that meets the goal ends the loop with `goal_reached` as usual.
 
 #### Parameters
@@ -548,7 +558,7 @@ The loop is controlled by the visible `ultrafix` PR label, which acts as a circu
 #### Completion
 
 - **Goal reached**: the `ultrafix` label is removed. If the PR belongs to a planned issue labeled `auto-merge`, ProPR re-enables GitHub auto-merge on the PR.
-- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. Start `/ultrafix` again to run a new loop.
+- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. Start `/ultrafix` again to run a new loop.
 - **Style-only findings**: when every merge blocker in the latest review has category `style`, Ultrafix schedules no further fix and stops with the "stopped before reaching its goal" comment, which says only stylistic findings remain. The goal is not counted as reached, because the review still has blockers. Review the remaining findings yourself, or run [`/fix`](#fix) for the ones worth applying. A review that mixes `style` blockers with any other category continues the loop as usual.
 
 Reserve `/ultrafix` for stronger cleanup passes. For small edits and direct changes, a normal PR comment is usually better.

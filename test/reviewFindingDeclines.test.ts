@@ -10,7 +10,7 @@ import { extractDeclinedFindings } from '@propr/shared';
 
 const { gatherUnprocessedReviewComments, markReviewFindingsProcessed, CLEAR_REVIEW_FINDING_RECORDS_SCRIPT } = await import('../src/jobs/reviewCommentGatherer.js');
 const { resolveReviewFeedback, parseFixSelection, selectedReviewFeedbackIds, formatReviewCommentsSection } = await import('../src/jobs/reviewFindingSelector.js');
-const { resolveDeclinedFindings } = await import('../src/jobs/reviewFindingDeclines.js');
+const { resolveDeclinedFindings, withRequiredFindings } = await import('../src/jobs/reviewFindingDeclines.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
 const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js');
 
@@ -168,6 +168,22 @@ describe('declined review findings', () => {
         const again = resolveDeclinedFindings(extractDeclinedFindings('PROPR_DECLINED: F3 | immaterial | Still minor.').reports, explicit.comments, logger as any);
         assert.deepEqual(again, []);
         assert.match(warnings.at(-1)!, /may not be declined/);
+    });
+
+    test('an Ultrafix fix after a review raised a declined finding again lists it as must-implement and ignores its decline line', async () => {
+        const { warnings, logger, options } = harness();
+        const bare = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection(''));
+        const required = withRequiredFindings(bare.comments, [{ sourceCommentId: REVIEW_COMMENT_ID, id: 'f2' }, { sourceCommentId: 999, id: 'F1' }]);
+        assert.deepEqual(required[0].mustImplementFindingIds, ['F2'], 'only the named finding of the named review comment');
+        assert.match(formatReviewCommentsSection(required, bare.selected), /\*\*Must be implemented or reported as blocked:\*\* F2\./);
+        const accepted = resolveDeclinedFindings(extractDeclinedFindings([
+            'PROPR_DECLINED: F2 | immaterial | Still minor.', '', 'PROPR_DECLINED: F3 | immaterial | Rare trigger.',
+        ].join('\n')).reports, required, logger as any);
+        assert.deepEqual(accepted.map(decline => decline.findingId), ['F3']);
+        assert.match(warnings.at(-1)!, /may not be declined/);
+        // Without required findings the selection is unchanged.
+        assert.deepEqual(withRequiredFindings(bare.comments, undefined), bare.comments);
+        assert.equal('mustImplementFindingIds' in withRequiredFindings(bare.comments, [])[0], false);
     });
 
     test('a declined finding implemented by an explicit /fix <id> loses its decline and cannot be selected again', async () => {
