@@ -31,6 +31,7 @@ export function TaskExtensionsOptions(props: Props) {
     {!!hints?.droppedExtensions?.length && <RuntimeCapabilityNote className="sm:col-span-2">
       {runtimeLabel(hints.runtime)} cannot apply these extensions. This run will omit {hints.droppedExtensions.join(', ')}.
       {!!hints.droppedCatalogStdio?.length && <> Preinstalled stdio servers need Docker.</>}
+      {!!hints.droppedPypi?.length && <> PyPI MCP servers need Docker with bind mounts.</>}
     </RuntimeCapabilityNote>}
     <ApplicableExtensions {...props} />
   </>;

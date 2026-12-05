@@ -683,6 +683,10 @@ scripts, so such a package would not work.
 
 ### Where it runs
 
+PyPI MCP servers require the Docker runtime with bind mounts. Sprites and Fly
+Machines skip auto-applied PyPI servers and refuse runs that explicitly add one.
+You can keep a PyPI server in the library for runs on Docker.
+
 - The package is installed once per pinned package and integrity value, by the
   worker, into a worker-owned cache next to the skill staging area (under
   `PROPR_EGRESS_SOCKET_DIR`). A cold cache is populated by the worker before
@@ -721,7 +725,7 @@ scripts, so such a package would not work.
 - The server process has the run's own network policy and nothing more. It is
   never reachable through Core's HTTPS gateway.
 - On Sprites and Fly Machines, which have no bind mounts, the sandbox replays the
-  worker's verified install: `npm ci --ignore-scripts` from the install's own
+  worker's verified npm install: `npm ci --ignore-scripts` from the install's own
   `package.json` and `package-lock.json`, against the same registry, so every
   dependency is checked against its integrity value. The result is root-owned and
   read-only at `/opt/propr/packages/<key>`. Sprites install while provisioning,

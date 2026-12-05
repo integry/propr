@@ -6,6 +6,7 @@ import {
 export const PACKAGE_TYPE = '__package';
 export const PYPI_PACKAGE_TYPE = '__pypi_package';
 export const packageRegistryLabel = (ecosystem: ExtensionPackageEcosystem) => ecosystem === 'pypi' ? 'PyPI' : 'npm';
+export const PYPI_RUNTIME_NOTE = 'PyPI servers run only on the Docker runtime; on Sprites and Fly Machines they are skipped.';
 export const isExactVersion = (version: string, ecosystem: ExtensionPackageEcosystem) => extensionPackageVersionFor(ecosystem).safeParse(version).success;
 /** The acknowledgement still covers this package, version and set of secret variables. */
 export const acknowledgementCovers = (acknowledgement: ExtensionSecretAcknowledgement | undefined, server: ExtensionLibraryServer | undefined) => Boolean(acknowledgement
