@@ -108,6 +108,31 @@ describe('collecting declined findings', () => {
         ]);
     });
 
+    test('a multiline edited explanation is kept whole and the declines after it are still read', () => {
+        const f2: Decline = { ...F3_DECLINE, findingId: 'F2', reason: 'immaterial', explanation: 'Only reachable from a debug flag.' };
+        const multiline = fixSummary(700, [f2, F3_DECLINE], {
+            editSection: section => section.replace(f2.explanation, 'Edited: only reachable from a debug flag.\n  The flag is never set in production.\nIt is also off by default.'),
+        });
+        assert.ok(/- \*\*F2\*\*[^\n]*\n {2}The flag[^\n]*\n[^\n]*\n- \*\*F3\*\*/.test(multiline.body), 'F2 continues over two lines before F3');
+        const declines = collectReviewDeclinedFindings([reviewComment(), multiline], BOT);
+        assert.deepEqual(declines.map(decline => [decline.findingId, decline.explanation]), [
+            ['F2', 'Edited: only reachable from a debug flag.\nThe flag is never set in production.\nIt is also off by default.'],
+            ['F3', F3_DECLINE.explanation],
+        ]);
+        assert.ok(formatReviewDeclinedFindings(declines).includes("Fix agent's explanation: Edited: only reachable from a debug flag. The flag is never set in production. It is also off by default."));
+
+        // Indented continuation after a blank line still belongs to the item; text after the section does not.
+        const paragraphs = fixSummary(701, [f2, F3_DECLINE], {
+            editSection: section => section
+                .replace(f2.explanation, 'First paragraph.\n\n  Second paragraph.')
+                .replace(/\n\n$/, '\n\nNo code changes were necessary based on the current state of the branch.\n\n'),
+        });
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), paragraphs], BOT).map(decline => [decline.findingId, decline.explanation]), [
+            ['F2', 'First paragraph.\nSecond paragraph.'],
+            ['F3', F3_DECLINE.explanation],
+        ]);
+    });
+
     test('without the original review comment, the id, reason and explanation are shown', () => {
         const declines = collectReviewDeclinedFindings([fixSummary(700, [F3_DECLINE])], BOT);
         assert.equal(declines.length, 1);

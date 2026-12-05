@@ -64,19 +64,50 @@ function markers(lines: readonly string[]): DeclineMarker[] {
     return found;
 }
 
-/** Explanations by finding id from the comment's Declined Findings section; empty when the section is gone. */
+/** A line that ends the section whatever precedes it: a heading, a thematic break or a hidden marker. */
+const SECTION_BOUNDARY = /^(?:#{1,6}(?:[ \t]|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|<!--)/;
+
+/**
+ * Explanations by finding id from the comment's Declined Findings section;
+ * empty when the section is gone. An item's explanation runs over its
+ * continuation lines (indented, or directly following its text) up to the
+ * next item or the end of the section, so an edited multiline explanation is
+ * kept whole and the items after it are still read.
+ */
 function sectionItems(lines: readonly string[]): Map<string, string> {
     const items = new Map<string, string>();
     const start = lines.findIndex(line => SECTION_HEADING.test(line.trim()));
     if (start < 0) return items;
+    let current: { id: string; text: string[] } | undefined;
+    let afterBlank = false;
+    const finish = () => {
+        if (current && !items.has(current.id)) items.set(current.id, current.text.join('\n').trim());
+        current = undefined;
+    };
     for (let index = start + 1; index < lines.length; index++) {
-        const line = lines[index].trim();
+        const raw = lines[index];
+        const line = raw.trim();
         // Blank lines do not end the section: deleting one item's text leaves one between the others.
-        if (!line) continue;
+        if (!line) {
+            afterBlank = true;
+            continue;
+        }
         const match = SECTION_ITEM.exec(line);
-        if (!match) break;
-        if (!items.has(match[1])) items.set(match[1], match[3].trim());
+        if (match) {
+            finish();
+            current = { id: match[1], text: [match[3]] };
+        } else if (SECTION_BOUNDARY.test(line)) {
+            break;
+        } else if (current && (/^[ \t]/.test(raw) || !afterBlank)) {
+            // Continuation text of the current item's explanation.
+            current.text.push(line);
+        } else {
+            // Unindented text after a blank line is a new paragraph past the list.
+            break;
+        }
+        afterBlank = false;
     }
+    finish();
     return items;
 }
 
