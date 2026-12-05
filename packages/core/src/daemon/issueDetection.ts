@@ -6,6 +6,7 @@ import { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
+import { enqueueIssueDispatch, type DispatchQueue } from '../queue/issueDispatch.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -265,31 +266,6 @@ export async function processDetectedIssue(
         triggeringLabel: triggeringLabel
     }, 'Detected eligible issue');
 
-    const queue = await getIssueQueue();
-    const activeJobs = await queue.getActive();
-    const waitingJobs = await queue.getWaiting();
-    const existingJobs = [...activeJobs, ...waitingJobs];
-
-    interface JobData {
-        number?: number;
-        repoOwner?: string;
-        repoName?: string;
-        isChildJob?: boolean;
-    }
-
-    const jobExists = existingJobs.some(job =>
-        job.name === 'processGitHubIssue' &&
-        (job.data as JobData).number === issue.number &&
-        (job.data as JobData).repoOwner === issue.repoOwner &&
-        (job.data as JobData).repoName === issue.repoName &&
-        !(job.data as JobData).isChildJob
-    );
-
-    if (jobExists) {
-        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'A parent job for this issue is already active or waiting, skipping duplicate');
-        return { status: 'ignored', reason: 'job_already_queued' };
-    }
-
     correlatedLogger.info({
         issueId: issue.id,
         issueNumber: issue.number,
@@ -299,8 +275,6 @@ export async function processDetectedIssue(
 
     try {
         const timestamp = Date.now();
-        // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
-        const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
         const issueJob = {
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
@@ -310,19 +284,18 @@ export async function processDetectedIssue(
             correlationId: generateCorrelationId()
         };
 
-        const addToQueueWithRetry = (): Promise<unknown> => withRetry(
-            async () => (await getIssueQueue()).add('processGitHubIssue', issueJob, {
-                jobId,
-                attempts: 3,
-                backoff: { type: 'exponential', delay: 2000 },
-                removeOnComplete: true, // Allow new job with same ID after completion
-                removeOnFail: true,     // Allow retry by re-adding label after failure
-            }),
-            { ...retryConfigs.redis, correlationId },
-            `add_issue_to_queue_${issue.number}`
+        // The issue's dispatch record decides whether this trigger starts a run; each run's job has an ID of its own.
+        const { outcome, jobId } = await enqueueIssueDispatch(
+            { owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, data: issueJob },
+            {
+                queue: await getIssueQueue() as DispatchQueue,
+                retryAdd: add => withRetry(add, { ...retryConfigs.redis, correlationId }, `add_issue_to_queue_${issue.number}`),
+            },
         );
-
-        await addToQueueWithRetry();
+        if (outcome === 'already_queued') {
+            correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName, jobId }, 'A dispatch of this issue is already queued or running, skipping duplicate');
+            return { status: 'ignored', reason: 'job_already_queued' };
+        }
 
         try {
             const activity = {

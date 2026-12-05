@@ -42,6 +42,7 @@ Object.assign(process.env, {
 const { db, closeConnection } = await import('../src/db/connection.js');
 const { up } = await import('../src/db/migrations/20260922000000_add_task_submissions.js');
 const { up: identityMigration } = await import('../src/db/migrations/20260922010000_preserve_task_submission_identity.js');
+const { up: dispatchMigration } = await import('../src/db/migrations/20261203000000_add_issue_dispatch.js');
 const { acquireDispatchLock, insertTaskSubmission } = await import('../src/services/taskSubmissionService.js');
 const { queueSubmissionIntakeEvidence, reconcileSubmissionIntake, submissionIntakeJobId } = await import('../src/services/taskSubmissionIntake.js');
 const { createWorker, getIssueQueue, shutdownQueue, GITHUB_ISSUE_QUEUE_NAME } = await import('../src/queue/taskQueue.js');
@@ -68,6 +69,7 @@ before(async () => {
   redis = client;
   await up(db);
   await identityMigration(db);
+  await dispatchMigration(db);
   worker = await createWorker(GITHUB_ISSUE_QUEUE_NAME, async job => { processed.push(String(job.id)); return { status: 'dispatched' }; }, { concurrency: 1 });
   worker.on('failed', job => { if (job) failures.push({ attemptsMade: job.attemptsMade, finishedOn: job.finishedOn }); });
 });

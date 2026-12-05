@@ -87,7 +87,9 @@ await mock.module('@propr/core', { namedExports: { ...core,
     await hook?.();
     return snapshot;
   },
-  getIssueQueue: async () => ({ add: async (_name: string, job: { number: number }) => { dispatches.push(job.number); } }),
+  getIssueQueue: async () => ({ add: async (_name: string, job: { number: number }) => { dispatches.push(job.number); },
+    // Every job is done as soon as it was added.
+    getJob: async () => undefined }),
 } });
 const registry = core.AgentRegistry.getInstance();
 mock.method(registry, 'ensureInitialized', async () => undefined);
