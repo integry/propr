@@ -13,7 +13,7 @@ import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
 const SCOPE_DECISION_HEADING = '**Scope decision**';
-const SCOPE_DECISION_GUIDANCE = ' An entry headed **Scope decision** is a decision the owner recorded with `/scope`, under the same rules: it may narrow the objective, settle how a requirement is read, or dismiss a review finding. Do not report work it removes from scope, or a finding it dismisses, as a blocker.';
+const SCOPE_DECISION_GUIDANCE = ' An entry headed **Scope decision** is a decision the owner recorded with `/scope`, under the same rules: it may narrow the objective, settle how a requirement is read, or dismiss a review finding. Do not report work it removes from scope, or a finding it dismisses, as a blocker, unless a newer conflicting request puts that work back in scope.';
 
 /** Extra reviewer guidance, only when a `/scope` decision is among the authorized follow-ups. */
 function scopeDecisionGuidance(authorizedFollowups: string): string {

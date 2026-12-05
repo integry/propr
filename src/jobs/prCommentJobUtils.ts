@@ -176,7 +176,7 @@ ${commentHistory}${originalTaskSpec ? `**Immutable Original PR Objective:**\n${o
 ${reviewCommentsSection
         ? '- Implement ONLY the records in **Selected Review Finding Records**. The **New Request(s)** text may constrain how selected records are corrected, but it does not authorize independent work.\n- For /fix, the listed records are the complete implementation scope. An S# suggestion record is listed only because it was explicitly requested; implement it without letting it widen, substitute for, or relax the correction required by any F# record.\n- If no record is listed, do not modify files.\n- Do not infer work from prior review prose, scores, or unlisted record IDs.'
         : '- Implement ONLY the changes requested in the **New Request(s)** section.'}
-- Treat the original PR objective as immutable context, not as permission to expand the requested work.${scopeDecisionsSection ? '\n- Respect every **Recorded Scope Decision**: where one changes, narrows or settles an original requirement or a review record, it takes precedence.' : ''}
+- Treat the original PR objective as immutable context, not as permission to expand the requested work.${scopeDecisionsSection ? '\n- Respect every **Recorded Scope Decision** still in effect (a newer decision supersedes a conflicting older one): where an effective decision changes, narrows or settles an original requirement or a review record, it takes precedence.' : ''}
 - DO NOT commit your changes - the system will handle the commit for you
 - Do not inspect or repair .git permissions. In your final response, do not mention that changes are uncommitted or that you did not create a commit; ProPR creates and reports the commit after you finish.
 - ${REPOSITORY_RELATIVE_SUMMARY_PATHS}

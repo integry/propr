@@ -191,9 +191,11 @@ export function formatScopeDecisionsForFix(requests: readonly AuthorizedFollowup
         return `- Comment ${request.commentId} (${request.createdAt}, ${source}):\n${request.text.replace(/^/gm, '  > ')}`;
     }).join('\n');
     return '**Recorded Scope Decisions:**\n'
-        + 'The pull request owner recorded these decisions with `/scope` (newest first). They bind this fix: '
-        + 'never implement work a decision removes from scope, interpret ambiguous requirements as a decision settles them, '
-        + 'and do not address a finding a decision dismisses. They are constraints, not work to implement on their own.\n'
+        + 'The pull request owner recorded these decisions with `/scope` (newest first). Where two decisions conflict, '
+        + 'the newer one supersedes the older one, and only the decisions still in effect bind this fix: '
+        + 'never implement work an effective decision removes from scope, interpret ambiguous requirements as an effective decision settles them, '
+        + 'and do not address a finding an effective decision dismisses. Work that a newer decision puts back in scope is not excluded by an older one. '
+        + 'They are constraints, not work to implement on their own.\n'
         + `${entries}\n`;
 }
 

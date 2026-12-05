@@ -378,4 +378,23 @@ describe('/scope decisions', () => {
         const without = buildPrompt(options);
         assert.ok(!without.includes('Scope Decision'));
     });
+
+    test('conflicting decisions: the fix prompt makes the newer one authoritative', () => {
+        const older = scope(1000, '/scope The retry cap moves to a separate PR.', '2026-10-15T09:00:00Z');
+        const newer = scope(1100, '/scope The retry cap is required in this PR after all.', '2026-10-15T10:00:00Z');
+        const comments = [older, acknowledged(1001, older, '2026-10-15T09:00:05Z'), newer, acknowledged(1101, newer, '2026-10-15T10:00:05Z')];
+        const section = scopeDecisionsSectionForFix(comments, null, BOT);
+        // Both stay recorded, newest first.
+        const newerAt = section.indexOf('Comment 1100'), olderAt = section.indexOf('Comment 1000');
+        assert.ok(newerAt >= 0 && olderAt > newerAt);
+        assert.ok(section.includes('Where two decisions conflict, the newer one supersedes the older one'));
+        assert.ok(section.includes('Work that a newer decision puts back in scope is not excluded by an older one.'));
+        assert.ok(!section.includes('never implement work a decision removes from scope'), 'no unqualified prohibition');
+
+        const prompt = buildPrompt({
+            pullRequestNumber: 15, combinedCommentBody: 'Address F1: add the retry cap.', commentHistory: '', originalTaskSpec: ORIGINAL_OBJECTIVE,
+            worktreeInfo: { worktreePath: '/tmp/w', branchName: 'feature' }, repoOwner: 'o', repoName: 'r', commentCount: 1, scopeDecisionsSection: section,
+        } as Parameters<typeof buildPrompt>[0]);
+        assert.ok(prompt.includes('- Respect every **Recorded Scope Decision** still in effect (a newer decision supersedes a conflicting older one)'));
+    });
 });
