@@ -149,6 +149,20 @@ test('a running task or a run without a recorded cost makes the total a lower bo
   assert.equal((await readPlanSpend(PLAN, { database: db }))!.lowerBound, true, 'a run without a cost');
 });
 
+test('a finished linked task with no recorded execution makes the total a lower bound', async t => {
+  const db = await setup(t);
+  await seedTwoIssuePlan(db);
+  assert.equal((await readPlanSpend(PLAN, { database: db }))!.lowerBound, false);
+
+  // Terminal, but no `llm_executions` row at all: nothing shows it cost nothing.
+  await seedTask(db, { id: 'impl-102-unrecorded', issue: 102, state: 'completed' });
+  const spend = (await readPlanSpend(PLAN, { database: db }))!;
+  assert.equal(spend.lowerBound, true);
+  assert.equal(spend.pendingTaskCount, 1);
+  near(spend.issues[1].totalUsd, 1.5);
+  assertAddsUp(spend);
+});
+
 test('a pull request run without a task row logged without a cost makes the total a lower bound', async t => {
   const db = await setup(t);
   await seedTwoIssuePlan(db);

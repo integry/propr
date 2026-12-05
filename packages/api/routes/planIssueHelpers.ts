@@ -17,7 +17,8 @@ import {
   getIssueQueue,
   generateCorrelationId,
   withRetry,
-  retryConfigs
+  retryConfigs,
+  parseContextConfigRecord
 } from '@propr/core';
 import { agentSupportsSavedModel, currentAntigravityModel, currentOpenCodeModel, retiredOpenCodeModelLabel } from '@propr/shared';
 
@@ -392,14 +393,20 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   // Store the epic label in context_config for reuse
   if (epicLabelName && db) {
     try {
-      // The epic PR number lets the plan spend attribute work on the epic PR without a GitHub call.
-      const updatedConfig = { ...contextConfig, epicLabel: epicLabelName, ...(epicPrNumber ? { epicPrNumber } : {}) };
-      await db('task_drafts')
-        .where({ draft_id: draftId })
-        .update({
-          context_config: JSON.stringify(updatedConfig),
-          updated_at: db.fn.now()
-        });
+      // Merged into the stored configuration, not the caller's earlier snapshot: settings saved since
+      // (such as a plan spend ceiling a start just stored) must survive. The epic PR number lets the
+      // plan spend attribute work on the epic PR without a GitHub call.
+      await db.transaction(async trx => {
+        const stored = await trx('task_drafts').where({ draft_id: draftId }).forUpdate().first('context_config');
+        if (!stored) return;
+        const updatedConfig = { ...parseContextConfigRecord(stored.context_config), epicLabel: epicLabelName, ...(epicPrNumber ? { epicPrNumber } : {}) };
+        await trx('task_drafts')
+          .where({ draft_id: draftId })
+          .update({
+            context_config: JSON.stringify(updatedConfig),
+            updated_at: trx.fn.now()
+          });
+      });
       labelLogger.info({ draftId, epicLabel: epicLabelName }, 'Stored epic label in draft context_config');
     } catch (err) {
       labelLogger.warn({ error: (err as Error).message }, 'Failed to store epic label in context_config');

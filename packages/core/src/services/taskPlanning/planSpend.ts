@@ -8,9 +8,9 @@
  *   conflict resolution on the plan issues' pull requests and on the epic pull request.
  *
  * Task costs are the sum of their `llm_executions.cost_usd`. A task still
- * running, or with a run whose cost was not recorded (including a pull request
- * run without a `tasks` row logged without a cost), makes the total a lower
- * bound (`lowerBound`).
+ * running, with a run whose cost was not recorded, or with no recorded run at
+ * all (including a pull request run without a `tasks` row logged without a
+ * cost), makes the total a lower bound (`lowerBound`).
  *
  * Not attributed: work on the epic pull request when its number is not known
  * from the database (see `resolvePlanEpicPullRequest`), and lightweight analysis
@@ -141,8 +141,12 @@ export function linkPlanTasks(input: LinkInput): Map<string, { task: PlanSpendTa
     return linked;
 }
 
+/**
+ * A task still running, or one whose cost is not fully recorded: a run recorded without a cost,
+ * or no recorded run at all (nothing establishes that such a task cost nothing).
+ */
 const isPending = (task: PlanSpendTaskRow, cost: TaskCostRow | undefined): boolean =>
-    !task.state || !TERMINAL_TASK_STATES.includes(task.state) || (cost !== undefined && cost.costed < cost.runs);
+    !task.state || !TERMINAL_TASK_STATES.includes(task.state) || cost === undefined || cost.costed < cost.runs;
 
 export interface PlanSpendInput extends LinkInput {
     draftId: string;

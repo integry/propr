@@ -25,6 +25,16 @@ const core = await import('@propr/core');
 await mock.module('@propr/core', { namedExports: { ...core,
   loadAgents: async () => [{ enabled: true, alias: 'test', supportedModels: ['model'] }],
   loadSyntheticAgents: async () => [],
+  // A first epic start creates the epic PR; GitHub stays out of the test.
+  ensureEpicPR: async () => ({ success: true, labelName: 'base-new-epic', prNumber: 77 }),
+  getAuthenticatedOctokit: async () => {
+    const call = Object.assign(async () => ({ data: {} }), {});
+    const api: object = new Proxy(call, { get: (_target, key) => key === 'then' ? undefined : api });
+    return api;
+  },
+  loadPrimaryProcessingLabels: async () => ['AI'],
+  safeAddLabel: async () => true, safeRemoveLabel: async () => true, safeUpdateLabels: async () => true,
+  getIssueQueue: async () => ({ add: async () => ({}) }),
 } });
 const { addPlanningTools } = await import('../mcp/toolsPlanning.js');
 const { createPlannerRoutes } = await import('../routes/plannerRoutes.js');
@@ -120,6 +130,26 @@ test('the REST implement route stores maxPlanCostUsd and refuses a start at the 
   assert.match(body.error, /\$8\.00.*\$5\.00/);
   assert.deepEqual([body.spendCeiling.spentUsd, body.spendCeiling.ceilingUsd], [8, 5]);
   assert.equal((await contextConfig()).maxPlanCostUsd, 5);
+});
+
+test('a first REST epic start keeps the requested maxPlanCostUsd when it creates the epic label', async () => {
+  // No epic label yet: the start creates the epic PR and stores its label after saving the ceiling.
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ baseBranch: 'main' }) });
+  await setPlanningSpend(2);
+  const handler = createImplementIssueHandler({ verifyOwnership: async () => ({ authorized: true,
+    draft: await database('task_drafts').where({ draft_id: planId }).first() }) }, { enqueueEpics: false });
+  const response = { status: 200, body: undefined as unknown };
+  const res = { status(code: number) { response.status = code; return res; }, json(value: unknown) { response.body = value; return res; } };
+  await handler({ params: { id: planId, issueNumber: '10' }, user: { id: 'user', login: 'owner' },
+    body: { useEpic: true, maxPlanCostUsd: 25, models } } as never, res as never);
+  const stored = await contextConfig();
+  assert.equal(stored.epicLabel, 'base-new-epic', JSON.stringify(response.body));
+  assert.equal(stored.epicPrNumber, 77);
+  assert.equal(stored.baseBranch, 'main');
+  assert.equal(stored.maxPlanCostUsd, 25, 'the epic label write must not replace the ceiling saved by this start');
+  // Later dispatches read the plan's own ceiling.
+  assert.deepEqual(await core.readPlanSpendCeilingStatus(planId, { database }),
+    { ceilingUsd: 25, source: 'plan', spentUsd: 2, remainingUsd: 23, reached: false });
 });
 
 test('resume_plan is refused while spend is at the ceiling and succeeds once the ceiling is raised', async () => {
