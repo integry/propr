@@ -149,6 +149,30 @@ test('a running task or a run without a recorded cost makes the total a lower bo
   assert.equal((await readPlanSpend(PLAN, { database: db }))!.lowerBound, true, 'a run without a cost');
 });
 
+test('a pull request run without a task row logged without a cost makes the total a lower bound', async t => {
+  const db = await setup(t);
+  await seedTwoIssuePlan(db);
+  assert.equal((await readPlanSpend(PLAN, { database: db }))!.lowerBound, false);
+
+  await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: 0.4, work_type: 'task', task_id: 'pr-job-costed', pr_number: 201, work_repository: REPOSITORY });
+  const costed = (await readPlanSpend(PLAN, { database: db }))!;
+  assert.equal(costed.lowerBound, false);
+  near(costed.issues[0].pullRequestUsd, 1.9);
+
+  // Its only log carries no cost: the sum alone would read zero.
+  await db('llm_logs').insert({ execution_type: 'implementation', success: false, cost_usd: null, work_type: 'task', task_id: 'pr-job-uncosted', pr_number: 201, work_repository: REPOSITORY });
+  // Same on the epic pull request.
+  await db('llm_logs').insert({ execution_type: 'implementation', success: false, cost_usd: null, work_type: 'task', task_id: 'epic-job-uncosted', pr_number: 900, work_repository: REPOSITORY });
+  // An uncosted log on another repository's pull request is not the plan's.
+  await db('llm_logs').insert({ execution_type: 'implementation', success: false, cost_usd: null, work_type: 'task', task_id: 'elsewhere-uncosted', pr_number: 201, work_repository: 'other/repo' });
+  const spend = (await readPlanSpend(PLAN, { database: db }))!;
+  assert.equal(spend.lowerBound, true);
+  assert.equal(spend.pendingTaskCount, 2);
+  near(spend.issues[0].pullRequestUsd, 1.9);
+  near(spend.totalUsd, costed.totalUsd);
+  assertAddsUp(spend);
+});
+
 test('a plan with no tasks reports only its planning cost', async t => {
   const db = await setup(t);
   await seedPlan(db, PLAN, [{ issue: 101 }, { issue: 102 }]);

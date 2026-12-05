@@ -218,6 +218,8 @@ export interface TasklessPullRequestCost {
     repository: string;
     prNumber: number;
     totalUsd: number;
+    /** Runs (task ids) on the pull request with a log recorded without a cost: the total is a lower bound. */
+    missingCostTaskCount: number;
 }
 
 /**
@@ -225,7 +227,8 @@ export interface TasklessPullRequestCost {
  * `llm_executions` rows carry only a task id (no repository or pull request),
  * so they are read from their `llm_logs` row, which records the repository
  * and the pull request. Only task-attributed logs whose task id has no
- * `tasks` row are read, so no run is counted twice.
+ * `tasks` row are read, so no run is counted twice. Runs logged without a
+ * cost are counted, so the reader can report the total as a lower bound.
  */
 export async function loadTasklessPullRequestCosts(database: Knex, numbers: ReadonlyMap<string, RepositoryNumbers>): Promise<TasklessPullRequestCost[]> {
     const scopes = [...numbers].filter(([, wanted]) => wanted.pullRequests.length > 0);
@@ -243,6 +246,11 @@ export async function loadTasklessPullRequestCosts(database: Knex, numbers: Read
         })
         .groupBy('llm_logs.work_repository', 'llm_logs.pr_number')
         .select('llm_logs.work_repository as repository', 'llm_logs.pr_number as pr_number')
-        .sum({ total: 'llm_logs.cost_usd' }) as Array<{ repository: string; pr_number: number; total: number | string | null }>;
-    return rows.map(row => ({ repository: row.repository, prNumber: Number(row.pr_number), totalUsd: Number(row.total ?? 0) || 0 }));
+        .sum({ total: 'llm_logs.cost_usd' })
+        .select(database.raw('COUNT(DISTINCT CASE WHEN llm_logs.cost_usd IS NULL THEN llm_logs.task_id END) AS missing')) as
+        Array<{ repository: string; pr_number: number; total: number | string | null; missing: number | string | null }>;
+    return rows.map(row => ({
+        repository: row.repository, prNumber: Number(row.pr_number), totalUsd: Number(row.total ?? 0) || 0,
+        missingCostTaskCount: Number(row.missing ?? 0) || 0,
+    }));
 }

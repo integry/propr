@@ -15,11 +15,13 @@ export function formatSpendUsd(value: number): string {
 /**
  * The plan's spend, read with the plan. It is read again when an issue's
  * status or pull request changes, on an explicit refresh, and every minute
- * while a linked task is still running.
+ * while a linked task is still running, including after a failed read.
  */
 export function usePlanSpend(draftId: string, issues: readonly PlanIssue[], refreshKey?: number): PlanSpend | null {
   const [spend, setSpend] = useState<PlanSpend | null>(null);
   const [tick, setTick] = useState(0);
+  // Bumped whenever a read settles, successful or not, so polling rearms after a failed read.
+  const [settled, setSettled] = useState(0);
   const signature = useMemo(
     () => issues.map(issue => `${issue.issue_number}:${issue.status}:${issue.pr_number ?? ''}`).join(','),
     [issues],
@@ -27,15 +29,22 @@ export function usePlanSpend(draftId: string, issues: readonly PlanIssue[], refr
   useEffect(() => {
     let cancelled = false;
     getDraft(draftId)
-      .then(draft => { if (!cancelled) setSpend(draft.spend ?? null); })
-      .catch(() => { /* The spend is informational; keep the last value. */ });
+      .then(draft => {
+        if (cancelled) return;
+        setSpend(draft.spend ?? null);
+        setSettled(value => value + 1);
+      })
+      .catch(() => {
+        // The spend is informational: keep the last value, and keep polling while it is a lower bound.
+        if (!cancelled) setSettled(value => value + 1);
+      });
     return () => { cancelled = true; };
   }, [draftId, signature, refreshKey, tick]);
   useEffect(() => {
     if (!spend?.lowerBound) return undefined;
     const timer = window.setTimeout(() => setTick(value => value + 1), RUNNING_REFRESH_MS);
     return () => window.clearTimeout(timer);
-  }, [spend]);
+  }, [draftId, spend, settled]);
   return spend;
 }
 

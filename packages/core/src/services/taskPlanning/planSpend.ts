@@ -8,7 +8,8 @@
  *   conflict resolution on the plan issues' pull requests and on the epic pull request.
  *
  * Task costs are the sum of their `llm_executions.cost_usd`. A task still
- * running, or with a run whose cost was not recorded, makes the total a lower
+ * running, or with a run whose cost was not recorded (including a pull request
+ * run without a `tasks` row logged without a cost), makes the total a lower
  * bound (`lowerBound`).
  *
  * Not attributed: work on the epic pull request when its number is not known
@@ -170,8 +171,12 @@ export function buildPlanSpend(input: PlanSpendInput): PlanSpend {
     for (const taskless of input.tasklessPullRequestCosts) {
         const number = key(taskless.repository, taskless.prNumber);
         const issue = byPullRequest.get(number);
+        const isEpic = !issue && input.epicPrNumber !== null && number === key(input.repository, input.epicPrNumber);
+        if (!issue && !isEpic) continue;
         if (issue) perIssue.get(issue.id)!.pullRequestUsd += taskless.totalUsd;
-        else if (input.epicPrNumber !== null && number === key(input.repository, input.epicPrNumber)) epic.totalUsd += taskless.totalUsd;
+        else epic.totalUsd += taskless.totalUsd;
+        // A run logged without a cost leaves the total incomplete.
+        pendingTaskCount += taskless.missingCostTaskCount;
     }
 
     const issues = input.issues.map((issue): PlanIssueSpend => {

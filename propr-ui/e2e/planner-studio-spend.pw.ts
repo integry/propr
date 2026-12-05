@@ -61,3 +61,33 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await capture(page, `plan-spend-execution-${viewport.width}`);
   });
 }
+
+test('keeps reading a lower-bound spend every minute after a failed read', async ({ page }) => {
+  await page.clock.install();
+  await spendPlan(page, { width: 1440, height: 900 });
+  let reads = 0;
+  let response: 'initial' | 'fail' | 'updated' = 'initial';
+  const updated = { ...draft, spend: { ...spend, totalUsd: 15.5 } };
+  await page.route(`**/api/planner/drafts/${draftId}`, route => {
+    reads++;
+    if (response === 'fail') return route.fulfill({ status: 500, json: { error: 'unavailable' } });
+    return route.fulfill({ json: response === 'updated' ? updated : draft });
+  });
+  await page.goto(`/studio/${draftId}`);
+  const line = page.getByTestId('plan-spend-line');
+  await expect(line).toContainText('Spent so far: at least $14.37');
+
+  // The scheduled refresh fails: the last total stays.
+  response = 'fail';
+  const beforeFailure = reads;
+  await page.clock.runFor(60_000);
+  await expect.poll(() => reads).toBeGreaterThan(beforeFailure);
+  await expect(line).toContainText('Spent so far: at least $14.37');
+
+  // A minute later it is read again.
+  response = 'updated';
+  const afterFailure = reads;
+  await page.clock.runFor(60_000);
+  await expect.poll(() => reads).toBeGreaterThan(afterFailure);
+  await expect(line).toContainText('Spent so far: at least $15.50');
+});
