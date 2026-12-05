@@ -19,6 +19,12 @@ import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
+import {
+    buildClaudeRefreshScript,
+    ensureFreshClaudeCredentials,
+    settleClaudeHostRefresh,
+    type ClaudeOAuthRefreshStatus,
+} from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 /**
@@ -39,6 +45,9 @@ const DEFAULT_CACHE_TTL_MS = 60_000;
  * would rather record no delta than a wrong one.
  */
 const DELTA_FRESHNESS_MS = 90_000;
+
+/** Upper bound for the container that refreshes Claude credentials on the host. */
+const HOST_REFRESH_TIMEOUT_MS = 60_000;
 
 const CONTAINER_CONFIG_FILE = '/tmp/propr-agent-tank/config.json';
 
@@ -353,6 +362,61 @@ export async function canRunBundledAgentTank(): Promise<boolean> {
     }
 }
 
+/** Nothing to refresh, or already refreshed: the probe cannot rotate a token. */
+const PROBEABLE_CLAUDE_STATUSES = new Set<ClaudeOAuthRefreshStatus>([
+    'fresh', 'refreshed', 'unrefreshable', 'unavailable',
+]);
+
+/**
+ * Refresh expired Claude credentials where the rotated token can be persisted:
+ * in this process when it can read and replace the file, otherwise in a
+ * container that mounts the daemon-visible directory. That container runs only
+ * the refresh, never a provider CLI, so it alone gets a writable mount.
+ *
+ * Only a backend that shares the daemon's filesystem may judge the credentials
+ * locally. Inside the backend container a host path that also exists here can
+ * still name a different directory (explicit absolute paths are not mapped),
+ * so a local `fresh` would say nothing about the store the probe mounts. There
+ * the daemon-mounted refresh is the only evidence that admits Claude.
+ */
+async function refreshClaudeCredentials(
+    source: BundledCredentialSource,
+    image: string,
+): Promise<ClaudeOAuthRefreshStatus> {
+    if (backendSharesHostFilesystem()) {
+        const local = await ensureFreshClaudeCredentials(source.hostPath);
+        if (local !== 'unwritable' && local !== 'inaccessible') return local;
+    }
+
+    try {
+        const result = await executeDockerCommand('docker', [
+            'run', '--rm', '--user', '0:0', '--entrypoint', 'node',
+            '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
+            '-e', 'PROPR_AGENT_TYPE=agent-tank',
+            '--mount', [
+                'type=bind',
+                mountField('source', source.hostPath),
+                mountField('target', source.entry.configPath),
+            ].join(','),
+            image,
+            '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
+        ], {
+            timeout: Math.min(timeoutMs(), HOST_REFRESH_TIMEOUT_MS), costCapExempt: true,
+            networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
+        });
+        // 125: the daemon never started the container, so no token was spent.
+        if (result.exitCode === 125) {
+            logger.warn({ stderr: (result.stderr || '').slice(0, 500) },
+                'Claude credential refresh container could not start');
+            return 'failed';
+        }
+        return settleClaudeHostRefresh(source.hostPath, result.exitCode === 0 ? result.stdout || '' : '');
+    } catch (error) {
+        logger.warn({ error: (error as Error).message }, 'Claude credential refresh container threw');
+        return settleClaudeHostRefresh(source.hostPath, '');
+    }
+}
+
 async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
     try {
         let sources = await collectBundledAgents();
@@ -362,6 +426,28 @@ async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
         }
 
         const image = await resolveAgentImage();
+
+        // Pre-refresh expired Claude OAuth tokens in the host store before mounting
+        // read-only into the disposable container, so single-use refresh tokens
+        // are persisted instead of discarded on container exit.
+        const probeable: BundledCredentialSource[] = [];
+        for (const source of sources) {
+            if (source.entry.provider === 'claude') {
+                const status = await refreshClaudeCredentials(source, image);
+                // Anything else is either still expired or unknown. Agent Tank
+                // would then retry the refresh inside the container: traffic the
+                // cooldown must stop, and a rotated token that dies with the
+                // container if it works.
+                if (!PROBEABLE_CLAUDE_STATUSES.has(status)) {
+                    logger.debug({ agentAlias: source.entry.alias, status },
+                        'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
+                    continue;
+                }
+            }
+            probeable.push(source);
+        }
+        sources = probeable;
+        if (sources.length === 0) return { agents: {}, aliases: {} };
 
         // The daemon reports missing bind sources one run at a time and each
         // retry drops at least one, so this many attempts is always enough.
