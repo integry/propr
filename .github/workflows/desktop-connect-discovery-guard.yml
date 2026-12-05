@@ -15,7 +15,13 @@ on:
 env:
   # Resolve the public repository variable here for direct runs and reusable
   # callers (desktop-ci-request and test-nightly); caller env is not inherited.
-  PROPR_DESKTOP_GITHUB_CLIENT_ID: ${{ vars.PROPR_DESKTOP_GITHUB_CLIENT_ID }}
+  # Pull requests from forks do not receive repository variables, so the
+  # packaging-time client ID validation would fail before discovery is ever
+  # exercised. Those runs only prove local main-to-renderer discovery and never
+  # perform a GitHub sign-in, so bake in a well-formed placeholder for fork PRs
+  # only. Same-repository, nightly and dispatch runs still require the real
+  # variable and fail loudly without it.
+  PROPR_DESKTOP_GITHUB_CLIENT_ID: ${{ vars.PROPR_DESKTOP_GITHUB_CLIENT_ID || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'propr-fork-pr-placeholder' || '') }}
 
 permissions:
   contents: read

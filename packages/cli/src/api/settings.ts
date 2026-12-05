@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, type TokenOutlierSettings } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, type TokenOutlierSettings } from '@propr/shared';
 /**
  * System Settings API
  *
@@ -89,6 +89,8 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    * contributor branches and ask an agent to resolve any conflicts.
    */
   auto_resolve_merge_conflicts: boolean;
+  /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
+  auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
   followup_requires_assignment: boolean;
 
@@ -273,6 +275,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    * contributor branches and ask an agent to resolve any conflicts.
    */
   auto_resolve_merge_conflicts?: boolean;
+  auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
   followup_requires_assignment?: boolean;
 
@@ -400,6 +403,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "planner_context_model",
   "planner_generation_model",
   "auto_resolve_merge_conflicts",
+  "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
   "followup_requires_assignment",
   "model_reasoning_level",
@@ -438,6 +442,7 @@ const INTEGER_SETTING_RANGES = {
   agent_run_usage_pause_percent: [AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, AGENT_RUN_USAGE_PAUSE_PERCENT_MAX],
   automation_unproductive_run_threshold: [AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX],
   plan_unattended_max_issues: [0, MAX_PLAN_UNATTENDED_MAX_ISSUES],
+  auto_resolve_merge_conflicts_max_attempts: [AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX],
 } as const;
 
 /**
@@ -531,7 +536,8 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     }
     case "agent_run_usage_pause_percent":
     case "automation_unproductive_run_threshold":
-    case "plan_unattended_max_issues": {
+    case "plan_unattended_max_issues":
+    case "auto_resolve_merge_conflicts_max_attempts": {
       // Same rule as the config routes (validateStrictInt): an integer within the range.
       const [min, max] = INTEGER_SETTING_RANGES[key];
       const trimmed = value.trim();

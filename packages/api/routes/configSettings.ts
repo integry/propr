@@ -1,10 +1,11 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, type TokenOutlierSettingName } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, type TokenOutlierSettingName } from '@propr/shared';
 import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel, validatePrReviewModelValue } from '@propr/core';
 
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
   usage_tips_enabled?: unknown;
   auto_followup_score_threshold?: unknown;
   auto_resolve_merge_conflicts?: unknown;
+  auto_resolve_merge_conflicts_max_attempts?: unknown;
   dashboard_summary_enabled?: unknown;
   followup_requires_assignment?: unknown;
   model_reasoning_level?: unknown;
@@ -36,6 +37,7 @@ export type SettingSaveName =
   | 'usage_tips_enabled'
   | 'auto_followup_score_threshold'
   | 'auto_resolve_merge_conflicts'
+  | 'auto_resolve_merge_conflicts_max_attempts'
   | 'dashboard_summary_enabled'
   | 'followup_requires_assignment'
   | 'model_reasoning_level'
@@ -203,6 +205,12 @@ function extractRunLimitSettingSaves(fields: SettingFields, result: SettingSaves
     if (v === null) return { error: `automation_unproductive_run_threshold must be an integer from ${AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN} to ${AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX}`, saves: [], normalized };
     normalized.automation_unproductive_run_threshold = v;
     saves.push({ name: 'automation_unproductive_run_threshold' });
+  }
+  if (fields.auto_resolve_merge_conflicts_max_attempts !== undefined) {
+    const v = validateStrictInt(fields.auto_resolve_merge_conflicts_max_attempts, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX);
+    if (v === null) return { error: `auto_resolve_merge_conflicts_max_attempts must be an integer from ${AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN} to ${AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX}`, saves: [], normalized };
+    normalized.auto_resolve_merge_conflicts_max_attempts = v;
+    saves.push({ name: 'auto_resolve_merge_conflicts_max_attempts' });
   }
   if (fields.ultrafix_ci_wait_timeout_ms !== undefined) {
     const v = validateStrictInt(fields.ultrafix_ci_wait_timeout_ms, 1, Infinity);

@@ -75,6 +75,7 @@ function getSettingDescription(key: SettingKey): string {
     planner_context_model: "Model for planner context generation",
     planner_generation_model: "Model for planner generation",
     auto_resolve_merge_conflicts: "Automatically resolve merge conflicts",
+    auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
     model_reasoning_level: "Reasoning level for GPT and Claude agents (empty = agent default)",

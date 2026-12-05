@@ -9,6 +9,7 @@ export const SPECIALIZED_SETTING_NAMES = [
   'usage_tips_enabled',
   'auto_followup_score_threshold',
   'auto_resolve_merge_conflicts',
+  'auto_resolve_merge_conflicts_max_attempts',
   'dashboard_summary_enabled',
   'followup_requires_assignment',
   'model_reasoning_level',

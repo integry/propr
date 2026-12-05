@@ -64,6 +64,12 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     description: 'Instance default for repositories without an override; a repository autoResolveMergeConflicts override takes precedence.',
   },
   {
+    ...execution('automation.auto_resolve_merge_conflicts_max_attempts', 'Automatic merge-conflict resolution attempts per PR (24h)', '', ['auto_resolve_merge_conflicts_max_attempts', 'merge conflict attempt limit', 'max conflict attempts']),
+    ui: undefined,
+    reason: NOT_IN_SETTINGS_UI,
+    description: 'Maximum automatic merge-conflict resolution attempts per pull request in a rolling 24-hour window (1-50, default 3). Explicit /merge comments are unaffected.',
+  },
+  {
     ...execution('automation.followup_requires_assignment', 'Follow-ups only from assigned users', 'Settings → Workflow & PR rules → Repository defaults', ['followup_requires_assignment', 'assignment', 'assignee', 'follow-up']),
     description: 'When on, only users assigned to a task may start follow-up work on it by commenting. Has no effect on a task nobody is assigned to.',
   },

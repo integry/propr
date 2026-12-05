@@ -215,11 +215,18 @@ export {
 export type { ConflictPullRequest, ConflictTrigger, Mergeability, MergeConflictRedis } from './webhook/mergeConflictAutoResolve.js';
 export {
     AUTO_RESOLVE_MERGE_CONFLICTS_CONFIG_KEY,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    loadAutoResolveMergeConflictsMaxAttempts,
     loadEffectiveAutoResolveMergeConflicts,
     loadInstanceAutoResolveMergeConflicts,
     normalizeAutoResolveMergeConflictsOverride,
+    parseAutoResolveMergeConflictsMaxAttempts,
     parseBooleanSetting,
     resolveAutoResolveMergeConflicts,
+    resolveAutoResolveMergeConflictsMaxAttempts,
     resolveRepositoryAutoResolveMergeConflictsOverride,
 } from './config/mergeConflictSettings.js';
 export type { AutoResolveMergeConflictsSource, EffectiveAutoResolveMergeConflicts } from './config/mergeConflictSettings.js';
