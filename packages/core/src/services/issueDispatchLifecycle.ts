@@ -16,7 +16,7 @@ import {
     endIssueExecution, LIVE_EXECUTION_STATES, readIssueExecution, startIssueExecution, type IssueExecutionRow,
 } from '../queue/issueExecutions.js';
 import { commentIssueDiskPressureRefusal, type DiskPressureRefusalOctokit, type RefusedIssueJob } from './issueDiskPressureRefusal.js';
-import { releaseRefusedDispatch, type PlanIssueRelease } from './issueDispatchPlan.js';
+import { releaseLinkedRefusedDispatches, releaseRefusedDispatch, type PlanIssueRelease } from './issueDispatchPlan.js';
 
 interface Deps { database?: Knex; now?: () => number }
 interface ReportDeps extends Deps { octokit?: DiskPressureRefusalOctokit }
@@ -179,8 +179,9 @@ async function recoverExecution(row: IssueExecutionRow, deps: RecoveryDeps): Pro
 
 /**
  * Adds the jobs of dispatches whose producer stopped before the queue had
- * them, and ends the records of jobs the queue no longer runs. Returns how
- * many records it changed.
+ * them, ends the records of jobs the queue no longer runs, and releases plan
+ * issues still linked to a refused dispatch that has nothing left to run.
+ * Returns how many records it changed.
  */
 export async function recoverIssueDispatches(deps: RecoveryDeps): Promise<number> {
     const { database = db, now = Date.now } = deps;
@@ -201,6 +202,8 @@ export async function recoverIssueDispatches(deps: RecoveryDeps): Promise<number
     };
     await each(executions, recoverExecution);
     await each(dispatches, recoverDispatch);
+    // Ends recorded earlier, here or by a worker, whose release did not happen or failed.
+    changed += await releaseLinkedRefusedDispatches({ database, now: deps.now });
     return changed;
 }
 

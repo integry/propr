@@ -36,7 +36,7 @@ await mock.module('../src/config/planIssueDefaults.js', { namedExports: { resolv
 await mock.module('../src/services/taskPlanningService.js', { namedExports: { checkAndUpdateDraftStatus: async () => {} } });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => { throw new Error('Unexpected GitHub call'); } } });
 const { addDispatchJob, endIssueDispatch, enqueueIssueDispatch, readIssueDispatch, startIssueDispatch } = await import('../src/queue/issueDispatch.js');
-const { claimIssueExecution, markIssueExecutionEnqueued, IssueDispatchSupersededError } = await import('../src/queue/issueExecutions.js');
+const { claimIssueExecution, endIssueExecution, markIssueExecutionEnqueued, IssueDispatchSupersededError } = await import('../src/queue/issueExecutions.js');
 const { admitIssueJob, completeIssueJob, recoverIssueDispatches, settleFailedIssueJob } = await import('../src/services/issueDispatchLifecycle.js');
 
 await database.schema.createTable('task_drafts', table => {
@@ -383,6 +383,36 @@ const transitions: Array<[string, () => Promise<void>]> = [
     assert.equal(await status(id), 'pending');
     assert.equal(comments.length, 1);
     assert.equal(await recoverIssueDispatches({ ...deps(), octokit }), 0);
+  }],
+  ['F6: a refused execution whose worker stopped before the release is released by the recovery', async () => {
+    const id = await plan();
+    const { parent, children: [a] } = await dispatched(['a']);
+    await complete(parent.job_id);
+    // The refusal is committed; the worker stops before it releases the plan issue.
+    Object.assign(job(a), { state: 'failed', failedReason: REFUSAL.message });
+    assert.equal(await endIssueExecution(a, 'refused', REFUSAL.message, { database, now }), true);
+    assert.equal((await settleFailedIssueJob(job(a) as never, REFUSAL, { database, now, octokit })).planIssueReleased, false, 'the record is already ended');
+    assert.equal(await status(id), 'processing');
+    assert.equal(await recoverIssueDispatches({ ...deps(), octokit }), 1);
+    assert.equal(await status(id), 'pending');
+    assert.equal((await database('plan_issues').where({ id }).first()).issue_dispatch_id, null);
+    assert.equal(await recoverIssueDispatches({ ...deps(), octokit }), 0, 'settled once');
+  }],
+  ['F6: a refused dispatcher whose release did not happen is released by the recovery', async () => {
+    const id = await plan();
+    const { parent } = await dispatched([]);
+    assert.equal(await endIssueDispatch(parent.dispatch_id, 'refused', REFUSAL.message, { database, now }), true);
+    assert.equal(await status(id), 'processing');
+    assert.equal(await recoverIssueDispatches({ ...deps(), octokit }), 1);
+    assert.equal(await status(id), 'pending');
+  }],
+  ['F6: the recovery leaves a refused dispatcher\'s plan issue while its execution can run', async () => {
+    const id = await plan();
+    const { parent, children: [a] } = await dispatched(['a']);
+    assert.equal(await endIssueDispatch(parent.dispatch_id, 'refused', REFUSAL.message, { database, now }), true);
+    assert.equal(await recoverIssueDispatches({ ...deps(), octokit }), 0);
+    assert.equal(await status(id), 'processing');
+    assert.equal((await fail(a, new Error('boom'))).planIssueReleased, true);
   }],
   ['a retried dispatcher adds its unfinished children again, and no finished one', async () => {
     const { parent, children: [a, b] } = await dispatched(['a', 'b']);

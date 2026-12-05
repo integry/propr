@@ -99,6 +99,32 @@ export async function releaseRefusedDispatch(
     return outcome;
 }
 
+/**
+ * Settles every plan issue still linked to a dispatch, including one whose
+ * dispatch row was since replaced. A release is otherwise attempted only right
+ * after an end is recorded; a worker that stops in between, or a release that
+ * fails, would leave the plan issue linked with nothing left to run. Each
+ * dispatch goes through `releaseRefusedDispatch`, so its eligibility and
+ * ownership checks still decide. Returns how many dispatches changed a plan issue.
+ */
+export async function releaseLinkedRefusedDispatches(
+    deps: { database?: Knex; now?: () => number } = {},
+): Promise<number> {
+    const { database = db } = deps;
+    const links = await database('plan_issues').whereNotNull('issue_dispatch_id').whereIn('status', NON_TERMINAL)
+        .distinct('issue_dispatch_id') as { issue_dispatch_id: string }[];
+    let changed = 0;
+    for (const { issue_dispatch_id: dispatchId } of links) {
+        try {
+            const result = await releaseRefusedDispatch(dispatchId, deps);
+            if (result.planIssueReleased || result.queueBlocked) changed += 1;
+        } catch (error) {
+            logger.warn({ dispatchId, error: (error as Error).message }, 'Could not release the plan issue of a refused issue dispatch');
+        }
+    }
+    return changed;
+}
+
 /** Follow-on effects of the status change, for this row's draft only; best effort, the release stands. */
 async function propagateRelease({ draft_id: draftId, issue_number: issueNumber, repository }: LinkedPlanIssue): Promise<void> {
     try {
