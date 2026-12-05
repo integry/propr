@@ -45,6 +45,9 @@ import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
 import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
 import { getNextStepNumber } from './ultrafixResumeClaim.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
+import {
+    disputedFindings as findDisputedFindings, type UltrafixDeclinedFinding, type UltrafixDisputedFinding,
+} from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
     owner: string;
@@ -64,6 +67,8 @@ export interface UltrafixContinuationParams {
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
+    /** Findings the completed fix step declined; the loop records them as `declined` and reviews next. */
+    declinedFindings?: UltrafixDeclinedFinding[];
     /**
      * The completed review was a partial epic review: the epic PR's plan still
      * has issues that are neither merged nor skipped. Such a review never ends
@@ -179,6 +184,8 @@ interface CollectedReviewOutput {
     isPartial: boolean;
     /** Category of every remaining blocker in the current result set. */
     findingCategories: ReviewFindingCategory[];
+    /** Findings of this review raised a third time after a decline. */
+    disputedFindings?: UltrafixDisputedFinding[];
 }
 
 async function collectReviewOutput(
@@ -201,21 +208,27 @@ async function collectReviewOutput(
             currentReviewCommentIds: params.currentReviewCommentIds ?? [],
             currentReviewResultCount: params.currentReviewResultCount ?? 0,
         });
+        let disputedFindings: UltrafixDisputedFinding[] = [];
         if (pendingState.reviewStatus !== 'invalid') {
-            await recordReviewFindings(redisClient, {
+            const findings = pendingState.unprocessedComments.flatMap(comment =>
+                comment.actionableFindings.map(finding => ({
+                    id: finding.id,
+                    sourceCommentId: comment.id,
+                    title: finding.title,
+                    ...(finding.reraises && { reraises: finding.reraises }),
+                    position: [finding.title, finding.violatedRequirement].filter(Boolean).join(': '),
+                })),
+            );
+            const recorded = await recordReviewFindings(redisClient, {
                 owner,
                 repo,
                 pr: pullRequestNumber,
                 workEpoch: params.ultrafixMeta?.workEpoch ?? 0,
                 score: pendingState.latestScore,
-                findings: pendingState.unprocessedComments.flatMap(comment =>
-                    comment.actionableFindings.map(finding => ({
-                        id: finding.id,
-                        sourceCommentId: comment.id,
-                        title: finding.title,
-                    })),
-                ),
+                findings,
             });
+            disputedFindings = pendingState.reviewStatus === 'valid_with_blockers'
+                ? findDisputedFindings(recorded?.findingLifecycle, findings) : [];
         }
         const findingCategories = pendingState.reviewStatus === 'valid_with_blockers'
             ? pendingState.unprocessedComments.flatMap(comment => comment.actionableFindings.map(finding => finding.category))
@@ -236,6 +249,7 @@ async function collectReviewOutput(
             reviewStatus: pendingState.reviewStatus,
             isPartial: pendingState.isPartial,
             findingCategories,
+            ...(disputedFindings.length > 0 && { disputedFindings }),
         };
     } catch (err) {
         correlatedLogger.warn(
@@ -318,6 +332,8 @@ export async function continueUltrafixLoop(
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
         owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch,
+        // Only a fix settles selected findings; a review ignores them.
+        declinedFindings: params.declinedFindings,
     });
     if (!updatedState) {
         // One epoch read decides both fields, so they cannot disagree when the
@@ -365,7 +381,7 @@ export async function continueUltrafixLoop(
 
     // 5. Determine next action
     const decision = determineNextAction(updatedState, latestScore, reviewStatus, {
-        isPartial, findingCategories: review.findingCategories,
+        isPartial, findingCategories: review.findingCategories, disputedFindings: review.disputedFindings,
     });
     updatedState = await applyReviewEscalation(params, updatedState, review, decision);
     if (!updatedState) return { continued: false, reason: 'ultrafix_superseded' };
@@ -384,6 +400,7 @@ export async function continueUltrafixLoop(
             isPartial,
             decisionReason: decision.reason,
             styleFindingsOnly: decision.styleFindingsOnly,
+            disputedFindings: decision.disputedFindings,
         });
     }
 

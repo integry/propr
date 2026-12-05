@@ -33,7 +33,7 @@ import { buildCommitMessage } from './prCommentJobUtils.js';
 import { pendingChangePaths, pullRequestTitleFromTaskTitle } from './agentCommitMessage.js';
 import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
 import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
-import { resolveDeclinedFindings, type DeclinedFinding } from './reviewFindingDeclines.js';
+import { declinesForLoop, resolveDeclinedFindings, type DeclinedFinding } from './reviewFindingDeclines.js';
 import type { AIReviewComment } from './reviewCommentGatherer.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import {
@@ -340,7 +340,10 @@ function conflictIntegrator(params: PostExecutionParams) {
     }, worktreePath);
 }
 
-export async function handlePostExecution(params: PostExecutionParams, taskUrl: string): Promise<{ commitHash?: string; partial: boolean; blocked?: boolean }> {
+/** What a published run hands back; `declinedFindings` are the declines the host accepted. */
+export type PostExecutionResult = { commitHash?: string; partial: boolean; blocked?: boolean; declinedFindings?: DeclinedFinding[] };
+
+export async function handlePostExecution(params: PostExecutionParams, taskUrl: string): Promise<PostExecutionResult> {
     // `on_blocker: report`: a run whose agent reported a blocker commits and pushes nothing.
     if (params.reportsBlockers && await (await import('./prCommentBlocked.js')).settleReportedFollowUpBlocker(params, taskUrl, updateCompletionComment)) {
         return { partial: false, blocked: true };
@@ -348,7 +351,7 @@ export async function handlePostExecution(params: PostExecutionParams, taskUrl: 
     return publishPostExecution(params, taskUrl);
 }
 
-async function publishPostExecution(params: PostExecutionParams, taskUrl: string): Promise<{ commitHash?: string; partial: boolean }> {
+async function publishPostExecution(params: PostExecutionParams, taskUrl: string): Promise<PostExecutionResult> {
     const {
         state,
         job,
@@ -439,7 +442,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         });
 
         await persistCommitHash(taskId, commitResult?.commitHash, correlatedLogger);
-        return { commitHash: commitResult?.commitHash, partial };
+        return { commitHash: commitResult?.commitHash, partial, ...declinesForLoop(declinedFindings) };
     } finally {
         await cleanupPostExecutionPreviews(preparedVisualPreview, correlatedLogger);
     }

@@ -47,6 +47,24 @@ export function reselectedDeclinedIds(comment: AIReviewComment, selected: readon
     return selected.map(finding => finding.id.toUpperCase()).filter(id => declined.has(id));
 }
 
+/**
+ * Ultrafix: findings a review raised again after a decline must be implemented.
+ * They take the explicit-selection rule: listed as must-implement, and a
+ * `PROPR_DECLINED:` line for them is ignored.
+ */
+export function withRequiredFindings(
+    comments: readonly AIReviewComment[],
+    required: ReadonlyArray<{ sourceCommentId: number; id: string }> | undefined,
+): AIReviewComment[] {
+    if (!required?.length) return [...comments];
+    return comments.map(comment => {
+        const ids = comment.actionableFindings.map(finding => finding.id.toUpperCase())
+            .filter(id => required.some(entry => entry.sourceCommentId === comment.id && entry.id.toUpperCase() === id));
+        if (ids.length === 0) return comment;
+        return { ...comment, mustImplementFindingIds: [...new Set([...(comment.mustImplementFindingIds ?? []), ...ids])] };
+    });
+}
+
 /** Prompt section: how a selected finding may be declined, and which ones may not. */
 export function declinePolicySection(selectedComments: readonly AIReviewComment[]): string {
     const mustImplement = selectedComments.flatMap(comment => comment.mustImplementFindingIds ?? []);
@@ -58,7 +76,7 @@ export function declinePolicySection(selectedComments: readonly AIReviewComment[
         `Report each decline on its own line of your final message, at the start of the line and outside code blocks, quotes and lists: \`${DECLINE_MARKER} <id> | <reason> | <one-paragraph explanation>\`.`,
     ];
     if (mustImplement.length > 0) {
-        lines.push('', `**Must be implemented or reported as blocked:** ${mustImplement.join(', ')}. These were declined before and selected again explicitly; they may not be declined.`);
+        lines.push('', `**Must be implemented or reported as blocked:** ${mustImplement.join(', ')}. These were declined before and selected again (explicitly, or raised again by a review); they may not be declined.`);
     }
     return lines.join('\n');
 }
@@ -95,6 +113,11 @@ export function resolveDeclinedFindings(
         accepted.push({ findingId: report.id, commentId: commentId!, reason: report.reason as DeclineReason, explanation: report.explanation });
     }
     return accepted;
+}
+
+/** Accepted declines handed to the Ultrafix loop; nothing without declines, so such a result is unchanged. */
+export function declinesForLoop(declined: readonly DeclinedFinding[]): { declinedFindings?: DeclinedFinding[] } {
+    return declined.length > 0 ? { declinedFindings: [...declined] } : {};
 }
 
 /** The `> Addressed …` line of a `/fix` completion comment, naming declined findings separately. */

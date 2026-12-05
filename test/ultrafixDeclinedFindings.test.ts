@@ -1,0 +1,323 @@
+import * as admissionNesting from '../packages/core/src/agents/agentRunNesting.js';
+import { beforeEach, describe, mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
+
+const mockQueueAdd = mock.fn(async () => ({}));
+const mockQueueGetJobs = mock.fn(async () => [] as unknown[]);
+const mockQueueGetJob = mock.fn(async (_jobId: string) => undefined as unknown);
+const mockGetIssueQueue = mock.fn(async () => ({
+    add: mockQueueAdd,
+    getJobs: mockQueueGetJobs,
+    getJob: mockQueueGetJob,
+}));
+const mockOctokitRequest = mock.fn(async () => ({
+    data: { labels: [{ name: 'ultrafix' }] },
+}));
+const mockGetCurrentPRHead = mock.fn(async () => 'red-head-sha');
+const mockGetCheckRunsStatus = mock.fn(async () => ({
+    count: 1,
+    allPassing: false,
+    anyPending: false,
+    anyFailed: true,
+}));
+const mockAreAllChecksPassing = mock.fn(async () => false);
+const mockFindPlanIssueByRepoAndPR = mock.fn(async () => null as { issue_number: number } | null);
+const mockEnableAutoMerge = mock.fn(async () => ({ success: true }));
+const mockGetPendingReviewState = mock.fn(async () => ({
+    latestScore: 5,
+    reviewStatus: 'valid_with_blockers' as const,
+    hasPendingReview: true,
+    unprocessedComments: [],
+    isPartial: false,
+}));
+let labelTransitionActive = false;
+const evaluatedPullRequest = { headSha: 'evaluated-head', baseRef: 'main' };
+const mockGateAutoMergeArming = mock.fn(async (_input: Record<string, unknown>) => ({
+    arm: true, reason: 'armed', mergeMethod: 'SQUASH', pullRequest: evaluatedPullRequest,
+}));
+let escalationEnabled = false;
+
+await mock.module('@propr/core', {
+    namedExports: {
+        ...admissionNesting,
+        reevaluatePRAutoMerge: async () => undefined,
+        AgentRegistry: {},
+        logger: { info: () => {} },
+        loadUltrafixEscalationSettings: async () => ({ enabled: escalationEnabled, models: [], patience: 3, maxReasoningLevels: 2 }),
+        loadModelReasoningLevel: async () => '',
+        DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS: 2 * 60 * 60 * 1000,
+        loadUltrafixCiWaitTimeoutMs: async () => 2 * 60 * 60 * 1000,
+        resolveAgentModelReasoningLevel: () => undefined,
+        resolveRuntimeModelReasoningLevel: () => null,
+        resolveLlmLabel: async (model: string) => ({ agentAlias: model.split(':')[0], model: model.split(':')[1] }),
+    resolveConfiguredModel: async (model: string) => model,
+        findPlanIssueByRepoAndPR: mockFindPlanIssueByRepoAndPR,
+        gateAutoMergeArming: mockGateAutoMergeArming,
+        recoverCiFailureFollowups: async () => undefined,
+        generateCorrelationId: mock.fn(() => 'next-correlation-id'),
+        getAuthenticatedOctokit: mock.fn(async () => ({ request: mockOctokitRequest })),
+        getIssueQueue: mockGetIssueQueue,
+        getPendingPrCommentsKey: (owner: string, repo: string, pr: number) => `pending:${owner}:${repo}:${pr}`,
+        retryConfigs: { githubApi: {} },
+        safeRemoveLabel: mock.fn(async () => undefined),
+        withUltrafixLabelTransition: async (_redis: unknown, _identity: unknown, operation: () => Promise<unknown>) => {
+            labelTransitionActive = true;
+            try {
+                return await operation();
+            } finally {
+                labelTransitionActive = false;
+            }
+        },
+        withRetry: async (operation: () => Promise<unknown>) => operation(),
+        recoverCiFailureFollowups: async () => undefined,
+    },
+});
+
+await mock.module('../src/github/autoMergeOperations.js', {
+    namedExports: {
+        enableAutoMerge: mockEnableAutoMerge,
+    },
+});
+
+await mock.module('../src/jobs/prCommentJobUtils.js', {
+    namedExports: {
+        fetchAllComments: mock.fn(async () => []),
+    },
+});
+
+await mock.module('../src/jobs/reviewCommentGatherer.js', {
+    namedExports: {
+        getPendingReviewState: mockGetPendingReviewState,
+    },
+});
+
+const {
+    continueUltrafixLoop,
+    resumeDeferredContinuation,
+    setCheckRunDeps,
+} = await import('../src/jobs/ultrafixLoopContinuation.js');
+const { acquireResumeClaim } = await import('../src/jobs/ultrafixResumeClaim.js');
+const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
+const {
+    createDefaultState,
+    getUltrafixAutomaticWorkEpoch,
+    invalidateUltrafixAutomaticWork,
+    loadDeferredContinuation,
+    loadRearmRetry,
+    saveDeferredContinuation,
+    saveState,
+    loadState,
+    startLoop,
+    markFindingsSelected,
+} = await import('../src/jobs/ultrafixOrchestrationService.js');
+
+function createMockRedis() {
+    const store = new Map<string, string>();
+    return {
+        async get(key: string) { return store.get(key) ?? null; },
+        async set(key: string, value: string) { store.set(key, value); return 'OK'; },
+        async del(key: string) { return store.delete(key) ? 1 : 0; },
+        async eval(_script: string, _keyCount: number, ...args: string[]) {
+            const [epochKey, deferredKey, expectedEpoch, serializedDeferred] = args;
+            if ((store.get(epochKey) ?? '0') !== expectedEpoch) return 0;
+            store.set(deferredKey, serializedDeferred);
+            return 1;
+        },
+        async llen(_key: string) { return 0; },
+    };
+}
+
+const logger = {
+    info: mock.fn(),
+    warn: mock.fn(),
+    error: mock.fn(),
+    debug: mock.fn(),
+};
+
+
+/**
+ * Declined findings in the Ultrafix loop: a fix cycle that declines findings is
+ * followed by a review; a finding raised again must be implemented; a finding
+ * raised a third time ends the loop with `findings_disputed`.
+ */
+type Finding = { id: string; title: string; reraises?: string };
+
+const review = (commentId: number, findings: Finding[], score = 6) => ({
+    latestScore: score,
+    reviewStatus: findings.length > 0 ? 'valid_with_blockers' as const : 'valid_clean' as const,
+    hasPendingReview: findings.length > 0,
+    isPartial: false,
+    unprocessedComments: findings.length === 0 ? [] : [{
+        id: commentId, body: '', author: 'propr-bot', created_at: new Date().toISOString(), suggestions: [],
+        score, reviewStatus: 'valid_with_blockers' as const, isPartial: false,
+        actionableFindings: findings.map(finding => ({
+            ...finding, category: 'correctness', violatedRequirement: `Requirement of ${finding.title}`, evidence: 'src/a.ts:1',
+            introducedByPR: true as const, introducedByPRExplanation: 'Added here', requiredForMerge: true as const, minimumCorrection: 'Fix it',
+        })),
+    }],
+});
+
+const PR = 60;
+const meta = { mode: 'ultrafix' as const, goal: 8, instructions: '' };
+const base = (redis: ReturnType<typeof createMockRedis>, pullRequestNumber: number) => ({
+    owner: 'acme', repo: 'web', pullRequestNumber, ultrafixMeta: meta,
+    redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'declines',
+});
+
+async function completeReview(redis: ReturnType<typeof createMockRedis>, pr: number, commentId: number, findings: Finding[], score = 6) {
+    mockGetPendingReviewState.mock.mockImplementation(async () => review(commentId, findings, score) as never);
+    return continueUltrafixLoop({ ...base(redis, pr), completedAction: 'review', currentJobId: `review-${commentId}`,
+        currentReviewCommentIds: [commentId], currentReviewResultCount: 1 });
+}
+
+/** The fix job: it marks every blocker of the review selected, then finishes with the given declines. */
+async function completeFix(
+    redis: ReturnType<typeof createMockRedis>, pr: number, commentId: number, findings: Finding[],
+    declined: Array<{ findingId: string; reason: string; explanation: string }> = [],
+) {
+    await markFindingsSelected(redis as never, { owner: 'acme', repo: 'web', pr,
+        findings: findings.map(finding => ({ id: finding.id, sourceCommentId: commentId, title: finding.title })) });
+    return continueUltrafixLoop({ ...base(redis, pr), completedAction: 'fix', currentJobId: `fix-${commentId}`,
+        ...(declined.length > 0 && { declinedFindings: declined.map(decline => ({ ...decline, commentId })) }) });
+}
+
+const lastQueued = () => mockQueueAdd.mock.calls.at(-1)?.arguments[1] as Record<string, unknown> | undefined;
+const stopComment = () => mockOctokitRequest.mock.calls
+    .map(call => (call.arguments as unknown[])[1] as { body?: string } | undefined)
+    .find(request => request?.body?.includes('Ultrafix stopped before reaching its goal'))?.body;
+
+const FIRST: Finding[] = [{ id: 'F1', title: 'Retry the upload' }, { id: 'F2', title: 'Cap the cache' }];
+const DECLINE_ALL = [
+    { findingId: 'F1', reason: 'immaterial', explanation: 'Uploads are retried by the client already.' },
+    { findingId: 'F2', reason: 'contradicts_decision', explanation: 'The issue says the cache is unbounded.\nSee the scope note.' },
+];
+
+describe('Ultrafix loop with declined findings', () => {
+    beforeEach(() => {
+        mockQueueAdd.mock.resetCalls();
+        mockOctokitRequest.mock.resetCalls();
+        mockOctokitRequest.mock.mockImplementation(async () => ({ data: { labels: [{ name: 'ultrafix' }] } }) as never);
+        mockEnableAutoMerge.mock.resetCalls();
+        mockFindPlanIssueByRepoAndPR.mock.mockImplementation(async () => null);
+        mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        setCheckRunDeps({
+            areAllChecksPassing: mockAreAllChecksPassing,
+            getCurrentPRHead: mockGetCurrentPRHead,
+            getCheckRunsStatus: mockGetCheckRunsStatus,
+        });
+    });
+
+    test('a fix cycle that declines every finding and commits nothing is followed by a review cycle', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR, goal: 8 }, false);
+        assert.equal((await completeReview(redis, PR, 101, FIRST)).nextAction, 'fix');
+        assert.equal('ultrafixMustImplementFindings' in lastQueued()!, false, 'nothing was declined yet');
+
+        const result = await completeFix(redis, PR, 101, FIRST, DECLINE_ALL);
+
+        assert.equal(result.continued, true);
+        assert.equal(result.nextAction, 'review');
+        assert.equal(lastQueued()?.commandMode, 'review');
+        const state = await loadState(redis as never, 'acme', 'web', PR);
+        assert.equal(state?.active, true);
+        assert.deepEqual(Object.values(state!.findingLifecycle!).map(finding => [finding.id, finding.status]), [['F1', 'declined'], ['F2', 'declined']]);
+        assert.deepEqual(state!.findingLifecycle!['101:F2'].decline,
+            { reason: 'contradicts_decision', explanation: 'The issue says the cache is unbounded. See the scope note.' });
+    });
+
+    test('a review with no blockers after declines were accepted ends the loop as a clean review does', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 1, goal: 8 }, false);
+        await completeReview(redis, PR + 1, 111, FIRST);
+        await completeFix(redis, PR + 1, 111, FIRST, DECLINE_ALL);
+
+        const result = await completeReview(redis, PR + 1, 112, [], 9);
+
+        assert.equal(result.continued, false);
+        assert.equal(result.outcome, 'goal_reached');
+        assert.equal((await loadState(redis as never, 'acme', 'web', PR + 1)), null, 'a succeeded loop clears its state');
+        assert.equal(stopComment(), undefined);
+    });
+
+    test('a finding raised again after a decline must be implemented by the next fix, and fixing it continues the loop', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 2, goal: 8 }, false);
+        await completeReview(redis, PR + 2, 121, FIRST);
+        await completeFix(redis, PR + 2, 121, FIRST, DECLINE_ALL);
+
+        const second: Finding[] = [{ id: 'F1', title: 'Cap the cache, it grows per request', reraises: 'F2' }];
+        const reraised = await completeReview(redis, PR + 2, 122, second);
+
+        assert.equal(reraised.nextAction, 'fix');
+        assert.deepEqual(lastQueued()?.ultrafixMustImplementFindings, [{ sourceCommentId: 122, id: 'F1' }]);
+        let state = await loadState(redis as never, 'acme', 'web', PR + 2);
+        assert.equal(state!.findingLifecycle!['122:F1'].reraisesKey, '121:F2');
+        assert.equal(state!.findingLifecycle!['122:F1'].reraiseCount, 1);
+        assert.equal(state!.findingLifecycle!['121:F1'].status, 'declined', 'the accepted decline stays declined');
+
+        assert.equal((await completeFix(redis, PR + 2, 122, second)).nextAction, 'review');
+        state = await loadState(redis as never, 'acme', 'web', PR + 2);
+        assert.equal(state!.findingLifecycle!['122:F1'].status, 'addressed');
+
+        const fixed = await completeReview(redis, PR + 2, 123, [], 9);
+        assert.equal(fixed.outcome, 'goal_reached');
+    });
+
+    test('a finding raised a third time ends the loop with findings_disputed and names both positions', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 3, goal: 8 }, false);
+        await completeReview(redis, PR + 3, 131, FIRST);
+        await completeFix(redis, PR + 3, 131, FIRST, DECLINE_ALL);
+        const second: Finding[] = [{ id: 'F1', title: 'Cap the cache, it grows per request', reraises: 'F2' }];
+        await completeReview(redis, PR + 3, 132, second);
+        // The fix may not decline it again; its decline line is ignored, so it counts as addressed.
+        await completeFix(redis, PR + 3, 132, second);
+        const queuedBefore = mockQueueAdd.mock.callCount();
+
+        const third: Finding[] = [{ id: 'F4', title: 'The cache still has no cap', reraises: 'F2' }];
+        const result = await completeReview(redis, PR + 3, 133, third);
+
+        assert.equal(result.continued, false);
+        assert.equal(result.outcome, 'findings_disputed');
+        assert.match(result.reason, /^Findings stayed disputed after a decline: F4/);
+        assert.equal(mockQueueAdd.mock.callCount(), queuedBefore, 'no further fix is scheduled');
+        assert.equal(mockEnableAutoMerge.mock.callCount(), 0);
+        const state = await loadState(redis as never, 'acme', 'web', PR + 3);
+        assert.equal(state?.active, false);
+        assert.equal(state?.completionStatus, 'failed', 'not succeeded, so never eligible for auto-merge');
+        const body = stopComment() ?? '';
+        assert.match(body, /- \*\*F4\*\* \(declined as F2\): The cache still has no cap/);
+        assert.match(body, /^  - Implementer: `contradicts_decision`: The issue says the cache is unbounded\. See the scope note\.$/m);
+        assert.match(body, /^  - Reviewer: The cache still has no cap: Requirement of The cache still has no cap$/m);
+        assert.match(body, /A person must decide: fix it \(for example with `\/fix F4`\), or record the decision with `\/scope`/);
+    });
+
+    test('a third raise naming the id the finding was raised again under is the same chain', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 4, goal: 8 }, false);
+        await completeReview(redis, PR + 4, 141, FIRST);
+        await completeFix(redis, PR + 4, 141, FIRST, [DECLINE_ALL[0]]);
+        const second: Finding[] = [{ id: 'F3', title: 'Retry the upload on 503', reraises: 'F1' }];
+        await completeReview(redis, PR + 4, 142, second);
+        await completeFix(redis, PR + 4, 142, second);
+
+        const result = await completeReview(redis, PR + 4, 143, [{ id: 'F1', title: 'Upload still not retried', reraises: 'F3' }]);
+
+        assert.equal(result.outcome, 'findings_disputed');
+        assert.match(stopComment() ?? '', /Implementer: `immaterial`: Uploads are retried by the client already\./);
+    });
+
+    test('a loop with no declines records addressed findings and requires nothing extra of its fixes', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 5, goal: 8 }, false);
+        await completeReview(redis, PR + 5, 151, FIRST);
+        assert.equal((await completeFix(redis, PR + 5, 151, FIRST)).nextAction, 'review');
+        const state = await loadState(redis as never, 'acme', 'web', PR + 5);
+        assert.deepEqual(Object.values(state!.findingLifecycle!).map(finding => finding.status), ['addressed', 'addressed']);
+        assert.equal(Object.values(state!.findingLifecycle!).some(finding => 'decline' in finding || 'reraiseCount' in finding), false);
+        const again = await completeReview(redis, PR + 5, 152, [{ id: 'F1', title: 'Still broken' }]);
+        assert.equal(again.nextAction, 'fix');
+        assert.equal('ultrafixMustImplementFindings' in lastQueued()!, false);
+    });
+});

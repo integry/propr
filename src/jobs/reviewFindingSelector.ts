@@ -15,7 +15,9 @@ import {
 import { formatActionableFindings, gatherUnprocessedReviewComments } from './reviewCommentGatherer.js';
 import type { AIReviewComment, ActionableFinding, ReviewSuggestion } from './reviewCommentGatherer.js';
 import { formatRecordFields } from './reviewRecordFields.js';
-import { declinePolicySection, explicitFindingCandidates, reselectedDeclinedIds, withoutDeclinedFindings } from './reviewFindingDeclines.js';
+import {
+    declinePolicySection, explicitFindingCandidates, reselectedDeclinedIds, withRequiredFindings, withoutDeclinedFindings,
+} from './reviewFindingDeclines.js';
 
 /**
  * Everything a `/fix` command line carried: what was selected, what was typed,
@@ -373,7 +375,9 @@ export async function prepareFixReviewFeedback(params: {
     // `F20 S3 S5` at the head of the instructions would read to the model as
     // unexplained noise, and the structured section below already states scope.
     job.data.commandInstructions = fixSelection.instructions || undefined;
-    const resolution = resolveReviewFeedback(unprocessedReviewComments, fixSelection);
+    const resolved = resolveReviewFeedback(unprocessedReviewComments, fixSelection);
+    // An Ultrafix fix after a review raised a declined finding again must implement it.
+    const resolution = { ...resolved, comments: withRequiredFindings(resolved.comments, job.data.ultrafixMustImplementFindings) };
     return {
         isFixMode: true,
         fixSelection,

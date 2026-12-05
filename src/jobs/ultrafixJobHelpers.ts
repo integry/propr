@@ -19,6 +19,7 @@ import {
     type UltrafixAction,
 } from './ultrafixOrchestrationService.js';
 import { restorePendingComments } from './prPendingComments.js';
+import type { UltrafixDeclinedFinding } from './ultrafixFindingDisputes.js';
 
 interface SelectedReviewComment {
     id: number;
@@ -121,7 +122,9 @@ export async function handleUltrafixContinuation(
     action: UltrafixAction,
     params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string;
         /** The fix step's agent reported a blocker (`on_blocker: report`); the loop stops instead of counting a fix. */
-        blocked?: boolean }
+        blocked?: boolean;
+        /** Findings the fix step declined; the loop records them as declined and reviews next. */
+        declinedFindings?: UltrafixDeclinedFinding[] }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if ((await params.stateManager.getTaskState(params.taskId))?.state === 'cancelled') return;
@@ -133,6 +136,7 @@ export async function handleUltrafixContinuation(
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
             blockedStep: params.blocked,
+            ...(params.declinedFindings?.length && { declinedFindings: params.declinedFindings }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
         await patchUltrafixContinuationMeta(stateManager, taskId, buildContinuationMeta(continuationResult, job.data.ultrafixMeta), correlatedLogger);

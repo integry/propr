@@ -1,0 +1,219 @@
+/**
+ * Declined findings in the Ultrafix finding lifecycle.
+ *
+ * A fix cycle may decline a selected finding (`PROPR_DECLINED:`). The next
+ * review either accepts the decline or raises the finding again as a new F#
+ * record carrying `reraises: <declined id>`. A finding raised again keeps its
+ * identity through that chain: every record raising it again points at the
+ * declined record (the chain root), which counts how often it was raised again.
+ *
+ * - Raised again once: the next fix cycle must implement it (or report it as
+ *   blocked); it may not be declined a second time.
+ * - Raised again twice (a third time overall): the implementer and the reviewer
+ *   disagree, and the loop ends with `findings_disputed`.
+ *
+ * Loop state written before declines were tracked has none of these fields and
+ * behaves exactly as before.
+ */
+import type { UltrafixFindingLifecycle } from './ultrafixOrchestrationService.js';
+
+/** A review blocker as the loop records it. */
+export interface UltrafixReviewFinding {
+    id: string;
+    sourceCommentId: number;
+    title: string;
+    /** The declined finding this record raises again, e.g. `F3`. */
+    reraises?: string;
+    /** The reviewer's position in one line: what the finding requires. */
+    position?: string;
+}
+
+/** A finding the fix cycle declined, as the fix job accepted it. */
+export interface UltrafixDeclinedFinding {
+    findingId: string;
+    commentId: number;
+    reason: string;
+    explanation: string;
+}
+
+/** A finding raised a third time after a decline: both positions, for the end comment. */
+export interface UltrafixDisputedFinding {
+    /** The id the latest review gave it. */
+    id: string;
+    /** The id it was first declined under. */
+    declinedId: string;
+    title: string;
+    /** The implementer's decline: reason and explanation. */
+    decline?: { reason: string; explanation: string };
+    /** The reviewer's position, in one line. */
+    reviewerPosition: string;
+}
+
+/** Times a declined finding may be raised again before the loop stops on it. */
+export const ULTRAFIX_MAX_RERAISES = 1;
+
+/** Completion reason prefix of a loop that stopped on a disputed finding. */
+export const ULTRAFIX_FINDINGS_DISPUTED_REASON = 'Findings stayed disputed after a decline';
+
+const POSITION_MAX_CHARS = 300;
+
+export function lifecycleKey(sourceCommentId: number, id: string): string {
+    return `${sourceCommentId}:${id.toUpperCase()}`;
+}
+
+function oneLine(text: string): string {
+    const collapsed = text.replace(/\s+/g, ' ').trim();
+    return collapsed.length > POSITION_MAX_CHARS ? `${collapsed.slice(0, POSITION_MAX_CHARS - 1)}…` : collapsed;
+}
+
+/** The lifecycle key of a finding, creating its `open` record when the loop has none. */
+export function ensureLifecycleEntry(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    finding: { id: string; sourceCommentId: number; title: string },
+    cycle: number,
+): string {
+    const key = lifecycleKey(finding.sourceCommentId, finding.id);
+    lifecycle[key] ??= {
+        id: finding.id.toUpperCase(), sourceCommentId: finding.sourceCommentId, title: finding.title,
+        status: 'open', firstSeenCycle: cycle, lastSeenCycle: cycle,
+    };
+    return key;
+}
+
+/** Selected findings the fix declined become `declined`; the rest of the selected ones `addressed`. */
+export function settleSelectedFindings(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    declined: readonly UltrafixDeclinedFinding[] = [],
+): void {
+    for (const [key, finding] of Object.entries(lifecycle)) {
+        if (finding.status !== 'selected') continue;
+        const decline = declined.find(entry => lifecycleKey(entry.commentId, entry.findingId) === key);
+        finding.status = decline ? 'declined' : 'addressed';
+        if (decline) finding.decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
+    }
+}
+
+/** The chain root a `reraises` id refers to: the newest declined (or already raised again) record with that id. */
+function findChainRoot(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    reraisesId: string,
+    currentCommentIds: ReadonlySet<number>,
+): string | undefined {
+    let best: [string, UltrafixFindingLifecycle] | undefined;
+    for (const entry of Object.entries(lifecycle)) {
+        const [, finding] = entry;
+        if (finding.id !== reraisesId || currentCommentIds.has(finding.sourceCommentId)) continue;
+        if (finding.status !== 'declined' && !finding.reraisesKey) continue;
+        const newer = !best || finding.lastSeenCycle > best[1].lastSeenCycle
+            || (finding.lastSeenCycle === best[1].lastSeenCycle && finding.sourceCommentId > best[1].sourceCommentId);
+        if (newer) best = entry;
+    }
+    return best ? best[1].reraisesKey ?? best[0] : undefined;
+}
+
+/**
+ * Link every record of this review that raises a declined finding again to its
+ * chain root and count the raise once per review. Recording the same review
+ * twice (a retried continuation) counts nothing twice.
+ */
+export function linkReraisedFindings(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    findings: readonly UltrafixReviewFinding[],
+    cycle: number,
+): void {
+    const currentCommentIds = new Set(findings.map(finding => finding.sourceCommentId));
+    const counted = new Map<string, number>();
+    for (const finding of findings) {
+        const reraises = finding.reraises?.toUpperCase();
+        const record = lifecycle[lifecycleKey(finding.sourceCommentId, finding.id)];
+        if (!reraises || !record || record.reraisesKey) continue;
+        let root = findChainRoot(lifecycle, reraises, currentCommentIds);
+        if (!root) {
+            // Declined before this loop tracked declines (a manual `/fix`): start the chain here.
+            root = lifecycleKey(0, reraises);
+            lifecycle[root] ??= {
+                id: reraises, sourceCommentId: 0, title: finding.title, status: 'declined', firstSeenCycle: cycle, lastSeenCycle: cycle,
+            };
+        }
+        const count = counted.get(root) ?? (lifecycle[root].reraiseCount ?? 0) + 1;
+        counted.set(root, count);
+        lifecycle[root].reraiseCount = count;
+        record.reraisesKey = root;
+        record.reraiseCount = count;
+    }
+}
+
+/** Open findings raised again after a decline: the next fix cycle must implement them. */
+export function mustImplementFindings(
+    lifecycle: Record<string, UltrafixFindingLifecycle> | undefined,
+): Array<{ sourceCommentId: number; id: string }> {
+    return Object.values(lifecycle ?? {})
+        .filter(finding => finding.status === 'open' && (finding.reraiseCount ?? 0) >= 1 && finding.sourceCommentId > 0)
+        .map(finding => ({ sourceCommentId: finding.sourceCommentId, id: finding.id }));
+}
+
+/** This review's findings raised a third time after a decline, one per chain. */
+export function disputedFindings(
+    lifecycle: Record<string, UltrafixFindingLifecycle> | undefined,
+    findings: readonly UltrafixReviewFinding[],
+): UltrafixDisputedFinding[] {
+    if (!lifecycle) return [];
+    const roots = new Set<string>();
+    const disputed: UltrafixDisputedFinding[] = [];
+    for (const finding of findings) {
+        const record = lifecycle[lifecycleKey(finding.sourceCommentId, finding.id)];
+        if (!record?.reraisesKey || (record.reraiseCount ?? 0) <= ULTRAFIX_MAX_RERAISES || roots.has(record.reraisesKey)) continue;
+        roots.add(record.reraisesKey);
+        const root = lifecycle[record.reraisesKey];
+        disputed.push({
+            id: record.id,
+            declinedId: root?.id ?? finding.reraises?.toUpperCase() ?? record.id,
+            title: oneLine(finding.title),
+            ...(root?.decline && { decline: root.decline }),
+            reviewerPosition: oneLine(finding.position || finding.title),
+        });
+    }
+    return disputed;
+}
+
+/** Stop reason naming the disputed findings. */
+export function disputedFindingsReason(disputed: readonly UltrafixDisputedFinding[]): string {
+    return `${ULTRAFIX_FINDINGS_DISPUTED_REASON}: ${disputed.map(finding => finding.id).join(', ')} raised a third time`;
+}
+
+/**
+ * The secret redaction of the core package, loaded when an end comment is
+ * written; the loop's Redis-only callers (and tests) may run without it.
+ */
+export async function loadSecretRedaction(): Promise<(text: string) => string> {
+    try {
+        const core = await import('@propr/core');
+        if (typeof core.redactSecrets === 'function') return core.redactSecrets;
+    } catch {
+        // Fall through: positions are posted as recorded.
+    }
+    return text => text;
+}
+
+/** The end comment's explanation: each disputed finding with both positions, and what a person must decide. */
+export function disputedFindingsNotice(disputed: readonly UltrafixDisputedFinding[], redact: (text: string) => string = text => text): string {
+    const items = disputed.map(finding => {
+        const origin = finding.declinedId !== finding.id ? ` (declined as ${finding.declinedId})` : '';
+        const implementer = finding.decline
+            ? `\`${finding.decline.reason}\`: ${redact(finding.decline.explanation) || 'No explanation was given.'}`
+            : 'declined the finding; its reason was not recorded by this loop.';
+        return [
+            `- **${finding.id}**${origin}: ${finding.title}`,
+            `  - Implementer: ${implementer}`,
+            `  - Reviewer: ${redact(finding.reviewerPosition)}`,
+        ].join('\n');
+    });
+    const ids = disputed.map(finding => finding.id).join(', ');
+    return [
+        'A fix cycle declined these findings, the review raised them again, the next fix cycle did not resolve them, and the review raised them a third time. The implementer and the reviewer disagree, so the loop stopped instead of cycling.',
+        '',
+        ...items,
+        '',
+        `A person must decide: fix ${disputed.length === 1 ? 'it' : 'them'} (for example with \`/fix ${ids.replace(/, /g, ' ')}\`), or record the decision with \`/scope\` so later reviews and fixes follow it.`,
+    ].join('\n');
+}

@@ -352,7 +352,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             ref: context, continuation: publication.continuation, commandMode: job.data.commandMode,
             ultrafix: Boolean(job.data.ultrafixMeta), redis: redisClient, octokit,
         });
-        if (!stopped) await handleUltrafixContinuation('fix', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, blocked: postResult.blocked });
+        if (!stopped) await handleUltrafixContinuation('fix', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, blocked: postResult.blocked, declinedFindings: postResult.declinedFindings });
         await publication.finishCompletion();
         // The owed commit, push and completion comment are published; the handoff
         // is retained at cleanup_pending until worktree cleanup frees the branch.
