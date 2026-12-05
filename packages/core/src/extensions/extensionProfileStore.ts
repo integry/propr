@@ -10,8 +10,11 @@ import { sealExtensionSecrets, unsealExtensionSecrets } from './privateSecrets.j
 import { validateSkillFiles, type SkillFile } from './skillBundles.js';
 import { extensionResolutionReason, type ExtensionResolutionEvent } from './extensionRunResolution.js';
 import { discardStaleOAuthConnections, withOAuthStates } from './extensionOAuthState.js';
-import { bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses } from './extensionCredentials.js';
-import { parseAcknowledgements, pinPackageServers, secretAcknowledgements } from './extensionPackageLibrary.js';
+import {
+  bearerServers, credentialBindings, credentialField, credentialOwner, credentialServers, isCredentialKey, nextCredentials, packageSecretKeys, packageSecretServers, packageSecretStatus, packageSecretValues, revisionSecretStatuses,
+} from './extensionCredentials.js';
+import { parseAcknowledgements, pinPackageServers, secretAcknowledgements, type ManagedAcknowledgements } from './extensionPackageLibrary.js';
+import { assertManagedItemsUnchanged, isManagedCredential, withManagedMarkers } from './extensionManagedItems.js';
 import { currentSkillIds, migrateAutomationSkill, nextSkillReplacements } from './skillReplacement.js';
 import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
 
@@ -39,18 +42,16 @@ export function unsealLibrarySecrets(encrypted: string, instanceId: string, revi
 /** A revision's sealed credentials as a later revision carries them, naming the revision that sealed them. */
 const carriedSecrets = (head: Head) => (head.secretsEncrypted === '' || carriedSecretsPattern.test(head.secretsEncrypted) ? head.secretsEncrypted : `${head.snapshot.revision}:${head.secretsEncrypted}`);
 /** Passed instead of credentials by a change that alters none: the base revision's sealed credentials carry over. */
-const UNCHANGED_CREDENTIALS = Symbol('unchanged library credentials');
+export const UNCHANGED_CREDENTIALS = Symbol('unchanged library credentials');
 const legacyIdentity = (s: { instanceId: string; profileId: string; revision: number }) => `${s.instanceId}/${s.profileId}/${s.revision}`;
 const tokenPattern = /^[\x21-\x7e]{1,4096}$/;
 
 export type ExtensionLibraryItemRef = { kind: 'server'; name: string } | { kind: 'skill'; bundleId: string };
 /** What the run's launch was prepared with; the fence compares it with the current library. */
-export interface PreparedExtensionLaunch {
-  snapshot: ExtensionLibraryRevision;
-  set: ResolvedExtensionSet;
-}
+export interface PreparedExtensionLaunch { snapshot: ExtensionLibraryRevision; set: ResolvedExtensionSet }
 export interface ExtensionLaunchContext {
-  agentAlias: string; runtime: string; repositories: string[]; allowWrite: boolean;
+  /** `writeServers`: with `allowWrite`, the only write servers the grant covers. */
+  agentAlias: string; runtime: string; repositories: string[]; allowWrite: boolean; writeServers?: string[];
   /** The runtime's resolved CLI version, for the capability map's version predicate. */
   cliVersion?: string | null;
   additional?: AutomationExtensions | null; autoApply?: boolean;
@@ -61,14 +62,14 @@ export interface GrantSnapshot {
   snapshot: { instanceId: string; revision: number; servers: ExtensionLibraryServer[]; skillBundles: ExtensionSkillBundle[] };
   secrets: Record<string, string>; network: ExtensionGrantNetwork; taskId: string; allowWrite: boolean;
 }
-interface Head { snapshot: ExtensionLibraryRevision; secretsEncrypted: string }
+export interface Head { snapshot: ExtensionLibraryRevision; secretsEncrypted: string }
 
 const emptyLibrary = (instanceId: string): ExtensionLibraryRevision => ({
   version: EXTENSION_LIBRARY_VERSION, instanceId, revision: 0, createdAt: 0, updatedAt: 0, auditActor: '',
   servers: [], skills: [], secrets: {}, skillBundles: [],
 });
 const resolutionContext = (context: ExtensionLaunchContext): ExtensionResolutionContext => ({
-  repository: context.repositories, agentAlias: context.agentAlias, runtime: context.runtime, cliVersion: context.cliVersion, allowWrite: context.allowWrite,
+  repository: context.repositories, agentAlias: context.agentAlias, runtime: context.runtime, cliVersion: context.cliVersion, allowWrite: context.allowWrite, ...(context.allowWrite && context.writeServers ? { writeServers: context.writeServers } : {}),
   additional: context.additional ?? null, autoApply: context.autoApply !== false,
   limits: { servers: context.maxServers ?? EXTENSION_LIMITS.servers, bundles: EXTENSION_LIMITS.bundles },
 });
@@ -107,7 +108,7 @@ export class ExtensionLibraryStore {
     if (row.secrets_encrypted === '') for (const server of [...credentialServers(snapshot.servers), ...packageSecretServers(snapshot.servers)]) snapshot.secrets[server.name] = server.kind === 'package' ? packageSecretStatus(server, {}) : { fields: credentialField(server), configured: false };
     return { snapshot: publicExtensionProfile(snapshot), secretsEncrypted: row.secrets_encrypted as string };
   }
-  private unseal(head: Head): Record<string, string> {
+  unseal(head: Head): Record<string, string> {
     return unsealLibrarySecrets(head.secretsEncrypted, head.snapshot.instanceId, head.snapshot.revision, this.environment);
   }
 
@@ -162,7 +163,7 @@ export class ExtensionLibraryStore {
       if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
       await migrateAutomationSkill(trx, previousBundleId, nextBundleId);
       const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, bundleId: nextBundleId } : s));
-      return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', { from: previousBundleId, to: nextBundleId });
+      return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', undefined, { from: previousBundleId, to: nextBundleId });
     });
   }
   /** Automations whose `extensions` name any of the given items. */
@@ -231,8 +232,8 @@ export class ExtensionLibraryStore {
    * credentials and their statuses carry over without decryption; they stay
    * bound to the same Bearer servers and endpoints.
    */
-  // eslint-disable-next-line max-params -- the transaction, actor, base head, items, credentials, catalog status, acknowledgements and skill replacement are explicit revision inputs
-  private async writeRevision(trx: Knex.Transaction, actor: string, head: Head, items: ExtensionLibraryItems, secrets: Record<string, string> | typeof UNCHANGED_CREDENTIALS, catalogSecrets: Map<string, { count: number; configured: boolean }>, acknowledged: readonly string[] | 'carry' = 'carry', replaced?: { from: string; to: string }): Promise<ExtensionLibraryRevision> {
+  // eslint-disable-next-line max-params -- the transaction, actor, base head, items, credentials, catalog status, acknowledgements, managed acknowledgements and skill replacement are explicit revision inputs
+  async writeRevision(trx: Knex.Transaction, actor: string, head: Head, items: ExtensionLibraryItems, secrets: Record<string, string> | typeof UNCHANGED_CREDENTIALS, catalogSecrets: Map<string, { count: number; configured: boolean }>, acknowledged: readonly string[] | 'carry' = 'carry', managed?: ManagedAcknowledgements, replaced?: { from: string; to: string }): Promise<ExtensionLibraryRevision> {
     const { instanceId } = head.snapshot; const previous = head.snapshot; const revision = previous.revision + 1; const now = Date.now();
     const bundleIds = items.skills.map(s => s.bundleId);
     const bundleRows = bundleIds.length ? await trx('extension_skill_bundles').where({ instance_id: instanceId }).whereIn('id', bundleIds) : [];
@@ -246,7 +247,7 @@ export class ExtensionLibraryStore {
       version: EXTENSION_LIBRARY_VERSION, instanceId, revision, createdAt: previous.revision ? previous.createdAt : now, updatedAt: now, auditActor: actor,
       servers: items.servers, skills: items.skills, secrets: statuses, skillBundles: bundleIds.map(id => descriptors.get(id)!),
     };
-    const acknowledgements = secretAcknowledgements(previous, items.servers, acknowledged, actor, now);
+    const acknowledgements = secretAcknowledgements(previous, items.servers, acknowledged, actor, now, managed);
     if (Object.keys(acknowledgements).length) snapshot.acknowledgements = acknowledgements;
     const replacedSkills = nextSkillReplacements(previous, items, replaced);
     if (Object.keys(replacedSkills).length) snapshot.replacedSkills = replacedSkills;
@@ -258,7 +259,7 @@ export class ExtensionLibraryStore {
   }
 
   /** Items removed by this change that automations still add explicitly are refused, naming the automations. */
-  private async refuseReferencedRemoval(trx: Knex, previous: ExtensionLibraryRevision, next: ExtensionLibraryItems): Promise<void> {
+  async refuseReferencedRemoval(trx: Knex, previous: ExtensionLibraryRevision, next: ExtensionLibraryItems): Promise<void> {
     const servers = previous.servers.map(s => s.name).filter(name => !next.servers.some(s => s.name === name));
     const skills = previous.skills.map(s => s.bundleId).filter(id => !next.skills.some(s => s.bundleId === id));
     const using = await this.automationsAdding({ servers, skills }, trx);
@@ -272,14 +273,17 @@ export class ExtensionLibraryStore {
     if (!replacements || typeof replacements !== 'object' || Array.isArray(replacements) || Object.entries(replacements).some(([name, token]) => !isCredentialKey(parsed.servers, name) || (token !== null && (typeof token !== 'string' || !tokenPattern.test(token))))) throw new ExtensionError(400, 'Invalid secret replacement');
     const acknowledged = parseAcknowledgements(acknowledgedInput, parsed.servers);
     await this.authorize(actor);
+    const saved = (await this.head()).snapshot;
+    parsed = withManagedMarkers(saved, parsed);
+    assertManagedItemsUnchanged(saved, parsed, replacements);
     // Package versions and PyPI dependencies are pinned from the registry before writing the revision.
-    parsed = { ...parsed, servers: await pinPackageServers(parsed.servers, (await this.head()).snapshot.servers, this.environment) };
+    parsed = { ...parsed, servers: await pinPackageServers(parsed.servers, saved.servers, this.environment) };
     const catalogSecrets = await this.validateServers(parsed.servers);
     return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
       const head = await this.head(trx);
       if (head.snapshot.revision !== expectedRevision) throw new ExtensionError(409, 'Library revision changed; refresh before saving');
-      await this.refuseReferencedRemoval(trx, head.snapshot, parsed);
+      assertManagedItemsUnchanged(head.snapshot, parsed, replacements); await this.refuseReferencedRemoval(trx, head.snapshot, parsed);
       const secrets = this.unseal(head);
       // Checked before credentials are cleared, dropped with their server or
       // withheld from a changed endpoint: none may become a public field.
@@ -300,6 +304,7 @@ export class ExtensionLibraryStore {
       const head = await this.head(trx);
       if (expectedRevision !== undefined && head.snapshot.revision !== expectedRevision) throw new ExtensionError(409, 'Library revision changed; refresh before saving');
       if (!isCredentialKey(head.snapshot.servers, name)) throw new ExtensionError(404, 'Bearer-authenticated, pre-registered OAuth or package secret variable unavailable');
+      if (isManagedCredential(head.snapshot.servers, name)) throw new ExtensionError(409, 'The credential of a plugin-managed server comes from its plugin\'s connections');
       const secrets = { ...this.unseal(head) };
       if (token) secrets[name] = token; else delete secrets[name];
       return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: head.snapshot.skills }, secrets, new Map());
@@ -337,7 +342,8 @@ export class ExtensionLibraryStore {
     return { servers: head.snapshot.servers.filter(s => s.enabled), secrets: this.unseal(head) };
   }
 
-  async importSkill(actor: string, files: SkillFile[], source: ExtensionSkillBundle['source']): Promise<ExtensionSkillBundle> {
+  /** Import an uploaded or GitHub skill. Plugin skills are written by the plugin sync, never imported here. */
+  async importSkill(actor: string, files: SkillFile[], source: Exclude<ExtensionSkillBundle['source'], { kind: 'plugin' }>): Promise<ExtensionSkillBundle> {
     await this.authorize(actor); const validated = validateSkillFiles(files);
     if (source.kind === 'github' && !/^[0-9a-f]{40}$/.test(source.commit)) throw new ExtensionError(400, 'Skill source must pin an exact Git commit');
     if (source.kind === 'github' && source.trackingBranch !== undefined && !isValidGitBranchName(source.trackingBranch)) {

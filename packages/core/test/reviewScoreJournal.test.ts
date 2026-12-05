@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
+import { defaultPluginSettings, type PluginEventInput, type PluginHandler } from '@propr/shared';
+import { getOfficialPlugin, loadPluginHandlers } from '../../plugins/src/index.js';
+import { createTestPluginContext } from '../../plugins/testing/index.js';
+import { up as createPluginInstallations } from '../src/db/migrations/20261114000000_plugin_installations.js';
+import { up as normalizeChatThresholds } from '../src/db/migrations/20261129120000_normalize_chat_review_thresholds.js';
 import { up as createNotificationSchema } from '../src/db/migrations/20260802000000_create_notification_schema.js';
 import { up as createPullRequestState } from '../src/db/migrations/20260829010000_add_notification_pull_request_state.js';
 import { up as createReviewScores } from '../src/db/migrations/20261006000000_create_review_scores.js';
@@ -56,6 +61,59 @@ test('each recorded review score is journaled with its small scalars', async () 
   const keys = (await database('repository_events').select('dedupe_key')).map(row => row.dedupe_key);
   const ids = (await database('review_scores').orderBy('id').select('id')).map(row => row.id);
   assert.deepEqual(keys, ids.map(id => `pr:70:review_scored:${id}`));
+});
+
+test('chat plugins classify persisted ordinary and goal-bearing reviews on the same scale', async () => {
+  const reviewerModel = 'openai/gpt-5.6-mini';
+  await recordReviewScores(database, [
+    score({ source: 'review', cycleNumber: null, score: 10, goal: null, goalReached: null, reviewerModel }),
+    score({ score: 8, goal: 9, goalReached: false, reviewerModel }),
+    score({ score: 9, goal: 9, goalReached: true, reviewerModel }),
+  ]);
+  const events = await listRepositoryEvents(database, { repository: 'acme/repo', domains: ['pull_request'] });
+  assert.equal(events.length, 3);
+
+  const webhookUrls = {
+    slack: 'https://hooks.slack.com/services/T0001/B0001/aaaaaaaaaaaaaaaaaaaaaaaa',
+    discord: 'https://discord.com/api/webhooks/1111/tok-aaaaaaaaaaaaaaaa',
+    teams: 'https://prod-12.westus.logic.azure.com/workflows/cccc/triggers/manual/paths/invoke?api-version=2016-06-01&sig=sig-cccccccccccc',
+  };
+  const titles = [/scored 10, at or above 8/, /scored 8, below 9/, /scored 9, at or above 9/];
+  for (const [id, url] of Object.entries(webhookUrls)) {
+    const { manifest } = getOfficialPlugin(id, { includeDevelopment: false })!;
+    const k = createTestPluginContext({
+      pluginId: id, settings: defaultPluginSettings(manifest.settings),
+      connectionDefinitions: manifest.connections, secrets: { 'default-webhook': url },
+    });
+    k.respond(url, { status: 200, body: 'ok' });
+    const notify = (await loadPluginHandlers(id, { includeDevelopment: false }))!.notify as PluginHandler<PluginEventInput>;
+    for (const [index, event] of events.entries()) {
+      await notify({ kind: 'event', event, attempt: 1, deliveryId: `review-${event.seq}` }, k.ctx);
+      const body = k.requests[index]?.init.body ?? '';
+      assert.match(body, titles[index], id);
+      assert.match(body, /GPT-5\.6 Mini/, id);
+      assert.ok(!body.includes(reviewerModel), id);
+      assert.equal(event.payload.reviewerModel, reviewerModel, id);
+    }
+  }
+});
+
+test('saved chat thresholds are converted only when outside the production scale', async () => {
+  await createPluginInstallations(database);
+  const saved = { slack: 80, discord: 0, teams: 8.5, 'other-plugin': 90 };
+  await database('plugin_installations').insert(Object.entries(saved).map(([plugin_id, reviewThreshold]) => ({
+    plugin_id, settings: JSON.stringify({ reviewThreshold, events: ['review.below_threshold'] }), manifest_version: '1.0.0',
+    installed_by: '1', installed_at: 1, updated_by: '1', updated_at: 1,
+  })));
+  await normalizeChatThresholds(database);
+  await normalizeChatThresholds(database);
+  const rows = await database('plugin_installations').orderBy('plugin_id').select('plugin_id', 'settings');
+  assert.deepEqual(rows.map(row => [row.plugin_id, JSON.parse(row.settings)]), [
+    ['discord', { reviewThreshold: 1, events: ['review.below_threshold'] }],
+    ['other-plugin', { reviewThreshold: 90, events: ['review.below_threshold'] }],
+    ['slack', { reviewThreshold: 8, events: ['review.below_threshold'] }],
+    ['teams', { reviewThreshold: 8.5, events: ['review.below_threshold'] }],
+  ]);
 });
 
 test('a failed append does not fail the review score write', async () => {
