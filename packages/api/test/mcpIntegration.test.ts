@@ -32,6 +32,8 @@ import { up as epicQueueParallel } from '../../core/src/db/migrations/2026100303
 import { up as planIssueDependencies } from '../../core/src/db/migrations/20261112120000_add_plan_issue_dependencies.js';
 import { up as epicQueueIssueStates } from '../../core/src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
 import { up as epicQueueBlockedEvents } from '../../core/src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
+import { up as draftPaused } from '../../core/src/db/migrations/20260320000000_add_paused_to_task_drafts.js';
+import { up as draftPauseReason } from '../../core/src/db/migrations/20261205010000_add_task_draft_pause_reason.js';
 import { McpStore } from '../mcp/store.js';
 import { McpOAuthProvider } from '../mcp/oauth.js';
 import { McpError } from '../mcp/config.js';
@@ -51,7 +53,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
   await planRevisions(db); await planRevisionCauses(db);
   await epicExecutionQueues(db); await epicQueueFinalization(db); await epicQueueUseEpic(db); await epicQueueParallel(db);
   await planIssueDependencies(db); await epicQueueIssueStates(db); await epicQueueBlockedEvents(db);
-  await db.schema.alterTable('task_drafts', table => table.boolean('paused').defaultTo(false));
+  await draftPaused(db); await draftPauseReason(db);
   await db.schema.createTable('goals', table => {
     table.string('goal_id'); table.string('owner_id'); table.string('repository'); table.string('current_task_id');
     table.string('launch_strategy'); table.string('session_id'); table.timestamp('started_at'); table.timestamp('updated_at');
