@@ -209,7 +209,8 @@ const {
     COMMIT_PRS_CACHE_TTL_SECONDS,
     COMMIT_PRS_EMPTY_CACHE_TTL_SECONDS,
     OPEN_PRS_HEAD_LOOKUP_MAX_PAGES,
-    resetUltrafixStateRedisForTests
+    resetUltrafixStateRedisForTests,
+    clearUltrafixLoopStateForLabelRemoval
 } = await import('../packages/core/src/webhook/checkRunHelpers.js');
 
 const {
@@ -1031,6 +1032,42 @@ describe('getPRAutoMergeInfo', () => {
 
         const result = await getPRAutoMergeInfo('owner', 'repo', 42);
         assert.strictEqual(result.hasActiveUltrafixLoop, false);
+    });
+
+    test('label removal keeps a finished failed loop so auto-merge stays blocked', async () => {
+        resetMocks();
+        mockRedisGet.mock.mockImplementation(async (key: string) => key.startsWith('ultrafix:state:')
+            ? JSON.stringify({ active: false, completionStatus: 'failed' })
+            : null);
+
+        assert.strictEqual(await clearUltrafixLoopStateForLabelRemoval('owner', 'repo', 42), 'kept_failed');
+        assert.strictEqual(mockRedisDel.mock.callCount(), 0);
+
+        // The kept result still refuses the PR even though the label is gone.
+        mockOctokit.request.mock.mockImplementation(async () => ({
+            data: { labels: [], draft: false, base: { ref: 'main' }, head: { ref: 'feature-branch' } }
+        }));
+        const prInfo = await getPRAutoMergeInfo('owner', 'repo', 42);
+        assert.strictEqual(prInfo.ultrafixCompletionStatus, 'failed');
+        assert.strictEqual(await shouldAutoMergePR({ owner: 'owner', repoName: 'repo', prNumber: 42, headSha: 'abc', prInfo, log: mockLogger.withCorrelation('test-correlation') } as PRMergeContext), false);
+    });
+
+    test('label removal preserves state when the state read fails', async () => {
+        resetMocks();
+        mockRedisGet.mock.mockImplementation(async () => { throw new Error('redis read failed'); });
+
+        await assert.rejects(clearUltrafixLoopStateForLabelRemoval('owner', 'repo', 42), /preserving it after label removal/);
+        assert.strictEqual(mockRedisDel.mock.callCount(), 0);
+    });
+
+    test('label removal clears a running loop', async () => {
+        resetMocks();
+        mockRedisGet.mock.mockImplementation(async (key: string) => key.startsWith('ultrafix:state:')
+            ? JSON.stringify({ active: true })
+            : null);
+
+        assert.strictEqual(await clearUltrafixLoopStateForLabelRemoval('owner', 'repo', 42), 'cleared');
+        assert.strictEqual(mockRedisDel.mock.callCount(), 1);
     });
 
     test('returns ultrafix completion status when loop finished', async () => {
