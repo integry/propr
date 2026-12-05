@@ -82,6 +82,9 @@ export {
     syncPlanRefinementForJob
 } from './services/taskPlanning/planRefinementSettlement.js';
 export type { RefinementActivitySources, QueuedJobSnapshot } from './services/taskPlanning/planRefinementSettlement.js';
+export { readPlanSpend, buildPlanSpend, linkPlanTasks, planNumbers, PLAN_ISSUE_PUBLICATION_GRACE_MS } from './services/taskPlanning/planSpend.js';
+export type { PlanSpend, PlanIssueSpend, PlanSpendInput } from './services/taskPlanning/planSpend.js';
+export { recordPlanEpicPullRequest, resolvePlanEpicPullRequest, planEpicBranch } from './services/taskPlanning/planSpendSources.js';
 export type {
     PlanIssue,
     CreatePlanIssueInput,

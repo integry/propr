@@ -1,6 +1,7 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
   EpicQueueSkipRequest, PlanIssuesQuery } from './schemasPlanQueue.js';
+import { PlannerDraft } from './schemasPlanSpend.js';
 import type { RouteDoc } from './types.js';
 
 const PLAN_ID = 'The plan (draft) id.';
@@ -21,6 +22,19 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       201: { description: 'The draft was created.', schema: CreatedPlannerDraft },
       400: { description: 'The draft input was invalid.' },
+    },
+  },
+  'GET /api/planner/drafts/:id': {
+    operationId: 'getPlannerDraft',
+    summary: 'Read a plan',
+    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    responses: {
+      200: { description: 'The plan.', schema: PlannerDraft },
+      400: { description: 'The id is not a valid UUID.' },
+      403: { description: 'The plan belongs to another user.' },
+      404: { description: 'The plan does not exist.' },
     },
   },
   'GET /api/planner/drafts/:id/issues': {

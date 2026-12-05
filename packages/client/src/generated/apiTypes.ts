@@ -1176,6 +1176,59 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
+/** What one plan issue has cost so far. */
+export interface PlanIssueSpend {
+  issueNumber: number;
+  repository: string;
+  prNumber: number | null;
+  /** Implementation attempts plus the work on the issue's pull request. */
+  totalUsd: number;
+  /** Every implementation attempt, retries and provider replacements included. */
+  implementationUsd: number;
+  /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
+  pullRequestUsd: number;
+  taskCount: number;
+}
+
+/** What a plan has cost so far, in USD. */
+export interface PlanSpend {
+  draftId: string;
+  /** Planning plus implementation plus pull request work. */
+  totalUsd: number;
+  breakdown: {
+    /** Plan generation and refinement. */
+    planningUsd: number;
+    implementationUsd: number;
+    /** Work on the plan issues' pull requests and on the epic pull request. */
+    pullRequestsUsd: number;
+  };
+  /** Per plan issue, in publication order. */
+  issues: PlanIssueSpend[];
+  /** Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`. */
+  epicPullRequest: {
+    /** Null when the plan has no epic pull request known to ProPR. */
+    prNumber: number | null;
+    totalUsd: number;
+    taskCount: number;
+  };
+  /** True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound. */
+  lowerBound: boolean;
+  pendingTaskCount: number;
+  /** Every linked task, all attempts included. */
+  taskCount: number;
+}
+
+/** A plan draft with its parsed plan, configuration and spend. */
+export interface PlannerDraft {
+  draft_id: string;
+  repository: string;
+  name: string | null;
+  status: string;
+  /** What the plan has cost so far; null when it could not be read. */
+  spend: PlanSpend | null;
+  [key: string]: unknown;
+}
+
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */
 export interface PullRequestReadiness {
   repository: string;

@@ -10,6 +10,7 @@ import { planRelationLimit, summarizePlan } from './listSummaries.js';
 import { getCurrentPlanCause, getPlanRevision, listPlanRevisions, restorePlanRevision } from '../routes/plannerHelpers/planRevisions.js';
 import { classifyError, type McpErrorStage } from './errorEnvelope.js';
 import { planStorageUpdates } from '../routes/plannerHelpers/validation.js';
+import { readPlanSpendForResponse } from '../routes/planSpendRead.js';
 import { linkPublishedDependencies, prepareMcpPlan, publicationPlanItems, recordPublishedDependencies, validatePublicationPlan } from './planItems.js';
 import { activePublication as parseActivePublication, findMarkedIssue, parseContextConfig, partialPublication, publicationLeaseLapsed, publicationLeaseLapsesAt, publicationSummary, publicationOwner, publicationOwnerStopped, withinPublicationLease, PUBLICATION_LEASE_EXPIRED, PUBLICATION_LEASE_MS, type ActivePublication, type PublishedIssue } from './planPublication.js';
 import { McpOperations } from './operations.js';
@@ -74,7 +75,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       await markMergedPullRequests(db, args.repository, pullRequests, { number: 'number', state: 'state' });
       return ok({ plans, nextOffset: rows.length === args.limit ? args.offset + args.limit : null });
     } });
-  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles. mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
+  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
     run: async ({ args }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId }).first(columns);
       const attachments = JSON.parse(draft.attachments || '[]');
@@ -96,7 +97,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           tools: ['list_plan_revisions', 'get_plan_revision', 'restore_plan_revision'],
         },
         epicQueue: summarizeEpicQueue(await getEpicExecutionQueue(args.planId, { database: db })),
-        issues: (await db('plan_issues').where({ draft_id: args.planId }).limit(100)).map(withPlanIssueDependencies) });
+        issues: (await db('plan_issues').where({ draft_id: args.planId }).limit(100)).map(withPlanIssueDependencies),
+        spend: await readPlanSpendForResponse(args.planId, db) });
     } });
   // A plan created with items is ready to review: 'draft' means "no plan yet"
   // everywhere else (Studio shows only the prompt for it).

@@ -30,8 +30,8 @@ info:
     identifier: Apache-2.0
   x-route-coverage:
     total: 350
-    documented: 102
-    undocumented: 248
+    documented: 103
+    undocumented: 247
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -6628,9 +6628,9 @@ paths:
       x-legacy-error: true
   /api/planner/drafts/{id}:
     get:
-      operationId: getApiPlannerDraftsId
-      summary: GET /api/planner/drafts/{id}
-      description: This route is registered but not documented yet.
+      operationId: getPlannerDraft
+      summary: Read a plan
+      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object."
       tags:
         - Planner
       security:
@@ -6640,17 +6640,39 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlannerDraft"
+        "400":
+          description: The id is not a valid UUID.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The plan belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: The plan does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
     put:
       operationId: putApiPlannerDraftsId
@@ -13907,6 +13929,145 @@ components:
       required:
         - unreadCount
       additionalProperties: false
+    PlanIssueSpend:
+      type: object
+      properties:
+        issueNumber:
+          type: integer
+          exclusiveMinimum: 0
+        repository:
+          type: string
+        prNumber:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+        totalUsd:
+          type: number
+          minimum: 0
+          description: Implementation attempts plus the work on the issue's pull request.
+        implementationUsd:
+          type: number
+          minimum: 0
+          description: Every implementation attempt, retries and provider replacements included.
+        pullRequestUsd:
+          type: number
+          minimum: 0
+          description: Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+        taskCount:
+          type: integer
+          minimum: 0
+      required:
+        - issueNumber
+        - repository
+        - prNumber
+        - totalUsd
+        - implementationUsd
+        - pullRequestUsd
+        - taskCount
+      additionalProperties: false
+      description: What one plan issue has cost so far.
+    PlanSpend:
+      type: object
+      properties:
+        draftId:
+          type: string
+        totalUsd:
+          type: number
+          minimum: 0
+          description: Planning plus implementation plus pull request work.
+        breakdown:
+          type: object
+          properties:
+            planningUsd:
+              type: number
+              minimum: 0
+              description: Plan generation and refinement.
+            implementationUsd:
+              type: number
+              minimum: 0
+            pullRequestsUsd:
+              type: number
+              minimum: 0
+              description: Work on the plan issues' pull requests and on the epic pull request.
+          required:
+            - planningUsd
+            - implementationUsd
+            - pullRequestsUsd
+          additionalProperties: false
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanIssueSpend"
+          description: Per plan issue, in publication order.
+        epicPullRequest:
+          type: object
+          properties:
+            prNumber:
+              anyOf:
+                - type: integer
+                  exclusiveMinimum: 0
+                - type: "null"
+              description: Null when the plan has no epic pull request known to ProPR.
+            totalUsd:
+              type: number
+              minimum: 0
+            taskCount:
+              type: integer
+              minimum: 0
+          required:
+            - prNumber
+            - totalUsd
+            - taskCount
+          additionalProperties: false
+          description: Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`.
+        lowerBound:
+          type: boolean
+          description: "True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound."
+        pendingTaskCount:
+          type: integer
+          minimum: 0
+        taskCount:
+          type: integer
+          minimum: 0
+          description: Every linked task, all attempts included.
+      required:
+        - draftId
+        - totalUsd
+        - breakdown
+        - issues
+        - epicPullRequest
+        - lowerBound
+        - pendingTaskCount
+        - taskCount
+      additionalProperties: false
+      description: What a plan has cost so far, in USD.
+    PlannerDraft:
+      type: object
+      properties:
+        draft_id:
+          type: string
+        repository:
+          type: string
+        name:
+          type:
+            - string
+            - "null"
+        status:
+          type: string
+        spend:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpend"
+            - type: "null"
+          description: What the plan has cost so far; null when it could not be read.
+      required:
+        - draft_id
+        - repository
+        - name
+        - status
+        - spend
+      additionalProperties: {}
+      description: A plan draft with its parsed plan, configuration and spend.
     PullRequestReadiness:
       type: object
       properties:

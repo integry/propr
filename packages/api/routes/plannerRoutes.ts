@@ -36,6 +36,7 @@ import {
 } from './plannerHelpers/index.js';
 import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } from './plannerSearchHelpers.js';
 import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries } from './plannerDraftHelpers.js';
+import { readPlanSpendForResponse } from './planSpendRead.js';
 import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
 import {
@@ -233,6 +234,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const parsedDraft = parseDraftJsonFields(draft) as Record<string, unknown> & { task_title?: string };
       parsedDraft.task_title = draft.name;
       parsedDraft.created_by = await projectCreator(draft.user_id);
+      parsedDraft.spend = await readPlanSpendForResponse(draft.draft_id, db!);
 
       res.json(parsedDraft);
     } catch (error) {
