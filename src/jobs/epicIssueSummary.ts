@@ -248,17 +248,38 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
 const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/;
 
 /**
+ * Whether a non-blank line outside fenced code goes on in the `current` block:
+ * a list takes its items and the lines nested in them (`depth` > 0, indented
+ * or lazily continuing an item's paragraph); other text takes the lines
+ * straight after it that start no list item or fence.
+ */
+function continuesBlock(
+    current: { list: boolean } | null,
+    line: { startsItem: boolean; depth: number; afterBlank: boolean; fence: boolean },
+): boolean {
+    if (!current) return false;
+    if (current.list) return line.startsItem || line.depth > 0;
+    return !line.afterBlank && !line.startsItem && !line.fence;
+}
+
+/**
  * The criteria of an acceptance section, in source order: each list's items,
  * one `- ` line per top-level item worded as `extractAcceptanceCriteria`
  * reads it, and every other block (a standalone requirement paragraph, for
- * one) as written, so prose requirements beside a list are not lost.
+ * one) as written, so prose requirements beside a list are not lost. A list
+ * ends where Markdown ends it: at a line outside its items that is not a lazy
+ * continuation of an item's paragraph, such as a heading, a fence or a
+ * paragraph after a heading, with or without a blank line before it.
  */
 function acceptanceCriteriaBody(section: string): string {
     const blocks: Array<{ list: boolean; lines: string[] }> = [];
     let current: { list: boolean; lines: string[] } | null = null;
     let fence: string | null = null;
     let afterBlank = false;
-    for (const line of section.split('\n')) {
+    const lines = section.split('\n');
+    const lists = listContainment();
+    for (let index = 0; index < lines.length; index++) {
+        const line = lines[index];
         if (fence !== null && current) {
             current.lines.push(line);
             const close = FENCE.exec(line);
@@ -267,15 +288,16 @@ function acceptanceCriteriaBody(section: string): string {
         }
         if (!line.trim()) {
             afterBlank = true;
+            lists.markBlank();
             current?.lines.push(line);
             continue;
         }
         const fenceMatch = FENCE.exec(line);
+        const heading = fenceMatch ? null : headingAt(lines, index);
         const startsItem = !fenceMatch && LIST_ITEM.test(line);
-        // A list goes on with its items, their indented lines and, before a blank line, lazy continuation lines.
-        const continuesList = current?.list && (startsItem || /^\s{2,}\S/.test(line) || !afterBlank);
-        const continuesProse = current && !current.list && !afterBlank && !startsItem && !fenceMatch;
-        if (!continuesList && !continuesProse) {
+        const depth = lists.depth(line, !!fenceMatch || !!heading || BLOCK_START.test(line));
+        lists.markParagraph(!fenceMatch && !heading);
+        if (!continuesBlock(current, { startsItem, depth, afterBlank, fence: !!fenceMatch })) {
             current = { list: startsItem, lines: [] };
             blocks.push(current);
         }

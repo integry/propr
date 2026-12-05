@@ -256,6 +256,26 @@ describe('summarizeEpicIssueBody', () => {
         assert.ok(summarizeEpicIssueBody(fenced, 700).includes('Acceptance criteria:\n- Document usage.\n\n```\n- not an item\n\n```'));
     });
 
+    test('a heading or fence interrupting an acceptance list without a blank line keeps the text after it', () => {
+        const opening = 'Opening sentence. '.repeat(100);
+        const cases: Array<[string, string]> = [
+            // The reviewer's layout: a subheading straight after the last item, then prose under it.
+            ['- Keep URLs.\n### Compatibility\nOld links redirect.', '- Keep URLs.\n\n### Compatibility\nOld links redirect.'],
+            ['1. Keep URLs.\n### Compatibility\n2. Old links redirect.', '- Keep URLs.\n\n### Compatibility\n\n- Old links redirect.'],
+            ['- Keep URLs.\n```\n- code line\n```\nOld links redirect.', '- Keep URLs.\n\n```\n- code line\n```\nOld links redirect.'],
+            // A lazy continuation line still belongs to its item.
+            ['- Keep URLs\nworking after the move.\n- Old links redirect.', '- Keep URLs working after the move.\n- Old links redirect.'],
+        ];
+        for (const [section, criteria] of cases) {
+            for (const allowance of [600, 700]) {
+                const summary = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n${section}`, allowance);
+                assert.ok(summary.length <= allowance, `${summary.length}`);
+                assert.ok(summary.startsWith('Opening sentence. Opening sentence.'));
+                assert.ok(summary.endsWith(`Opening sentence.\n\nAcceptance criteria:\n${criteria}\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), summary);
+            }
+        }
+    });
+
     test('a heading inside an acceptance list item does not end the section, so the criteria after it keep their room', () => {
         const opening = 'Opening sentence. '.repeat(100);
         const criteria = `Acceptance criteria:\n- Document usage: Examples; Include a working example.\n- Add automated tests.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`;
@@ -271,8 +291,10 @@ describe('summarizeEpicIssueBody', () => {
         }
         // A heading outside the list still ends the section: after a paragraph ends the list (nothing continues a
         // heading lazily), and when the section's own heading is inside a list item, a heading in that same item.
-        const ended = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n- First\n  ## Examples\nNot a criterion.\n  ## Out of scope\n- Not this\n`, 600);
-        assert.ok(ended.includes('Acceptance criteria:\n- First; Examples\n\n') && !ended.includes('Not this'), ended);
+        // That paragraph is outside the list but inside the section, so it is kept as written after the list.
+        const ended = summarizeEpicIssueBody(`${opening}\n\n## Acceptance criteria\n- First\n  ## Examples\nProse after the list.\n  ## Out of scope\n- Not this\n`, 600);
+        assert.ok(ended.endsWith(`Acceptance criteria:\n- First; Examples\n\nProse after the list.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), ended);
+        assert.ok(!ended.split('Acceptance criteria:')[1].includes('Not this'), ended);
         const nested = summarizeEpicIssueBody(`${opening}\n\n- Notes:\n  ## Acceptance criteria\n  - First\n  ## Out of scope\n  - Not this\n`, 600);
         assert.ok(nested.endsWith(`Acceptance criteria:\n- First\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), nested);
     });
