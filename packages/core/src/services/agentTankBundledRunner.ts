@@ -20,7 +20,6 @@ import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
 import {
-    buildClaudeRefreshInput,
     buildClaudeRefreshScript,
     ensureFreshClaudeCredentials,
     settleClaudeHostRefresh,
@@ -391,8 +390,7 @@ async function refreshClaudeCredentials(
 
     try {
         const result = await executeDockerCommand('docker', [
-            // stdin carries the rotations this process holds for the store.
-            'run', '--rm', '-i', '--user', '0:0', '--entrypoint', 'node',
+            'run', '--rm', '--user', '0:0', '--entrypoint', 'node',
             '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
             '-e', 'PROPR_AGENT_TYPE=agent-tank',
             '--mount', [
@@ -403,7 +401,6 @@ async function refreshClaudeCredentials(
             image,
             '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
         ], {
-            stdinData: buildClaudeRefreshInput(source.hostPath),
             timeout: Math.min(timeoutMs(), HOST_REFRESH_TIMEOUT_MS), costCapExempt: true,
             networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
         });

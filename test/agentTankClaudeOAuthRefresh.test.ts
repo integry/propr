@@ -6,8 +6,10 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { scryptSync } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import {
-    buildClaudeRefreshInput,
     buildClaudeRefreshScript,
     CLAUDE_TOKEN_EXPIRY_BUFFER_MS,
     ensureFreshClaudeCredentials,
@@ -311,7 +313,7 @@ function failPopulatedTmpWrite(t: TestContext): void {
     });
 }
 
-test('a rotation that cannot be written is retained and installed later without a new token', async (t) => {
+test('a rotation that cannot be written is reported as failed and backs off', async (t) => {
     const dir = makeTempDir();
     const file = writeExpired(dir);
     const { counter, fetchImpl } = rotatingFetch();
@@ -321,58 +323,10 @@ test('a rotation that cannot be written is retained and installed later without 
     assert.equal(counter.calls, 1);
     assert.equal(readOauth(file).refreshToken, 'refresh-1');
     assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
-    // Still failing: the rotation stays held, despite the cooldown nothing is requested.
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    // The spent token is not posted again during the cooldown.
+    t.mock.restoreAll();
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'cooldown');
     assert.equal(counter.calls, 1);
-
-    t.mock.restoreAll();
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'refreshed');
-    assert.equal(counter.calls, 1);
-    assert.equal(readOauth(file).accessToken, 'new');
-    assert.equal(readOauth(file).refreshToken, 'refresh-2');
-    assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { other: number }).other, 1);
-    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
-});
-
-test('a held rotation is never left to a context that would request with the spent token', async (t) => {
-    const dir = makeTempDir();
-    const file = writeExpired(dir);
-    const { counter, fetchImpl } = rotatingFetch();
-    failPopulatedTmpWrite(t);
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
-    t.mock.restoreAll();
-
-    // No temporary file can be created: `failed`, so the runner does not fall back.
-    const write = fs.writeFileSync;
-    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
-        if (String(args[0]).endsWith('.tmp')) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
-        return write(...args);
-    });
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
-    t.mock.restoreAll();
-
-    // The file cannot be read: `failed` rather than `inaccessible` for the same reason.
-    const read = fs.readFileSync;
-    t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
-        if (String(args[0]) === file) throw Object.assign(new Error('denied'), { code: 'EACCES' });
-        return read(...args);
-    });
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
-    t.mock.restoreAll();
-
-    // Not replaceable from here: the held rotation is saved for a context that can.
-    denyReplacement(t, file);
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'unwritable');
-    assert.equal(rotationFiles(dir).length, 1);
-    t.mock.restoreAll();
-    resetClaudeOAuthRefreshState();
-
-    // Nothing listens on this endpoint: any token request would fail the run.
-    const stdout = await runHostScript(dir, 'http://127.0.0.1:1/');
-    assert.equal(settleClaudeHostRefresh(dir, stdout), 'refreshed');
-    assert.equal(readOauth(file).refreshToken, 'refresh-2');
-    assert.equal(counter.calls, 1);
-    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
 });
 
 for (const step of ['chmodSync', 'statSync'] as const) {
@@ -412,6 +366,8 @@ test('a login after a rotation was saved makes the saved rotation obsolete', asy
     writeExpired(dir, Date.now() + 3_600_000, 'relogin');
     assert.equal(await ensureFreshClaudeCredentials(dir), 'fresh');
     assert.equal(readOauth(file).refreshToken, 'relogin');
+    // The superseded rotation holds live credentials: it is removed.
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
 });
 
 for (const [label, expiresIn, expected] of [['fresh', 3_600_000, 'fresh'], ['expired', -1_000, 'failed']] as const) {
@@ -440,8 +396,6 @@ test('credentials deleted during the refresh are not reinstalled', async () => {
     }), 'unavailable');
     assert.equal(fs.existsSync(file), false);
     assert.deepEqual(fs.readdirSync(dir), []);
-    // Nothing remains that a later run could install.
-    assert.equal(buildClaudeRefreshInput(dir), JSON.stringify({ retained: [] }));
 });
 
 test('credentials unreadable after the refresh are not overwritten, and the rotation is kept', async (t) => {
@@ -504,104 +458,28 @@ test('a rotation kept for unreadable credentials is not installed over a login',
     assert.equal(readOauth(file).refreshToken, 'relogin');
 });
 
-/**
- * Run the container program in a plain Node process against a local token
- * endpoint, handing it this process's rotations as the runner does.
- */
-async function runHostScript(
-    dir: string,
-    endpoint: string,
-    { preload, input = buildClaudeRefreshInput(dir) }: { preload?: string; input?: string } = {},
-): Promise<string> {
-    const child = spawn(process.execPath, [
-        ...(preload ? ['--require', preload] : []), '-e', buildClaudeRefreshScript(dir, dir, endpoint),
-    ], { env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'] });
-    child.stdin.end(input);
+/** Run the container program in a plain Node process against a local token endpoint. */
+async function runHostScript(dir: string, endpoint: string, script = buildClaudeRefreshScript(dir, dir, endpoint)): Promise<string> {
+    const child = spawn(process.execPath, ['-e', script], {
+        env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'],
+    });
     let stdout = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     await new Promise(resolve => child.on('close', resolve));
     return stdout;
 }
 
-/** A `--require` module failing the populated temporary write, as a full disk would. */
-function populatedWriteFailurePreload(): string {
-    const file = path.join(makeTempDir(), 'fail-populated-write.cjs');
-    fs.writeFileSync(file, [
-        'const fs = require("node:fs");',
-        'const write = fs.writeFileSync;',
-        'fs.writeFileSync = (...args) => {',
-        '  if (String(args[0]).endsWith(".tmp") && args[1] !== "") {',
-        '    throw Object.assign(new Error("no space left"), { code: "ENOSPC" });',
-        '  }',
-        '  return write(...args);',
-        '};',
-    ].join('\n'));
-    return file;
-}
-
-test('a rotation the host refresh program cannot write outlives it and is installed without a new token', async (t) => {
-    const dir = makeTempDir();
-    const file = writeExpired(dir);
+async function tokenServer(t: TestContext, reply: () => [number, object]): Promise<{ endpoint: string; requests: () => number }> {
     let requests = 0;
     const server = http.createServer((_req, res) => {
         requests += 1;
-        res.writeHead(200).end(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+        const [status, body] = reply();
+        res.writeHead(status).end(JSON.stringify(body));
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
-    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-
-    const stdout = await runHostScript(dir, endpoint, { preload: populatedWriteFailurePreload() });
-    assert.equal(settleClaudeHostRefresh(dir, stdout), 'failed');
-    assert.equal(requests, 1);
-    assert.equal(readOauth(file).refreshToken, 'refresh-1');
-    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
-    // The rotation goes to this process only on the program's stdin, never as an argument.
-    const input = buildClaudeRefreshInput(dir);
-    assert.match(input, /refresh-2/);
-    assert.doesNotMatch(buildClaudeRefreshScript(dir, dir, endpoint), /refresh-2/);
-
-    // Unknown results leave the held rotation in place.
-    assert.equal(settleClaudeHostRefresh(dir, ''), 'failed');
-    assert.equal(buildClaudeRefreshInput(dir), input);
-
-    // Still unwritable: held again, and the spent token is not sent.
-    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint, { preload: populatedWriteFailurePreload() })), 'failed');
-    assert.equal(requests, 1);
-    assert.equal(buildClaudeRefreshInput(dir), input);
-
-    // Writable again: installed during the cooldown, with no token request.
-    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint)), 'refreshed');
-    assert.equal(requests, 1);
-    assert.equal(readOauth(file).refreshToken, 'refresh-2');
-    assert.equal(readOauth(file).accessToken, 'new');
-    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
-    assert.equal(buildClaudeRefreshInput(dir), JSON.stringify({ retained: [] }));
-});
-
-test('the host refresh program requests no token without the backend\'s retained rotations', async () => {
-    const dir = makeTempDir();
-    writeExpired(dir);
-    // Nothing listens on this endpoint, yet the outcome names the missing input.
-    const stdout = await runHostScript(dir, 'http://127.0.0.1:1/', { input: '' });
-    assert.equal((JSON.parse(stdout) as { detail: string }).detail, 'no retained rotations received');
-    assert.equal(settleClaudeHostRefresh(dir, stdout), 'failed');
-});
-
-test('a rotation retained by this process is handed to the host refresh program', async (t) => {
-    const dir = makeTempDir();
-    const file = writeExpired(dir);
-    const { counter, fetchImpl } = rotatingFetch();
-    failPopulatedTmpWrite(t);
-    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
-    t.mock.restoreAll();
-
-    // Nothing listens on this endpoint: any token request would fail the run.
-    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, 'http://127.0.0.1:1/')), 'refreshed');
-    assert.equal(counter.calls, 1);
-    assert.equal(readOauth(file).refreshToken, 'refresh-2');
-    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
-});
+    return { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`, requests: () => requests };
+}
 
 test('the host refresh program persists rotation, honours cooldowns and prints no credentials', async (t) => {
     const dir = makeTempDir();
@@ -668,3 +546,203 @@ test('the host refresh program installs a rotation saved by an unprivileged run 
     assert.equal(readOauth(file).refreshToken, 'refresh-2');
     assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
 });
+
+const tokenReply = (): [number, object] => [200, { access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }];
+
+/** Backdate a file beyond the age at which a lock or temporary file counts as abandoned. */
+function abandon(file: string): void {
+    const past = new Date(Date.now() - 10 * 60 * 1000);
+    fs.utimesSync(file, past, past);
+}
+
+test('a fresh file costs no key derivation, and an expired token is derived once per process', async () => {
+    const dir = makeTempDir();
+    let derivations = 0;
+    const scryptImpl = ((...args: Parameters<typeof scryptSync>) => {
+        derivations += 1;
+        return scryptSync(...args);
+    }) as typeof scryptSync;
+    writeExpired(dir, Date.now() + 3_600_000);
+    for (let poll = 0; poll < 3; poll += 1) {
+        assert.equal(await ensureFreshClaudeCredentials(dir, { scryptImpl }), 'fresh');
+    }
+    assert.equal(derivations, 0);
+
+    writeExpired(dir);
+    const fetchImpl: typeof fetch = async () => new Response('{}', { status: 429 });
+    assert.equal(await ensureFreshClaudeCredentials(dir, { scryptImpl, fetchImpl }), 'failed');
+    assert.equal(await ensureFreshClaudeCredentials(dir, { scryptImpl, fetchImpl }), 'cooldown');
+    assert.equal(await ensureFreshClaudeCredentials(dir, { scryptImpl, fetchImpl }), 'cooldown');
+    assert.equal(derivations, 1);
+});
+
+test('temporary files abandoned by interrupted runs are removed once credentials are usable', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const abandoned = path.join(dir, '.credentials.json.aaaaaaaaaaaa.tmp');
+    const live = path.join(dir, '.credentials.json.bbbbbbbbbbbb.tmp');
+    fs.writeFileSync(abandoned, '{}', { mode: 0o600 });
+    fs.writeFileSync(live, '', { mode: 0o600 });
+    abandon(abandoned);
+
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => new Response(JSON.stringify(tokenReply()[1])),
+    }), 'refreshed');
+    // A recent one may belong to a run still in progress.
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['.credentials.json', path.basename(live)]);
+
+    abandon(live);
+    assert.equal(await ensureFreshClaudeCredentials(dir), 'fresh');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+});
+
+test('a rotation left in its temporary file is kept until a login supersedes it', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { fetchImpl } = rotatingFetch();
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (String(to) === file || String(to).endsWith('.rotation')) throw Object.assign(new Error('io'), { code: 'EIO' });
+        return rename(from, to);
+    });
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    t.mock.restoreAll();
+    const [leftover] = fs.readdirSync(dir).filter(name => name.endsWith('.tmp'));
+    assert.ok(leftover, 'the only copy of the rotated token must not be deleted');
+    assert.equal(readOauth(path.join(dir, leftover)).refreshToken, 'refresh-2');
+
+    writeExpired(dir, Date.now() + 3_600_000, 'relogin');
+    abandon(path.join(dir, leftover));
+    assert.equal(await ensureFreshClaudeCredentials(dir), 'fresh');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    assert.equal(readOauth(file).refreshToken, 'relogin');
+});
+
+test('concurrent refreshes of one file post its refresh token once', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const sent: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+        sent.push((JSON.parse(String(init?.body)) as { refresh_token: string }).refresh_token);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return new Response(JSON.stringify(tokenReply()[1]));
+    };
+    const statuses = await Promise.all([
+        ensureFreshClaudeCredentials(dir, { fetchImpl }),
+        ensureFreshClaudeCredentials(dir, { fetchImpl }),
+    ]);
+    assert.deepEqual(statuses.sort(), ['fresh', 'refreshed']);
+    assert.deepEqual(sent, ['refresh-1']);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a refresh held by another process is waited for, not repeated', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const lock = path.join(dir, '.credentials.json.lock');
+    fs.writeFileSync(lock, 'other-process');
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => { calls += 1; return new Response('{}'); };
+
+    // Still held when the wait ends: no request, and the other's lock stays.
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl, lockWaitMs: 300 }), 'failed');
+    assert.equal(calls, 0);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other-process');
+
+    resetClaudeOAuthRefreshState();
+    setTimeout(() => {
+        writeExpired(dir, Date.now() + 3_600_000, 'refresh-2');
+        fs.rmSync(lock);
+    }, 100);
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl, lockWaitMs: 5_000 }), 'fresh');
+    assert.equal(calls, 0);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+});
+
+test('a lock abandoned by a dead process is taken over', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const lock = path.join(dir, '.credentials.json.lock');
+    fs.writeFileSync(lock, 'dead-process');
+    abandon(lock);
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => new Response(JSON.stringify(tokenReply()[1])),
+        lockWaitMs: 300,
+    }), 'refreshed');
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('no token is spent when the lock cannot be created', async (t) => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
+        if (String(args[0]).endsWith('.lock')) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+        return write(...args);
+    });
+    let calls = 0;
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => { calls += 1; return new Response('{}'); },
+    }), 'unwritable');
+    assert.equal(calls, 0);
+});
+
+test('the host refresh program honours a lock held by the backend', async (t) => {
+    const dir = makeTempDir();
+    writeExpired(dir);
+    const lock = path.join(dir, '.credentials.json.lock');
+    fs.writeFileSync(lock, 'backend');
+    const { endpoint, requests } = await tokenServer(t, tokenReply);
+    setTimeout(() => {
+        writeExpired(dir, Date.now() + 3_600_000, 'refresh-2');
+        fs.rmSync(lock);
+    }, 300);
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint)), 'fresh');
+    assert.equal(requests(), 0);
+});
+
+/**
+ * Compile the module as the production build does (the TypeScript compiler,
+ * not the test transpiler), so a helper the build injects into the serialized
+ * functions fails here instead of silently in the container.
+ */
+async function importCompiledModule(tsconfig: string): Promise<typeof import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js')> {
+    const root = path.resolve(import.meta.dirname, '..');
+    const sourcePath = path.join(root, 'packages/core/src/services/agentTankClaudeOAuthRefresh.ts');
+    const config = ts.getParsedCommandLineOfConfigFile(path.join(root, tsconfig), {}, {
+        ...ts.sys,
+        onUnRecoverableConfigFileDiagnostic: diagnostic => { throw new Error(String(diagnostic.messageText)); },
+    });
+    assert.ok(config, `cannot read ${tsconfig}`);
+    // A real program emit, so the module format follows the package as in the build.
+    let outputText = '';
+    const program = ts.createProgram([sourcePath], { ...config.options, noEmit: false, declaration: false, sourceMap: false });
+    program.emit(program.getSourceFile(sourcePath), (_name, text) => { outputText = text; });
+    assert.ok(outputText, `${tsconfig} emitted nothing`);
+    const out = makeTempDir();
+    fs.mkdirSync(path.join(out, 'services'));
+    fs.mkdirSync(path.join(out, 'utils'));
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(out, 'utils/logger.js'), 'export default { warn() {}, debug() {} };');
+    const modulePath = path.join(out, 'services/agentTankClaudeOAuthRefresh.js');
+    fs.writeFileSync(modulePath, outputText);
+    return import(pathToFileURL(modulePath).href);
+}
+
+for (const tsconfig of ['tsconfig.json', 'packages/core/tsconfig.json']) {
+    test(`the refresh program built with ${tsconfig} refreshes in a plain Node process`, async (t) => {
+        const built = await importCompiledModule(tsconfig);
+        const dir = makeTempDir();
+        const file = writeExpired(dir);
+        const { endpoint, requests } = await tokenServer(t, tokenReply);
+
+        const stdout = await runHostScript(dir, endpoint, built.buildClaudeRefreshScript(dir, dir, endpoint));
+        assert.equal((JSON.parse(stdout) as { status: string }).status, 'refreshed');
+        assert.equal(requests(), 1);
+        assert.equal(readOauth(file).refreshToken, 'refresh-2');
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}

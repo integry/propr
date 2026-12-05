@@ -36,6 +36,11 @@ const CLAUDE_REFRESH_SCOPES =
 export const CLAUDE_TOKEN_EXPIRY_BUFFER_MS = 10 * 60 * 1000;
 const REFRESH_TIMEOUT_MS = 10_000;
 const FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
+/** Outlasts a live holder: its token request times out long before this. */
+const STALE_LOCK_MS = 2 * 60 * 1000;
+/** Longer than another holder's token request, so waiters see its result. */
+const LOCK_WAIT_MS = 20_000;
+const LOCK_POLL_MS = 250;
 
 /**
  * - `unavailable`: no credential file exists at this path in this filesystem.
@@ -43,9 +48,6 @@ const FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
  * - `unwritable`: expired, but a replacement could not be persisted from here.
  *   Either no token was requested, or the rotation that was received is saved
  *   beside the file and installed by the next run that can replace it.
- *   A rotation that could not be written to any file is held in this
- *   process's memory (a host refresh container hands it back on stdout) and
- *   reported as `failed`; the next run for the file installs it first.
  * - `unrefreshable`: readable, but holds nothing a probe could refresh.
  * - `fresh` / `refreshed`: usable by the disposable probe as is.
  * - `cooldown` / `failed`: expired, and the probe must not refresh it either.
@@ -61,6 +63,10 @@ export interface ClaudeOAuthRefreshOptions {
     fetchImpl?: typeof fetch;
     endpoint?: string;
     cooldownMs?: number;
+    /** How long to wait for another process's refresh of the same file. */
+    lockWaitMs?: number;
+    /** Key derivation used for rotation file names (intended for tests). */
+    scryptImpl?: typeof scryptSync;
 }
 
 interface FailureRecord {
@@ -77,6 +83,10 @@ interface RefreshRequest {
     expiryBufferMs: number;
     timeoutMs: number;
     priorFailure: FailureRecord | null;
+    /** Age after which a lock or temporary file is taken to be abandoned. */
+    staleMs: number;
+    lockWaitMs: number;
+    lockPollMs: number;
 }
 
 interface RefreshDependencies {
@@ -86,11 +96,8 @@ interface RefreshDependencies {
     scryptSync: typeof scryptSync;
     fetchImpl: typeof fetch;
     now: () => number;
-    /**
-     * Rotations received that no file holds yet, keyed by their rotation path.
-     * The host refresh container gets the backend's and hands them back.
-     */
-    retained?: Map<string, Record<string, unknown>>;
+    /** Rotation file names by refresh token, so each token is derived once per process. */
+    rotationNames?: Map<string, string>;
 }
 
 interface RefreshOutcome {
@@ -102,20 +109,24 @@ interface RefreshOutcome {
 }
 
 const failureCooldowns = new Map<string, FailureRecord>();
-const retainedRotations = new Map<string, Record<string, unknown>>();
+const rotationNameCache = new Map<string, string>();
 
-/** Reset in-memory cooldown and retained rotation state (intended for tests). */
+/** Reset in-memory cooldown and derived-name state (intended for tests). */
 export function resetClaudeOAuthRefreshState(): void {
     failureCooldowns.clear();
-    retainedRotations.clear();
+    rotationNameCache.clear();
 }
 
 /**
  * The refresh itself. It is also serialized into the host refresh container, so
  * it must stay self-contained: no module-level references other than types.
+ *
+ * Every context that may spend the token (this backend, workers, the host
+ * refresh container) takes `.credentials.json.lock` beside the file first, so
+ * the same refresh token is never posted twice concurrently.
  */
 async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDependencies): Promise<RefreshOutcome> {
-    const { fs, path, randomBytes, scryptSync, fetchImpl, now, retained } = deps;
+    const { fs, path, randomBytes, scryptSync, fetchImpl, now } = deps;
     const { credentialsPath } = request;
     const dir = path.dirname(credentialsPath);
     const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -129,31 +140,35 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         let file: unknown;
         try { file = JSON.parse(raw); } catch { /* reported as no OAuth entry */ }
         const oauth = isRecord(file) && isRecord(file.claudeAiOauth) ? file.claudeAiOauth : undefined;
-        return { stat, file: file as Record<string, unknown>, oauth };
+        const refreshToken = oauth && typeof oauth.refreshToken === 'string' ? oauth.refreshToken.trim() : '';
+        return { stat, file: file as Record<string, unknown>, oauth, refreshToken };
     };
+    type Snapshot = ReturnType<typeof read>;
+    const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
 
     // A rotation received for a refresh token that could not replace the file.
     // Named by the consumed token, so a login makes it obsolete. The name is
     // derived with a key-derivation function so the file name never exposes a
-    // cheaply reversible digest of the token.
-    const rotationNames = new Map<string, string>();
+    // cheaply reversible digest of the token. Deriving it costs milliseconds of
+    // blocking work, so it happens only when needed and once per token.
+    const rotationNames = deps.rotationNames ?? new Map<string, string>();
     const rotationPathFor = (token: string) => {
         let name = rotationNames.get(token);
         if (name === undefined) {
-            name = path.join(dir, `.credentials.json.${
-                scryptSync(token, 'propr-claude-oauth-rotation', 8).toString('hex')}.rotation`);
+            name = `.credentials.json.${scryptSync(token, 'propr-claude-oauth-rotation', 8).toString('hex')}.rotation`;
+            // Only the current token or two matter; never hold many.
+            if (rotationNames.size >= 4) rotationNames.clear();
             rotationNames.set(token, name);
         }
-        return name;
+        return path.join(dir, name);
     };
     /** The saved rotation's OAuth entry, null when none, or undefined when unreadable. */
     const loadRotation = (token: string): Record<string, unknown> | null | undefined => {
-        if (!token) return null;
         try {
             const parsed: unknown = JSON.parse(fs.readFileSync(rotationPathFor(token), 'utf8'));
             return isRecord(parsed) && isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : null;
         } catch (error) {
-            return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
+            return errorCode(error) === 'ENOENT' ? null : undefined;
         }
     };
     // Creating a file does not imply replacing one: in a sticky directory only
@@ -165,184 +180,256 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         return !dirStat || !(Number(dirStat.mode) & 0o1000) || [0, fileUid, Number(dirStat.uid)].includes(uid);
     };
 
-    /** Why no replacement is attempted, or null to go ahead. */
-    const skipReason = (oauth: Record<string, unknown>, refreshToken: string, mtimeMs: number): RefreshOutcome | null => {
-        if (!isExpired(oauth.expiresAt)) return { status: 'fresh', mtimeMs };
-        if (!refreshToken) return { status: 'unrefreshable', mtimeMs };
-        const prior = request.priorFailure;
-        if (prior && (prior.mtimeMs === null || prior.mtimeMs === mtimeMs) && now() < prior.retryAt) {
-            return { status: 'cooldown', mtimeMs };
+    const ROTATION_FILE = /^\.credentials\.json\.[0-9a-f]{16}\.rotation$/;
+    const TMP_FILE = /^\.credentials\.json\.[0-9a-f]{12}\.tmp$/;
+    /**
+     * Once the file holds usable credentials, rotations saved for other tokens
+     * and temporary files left by interrupted runs are superseded. Temporary
+     * files are removed only once old enough that no live run can own them.
+     */
+    const tidy = (token: string) => {
+        let names: string[];
+        try { names = fs.readdirSync(dir); } catch { return; }
+        const rotations = names.filter(name => ROTATION_FILE.test(name));
+        const kept = rotations.length > 0 && token ? path.basename(rotationPathFor(token)) : '';
+        const stale = (name: string) => {
+            try { return Date.now() - fs.statSync(path.join(dir, name)).mtimeMs > request.staleMs; } catch { return false; }
+        };
+        const obsolete = [
+            ...rotations.filter(name => name !== kept),
+            ...names.filter(name => TMP_FILE.test(name) && stale(name)),
+        ];
+        for (const name of obsolete) {
+            try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* best effort */ }
         }
-        return null;
+    };
+    const fresh = (snapshot: Snapshot): RefreshOutcome => {
+        tidy(snapshot.refreshToken);
+        return { status: 'fresh', mtimeMs: snapshot.stat.mtimeMs };
     };
 
-    const unreadable = (error: unknown): RefreshOutcome => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'unavailable', mtimeMs: null };
-        // Another context could read the spent token and request with it.
-        const prefix = path.join(dir, '.credentials.json.');
-        return [...(retained?.keys() ?? [])].some(key => key.startsWith(prefix))
-            ? { status: 'failed', mtimeMs: null, detail: 'rotation retained: unreadable credentials' }
-            : { status: 'inaccessible', mtimeMs: null };
+    const unreadable = (error: unknown): RefreshOutcome =>
+        errorCode(error) === 'ENOENT' ? { status: 'unavailable', mtimeMs: null } : { status: 'inaccessible', mtimeMs: null };
+
+    /**
+     * What the snapshot calls for: an outcome, or the rotation to install
+     * (null when a token must be requested). The expiry is checked first, so a
+     * fresh file costs no key derivation.
+     */
+    const assess = (snapshot: Snapshot): { outcome: RefreshOutcome } | { saved: Record<string, unknown> | null } => {
+        const { oauth, refreshToken } = snapshot;
+        const { mtimeMs } = snapshot.stat;
+        if (!oauth) return { outcome: { status: 'unrefreshable', mtimeMs } };
+        if (!isExpired(oauth.expiresAt)) return { outcome: fresh(snapshot) };
+        if (!refreshToken) return { outcome: { status: 'unrefreshable', mtimeMs } };
+        const saved = loadRotation(refreshToken);
+        // The token in the file may be spent: never request with it unseen.
+        if (saved === undefined) return { outcome: { status: 'inaccessible', mtimeMs } };
+        // Installing a saved rotation spends no token, so it is never held back.
+        const prior = request.priorFailure;
+        if (!saved && prior && (prior.mtimeMs === null || prior.mtimeMs === mtimeMs) && now() < prior.retryAt) {
+            return { outcome: { status: 'cooldown', mtimeMs } };
+        }
+        return { saved };
     };
 
-    let current: ReturnType<typeof read>;
+    let current: Snapshot;
     try {
         current = read();
     } catch (error) {
         return unreadable(error);
     }
-    const { mtimeMs } = current.stat;
-    const { oauth } = current;
-    if (!oauth) return { status: 'unrefreshable', mtimeMs };
-    const refreshToken = typeof oauth.refreshToken === 'string' ? oauth.refreshToken.trim() : '';
-    const rotationPath = rotationPathFor(refreshToken);
-    const stored = loadRotation(refreshToken);
-    // The token in the file may be spent: never request with it unseen.
-    if (stored === undefined) return { status: 'inaccessible', mtimeMs };
-    // A rotation that only this process holds, because no file could take it.
-    const held = stored ? undefined : retained?.get(rotationPath);
-    const saved = stored || held || null;
-    // Installing a saved rotation spends no token, so it is never held back.
-    const skipped = saved ? null : skipReason(oauth, refreshToken, mtimeMs);
-    if (skipped) return skipped;
+    const first = assess(current);
+    if ('outcome' in first) return first.outcome;
 
-    // Refresh tokens are single use: prove the replacement can be written
-    // before spending one (the API container mounts credentials read-only).
-    const tmpPath = path.join(dir, `.credentials.json.${randomBytes(6).toString('hex')}.tmp`);
-    try {
-        fs.writeFileSync(tmpPath, '', { mode: 0o600, flag: 'wx' });
-    } catch {
-        // Another context knows nothing of a held rotation and would request
-        // with the spent token, so a held rotation waits for this process.
-        return held
-            ? { status: 'failed', mtimeMs, detail: 'rotation retained: no temporary file' }
-            : { status: 'unwritable', mtimeMs };
+    // Only one context at a time may spend the token or install a rotation.
+    const lockPath = path.join(dir, '.credentials.json.lock');
+    const lockId = randomBytes(8).toString('hex');
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const acquire = async (): Promise<'held' | 'busy' | 'denied'> => {
+        const attempts = Math.max(1, Math.ceil(request.lockWaitMs / request.lockPollMs));
+        for (let attempt = 0; attempt <= attempts; attempt += 1) {
+            try {
+                fs.writeFileSync(lockPath, lockId, { mode: 0o600, flag: 'wx' });
+                return 'held';
+            } catch (error) {
+                if (errorCode(error) !== 'EEXIST') return 'denied';
+            }
+            // A holder that died never releases it; one that lives finishes
+            // well within this age (its token request times out first).
+            let abandoned = false;
+            try { abandoned = Date.now() - fs.statSync(lockPath).mtimeMs > request.staleMs; } catch { continue; }
+            if (abandoned) {
+                try { fs.rmSync(lockPath, { force: true }); continue; } catch { return 'busy'; }
+            }
+            if (attempt < attempts) await sleep(request.lockPollMs);
+        }
+        return 'busy';
+    };
+    const release = () => {
+        try {
+            if (fs.readFileSync(lockPath, 'utf8') === lockId) fs.rmSync(lockPath, { force: true });
+        } catch { /* taken over as abandoned, or already gone */ }
+    };
+
+    const lock = await acquire();
+    // Lock creation is the first write: a read-only mount spends nothing.
+    if (lock === 'denied') return { status: 'unwritable', mtimeMs: current.stat.mtimeMs };
+    if (lock === 'busy') {
+        return { status: 'failed', mtimeMs: current.stat.mtimeMs, detail: 'another refresh holds the credentials lock' };
     }
-    const replaceable = canReplace(Number(current.stat.uid));
-    let keepTmp = false;
+    try {
+        return await refreshLocked();
+    } finally {
+        release();
+    }
 
-    // Nested helpers keep each step small while the whole stays serializable.
-    const requestToken = async (): Promise<{ data: Record<string, unknown> } | { outcome: RefreshOutcome }> => {
-        const response = await fetchImpl(request.endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': 'claude-code/2.1.0' },
-            body: JSON.stringify({
-                grant_type: 'refresh_token',
-                refresh_token: refreshToken,
-                client_id: request.clientId,
-                scope: request.scope,
-            }),
-            signal: AbortSignal.timeout(request.timeoutMs),
-        });
-        if (!response.ok) return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` } };
-        const data = await response.json() as Record<string, unknown>;
-        if (typeof data.access_token !== 'string' || !data.access_token.trim()) {
-            return { outcome: { status: 'failed', mtimeMs, detail: 'no access token in response' } };
+    async function refreshLocked(): Promise<RefreshOutcome> {
+        // Another context may have refreshed while this one waited.
+        try {
+            current = read();
+        } catch (error) {
+            return unreadable(error);
         }
-        return { data };
-    };
-    const rotate = (base: Record<string, unknown>, data: Record<string, unknown>): Record<string, unknown> => {
-        const lifetimeMs = typeof data.expires_in === 'number' ? Math.round(data.expires_in * 1000) : NaN;
-        const updated: Record<string, unknown> = { ...base, accessToken: data.access_token };
-        if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
-            updated.refreshToken = data.refresh_token;
+        const assessed = assess(current);
+        if ('outcome' in assessed) return assessed.outcome;
+        const { saved } = assessed;
+        const { oauth, refreshToken } = current as Snapshot & { oauth: Record<string, unknown> };
+        const { mtimeMs } = current.stat;
+        const rotationPath = rotationPathFor(refreshToken);
+
+        // Refresh tokens are single use: prove the replacement can be written
+        // before spending one (the API container mounts credentials read-only).
+        const tmpPath = path.join(dir, `.credentials.json.${randomBytes(6).toString('hex')}.tmp`);
+        try {
+            fs.writeFileSync(tmpPath, '', { mode: 0o600, flag: 'wx' });
+        } catch {
+            return { status: 'unwritable', mtimeMs };
         }
-        // Without a usable expiry the old, expired one stays: the rotated token
-        // is kept and the next attempt after the cooldown refreshes with it.
-        if (lifetimeMs > 0 && Number.isFinite(lifetimeMs)) updated.expiresAt = now() + lifetimeMs;
-        return updated;
-    };
-    const contents = (latest: ReturnType<typeof read>, updated: Record<string, unknown>) =>
-        JSON.stringify({ ...latest.file, claudeAiOauth: updated }, null, 2);
-    /**
-     * The file keeps the spent token: keep the rotation for a run that can
-     * install it. A temporary file written in full becomes the rotation file
-     * (or, as the last resort, stays as it is); otherwise this process holds it.
-     */
-    const keep = (updated: Record<string, unknown>, written: boolean, reason: string): RefreshOutcome => {
-        if (written) {
+        let keepTmp = false;
+
+        // Nested helpers keep each step small while the whole stays serializable.
+        const requestToken = async (): Promise<{ data: Record<string, unknown> } | { outcome: RefreshOutcome }> => {
+            const response = await fetchImpl(request.endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'User-Agent': 'claude-code/2.1.0' },
+                body: JSON.stringify({
+                    grant_type: 'refresh_token',
+                    refresh_token: refreshToken,
+                    client_id: request.clientId,
+                    scope: request.scope,
+                }),
+                signal: AbortSignal.timeout(request.timeoutMs),
+            });
+            if (!response.ok) return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` } };
+            const data = await response.json() as Record<string, unknown>;
+            if (typeof data.access_token !== 'string' || !data.access_token.trim()) {
+                return { outcome: { status: 'failed', mtimeMs, detail: 'no access token in response' } };
+            }
+            return { data };
+        };
+        const rotate = (base: Record<string, unknown>, data: Record<string, unknown>): Record<string, unknown> => {
+            const lifetimeMs = typeof data.expires_in === 'number' ? Math.round(data.expires_in * 1000) : NaN;
+            const updated: Record<string, unknown> = { ...base, accessToken: data.access_token };
+            if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
+                updated.refreshToken = data.refresh_token;
+            }
+            // Without a usable expiry the old, expired one stays: the rotated token
+            // is kept and the next attempt after the cooldown refreshes with it.
+            if (lifetimeMs > 0 && Number.isFinite(lifetimeMs)) updated.expiresAt = now() + lifetimeMs;
+            return updated;
+        };
+        const contents = (latest: Snapshot, updated: Record<string, unknown>) =>
+            JSON.stringify({ ...latest.file, claudeAiOauth: updated }, null, 2);
+        /**
+         * The file keeps the spent token: a temporary file written in full
+         * becomes the rotation file a run that can replace the file installs.
+         * Should that rename fail, the temporary file stays as the last copy
+         * until usable credentials supersede it.
+         */
+        const keep = (written: boolean, reason: string): RefreshOutcome => {
+            if (!written) return { status: 'failed', mtimeMs, detail: `rotation lost: ${reason}` };
             keepTmp = true;
             try {
                 fs.renameSync(tmpPath, rotationPath);
-                retained?.delete(rotationPath);
                 return { status: 'unwritable', mtimeMs, detail: `rotation saved: ${reason}` };
-            } catch { /* stays in tmpPath */ }
-        }
-        retained?.set(rotationPath, updated);
-        // Not `unwritable`: no other context can find this rotation, and it
-        // would request with the spent token instead.
-        return { status: 'failed', mtimeMs, detail: `rotation ${retained ? 'retained' : 'lost'}: ${reason}` };
-    };
-    const persist = (latest: ReturnType<typeof read>, updated: Record<string, unknown>): RefreshOutcome => {
-        // Every step after the response is covered: whatever fails, the
-        // rotation is kept rather than cleaned up with the temporary file.
-        let written = false;
-        let writtenAt: number;
-        try {
-            fs.writeFileSync(tmpPath, contents(latest, updated));
-            written = true;
-            fs.chmodSync(tmpPath, 0o600);
-            // A root writer must leave the file readable by its owner. Losing the
-            // rotated token would be worse than a wrong owner, so this cannot abort.
-            try { fs.chownSync(tmpPath, latest.stat.uid, latest.stat.gid); } catch { /* not permitted */ }
-            // Stat before the rename, which keeps mtime: once the rename succeeds
-            // nothing may turn the outcome into a failure of the old version.
-            writtenAt = fs.statSync(tmpPath).mtimeMs;
-            fs.renameSync(tmpPath, credentialsPath);
-        } catch (error) {
-            return keep(updated, written, (error as Error).name);
-        }
-        retained?.delete(rotationPath);
-        try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
-        return !isExpired(updated.expiresAt) && updated.expiresAt
-            ? { status: 'refreshed', mtimeMs: writtenAt }
-            : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
-    };
-    /**
-     * Save a rotation where a context that can replace the file finds it,
-     * without touching the credential file itself.
-     */
-    const stash = (updated: Record<string, unknown>, reason: string): RefreshOutcome => {
-        try {
-            fs.writeFileSync(tmpPath, contents(current, updated));
-        } catch (error) {
-            return keep(updated, false, (error as Error).name);
-        }
-        return keep(updated, true, reason);
-    };
+            } catch {
+                // Not `unwritable`: no other context can find this rotation.
+                return { status: 'failed', mtimeMs, detail: `rotation left in temporary file: ${reason}` };
+            }
+        };
+        const persist = (latest: Snapshot, updated: Record<string, unknown>): RefreshOutcome => {
+            // Every step after the response is covered: whatever fails, the
+            // rotation is kept rather than cleaned up with the temporary file.
+            let written = false;
+            let writtenAt: number;
+            try {
+                fs.writeFileSync(tmpPath, contents(latest, updated));
+                written = true;
+                fs.chmodSync(tmpPath, 0o600);
+                // A root writer must leave the file readable by its owner. Losing the
+                // rotated token would be worse than a wrong owner, so this cannot abort.
+                try { fs.chownSync(tmpPath, latest.stat.uid, latest.stat.gid); } catch { /* not permitted */ }
+                // Stat before the rename, which keeps mtime: once the rename succeeds
+                // nothing may turn the outcome into a failure of the old version.
+                writtenAt = fs.statSync(tmpPath).mtimeMs;
+                fs.renameSync(tmpPath, credentialsPath);
+            } catch (error) {
+                return keep(written, (error as Error).name);
+            }
+            try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
+            const rotatedToken = typeof updated.refreshToken === 'string' ? updated.refreshToken.trim() : '';
+            tidy(rotatedToken);
+            return !isExpired(updated.expiresAt) && updated.expiresAt
+                ? { status: 'refreshed', mtimeMs: writtenAt }
+                : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
+        };
+        /**
+         * Save a rotation where a context that can replace the file finds it,
+         * without touching the credential file itself.
+         */
+        const stash = (updated: Record<string, unknown>, reason: string): RefreshOutcome => {
+            try {
+                fs.writeFileSync(tmpPath, contents(current, updated));
+            } catch (error) {
+                return keep(false, (error as Error).name);
+            }
+            return keep(true, reason);
+        };
 
-    const persistUnlessReplaced = (data: Record<string, unknown>): RefreshOutcome => {
-        // A login or another refresh may have replaced the file meanwhile; its
-        // credentials win over ours.
-        let latest: ReturnType<typeof read>;
-        try {
-            latest = read();
-        } catch (error) {
-            // Deleted while the request was pending: the removal stands, and
-            // the rotation of the removed credentials is not installed.
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'unavailable', mtimeMs: null };
-            // Unknown current version: never overwrite it with a stale
-            // snapshot. The rotation is kept for a run that can check it.
-            return stash(rotate(oauth, data), 'credentials unreadable after refresh');
-        }
-        if (!latest.oauth || latest.oauth.refreshToken !== oauth.refreshToken) {
-            return latest.oauth && !isExpired(latest.oauth.expiresAt)
-                ? { status: 'fresh', mtimeMs: latest.stat.mtimeMs }
-                : { status: 'failed', mtimeMs: latest.stat.mtimeMs, detail: 'credentials changed during refresh' };
-        }
-        return persist(latest, rotate(latest.oauth, data));
-    };
+        const persistUnlessReplaced = (data: Record<string, unknown>): RefreshOutcome => {
+            // A login may have replaced the file meanwhile (logins take no lock);
+            // its credentials win over ours.
+            let latest: Snapshot;
+            try {
+                latest = read();
+            } catch (error) {
+                // Deleted while the request was pending: the removal stands, and
+                // the rotation of the removed credentials is not installed.
+                if (errorCode(error) === 'ENOENT') return { status: 'unavailable', mtimeMs: null };
+                // Unknown current version: never overwrite it with a stale
+                // snapshot. The rotation is kept for a run that can check it.
+                return stash(rotate(oauth, data), 'credentials unreadable after refresh');
+            }
+            if (!latest.oauth || latest.oauth.refreshToken !== oauth.refreshToken) {
+                return latest.oauth && !isExpired(latest.oauth.expiresAt)
+                    ? fresh(latest)
+                    : { status: 'failed', mtimeMs: latest.stat.mtimeMs, detail: 'credentials changed during refresh' };
+            }
+            return persist(latest, rotate(latest.oauth, data));
+        };
 
-    try {
-        if (!replaceable) return held ? stash(held, 'not replaceable') : { status: 'unwritable', mtimeMs };
-        if (saved) return persist(current, saved);
-        const token = await requestToken();
-        return 'outcome' in token ? token.outcome : persistUnlessReplaced(token.data);
-    } catch (error) {
-        // Only the name: parser messages can quote the response body.
-        return { status: 'failed', mtimeMs, detail: (error as Error).name };
-    } finally {
-        if (!keepTmp) try { fs.rmSync(tmpPath, { force: true }); } catch { /* best-effort cleanup */ }
+        try {
+            if (!canReplace(Number(current.stat.uid))) return { status: 'unwritable', mtimeMs };
+            if (saved) return persist(current, saved);
+            const token = await requestToken();
+            return 'outcome' in token ? token.outcome : persistUnlessReplaced(token.data);
+        } catch (error) {
+            // Only the name: parser messages can quote the response body.
+            return { status: 'failed', mtimeMs, detail: (error as Error).name };
+        } finally {
+            if (!keepTmp) try { fs.rmSync(tmpPath, { force: true }); } catch { /* best-effort cleanup */ }
+        }
     }
 }
 
@@ -350,6 +437,7 @@ function refreshRequest(
     credentialsPath: string,
     priorFailure: FailureRecord | undefined,
     endpoint = CLAUDE_REFRESH_URL,
+    lockWaitMs = LOCK_WAIT_MS,
 ): RefreshRequest {
     return {
         credentialsPath,
@@ -359,6 +447,9 @@ function refreshRequest(
         expiryBufferMs: CLAUDE_TOKEN_EXPIRY_BUFFER_MS,
         timeoutMs: REFRESH_TIMEOUT_MS,
         priorFailure: priorFailure ?? null,
+        staleMs: STALE_LOCK_MS,
+        lockWaitMs,
+        lockPollMs: LOCK_POLL_MS,
     };
 }
 
@@ -390,86 +481,20 @@ export async function ensureFreshClaudeCredentials(
     const now = options.now ?? Date.now;
     const credentialsPath = path.join(hostConfigPath, '.credentials.json');
     const outcome = await refreshCredentialsFile(
-        refreshRequest(credentialsPath, failureCooldowns.get(credentialsPath), options.endpoint),
+        refreshRequest(credentialsPath, failureCooldowns.get(credentialsPath), options.endpoint, options.lockWaitMs),
         {
-            fs, path, randomBytes, scryptSync, fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
-            retained: retainedRotations,
+            fs, path, randomBytes, scryptSync: options.scryptImpl ?? scryptSync,
+            fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
+            rotationNames: rotationNameCache,
         },
     );
     return settleOutcome(credentialsPath, outcome, now, options.cooldownMs ?? FAILURE_COOLDOWN_MS);
 }
 
-/** Rotation file names paired with the OAuth entries no file holds yet. */
-type RetainedEntries = Array<[string, Record<string, unknown>]>;
-
-interface HostRefreshResult extends RefreshOutcome {
-    /** The rotations still held when the run ended; absent when unknown. */
-    retained?: RetainedEntries;
-}
-
-const ROTATION_NAME = /^\.credentials\.json\.[0-9a-f]{16}\.rotation$/;
-
-/**
- * The host refresh container's program. Its container exits with it, so the
- * rotations the backend holds arrive on stdin and those still held at the end
- * go back on stdout. Serialized like `refreshCredentialsFile`: self-contained.
- */
-async function runHostRefresh(
-    request: RefreshRequest,
-    input: string,
-    deps: Omit<RefreshDependencies, 'retained'>,
-    refresh: typeof refreshCredentialsFile,
-): Promise<HostRefreshResult> {
-    const { path } = deps;
-    const dir = path.dirname(request.credentialsPath);
-    const isRecord = (value: unknown): value is Record<string, unknown> =>
-        typeof value === 'object' && value !== null && !Array.isArray(value);
-    let handed: unknown;
-    try { handed = JSON.parse(input); } catch { /* checked below */ }
-    const entries = isRecord(handed) ? handed.retained : undefined;
-    // Without the backend's rotations the token in the file may be spent.
-    if (!Array.isArray(entries)) return { status: 'failed', mtimeMs: null, detail: 'no retained rotations received' };
-    const retained = new Map<string, Record<string, unknown>>();
-    for (const entry of entries) {
-        if (Array.isArray(entry) && typeof entry[0] === 'string' && /^\.credentials\.json\.[0-9a-f]{16}\.rotation$/.test(entry[0])
-            && isRecord(entry[1])) {
-            retained.set(path.join(dir, entry[0]), entry[1]);
-        }
-    }
-    let outcome: RefreshOutcome;
-    try {
-        outcome = await refresh(request, { ...deps, retained });
-    } catch (error) {
-        outcome = { status: 'failed', mtimeMs: null, detail: (error as Error).name };
-    }
-    return {
-        ...outcome,
-        retained: [...retained].map(([key, oauth]): [string, Record<string, unknown>] => [path.basename(key), oauth]),
-    };
-}
-
-/** Whether a retained rotation key belongs to the credential directory. */
-function isRotationIn(hostConfigPath: string, key: string): boolean {
-    return path.dirname(key) === path.dirname(path.join(hostConfigPath, '.credentials.json'))
-        && ROTATION_NAME.test(path.basename(key));
-}
-
-/**
- * The stdin of the host refresh container: the rotations this process holds
- * for the directory. Credential material, so never pass it as an argument.
- */
-export function buildClaudeRefreshInput(hostConfigPath: string): string {
-    const retained: RetainedEntries = [...retainedRotations]
-        .filter(([key]) => isRotationIn(hostConfigPath, key))
-        .map(([key, oauth]) => [path.basename(key), oauth]);
-    return JSON.stringify({ retained });
-}
-
 /**
  * A `node -e` program performing the same refresh inside a container that
  * mounts the credential directory at `containerConfigPath`. It carries no
- * credentials: held rotations come from `buildClaudeRefreshInput` on stdin,
- * and it prints a `RefreshOutcome` with the rotations it still holds.
+ * credentials and prints a `RefreshOutcome`.
  */
 export function buildClaudeRefreshScript(
     hostConfigPath: string,
@@ -484,29 +509,15 @@ export function buildClaudeRefreshScript(
     return [
         // Development transpilers wrap named functions in this helper.
         'const __name = fn => fn;',
-        `(${runHostRefresh.toString()})(${JSON.stringify(request)}, require("node:fs").readFileSync(0, "utf8"), {`,
+        `(${refreshCredentialsFile.toString()})(${JSON.stringify(request)}, {`,
         '  fs: require("node:fs"), path: require("node:path"),',
         '  randomBytes: require("node:crypto").randomBytes, scryptSync: require("node:crypto").scryptSync,',
         '  fetchImpl: fetch, now: Date.now,',
-        `}, (${refreshCredentialsFile.toString()})).then(outcome => console.log(JSON.stringify(outcome)));`,
+        '}).then(',
+        '  outcome => console.log(JSON.stringify(outcome)),',
+        '  error => console.log(JSON.stringify({ status: "failed", mtimeMs: null, detail: String(error && error.name) })),',
+        ');',
     ].join('\n');
-}
-
-/**
- * Take over the rotations a host refresh run still holds. Its list replaces
- * the directory's entries, since the run received them all; without one, the
- * entries stay as they are.
- */
-function adoptHostRetained(hostConfigPath: string, retained: unknown): void {
-    if (!Array.isArray(retained)) return;
-    const dir = path.dirname(path.join(hostConfigPath, '.credentials.json'));
-    const adopted = retained.filter((entry): entry is [string, Record<string, unknown>] =>
-        Array.isArray(entry) && typeof entry[0] === 'string' && ROTATION_NAME.test(entry[0])
-        && typeof entry[1] === 'object' && entry[1] !== null && !Array.isArray(entry[1]));
-    for (const key of [...retainedRotations.keys()]) {
-        if (isRotationIn(hostConfigPath, key)) retainedRotations.delete(key);
-    }
-    for (const [name, oauth] of adopted) retainedRotations.set(path.join(dir, name), oauth);
 }
 
 /**
@@ -518,7 +529,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
     const key = path.join(hostConfigPath, '.credentials.json');
     let outcome: RefreshOutcome = { status: 'failed', mtimeMs: null, detail: 'no result from host refresh' };
     try {
-        const parsed = JSON.parse(stdout.trim()) as Partial<HostRefreshResult> | null;
+        const parsed = JSON.parse(stdout.trim()) as Partial<RefreshOutcome> | null;
         const status = REFRESH_STATUSES.find(candidate => candidate === parsed?.status);
         if (parsed && status) {
             outcome = {
@@ -526,7 +537,6 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
                 mtimeMs: typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : null,
                 ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
             };
-            adoptHostRetained(hostConfigPath, parsed.retained);
         }
     } catch { /* keep the unknown outcome */ }
     return settleOutcome(key, outcome, Date.now, FAILURE_COOLDOWN_MS);
