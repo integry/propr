@@ -5,10 +5,11 @@
  */
 
 import type { EpicReviewContext, EpicReviewIssue } from '@propr/core';
-import { collapseAndTruncate } from './epicReviewText.js';
+import { summarizeEpicIssueBodies } from './epicIssueSummary.js';
 
-/** Longest issue body summary carried into the objective, so a large plan stays small. */
-export const EPIC_ISSUE_SUMMARY_MAX_CHARS = 600;
+export {
+    EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, EPIC_ISSUE_SUMMARY_MAX_CHARS, EPIC_ISSUE_SUMMARY_MIN_CHARS, EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER,
+} from './epicIssueSummary.js';
 
 const PROGRESS_LABELS: Record<EpicReviewIssue['progress'], string> = {
     merged: 'merged',
@@ -45,12 +46,15 @@ export function formatEpicReviewPlan(context: EpicReviewContext): string {
 /**
  * The effective objective of an epic review: the plan name plus each merged
  * issue's title and body summary. Issues not yet merged are not part of what
- * the epic pull request delivers.
+ * the epic pull request delivers. The summaries share a bounded budget (see
+ * `summarizeEpicIssueBodies`), so a small epic carries whole issue bodies and
+ * a large plan stays small.
  */
 export function buildEpicReviewObjective(context: EpicReviewContext): string {
     const merged = context.issues.filter(issue => issue.progress === 'merged');
-    const items = merged.map(issue => {
-        const summary = collapseAndTruncate(issue.body, EPIC_ISSUE_SUMMARY_MAX_CHARS);
+    const summaries = summarizeEpicIssueBodies(merged.map(issue => issue.body));
+    const items = merged.map((issue, index) => {
+        const summary = summaries[index];
         return `---\n**Issue #${issue.issueNumber}:** ${issue.title}${summary ? `\n**Summary:** ${summary}` : ''}\n`;
     });
     const header = `**Epic plan:** ${planName(context)}\nThis epic pull request delivers the merged plan issues below.\n`;
