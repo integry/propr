@@ -277,6 +277,37 @@ skips, by name, any whose cited files were deleted since the review when no
 surviving file gained lines the code could have moved into. Passing
 `expectedHead` keeps the stricter behaviour and refuses a moved head.
 
+#### Declining a finding
+
+The agent may decline a selected finding instead of implementing it, but never
+skip one silently. A decline needs one of these reasons, each with evidence:
+
+| Reason | Evidence required |
+| --- | --- |
+| `not_reproduced` | What was run or traced, and what happened instead of the reported failure |
+| `already_fixed` | The commit or code that already resolves it |
+| `contradicts_decision` | The issue text, authorized follow-up request or `/scope` decision it conflicts with |
+| `immaterial` | How likely the trigger is in this product, and the consequence if it happens |
+
+Difficulty, size or disagreement with style are not reasons, and a finding that
+is partly right is fixed for the part that is right.
+
+The agent reports each decline on its own line of its final message:
+`PROPR_DECLINED: <id> | <reason> | <one-paragraph explanation>`. ProPR removes
+these lines from the published summary. A line naming a record outside the
+selection, or a reason outside the table, is ignored and logged, and the finding
+counts as addressed. The completion comment then reads, for example,
+`> Addressed findings F1, F2 · declined F3 · suggestion S4`, lists each declined
+finding with its reason and explanation under **Declined Findings**, and carries
+one hidden `<!-- propr:declined-finding … -->` marker per decline in its footer.
+When every selected finding is declined and nothing is committed, the comment
+keeps the "Analyzed the follow-up request" headline.
+
+A declined finding is consumed like an addressed one: a later bare `/fix` or
+`/fix all` does not select it again. Naming it explicitly (`/fix F3`) selects
+it again, and that run must implement it or report a blocker; it may not
+decline it a second time.
+
 Two separate time windows govern which comments `/fix` touches:
 
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.

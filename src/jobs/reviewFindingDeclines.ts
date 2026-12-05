@@ -1,0 +1,111 @@
+/**
+ * Declined review findings: a `/fix` agent may decline a selected finding,
+ * with a reason and evidence, instead of implementing it. This module holds
+ * the prompt policy, the host-side validation of the agent's
+ * `PROPR_DECLINED:` lines and the completion-comment rendering. Declines are
+ * recorded in Redis by `markReviewFindingsProcessed`.
+ */
+import type { Logger } from 'pino';
+import {
+    DECLINE_MARKER, DECLINE_REASONS, describeReviewFeedbackOutcome, isDeclineReason,
+    type DeclineReason, type DeclinedFindingReport, type ReviewFeedbackSelection,
+} from '@propr/shared';
+import type { AIReviewComment, ActionableFinding } from './reviewCommentGatherer.js';
+
+/** A decline the host accepted: the finding was selected, may be declined, and the reason is known. */
+export interface DeclinedFinding {
+    findingId: string;
+    /** The review comment the finding came from. */
+    commentId: number;
+    reason: DeclineReason;
+    explanation: string;
+}
+
+/** What each reason must be backed by; the whole decline policy. */
+const REASON_EVIDENCE: Record<DeclineReason, string> = {
+    not_reproduced: 'what you ran or traced, and what happened instead of the reported failure',
+    already_fixed: 'the commit or code that already resolves it',
+    contradicts_decision: 'the issue text, authorized follow-up request or `/scope` decision it conflicts with',
+    immaterial: 'how likely the trigger is in this product, and the consequence if it happens',
+};
+
+/** Findings a selected comment may still offer when its identifier is named explicitly. */
+export function explicitFindingCandidates(comment: AIReviewComment): ActionableFinding[] {
+    return [...comment.actionableFindings, ...(comment.declinedFindings ?? [])];
+}
+
+/** A copy of the comment without its declined findings, which only an explicit selection may take. */
+export function withoutDeclinedFindings(comment: AIReviewComment): AIReviewComment {
+    const copy = { ...comment };
+    delete copy.declinedFindings;
+    return copy;
+}
+
+/** Previously declined findings this selection names again; the run may not decline them. */
+export function reselectedDeclinedIds(comment: AIReviewComment, selected: readonly ActionableFinding[]): string[] {
+    const declined = new Set((comment.declinedFindings ?? []).map(finding => finding.id.toUpperCase()));
+    return selected.map(finding => finding.id.toUpperCase()).filter(id => declined.has(id));
+}
+
+/** Prompt section: how a selected finding may be declined, and which ones may not. */
+export function declinePolicySection(selectedComments: readonly AIReviewComment[]): string {
+    const mustImplement = selectedComments.flatMap(comment => comment.mustImplementFindingIds ?? []);
+    const lines = [
+        '**Declining a selected finding:**',
+        'A selected F# record may be declined instead of implemented, never silently skipped. A decline needs one of these reasons, each with its evidence:',
+        ...DECLINE_REASONS.map(reason => `- \`${reason}\`: ${REASON_EVIDENCE[reason]}`),
+        'Difficulty, size or disagreement with style are not reasons. A finding that is partly right is fixed for the part that is right.',
+        `Report each decline on its own line of your final message, at the start of the line and outside code blocks, quotes and lists: \`${DECLINE_MARKER} <id> | <reason> | <one-paragraph explanation>\`.`,
+    ];
+    if (mustImplement.length > 0) {
+        lines.push('', `**Must be implemented or reported as blocked:** ${mustImplement.join(', ')}. These were declined before and selected again explicitly; they may not be declined.`);
+    }
+    return lines.join('\n');
+}
+
+/**
+ * The declines the host accepts from the agent's reports. A report is ignored,
+ * with a warning, when its id is not a selected finding, its reason is not one
+ * of the four, the finding was selected again after an earlier decline, or the
+ * same finding was already declined in this report.
+ */
+export function resolveDeclinedFindings(
+    reports: readonly DeclinedFindingReport[] | undefined,
+    selectedComments: readonly AIReviewComment[],
+    logger: Pick<Logger, 'warn'>,
+): DeclinedFinding[] {
+    if (!reports?.length) return [];
+    const owners = new Map<string, number>();
+    for (const comment of selectedComments) {
+        for (const finding of comment.actionableFindings) owners.set(finding.id.toUpperCase(), comment.id);
+    }
+    const mustImplement = new Set(selectedComments.flatMap(comment => comment.mustImplementFindingIds ?? []));
+    const accepted: DeclinedFinding[] = [];
+    for (const report of reports) {
+        const commentId = owners.get(report.id);
+        const problem = !isDeclineReason(report.reason) ? 'unknown reason'
+            : commentId === undefined ? 'id is not a selected finding'
+                : mustImplement.has(report.id) ? 'finding was declined before and selected again explicitly; it may not be declined'
+                    : accepted.some(decline => decline.findingId === report.id) ? 'finding was already declined in this run'
+                        : null;
+        if (problem) {
+            logger.warn({ findingId: report.id, reason: report.reason }, `Ignoring ${DECLINE_MARKER} line: ${problem}; the finding counts as addressed`);
+            continue;
+        }
+        accepted.push({ findingId: report.id, commentId: commentId!, reason: report.reason as DeclineReason, explanation: report.explanation });
+    }
+    return accepted;
+}
+
+/** The `> Addressed …` line of a `/fix` completion comment, naming declined findings separately. */
+export function buildReviewFeedbackOutcomeLine(addressed: ReviewFeedbackSelection | undefined, declined: readonly DeclinedFinding[]): string {
+    const line = addressed ? describeReviewFeedbackOutcome(addressed, declined.map(decline => decline.findingId)) : '';
+    return line ? `> ${line}\n\n` : '';
+}
+
+/** The **Declined findings** section; empty without declines. */
+export function buildDeclinedFindingsSection(declined: readonly DeclinedFinding[], redact: (text: string) => string = text => text): string {
+    if (declined.length === 0) return '';
+    const items = declined.map(decline => `- **${decline.findingId}** (\`${decline.reason}\`): ${redact(decline.explanation) || 'No explanation was given.'}`);
+    return `## Declined Findings\n\n${items.join('\n')}\n\n`;
+}

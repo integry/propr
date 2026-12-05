@@ -15,11 +15,7 @@ import {
     parseStreamJsonOutput,
     storePromptInRedis,
     buildClaudePrompt,
-    UsageLimitError,
-    ClaudeOutput,
-    ConversationLogEntry,
-    ClaudeOutputResult,
-    TokenUsage
+    UsageLimitError, ClaudeOutput, ConversationLogEntry, ClaudeOutputResult, TokenUsage
 } from './claudeHelpers.js';
 import { recordLLMMetrics } from '../utils/llmMetrics.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../utils/llmLogger.js';
@@ -27,7 +23,7 @@ import type { ExecutionType, ConversationStep } from '../utils/llmMetrics.types.
 import { executeWithUsageTracking, type UsageTrackingMetrics } from '../agents/impl/utils/index.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import { DEFAULT_AGENT_DOCKER_IMAGES, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../agents/constants.js';
-import type { ReasoningLevel } from '@propr/shared';
+import type { DeclinedFindingReport, ReasoningLevel } from '@propr/shared';
 import { loadSummarizationSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { resolveAgentTerminationReason } from '../agents/termination.js';
@@ -95,6 +91,8 @@ export interface ClaudeCodeResponse {
     commitSubject?: string;
     /** Alias of the agent that ran, for the commit's `ProPR-Agent` trailer. */
     agentAlias?: string;
+    /** `PROPR_DECLINED:` lines taken out of the agent's final message, not yet checked against the selection. */
+    declinedFindings?: DeclinedFindingReport[];
     prompt?: string;
     error?: string;
     terminationReason?: AgentTerminationReason;

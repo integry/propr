@@ -317,6 +317,8 @@ export {
 // One identifier grammar for /fix selections, shared by the worker's comment
 // parser and the MCP tool's array validator so the two cannot drift.
 export * from './reviewFeedbackIds.js';
+export * from './agentMarkerLines.js';
+export * from './declinedFindings.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
