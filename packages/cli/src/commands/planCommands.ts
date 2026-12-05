@@ -24,6 +24,7 @@ import { createConfigManager } from "../config/index.js";
 import { resolveProject, ProjectResolutionError, printOutput, parsePositiveInteger } from "../utils/index.js";
 import { listPlansWindow, PLAN_LIST_MAX_LIMIT, uploadPlanAttachment } from "../api/plans.js";
 import { classifyApiError, presentApiError } from "../utils/apiErrorPresentation.js";
+import { formatPlanSpendLines } from "./planSpendDisplay.js";
 
 /**
  * Formats a plan status for display with color hints.
@@ -126,6 +127,14 @@ function displayPlanDetails(plan: Plan): void {
     for (const attachment of plan.attachments) {
       console.log(`- ${attachment.filename} (${attachment.contentType}, ${attachment.size} bytes)`);
     }
+  }
+
+  const spendLines = formatPlanSpendLines(plan.spend);
+  if (spendLines.length > 0) {
+    console.log("");
+    console.log("Spend:");
+    console.log("-".repeat(40));
+    for (const line of spendLines) console.log(line);
   }
 
   // Display chat history count if any
@@ -388,7 +397,8 @@ Examples:
   // plan get
   plan
     .command("get <draft-id>")
-    .description("Get detailed information about a specific plan")
+    .alias("show")
+    .description("Get detailed information about a specific plan, including what it has cost so far")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
 Argument:

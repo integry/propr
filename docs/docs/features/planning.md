@@ -119,6 +119,29 @@ Every issue's pull request is reviewed against the epic branch before it merges,
 
 An epic pull request can be reviewed before every plan issue is done. Such a **partial epic review** judges only the progress so far: the reviewer is told which issues are merged and which are not yet implemented (pending or in progress), judges only the merged ones, and starts its Overall Evaluation with `Partial epic review: N of M issues merged`. Work a not-yet-implemented issue will add (a missing consumer, a stub it will fill, an interface nothing uses yet) is never a finding. A repeat review of the epic PR lists the issues merged since the previous review and concentrates on them and the seams they touch. A partial review's score is stored, but it never counts as reaching the goal: an `/ultrafix` loop whose partial review meets the goal stops with the outcome `epic_incomplete` instead of succeeding, and an epic PR whose plan still has issues that are neither merged nor skipped is not eligible for auto-merge (reason `epic_incomplete`), even with the `auto-merge` label. Run the final review once every plan issue is merged or skipped.
 
+### What A Plan Has Cost
+
+ProPR adds up what a plan has cost so far, in USD, and shows it in one place:
+
+- **Planner Studio**: the Execution view shows one line with the total (hover it for the breakdown), and each issue row shows what that issue has cost.
+- **REST API and MCP**: the plan read (`GET /api/planner/drafts/{id}`) and MCP `get_plan` return a `spend` object.
+- **CLI**: `propr plan get <draft-id>` (also `propr plan show`) prints a Spend section.
+
+All three show the same numbers. The total has three parts:
+
+- **Planning**: plan generation and refinement.
+- **Implementation**: every implementation attempt of every plan issue, including retries and provider replacements, not only the latest task of each issue.
+- **Pull requests**: follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the plan issues' pull requests, and the reviews and fixes of the epic pull request itself.
+
+`spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request), and `spend.epicPullRequest` the work on the epic pull request, so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least". Planner Studio reads the total again every minute while it is a lower bound or could not be read (keeping the last known total meanwhile), and every five minutes once it has settled, so new reviews or fixes on an existing pull request show up too.
+
+How work is linked to a plan:
+
+- Implementation tasks are matched by repository and issue number, and must have started after the plan published the issue, so an older task on a reused issue number is not counted. Replacement attempts are followed through their lineage.
+- Pull request work is matched by repository and pull request number. Tasks of another plan, or of an issue with the same number in another repository, are never counted.
+- The epic pull request is the one ProPR created or found for the plan's epic branch; its number is recorded on the plan. For older plans it is found from a follow-up or merge-conflict run on the epic branch, and work on an epic pull request that cannot be identified this way is not counted.
+- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
+
 For larger work, combine this with [Work Splitting](./work-splitting.md) so the final pull requests stay reviewable. For a step-by-step walkthrough, see the [Planner Studio tutorial](../tutorials/planner-studio.md).
 
 ## Planning Only

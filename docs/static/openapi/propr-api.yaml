@@ -6629,8 +6629,8 @@ paths:
   /api/planner/drafts/{id}:
     get:
       operationId: getPlannerDraft
-      summary: Read a plan draft
-      description: The draft with its parsed plan and settings. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report.
+      summary: Read a plan
+      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report."
       tags:
         - Planner
       security:
@@ -6645,15 +6645,27 @@ paths:
             type: string
       responses:
         "200":
-          description: The draft.
+          description: The plan.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PlannerDraft"
+        "400":
+          description: The id is not a valid UUID.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The plan belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "404":
-          description: No such draft.
+          description: The plan does not exist.
           content:
             application/json:
               schema:
@@ -13990,6 +14002,44 @@ components:
       required:
         - unreadCount
       additionalProperties: false
+    PlanIssueSpend:
+      type: object
+      properties:
+        issueNumber:
+          type: integer
+          exclusiveMinimum: 0
+        repository:
+          type: string
+        prNumber:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+        totalUsd:
+          type: number
+          minimum: 0
+          description: Implementation attempts plus the work on the issue's pull request.
+        implementationUsd:
+          type: number
+          minimum: 0
+          description: Every implementation attempt, retries and provider replacements included.
+        pullRequestUsd:
+          type: number
+          minimum: 0
+          description: Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+        taskCount:
+          type: integer
+          minimum: 0
+      required:
+        - issueNumber
+        - repository
+        - prNumber
+        - totalUsd
+        - implementationUsd
+        - pullRequestUsd
+        - taskCount
+      additionalProperties: false
+      description: What one plan issue has cost so far.
     PlanPreflightFinding:
       type: object
       properties:
@@ -14114,6 +14164,81 @@ components:
         - assumes
       additionalProperties: false
       description: What an epic or auto-merge start of the plan's pending issues would report.
+    PlanSpend:
+      type: object
+      properties:
+        draftId:
+          type: string
+        totalUsd:
+          type: number
+          minimum: 0
+          description: Planning plus implementation plus pull request work.
+        breakdown:
+          type: object
+          properties:
+            planningUsd:
+              type: number
+              minimum: 0
+              description: Plan generation and refinement.
+            implementationUsd:
+              type: number
+              minimum: 0
+            pullRequestsUsd:
+              type: number
+              minimum: 0
+              description: Work on the plan issues' pull requests and on the epic pull request.
+          required:
+            - planningUsd
+            - implementationUsd
+            - pullRequestsUsd
+          additionalProperties: false
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanIssueSpend"
+          description: Per plan issue, in publication order.
+        epicPullRequest:
+          type: object
+          properties:
+            prNumber:
+              anyOf:
+                - type: integer
+                  exclusiveMinimum: 0
+                - type: "null"
+              description: Null when the plan has no epic pull request known to ProPR.
+            totalUsd:
+              type: number
+              minimum: 0
+            taskCount:
+              type: integer
+              minimum: 0
+          required:
+            - prNumber
+            - totalUsd
+            - taskCount
+          additionalProperties: false
+          description: Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`.
+        lowerBound:
+          type: boolean
+          description: "True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound."
+        pendingTaskCount:
+          type: integer
+          minimum: 0
+        taskCount:
+          type: integer
+          minimum: 0
+          description: Every linked task, all attempts included.
+      required:
+        - draftId
+        - totalUsd
+        - breakdown
+        - issues
+        - epicPullRequest
+        - lowerBound
+        - pendingTaskCount
+        - taskCount
+      additionalProperties: false
+      description: What a plan has cost so far, in USD.
     PlanStartRefusal:
       anyOf:
         - $ref: "#/components/schemas/PlanPreflightRefusal"
@@ -14124,10 +14249,19 @@ components:
       properties:
         draft_id:
           type: string
-        status:
+        repository:
+          type: string
+        name:
           type:
             - string
             - "null"
+        status:
+          type: string
+        spend:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpend"
+            - type: "null"
+          description: What the plan has cost so far; null when it could not be read.
         preflight:
           anyOf:
             - $ref: "#/components/schemas/PlanPreflightReport"
@@ -14135,10 +14269,13 @@ components:
           description: For a published plan that has not finished and still has pending issues; null otherwise.
       required:
         - draft_id
+        - repository
+        - name
         - status
+        - spend
         - preflight
       additionalProperties: {}
-      description: A plan draft with its parsed plan, settings and, once published, its start preflight.
+      description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
     PullRequestReadiness:
       type: object
       properties:

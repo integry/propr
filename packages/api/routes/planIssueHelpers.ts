@@ -299,7 +299,8 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
   };
 }
 
-export async function handleEpicPRCreation(params: EpicPRParams): Promise<string> {
+/** Creates (or finds) the epic PR; its number is null while the epic branch has no commits yet. */
+export async function handleEpicPRCreation(params: EpicPRParams): Promise<{ labelName: string; prNumber: number | null }> {
   const { owner, repo, planName, issueNumber, baseBranch, issueCount, correlationId, labelLogger } = params;
 
   labelLogger.info({ owner, repo, planName, issueNumber, baseBranch }, 'Creating Epic PR for implementation');
@@ -329,7 +330,7 @@ export async function handleEpicPRCreation(params: EpicPRParams): Promise<string
   );
 
   labelLogger.info({ epicLabelName: epicResult.labelName, prNumber: epicResult.prNumber }, 'Epic PR created successfully');
-  return epicResult.labelName!;
+  return { labelName: epicResult.labelName!, prNumber: epicResult.prNumber ?? null };
 }
 
 export interface GetOrCreateEpicLabelParams {
@@ -377,7 +378,7 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   const configuredBaseBranch = typeof contextConfig?.baseBranch === 'string' && contextConfig.baseBranch
     ? contextConfig.baseBranch
     : undefined;
-  const epicLabelName = await handleEpicPRCreation({
+  const { labelName: epicLabelName, prNumber: epicPrNumber } = await handleEpicPRCreation({
     owner,
     repo,
     planName,
@@ -391,7 +392,8 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   // Store the epic label in context_config for reuse
   if (epicLabelName && db) {
     try {
-      const updatedConfig = { ...contextConfig, epicLabel: epicLabelName };
+      // The epic PR number lets the plan spend attribute work on the epic PR without a GitHub call.
+      const updatedConfig = { ...contextConfig, epicLabel: epicLabelName, ...(epicPrNumber ? { epicPrNumber } : {}) };
       await db('task_drafts')
         .where({ draft_id: draftId })
         .update({

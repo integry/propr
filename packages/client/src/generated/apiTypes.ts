@@ -1194,6 +1194,20 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
+/** What one plan issue has cost so far. */
+export interface PlanIssueSpend {
+  issueNumber: number;
+  repository: string;
+  prNumber: number | null;
+  /** Implementation attempts plus the work on the issue's pull request. */
+  totalUsd: number;
+  /** Every implementation attempt, retries and provider replacements included. */
+  implementationUsd: number;
+  /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
+  pullRequestUsd: number;
+  taskCount: number;
+}
+
 /** One finding of the plan start preflight. */
 export interface PlanPreflightFinding {
   code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
@@ -1236,13 +1250,45 @@ export interface PlanPreflightReport {
   };
 }
 
+/** What a plan has cost so far, in USD. */
+export interface PlanSpend {
+  draftId: string;
+  /** Planning plus implementation plus pull request work. */
+  totalUsd: number;
+  breakdown: {
+    /** Plan generation and refinement. */
+    planningUsd: number;
+    implementationUsd: number;
+    /** Work on the plan issues' pull requests and on the epic pull request. */
+    pullRequestsUsd: number;
+  };
+  /** Per plan issue, in publication order. */
+  issues: PlanIssueSpend[];
+  /** Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`. */
+  epicPullRequest: {
+    /** Null when the plan has no epic pull request known to ProPR. */
+    prNumber: number | null;
+    totalUsd: number;
+    taskCount: number;
+  };
+  /** True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound. */
+  lowerBound: boolean;
+  pendingTaskCount: number;
+  /** Every linked task, all attempts included. */
+  taskCount: number;
+}
+
 /** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
 export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
 
-/** A plan draft with its parsed plan, settings and, once published, its start preflight. */
+/** A plan draft with its parsed plan, configuration, spend and, once published, its start preflight. */
 export interface PlannerDraft {
   draft_id: string;
-  status: string | null;
+  repository: string;
+  name: string | null;
+  status: string;
+  /** What the plan has cost so far; null when it could not be read. */
+  spend: PlanSpend | null;
   /** For a published plan that has not finished and still has pending issues; null otherwise. */
   preflight: PlanPreflightReport | null;
   [key: string]: unknown;

@@ -13,6 +13,8 @@ import { IssueCreationProgressIndicator } from './IssueCreationProgressIndicator
 import { ExecutionOptionsToolbar, TasksBeingCreated } from './PlanIssuesManagerToolbar';
 import PlanIntentConfirmationDialog from './PlanIntentConfirmationDialog';
 import ExecuteAllBar from './ExecuteAllBar';
+import { PlanSpendLine } from './PlanSpendLine';
+import { issueSpendUsd, usePlanSpend } from './planSpend';
 import { useExecuteAll } from './useExecuteAll';
 import {
   describePlanPrBehavior,
@@ -121,16 +123,8 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
   onViewPlanClick,
   onIssuesChange, onCountsChange,
   refreshKey,
-  useEpic,
-  autoMerge,
-  runUltrafix,
-  ultrafixGoal,
-  ultrafixMaxCycles,
-  onUseEpicChange,
-  onAutoMergeChange,
-  onRunUltrafixChange,
-  onUltrafixGoalChange,
-  onUltrafixMaxCyclesChange,
+  useEpic, autoMerge, runUltrafix, ultrafixGoal, ultrafixMaxCycles,
+  onUseEpicChange, onAutoMergeChange, onRunUltrafixChange, onUltrafixGoalChange, onUltrafixMaxCyclesChange,
   draftStatus,
   onCreationComplete,
   onCreationProgressChange,
@@ -163,6 +157,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
   } = usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoMerge, draftStatus, onCreationComplete });
 
   useEffect(() => { onCreationProgressChange?.(issueCreationProgress); }, [issueCreationProgress, onCreationProgressChange]);
+  const spend = usePlanSpend(draftId, issues, refreshKey);
 
   const handleImplementWithWarning = useCallback((issueNumber: number, models?: AgentModelPair[]) => {
     if (isReadOnly) return;
@@ -339,6 +334,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
           disableImplementation={isSavingExecutionSettings || isReadOnly}
         />
       )}
+      <PlanSpendLine spend={spend} />
       {activeIssues.length > 0 && (
         <div className={ISSUE_LIST_CLASS_NAME} data-testid="plan-execution-matrix">
           {activeIssues.map(issue => (
@@ -364,6 +360,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
               onMultiModelChange={(models) => handleIssueMultiModelChange(issue.issue_number, models)}
               task={issueTaskMap[issue.issue_number]}
               draftId={draftId}
+              spendUsd={issueSpendUsd(spend, issue.issue_number)}
               {...queueRowProps(issue, isReadOnly)}
             />
           ))}
@@ -416,6 +413,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
                     disableImplementation={isSavingExecutionSettings || isReadOnly}
                     task={issueTaskMap[issue.issue_number]}
                     draftId={draftId}
+                    spendUsd={issueSpendUsd(spend, issue.issue_number)}
                     {...queueRowProps(issue, isReadOnly)}
                   />
                 ))}

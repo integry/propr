@@ -49,6 +49,32 @@ export interface PlannerDraft {
   created_by?: AttributedUser | null;
   generation_trace?: GenerationTrace;
   context_config?: DraftContextConfig | string;
+  /** What the plan has cost so far; null when the server could not read it. */
+  spend?: PlanSpend | null;
+}
+
+/** What one plan issue has cost so far, in USD. */
+export interface PlanIssueSpend {
+  issueNumber: number;
+  repository: string;
+  prNumber: number | null;
+  totalUsd: number;
+  implementationUsd: number;
+  pullRequestUsd: number;
+  taskCount: number;
+}
+
+/** What a plan has cost so far, in USD: planning, implementation attempts and pull request work. */
+export interface PlanSpend {
+  draftId: string;
+  totalUsd: number;
+  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+  issues: PlanIssueSpend[];
+  epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+  /** A linked task is still running or has no recorded cost: the total is a lower bound. */
+  lowerBound: boolean;
+  pendingTaskCount: number;
+  taskCount: number;
 }
 
 export interface ContextStats {

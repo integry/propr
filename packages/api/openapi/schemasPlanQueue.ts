@@ -112,12 +112,6 @@ export const PlanPreflightRefusal = component('PlanPreflightRefusal', z.object({
 export const PlanStartRefusal = component('PlanStartRefusal', z.union([PlanPreflightRefusal, LegacyError]),
   'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.');
 
-export const PlannerDraft = component('PlannerDraft', z.object({
-  draft_id: z.string(),
-  status: z.string().nullable(),
-  preflight: PlanPreflightReport.nullable().describe('For a published plan that has not finished and still has pending issues; null otherwise.'),
-}).loose(), 'A plan draft with its parsed plan, settings and, once published, its start preflight.');
-
 const ACKNOWLEDGE = z.boolean().optional().describe('Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan\'s history.');
 
 export const ImplementPlanIssueRequest = component('ImplementPlanIssueRequest', z.object({
