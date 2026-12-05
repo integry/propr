@@ -969,7 +969,10 @@
         "goalReached": "boolean | null",
         "source": "\"review\" | \"ultrafix\"",
         "cycle": "number | null",
-        "reviewerModel": "string | null"
+        "reviewerModel": "string | null",
+        "epicPartial?": "boolean",
+        "epicMergedCount?": "number | null",
+        "epicTotalCount?": "number | null"
       },
       "pull_request.ultrafix_started": {
         "goal": "number",
@@ -977,7 +980,7 @@
         "workEpoch": "number"
       },
       "pull_request.ultrafix_ended": {
-        "outcome": "\"cycles_exhausted\" | \"failed\" | \"goal_reached\" | \"stopped\" | \"style_findings_only\"",
+        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"goal_reached\" | \"stopped\" | \"style_findings_only\"",
         "finalScore": "number | null",
         "reason": "string | null",
         "workEpoch": "number"

@@ -187,7 +187,7 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | --- | --- |
 | `pull_request.opened` | `baseRef: string \| null`, `draft: boolean` |
 | `pull_request.head_changed` | `previousHeadSha: string \| null` |
-| `pull_request.review_scored` | `score: number`, `goal: number \| null`, `goalReached: boolean \| null`, `source: string`, `cycle: number \| null`, `reviewerModel: string \| null` |
+| `pull_request.review_scored` | `score: number`, `goal: number \| null`, `goalReached: boolean \| null`, `source: string`, `cycle: number \| null`, `reviewerModel: string \| null`, `epicPartial?: boolean`, `epicMergedCount?: number \| null`, `epicTotalCount?: number \| null` |
 | `pull_request.ultrafix_started` | `goal: number`, `maxCycles: number`, `workEpoch: number` |
 | `pull_request.ultrafix_ended` | `outcome: string`, `finalScore: number \| null`, `reason: string \| null`, `workEpoch: number` |
 | `pull_request.auto_merge_decision` | `reason: string`, `arm: boolean`, `opportunity: string`, `prNumber: number`, `action?: string`, `matchedPaths?: string[]`, `method?: string`, `detail?: string`, `headSha?: string`, `baseRef?: string`, `policyPath?: string`, `baseSha?: string` |

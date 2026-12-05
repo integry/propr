@@ -56,7 +56,10 @@ export const PLUGIN_SUPPORTED_MANIFEST_VERSIONS: readonly number[] = [PLUGIN_MAN
 export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   'pull_request.opened': { baseRef: 'string | null', draft: 'boolean' },
   'pull_request.head_changed': { previousHeadSha: 'string | null' },
-  'pull_request.review_scored': { score: 'number', goal: 'number | null', goalReached: 'boolean | null', source: 'string', cycle: 'number | null', reviewerModel: 'string | null' },
+  'pull_request.review_scored': {
+    score: 'number', goal: 'number | null', goalReached: 'boolean | null', source: 'string', cycle: 'number | null', reviewerModel: 'string | null',
+    'epicPartial?': 'boolean', 'epicMergedCount?': 'number | null', 'epicTotalCount?': 'number | null',
+  },
   'pull_request.ultrafix_started': { goal: 'number', maxCycles: 'number', workEpoch: 'number' },
   'pull_request.ultrafix_ended': { outcome: 'string', finalScore: 'number | null', reason: 'string | null', workEpoch: 'number' },
   'pull_request.auto_merge_decision': {
