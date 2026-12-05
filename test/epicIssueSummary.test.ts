@@ -61,13 +61,13 @@ describe('summarizeEpicIssueBody', () => {
     });
 
     test('keeps the opening paragraph and the whole criteria section when they fit, in their original order', () => {
-        const summary = summarizeEpicIssueBody(issueBody(20), EPIC_ISSUE_SUMMARY_MIN_CHARS);
+        const summary = summarizeEpicIssueBody(issueBody(20).replace('Constants are enough.', 'Constants are enough. '.repeat(40)), EPIC_ISSUE_SUMMARY_MIN_CHARS);
         assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
         const kept = keptText(summary);
         assert.ok(kept.startsWith(`## Problem\n\n${OPENING}\n\n`), kept);
         assert.ok(kept.includes(CRITERIA), 'the criteria section is kept as written');
         assert.ok(kept.indexOf(OPENING) < kept.indexOf(CRITERIA));
-        assert.ok(!kept.includes('## Notes'), 'the section ends at the next heading of its level');
+        assert.ok(!kept.includes('Constants are enough.'), 'the section ends at the next heading of its level');
     });
 
     test('cuts between whole blocks', () => {
@@ -80,25 +80,37 @@ describe('summarizeEpicIssueBody', () => {
         for (const block of kept.split('\n\n')) assert.ok(blocks.includes(block), `a whole block: ${block}`);
     });
 
-    test('keeps a fenced code block whole or leaves it out', () => {
+    test('leaves out a block that does not fit and goes on with the next that does', () => {
         const code = ['```ts', ...Array.from({ length: 20 }, (_, index) => `const value${index} = ${index};`), '```'].join('\n');
-        const body = [OPENING, code, `After the code. ${'More text. '.repeat(30)}`, '- one\n- two'].join('\n\n');
+        const body = [OPENING, code, 'After the code.', `${'More text. '.repeat(30)}`].join('\n\n');
         const whole = keptText(summarizeEpicIssueBody(body, OPENING.length + code.length + MARKER.length + 10));
         assert.equal(whole, `${OPENING}\n\n${code}`);
         const dropped = keptText(summarizeEpicIssueBody(body, OPENING.length + code.length));
-        assert.equal(dropped, OPENING);
+        assert.equal(dropped, `${OPENING}\n\nAfter the code.`);
     });
 
-    test('cuts a single block larger than the allowance at a line break and closes its fence', () => {
-        const code = ['```', ...Array.from({ length: 200 }, (_, index) => `line ${index}`), '```'].join('\n');
-        const summary = summarizeEpicIssueBody(code, 600);
-        assert.ok(summary.length <= 600, `${summary.length}`);
-        const kept = keptText(summary);
-        assert.match(kept, /^```\nline 0\n[^]*\nline \d+\n```$/);
+    test('gives priority to the block a nested criteria heading is in', () => {
+        const list = `- Scope\n\n  ${CRITERIA.replace(/\n/g, '\n  ')}`;
+        const notes = Array.from({ length: 30 }, (_, index) => `Note ${index}: a short remark.`);
+        const body = [OPENING, `Details. ${'The provider-selection rules. '.repeat(30)}`, ...notes, list].join('\n\n');
+        const kept = keptText(summarizeEpicIssueBody(body, EPIC_ISSUE_SUMMARY_MIN_CHARS));
+        assert.ok(kept.startsWith(`${OPENING}\n\nNote 0:`), kept);
+        assert.ok(kept.endsWith(`\n\n${list}`), 'the whole list holding the criteria is kept');
+    });
+
+    test('cuts only a paragraph larger than the allowance, at a line break', () => {
+        const lines = Array.from({ length: 200 }, (_, index) => `line ${index}`).join('\n');
+        const kept = keptText(summarizeEpicIssueBody(lines, 600));
+        assert.match(kept, /^line 0\n[^]*\nline \d+$/);
+        assert.ok(lines.startsWith(kept) && kept.length <= 600 - MARKER.length - 2);
 
         const line = 'word '.repeat(400).trim();
         const cut = keptText(summarizeEpicIssueBody(line, 600));
         assert.ok(line.startsWith(cut) && cut.length > 0 && cut.length <= 600 - MARKER.length - 2);
+
+        const code = ['```', ...Array.from({ length: 200 }, (_, index) => `line ${index}`), '```'].join('\n');
+        assert.equal(summarizeEpicIssueBody(code, 600), MARKER);
+        assert.equal(summarizeEpicIssueBody(`- ${'item '.repeat(200)}`, 600), MARKER);
     });
 
     test('is the marker alone when only it fits, and empty when not even the marker fits', () => {

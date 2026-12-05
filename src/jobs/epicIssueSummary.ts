@@ -7,12 +7,13 @@
  * allowance is carried exactly as written. A longer one is read as Markdown
  * and keeps whole top-level blocks, sliced from the body as written, in this
  * order of priority: the opening paragraph, the acceptance criteria section,
- * then the rest from the top. The kept blocks appear in their original order,
- * followed by a marker saying the summary is shortened. A summary may be
+ * then the rest from the top. A block that does not fit is left out whole. The
+ * kept blocks appear in their original order, followed by a marker saying the
+ * summary is shortened. A summary may be
  * shorter than its allowance: the floor bounds the allowance, not the text.
  */
 
-import { markdownBlocks, unclosedFenceAtEnd, type MarkdownBlock } from '@propr/shared';
+import { markdownBlocks, type MarkdownBlock } from '@propr/shared';
 
 /** Total characters of issue summaries in one epic objective. */
 export const EPIC_ISSUE_SUMMARIES_TOTAL_CHARS = 30_000;
@@ -58,13 +59,18 @@ export function allocateEpicIssueSummaryAllowances(
     return allowances;
 }
 
-/** The blocks to keep, by index, in order of priority: the opening paragraph, the acceptance criteria section, then every block from the top. */
+/**
+ * The blocks to keep, by index, in order of priority: the opening paragraph,
+ * the acceptance criteria section (the heading and the blocks up to the next
+ * heading of its level, or the whole block the heading is nested in), then
+ * every block from the top.
+ */
 function priorityGroups(blocks: readonly MarkdownBlock[]): number[][] {
     const opening = blocks.findIndex(block => block.type === 'paragraph');
     const heading = blocks.findIndex(block => block.acceptanceHeading);
     const criteria: number[] = [];
-    if (heading >= 0) {
-        criteria.push(heading);
+    if (heading >= 0) criteria.push(heading);
+    if (heading >= 0 && blocks[heading].type === 'heading') {
         for (let index = heading + 1; index < blocks.length; index++) {
             if (blocks[index].type === 'heading' && blocks[index].depth <= blocks[heading].depth) break;
             criteria.push(index);
@@ -89,24 +95,15 @@ function joinBlocks(text: string, blocks: readonly MarkdownBlock[], kept: Readon
 }
 
 /**
- * `block` cut to at most `room` characters: at the last line break that fits,
- * or at `room` when none does, with the fenced code block the cut ends inside
- * closed. Empty when nothing fits.
+ * A paragraph cut to at most `room` characters: at the last line break that
+ * fits, or at `room` when none does. Empty when nothing fits.
  */
-function cutBlock(block: string, room: number): string {
-    let limit = room;
-    while (limit > 0) {
-        const newline = block.lastIndexOf('\n', limit);
-        let end = newline > 0 ? newline : limit;
-        // Not between the two halves of a surrogate pair.
-        if (end === limit && /[\uD800-\uDBFF]/.test(block[end - 1] ?? '')) end--;
-        const cut = block.slice(0, end).trimEnd();
-        const fence = unclosedFenceAtEnd(cut);
-        const kept = fence ? `${cut}\n${fence}` : cut;
-        if (cut && kept.length <= room) return kept;
-        limit = Math.min(end, limit) - 1;
-    }
-    return '';
+function cutParagraph(paragraph: string, room: number): string {
+    const newline = paragraph.lastIndexOf('\n', room);
+    let end = newline > 0 ? newline : room;
+    // Not between the two halves of a surrogate pair.
+    if (end === room && /[\uD800-\uDBFF]/.test(paragraph[end - 1] ?? '')) end--;
+    return paragraph.slice(0, end).trimEnd();
 }
 
 /**
@@ -114,11 +111,11 @@ function cutBlock(block: string, room: number): string {
  * exactly as written when it fits; otherwise whole top-level blocks of its
  * normalised text, kept in priority order (see `priorityGroups`) while they
  * fit, emitted in their original order and followed by the truncation
- * marker. In each group the blocks are taken in order up to the first that
- * does not fit, so a cut lands between blocks; an acceptance heading is not
- * kept without a block of its section. When no block fits, the first block
- * in priority order is cut (see `cutBlock`). Empty when not even the marker
- * fits.
+ * marker. A block that does not fit is left out whole and selection goes on
+ * with the next; an acceptance heading is not kept without a block of its
+ * section. Only when no block fits is the opening paragraph, being larger
+ * than the whole allowance, cut (see `cutParagraph`); without one the summary
+ * is the marker alone. Empty when not even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -138,16 +135,15 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
         for (const index of group) {
             if (kept.has(index)) continue;
             kept.add(index);
-            if (joinBlocks(text, blocks, kept).length > room) {
-                kept.delete(index);
-                break;
-            }
+            if (joinBlocks(text, blocks, kept).length > room) kept.delete(index);
         }
         // A criteria heading alone says nothing.
-        if (group === groups[1] && kept.size === before.size + 1 && !before.has(group[0])) kept.delete(group[0]);
+        const heading = group === groups[1] ? group[0] : undefined;
+        if (heading !== undefined && blocks[heading].type === 'heading' && !before.has(heading) && kept.has(heading)
+            && group.slice(1).every(index => before.has(index) || !kept.has(index))) kept.delete(heading);
     }
-    const first = groups.flat()[0];
-    const summary = kept.size > 0 ? joinBlocks(text, blocks, kept) : first === undefined ? '' : cutBlock(text.slice(blocks[first].start, blocks[first].end), room);
+    const opening = groups[0][0];
+    const summary = kept.size > 0 ? joinBlocks(text, blocks, kept) : opening === undefined ? '' : cutParagraph(text.slice(blocks[opening].start, blocks[opening].end), room);
     return summary ? `${summary}${SEPARATOR}${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}` : EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER;
 }
 

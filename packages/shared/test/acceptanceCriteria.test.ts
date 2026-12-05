@@ -4,7 +4,7 @@ import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
   MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA,
   evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, formatAcceptanceCriteriaList,
-  markdownBlocks, unclosedFenceAtEnd,
+  markdownBlocks,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -234,13 +234,6 @@ test('bounds the count and the length of each criterion', () => {
   const [long] = extractAcceptanceCriteria(`## Acceptance criteria\n- ${'x'.repeat(MAX_ACCEPTANCE_CRITERION_LENGTH * 3)}`);
   assert.equal(long.text.length, MAX_ACCEPTANCE_CRITERION_LENGTH);
   assert.ok(long.text.endsWith('…'));
-});
-
-test('the count and length bounds can be lifted', () => {
-  const many = ['## Acceptance criteria', ...Array.from({ length: MAX_ACCEPTANCE_CRITERIA + 5 }, (_, index) => `- item ${index + 1}`)].join('\n');
-  assert.equal(extractAcceptanceCriteria(many, { maxCriteria: Infinity }).length, MAX_ACCEPTANCE_CRITERIA + 5);
-  const text = 'x'.repeat(MAX_ACCEPTANCE_CRITERION_LENGTH * 3);
-  assert.deepEqual(extractAcceptanceCriteria(`## Acceptance criteria\n- ${text}`, { maxLength: Infinity }), [{ id: 'AC1', text }]);
 });
 
 test('parses adversarial bodies in linear time', () => {
@@ -473,12 +466,14 @@ test('markdownBlocks slices the top-level blocks out of the text as written', ()
   assert.deepEqual(blocks.map(block => [block.depth, block.acceptanceHeading]), [[0, false], [2, true], [0, false], [0, false], [0, false]]);
 });
 
-test('unclosedFenceAtEnd gives the line closing a fence left open, inside its containers', () => {
-  assert.equal(unclosedFenceAtEnd('```ts\nconst a = 1;'), '```');
-  assert.equal(unclosedFenceAtEnd('```ts\nconst a = 1;\n```'), null);
-  assert.equal(unclosedFenceAtEnd('- item\n\n  ~~~~\n  x\n  ~~~'), '  ~~~~');
-  assert.equal(unclosedFenceAtEnd('> ```\n> x'), '> ```');
-  assert.equal(unclosedFenceAtEnd('Text with ``` inline.'), null);
+test('markdownBlocks marks the block an acceptance heading is nested in', () => {
+  const body = 'Goal.\n\n- Plan\n  ## Acceptance criteria\n  - one';
+  assert.deepEqual(markdownBlocks(body).map(block => [block.type, block.acceptanceHeading]), [['paragraph', false], ['list', true]]);
+});
+
+test('markdownBlocks leaves out the last block the parse bounds may have cut', () => {
+  const body = `Goal.\n\n${Array.from({ length: 2_100 }, (_, index) => `line ${index}`).join('\n')}`;
+  assert.deepEqual(markdownBlocks(body).map(block => body.slice(block.start, block.end)), ['Goal.']);
 });
 
 const criteriaBody = (...items: string[]) => `## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;

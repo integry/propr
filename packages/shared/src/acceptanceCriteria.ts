@@ -66,8 +66,8 @@ export const ACCEPTANCE_CRITERION_STATUS_LABEL: Record<AcceptanceCriterionStatus
 /** Nodes that are never a source of criteria or statements. */
 const HIDDEN = new Set<string>(['code', 'html', 'blockquote']);
 
-/** A parsed document with its source, which node positions index into. */
-interface Document { source: string; tree: Root }
+/** A parsed document with its source, which node positions index into; `cut` when the parse bounds left text out. */
+interface Document { source: string; tree: Root; cut: boolean }
 
 /**
  * `line` with the containers it opens beyond MAX_LINE_CONTAINERS dropped, so its
@@ -92,25 +92,29 @@ function capContainers(line: string): string {
     return `${line.slice(0, indent)}${markers.slice(0, MAX_LINE_CONTAINERS - 1).join('')}${last}${line.slice(end)}`;
 }
 
-/** `markdown` up to the first line past the parse bounds, with each line nested too deep capped. */
-function parsedSource(markdown: string): string {
+/** `markdown` up to the first line past the parse bounds, with each line nested too deep capped, and whether the bounds left text out. */
+function parsedSource(markdown: string): { source: string; cut: boolean } {
     const source = markdown.slice(0, MAX_PARSED_LENGTH);
+    let cut = source.length < markdown.length;
     let parsed = '';
     let start = 0;
     for (let line = 0; start < source.length; line++) {
         const newline = source.indexOf('\n', start);
         const end = newline < 0 ? source.length : newline;
-        if (line >= MAX_PARSED_LINES) break;
+        if (line >= MAX_PARSED_LINES) {
+            cut = true;
+            break;
+        }
         parsed += capContainers(source.slice(start, end));
         parsed += newline < 0 ? '' : '\n';
         start = end + 1;
     }
-    return parsed;
+    return { source: parsed, cut };
 }
 
 function parse(markdown: string): Document {
-    const source = parsedSource(markdown);
-    return { source, tree: fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }) };
+    const { source, cut } = parsedSource(markdown);
+    return { source, cut, tree: fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }) };
 }
 
 function bound(text: string, max: number): string {
@@ -207,15 +211,11 @@ function joinParts(parts: readonly string[]): string {
  * criteria" (case-insensitive, any ATX or setext level), up to the next heading
  * of the same or a higher level. Each item is one criterion, worded as in the
  * source; nested items and headings inside the item are folded into it. Code,
- * HTML (including comments) and block quotes are dropped. By default at most
+ * HTML (including comments) and block quotes are dropped. At most
  * MAX_ACCEPTANCE_CRITERIA criteria of at most MAX_ACCEPTANCE_CRITERION_LENGTH
- * characters each; `limits` overrides either bound (`Infinity` for none).
+ * characters each.
  */
-export function extractAcceptanceCriteria(
-    body: string | null | undefined,
-    limits: { maxCriteria?: number; maxLength?: number } = {},
-): AcceptanceCriterion[] {
-    const { maxCriteria = MAX_ACCEPTANCE_CRITERIA, maxLength = MAX_ACCEPTANCE_CRITERION_LENGTH } = limits;
+export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
     if (!body) return [];
     const document = parse(body);
     const heading = findAcceptanceHeading(document.tree);
@@ -226,8 +226,8 @@ export function extractAcceptanceCriteria(
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
         .filter(text => !EMPTY_TASK.test(text))
         .filter(Boolean)
-        .slice(0, maxCriteria)
-        .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, maxLength) }));
+        .slice(0, MAX_ACCEPTANCE_CRITERIA)
+        .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
 }
 
 export interface LinkedIssueAcceptanceCriteria {
@@ -349,7 +349,11 @@ export interface MarkdownBlock {
     end: number;
     /** The level of a heading; 0 for other blocks. */
     depth: number;
-    /** Whether the block is an "Acceptance criteria" heading, as `extractAcceptanceCriteria` finds one. */
+    /**
+     * Whether the block holds the "Acceptance criteria" heading
+     * `extractAcceptanceCriteria` reads: the heading itself at top level, or
+     * the block (such as a list) it is nested in.
+     */
     acceptanceHeading: boolean;
 }
 
@@ -365,7 +369,8 @@ function sourceOffset(markdown: string, parsedLines: readonly string[], starts: 
 /**
  * The top-level blocks of `markdown` as the GFM parser reads them, in order,
  * with offsets into `markdown` itself, so slicing it gives the author's text
- * unchanged. Text past the parse bounds is in no block.
+ * unchanged. When the parse bounds leave text out, the last block parsed may
+ * be incomplete, so it is left out too, with the text past the bounds.
  */
 export function markdownBlocks(markdown: string): MarkdownBlock[] {
     const document = parse(markdown);
@@ -376,43 +381,19 @@ export function markdownBlocks(markdown: string): MarkdownBlock[] {
         const newline = markdown.indexOf('\n', offset);
         offset = newline < 0 ? markdown.length : newline + 1;
     }
-    return document.tree.children.flatMap(node => {
+    const found = findAcceptanceHeading(document.tree);
+    const criteriaOffset = found ? (found.parent.children[found.index] as Heading).position?.start.offset : undefined;
+    const nodes = document.cut ? document.tree.children.slice(0, -1) : document.tree.children;
+    return nodes.flatMap(node => {
         if (!node.position) return [];
+        const { start, end } = node.position;
         return [{
             type: node.type,
-            start: sourceOffset(markdown, parsedLines, starts, node.position.start),
-            end: sourceOffset(markdown, parsedLines, starts, node.position.end),
+            start: sourceOffset(markdown, parsedLines, starts, start),
+            end: sourceOffset(markdown, parsedLines, starts, end),
             depth: node.type === 'heading' ? node.depth : 0,
-            acceptanceHeading: node.type === 'heading' && isAcceptanceHeading(node),
+            acceptanceHeading: criteriaOffset !== undefined && start.offset !== undefined && end.offset !== undefined
+                && start.offset <= criteriaOffset && criteriaOffset < end.offset,
         }];
     });
-}
-
-const FENCE_OPEN = /^(`{3,}|~{3,})/;
-
-/** The fence opening the fenced code block that ends `parent` at `end`, at any depth, when no closing fence ends it. */
-function openFenceIn(document: Document, parent: Parent, end: number): string | null {
-    const last = parent.children.at(-1) as Nodes | undefined;
-    if (!last || last.position?.end.offset !== end) return null;
-    if (last.type !== 'code') return hasChildren(last) ? openFenceIn(document, last, end) : null;
-    const { start, end: close } = last.position;
-    const lines = document.source.split('\n');
-    const opening = FENCE_OPEN.exec(lines[start.line - 1].slice(start.column - 1))?.[1];
-    if (!opening) return null;
-    const closing = new RegExp(`^[ \\t>]*${opening[0] === '`' ? '`' : '~'}{${opening.length},}[ \\t]*$`);
-    if (close.line > start.line && closing.test(lines[close.line - 1])) return null;
-    // The containers the fence is in: block quote markers stay, list markers become their indentation.
-    return `${lines[start.line - 1].slice(0, start.column - 1).replace(/[^>]/g, ' ')}${opening}`;
-}
-
-/**
- * The line that closes the fenced code block `markdown` ends inside, as the
- * parser reads it (with the indentation and quote markers of the containers
- * it is in), or null when it ends outside fenced code.
- */
-export function unclosedFenceAtEnd(markdown: string): string | null {
-    const text = markdown.trimEnd();
-    if (!text || text.length > MAX_PARSED_LENGTH) return null;
-    const document = parse(text);
-    return openFenceIn(document, document.tree, document.source.length);
 }
