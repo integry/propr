@@ -238,10 +238,10 @@ async function updateCompletionComment(state: ReadyPostExecutionState, context: 
 async function publishCompletionComment(options: CompletionCommentPublicationOptions): Promise<{ data: { html_url: string; body?: string } }> {
     const { state, context, commitResult, changesSummary, commitMessage, llm, taskUrl, unprocessedReviewComments, visualPreviewEvidence = { assets: [], toolSuggestions: [] } } = options;
     const { repoOwner, repoName, pullRequestNumber, correlatedLogger } = context;
-    const hasVisualPreviewContent = visualPreviewEvidence.assets.length > 0
-        || visualPreviewEvidence.toolSuggestions.length > 0;
+    const { toolSuggestions, disallowedTypes } = visualPreviewEvidence;
+    const hasVisualPreviewContent = visualPreviewEvidence.assets.length > 0 || toolSuggestions.length > 0 || Boolean(disallowedTypes?.length);
     const visualPreviewSection = hasVisualPreviewContent
-        ? renderVisualPreviewSection({ assets: [], toolSuggestions: visualPreviewEvidence.toolSuggestions }, {})
+        ? renderVisualPreviewSection({ assets: [], toolSuggestions, disallowedTypes }, {})
         : '';
     const undoContext = context.publication.continuation || !state.worktreeInfo ? undefined : buildUndoContext({ commitResult, unprocessedComments: state.unprocessedComments, repoOwner, repoName, pullRequestNumber, branchName: state.worktreeInfo.branchName });
     const consumedReviewCommentIds = unprocessedReviewComments.length > 0 ? unprocessedReviewComments.map(comment => comment.id) : undefined;
