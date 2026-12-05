@@ -12,7 +12,7 @@ import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
 
 export interface AcceptanceCriterion {
-    /** Stable id by position: AC1, AC2, ... */
+    /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
     id: string;
     text: string;
 }
@@ -26,6 +26,8 @@ export interface AcceptanceCriterionResult extends AcceptanceCriterion {
 }
 
 export const MAX_ACCEPTANCE_CRITERIA = 20;
+/** The most criteria listed for a pull request linking several issues, across all of them. */
+export const MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA = 60;
 export const MAX_ACCEPTANCE_CRITERION_LENGTH = 300;
 export const MAX_ACCEPTANCE_EVIDENCE_LENGTH = 300;
 /**
@@ -224,6 +226,33 @@ export function extractAcceptanceCriteria(body: string | null | undefined): Acce
         .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
 }
 
+export interface LinkedIssueAcceptanceCriteria {
+    criteria: AcceptanceCriterion[];
+    /** Issues, in link order, some or all of whose criteria the total cap left out. */
+    omittedIssueNumbers: number[];
+}
+
+/**
+ * The criteria of every linked issue, in link order. One issue keeps the plain
+ * `AC1`, `AC2`, … ids; with several, each id is prefixed with its issue number
+ * (`#12-AC2`), each issue keeps its own limit of MAX_ACCEPTANCE_CRITERIA, and at
+ * most MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA are listed in total.
+ */
+export function extractLinkedIssuesAcceptanceCriteria(
+    issues: ReadonlyArray<{ number: number; body: string | null | undefined }>,
+): LinkedIssueAcceptanceCriteria {
+    if (issues.length === 1) return { criteria: extractAcceptanceCriteria(issues[0].body), omittedIssueNumbers: [] };
+    const criteria: AcceptanceCriterion[] = [];
+    const omittedIssueNumbers: number[] = [];
+    for (const issue of issues) {
+        const own = extractAcceptanceCriteria(issue.body).map(criterion => ({ ...criterion, id: `#${issue.number}-${criterion.id}` }));
+        const room = MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA - criteria.length;
+        if (own.length > room) omittedIssueNumbers.push(issue.number);
+        criteria.push(...own.slice(0, Math.max(room, 0)));
+    }
+    return { criteria, omittedIssueNumbers };
+}
+
 /** `- AC1: text` lines for prompts; empty without criteria. */
 export function formatAcceptanceCriteriaList(criteria: readonly AcceptanceCriterion[]): string {
     return criteria.map(criterion => `- ${criterion.id}: ${criterion.text}`).join('\n');
@@ -246,10 +275,11 @@ function trimTrailing(text: string, characters: string): string {
  * `AC2 - not met: reason` or `| AC2 | met | test/a.test.ts |`.
  */
 function parseStatementLine(line: string): { id: string; status: AcceptanceCriterionStatus; evidence: string } | null {
-    const idMatch = /\bAC(\d{1,3})\b/.exec(line);
+    const idMatch = /(?:#(\d{1,9})-)?\bAC(\d{1,3})\b/.exec(line);
     if (!idMatch) return null;
     // Only list markers, emphasis, brackets, checkboxes and table pipes may precede the id.
     if (!/^[\s\-*+>|#_[\]x\d.)]*$/i.test(line.slice(0, idMatch.index))) return null;
+    const id = `${idMatch[1] ? `#${Number(idMatch[1])}-` : ''}AC${Number(idMatch[2])}`;
     let rest = line.slice(idMatch.index + idMatch[0].length).replace(/^[\s*_\]`)]*[:\-–—|.]?[\s*_`|]*/, '');
     let found: [AcceptanceCriterionStatus, string] | null = null;
     for (const [status, pattern] of STATUS_PATTERNS) {
@@ -262,7 +292,7 @@ function parseStatementLine(line: string): { id: string; status: AcceptanceCrite
     if (!found) return null;
     rest = trimTrailing(found[1].replace(/^[\s*_`]*(?:[:\-–—|,;.(]\s*)?/, ''), ' \t|*_').trim();
     // `line` is one line, so the evidence is kept as written, including the spaces within a literal.
-    return { id: `AC${Number(idMatch[1])}`, status: found[0], evidence: bound(rest, MAX_ACCEPTANCE_EVIDENCE_LENGTH) };
+    return { id, status: found[0], evidence: bound(rest, MAX_ACCEPTANCE_EVIDENCE_LENGTH) };
 }
 
 /**

@@ -254,6 +254,7 @@ export function buildReviewComment(
     comment += `\n\n---\n`;
     comment += `> 💡 **Next step:** Comment \`/fix\` to address every F# merge blocker, \`/fix all\` for every pending blocker and suggestion, or name records explicitly, as in \`/fix F3 S5\`.\n`;
     comment += `> F# and S# IDs increment across review comments and remain permanent, so selectors such as \`/fix F3 F5\` stay unambiguous across cycles. S# suggestions stay optional: they are implemented only when you name them or request \`/fix all\`, and they never relax a merge blocker.\n`;
+    comment += `> To settle scope without a fix run, comment \`/scope <decision>\`, as in \`/scope F3 is out of scope for this PR\`: later reviews and fixes treat it as an authorized follow-up request.\n`;
     comment += buildFixCommandCopyBlock(publicResponse);
 
     // --- Machine-readable marker ---

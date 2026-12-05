@@ -6,10 +6,19 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+
+/** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
+const SCOPE_DECISION_HEADING = '**Scope decision**';
+const SCOPE_DECISION_GUIDANCE = ' An entry headed **Scope decision** is a decision the owner recorded with `/scope`, under the same rules: it may narrow the objective, settle how a requirement is read, or dismiss a review finding. Do not report work it removes from scope, or a finding it dismisses, as a blocker, unless a newer conflicting request puts that work back in scope.';
+
+/** Extra reviewer guidance, only when a `/scope` decision is among the authorized follow-ups. */
+function scopeDecisionGuidance(authorizedFollowups: string): string {
+    return authorizedFollowups.includes(SCOPE_DECISION_HEADING) ? SCOPE_DECISION_GUIDANCE : '';
+}
 
 export interface ReviewPromptOptions {
     pullRequestNumber: number;
@@ -27,6 +36,8 @@ export interface ReviewPromptOptions {
      * implementation run reported against. Bounded by the parser, so never trimmed.
      */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
+    /** Linked issues some or all of whose criteria the total cap left out; named in the criteria section. */
+    acceptanceCriteriaOmittedIssues?: readonly number[];
     repoOwner: string;
     repoName: string;
     instructions?: string;
@@ -126,9 +137,17 @@ function buildChangeSizeSection(options: ReviewPromptOptions): string {
 }
 
 /** Each criterion to verify; an unmet one is a `requirement` blocker that names its id. */
-function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined): string {
+function omittedCriteriaNote(omittedIssues: readonly number[] | undefined): string {
+    if (!omittedIssues?.length) return '';
+    const issues = omittedIssues.map(number => `#${number}`).join(', ');
+    return `\n\nOnly the first ${MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA} criteria across the linked issues are listed; some or all criteria of ${issues} were left out. Judge those issues against the objective above.`;
+}
+
+function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[]): string {
     if (!criteria?.length) return '';
-    return `\n**ACCEPTANCE CRITERIA (from the linked issue; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
+    // Several linked issues prefix each id with its issue number (`#12-AC1`).
+    const source = criteria[0].id.startsWith('#') ? 'from the linked issues' : 'from the linked issue';
+    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
 }
 
 /** Findings declined by fix runs; rendered whenever the option is defined, with a notice once the budget emptied it. */
@@ -237,7 +256,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         : '';
 
     const followupSection = authorizedFollowups
-        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.\n\n${authorizedFollowups}\n`
+        ? `\n**AUTHORIZED FOLLOW-UP REQUESTS (amend the original objective; newest first):**\nProPR accepted each request below from an authorized requester and recorded it as completed on this PR. Together with the original objective they form the effective objective: where a request explicitly changes, replaces, or removes an original requirement, the request supersedes that requirement, and a newer request supersedes an older one where they conflict. Every original requirement a request does not explicitly change remains in force. Judge the diff against the effective objective; do not ask to restore behavior that a request explicitly changed.${scopeDecisionGuidance(authorizedFollowups)}\n\n${authorizedFollowups}\n`
         : '';
 
     // An epic is judged against its plan, not against the size of the combined diff.
@@ -258,7 +277,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicCarriedFindingsSection = epicReview && epicCarriedFindings
         ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
         : '';
-    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
+    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues);
     const declinedFindingsSection = buildDeclinedFindingsSection(options.declinedFindings);
 
     const checkSummarySection = checkSummary

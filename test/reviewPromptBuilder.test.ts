@@ -447,6 +447,22 @@ describe('buildReviewPrompt — acceptance criteria', () => {
         assert.ok(!buildReviewPrompt(baseOptions({ acceptanceCriteria: [] })).includes('ACCEPTANCE CRITERIA'));
     });
 
+    test('several linked issues list every set with issue-prefixed ids', () => {
+        const criteria = [
+            { id: '#4003-AC1', text: 'first' }, { id: '#4003-AC2', text: 'second' },
+            { id: '#4004-AC1', text: 'third' }, { id: '#4005-AC1', text: 'fourth' },
+        ];
+        const prompt = buildReviewPrompt(baseOptions({ acceptanceCriteria: criteria }));
+        assert.ok(prompt.includes('**ACCEPTANCE CRITERIA (from the linked issues; verify each one):**\n- #4003-AC1: first\n- #4003-AC2: second\n- #4004-AC1: third\n- #4005-AC1: fourth\n\nVerify'));
+        assert.ok(prompt.includes('start its title and its violatedRequirement with the id (for example `#4003-AC1: ...`)'));
+        assert.ok(!prompt.includes('were left out'));
+    });
+
+    test('names the linked issues whose criteria the total cap left out', () => {
+        const prompt = buildReviewPrompt(baseOptions({ acceptanceCriteria: [{ id: '#1-AC1', text: 'x' }], acceptanceCriteriaOmittedIssues: [4, 5] }));
+        assert.ok(prompt.includes('- #1-AC1: x\n\nOnly the first 60 criteria across the linked issues are listed; some or all criteria of #4, #5 were left out.'));
+    });
+
     test('budget trimming keeps the criteria', () => {
         const large = 'const value = callChangedApi();\n'.repeat(20_000);
         const result = buildReviewPromptWithinBudget(baseOptions({ acceptanceCriteria, prDiff: large, originalTaskSpec: large }), REVIEW_TOKEN_CEILING);
