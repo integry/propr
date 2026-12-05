@@ -82,6 +82,9 @@ export {
     syncPlanRefinementForJob
 } from './services/taskPlanning/planRefinementSettlement.js';
 export type { RefinementActivitySources, QueuedJobSnapshot } from './services/taskPlanning/planRefinementSettlement.js';
+export { readPlanSpend, buildPlanSpend, linkPlanTasks, planNumbers, PLAN_ISSUE_PUBLICATION_GRACE_MS } from './services/taskPlanning/planSpend.js';
+export type { PlanSpend, PlanIssueSpend, PlanSpendInput } from './services/taskPlanning/planSpend.js';
+export { recordPlanEpicPullRequest, resolvePlanEpicPullRequest, planEpicBranch } from './services/taskPlanning/planSpendSources.js';
 export type {
     PlanIssue,
     CreatePlanIssueInput,
@@ -547,7 +550,7 @@ export {
 export { RunUsageTally, type RunTokenTotals } from './budget/runUsageTally.js';
 export {
     storeIssueCostCapOverride, readIssueCostCapOverride, storeResolvedRunCostCap, readRecordedTaskSpend,
-    issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
+    storeIssuePlanBudget, readIssuePlanBudget, issuePlanBudgetKey, issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
 } from './budget/runCostCapStore.js';
 export { ClaudeAgent } from './agents/impl/ClaudeAgent.js';
 export { CodexAgent } from './agents/impl/CodexAgent.js';
@@ -756,6 +759,10 @@ export { withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRep
 export * from './services/taskCancellation.js';
 export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
+export * from './services/taskPlanning/planPreflight.js';
+export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planSpendCeiling.js';
+export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';
 export * from './services/agents/agentRunReports.js';

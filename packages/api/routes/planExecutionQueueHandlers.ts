@@ -5,6 +5,7 @@ import { parseProjectSlug } from '@propr/shared';
 import { parseContextConfig, parseImplementationSettingsOverrides, resolveImplementationSettings } from './planIssueRouteUtils.js';
 import { enqueueRemainingBehindRunning } from './planIssueEpicQueue.js';
 import { sendImplementIssueError, type PlanIssueDeps } from './planIssueHandlers.js';
+import { restStartPreflight } from './planPreflightGate.js';
 /** Reports which issues the plan's sequential execution queue still owns, so the UI can mark them queued. */
 export function createGetExecutionQueueHandler(deps: PlanIssueDeps) {
   return async function getExecutionQueue(req: FlatRequest, res: Response): Promise<void> {
@@ -35,9 +36,10 @@ export function createQueueRemainingHandler(deps: PlanIssueDeps) {
       const { useEpic, autoMerge } = active?.status === 'active'
         ? { useEpic: active.useEpic, autoMerge: active.autoMerge }
         : resolveImplementationSettings(settings, contextConfig);
-      const result = await enqueueRemainingBehindRunning({ draftId, repository: `${repositoryParts.owner}/${repositoryParts.repo}`,
-        useEpic, autoMerge, contextConfig });
-      res.json({ ...result, queue: summarizeEpicQueue(await getEpicExecutionQueue(draftId)) });
+      const repository = `${repositoryParts.owner}/${repositoryParts.repo}`;
+      const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? 'sequential' : 'auto-merge', body: req.body });
+      const result = await enqueueRemainingBehindRunning({ draftId, repository, useEpic, autoMerge, contextConfig, preflight: preflight.run });
+      res.json(await preflight.finish({ ...result, queue: summarizeEpicQueue(await getEpicExecutionQueue(draftId)) }, req.user!.login || req.user!.id));
     } catch (error) {
       sendImplementIssueError(res, error);
     }

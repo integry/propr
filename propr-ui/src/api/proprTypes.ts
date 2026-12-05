@@ -256,6 +256,10 @@ export interface SystemSettings {
   ultrafix_pause_seconds?: number;
   /** Instance default per-run spend cap in USD; 0 = no cap. */
   default_max_cost_usd?: number;
+  /** Instance default plan spend ceiling in USD for plans without their own; 0 = none. */
+  default_max_plan_cost_usd?: number;
+  /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight; 0 = no limit. */
+  plan_unattended_max_issues?: number;
   /** Agent watchdog overrides; null uses the environment default. */
   agent_stall_timeout_ms?: number | null;
   agent_tool_stall_timeout_ms?: number | null;

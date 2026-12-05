@@ -93,6 +93,17 @@ test('usage pause percent and unproductive-run threshold are readable and writab
   }
 });
 
+test('unattended plan issue limit accepts 0 (no limit) through 1000', async () => {
+  const { isValidSettingKey, parseSettingValue } = await import('./settings.js');
+  assert.equal(isValidSettingKey('plan_unattended_max_issues'), true);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', '0'), 0);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', ' 25 '), 25);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', '1000'), 1000);
+  for (const value of ['-1', '1001', '2.5', 'many', '']) {
+    assert.throws(() => parseSettingValue('plan_unattended_max_issues', value), /plan_unattended_max_issues: must be an integer from 0 to 1000/);
+  }
+});
+
 test('every scalar setting the API saves is a CLI setting key', async () => {
   const { isValidSettingKey } = await import('./settings.js');
   const source = await readFile(new URL('../../../api/routes/configHelpers.ts', import.meta.url), 'utf8');
@@ -102,4 +113,14 @@ test('every scalar setting the API saves is a CLI setting key', async () => {
     .filter(name => name !== 'auto_followup_score_threshold');
   assert.ok(names.includes('agent_run_usage_pause_percent'));
   for (const name of names) assert.equal(isValidSettingKey(name), true, `${name} must be a CLI setting key`);
+});
+
+test('default plan spend ceiling accepts a USD amount from 0 (no ceiling) to 100000', async () => {
+  const { isValidSettingKey, parseSettingValue } = await import('./settings.js');
+  assert.equal(isValidSettingKey('default_max_plan_cost_usd'), true);
+  assert.equal(parseSettingValue('default_max_plan_cost_usd', '0'), 0);
+  assert.equal(parseSettingValue('default_max_plan_cost_usd', '$12.50'), 12.5);
+  for (const value of ['-1', '100001', 'many']) {
+    assert.throws(() => parseSettingValue('default_max_plan_cost_usd', value), /default_max_plan_cost_usd: must be a USD amount from 0 \(no ceiling\) to 100000/);
+  }
 });

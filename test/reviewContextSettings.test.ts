@@ -6,6 +6,7 @@ await mock.module('@propr/core', {
     namedExports: {
         AGENT_RUN_USAGE_PAUSE_PERCENT_MIN: 50,
         AGENT_RUN_USAGE_PAUSE_PERCENT_MAX: 100,
+        MAX_PLAN_UNATTENDED_MAX_ISSUES: 1000,
         AGENT_TYPES: [],
         db: {},
         toProprOpenCodeModelId: (model: string) => model,

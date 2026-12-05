@@ -2,6 +2,7 @@ import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
 import { PlanIssueStatus } from '../../config/planIssueManager.js';
 import type { EpicAdvancePolicy, EpicExecutionMode } from './epicQueueState.js';
+import { gatePlanDispatch } from './planSpendCeiling.js';
 import { isTerminalStatus } from '../../webhook/statusMachine.js';
 import { releaseEpicIssueLabels } from './epicIssueLabelHandoff.js';
 import {
@@ -241,6 +242,10 @@ export async function driveGraphExecution(queue: EpicExecutionQueue, hooks: Grap
     return;
   }
   if (!draft || draft.paused) return;
+  // The plan spend ceiling is checked only when an issue is ready: once reached, the plan pauses and nothing is claimed.
+  const startIssue = epicQueueSchedule(current).start.length
+    ? await gatePlanDispatch(queue.draftId, hooks.startIssue, { database, now: hooks.now }) : hooks.startIssue;
+  if (!startIssue) return;
   const claimed = await claimReadyGraphIssues(current, hooks);
-  if (claimed.length) await startClaimedIssues(current, claimed, draft.context_config, hooks);
+  if (claimed.length) await startClaimedIssues(current, claimed, draft.context_config, { ...hooks, startIssue });
 }

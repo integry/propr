@@ -92,6 +92,8 @@ export type {
   PlanAttachment,
   PlanChatMessage,
   Plan,
+  PlanSpend,
+  PlanIssueSpend,
   ListPlansResponse,
   ListPlansOptions,
   CreatePlanOptions,

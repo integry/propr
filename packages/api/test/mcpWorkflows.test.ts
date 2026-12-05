@@ -42,6 +42,10 @@ test('both SDK eras drive persisted goal, TODO, notification, settings and guard
   const queueBoundary = await mock.module('../../core/src/queue/taskQueue.js', {
     namedExports: { ...queueModule, issueQueue, getIssueQueue: async () => issueQueue },
   });
+  // Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
+  const budgetBoundary = await mock.module('../../core/src/budget/runCostCapStore.js', {
+    namedExports: { ...await import('../../core/src/budget/runCostCapStore.js'), storeIssuePlanBudget: async () => {} },
+  });
   const core = await import('@propr/core');
   const cacheReads: string[] = [];
   const cancellationRequests = new Map<string, { requestedBy: string; reason: unknown }>();
@@ -464,7 +468,7 @@ test('both SDK eras drive persisted goal, TODO, notification, settings and guard
     }
   } finally {
     stubs.forEach(stub => stub.mock.restore());
-    redisBoundary.restore(); boundary.restore(); queueBoundary.restore();
+    redisBoundary.restore(); boundary.restore(); queueBoundary.restore(); budgetBoundary.restore();
     if (server) { server.closeAllConnections(); await new Promise<void>(resolve => server!.close(() => resolve())); }
     await Promise.all(attachmentDirectories.map(directory => rm(directory, { recursive: true, force: true })));
     await core.closeConnection(); await core.closeEventPublisher(); await rm(root, { recursive: true, force: true });

@@ -26,6 +26,9 @@ export interface Settings {
   ultrafix_pause_seconds: number;
   /** Instance default per-run spend cap in USD as typed; empty or 0 = no cap. */
   default_max_cost_usd: string;
+  default_max_plan_cost_usd: string;
+  /** Unattended plan issue limit as typed; empty = default (25), 0 disables the check. */
+  plan_unattended_max_issues: string;
   /** Watchdog overrides; null uses the built-in default. */
   agent_stall_timeout_ms: number | null;
   agent_tool_stall_timeout_ms: number | null;

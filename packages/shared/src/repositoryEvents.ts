@@ -8,7 +8,7 @@
  */
 
 /** Record kinds the journal covers. Additive: append, never reorder. */
-export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue'] as const;
+export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan'] as const;
 export type RepositoryEventDomain = (typeof REPOSITORY_EVENT_DOMAINS)[number];
 
 export const PULL_REQUEST_EVENT_TYPES = [
@@ -29,11 +29,16 @@ export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
 export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
 
+/** Plan-level events; the entity is the plan (draft) id. */
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused'] as const;
+export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
+
 /** The event types each domain accepts. */
 export const REPOSITORY_EVENT_TYPES: { readonly [D in RepositoryEventDomain]: readonly string[] } = {
   pull_request: PULL_REQUEST_EVENT_TYPES,
   epic_queue: EPIC_QUEUE_EVENT_TYPES,
   plan_issue: PLAN_ISSUE_EVENT_TYPES,
+  plan: PLAN_EVENT_TYPES,
 };
 
 export function isRepositoryEventType(domain: unknown, type: unknown): boolean {

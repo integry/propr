@@ -49,6 +49,56 @@ export interface PlannerDraft {
   created_by?: AttributedUser | null;
   generation_trace?: GenerationTrace;
   context_config?: DraftContextConfig | string;
+  /** What the plan has cost so far; null when the server could not read it. */
+  spend?: PlanSpend | null;
+  /** The spend ceiling that applies with the spend; null without one. */
+  spendCeiling?: PlanSpendCeiling | null;
+  paused?: boolean;
+  /** `spend_ceiling` when the ceiling paused the plan; null for a manual pause or when not paused. */
+  pause_reason?: PlanPauseReason | null;
+  /** The spend and the ceiling recorded by a spend-ceiling pause. */
+  pause_details?: PlanSpendPauseDetails | null;
+}
+
+export type PlanPauseReason = 'spend_ceiling' | (string & {});
+
+/** The plan spend ceiling that applies (the plan's own or the instance default), with the spend. */
+export interface PlanSpendCeiling {
+  ceilingUsd: number;
+  source: 'plan' | 'instance_default';
+  spentUsd: number;
+  remainingUsd: number;
+  reached: boolean;
+}
+
+export interface PlanSpendPauseDetails {
+  spentUsd: number;
+  ceilingUsd: number;
+  source: 'plan' | 'instance_default';
+}
+
+/** What one plan issue has cost so far, in USD. */
+export interface PlanIssueSpend {
+  issueNumber: number;
+  repository: string;
+  prNumber: number | null;
+  totalUsd: number;
+  implementationUsd: number;
+  pullRequestUsd: number;
+  taskCount: number;
+}
+
+/** What a plan has cost so far, in USD: planning, implementation attempts and pull request work. */
+export interface PlanSpend {
+  draftId: string;
+  totalUsd: number;
+  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+  issues: PlanIssueSpend[];
+  epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+  /** A linked task is still running or has no recorded cost: the total is a lower bound. */
+  lowerBound: boolean;
+  pendingTaskCount: number;
+  taskCount: number;
 }
 
 export interface ContextStats {
@@ -179,6 +229,8 @@ export interface DraftContextConfig {
   lastPreviewError?: string;
   /** Whether to create an Epic PR to collect all issue PRs */
   useEpic?: boolean;
+  /** The plan's own spend ceiling in USD; absent means the instance default (if any) applies. */
+  maxPlanCostUsd?: number | null;
   /** Whether to auto-merge individual PRs into the Epic PR */
   autoMerge?: boolean;
   /** Whether to start ultrafix automatically after PR creation */
