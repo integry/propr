@@ -1,6 +1,6 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
-  EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlannerDraft, PlanPreflightRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
+  EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlannerDraft, PlanStartRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
 import type { RouteDoc } from './types.js';
 
 const PLAN_ID = 'The plan (draft) id.';
@@ -44,7 +44,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       200: { description: 'The issue was started; `preflight` is present when the start ran one.' },
       400: { description: 'The body is invalid.' },
-      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED`, with every error and warning), or by the plan or queue state.', schema: PlanPreflightRefusal },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), or by the plan or queue state (only `error`).', schema: PlanStartRefusal },
     },
   },
   'POST /api/planner/drafts/:id/execution-queue': {
@@ -56,7 +56,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
     requestBody: { schema: QueueRemainingRequest },
     responses: {
       200: { description: 'The issues were queued; `preflight` reports what the check found.' },
-      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED`), or by the plan or queue state.', schema: PlanPreflightRefusal },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`), or by the plan or queue state, for example no pending issues (only `error`).', schema: PlanStartRefusal },
     },
   },
   'GET /api/planner/drafts/:id/issues': {

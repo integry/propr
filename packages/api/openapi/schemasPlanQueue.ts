@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { apiQuerySets, apiSchemas } from './schemas.js';
+import { apiQuerySets, apiSchemas, LegacyError } from './schemas.js';
 
 /** Schemas of a plan's epic execution queue: blocked events and the skip and retry actions. */
 function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
@@ -108,6 +108,9 @@ export const PlanPreflightRefusal = component('PlanPreflightRefusal', z.object({
   code: z.literal('PREFLIGHT_FAILED'),
   preflight: z.object({ errors: z.array(PlanPreflightFinding), warnings: z.array(PlanPreflightFinding) }),
 }), 'An unattended start refused by its preflight; nothing was dispatched and no queue was created.');
+
+export const PlanStartRefusal = component('PlanStartRefusal', z.union([PlanPreflightRefusal, LegacyError]),
+  'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.');
 
 export const PlannerDraft = component('PlannerDraft', z.object({
   draft_id: z.string(),

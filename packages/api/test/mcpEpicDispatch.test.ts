@@ -1470,3 +1470,33 @@ test('preflight: REST Queue Remaining is refused before any queue row, and an in
   assert.equal(queued.status, 200);
   assert.deepEqual(queued.body.queued, [20, 30, 40]);
 });
+
+test('preflight: both 409 shapes of the REST start and Queue Remaining match the documented PlanStartRefusal', async () => {
+  const { PlanPreflightRefusal, PlanStartRefusal } = await import('../openapi/schemasPlanQueue.js');
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+
+  const notFirst = await startFromUI(20);
+  assert.equal(notFirst.status, 409);
+  assert.equal(PlanStartRefusal.safeParse(notFirst.body).success, true);
+  assert.equal(PlanPreflightRefusal.safeParse(notFirst.body).success, false);
+
+  await setPlanBodies({ 40: 'missing' });
+  const preflightRefused = await startFromUI(10);
+  assert.equal(preflightRefused.status, 409);
+  assert.equal(PlanPreflightRefusal.safeParse(preflightRefused.body).success, true);
+  assert.equal(PlanStartRefusal.safeParse(preflightRefused.body).success, true);
+
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ useEpic: true, epicLabel: 'base-epic' }) });
+  await database('plan_issues').where({ draft_id: planId, issue_number: 10 }).update({ status: 'processing' });
+  const queueRefused = await queueRemainingFromUI();
+  assert.equal(queueRefused.status, 409);
+  assert.equal(PlanPreflightRefusal.safeParse(queueRefused.body).success, true);
+  assert.equal(PlanStartRefusal.safeParse(queueRefused.body).success, true);
+
+  await database('plan_issues').where({ draft_id: planId }).whereNot({ issue_number: 10 }).update({ status: 'completed' });
+  const nothingPending = await queueRemainingFromUI();
+  assert.equal(nothingPending.status, 409);
+  assert.equal(nothingPending.body.error, 'There are no pending issues to queue.');
+  assert.equal(PlanStartRefusal.safeParse(nothingPending.body).success, true);
+  assert.equal(PlanPreflightRefusal.safeParse(nothingPending.body).success, false);
+});

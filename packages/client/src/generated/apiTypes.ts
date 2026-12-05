@@ -1236,6 +1236,9 @@ export interface PlanPreflightReport {
   };
 }
 
+/** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
+export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
+
 /** A plan draft with its parsed plan, settings and, once published, its start preflight. */
 export interface PlannerDraft {
   draft_id: string;

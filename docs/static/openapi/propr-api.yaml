@@ -6853,11 +6853,11 @@ paths:
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: "Refused: by the preflight (`PREFLIGHT_FAILED`), or by the plan or queue state."
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`), or by the plan or queue state, for example no pending issues (only `error`)."
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/PlanPreflightRefusal"
+                $ref: "#/components/schemas/PlanStartRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -7190,11 +7190,11 @@ paths:
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: "Refused: by the preflight (`PREFLIGHT_FAILED`, with every error and warning), or by the plan or queue state."
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), or by the plan or queue state (only `error`)."
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/PlanPreflightRefusal"
+                $ref: "#/components/schemas/PlanStartRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -14114,6 +14114,11 @@ components:
         - assumes
       additionalProperties: false
       description: What an epic or auto-merge start of the plan's pending issues would report.
+    PlanStartRefusal:
+      anyOf:
+        - $ref: "#/components/schemas/PlanPreflightRefusal"
+        - $ref: "#/components/schemas/LegacyError"
+      description: 'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.'
     PlannerDraft:
       type: object
       properties:
