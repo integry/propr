@@ -108,12 +108,13 @@ describe('epic objective', () => {
         assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
         for (const summary of summaries) {
             assert.ok(summary.endsWith(`\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`));
-            assert.ok(summary.length >= EPIC_ISSUE_SUMMARY_MIN_CHARS, `at least the floor (${summary.length})`);
+            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
             const kept = summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length).trimEnd();
-            // Every whole sentence that fits is kept, and the text up to the floor continues it, marked as cut.
-            assert.ok(kept.endsWith('…'));
-            assert.ok(body.startsWith(kept.slice(0, -1)));
-            assert.ok(kept.includes('Requirement 6: the service does thing 6 correctly.'));
+            // Every whole sentence that fits the floor allowance is kept, ending at a sentence, never mid-sentence.
+            assert.ok(kept.endsWith('correctly.') && !kept.includes('…'), kept);
+            assert.ok(body.startsWith(kept));
+            const next = body.slice(kept.length).trimStart().split('. ')[0];
+            assert.ok(summary.length + next.length + 2 > EPIC_ISSUE_SUMMARY_MIN_CHARS, 'the next sentence would not fit');
         }
         assert.deepEqual(allocateEpicIssueSummaryAllowances(new Array(50).fill(body.length)), new Array(50).fill(EPIC_ISSUE_SUMMARY_MIN_CHARS));
         assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);

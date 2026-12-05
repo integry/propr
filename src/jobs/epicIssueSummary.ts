@@ -7,10 +7,13 @@
  * allowance is carried exactly as written. A longer one keeps, in this order
  * of priority, its opening (the goal), its acceptance criteria and then the
  * rest of the body from the top, each cut at a sentence or list-item
- * boundary, and ends with a marker saying the summary is shortened. A
- * shortened summary is never shorter than the floor (or its allowance, when
- * that is smaller): when the boundaries leave it short, the first piece not
- * kept whole is continued up to a word and ended with an ellipsis.
+ * boundary, and ends with a marker saying the summary is shortened. Text
+ * past the last boundary in reach is never added, so a summary with any
+ * complete sentence or list item may end below the floor by less than its
+ * next sentence. Only when not one boundary is in reach, which would leave the
+ * marker alone, is the body continued up to a word (or a character) and ended
+ * with an ellipsis, filling the summary to the floor (or its allowance, when
+ * that is smaller).
  */
 
 import { extractAcceptanceCriteria } from '@propr/shared';
@@ -95,13 +98,31 @@ export function cutAtBoundary(text: string, max: number): string {
 /** Fenced code opener or closer. */
 const FENCE = /^\s{0,3}(```|~~~)/;
 const ATX_HEADING = /^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$/;
+/** Setext underline: `=` for level 1, `-` for level 2. */
+const SETEXT_UNDERLINE = /^\s{0,3}(=+|-+)\s*$/;
+/** Lines that cannot be the text of a setext heading. */
+const NOT_PARAGRAPH = /^\s*(?:$|[-*+]\s|\d{1,9}[.)]\s|#{1,6}(?:\s|$)|>|```|~~~|<)|^\s{4}/;
+
+/**
+ * The heading starting at line `index`, ATX or setext, with its level, text
+ * and number of lines; null when the line starts none. A setext heading's text
+ * is one paragraph line not continuing a paragraph above it.
+ */
+function headingAt(lines: readonly string[], index: number): { level: number; text: string; size: number } | null {
+    const atx = ATX_HEADING.exec(lines[index]);
+    if (atx) return { level: atx[1].length, text: atx[2] ?? '', size: 1 };
+    const underline = index + 1 < lines.length ? SETEXT_UNDERLINE.exec(lines[index + 1]) : null;
+    if (!underline || NOT_PARAGRAPH.test(lines[index])) return null;
+    if (index > 0 && lines[index - 1].trim() && !ATX_HEADING.test(lines[index - 1])) return null;
+    return { level: underline[1][0] === '=' ? 1 : 2, text: lines[index].trim(), size: 2 };
+}
 
 function isAcceptanceHeadingText(text: string): boolean {
     return text.replace(/[*_`]/g, '').replace(/:\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase() === 'acceptance criteria';
 }
 
 /**
- * The body without its ATX "Acceptance criteria" section, when one is found
+ * The body without its "Acceptance criteria" section (ATX or setext), when one is found
  * outside code, and that section's content; `section` is null when there is
  * no such heading.
  */
@@ -110,6 +131,7 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
     let fence: string | null = null;
     let start = -1;
     let level = 0;
+    let size = 1;
     for (let index = 0; index < lines.length; index++) {
         const fenceMatch = FENCE.exec(lines[index]);
         if (fenceMatch) {
@@ -118,22 +140,24 @@ function splitAcceptanceSection(body: string): { body: string; section: string |
             continue;
         }
         if (fence !== null) continue;
-        const heading = ATX_HEADING.exec(lines[index]);
+        const heading = headingAt(lines, index);
         if (!heading) continue;
         if (start < 0) {
-            if (isAcceptanceHeadingText(heading[2] ?? '')) {
+            if (isAcceptanceHeadingText(heading.text)) {
                 start = index;
-                level = heading[1].length;
+                level = heading.level;
+                size = heading.size;
             }
-        } else if (heading[1].length <= level) {
+        } else if (heading.level <= level) {
             return {
                 body: [...lines.slice(0, start), ...lines.slice(index)].join('\n').trim(),
-                section: lines.slice(start + 1, index).join('\n').trim(),
+                section: lines.slice(start + size, index).join('\n').trim(),
             };
         }
+        index += heading.size - 1;
     }
     if (start < 0) return { body, section: null };
-    return { body: lines.slice(0, start).join('\n').trim(), section: lines.slice(start + 1).join('\n').trim() };
+    return { body: lines.slice(0, start).join('\n').trim(), section: lines.slice(start + size).join('\n').trim() };
 }
 
 const CRITERIA_HEADING = 'Acceptance criteria:';
@@ -146,6 +170,7 @@ const ELLIPSIS = '…';
  */
 function cutAtWord(text: string, max: number, min: number): string {
     if (text.length <= max) return text;
+    if (max <= 0) return '';
     let end = max;
     while (end > 0 && !/\s/.test(text[end])) end--;
     const atWord = text.slice(0, end).trimEnd();
@@ -155,11 +180,18 @@ function cutAtWord(text: string, max: number, min: number): string {
     return text.slice(0, end);
 }
 
+/** A block that is one ATX or setext heading and nothing else. */
+function isHeadingBlock(block: string): boolean {
+    const lines = block.split('\n');
+    const heading = headingAt(lines, 0);
+    return heading !== null && heading.size === lines.length;
+}
+
 /** The leading headings plus the first paragraph or list of the body, and the blocks after it. */
 function splitOpening(body: string): { opening: string; rest: string } {
     const blocks = body.split(/\n\s*\n/).map(block => block.trim()).filter(Boolean);
     let end = 0;
-    while (end < blocks.length && /^#{1,6}\s/.test(blocks[end]) && !blocks[end].includes('\n')) end++;
+    while (end < blocks.length && isHeadingBlock(blocks[end])) end++;
     end = Math.min(blocks.length, end + 1);
     return { opening: blocks.slice(0, end).join(SEPARATOR), rest: blocks.slice(end).join(SEPARATOR) };
 }
@@ -170,14 +202,14 @@ function splitOpening(body: string): { opening: string; rest: string } {
  * opening, the acceptance criteria and the rest of the body from the top,
  * each cut at a sentence or list-item boundary, followed by the truncation
  * marker. The acceptance criteria are the section's list items or, when it
- * has none, its prose. Criteria that fit whole beside the marker have their
- * room reserved before the opening is cut. A piece with no complete sentence
- * or list item within its room is left out, never cut mid-sentence, as long as
- * the summary still reaches the floor (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the
- * allowance when smaller). Below it, the first piece not kept whole is
- * continued up to a word, or a character when no word ends in reach, and ends
- * with an ellipsis, so the summary has at least the floor. It is empty when
- * not even the marker fits.
+ * has none, its prose (under an ATX or setext heading). Criteria that fit
+ * whole beside the marker have their room reserved before the opening is cut.
+ * A piece with no complete sentence or list item within its room is left out,
+ * never cut mid-sentence. Only when no piece has one, so the marker would
+ * stand alone, is the body continued up to a word, or a character when no
+ * word ends in reach, and ended with an ellipsis, so the summary reaches the
+ * floor (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the allowance when smaller). It is
+ * empty when not even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -219,22 +251,28 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
 }
 
 /**
- * The kept pieces followed by the truncation marker. When that is shorter
- * than the floor (or `allowance`, when smaller), the first piece not kept
- * whole is continued, up to a word where one ends in reach, and ends with an
- * ellipsis, so the summary has at least the floor and at most `allowance`.
+ * The kept pieces followed by the truncation marker. Text past a boundary is
+ * never added to a kept piece. Only when no piece kept anything, so the
+ * marker would stand alone, is the first piece continued up to a word (or a
+ * character, never splitting a surrogate pair) and ended with an ellipsis,
+ * filling the summary to the floor (or `allowance`, when smaller) and at most
+ * `allowance`.
  */
 function joinToFloor(pieces: Array<{ kept: string; full: string }>, allowance: number): string {
     const join = () => [...pieces.map(piece => piece.kept).filter(Boolean), EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER].join(SEPARATOR);
     const summary = join();
-    const short = Math.min(allowance, EPIC_ISSUE_SUMMARY_MIN_CHARS) - summary.length;
-    const piece = pieces.find(candidate => candidate.kept.length < candidate.full.length);
-    if (short <= 0 || !piece) return summary;
-    const added = piece.kept ? 0 : SEPARATOR.length;
-    const spare = allowance - summary.length - added - ELLIPSIS.length;
-    const continued = cutAtWord(piece.full, piece.kept.length + spare, piece.kept.length + short - added - ELLIPSIS.length);
-    if (continued.length <= piece.kept.length) return summary;
-    piece.kept = continued === piece.full ? continued : `${continued}${ELLIPSIS}`;
+    if (pieces.some(candidate => candidate.kept)) return summary;
+    const target = Math.min(allowance, EPIC_ISSUE_SUMMARY_MIN_CHARS);
+    const piece = pieces.find(candidate => candidate.full);
+    if (summary.length >= target || !piece) return summary;
+    const extra = SEPARATOR.length + ELLIPSIS.length;
+    const continued = cutAtWord(piece.full, allowance - summary.length - extra, target - summary.length - extra);
+    if (!continued) return summary;
+    piece.kept = `${continued}${ELLIPSIS}`;
+    const filled = join();
+    if (filled.length >= target) return filled;
+    // Keeping a surrogate pair whole left the cut one character short of the floor.
+    piece.kept = `${continued} ${ELLIPSIS}`;
     return join();
 }
 
