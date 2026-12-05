@@ -646,6 +646,37 @@ test('a failed host refresh hands its cooldown to the next one', async () => {
     assert.match(dockerRuns[2].at(-1)!, /"priorFailure":\{"mtimeMs":1,"retryAt":\d+\}/);
 });
 
+test('a containerized backend judges Claude by the daemon store, not a same-path local file', async (t) => {
+    // The path exists in both namespaces but names two different directories:
+    // fresh credentials here, expired ones in the directory the daemon mounts.
+    process.env.PROPR_CONTAINERIZED = '1';
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'local', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 429 }));
+    t.after(() => fs.rmSync(credentialsPath, { force: true }));
+    dockerResultQueue = [hostRefreshResult('failed')];
+
+    const statuses = await refreshBundledStatuses();
+
+    assert.equal(fetchMock.mock.callCount(), 0, 'the backend-local copy must not be refreshed or trusted');
+    assert.equal(dockerRuns.length, 2);
+    assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec(claudeHome)]);
+    assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(codexHome, '/home/node/.codex')]);
+    assert.ok(statuses?.codex);
+    assert.equal(getBundledStatusForAlias('claude'), undefined);
+
+    // Once the daemon-mounted store reports fresh credentials, Claude is probed.
+    dockerResultQueue = [hostRefreshResult('fresh')];
+    await refreshBundledStatuses({ force: true });
+    assert.deepEqual(bindMounts(dockerRuns[2]), [writableMountSpec(claudeHome)]);
+    assert.deepEqual(bindMounts(dockerRuns[3]), [
+        mountSpec(claudeHome, '/home/node/.claude'),
+        mountSpec(codexHome, '/home/node/.codex'),
+    ]);
+});
+
 test('credentials the backend can read but not replace are refreshed on the host', async (t) => {
     const { tokenRequests } = expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
     const write = fs.writeFileSync;

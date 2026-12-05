@@ -372,16 +372,21 @@ const PROBEABLE_CLAUDE_STATUSES = new Set<ClaudeOAuthRefreshStatus>([
  * in this process when it can read and replace the file, otherwise in a
  * container that mounts the daemon-visible directory. That container runs only
  * the refresh, never a provider CLI, so it alone gets a writable mount.
+ *
+ * Only a backend that shares the daemon's filesystem may judge the credentials
+ * locally. Inside the backend container a host path that also exists here can
+ * still name a different directory (explicit absolute paths are not mapped),
+ * so a local `fresh` would say nothing about the store the probe mounts. There
+ * the daemon-mounted refresh is the only evidence that admits Claude.
  */
 async function refreshClaudeCredentials(
     source: BundledCredentialSource,
     image: string,
 ): Promise<ClaudeOAuthRefreshStatus> {
-    const local = await ensureFreshClaudeCredentials(source.hostPath);
-    const needsHostRefresh = local === 'unwritable' || local === 'inaccessible'
-        // Absence only counts when this process shares the daemon's filesystem.
-        || (local === 'unavailable' && !backendSharesHostFilesystem());
-    if (!needsHostRefresh) return local;
+    if (backendSharesHostFilesystem()) {
+        const local = await ensureFreshClaudeCredentials(source.hostPath);
+        if (local !== 'unwritable' && local !== 'inaccessible') return local;
+    }
 
     try {
         const result = await executeDockerCommand('docker', [
