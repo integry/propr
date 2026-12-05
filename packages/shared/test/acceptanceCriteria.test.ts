@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
-  evaluateAcceptanceCriteria, extractAcceptanceCriteria, formatAcceptanceCriteriaList,
+  evaluateAcceptanceCriteria, extractAcceptanceCriteria, formatAcceptanceCriteriaList, markdownBlocks, unclosedFenceAtEnd,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -456,4 +456,25 @@ test('keeps the whitespace within a criterion and its evidence as written', () =
   assert.deepEqual(extractAcceptanceCriteria(body)[0], { id: 'AC1', text: 'Preserve the exact string `a  b`.' });
   const [result] = evaluateAcceptanceCriteria(extractAcceptanceCriteria(body).slice(0, 1), '- AC1: met — `test/a  b.test.ts` and `x\t\ty`');
   assert.equal(result.evidence, '`test/a  b.test.ts` and `x\t\ty`');
+});
+
+test('markdownBlocks slices the top-level blocks out of the text as written', () => {
+  const body = 'Goal.\n\nAcceptance criteria\n---\n- one\n  ```\n  code\n  ```\n\n<!-- note -->\n\n| a |\n| - |\n| 1 |';
+  const blocks = markdownBlocks(body);
+  assert.deepEqual(blocks.map(block => [block.type, body.slice(block.start, block.end)]), [
+    ['paragraph', 'Goal.'],
+    ['heading', 'Acceptance criteria\n---'],
+    ['list', '- one\n  ```\n  code\n  ```'],
+    ['html', '<!-- note -->'],
+    ['table', '| a |\n| - |\n| 1 |'],
+  ]);
+  assert.deepEqual(blocks.map(block => [block.depth, block.acceptanceHeading]), [[0, false], [2, true], [0, false], [0, false], [0, false]]);
+});
+
+test('unclosedFenceAtEnd gives the line closing a fence left open, inside its containers', () => {
+  assert.equal(unclosedFenceAtEnd('```ts\nconst a = 1;'), '```');
+  assert.equal(unclosedFenceAtEnd('```ts\nconst a = 1;\n```'), null);
+  assert.equal(unclosedFenceAtEnd('- item\n\n  ~~~~\n  x\n  ~~~'), '  ~~~~');
+  assert.equal(unclosedFenceAtEnd('> ```\n> x'), '> ```');
+  assert.equal(unclosedFenceAtEnd('Text with ``` inline.'), null);
 });

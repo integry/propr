@@ -310,3 +310,79 @@ export function evaluateAcceptanceCriteria(
         return { ...criterion, status: statement.status, ...(statement.evidence && { evidence: statement.evidence }) };
     });
 }
+
+/** One top-level block of a Markdown text, as `[start, end)` offsets into that text. */
+export interface MarkdownBlock {
+    /** The mdast node type: `paragraph`, `heading`, `list`, `code`, `html`, `table`, … */
+    type: string;
+    start: number;
+    end: number;
+    /** The level of a heading; 0 for other blocks. */
+    depth: number;
+    /** Whether the block is an "Acceptance criteria" heading, as `extractAcceptanceCriteria` finds one. */
+    acceptanceHeading: boolean;
+}
+
+/** Offset in `markdown` of a point of the parsed source, whose lines match it one to one (a capped line ends where the original ends). */
+function sourceOffset(markdown: string, parsedLines: readonly string[], starts: readonly number[], point: { line: number; column: number }): number {
+    const index = point.line - 1;
+    const end = markdown.indexOf('\n', starts[index]);
+    const lineEnd = end < 0 ? markdown.length : end;
+    if (point.column - 1 >= parsedLines[index].length) return lineEnd;
+    return Math.min(lineEnd, starts[index] + point.column - 1);
+}
+
+/**
+ * The top-level blocks of `markdown` as the GFM parser reads them, in order,
+ * with offsets into `markdown` itself, so slicing it gives the author's text
+ * unchanged. Text past the parse bounds is in no block.
+ */
+export function markdownBlocks(markdown: string): MarkdownBlock[] {
+    const document = parse(markdown);
+    const parsedLines = document.source.split('\n');
+    const starts: number[] = [];
+    for (let offset = 0, line = 0; line < parsedLines.length; line++) {
+        starts.push(offset);
+        const newline = markdown.indexOf('\n', offset);
+        offset = newline < 0 ? markdown.length : newline + 1;
+    }
+    return document.tree.children.flatMap(node => {
+        if (!node.position) return [];
+        return [{
+            type: node.type,
+            start: sourceOffset(markdown, parsedLines, starts, node.position.start),
+            end: sourceOffset(markdown, parsedLines, starts, node.position.end),
+            depth: node.type === 'heading' ? node.depth : 0,
+            acceptanceHeading: node.type === 'heading' && isAcceptanceHeading(node),
+        }];
+    });
+}
+
+const FENCE_OPEN = /^(`{3,}|~{3,})/;
+
+/** The fence opening the fenced code block that ends `parent` at `end`, at any depth, when no closing fence ends it. */
+function openFenceIn(document: Document, parent: Parent, end: number): string | null {
+    const last = parent.children.at(-1) as Nodes | undefined;
+    if (!last || last.position?.end.offset !== end) return null;
+    if (last.type !== 'code') return hasChildren(last) ? openFenceIn(document, last, end) : null;
+    const { start, end: close } = last.position;
+    const lines = document.source.split('\n');
+    const opening = FENCE_OPEN.exec(lines[start.line - 1].slice(start.column - 1))?.[1];
+    if (!opening) return null;
+    const closing = new RegExp(`^[ \\t>]*${opening[0] === '`' ? '`' : '~'}{${opening.length},}[ \\t]*$`);
+    if (close.line > start.line && closing.test(lines[close.line - 1])) return null;
+    // The containers the fence is in: block quote markers stay, list markers become their indentation.
+    return `${lines[start.line - 1].slice(0, start.column - 1).replace(/[^>]/g, ' ')}${opening}`;
+}
+
+/**
+ * The line that closes the fenced code block `markdown` ends inside, as the
+ * parser reads it (with the indentation and quote markers of the containers
+ * it is in), or null when it ends outside fenced code.
+ */
+export function unclosedFenceAtEnd(markdown: string): string | null {
+    const text = markdown.trimEnd();
+    if (!text || text.length > MAX_PARSED_LENGTH) return null;
+    const document = parse(text);
+    return openFenceIn(document, document.tree, document.source.length);
+}

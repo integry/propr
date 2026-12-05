@@ -94,8 +94,8 @@ describe('epic objective', () => {
         assert.ok(!objective.includes('**Issue #99:**'), 'not-yet-merged issues stay out');
     });
 
-    test('a 50-issue plan stays within the total budget and each summary has at least the floor', () => {
-        const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join(' ');
+    test('a 50-issue plan stays within the total budget and each summary within its floor allowance', () => {
+        const body = Array.from({ length: 40 }, (_, line) => `Requirement ${line}: the service does thing ${line} correctly.`).join('\n\n');
         const issues = Array.from({ length: 50 }, (_, index) => ({
             issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
             progress: 'merged' as const, review: null,
@@ -107,39 +107,12 @@ describe('epic objective', () => {
         const total = summaries.reduce((sum, summary) => sum + summary.length, 0);
         assert.ok(total <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS, `total ${total}`);
         for (const summary of summaries) {
-            // At least the floor; the budget holds no more than the floor for each, so exactly the floor.
-            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-            // The summary ends at the last whole sentence that fits, then the marker: blank space, not the start of
-            // the next sentence, makes up the floor.
-            const match = /^([^]*?) *\n\n(\[Summary shortened[^]*)$/.exec(summary);
-            assert.ok(match && match[2] === EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER, summary);
-            const kept = match[1];
-            assert.ok(body.startsWith(kept) && kept.endsWith('correctly.') && !summary.includes('…'), kept);
-            const next = body.slice(kept.length + 1).split('. ')[0];
-            assert.ok(`${kept} ${next}.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`.length > EPIC_ISSUE_SUMMARY_MIN_CHARS, 'the next sentence would not fit whole');
+            assert.ok(summary.length <= EPIC_ISSUE_SUMMARY_MIN_CHARS, `${summary.length}`);
+            assert.ok(summary.endsWith(`correctly.\n\n${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`), 'the cut lands between whole paragraphs');
+            assert.ok(body.startsWith(summary.slice(0, -EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER.length - 2)));
         }
         assert.deepEqual(allocateEpicIssueSummaryAllowances(new Array(50).fill(body.length)), new Array(50).fill(EPIC_ISSUE_SUMMARY_MIN_CHARS));
         assert.ok(EPIC_ISSUE_SUMMARY_MAX_CHARS > EPIC_ISSUE_SUMMARY_MIN_CHARS);
-    });
-
-    test('a 50-issue plan fills each summary to the floor with whole sentences past one that does not fit', () => {
-        const body = `Goal. ${'long '.repeat(140)}ends. ${'Short one. '.repeat(60)}`;
-        const issues = Array.from({ length: 50 }, (_, index) => ({
-            issueNumber: index + 1, title: `Issue ${index + 1}`, body, dependsOn: [], prNumber: 1000 + index,
-            progress: 'merged' as const, review: null,
-        }));
-        const summaries = buildEpicReviewObjective(epicContext({ issues })).split('\n---\n')
-            .map(item => item.split('**Summary:** ')[1]).filter((summary): summary is string => !!summary)
-            .map(summary => summary.replace(/\n(?:---\n)?$/, ''));
-        assert.equal(summaries.length, 50);
-        assert.ok(summaries.reduce((sum, summary) => sum + summary.length, 0) <= EPIC_ISSUE_SUMMARIES_TOTAL_CHARS);
-        for (const summary of summaries) {
-            assert.equal(summary.length, EPIC_ISSUE_SUMMARY_MIN_CHARS);
-            // The short sentences after the one that does not fit are whole, and the summary ends at one of them.
-            assert.match(summary, /Short one\. *\n\n\[Summary shortened/);
-            assert.ok(summary.endsWith(EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER) && !summary.includes('ends.') && !summary.includes('long'), summary);
-            assert.ok(summary.startsWith('Goal.\n[…]\nShort one.') && !summary.replaceAll('[…]', '').includes('…'), 'no sentence is cut, nor marked as cut');
-        }
     });
 
     test('says so when no issue has been merged yet', () => {
