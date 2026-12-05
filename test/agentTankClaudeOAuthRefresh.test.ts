@@ -429,6 +429,81 @@ for (const [label, expiresIn, expected] of [['fresh', 3_600_000, 'fresh'], ['exp
     });
 }
 
+test('credentials deleted during the refresh are not reinstalled', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async () => {
+            fs.rmSync(file);
+            return new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+        },
+    }), 'unavailable');
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(fs.readdirSync(dir), []);
+    // Nothing remains that a later run could install.
+    assert.equal(buildClaudeRefreshInput(dir), JSON.stringify({ retained: [] }));
+});
+
+test('credentials unreadable after the refresh are not overwritten, and the rotation is kept', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { counter, fetchImpl } = rotatingFetch();
+    const read = fs.readFileSync;
+    let denyRead = false;
+    t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+        if (denyRead && String(args[0]) === file) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return read(...args);
+    });
+    const rename = fs.renameSync;
+    const renamedOnto: string[] = [];
+    t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        renamedOnto.push(String(to));
+        return rename(from, to);
+    });
+
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async (...args) => {
+            denyRead = true;
+            return fetchImpl(...args);
+        },
+    }), 'unwritable');
+    assert.equal(counter.calls, 1);
+    assert.equal(renamedOnto.includes(file), false);
+    assert.equal(rotationFiles(dir).length, 1);
+
+    // Once the current version can be checked, the rotation is installed.
+    denyRead = false;
+    t.mock.restoreAll();
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'refreshed');
+    assert.equal(counter.calls, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a rotation kept for unreadable credentials is not installed over a login', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { counter, fetchImpl } = rotatingFetch();
+    const read = fs.readFileSync;
+    let denyRead = false;
+    t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+        if (denyRead && String(args[0]) === file) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return read(...args);
+    });
+    assert.equal(await ensureFreshClaudeCredentials(dir, {
+        fetchImpl: async (...args) => {
+            writeExpired(dir, Date.now() + 3_600_000, 'relogin');
+            denyRead = true;
+            return fetchImpl(...args);
+        },
+    }), 'unwritable');
+    t.mock.restoreAll();
+
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'fresh');
+    assert.equal(counter.calls, 1);
+    assert.equal(readOauth(file).refreshToken, 'relogin');
+});
+
 /**
  * Run the container program in a plain Node process against a local token
  * endpoint, handing it this process's rotations as the runner does.

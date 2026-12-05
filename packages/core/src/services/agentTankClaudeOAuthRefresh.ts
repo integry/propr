@@ -298,21 +298,33 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             ? { status: 'refreshed', mtimeMs: writtenAt }
             : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
     };
-    /** Save a held rotation where a context that can replace the file finds it. */
-    const stash = (updated: Record<string, unknown>): RefreshOutcome => {
+    /**
+     * Save a rotation where a context that can replace the file finds it,
+     * without touching the credential file itself.
+     */
+    const stash = (updated: Record<string, unknown>, reason: string): RefreshOutcome => {
         try {
             fs.writeFileSync(tmpPath, contents(current, updated));
         } catch (error) {
             return keep(updated, false, (error as Error).name);
         }
-        return keep(updated, true, 'not replaceable');
+        return keep(updated, true, reason);
     };
 
     const persistUnlessReplaced = (data: Record<string, unknown>): RefreshOutcome => {
         // A login or another refresh may have replaced the file meanwhile; its
-        // credentials win over ours. Unreadable now, the rotation is still ours.
-        let latest = current;
-        try { latest = read(); } catch { /* persist against the version we refreshed */ }
+        // credentials win over ours.
+        let latest: ReturnType<typeof read>;
+        try {
+            latest = read();
+        } catch (error) {
+            // Deleted while the request was pending: the removal stands, and
+            // the rotation of the removed credentials is not installed.
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'unavailable', mtimeMs: null };
+            // Unknown current version: never overwrite it with a stale
+            // snapshot. The rotation is kept for a run that can check it.
+            return stash(rotate(oauth, data), 'credentials unreadable after refresh');
+        }
         if (!latest.oauth || latest.oauth.refreshToken !== oauth.refreshToken) {
             return latest.oauth && !isExpired(latest.oauth.expiresAt)
                 ? { status: 'fresh', mtimeMs: latest.stat.mtimeMs }
@@ -322,7 +334,7 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
     };
 
     try {
-        if (!replaceable) return held ? stash(held) : { status: 'unwritable', mtimeMs };
+        if (!replaceable) return held ? stash(held, 'not replaceable') : { status: 'unwritable', mtimeMs };
         if (saved) return persist(current, saved);
         const token = await requestToken();
         return 'outcome' in token ? token.outcome : persistUnlessReplaced(token.data);
