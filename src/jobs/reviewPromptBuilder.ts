@@ -153,8 +153,7 @@ function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[]
 /** Findings declined by fix runs; rendered whenever the option is defined, with a notice once the budget emptied it. */
 function buildDeclinedFindingsSection(declinedFindings: string | undefined): string {
     if (declinedFindings === undefined) return '';
-    const list = declinedFindings || '[Declined findings omitted to fit the PR review context budget; the rules for declined findings still apply.]';
-    return `\n**DECLINED FINDINGS (declined by fix runs on this pull request; see the rules in your task below):**\n${list}\n`;
+    return `\n**DECLINED FINDINGS (declined by fix runs on this pull request; see the rules in your task below):**\n${declinedFindings || '[Declined findings omitted to fit the PR review context budget; the rules for declined findings still apply.]'}\n`;
 }
 
 /**
