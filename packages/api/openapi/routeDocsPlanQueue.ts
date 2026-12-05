@@ -1,6 +1,6 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
-  EpicQueueSkipRequest, PlanIssuesQuery } from './schemasPlanQueue.js';
+  EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlanStartRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
 import { PlannerDraft } from './schemasPlanSpend.js';
 import type { RouteDoc } from './types.js';
 
@@ -27,7 +27,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'GET /api/planner/drafts/:id': {
     operationId: 'getPlannerDraft',
     summary: 'Read a plan',
-    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object.',
+    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     responses: {
@@ -35,6 +35,31 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
       400: { description: 'The id is not a valid UUID.' },
       403: { description: 'The plan belongs to another user.' },
       404: { description: 'The plan does not exist.' },
+    },
+  },
+  'POST /api/planner/drafts/:id/issues/:issueNumber/implement': {
+    operationId: 'implementPlanIssue',
+    summary: 'Start a plan issue',
+    description: 'Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID, issueNumber: 'GitHub issue number of a plan issue.' },
+    requestBody: { schema: ImplementPlanIssueRequest },
+    responses: {
+      200: { description: 'The issue was started; `preflight` is present when the start ran one.' },
+      400: { description: 'The body is invalid.' },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), or by the plan or queue state (only `error`).', schema: PlanStartRefusal },
+    },
+  },
+  'POST /api/planner/drafts/:id/execution-queue': {
+    operationId: 'queueRemainingPlanIssues',
+    summary: 'Queue the remaining plan issues behind the running ones',
+    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    requestBody: { schema: QueueRemainingRequest },
+    responses: {
+      200: { description: 'The issues were queued; `preflight` reports what the check found.' },
+      409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`), or by the plan or queue state, for example no pending issues (only `error`).', schema: PlanStartRefusal },
     },
   },
   'GET /api/planner/drafts/:id/issues': {

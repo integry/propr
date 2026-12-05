@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getEpicExecutionQueue, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
+import { getEpicExecutionQueue, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
 import { withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -75,7 +75,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       await markMergedPullRequests(db, args.repository, pullRequests, { number: 'number', state: 'state' });
       return ok({ plans, nextOffset: rows.length === args.limit ? args.offset + args.limit : null });
     } });
-  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
+  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). For a published, unfinished plan, preflight lists the errors and warnings an epic or auto-merge start of its pending issues would report (assumes names the issues and mode). mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
     run: async ({ args }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId }).first(columns);
       const attachments = JSON.parse(draft.attachments || '[]');
@@ -97,6 +97,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           tools: ['list_plan_revisions', 'get_plan_revision', 'restore_plan_revision'],
         },
         epicQueue: summarizeEpicQueue(await getEpicExecutionQueue(args.planId, { database: db })),
+        // What an unattended start of every pending issue would report (null once nothing is pending or the plan finished).
+        preflight: await readPlanPreflight(args.planId, draft.status, db),
         issues: (await db('plan_issues').where({ draft_id: args.planId }).limit(100)).map(withPlanIssueDependencies),
         spend: await readPlanSpendForResponse(args.planId, db) });
     } });

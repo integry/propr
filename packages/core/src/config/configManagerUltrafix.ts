@@ -125,6 +125,35 @@ export async function saveDefaultMaxCostUsd(amount: number): Promise<boolean> {
     return true;
 }
 
+// --- Unattended plan size ---
+
+/** Default largest selection an unattended plan start (epic or auto-merge) accepts without acknowledgement. */
+export const DEFAULT_PLAN_UNATTENDED_MAX_ISSUES = 25;
+/** Upper bound for `plan_unattended_max_issues`; 0 disables the check. */
+export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
+
+/**
+ * Largest number of issues a plan may start as an epic or with auto-merge before the
+ * start preflight refuses it. 0 disables the issue-count check (and only that check).
+ */
+export async function loadPlanUnattendedMaxIssues(): Promise<number> {
+    const stored = await getConfig<unknown>('plan_unattended_max_issues', DEFAULT_PLAN_UNATTENDED_MAX_ISSUES);
+    if (typeof stored !== 'number' || !Number.isSafeInteger(stored) || stored < 0 || stored > MAX_PLAN_UNATTENDED_MAX_ISSUES) {
+        logger.warn({ stored_value: stored }, 'Invalid plan_unattended_max_issues in DB, using default');
+        return DEFAULT_PLAN_UNATTENDED_MAX_ISSUES;
+    }
+    return stored;
+}
+
+export async function savePlanUnattendedMaxIssues(limit: number): Promise<boolean> {
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > MAX_PLAN_UNATTENDED_MAX_ISSUES) {
+        throw new Error(`plan_unattended_max_issues must be an integer from 0 (no limit) to ${MAX_PLAN_UNATTENDED_MAX_ISSUES}`);
+    }
+    await saveConfig('plan_unattended_max_issues', limit);
+    logger.info({ plan_unattended_max_issues: limit }, 'Successfully saved unattended plan issue limit');
+    return true;
+}
+
 // --- CI wait timeout ---
 
 /**

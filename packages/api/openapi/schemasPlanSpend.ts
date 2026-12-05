@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { apiSchemas } from './schemas.js';
+import { PlanPreflightReport } from './schemasPlanQueue.js';
 
 /** Schemas of a plan read with its spend (`GET /api/planner/drafts/:id`, MCP `get_plan`). */
 function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
@@ -43,4 +44,5 @@ export const PlannerDraft = component('PlannerDraft', z.object({
   draft_id: z.string(), repository: z.string(), name: z.string().nullable(),
   status: z.string(),
   spend: PlanSpend.nullable().describe('What the plan has cost so far; null when it could not be read.'),
-}).loose(), 'A plan draft with its parsed plan, configuration and spend.');
+  preflight: PlanPreflightReport.nullable().describe('For a published plan that has not finished and still has pending issues; null otherwise.'),
+}).loose(), 'A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.');

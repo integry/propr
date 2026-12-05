@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { apiQuerySets, apiSchemas } from './schemas.js';
+import { apiQuerySets, apiSchemas, LegacyError } from './schemas.js';
 
 /** Schemas of a plan's epic execution queue: blocked events and the skip and retry actions. */
 function component<T extends z.ZodType>(id: string, schema: T, description?: string): T {
@@ -76,3 +76,59 @@ export const EpicQueueActionError = component('EpicQueueActionError', z.object({
   error: z.string(),
   code: z.enum(['NOT_FOUND', 'STALE_EXECUTION', 'IN_FLIGHT', 'ALREADY_DONE', 'STATE_CHANGED', 'NOT_BLOCKED', 'NOT_RETRYABLE']),
 }), 'A refused queue action.');
+
+const PREFLIGHT_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY',
+  'SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
+
+export const PlanPreflightFinding = component('PlanPreflightFinding', z.object({
+  code: z.enum(PREFLIGHT_CODES),
+  level: z.enum(['error', 'warning']).describe('Errors refuse an unattended start unless acknowledged; warnings never do.'),
+  issueNumber: z.number().int().positive().nullable().describe('The selected issue the finding is about; null for plan-wide findings.'),
+  message: z.string(),
+}), 'One finding of the plan start preflight.');
+
+export const PlanPreflightReport = component('PlanPreflightReport', z.object({
+  ok: z.boolean().describe('False when there is at least one error.'),
+  errors: z.array(PlanPreflightFinding),
+  warnings: z.array(PlanPreflightFinding),
+  assumes: z.object({
+    issues: z.array(z.number().int().positive()).describe('The issues the check was run for: every pending issue.'),
+    executionMode: z.enum(['sequential', 'parallel', 'graph', 'auto-merge']).describe('The plan\'s execution settings; an epic when it sets none.'),
+  }),
+}), 'What an epic or auto-merge start of the plan\'s pending issues would report.');
+
+export const PlanPreflightOutcome = component('PlanPreflightOutcome', z.object({
+  errors: z.array(PlanPreflightFinding),
+  warnings: z.array(PlanPreflightFinding),
+  acknowledged: z.boolean().describe('True when errors were found and the start went ahead with `acknowledgePreflight: true`; the acknowledgement is journaled as a `plan` / `preflight_acknowledged` repository event.'),
+}), 'The preflight of an unattended start that went ahead.');
+
+export const PlanPreflightRefusal = component('PlanPreflightRefusal', z.object({
+  error: z.string(),
+  code: z.literal('PREFLIGHT_FAILED'),
+  preflight: z.object({ errors: z.array(PlanPreflightFinding), warnings: z.array(PlanPreflightFinding) }),
+}), 'An unattended start refused by its preflight; nothing was dispatched and no queue was created.');
+
+export const PlanStartRefusal = component('PlanStartRefusal', z.union([PlanPreflightRefusal, LegacyError]),
+  'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.');
+
+const ACKNOWLEDGE = z.boolean().optional().describe('Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan\'s history.');
+
+export const ImplementPlanIssueRequest = component('ImplementPlanIssueRequest', z.object({
+  repository: z.string().optional(),
+  models: z.array(z.object({ agent_alias: z.string(), model_name: z.string() })).optional(),
+  agent_alias: z.string().optional(),
+  model_name: z.string().optional(),
+  useEpic: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  epicExecution: z.enum(['sequential', 'graph']).optional(),
+  maxParallel: z.number().int().min(1).max(20).optional(),
+  max_cost_usd: z.number().min(0).optional(),
+  acknowledgePreflight: ACKNOWLEDGE,
+}).loose());
+
+export const QueueRemainingRequest = component('QueueRemainingRequest', z.object({
+  useEpic: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  acknowledgePreflight: ACKNOWLEDGE,
+}).loose());

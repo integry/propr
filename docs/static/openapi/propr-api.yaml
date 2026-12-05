@@ -30,8 +30,8 @@ info:
     identifier: Apache-2.0
   x-route-coverage:
     total: 350
-    documented: 103
-    undocumented: 247
+    documented: 105
+    undocumented: 245
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -6630,7 +6630,7 @@ paths:
     get:
       operationId: getPlannerDraft
       summary: Read a plan
-      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object."
+      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report."
       tags:
         - Planner
       security:
@@ -6838,9 +6838,9 @@ paths:
       x-undocumented: true
       x-legacy-error: true
     post:
-      operationId: postApiPlannerDraftsIdExecutionQueue
-      summary: POST /api/planner/drafts/{id}/execution-queue
-      description: This route is registered but not documented yet.
+      operationId: queueRemainingPlanIssues
+      summary: Queue the remaining plan issues behind the running ones
+      description: "Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors."
       tags:
         - Planner
       security:
@@ -6850,17 +6850,29 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueueRemainingRequest"
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The issues were queued; `preflight` reports what the check found.
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "409":
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`), or by the plan or queue state, for example no pending issues (only `error`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanStartRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/execution-queue/blocked-events:
     get:
@@ -7151,9 +7163,9 @@ paths:
       x-legacy-error: true
   /api/planner/drafts/{id}/issues/{issueNumber}/implement:
     post:
-      operationId: postApiPlannerDraftsIdIssuesIssueNumberImplement
-      summary: POST /api/planner/drafts/{id}/issues/{issueNumber}/implement
-      description: This route is registered but not documented yet.
+      operationId: implementPlanIssue
+      summary: Start a plan issue
+      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight."
       tags:
         - Planner
       security:
@@ -7163,22 +7175,41 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
         - name: issueNumber
           in: path
           required: true
+          description: GitHub issue number of a plan issue.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImplementPlanIssueRequest"
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The issue was started; `preflight` is present when the start ran one.
+        "400":
+          description: The body is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "409":
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), or by the plan or queue state (only `error`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanStartRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/pause:
     post:
@@ -8165,13 +8196,13 @@ paths:
         - name: domains
           in: query
           required: false
-          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`."
+          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`."
           schema:
             type: string
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`."
           schema:
             type: string
         - name: pullRequest
@@ -8263,13 +8294,13 @@ paths:
         - name: domains
           in: query
           required: false
-          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`."
+          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`."
           schema:
             type: string
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`."
           schema:
             type: string
         - name: pullRequest
@@ -13214,6 +13245,48 @@ components:
         - status
       additionalProperties: false
       description: The instance is running.
+    ImplementPlanIssueRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+        models:
+          type: array
+          items:
+            type: object
+            properties:
+              agent_alias:
+                type: string
+              model_name:
+                type: string
+            required:
+              - agent_alias
+              - model_name
+            additionalProperties: false
+        agent_alias:
+          type: string
+        model_name:
+          type: string
+        useEpic:
+          type: boolean
+        autoMerge:
+          type: boolean
+        epicExecution:
+          type: string
+          enum:
+            - sequential
+            - graph
+        maxParallel:
+          type: integer
+          minimum: 1
+          maximum: 20
+        max_cost_usd:
+          type: number
+          minimum: 0
+        acknowledgePreflight:
+          description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
+          type: boolean
+      additionalProperties: {}
     InstanceDatabaseExport:
       type: object
       properties:
@@ -13967,6 +14040,130 @@ components:
         - taskCount
       additionalProperties: false
       description: What one plan issue has cost so far.
+    PlanPreflightFinding:
+      type: object
+      properties:
+        code:
+          type: string
+          enum:
+            - ISSUE_COUNT_EXCEEDED
+            - MISSING_ACCEPTANCE_CRITERIA
+            - UNMET_DEPENDENCY
+            - SHORT_ISSUE_BODY
+            - GRAPH_WITHOUT_DEPENDENCIES
+            - NO_SPEND_CEILING
+        level:
+          type: string
+          enum:
+            - error
+            - warning
+          description: Errors refuse an unattended start unless acknowledged; warnings never do.
+        issueNumber:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+          description: The selected issue the finding is about; null for plan-wide findings.
+        message:
+          type: string
+      required:
+        - code
+        - level
+        - issueNumber
+        - message
+      additionalProperties: false
+      description: One finding of the plan start preflight.
+    PlanPreflightOutcome:
+      type: object
+      properties:
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPreflightFinding"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPreflightFinding"
+        acknowledged:
+          type: boolean
+          description: "True when errors were found and the start went ahead with `acknowledgePreflight: true`; the acknowledgement is journaled as a `plan` / `preflight_acknowledged` repository event."
+      required:
+        - errors
+        - warnings
+        - acknowledged
+      additionalProperties: false
+      description: The preflight of an unattended start that went ahead.
+    PlanPreflightRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          const: PREFLIGHT_FAILED
+        preflight:
+          type: object
+          properties:
+            errors:
+              type: array
+              items:
+                $ref: "#/components/schemas/PlanPreflightFinding"
+            warnings:
+              type: array
+              items:
+                $ref: "#/components/schemas/PlanPreflightFinding"
+          required:
+            - errors
+            - warnings
+          additionalProperties: false
+      required:
+        - error
+        - code
+        - preflight
+      additionalProperties: false
+      description: An unattended start refused by its preflight; nothing was dispatched and no queue was created.
+    PlanPreflightReport:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          description: False when there is at least one error.
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPreflightFinding"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPreflightFinding"
+        assumes:
+          type: object
+          properties:
+            issues:
+              type: array
+              items:
+                type: integer
+                exclusiveMinimum: 0
+              description: "The issues the check was run for: every pending issue."
+            executionMode:
+              type: string
+              enum:
+                - sequential
+                - parallel
+                - graph
+                - auto-merge
+              description: The plan's execution settings; an epic when it sets none.
+          required:
+            - issues
+            - executionMode
+          additionalProperties: false
+      required:
+        - ok
+        - errors
+        - warnings
+        - assumes
+      additionalProperties: false
+      description: What an epic or auto-merge start of the plan's pending issues would report.
     PlanSpend:
       type: object
       properties:
@@ -14042,6 +14239,11 @@ components:
         - taskCount
       additionalProperties: false
       description: What a plan has cost so far, in USD.
+    PlanStartRefusal:
+      anyOf:
+        - $ref: "#/components/schemas/PlanPreflightRefusal"
+        - $ref: "#/components/schemas/LegacyError"
+      description: 'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.'
     PlannerDraft:
       type: object
       properties:
@@ -14060,14 +14262,20 @@ components:
             - $ref: "#/components/schemas/PlanSpend"
             - type: "null"
           description: What the plan has cost so far; null when it could not be read.
+        preflight:
+          anyOf:
+            - $ref: "#/components/schemas/PlanPreflightReport"
+            - type: "null"
+          description: For a published plan that has not finished and still has pending issues; null otherwise.
       required:
         - draft_id
         - repository
         - name
         - status
         - spend
+        - preflight
       additionalProperties: {}
-      description: A plan draft with its parsed plan, configuration and spend.
+      description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
     PullRequestReadiness:
       type: object
       properties:
@@ -14263,6 +14471,17 @@ components:
         - evaluatedAt
       additionalProperties: false
       description: Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state.
+    QueueRemainingRequest:
+      type: object
+      properties:
+        useEpic:
+          type: boolean
+        autoMerge:
+          type: boolean
+        acknowledgePreflight:
+          description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
+          type: boolean
+      additionalProperties: {}
     RepositoryEvent:
       type: object
       properties:
@@ -14275,6 +14494,7 @@ components:
             - pull_request
             - epic_queue
             - plan_issue
+            - plan
         type:
           type: string
           description: Event type within the domain, for example `head_changed`, `review_scored`, `merged`, `advanced` or `status_changed`.

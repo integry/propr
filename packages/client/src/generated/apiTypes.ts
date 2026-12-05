@@ -981,6 +981,24 @@ export interface IdleWakeAccepted {
   status: "awake";
 }
 
+export interface ImplementPlanIssueRequest {
+  repository?: string;
+  models?: {
+    agent_alias: string;
+    model_name: string;
+  }[];
+  agent_alias?: string;
+  model_name?: string;
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  epicExecution?: "sequential" | "graph";
+  maxParallel?: number;
+  max_cost_usd?: number;
+  /** Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history. */
+  acknowledgePreflight?: boolean;
+  [key: string]: unknown;
+}
+
 export interface InstanceDatabaseExport {
   version: 1;
   instanceId: string;
@@ -1190,6 +1208,48 @@ export interface PlanIssueSpend {
   taskCount: number;
 }
 
+/** One finding of the plan start preflight. */
+export interface PlanPreflightFinding {
+  code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
+  /** Errors refuse an unattended start unless acknowledged; warnings never do. */
+  level: "error" | "warning";
+  /** The selected issue the finding is about; null for plan-wide findings. */
+  issueNumber: number | null;
+  message: string;
+}
+
+/** The preflight of an unattended start that went ahead. */
+export interface PlanPreflightOutcome {
+  errors: PlanPreflightFinding[];
+  warnings: PlanPreflightFinding[];
+  /** True when errors were found and the start went ahead with `acknowledgePreflight: true`; the acknowledgement is journaled as a `plan` / `preflight_acknowledged` repository event. */
+  acknowledged: boolean;
+}
+
+/** An unattended start refused by its preflight; nothing was dispatched and no queue was created. */
+export interface PlanPreflightRefusal {
+  error: string;
+  code: "PREFLIGHT_FAILED";
+  preflight: {
+    errors: PlanPreflightFinding[];
+    warnings: PlanPreflightFinding[];
+  };
+}
+
+/** What an epic or auto-merge start of the plan's pending issues would report. */
+export interface PlanPreflightReport {
+  /** False when there is at least one error. */
+  ok: boolean;
+  errors: PlanPreflightFinding[];
+  warnings: PlanPreflightFinding[];
+  assumes: {
+    /** The issues the check was run for: every pending issue. */
+    issues: number[];
+    /** The plan's execution settings; an epic when it sets none. */
+    executionMode: "sequential" | "parallel" | "graph" | "auto-merge";
+  };
+}
+
 /** What a plan has cost so far, in USD. */
 export interface PlanSpend {
   draftId: string;
@@ -1218,7 +1278,10 @@ export interface PlanSpend {
   taskCount: number;
 }
 
-/** A plan draft with its parsed plan, configuration and spend. */
+/** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
+export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
+
+/** A plan draft with its parsed plan, configuration, spend and, once published, its start preflight. */
 export interface PlannerDraft {
   draft_id: string;
   repository: string;
@@ -1226,6 +1289,8 @@ export interface PlannerDraft {
   status: string;
   /** What the plan has cost so far; null when it could not be read. */
   spend: PlanSpend | null;
+  /** For a published plan that has not finished and still has pending issues; null otherwise. */
+  preflight: PlanPreflightReport | null;
   [key: string]: unknown;
 }
 
@@ -1282,11 +1347,19 @@ export interface PullRequestReadiness {
   evaluatedAt: string;
 }
 
+export interface QueueRemainingRequest {
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  /** Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history. */
+  acknowledgePreflight?: boolean;
+  [key: string]: unknown;
+}
+
 /** One durable repository change event. */
 export interface RepositoryEvent {
   /** Resumes immediately after this event. */
   cursor: string;
-  domain: "pull_request" | "epic_queue" | "plan_issue";
+  domain: "pull_request" | "epic_queue" | "plan_issue" | "plan";
   /** Event type within the domain, for example `head_changed`, `review_scored`, `merged`, `advanced` or `status_changed`. */
   type: string;
   repository: string;
@@ -1717,9 +1790,9 @@ export interface RepositoryEventsQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -1760,9 +1833,9 @@ export interface RepositoryEventsWaitQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
