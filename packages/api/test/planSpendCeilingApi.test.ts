@@ -36,6 +36,13 @@ await mock.module('@propr/core', { namedExports: { ...core,
   safeAddLabel: async () => true, safeRemoveLabel: async () => true, safeUpdateLabels: async () => true,
   getIssueQueue: async () => ({ add: async () => ({}) }),
 } });
+// The real start resolves LLM labels through the agent registry; keep its initialization (and the
+// agent image preparation it starts, which never settles without a worker) out of the test.
+const testAgent = { config: { alias: 'test', type: 'codex', supportedModels: ['model'], defaultModel: 'model', enabled: true } };
+const registry = core.AgentRegistry.getInstance();
+mock.method(registry, 'ensureInitialized', async () => undefined);
+mock.method(registry, 'getAgentByAlias', (alias: string) => alias === 'test' ? testAgent : undefined);
+mock.method(registry, 'getAllAgents', () => [testAgent]);
 const { addPlanningTools } = await import('../mcp/toolsPlanning.js');
 const { createPlannerRoutes } = await import('../routes/plannerRoutes.js');
 const { createImplementIssueHandler } = await import('../routes/planIssueHandlers.js');
@@ -135,6 +142,7 @@ test('the REST implement route stores maxPlanCostUsd and refuses a start at the 
 test('a first REST epic start keeps the requested maxPlanCostUsd when it creates the epic label', async () => {
   // No epic label yet: the start creates the epic PR and stores its label after saving the ceiling.
   await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ baseBranch: 'main' }) });
+  await database('plan_issues').where({ draft_id: planId, issue_number: 10 }).update({ agent_alias: 'test', model_name: 'model' });
   await setPlanningSpend(2);
   const handler = createImplementIssueHandler({ verifyOwnership: async () => ({ authorized: true,
     draft: await database('task_drafts').where({ draft_id: planId }).first() }) }, { enqueueEpics: false });
