@@ -7,6 +7,7 @@ import { PlanTask } from '../../api/plannerApi';
 import PlanIssueRow from './PlanIssueRow';
 import { ListSkeleton } from '../ui/Skeleton';
 import SequentialWarningDialog from './SequentialWarningDialog';
+import { PlanPreflightPromptDialog } from './PlanPreflightDialog';
 import { usePlanIssuesManager, type IssueCreationProgress } from './usePlanIssuesManager';
 import { IssueCreationProgressIndicator } from './IssueCreationProgressIndicator';
 import { ExecutionOptionsToolbar, TasksBeingCreated } from './PlanIssuesManagerToolbar';
@@ -158,7 +159,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
     handleGlobalMultiToggle, handleGlobalMultiModelChange, handleApplyToAll,
     handleAgentChange, handleModelChange,
     handleIssueMultiToggle, handleIssueMultiModelChange,
-    handleRefresh, getUnmergedIssuesBefore,
+    handleRefresh, getUnmergedIssuesBefore, preflightPrompt,
   } = usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoMerge, draftStatus, onCreationComplete });
 
   useEffect(() => { onCreationProgressChange?.(issueCreationProgress); }, [issueCreationProgress, onCreationProgressChange]);
@@ -170,11 +171,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
     setShowSequenceWarning(true);
   }, [isReadOnly]);
 
-  const handleCloseWarning = useCallback(() => {
-    setShowSequenceWarning(false);
-    setPendingImplementIssue(null);
-    setPendingImplementModels(undefined);
-  }, []);
+  const handleCloseWarning = useCallback(() => { setShowSequenceWarning(false); setPendingImplementIssue(null); setPendingImplementModels(undefined); }, []);
 
   const handleProceedAnyway = useCallback(async () => {
     if (isReadOnly) return;
@@ -434,6 +431,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
         onProceed={handleProceedAnyway}
         unmergedIssues={warningUnmergedIssues}
       />
+      <PlanPreflightPromptDialog prompt={preflightPrompt} />
       {executionIntentDialog}
     </div>
   );

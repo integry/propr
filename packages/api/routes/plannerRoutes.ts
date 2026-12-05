@@ -47,7 +47,7 @@ import {
   type DraftExecutionConfig
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight } from '@propr/core';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -233,6 +233,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const parsedDraft = parseDraftJsonFields(draft) as Record<string, unknown> & { task_title?: string };
       parsedDraft.task_title = draft.name;
       parsedDraft.created_by = await projectCreator(draft.user_id);
+      parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
 
       res.json(parsedDraft);
     } catch (error) {

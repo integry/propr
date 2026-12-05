@@ -21,6 +21,7 @@ export const SPECIALIZED_SETTING_NAMES = [
   'ultrafix_max_cycles',
   'ultrafix_pause_seconds',
   'default_max_cost_usd',
+  'plan_unattended_max_issues',
   'agent_run_usage_pause_percent',
   'automation_unproductive_run_threshold',
   'ultrafix_ci_wait_timeout_ms',

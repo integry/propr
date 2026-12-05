@@ -31,6 +31,9 @@ const MAX_PR_REVIEW_PROMPT_LENGTH = 20000;
 export const AGENT_RUN_USAGE_PAUSE_PERCENT_MIN = 50;
 export const AGENT_RUN_USAGE_PAUSE_PERCENT_MAX = 100;
 
+/** Upper bound of `plan_unattended_max_issues`. Mirrors MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
+export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
+
 /**
  * System settings configuration object.
  * These settings control global system behavior. Includes the token-outlier alert settings (`token_outlier_*`), always present in responses.
@@ -145,6 +148,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    * Instance default per-run spend cap in USD (0 = no cap).
    */
   default_max_cost_usd?: number;
+
+  /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
+  plan_unattended_max_issues?: number;
 
   /**
    * Milliseconds an Ultrafix review may wait for blocking CI before the loop stops.
@@ -321,6 +327,9 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    */
   default_max_cost_usd?: number;
 
+  /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
+  plan_unattended_max_issues?: number;
+
   /**
    * Milliseconds an Ultrafix review may wait for blocking CI before the loop stops.
    */
@@ -402,6 +411,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
   "default_max_cost_usd",
+  "plan_unattended_max_issues",
   "ultrafix_ci_wait_timeout_ms",
   "goal_question_max_wait_ms",
   "agent_run_usage_pause_percent",
@@ -415,6 +425,13 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "agent_network_ignore_repository_allow",
   ...TOKEN_OUTLIER_SETTING_NAMES,
 ];
+
+/** Inclusive ranges of the integer settings the config routes validate with validateStrictInt. */
+const INTEGER_SETTING_RANGES = {
+  agent_run_usage_pause_percent: [AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, AGENT_RUN_USAGE_PAUSE_PERCENT_MAX],
+  automation_unproductive_run_threshold: [AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX],
+  plan_unattended_max_issues: [0, MAX_PLAN_UNATTENDED_MAX_ISSUES],
+} as const;
 
 /**
  * Validates if a string is a valid setting key.
@@ -506,11 +523,10 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       return Number(value);
     }
     case "agent_run_usage_pause_percent":
-    case "automation_unproductive_run_threshold": {
+    case "automation_unproductive_run_threshold":
+    case "plan_unattended_max_issues": {
       // Same rule as the config routes (validateStrictInt): an integer within the range.
-      const [min, max] = key === "agent_run_usage_pause_percent"
-        ? [AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, AGENT_RUN_USAGE_PAUSE_PERCENT_MAX]
-        : [AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX];
+      const [min, max] = INTEGER_SETTING_RANGES[key];
       const trimmed = value.trim();
       const parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
       if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {

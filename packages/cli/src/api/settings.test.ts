@@ -85,6 +85,17 @@ test('usage pause percent and unproductive-run threshold are readable and writab
   }
 });
 
+test('unattended plan issue limit accepts 0 (no limit) through 1000', async () => {
+  const { isValidSettingKey, parseSettingValue } = await import('./settings.js');
+  assert.equal(isValidSettingKey('plan_unattended_max_issues'), true);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', '0'), 0);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', ' 25 '), 25);
+  assert.equal(parseSettingValue('plan_unattended_max_issues', '1000'), 1000);
+  for (const value of ['-1', '1001', '2.5', 'many', '']) {
+    assert.throws(() => parseSettingValue('plan_unattended_max_issues', value), /plan_unattended_max_issues: must be an integer from 0 to 1000/);
+  }
+});
+
 test('every scalar setting the API saves is a CLI setting key', async () => {
   const { isValidSettingKey } = await import('./settings.js');
   const source = await readFile(new URL('../../../api/routes/configHelpers.ts', import.meta.url), 'utf8');

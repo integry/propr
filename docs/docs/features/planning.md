@@ -94,6 +94,25 @@ After finalization, ProPR runs the planned work in a controlled way:
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
 
+### Preflight Before An Unattended Run
+
+Starting a plan as an epic or with auto-merge runs it without someone watching each issue, so ProPR first runs a deterministic preflight on the selected issues (no model call). It runs for MCP `implement_plan` with `useEpic` or `autoMerge`, the REST implement route with either (set in the request or in the plan's execution settings), **Queue Remaining**, and Planner Studio's Start buttons. A single issue started by hand without either option has no preflight.
+
+| Check | Code | Level |
+| --- | --- | --- |
+| More issues selected than the instance setting `plan_unattended_max_issues` (default 25; 0 disables this check only) | `ISSUE_COUNT_EXCEEDED` | error |
+| A selected issue's plan item has no acceptance criteria section the review can parse (an `Acceptance criteria` heading followed by a list) | `MISSING_ACCEPTANCE_CRITERIA` | error |
+| A selected issue depends on an issue that is neither selected nor merged (or that was never published) | `UNMET_DEPENDENCY` | error |
+| A selected issue's body is under 200 characters | `SHORT_ISSUE_BODY` | warning |
+| Graph mode with more than 3 issues and no dependencies at all | `GRAPH_WITHOUT_DEPENDENCIES` | warning |
+| No spend ceiling is set on the plan and no instance default applies | `NO_SPEND_CEILING` | warning |
+
+Errors refuse the start: nothing is dispatched and no queue is created. The refusal lists every error and warning at once, each with its code, the issue number where it applies, and a message: MCP answers with error code `PREFLIGHT_FAILED` and `details.preflight`, REST with HTTP 409, `code: "PREFLIGHT_FAILED"` and `preflight: { errors, warnings }`. Warnings never refuse a start; a start that ran the preflight returns it as `preflight` (`errors`, `warnings`, `acknowledged`).
+
+To start anyway, repeat the request with `acknowledgePreflight: true`. ProPR records the acknowledgement in the plan's history as a `plan` / `preflight_acknowledged` event in the [repository event journal](../architecture/repository-event-journal.md), with the acknowledged error codes, the issues they named, who acknowledged them and whether through MCP or REST. In Planner Studio a refused start opens a dialog that lists the errors and warnings and offers **Start anyway**.
+
+To check a plan without starting it, read it: MCP `get_plan` and `GET /api/planner/drafts/{id}` include a `preflight` object for published plans that have not finished. It reports what a start of every pending issue would, in the plan's execution settings (an epic when it sets none); `assumes` names those issues and the mode. The graph-mode warning appears there only when the plan is set to graph mode.
+
 ### Reviewing An Epic Pull Request
 
 Every issue's pull request is reviewed against the epic branch before it merges, so a review of the epic pull request itself (`/review`, or an [`/ultrafix`](./pr-commands.md#ultrafix) cycle) is an integration review rather than a second review of every issue. ProPR finds the epic's plan from its database and gives the reviewer the plan and progress: each plan issue with its state, pull request, dependencies and last review score. The objective becomes the plan name plus each merged issue's title and body summary. The reviewer looks for problems between issues: mismatched interfaces, duplicated helpers, inconsistent naming, earlier work a later issue broke or left dead, merged outcomes that no longer hold, and whole-epic concerns such as migration ordering, documentation and checks that fail only on the combined diff. It also sees the seam files that two or more issues changed and any commits on the epic branch that no issue review covered. Each integration problem it reports names the issues involved. If the plan cannot be found, the epic PR gets an ordinary review. See [Epic pull requests](./pr-commands.md#epic-pull-requests) for the prompt details.
