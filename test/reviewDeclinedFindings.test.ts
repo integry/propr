@@ -94,6 +94,15 @@ describe('collecting declined findings', () => {
         assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), sectionRemoved], BOT), []);
     });
 
+    test('a decline whose explanation is empty or the old placeholder gets no protection from the reviewer', () => {
+        const f2: Decline = { ...F3_DECLINE, findingId: 'F2', reason: 'immaterial', explanation: 'Only reachable from a debug flag.' };
+        const emptied = fixSummary(700, [f2, F3_DECLINE], {
+            editSection: section => section.replace(F3_DECLINE.explanation, '').replace(f2.explanation, 'No explanation was given.'),
+        });
+        assert.deepEqual(collectReviewDeclinedFindings([reviewComment(), emptied], BOT), []);
+        assert.ok(!buildDeclinedFindingsSection([{ ...F3_DECLINE, explanation: '' }]).includes('No explanation was given'));
+    });
+
     test('withdrawing a middle decline by blanking its line keeps the declines after it', () => {
         const f1: Decline = { ...F3_DECLINE, findingId: 'F1', reason: 'immaterial', explanation: 'Only reachable from a debug flag.' };
         const f2: Decline = { ...F3_DECLINE, findingId: 'F2', reason: 'already_fixed', explanation: 'Fixed by the earlier commit.' };

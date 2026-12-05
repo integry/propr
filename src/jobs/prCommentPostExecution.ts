@@ -33,7 +33,7 @@ import { buildCommitMessage } from './prCommentJobUtils.js';
 import { pendingChangePaths, pullRequestTitleFromTaskTitle } from './agentCommitMessage.js';
 import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
 import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
-import { declinesForLoop, resolveDeclinedFindings, type DeclinedFinding } from './reviewFindingDeclines.js';
+import { declinesForLoop, resolveDeclineReports, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import type { AIReviewComment } from './reviewCommentGatherer.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import {
@@ -212,6 +212,7 @@ interface CompletionCommentPublicationOptions {
     visualPreviewEvidence?: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>>['evidence'];
     reviewDigestSection?: string;
     declinedFindings?: DeclinedFinding[];
+    unresolvedDeclines?: UnresolvedDecline[];
 }
 
 async function updateCompletionComment(state: ReadyPostExecutionState, context: PostExecutionContext, body: string) {
@@ -260,6 +261,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
         consumedReviewCommentIds,
         addressedFeedback,
         declinedFindings: options.declinedFindings,
+        unresolvedDeclines: options.unresolvedDeclines,
         visualPreviewSection: hasVisualPreviewContent ? VISUAL_PREVIEW_SLOT : undefined,
         reviewDigestSection: options.reviewDigestSection,
         workspaceLinks: {
@@ -388,7 +390,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedReviewComments, llm, taskUrl, linkedIssue: params.linkedIssue,
         });
         requirePartialExecutionChanges(partial, commitResult, terminationReason);
-        const declinedFindings = resolveDeclinedFindings(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
+        const { declined: declinedFindings, unresolved: unresolvedDeclines } = resolveDeclineReports(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;
 
         const completionComment = await publishCompletionComment({
@@ -403,6 +405,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             visualPreviewEvidence: preparedVisualPreview?.evidence,
             reviewDigestSection,
             declinedFindings,
+            unresolvedDeclines,
         });
         await markExecutionHandoffCommentPublished(state, completionComment.data.html_url);
         correlatedLogger.info({ pullRequestNumber, commitHash: commitResult?.commitHash, commentUrl: completionComment.data.html_url, partial, terminationReason }, partial ? 'Published partial follow-up changes after interrupted execution' : 'Successfully applied follow-up changes');
@@ -410,8 +413,8 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         if (unprocessedReviewComments.length > 0) {
             await markReviewFindingsProcessed(unprocessedReviewComments, {
                 repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey, prProcessingLockToken,
-                // A declined finding is consumed like an addressed one and also recorded as declined.
-                ...(declinedFindings.length > 0 && { declined: declinedFindings }),
+                // A declined finding is consumed and recorded as declined; one declined without an explanation is not consumed.
+                ...(declinedFindings.length > 0 && { declined: declinedFindings }), unresolved: unresolvedDeclines,
             });
         }
 

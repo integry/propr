@@ -10,7 +10,7 @@ import { extractDeclinedFindings } from '@propr/shared';
 
 const { gatherUnprocessedReviewComments, markReviewFindingsProcessed, CLEAR_REVIEW_FINDING_RECORDS_SCRIPT } = await import('../src/jobs/reviewCommentGatherer.js');
 const { resolveReviewFeedback, parseFixSelection, selectedReviewFeedbackIds, formatReviewCommentsSection } = await import('../src/jobs/reviewFindingSelector.js');
-const { resolveDeclinedFindings, withRequiredFindings } = await import('../src/jobs/reviewFindingDeclines.js');
+const { resolveDeclinedFindings, resolveDeclineReports, withRequiredFindings } = await import('../src/jobs/reviewFindingDeclines.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
 const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js');
 
@@ -78,10 +78,10 @@ const AGENT_MESSAGE = [
     'PROPR_DECLINED: F3 | not_reproduced | Ran the concurrent update test 200 times; the state never diverged because the write is already serialized by the queue.',
 ].join('\n');
 
-async function completion(declinedFindings: any[] | undefined, selected: any, summary: string, commit = true) {
+async function completion(declinedFindings: any[] | undefined, selected: any, summary: string, commit = true, unresolvedDeclines?: any[]) {
     return buildCompletionComment(commit ? { commitHash: 'abcdef1234' } : null, [], {
         changesSummary: summary, commitMessage: 'Fix review feedback', llm: undefined, authorsText: '@octocat',
-        addressedFeedback: selected, declinedFindings,
+        addressedFeedback: selected, declinedFindings, unresolvedDeclines,
     }, { success: true, modifiedFiles: [], summary } as any);
 }
 
@@ -222,5 +222,44 @@ describe('declined review findings', () => {
         assert.deepEqual(declined.map(decline => decline.findingId), ['F2']);
         await markReviewFindingsProcessed(second.comments, { ...options, declined });
         assert.deepEqual([...sets.get('processed-review-comments:o:r:1:declined')!], [`${REVIEW_COMMENT_ID}:F:F2`]);
+    });
+    test('a decline without an explanation is refused: not published as declined, not consumed, and selected again by bare /fix', async () => {
+        const { sets, warnings, logger, options } = harness();
+        const first = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection(''));
+        const message = ['Fixed F1 and F2.', '', 'PROPR_DECLINED: F3 | not_reproduced |', '', 'PROPR_DECLINED: F2 | immaterial |   '].join('\n');
+        const { reports, prose } = extractDeclinedFindings(message);
+        assert.deepEqual(reports.map(report => [report.id, report.reason, report.explanation]), [['F3', 'not_reproduced', ''], ['F2', 'immaterial', '']]);
+
+        const resolution = resolveDeclineReports(reports, first.comments, logger as any);
+        assert.deepEqual(resolution.declined, []);
+        assert.deepEqual(resolution.unresolved, [{ findingId: 'F3', commentId: REVIEW_COMMENT_ID }, { findingId: 'F2', commentId: REVIEW_COMMENT_ID }]);
+        assert.equal(warnings.filter(warning => /no explanation was given; the finding stays unresolved/.test(warning)).length, 2);
+        assert.deepEqual(resolveDeclinedFindings(reports, first.comments, logger as any), []);
+
+        const body = await completion(resolution.declined, selectedReviewFeedbackIds(first.comments), prose, true, resolution.unresolved);
+        assert.match(body, /^> Addressed finding F1$/m);
+        assert.ok(!body.includes('## Declined Findings'));
+        assert.ok(!body.includes('propr:declined-finding'));
+        assert.ok(!body.includes('No explanation was given'));
+        assert.match(body, /## Unresolved Findings\n\n- \*\*F3\*\*: declined without an explanation[^\n]*remains open/);
+
+        await markReviewFindingsProcessed(first.comments, { ...options, declined: resolution.declined, unresolved: resolution.unresolved });
+        assert.equal(sets.get('processed-review-comments:o:r:1:findings')!.has('501:F:F1'), true);
+        assert.equal(sets.get('processed-review-comments:o:r:1:findings')!.has('501:F:F3'), false);
+        assert.equal(sets.get('processed-review-comments:o:r:1:findings')!.has('501:F:F2'), false);
+        assert.equal(sets.get('processed-review-comments:o:r:1:declined'), undefined);
+
+        const regathered = await gatherUnprocessedReviewComments(reviewComments(), options);
+        assert.equal(regathered.some(comment => comment.declinedFindings?.length), false);
+        assert.deepEqual(resolveReviewFeedback(regathered, parseFixSelection('')).selected.findingIds, ['F2', 'F3']);
+    });
+
+    test('an explained decline of the same finding still wins over an unexplained one', async () => {
+        const { logger, options } = harness();
+        const first = resolveReviewFeedback(await gatherUnprocessedReviewComments(reviewComments(), options), parseFixSelection(''));
+        const { reports } = extractDeclinedFindings(['PROPR_DECLINED: F3 | immaterial |', '', 'PROPR_DECLINED: F3 | immaterial | Only reachable behind a debug flag.'].join('\n'));
+        const resolution = resolveDeclineReports(reports, first.comments, logger as any);
+        assert.deepEqual(resolution.declined.map(decline => [decline.findingId, decline.explanation]), [['F3', 'Only reachable behind a debug flag.']]);
+        assert.deepEqual(resolution.unresolved, []);
     });
 });

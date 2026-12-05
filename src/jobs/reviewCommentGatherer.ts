@@ -343,10 +343,13 @@ export async function markReviewFindingsProcessed(
         prProcessingLockToken: string;
         /** Selected findings the run declined: consumed like the rest and also recorded as declined. */
         declined?: ReadonlyArray<{ commentId: number; findingId: string }>;
+        /** Selected findings the run neither addressed nor validly declined: left unconsumed. */
+        unresolved?: ReadonlyArray<{ commentId: number; findingId: string }>;
     },
 ): Promise<void> {
+    const unresolved = new Set((options.unresolved ?? []).map(entry => findingConsumptionKey(entry.commentId, 'F', entry.findingId)));
     const keys = comments.flatMap(comment => [
-        ...comment.actionableFindings.map(finding => findingConsumptionKey(comment.id, 'F', finding.id)),
+        ...comment.actionableFindings.map(finding => findingConsumptionKey(comment.id, 'F', finding.id)).filter(key => !unresolved.has(key)),
         ...comment.suggestions.map(suggestion => findingConsumptionKey(comment.id, 'S', suggestion.id)),
     ]);
     if (keys.length === 0) return;

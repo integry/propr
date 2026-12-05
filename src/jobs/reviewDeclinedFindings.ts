@@ -53,6 +53,8 @@ const MAX_REQUIRED_BEHAVIOR_CHARS = 600;
 const MAX_EXPLANATION_CHARS = 800;
 
 const DECLINE_MARKER_LINE = /^<!-- propr:declined-finding finding-id=(F[1-9]\d*) review-comment-id=([1-9]\d*) reason=([a-z_]+) -->$/;
+/** What earlier fix summaries printed for a decline without an explanation. */
+const MISSING_EXPLANATION_PLACEHOLDER = 'No explanation was given.';
 const SECTION_HEADING = /^##[ \t]+Declined Findings[ \t]*$/i;
 const SECTION_ITEM = /^- \*\*(F[1-9]\d*)\*\* \(`([a-z_]+)`\):[ \t]*(.*)$/;
 
@@ -153,8 +155,9 @@ export function collectReviewDeclinedFindings(
         const items = sectionItems(comment.body!.replace(/\r\n?/g, '\n').split('\n'));
         for (const marker of found) {
             const explanation = items.get(marker.findingId);
-            // The item was removed from the section: the decline is withdrawn.
-            if (explanation === undefined) continue;
+            // The item was removed from the section, or it has no explanation (including the
+            // placeholder earlier summaries printed for one): a decline needs one.
+            if (!explanation || explanation === MISSING_EXPLANATION_PLACEHOLDER) continue;
             if (!parsedReviews.has(marker.reviewCommentId)) parsedReviews.set(marker.reviewCommentId, reviewFindings(byId.get(marker.reviewCommentId)));
             const original = parsedReviews.get(marker.reviewCommentId)?.get(marker.findingId);
             declines.set(`${marker.reviewCommentId}:${marker.findingId}`, {
@@ -178,7 +181,7 @@ function formatDecline(decline: ReviewDeclinedFinding): string {
         : `review comment ${decline.reviewCommentId}, which is no longer available`;
     const lines = [`- ${heading} — declined as \`${decline.reason}\` (${source}; fix summary comment ${decline.summaryCommentId})`];
     if (decline.requiredBehavior) lines.push(`  - Required behavior: ${bound(decline.requiredBehavior, MAX_REQUIRED_BEHAVIOR_CHARS)}`);
-    lines.push(`  - Fix agent's explanation: ${bound(decline.explanation, MAX_EXPLANATION_CHARS) || 'No explanation was given.'}`);
+    lines.push(`  - Fix agent's explanation: ${bound(decline.explanation, MAX_EXPLANATION_CHARS)}`);
     return lines.join('\n');
 }
 

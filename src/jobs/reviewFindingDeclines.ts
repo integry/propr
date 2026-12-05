@@ -81,26 +81,52 @@ export function declinePolicySection(selectedComments: readonly AIReviewComment[
     return lines.join('\n');
 }
 
+/** A selected finding the agent declined without an explanation: neither declined nor addressed. */
+export interface UnresolvedDecline {
+    findingId: string;
+    /** The review comment the finding came from. */
+    commentId: number;
+}
+
+export interface DeclineResolution {
+    /** Declines the host accepted. */
+    declined: DeclinedFinding[];
+    /**
+     * Selected findings whose only decline line has no explanation. The decline
+     * is refused, and the finding is not counted as addressed either: it stays
+     * unconsumed so a later `/fix` selects it again.
+     */
+    unresolved: UnresolvedDecline[];
+}
+
 /**
  * The declines the host accepts from the agent's reports. A report is ignored,
  * with a warning, when its id is not a selected finding, its reason is not one
  * of the four, the finding was selected again after an earlier decline, or the
- * same finding was already declined in this report.
+ * same finding was already declined in this report. A report for any other
+ * selected finding without an explanation is refused and leaves the finding
+ * unresolved, unless another line declines it with one.
  */
-export function resolveDeclinedFindings(
+export function resolveDeclineReports(
     reports: readonly DeclinedFindingReport[] | undefined,
     selectedComments: readonly AIReviewComment[],
     logger: Pick<Logger, 'warn'>,
-): DeclinedFinding[] {
-    if (!reports?.length) return [];
+): DeclineResolution {
+    if (!reports?.length) return { declined: [], unresolved: [] };
     const owners = new Map<string, number>();
     for (const comment of selectedComments) {
         for (const finding of comment.actionableFindings) owners.set(finding.id.toUpperCase(), comment.id);
     }
     const mustImplement = new Set(selectedComments.flatMap(comment => comment.mustImplementFindingIds ?? []));
     const accepted: DeclinedFinding[] = [];
+    const unexplained = new Map<string, number>();
     for (const report of reports) {
         const commentId = owners.get(report.id);
+        if (commentId !== undefined && !mustImplement.has(report.id) && !report.explanation.trim()) {
+            logger.warn({ findingId: report.id, reason: report.reason }, `Refusing ${DECLINE_MARKER} line: no explanation was given; the finding stays unresolved`);
+            unexplained.set(report.id, commentId);
+            continue;
+        }
         const problem = !isDeclineReason(report.reason) ? 'unknown reason'
             : commentId === undefined ? 'id is not a selected finding'
                 : mustImplement.has(report.id) ? 'finding was declined before and selected again explicitly; it may not be declined'
@@ -112,7 +138,19 @@ export function resolveDeclinedFindings(
         }
         accepted.push({ findingId: report.id, commentId: commentId!, reason: report.reason as DeclineReason, explanation: report.explanation });
     }
-    return accepted;
+    const unresolved = [...unexplained]
+        .filter(([findingId]) => !accepted.some(decline => decline.findingId === findingId))
+        .map(([findingId, commentId]) => ({ findingId, commentId }));
+    return { declined: accepted, unresolved };
+}
+
+/** The declines the host accepts; see {@link resolveDeclineReports}. */
+export function resolveDeclinedFindings(
+    reports: readonly DeclinedFindingReport[] | undefined,
+    selectedComments: readonly AIReviewComment[],
+    logger: Pick<Logger, 'warn'>,
+): DeclinedFinding[] {
+    return resolveDeclineReports(reports, selectedComments, logger).declined;
 }
 
 /** Accepted declines handed to the Ultrafix loop; nothing without declines, so such a result is unchanged. */
@@ -121,14 +159,29 @@ export function declinesForLoop(declined: readonly DeclinedFinding[]): { decline
 }
 
 /** The `> Addressed …` line of a `/fix` completion comment, naming declined findings separately. */
-export function buildReviewFeedbackOutcomeLine(addressed: ReviewFeedbackSelection | undefined, declined: readonly DeclinedFinding[]): string {
-    const line = addressed ? describeReviewFeedbackOutcome(addressed, declined.map(decline => decline.findingId)) : '';
+export function buildReviewFeedbackOutcomeLine(
+    addressed: ReviewFeedbackSelection | undefined,
+    declined: readonly DeclinedFinding[],
+    unresolved: readonly UnresolvedDecline[] = [],
+): string {
+    const open = new Set(unresolved.map(entry => entry.findingId));
+    const selection = addressed && open.size > 0
+        ? { ...addressed, findingIds: addressed.findingIds.filter(id => !open.has(id)) }
+        : addressed;
+    const line = selection ? describeReviewFeedbackOutcome(selection, declined.map(decline => decline.findingId)) : '';
     return line ? `> ${line}\n\n` : '';
 }
 
 /** The **Declined findings** section; empty without declines. */
 export function buildDeclinedFindingsSection(declined: readonly DeclinedFinding[], redact: (text: string) => string = text => text): string {
     if (declined.length === 0) return '';
-    const items = declined.map(decline => `- **${decline.findingId}** (\`${decline.reason}\`): ${redact(decline.explanation) || 'No explanation was given.'}`);
+    const items = declined.map(decline => `- **${decline.findingId}** (\`${decline.reason}\`): ${redact(decline.explanation)}`);
     return `## Declined Findings\n\n${items.join('\n')}\n\n`;
+}
+
+/** The section naming findings declined without an explanation; empty without any. */
+export function buildUnresolvedDeclinesSection(unresolved: readonly UnresolvedDecline[]): string {
+    if (unresolved.length === 0) return '';
+    const items = unresolved.map(entry => `- **${entry.findingId}**: declined without an explanation, so the decline was not accepted. The finding was not addressed and remains open for the next \`/fix\`.`);
+    return `## Unresolved Findings\n\n${items.join('\n')}\n\n`;
 }

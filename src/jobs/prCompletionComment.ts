@@ -11,7 +11,7 @@ import {
 import { buildMetricsSection } from './prCommentJobUtils.js';
 import { buildAttributionLine, buildSlashCommandsBlock } from '../shared/slashCommandsBlock.js';
 import { buildAcceptedRequestMarkers, buildDeclinedFindingMarkers, buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { buildDeclinedFindingsSection, buildReviewFeedbackOutcomeLine, type DeclinedFinding } from './reviewFindingDeclines.js';
+import { buildDeclinedFindingsSection, buildReviewFeedbackOutcomeLine, buildUnresolvedDeclinesSection, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import { describeUncommittedFiles, quoteBlockerExplanation } from './blockedRunText.js';
 import { describeAgentTermination, resolveAgentTerminationReason, sanitizeAgentReport, redactSecrets, VISUAL_PREVIEW_DIRECTORY, redactVisualPreviewPaths } from '@propr/core';
 import { committedFilesList, isUnfinishedRun, stripDeclinedFindingLines, stripProprAgentTrailer, unfinishedRunWarning } from '@propr/shared';
@@ -52,6 +52,8 @@ export interface CommentContext {
     addressedFeedback?: ReviewFeedbackSelection;
     /** Selected findings the agent declined, already validated against the selection. */
     declinedFindings?: DeclinedFinding[];
+    /** Selected findings declined without an explanation: refused declines, left unresolved. */
+    unresolvedDeclines?: UnresolvedDecline[];
     visualPreviewSection?: string;
     /** Rendered review digest of the follow-up commit; empty or absent without a diff. */
     reviewDigestSection?: string;
@@ -179,6 +181,13 @@ function buildAddressedFeedbackLine(addressed: ReviewFeedbackSelection | undefin
     return `> Addressed ${describeReviewFeedbackSelection(addressed)}\n\n`;
 }
 
+/** The scope line; it names declined and unresolved findings separately only when there are any. */
+function buildOutcomeLine(addressed: ReviewFeedbackSelection | undefined, declined: readonly DeclinedFinding[], unresolved: readonly UnresolvedDecline[]): string {
+    return declined.length > 0 || unresolved.length > 0
+        ? buildReviewFeedbackOutcomeLine(addressed, declined, unresolved)
+        : buildAddressedFeedbackLine(addressed);
+}
+
 /** The follow-up commit's review digest, then what a partial run left undone. */
 function buildDigestAndRemainingWork(reviewDigestSection: string | undefined, partial: boolean): string {
     const remaining = partial
@@ -264,8 +273,9 @@ export async function buildCompletionComment(
 ): Promise<string> {
     const { changesSummary, commitMessage, llm, authorsText, undoContext, taskUrl, consumedReviewCommentIds, addressedFeedback, visualPreviewSection } = commentContext;
     const declined = commentContext.declinedFindings ?? [];
-    const addressedLine = declined.length > 0 ? buildReviewFeedbackOutcomeLine(addressedFeedback, declined) : buildAddressedFeedbackLine(addressedFeedback);
-    const declinedSection = buildDeclinedFindingsSection(declined, redactSecrets);
+    const unresolved = commentContext.unresolvedDeclines ?? [];
+    const addressedLine = buildOutcomeLine(addressedFeedback, declined, unresolved);
+    const declinedSection = buildDeclinedFindingsSection(declined, redactSecrets) + buildUnresolvedDeclinesSection(unresolved);
     const { terminationReason, partial, unfinished, unfinishedWarning, noChangeWarning, unconfirmed } = describeRunOutcome(claudeResult);
 
     const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(text), commentContext.workspaceLinks);
