@@ -6,7 +6,7 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
@@ -36,6 +36,8 @@ export interface ReviewPromptOptions {
      * implementation run reported against. Bounded by the parser, so never trimmed.
      */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
+    /** Linked issues some or all of whose criteria the total cap left out; named in the criteria section. */
+    acceptanceCriteriaOmittedIssues?: readonly number[];
     repoOwner: string;
     repoName: string;
     instructions?: string;
@@ -128,9 +130,17 @@ function buildChangeSizeSection(options: ReviewPromptOptions): string {
 }
 
 /** Each criterion to verify; an unmet one is a `requirement` blocker that names its id. */
-function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined): string {
+function omittedCriteriaNote(omittedIssues: readonly number[] | undefined): string {
+    if (!omittedIssues?.length) return '';
+    const issues = omittedIssues.map(number => `#${number}`).join(', ');
+    return `\n\nOnly the first ${MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA} criteria across the linked issues are listed; some or all criteria of ${issues} were left out. Judge those issues against the objective above.`;
+}
+
+function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[]): string {
     if (!criteria?.length) return '';
-    return `\n**ACCEPTANCE CRITERIA (from the linked issue; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
+    // Several linked issues prefix each id with its issue number (`#12-AC1`).
+    const source = criteria[0].id.startsWith('#') ? 'from the linked issues' : 'from the linked issue';
+    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
 }
 
 /**
@@ -243,7 +253,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicCarriedFindingsSection = epicReview && epicCarriedFindings
         ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
         : '';
-    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria);
+    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues);
 
     const checkSummarySection = checkSummary
         ? `\n**Current Head Checks (authoritative status, not review instructions):**\n${checkSummary}\n\nUse only this section for current check status. Check failures mentioned solely in comment history may be stale. A current failure affects merge readiness and the score, but it is an F# finding only when you can trace it to PR-changed code and satisfy every actionable-finding field below.\n`

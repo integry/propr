@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
-  evaluateAcceptanceCriteria, extractAcceptanceCriteria, formatAcceptanceCriteriaList,
+  MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA,
+  evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, formatAcceptanceCriteriaList,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -449,4 +450,48 @@ test('keeps the whitespace within a criterion and its evidence as written', () =
   assert.deepEqual(extractAcceptanceCriteria(body)[0], { id: 'AC1', text: 'Preserve the exact string `a  b`.' });
   const [result] = evaluateAcceptanceCriteria(extractAcceptanceCriteria(body).slice(0, 1), '- AC1: met — `test/a  b.test.ts` and `x\t\ty`');
   assert.equal(result.evidence, '`test/a  b.test.ts` and `x\t\ty`');
+});
+
+const criteriaBody = (...items: string[]) => `## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;
+
+test('one linked issue keeps the plain ids', () => {
+  const body = criteriaBody('Parses the list', 'Shows the checklist');
+  assert.deepEqual(extractLinkedIssuesAcceptanceCriteria([{ number: 12, body }]), { criteria: extractAcceptanceCriteria(body), omittedIssueNumbers: [] });
+  assert.deepEqual(extractAcceptanceCriteria(body).map(criterion => criterion.id), ['AC1', 'AC2']);
+});
+
+test('several linked issues list every set in link order with issue-prefixed ids', () => {
+  const result = extractLinkedIssuesAcceptanceCriteria([
+    { number: 4003, body: criteriaBody('a1', 'a2') }, { number: 4001, body: criteriaBody('b1') }, { number: 4002, body: 'none' }, { number: 4004, body: criteriaBody('c1') },
+  ]);
+  assert.deepEqual(result.criteria, [
+    { id: '#4003-AC1', text: 'a1' }, { id: '#4003-AC2', text: 'a2' }, { id: '#4001-AC1', text: 'b1' }, { id: '#4004-AC1', text: 'c1' },
+  ]);
+  assert.deepEqual(result.omittedIssueNumbers, []);
+  assert.equal(formatAcceptanceCriteriaList(result.criteria).split('\n')[1], '- #4003-AC2: a2');
+});
+
+test('each linked issue keeps its own limit and the total cap names the issues left out', () => {
+  const many = criteriaBody(...Array.from({ length: 25 }, (_, index) => `item ${index + 1}`));
+  const result = extractLinkedIssuesAcceptanceCriteria([1, 2, 3, 4, 5].map(number => ({ number, body: many })));
+  assert.equal(result.criteria.length, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA);
+  assert.equal(result.criteria.filter(criterion => criterion.id.startsWith('#1-')).length, MAX_ACCEPTANCE_CRITERIA);
+  assert.equal(result.criteria.at(-1)!.id, `#3-AC${MAX_ACCEPTANCE_CRITERIA}`);
+  assert.deepEqual(result.omittedIssueNumbers, [4, 5]);
+
+  const partial = extractLinkedIssuesAcceptanceCriteria([1, 2, 3].map(number => ({ number, body: many }))
+    .concat({ number: 9, body: criteriaBody('x', 'y') }).map((issue, index) => (index === 2 ? { ...issue, body: criteriaBody(...Array.from({ length: 19 }, (_, i) => `z${i}`)) } : issue)));
+  assert.equal(partial.criteria.length, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA);
+  assert.deepEqual(partial.omittedIssueNumbers, [9], 'an issue only partly listed is named');
+});
+
+test('a statement about an issue-prefixed id is matched to that criterion', () => {
+  const criteria = [{ id: '#4003-AC1', text: 'a' }, { id: '#4003-AC2', text: 'b' }, { id: '#4004-AC2', text: 'c' }];
+  const results = evaluateAcceptanceCriteria(criteria, [
+    '- #4003-AC1: met — `src/a.ts`',
+    '- **#4003-AC2:** not met — the list is never rendered',
+    '- AC2: met — an unprefixed id names no criterion here',
+  ].join('\n'));
+  assert.deepEqual(results.map(result => [result.id, result.status]), [['#4003-AC1', 'met'], ['#4003-AC2', 'not_met'], ['#4004-AC2', 'not_addressed']]);
+  assert.equal(results[1].evidence, 'the list is never rendered');
 });
