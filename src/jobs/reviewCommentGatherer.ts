@@ -64,6 +64,10 @@ export interface AIReviewComment {
     reviewStatus: ReviewOutputStatus;
     /** Whether the review omitted any PR diff files or ranges. */
     isPartial: boolean;
+    /** Consumed findings a prior run declined: selectable again only by naming their identifier. */
+    declinedFindings?: ActionableFinding[];
+    /** Previously declined findings selected again explicitly; this run may not decline them. */
+    mustImplementFindingIds?: string[];
 }
 
 export interface PendingReviewState {
@@ -131,6 +135,11 @@ function getProcessedReviewFindingsKey(repoOwner: string, repoName: string, pull
     return `${getProcessedReviewCommentsKey(repoOwner, repoName, pullRequestNumber)}:findings`;
 }
 
+/** Sibling of the consumed-findings set: the consumed records a run declined, same member format. */
+export function getDeclinedReviewFindingsKey(repoOwner: string, repoName: string, pullRequestNumber: number): string {
+    return `${getProcessedReviewCommentsKey(repoOwner, repoName, pullRequestNumber)}:declined`;
+}
+
 function findingConsumptionKey(commentId: number, kind: 'F' | 'S', findingId: string): string {
     return `${commentId}:${kind}:${findingId.toUpperCase()}`;
 }
@@ -162,17 +171,21 @@ export async function gatherUnprocessedReviewComments(
     const redisKey = getProcessedReviewCommentsKey(repoOwner, repoName, pullRequestNumber);
     let processedIds: Set<string>;
     let processedFindings: Set<string>;
+    let declinedFindings: Set<string>;
     try {
-        const [members, findingMembers] = await Promise.all([
+        const [members, findingMembers, declinedMembers] = await Promise.all([
             redisClient.smembers(redisKey),
             redisClient.smembers(getProcessedReviewFindingsKey(repoOwner, repoName, pullRequestNumber)),
+            redisClient.smembers(getDeclinedReviewFindingsKey(repoOwner, repoName, pullRequestNumber)),
         ]);
         processedIds = new Set(members);
         processedFindings = new Set(findingMembers);
+        declinedFindings = new Set(declinedMembers ?? []);
     } catch (err) {
         correlatedLogger.warn({ error: (err as Error).message }, 'Failed to load processed review findings from Redis, treating all as unprocessed');
         processedIds = new Set();
         processedFindings = new Set();
+        declinedFindings = new Set();
     }
 
     // 3. Return only recent comments not yet processed.
@@ -197,6 +210,11 @@ export async function gatherUnprocessedReviewComments(
         const suggestions = parsedReview.suggestions.filter(suggestion =>
             !processedFindings.has(findingConsumptionKey(comment.id, 'S', suggestion.id)),
         );
+        // A declined finding is consumed like an addressed one, but naming it explicitly selects it again.
+        const declined = parsedReview.actionableFindings.filter(finding => {
+            const key = findingConsumptionKey(comment.id, 'F', finding.id);
+            return processedFindings.has(key) && declinedFindings.has(key);
+        });
         unprocessed.push({
             id: comment.id,
             body: formatActionableFindings(actionableFindings),
@@ -207,6 +225,7 @@ export async function gatherUnprocessedReviewComments(
             score: parsedReview.score,
             reviewStatus: parsedReview.status,
             isPartial: PARTIAL_REVIEW_MARKER_RE.test(comment.body!),
+            ...(declined.length > 0 && { declinedFindings: declined }),
         });
     }
 
@@ -311,6 +330,8 @@ export async function markReviewFindingsProcessed(
     options: Pick<GatherOptions, 'repoOwner' | 'repoName' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger'> & {
         prProcessingLockKey: string;
         prProcessingLockToken: string;
+        /** Selected findings the run declined: consumed like the rest and also recorded as declined. */
+        declined?: ReadonlyArray<{ commentId: number; findingId: string }>;
     },
 ): Promise<void> {
     const keys = comments.flatMap(comment => [
@@ -319,34 +340,40 @@ export async function markReviewFindingsProcessed(
     ]);
     if (keys.length === 0) return;
 
-    const {
-        repoOwner,
-        repoName,
-        pullRequestNumber,
-        redisClient,
-        correlatedLogger,
-        prProcessingLockKey,
-        prProcessingLockToken,
-    } = options;
-    const redisKey = getProcessedReviewFindingsKey(repoOwner, repoName, pullRequestNumber);
-    const TTL_SECONDS = 30 * 24 * 3600;
+    const { repoOwner, repoName, pullRequestNumber, correlatedLogger } = options;
+    const declined = (options.declined ?? []).map(decline => findingConsumptionKey(decline.commentId, 'F', decline.findingId));
     try {
-        const marked = await redisClient.eval(
-            MARK_REVIEW_FINDINGS_PROCESSED_SCRIPT,
-            2,
-            prProcessingLockKey,
-            redisKey,
-            prProcessingLockToken,
-            TTL_SECONDS,
-            ...keys,
-        );
-        if (Number(marked) !== 1) {
-            throw new PRProcessingLeaseLostError('PR processing lock changed before review feedback was consumed');
+        // Declines first: a declined member only matters once its record is consumed.
+        if (declined.length > 0) {
+            await addFencedSetMembers(getDeclinedReviewFindingsKey(repoOwner, repoName, pullRequestNumber), declined, options);
+            correlatedLogger.info({ pullRequestNumber, declined }, 'Recorded declined AI review findings');
         }
+        await addFencedSetMembers(getProcessedReviewFindingsKey(repoOwner, repoName, pullRequestNumber), keys, options);
         correlatedLogger.info({ pullRequestNumber, findingCount: keys.length }, 'Marked selected AI review findings as processed');
     } catch (err) {
         if (err instanceof PRProcessingLeaseLostError) throw err;
         correlatedLogger.warn({ error: (err as Error).message }, 'Failed to mark selected review findings as processed in Redis');
+    }
+}
+
+/** Adds members to a record set only while this attempt still holds the PR processing lock. */
+async function addFencedSetMembers(
+    redisKey: string,
+    members: string[],
+    options: { redisClient: Redis; prProcessingLockKey: string; prProcessingLockToken: string },
+): Promise<void> {
+    const TTL_SECONDS = 30 * 24 * 3600;
+    const marked = await options.redisClient.eval(
+        MARK_REVIEW_FINDINGS_PROCESSED_SCRIPT,
+        2,
+        options.prProcessingLockKey,
+        redisKey,
+        options.prProcessingLockToken,
+        TTL_SECONDS,
+        ...members,
+    );
+    if (Number(marked) !== 1) {
+        throw new PRProcessingLeaseLostError('PR processing lock changed before review feedback was consumed');
     }
 }
 
