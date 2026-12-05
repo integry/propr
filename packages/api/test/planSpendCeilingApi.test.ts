@@ -22,7 +22,11 @@ await mock.module('../../core/src/utils/eventPublisher.js', { namedExports: { ..
   getEventPublisher: () => ({ publishActivity: async () => true, publishNotificationUpdate: async () => true }),
 } });
 const core = await import('@propr/core');
+// Plan starts record the issue's remaining plan budget (and any run cost cap) in Redis; keep it out of the test.
+const planBudgets: Array<{ issueNumber: number; remainingUsd: number | null }> = [];
 await mock.module('@propr/core', { namedExports: { ...core,
+  storeIssuePlanBudget: async (_repository: string, issueNumber: number, remainingUsd: number | null) => { planBudgets.push({ issueNumber, remainingUsd }); },
+  storeIssueCostCapOverride: async () => undefined,
   loadAgents: async () => [{ enabled: true, alias: 'test', supportedModels: ['model'] }],
   loadSyntheticAgents: async () => [],
   // A first epic start creates the epic PR; GitHub stays out of the test.
@@ -33,7 +37,8 @@ await mock.module('@propr/core', { namedExports: { ...core,
     return api;
   },
   loadPrimaryProcessingLabels: async () => ['AI'],
-  safeAddLabel: async () => true, safeRemoveLabel: async () => true, safeUpdateLabels: async () => true,
+  safeAddLabel: async () => true, safeRemoveLabel: async () => true,
+  safeUpdateLabels: async () => ({ success: true, removed: [], added: [], errors: [] }),
   getIssueQueue: async () => ({ add: async () => ({}) }),
 } });
 // The real start resolves LLM labels through the agent registry; keep its initialization (and the
@@ -96,6 +101,7 @@ beforeEach(async () => {
     context_config: JSON.stringify({ epicLabel: 'base-epic' }) });
   await database('plan_issues').insert([10, 20].map(issue_number => ({ draft_id: planId, repository, issue_number, status: 'pending' })));
   dispatches.length = 0;
+  planBudgets.length = 0;
 });
 
 test('implement_plan with maxPlanCostUsd stores the ceiling, and get_plan returns it with the spend', async () => {
@@ -150,6 +156,9 @@ test('a first REST epic start keeps the requested maxPlanCostUsd when it creates
   const res = { status(code: number) { response.status = code; return res; }, json(value: unknown) { response.body = value; return res; } };
   await handler({ params: { id: planId, issueNumber: '10' }, user: { id: 'user', login: 'owner' },
     body: { useEpic: true, maxPlanCostUsd: 25, models } } as never, res as never);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  // The dispatched issue's run is capped at what is left of the plan's ceiling.
+  assert.deepEqual(planBudgets, [{ issueNumber: 10, remainingUsd: 23 }]);
   const stored = await contextConfig();
   assert.equal(stored.epicLabel, 'base-new-epic', JSON.stringify(response.body));
   assert.equal(stored.epicPrNumber, 77);
