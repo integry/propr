@@ -93,8 +93,9 @@ Each writer reads the rows it changes, with their prior status, in the same tran
 | Type | Written by | Payload |
 | --- | --- | --- |
 | `preflight_acknowledged` | `recordPlanPreflightAcknowledged`, after an epic or auto-merge start that passed `acknowledgePreflight: true` over preflight errors went ahead | `codes` (acknowledged error codes), `errorIssues`, `warningCodes`, `issueCount`, `acknowledgedBy`, `source` (`mcp` or `rest`) |
+| `paused` | `pausePlanForSpendCeiling`, when the plan's spend reached its [spend ceiling](../features/planning.md#spend-ceiling) before it started an issue | `reason` (`spend_ceiling`), `spentUsd`, `ceilingUsd`, `source` (`plan` or `instance_default`) |
 
-Each acknowledged start appends one event (no dedupe key). The append publishes a `plan` activity event with change `progressed`.
+Each acknowledged start appends one event (no dedupe key). A `paused` event is appended in the same transaction as the guarded write that paused the plan, so repeated observers of the ceiling append one. The append publishes a `plan` activity event with change `progressed`.
 
 ## Realtime
 

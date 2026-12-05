@@ -399,6 +399,7 @@ export {
     loadUltrafixMaxCycles, saveUltrafixMaxCycles,
     loadUltrafixPauseSeconds, saveUltrafixPauseSeconds,
     loadDefaultMaxCostUsd, saveDefaultMaxCostUsd,
+    loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
     loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,
     DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES,
     loadUltrafixCiWaitTimeoutMs,

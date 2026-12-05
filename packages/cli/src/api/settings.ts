@@ -149,6 +149,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    */
   default_max_cost_usd?: number;
 
+  /** Instance default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none). */
+  default_max_plan_cost_usd?: number;
+
   /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
   plan_unattended_max_issues?: number;
 
@@ -327,6 +330,9 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    */
   default_max_cost_usd?: number;
 
+  /** Instance default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none). */
+  default_max_plan_cost_usd?: number;
+
   /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
   plan_unattended_max_issues?: number;
 
@@ -411,6 +417,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
   "default_max_cost_usd",
+  "default_max_plan_cost_usd",
   "plan_unattended_max_issues",
   "ultrafix_ci_wait_timeout_ms",
   "goal_question_max_wait_ms",
@@ -564,11 +571,12 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
-    case "default_max_cost_usd": {
+    case "default_max_cost_usd":
+    case "default_max_plan_cost_usd": {
       const trimmed = value.trim().replace(/^\$/, "");
       const parsed = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
       if (!Number.isFinite(parsed) || parsed > 100000) {
-        throw new Error(`Invalid value for ${key}: must be a USD amount from 0 (no cap) to 100000`);
+        throw new Error(`Invalid value for ${key}: must be a USD amount from 0 (${key === "default_max_cost_usd" ? "no cap" : "no ceiling"}) to 100000`);
       }
       return parsed;
     }

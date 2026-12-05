@@ -37,6 +37,10 @@ export function issueCostCapOverrideKey(repository: string, issueNumber: number)
     return `propr:cost-cap:override:${repository.toLowerCase()}#${issueNumber}`;
 }
 
+export function issuePlanBudgetKey(repository: string, issueNumber: number): string {
+    return `propr:cost-cap:plan-budget:${repository.toLowerCase()}#${issueNumber}`;
+}
+
 export function runCostCapKey(taskId: string): string {
     return `propr:cost-cap:task:${taskId}`;
 }
@@ -55,6 +59,23 @@ export async function storeIssueCostCapOverride(repository: string, issueNumber:
 
 export async function readIssueCostCapOverride(repository: string, issueNumber: number, client?: CostCapRedisClient): Promise<string | undefined> {
     return withRedis(client, async redis => (await redis.get(issueCostCapOverrideKey(repository, issueNumber))) ?? undefined);
+}
+
+/**
+ * Remembers what is left of a plan's spend ceiling when the plan dispatches an issue,
+ * so the issue's implementation run is capped at it when that is lower than the cap
+ * the run would otherwise get (see `planBudget` in `resolveRunCostCap`). Null clears it.
+ */
+export async function storeIssuePlanBudget(repository: string, issueNumber: number, remainingUsd: number | null, client?: CostCapRedisClient): Promise<void> {
+    await withRedis(client, async redis => {
+        const key = issuePlanBudgetKey(repository, issueNumber);
+        if (remainingUsd !== null && Number.isFinite(remainingUsd) && remainingUsd > 0) await redis.set(key, String(remainingUsd), 'EX', OVERRIDE_TTL_SECONDS);
+        else await redis.del(key);
+    });
+}
+
+export async function readIssuePlanBudget(repository: string, issueNumber: number, client?: CostCapRedisClient): Promise<string | undefined> {
+    return withRedis(client, async redis => (await redis.get(issuePlanBudgetKey(repository, issueNumber))) ?? undefined);
 }
 
 /** Records the cap a run resolved, so task details can show it beside the spend. */

@@ -37,6 +37,7 @@ import {
 import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } from './plannerSearchHelpers.js';
 import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries } from './plannerDraftHelpers.js';
 import { readPlanSpendForResponse } from './planSpendRead.js';
+import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
 import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
 import {
@@ -88,7 +89,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   const { db } = deps;
   const repositoryScope = deps.repositoryScope ?? resolveRepositoryScope;
   const ownershipVerifier = (draftId: string, userId: string, fields?: string[]) => verifyDraftOwnership(db!, draftId, userId, fields);
-  const sendExecutionSettingsResponse = (res: Response, updatedConfig: DraftExecutionConfig): void => { res.json({ success: true, useEpic: updatedConfig.useEpic ?? false, autoMerge: updatedConfig.autoMerge ?? false, runUltrafix: updatedConfig.runUltrafix ?? false, ultrafixGoal: updatedConfig.ultrafixGoal ?? null, ultrafixMaxCycles: updatedConfig.ultrafixMaxCycles ?? null }); };
+  const sendExecutionSettingsResponse = (res: Response, updatedConfig: DraftExecutionConfig): void => { res.json({ success: true, useEpic: updatedConfig.useEpic ?? false, autoMerge: updatedConfig.autoMerge ?? false, runUltrafix: updatedConfig.runUltrafix ?? false, ultrafixGoal: updatedConfig.ultrafixGoal ?? null, ultrafixMaxCycles: updatedConfig.ultrafixMaxCycles ?? null, maxPlanCostUsd: updatedConfig.maxPlanCostUsd ?? null }); };
   async function listRepositories(req: Request, res: Response): Promise<void> {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
@@ -235,6 +236,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       parsedDraft.task_title = draft.name;
       parsedDraft.created_by = await projectCreator(draft.user_id);
       parsedDraft.spend = await readPlanSpendForResponse(draft.draft_id, db!);
+      Object.assign(parsedDraft, await readPlanPauseAndCeiling(draft, db!, (parsedDraft.spend as { totalUsd?: number } | null)?.totalUsd));
       parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
 
       res.json(parsedDraft);
@@ -355,8 +357,12 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
       const result = action === 'pause' ? await pauseDraft(req.params.id) : await resumeDraft(req.params.id);
-      if (!result.success) { res.status(400).json({ error: result.error }); return; }
-      res.json({ paused: result.paused, pausedAt: result.pausedAt });
+      if (!result.success) {
+        // A spend-ceiling pause stays while spend is at or above the ceiling: 409 names both amounts.
+        if (result.code) { res.status(409).json({ error: result.error, code: result.code, pauseReason: result.pauseReason ?? null, pauseDetails: result.pauseDetails ?? null }); return; }
+        res.status(400).json({ error: result.error }); return;
+      }
+      res.json({ paused: result.paused, pausedAt: result.pausedAt, pauseReason: result.pauseReason ?? null, pauseDetails: result.pauseDetails ?? null });
     } catch (error) {
       console.error(`${action} draft error:`, error);
       res.status(500).json({ error: `Failed to ${action} draft execution` });

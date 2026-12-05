@@ -206,6 +206,24 @@ describe('issue spend cap override lookup', () => {
         assert.equal(resolved.override, 4);
     });
 
+    test('a plan dispatch\'s remaining budget lowers the run cap and never raises it', async () => {
+        const lookups = (budget: string | undefined) => ({ findSubmission: async () => undefined, readOverride: async () => undefined, readPlanBudget: async () => budget });
+        const lowered = await issueRunCostCapTarget(job(), { ...issueContext, taskId: 'task-cap' }, undefined, lookups('3'));
+        assert.equal(lowered.planBudget, '3');
+        await withRunCostCap(lowered, async guard => assert.deepEqual(guard.cap, { capUsd: 3, source: 'override' }), harness({ instanceDefault: 10 }).deps);
+        const kept = await issueRunCostCapTarget(job(), { ...issueContext, taskId: 'task-cap' }, undefined, lookups('30'));
+        await withRunCostCap(kept, async guard => assert.deepEqual(guard.cap, { capUsd: 10, source: 'instance_default' }), harness({ instanceDefault: 10 }).deps);
+        const none = await issueRunCostCapTarget(job(), { ...issueContext, taskId: 'task-cap' }, undefined, lookups(undefined));
+        assert.equal('planBudget' in none, false);
+    });
+
+    test('a failed plan budget lookup fails the attempt', async () => {
+        await assert.rejects(issueRunCostCapTarget(job(), issueContext, undefined, {
+            findSubmission: async () => undefined, readOverride: async () => undefined,
+            readPlanBudget: async () => { throw new Error('redis unavailable'); },
+        }), /redis unavailable/);
+    });
+
     test('a malformed submission payload is treated as setting no override', async () => {
         const resolved = await issueRunCostCapTarget(job(), issueContext, undefined, {
             findSubmission: async () => ({ payload: '{not json' }) as never,

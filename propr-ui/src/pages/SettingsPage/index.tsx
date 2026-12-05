@@ -150,7 +150,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'workflow-processing',
       category: 'workflow',
-      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues repository defaults resolve merge conflicts follow-up followup comments assignment assignee assigned users',
+      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan spend ceiling plan budget default_max_plan_cost_usd repository defaults resolve merge conflicts follow-up followup comments assignment assignee assigned users',
       content: (
         <WorkflowSettingsSection
           settings={{
@@ -159,6 +159,7 @@ const AdminSettingsPage: React.FC = () => {
             auto_resolve_merge_conflicts: settings.auto_resolve_merge_conflicts,
             followup_requires_assignment: settings.followup_requires_assignment,
             default_max_cost_usd: settings.default_max_cost_usd,
+            default_max_plan_cost_usd: settings.default_max_plan_cost_usd,
             plan_unattended_max_issues: settings.plan_unattended_max_issues
           }}
           onSettingChange={handleGeneralSettingChange}

@@ -30,8 +30,8 @@ info:
     identifier: Apache-2.0
   x-route-coverage:
     total: 350
-    documented: 105
-    undocumented: 245
+    documented: 108
+    undocumented: 242
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -6630,7 +6630,7 @@ paths:
     get:
       operationId: getPlannerDraft
       summary: Read a plan
-      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report."
+      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan's `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report."
       tags:
         - Planner
       security:
@@ -7053,9 +7053,9 @@ paths:
       x-legacy-error: true
   /api/planner/drafts/{id}/execution-settings:
     patch:
-      operationId: patchApiPlannerDraftsIdExecutionSettings
-      summary: PATCH /api/planner/drafts/{id}/execution-settings
-      description: This route is registered but not documented yet.
+      operationId: updatePlanExecutionSettings
+      summary: Update a plan's execution settings
+      description: Epic, auto-merge, Ultrafix and the plan spend ceiling (`maxPlanCostUsd`), stored in the plan's `context_config`. Once the plan's spend reaches the ceiling it pauses instead of starting its next issue; tasks already running and the review and fix cycles of open pull requests continue, so the final spend can exceed the ceiling by what in-flight work costs.
       tags:
         - Planner
       security:
@@ -7065,17 +7065,39 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateExecutionSettingsRequest"
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The settings after the update.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecutionSettings"
+        "400":
+          description: A setting is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "409":
+          description: The stored settings could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/issues:
     get:
@@ -7165,7 +7187,7 @@ paths:
     post:
       operationId: implementPlanIssue
       summary: Start a plan issue
-      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight."
+      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue's run cap is lowered to the remaining plan budget."
       tags:
         - Planner
       security:
@@ -7202,20 +7224,20 @@ paths:
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), or by the plan or queue state (only `error`)."
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), or by the plan or queue state (only `error`)."
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/PlanStartRefusal"
+                $ref: "#/components/schemas/PlanImplementRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-legacy-error: true
   /api/planner/drafts/{id}/pause:
     post:
-      operationId: postApiPlannerDraftsIdPause
-      summary: POST /api/planner/drafts/{id}/pause
-      description: This route is registered but not documented yet.
+      operationId: pausePlannerDraft
+      summary: Pause a plan
+      description: "No new issue starts until the plan is resumed; running tasks and open pull requests continue. A manual pause has `pauseReason: null`; pausing a plan the spend ceiling already paused keeps its `spend_ceiling` reason."
       tags:
         - Planner
       security:
@@ -7225,17 +7247,27 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The plan is paused.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPauseState"
+        "400":
+          description: The plan cannot be paused in its status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/repository-info:
     get:
@@ -7291,9 +7323,9 @@ paths:
       x-legacy-error: true
   /api/planner/drafts/{id}/resume:
     post:
-      operationId: postApiPlannerDraftsIdResume
-      summary: POST /api/planner/drafts/{id}/resume
-      description: This route is registered but not documented yet.
+      operationId: resumePlannerDraft
+      summary: Resume a plan
+      description: "Resumes scheduling and starts the next issue under the queue's guards. A plan paused by its spend ceiling (`pauseReason: spend_ceiling`) is refused while its spend is still at or above the ceiling that applies: raise or clear `maxPlanCostUsd` (execution settings) first."
       tags:
         - Planner
       security:
@@ -7303,17 +7335,33 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The plan is resumed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPauseState"
+        "400":
+          description: The plan could not be resumed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "409":
+          description: "Refused: spend is still at or above the ceiling (`PLAN_SPEND_CEILING_REACHED`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResumeRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/revise:
     post:
@@ -8202,7 +8250,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`."
           schema:
             type: string
         - name: pullRequest
@@ -8300,7 +8348,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`."
           schema:
             type: string
         - name: pullRequest
@@ -11844,6 +11892,40 @@ components:
         - message
       additionalProperties: false
       description: The common error envelope. New routes return it for every 4xx and 5xx response.
+    ExecutionSettings:
+      type: object
+      properties:
+        success:
+          type: boolean
+        useEpic:
+          type: boolean
+        autoMerge:
+          type: boolean
+        runUltrafix:
+          type: boolean
+        ultrafixGoal:
+          anyOf:
+            - type: integer
+            - type: "null"
+        ultrafixMaxCycles:
+          anyOf:
+            - type: integer
+            - type: "null"
+        maxPlanCostUsd:
+          description: The plan's own spend ceiling; null when it has none.
+          type:
+            - number
+            - "null"
+      required:
+        - success
+        - useEpic
+        - autoMerge
+        - runUltrafix
+        - ultrafixGoal
+        - ultrafixMaxCycles
+        - maxPlanCostUsd
+      additionalProperties: false
+      description: The plan's execution settings after the update.
     ExtensionItemEnabledRequest:
       type: object
       properties:
@@ -13283,6 +13365,12 @@ components:
         max_cost_usd:
           type: number
           minimum: 0
+        maxPlanCostUsd:
+          description: Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`).
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
         acknowledgePreflight:
           description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
           type: boolean
@@ -14002,6 +14090,11 @@ components:
       required:
         - unreadCount
       additionalProperties: false
+    PlanImplementRefusal:
+      anyOf:
+        - $ref: "#/components/schemas/PlanStartRefusal"
+        - $ref: "#/components/schemas/PlanSpendCeilingRefusal"
+      description: "A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state."
     PlanIssueSpend:
       type: object
       properties:
@@ -14040,6 +14133,31 @@ components:
         - taskCount
       additionalProperties: false
       description: What one plan issue has cost so far.
+    PlanPauseState:
+      type: object
+      properties:
+        paused:
+          type: boolean
+        pausedAt:
+          type:
+            - string
+            - "null"
+        pauseReason:
+          description: "`spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused."
+          type:
+            - string
+            - "null"
+        pauseDetails:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpendPauseDetails"
+            - type: "null"
+      required:
+        - paused
+        - pausedAt
+        - pauseReason
+        - pauseDetails
+      additionalProperties: false
+      description: The plan's pause state after a pause or resume.
     PlanPreflightFinding:
       type: object
       properties:
@@ -14164,6 +14282,31 @@ components:
         - assumes
       additionalProperties: false
       description: What an epic or auto-merge start of the plan's pending issues would report.
+    PlanResumeRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Names the spend and the ceiling.
+        code:
+          type: string
+          const: PLAN_SPEND_CEILING_REACHED
+        pauseReason:
+          description: "`spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused."
+          type:
+            - string
+            - "null"
+        pauseDetails:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpendPauseDetails"
+            - type: "null"
+      required:
+        - error
+        - code
+        - pauseReason
+        - pauseDetails
+      additionalProperties: false
+      description: A resume refused because the plan, paused by its spend ceiling, still spent at least the ceiling.
     PlanSpend:
       type: object
       properties:
@@ -14239,6 +14382,76 @@ components:
         - taskCount
       additionalProperties: false
       description: What a plan has cost so far, in USD.
+    PlanSpendCeilingRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Names the spend and the ceiling.
+        code:
+          type: string
+          const: PLAN_SPEND_CEILING_REACHED
+        spendCeiling:
+          $ref: "#/components/schemas/PlanSpendCeilingStatus"
+      required:
+        - error
+        - code
+        - spendCeiling
+      additionalProperties: false
+      description: A start refused because the plan's spend already reached its ceiling; nothing was dispatched.
+    PlanSpendCeilingStatus:
+      type: object
+      properties:
+        ceilingUsd:
+          type: number
+          minimum: 0
+          description: The ceiling that applies.
+        source:
+          type: string
+          enum:
+            - plan
+            - instance_default
+          description: "`plan`: the plan's own `maxPlanCostUsd`; `instance_default`: the instance `default_max_plan_cost_usd`."
+        spentUsd:
+          type: number
+          minimum: 0
+          description: The plan's spend (`spend.totalUsd`).
+        remainingUsd:
+          type: number
+          minimum: 0
+          description: What the plan may still spend; each started issue's run cap is lowered to it when it is lower.
+        reached:
+          type: boolean
+          description: "True once spend is at or above the ceiling: the plan pauses instead of starting its next issue, and a start or resume is refused."
+      required:
+        - ceilingUsd
+        - source
+        - spentUsd
+        - remainingUsd
+        - reached
+      additionalProperties: false
+      description: The plan spend ceiling that applies, with the spend.
+    PlanSpendPauseDetails:
+      type: object
+      properties:
+        spentUsd:
+          type: number
+          minimum: 0
+        ceilingUsd:
+          type: number
+          minimum: 0
+        source:
+          type: string
+          enum:
+            - plan
+            - instance_default
+          description: "`plan`: the plan's own `maxPlanCostUsd`; `instance_default`: the instance `default_max_plan_cost_usd`."
+      required:
+        - spentUsd
+        - ceilingUsd
+        - source
+      additionalProperties: false
+      description: The spend and the ceiling when the spend ceiling paused the plan.
     PlanStartRefusal:
       anyOf:
         - $ref: "#/components/schemas/PlanPreflightRefusal"
@@ -14262,6 +14475,25 @@ components:
             - $ref: "#/components/schemas/PlanSpend"
             - type: "null"
           description: What the plan has cost so far; null when it could not be read.
+        spendCeiling:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpendCeilingStatus"
+            - type: "null"
+          description: The spend ceiling that applies with the spend; null without a ceiling.
+        paused:
+          anyOf:
+            - type: boolean
+            - type: integer
+        pause_reason:
+          description: "`spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused."
+          type:
+            - string
+            - "null"
+        pause_details:
+          anyOf:
+            - $ref: "#/components/schemas/PlanSpendPauseDetails"
+            - type: "null"
+          description: Present for a `spend_ceiling` pause.
         preflight:
           anyOf:
             - $ref: "#/components/schemas/PlanPreflightReport"
@@ -14273,6 +14505,9 @@ components:
         - name
         - status
         - spend
+        - spendCeiling
+        - pause_reason
+        - pause_details
         - preflight
       additionalProperties: {}
       description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
@@ -15381,6 +15616,37 @@ components:
         - assignees
       additionalProperties: {}
       description: One task run as listed by `GET /api/tasks`.
+    UpdateExecutionSettingsRequest:
+      type: object
+      properties:
+        useEpic:
+          type: boolean
+        autoMerge:
+          type: boolean
+        runUltrafix:
+          type:
+            - boolean
+            - "null"
+        ultrafixGoal:
+          anyOf:
+            - type: integer
+              minimum: 1
+              maximum: 10
+            - type: "null"
+        ultrafixMaxCycles:
+          anyOf:
+            - type: integer
+              minimum: 1
+            - type: "null"
+        maxPlanCostUsd:
+          description: Plan spend ceiling in USD; null or 0 clears it (the instance `default_max_plan_cost_usd` then applies); omitted keeps it.
+          anyOf:
+            - type: number
+              minimum: 0
+              maximum: 100000
+            - type: "null"
+      additionalProperties: false
+      description: Execution settings of a plan; omitted fields keep their value.
   responses:
     EnvelopeUnauthorized:
       description: Authentication is missing or invalid.

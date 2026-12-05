@@ -9,6 +9,7 @@ import {
   getAuthenticatedOctokit,
   logger,
   storeIssueCostCapOverride,
+  storeIssuePlanBudget,
   type PlanIssue
 } from '@propr/core';
 import { PlanIssueStatus } from '@propr/core';
@@ -39,6 +40,7 @@ import {
 import { enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
 import { PlanPreflightRefusedError, restStartPreflight } from './planPreflightGate.js';
+import { assertPlanSpendBelowCeiling, parseMaxPlanCostUsd, sendPlanSpendCeilingError, storePlanSpendCeiling } from './planSpendCeilingGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
 }
@@ -148,6 +150,8 @@ interface ImplementIssueBody {
   acknowledgePreflight?: unknown;
   /** Per-task spend cap in USD for this implementation; 0 clears an earlier one. */
   max_cost_usd?: unknown;
+  /** The plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. */
+  maxPlanCostUsd?: unknown;
   useEpic?: unknown;
   autoMerge?: unknown;
   models?: unknown;
@@ -265,6 +269,8 @@ async function implementLoadedIssue(params: {
   body: ImplementIssueBody;
   models?: ImplementationModel[];
   planIssue: PlanIssue;
+  /** What is left of the plan spend ceiling, or null without one. */
+  planBudgetUsd: number | null;
 }): Promise<unknown> {
   const { draftId, issueNumber, userId, owner, repo, draft, contextConfig, implementationSettings, body, models, planIssue } = params;
   const maxCostUsd = parseImplementationCostCap(body.max_cost_usd, message => new ImplementationRequestError(400, message));
@@ -284,6 +290,9 @@ async function implementLoadedIssue(params: {
   const effectivePlanIssue = buildEffectivePlanIssue(issueForImplementation, body);
   // Stored before the trigger label so whichever worker picks the issue up applies it.
   if (maxCostUsd !== undefined) await storeIssueCostCapOverride(`${owner}/${repo}`, issueNumber, maxCostUsd);
+  // Under a plan spend ceiling the run is capped at the remaining plan budget when that is lower;
+  // without one (null) a budget an earlier start of this issue stored is cleared.
+  await storeIssuePlanBudget(`${owner}/${repo}`, issueNumber, params.planBudgetUsd);
   return runIssueImplementation({ ...context, draftId, planIssue: effectivePlanIssue, models });
 }
 function parseIssueNumberParam(req: FlatRequest, res: Response): number | null {
@@ -299,6 +308,7 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
     res.status(409).json({ error: error.message });
     return;
   }
+  if (sendPlanSpendCeilingError(res, error)) return;
   if (error instanceof PlanPreflightRefusedError) {
     res.status(error.status).json({ error: error.message, code: error.code, preflight: error.preflight });
     return;
@@ -319,7 +329,11 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
-      const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber });
+      // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
+      const ceilingUsd = parseMaxPlanCostUsd(target.body.maxPlanCostUsd);
+      if (ceilingUsd !== undefined) await storePlanSpendCeiling(draftId, ceilingUsd);
+      const ceiling = await assertPlanSpendBelowCeiling(draftId);
+      const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);

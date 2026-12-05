@@ -257,6 +257,8 @@ While the run executes, ProPR adds the recorded cost of the task's LLM calls (`l
 
 Retries share the budget. When ProPR re-queues a task (a provider usage-limit re-queue or a BullMQ retry), the retry may spend only what earlier attempts left. Task details, `propr task get --json` (`budget`) and the task history API show the cap, the spend and the percentage used.
 
+A plan can also have a [spend ceiling](./planning.md#spend-ceiling) (`maxPlanCostUsd`, or the instance default `default_max_plan_cost_usd`). It bounds the whole plan rather than one run: once the plan's spend reaches it the plan pauses instead of starting its next issue, while running tasks and the review and fix cycles of open pull requests continue, so the final spend can exceed it by what that in-flight work costs. Each issue the plan starts under a ceiling has its implementation run's cap lowered to the remaining plan budget when that is lower than the cap resolved above; the run then reports its cap as a per-task override.
+
 Spend is an estimate from token counts and model pricing (see [Cost Tracking](../operations/metrics.md#cost-tracking)), so a run can overshoot the cap by the usage reported between two checks. [Token-outlier alerts](../operations/metrics.md#token-outlier-alerts) are separate: they notify when a run uses far more tokens than usual and never stop a run.
 
 ## Agent runs

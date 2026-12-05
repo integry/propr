@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 import {
     createNotificationEvent, db, findIssueSubmission, getActiveRunCostGuard, getAuthenticatedOctokit, getStateManager, loadDefaultMaxCostUsd, loadMonitoredReposRaw, logger,
-    readIssueCostCapOverride, readRecordedTaskSpend, resolveRunCostCap, RunCostGuard, runWithRunCostGuard, storeResolvedRunCostCap,
+    readIssueCostCapOverride, readIssuePlanBudget, readRecordedTaskSpend, resolveRunCostCap, RunCostGuard, runWithRunCostGuard, storeResolvedRunCostCap,
 } from '@propr/core';
 import { formatUsd, RUN_COST_CAP_SOURCE_LABELS } from '@propr/shared';
 import type { CommentJobData, IssueJobData, RecordedSpend, SubmissionPayload, RunCostCap, RunCostSnapshot, RunUsagePricer } from '@propr/core';
@@ -26,6 +26,8 @@ export interface RunCostCapTarget {
     override?: unknown;
     /** `limits.max_cost_usd` when the repository workflow is already known. */
     workflowCap?: unknown;
+    /** What is left of the plan spend ceiling; lowers the cap, never raises it. */
+    planBudget?: unknown;
     /** Earlier attempts (with their own task IDs) whose spend this run continues. */
     budgetTaskIds?: string[];
     getOctokit?: () => Promise<CommentOctokit | null | undefined> | CommentOctokit | null | undefined;
@@ -68,7 +70,7 @@ export async function withRunCostCap<T>(target: RunCostCapTarget, operation: (gu
     const budgetTaskIds = [...new Set((target.budgetTaskIds ?? []).filter(id => id && id !== target.taskId))];
     const guard = new RunCostGuard({
         taskId: target.taskId,
-        inputs: { override: target.override, workflow: target.workflowCap, instanceDefault },
+        inputs: { override: target.override, workflow: target.workflowCap, instanceDefault, planBudget: target.planBudget },
         defaultModel: target.modelName,
         readRecordedSpend: () => deps.readRecordedSpend([target.taskId, ...budgetTaskIds]),
         onCapResolved: cap => deps.storeCap(target.taskId, cap, budgetTaskIds),
@@ -126,11 +128,18 @@ export function pullRequestRunCostCapTarget(job: Pick<Job<CommentJobData>, 'id' 
  * failed override lookup is thrown: the override may be the cap, so the run
  * must not start without it.
  */
+export interface IssueCostCapLookups {
+    findSubmission: typeof findIssueSubmission;
+    readOverride: typeof readIssueCostCapOverride;
+    /** The remaining plan budget stored when a plan dispatched the issue. */
+    readPlanBudget?: typeof readIssuePlanBudget;
+}
+
 export async function issueRunCostCapTarget(
     data: IssueJobData,
     context: { taskId: string; modelName?: string; correlatedLogger: Logger; repositoryWorkflow?: { config: { limits?: { max_cost_usd?: unknown } } } },
     getOctokit: RunCostCapTarget['getOctokit'],
-    lookups: { findSubmission: typeof findIssueSubmission; readOverride: typeof readIssueCostCapOverride } = { findSubmission: findIssueSubmission, readOverride: readIssueCostCapOverride },
+    lookups: IssueCostCapLookups = { findSubmission: findIssueSubmission, readOverride: readIssueCostCapOverride, readPlanBudget: readIssuePlanBudget },
 ): Promise<RunCostCapTarget> {
     const { taskId, modelName, correlatedLogger } = context;
     let override: unknown = data.maxCostUsd;
@@ -143,9 +152,12 @@ export async function issueRunCostCapTarget(
         }
     }
     override ??= await lookups.readOverride(`${data.repoOwner}/${data.repoName}`, data.number);
+    // Like the override, a failed read is thrown: the plan budget may be the cap.
+    const planBudget = await lookups.readPlanBudget?.(`${data.repoOwner}/${data.repoName}`, data.number);
     return {
         taskId, repoOwner: data.repoOwner, repoName: data.repoName, number: data.number, kind: 'issue',
         modelName, override, workflowCap: context.repositoryWorkflow?.config.limits?.max_cost_usd,
+        ...(planBudget !== undefined ? { planBudget } : {}),
         ...(data.costBudgetTaskIds?.length ? { budgetTaskIds: data.costBudgetTaskIds } : {}),
         getOctokit, logger: correlatedLogger,
     };

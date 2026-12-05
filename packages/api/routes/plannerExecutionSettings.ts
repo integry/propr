@@ -8,6 +8,7 @@ import {
   validateUltrafixPayload,
   validateUltrafixValue
 } from './planIssueRouteUtils.js';
+import { parseMaxPlanCostUsd, PlanSpendCeilingValidationError } from './planSpendCeilingGate.js';
 
 export class ExecutionSettingsValidationError extends Error {}
 export class ExecutionSettingsContextConfigError extends Error {}
@@ -18,6 +19,8 @@ export type DraftExecutionConfig = Partial<TaskDraftConfig> & {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /** The plan spend ceiling in USD; absent or null means none (the instance default applies). */
+  maxPlanCostUsd?: number | null;
 };
 
 function parseExecutionConfigRecord(contextConfig: unknown): Record<string, unknown> {
@@ -128,18 +131,35 @@ export function buildUpdatedExecutionConfig(
 
   return applyOptionalExecutionBooleans({
     ...existingConfig,
-    ...nextUltrafixConfig
+    ...nextUltrafixConfig,
+    ...resolveNextSpendCeiling(existingConfig, body)
   }, existingConfig, useEpic, autoMerge);
+}
+
+/** `maxPlanCostUsd`: absent keeps the stored ceiling; null or 0 clears it. */
+function resolveNextSpendCeiling(existingConfig: DraftExecutionConfig, body: Record<string, unknown>): Pick<DraftExecutionConfig, 'maxPlanCostUsd'> {
+  let next: number | null | undefined;
+  try {
+    next = parseMaxPlanCostUsd(body.maxPlanCostUsd);
+  } catch (error) {
+    if (error instanceof PlanSpendCeilingValidationError) throw new ExecutionSettingsValidationError(error.message);
+    throw error;
+  }
+  if (next === undefined) return existingConfig.maxPlanCostUsd !== undefined ? { maxPlanCostUsd: existingConfig.maxPlanCostUsd } : {};
+  return { maxPlanCostUsd: next };
 }
 
 export function mergeExecutionContextConfig(
   contextConfig: unknown,
   updatedConfig: DraftExecutionConfig
 ): DraftExecutionConfig {
-  return {
+  const merged: DraftExecutionConfig = {
     ...parseExecutionConfigRecord(contextConfig),
     ...updatedConfig,
   };
+  // A cleared ceiling is not stored, so the instance default applies again.
+  if (merged.maxPlanCostUsd === null) delete merged.maxPlanCostUsd;
+  return merged;
 }
 
 export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecutionConfig {

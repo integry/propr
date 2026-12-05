@@ -30,7 +30,7 @@ export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
 export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
 
 /** Plan-level events; the entity is the plan (draft) id. */
-export const PLAN_EVENT_TYPES = ['preflight_acknowledged'] as const;
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused'] as const;
 export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 
 /** The event types each domain accepts. */

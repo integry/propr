@@ -190,6 +190,7 @@ describe('config route follow-up helpers', () => {
                     loadUltrafixPauseSeconds: async () => 60,
                     loadDefaultMaxCostUsd: async () => 0,
                     loadPlanUnattendedMaxIssues: async () => 25,
+                    loadDefaultMaxPlanCostUsd: async () => 0,
                     loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
                 },
             });
@@ -1200,6 +1201,7 @@ describe('config route follow-up helpers', () => {
                 loadUltrafixPauseSeconds: ultrafixPauseMock,
                 loadDefaultMaxCostUsd: async () => 0,
                 loadPlanUnattendedMaxIssues: async () => 25,
+                loadDefaultMaxPlanCostUsd: async () => 0,
                 loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
             },
         });
@@ -1244,6 +1246,7 @@ describe('config route follow-up helpers', () => {
             ultrafix_pause_seconds: 12,
             default_max_cost_usd: 0,
             plan_unattended_max_issues: 25,
+            default_max_plan_cost_usd: 0,
             agent_run_usage_pause_percent: 90,
             automation_unproductive_run_threshold: 3,
             ultrafix_ci_wait_timeout_ms: 7200000,
@@ -1296,6 +1299,7 @@ describe('config route follow-up helpers', () => {
                 loadUltrafixPauseSeconds: ultrafixPauseMock,
                 loadDefaultMaxCostUsd: async () => 0,
                 loadPlanUnattendedMaxIssues: async () => 25,
+                loadDefaultMaxPlanCostUsd: async () => 0,
                 loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
             },
         });
@@ -1340,6 +1344,7 @@ describe('config route follow-up helpers', () => {
             ultrafix_pause_seconds: 12,
             default_max_cost_usd: 0,
             plan_unattended_max_issues: 25,
+            default_max_plan_cost_usd: 0,
             agent_run_usage_pause_percent: 90,
             automation_unproductive_run_threshold: 3,
             ultrafix_ci_wait_timeout_ms: 7200000,
@@ -1382,6 +1387,7 @@ describe('config route follow-up helpers', () => {
                 loadUltrafixPauseSeconds: ultrafixPauseMock,
                 loadDefaultMaxCostUsd: async () => 0,
                 loadPlanUnattendedMaxIssues: async () => 25,
+                loadDefaultMaxPlanCostUsd: async () => 0,
                 loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
             },
         });
@@ -1429,6 +1435,7 @@ describe('config route follow-up helpers', () => {
             ultrafix_pause_seconds: 12,
             default_max_cost_usd: 0,
             plan_unattended_max_issues: 25,
+            default_max_plan_cost_usd: 0,
             agent_run_usage_pause_percent: 90,
             automation_unproductive_run_threshold: 3,
             ultrafix_ci_wait_timeout_ms: 7200000,
@@ -3103,6 +3110,7 @@ describe('config route follow-up helpers', () => {
                     loadUltrafixPauseSeconds: loadUltrafixPauseSecondsMock,
                     loadDefaultMaxCostUsd: async () => 0,
                     loadPlanUnattendedMaxIssues: async () => 25,
+                    loadDefaultMaxPlanCostUsd: async () => 0,
                     loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
                 },
             });
@@ -3147,6 +3155,7 @@ describe('config route follow-up helpers', () => {
                 ultrafix_pause_seconds: 60,
                 default_max_cost_usd: 0,
                 plan_unattended_max_issues: 25,
+                default_max_plan_cost_usd: 0,
                 agent_run_usage_pause_percent: 90,
                 automation_unproductive_run_threshold: 3,
                 ultrafix_ci_wait_timeout_ms: 7200000,
@@ -3183,6 +3192,21 @@ describe('plan_unattended_max_issues setting', () => {
         }
         for (const value of [-1, 1001, 2.5, 'many', null]) {
             assert.match((await extractSettingSaves({ plan_unattended_max_issues: value })).error ?? '', /plan_unattended_max_issues must be an integer from 0 \(no limit\) to 1000/, String(value));
+        }
+    });
+});
+
+describe('default_max_plan_cost_usd setting', () => {
+    test('accepts amounts from 0 (no ceiling) to the cap maximum and rejects anything else', async () => {
+        const { extractSettingSaves } = await import('../packages/api/routes/configSettings.ts');
+        for (const value of [0, 12.5, 100000]) {
+            const result = await extractSettingSaves({ default_max_plan_cost_usd: value });
+            assert.strictEqual(result.error, undefined);
+            assert.strictEqual(result.normalized.default_max_plan_cost_usd, value);
+            assert.deepStrictEqual(result.saves, [{ name: 'default_max_plan_cost_usd' }]);
+        }
+        for (const value of [-1, 100001, 'many']) {
+            assert.match((await extractSettingSaves({ default_max_plan_cost_usd: value })).error ?? '', /default_max_plan_cost_usd must be a number from 0 \(no ceiling\)/, String(value));
         }
     });
 });

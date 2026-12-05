@@ -11,6 +11,7 @@ const SETTINGS = {
   auto_resolve_merge_conflicts: false,
   followup_requires_assignment: false,
   default_max_cost_usd: '',
+  default_max_plan_cost_usd: '',
   plan_unattended_max_issues: '',
 };
 
