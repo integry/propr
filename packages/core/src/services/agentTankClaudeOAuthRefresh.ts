@@ -43,6 +43,8 @@ const FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
  * - `unwritable`: expired, but a replacement could not be persisted from here.
  *   Either no token was requested, or the rotation that was received is saved
  *   beside the file and installed by the next run that can replace it.
+ *   A rotation that could not be written to any file is held in memory and
+ *   reported as `failed`; the next run of this process installs it first.
  * - `unrefreshable`: readable, but holds nothing a probe could refresh.
  * - `fresh` / `refreshed`: usable by the disposable probe as is.
  * - `cooldown` / `failed`: expired, and the probe must not refresh it either.
@@ -83,6 +85,11 @@ interface RefreshDependencies {
     createHash: typeof createHash;
     fetchImpl: typeof fetch;
     now: () => number;
+    /**
+     * Rotations received by this process that no file holds yet, keyed by
+     * their rotation path. Absent in the host refresh container, which exits.
+     */
+    retained?: Map<string, Record<string, unknown>>;
 }
 
 interface RefreshOutcome {
@@ -94,10 +101,12 @@ interface RefreshOutcome {
 }
 
 const failureCooldowns = new Map<string, FailureRecord>();
+const retainedRotations = new Map<string, Record<string, unknown>>();
 
-/** Reset in-memory cooldown state (intended for tests). */
+/** Reset in-memory cooldown and retained rotation state (intended for tests). */
 export function resetClaudeOAuthRefreshState(): void {
     failureCooldowns.clear();
+    retainedRotations.clear();
 }
 
 /**
@@ -105,7 +114,7 @@ export function resetClaudeOAuthRefreshState(): void {
  * it must stay self-contained: no module-level references other than types.
  */
 async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDependencies): Promise<RefreshOutcome> {
-    const { fs, path, randomBytes, createHash, fetchImpl, now } = deps;
+    const { fs, path, randomBytes, createHash, fetchImpl, now, retained } = deps;
     const { credentialsPath } = request;
     const dir = path.dirname(credentialsPath);
     const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -156,21 +165,32 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         return null;
     };
 
+    const unreadable = (error: unknown): RefreshOutcome => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'unavailable', mtimeMs: null };
+        // Another context could read the spent token and request with it.
+        const prefix = path.join(dir, '.credentials.json.');
+        return [...(retained?.keys() ?? [])].some(key => key.startsWith(prefix))
+            ? { status: 'failed', mtimeMs: null, detail: 'rotation retained: unreadable credentials' }
+            : { status: 'inaccessible', mtimeMs: null };
+    };
+
     let current: ReturnType<typeof read>;
     try {
         current = read();
     } catch (error) {
-        const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
-        return { status: missing ? 'unavailable' : 'inaccessible', mtimeMs: null };
+        return unreadable(error);
     }
     const { mtimeMs } = current.stat;
     const { oauth } = current;
     if (!oauth) return { status: 'unrefreshable', mtimeMs };
     const refreshToken = typeof oauth.refreshToken === 'string' ? oauth.refreshToken.trim() : '';
     const rotationPath = rotationPathFor(refreshToken);
-    const saved = loadRotation(refreshToken);
+    const stored = loadRotation(refreshToken);
     // The token in the file may be spent: never request with it unseen.
-    if (saved === undefined) return { status: 'inaccessible', mtimeMs };
+    if (stored === undefined) return { status: 'inaccessible', mtimeMs };
+    // A rotation that only this process holds, because no file could take it.
+    const held = stored ? undefined : retained?.get(rotationPath);
+    const saved = stored || held || null;
     // Installing a saved rotation spends no token, so it is never held back.
     const skipped = saved ? null : skipReason(oauth, refreshToken, mtimeMs);
     if (skipped) return skipped;
@@ -181,7 +201,11 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
     try {
         fs.writeFileSync(tmpPath, '', { mode: 0o600, flag: 'wx' });
     } catch {
-        return { status: 'unwritable', mtimeMs };
+        // Another context knows nothing of a held rotation and would request
+        // with the spent token, so a held rotation waits for this process.
+        return held
+            ? { status: 'failed', mtimeMs, detail: 'rotation retained: no temporary file' }
+            : { status: 'unwritable', mtimeMs };
     }
     const replaceable = canReplace(Number(current.stat.uid));
     let keepTmp = false;
@@ -217,28 +241,60 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
         if (lifetimeMs > 0 && Number.isFinite(lifetimeMs)) updated.expiresAt = now() + lifetimeMs;
         return updated;
     };
+    const contents = (latest: ReturnType<typeof read>, updated: Record<string, unknown>) =>
+        JSON.stringify({ ...latest.file, claudeAiOauth: updated }, null, 2);
+    /**
+     * The file keeps the spent token: keep the rotation for a run that can
+     * install it. A temporary file written in full becomes the rotation file
+     * (or, as the last resort, stays as it is); otherwise this process holds it.
+     */
+    const keep = (updated: Record<string, unknown>, written: boolean, reason: string): RefreshOutcome => {
+        if (written) {
+            keepTmp = true;
+            try {
+                fs.renameSync(tmpPath, rotationPath);
+                retained?.delete(rotationPath);
+                return { status: 'unwritable', mtimeMs, detail: `rotation saved: ${reason}` };
+            } catch { /* stays in tmpPath */ }
+        }
+        retained?.set(rotationPath, updated);
+        // Not `unwritable`: no other context can find this rotation, and it
+        // would request with the spent token instead.
+        return { status: 'failed', mtimeMs, detail: `rotation ${retained ? 'retained' : 'lost'}: ${reason}` };
+    };
     const persist = (latest: ReturnType<typeof read>, updated: Record<string, unknown>): RefreshOutcome => {
-        fs.writeFileSync(tmpPath, JSON.stringify({ ...latest.file, claudeAiOauth: updated }, null, 2));
-        fs.chmodSync(tmpPath, 0o600);
-        // A root writer must leave the file readable by its owner. Losing the
-        // rotated token would be worse than a wrong owner, so this cannot abort.
-        try { fs.chownSync(tmpPath, latest.stat.uid, latest.stat.gid); } catch { /* not permitted */ }
-        // Stat before the rename, which keeps mtime: once the rename succeeds
-        // nothing may turn the outcome into a failure of the old version.
-        const written = fs.statSync(tmpPath).mtimeMs;
+        // Every step after the response is covered: whatever fails, the
+        // rotation is kept rather than cleaned up with the temporary file.
+        let written = false;
+        let writtenAt: number;
         try {
+            fs.writeFileSync(tmpPath, contents(latest, updated));
+            written = true;
+            fs.chmodSync(tmpPath, 0o600);
+            // A root writer must leave the file readable by its owner. Losing the
+            // rotated token would be worse than a wrong owner, so this cannot abort.
+            try { fs.chownSync(tmpPath, latest.stat.uid, latest.stat.gid); } catch { /* not permitted */ }
+            // Stat before the rename, which keeps mtime: once the rename succeeds
+            // nothing may turn the outcome into a failure of the old version.
+            writtenAt = fs.statSync(tmpPath).mtimeMs;
             fs.renameSync(tmpPath, credentialsPath);
         } catch (error) {
-            // The file keeps the spent token: save the rotation for a run that
-            // can install it, as the last resort in the temporary file itself.
-            keepTmp = true;
-            try { fs.renameSync(tmpPath, rotationPath); } catch { /* stays in tmpPath */ }
-            return { status: 'unwritable', mtimeMs, detail: `rotation saved: ${(error as Error).name}` };
+            return keep(updated, written, (error as Error).name);
         }
+        retained?.delete(rotationPath);
         try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
         return !isExpired(updated.expiresAt) && updated.expiresAt
-            ? { status: 'refreshed', mtimeMs: written }
-            : { status: 'failed', mtimeMs: written, detail: 'no usable expiry in rotated credentials' };
+            ? { status: 'refreshed', mtimeMs: writtenAt }
+            : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
+    };
+    /** Save a held rotation where a context that can replace the file finds it. */
+    const stash = (updated: Record<string, unknown>): RefreshOutcome => {
+        try {
+            fs.writeFileSync(tmpPath, contents(current, updated));
+        } catch (error) {
+            return keep(updated, false, (error as Error).name);
+        }
+        return keep(updated, true, 'not replaceable');
     };
 
     const persistUnlessReplaced = (data: Record<string, unknown>): RefreshOutcome => {
@@ -255,7 +311,7 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
     };
 
     try {
-        if (!replaceable) return { status: 'unwritable', mtimeMs };
+        if (!replaceable) return held ? stash(held) : { status: 'unwritable', mtimeMs };
         if (saved) return persist(current, saved);
         const token = await requestToken();
         return 'outcome' in token ? token.outcome : persistUnlessReplaced(token.data);
@@ -312,7 +368,10 @@ export async function ensureFreshClaudeCredentials(
     const credentialsPath = path.join(hostConfigPath, '.credentials.json');
     const outcome = await refreshCredentialsFile(
         refreshRequest(credentialsPath, failureCooldowns.get(credentialsPath), options.endpoint),
-        { fs, path, randomBytes, createHash, fetchImpl: options.fetchImpl ?? globalThis.fetch, now },
+        {
+            fs, path, randomBytes, createHash, fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
+            retained: retainedRotations,
+        },
     );
     return settleOutcome(credentialsPath, outcome, now, options.cooldownMs ?? FAILURE_COOLDOWN_MS);
 }

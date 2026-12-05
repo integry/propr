@@ -290,6 +290,115 @@ test('a sticky directory that forbids replacing the file is detected before a to
     assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
 });
 
+const rotatingFetch = () => {
+    const counter = { calls: 0 };
+    const fetchImpl: typeof fetch = async () => {
+        counter.calls += 1;
+        return new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }));
+    };
+    return { counter, fetchImpl };
+};
+
+/** Fail writing the rotated contents into the temporary file, as a full disk does. */
+function failPopulatedTmpWrite(t: TestContext): void {
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
+        if (String(args[0]).endsWith('.tmp') && args[1] !== '') {
+            throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+        }
+        return write(...args);
+    });
+}
+
+test('a rotation that cannot be written is retained and installed later without a new token', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { counter, fetchImpl } = rotatingFetch();
+    failPopulatedTmpWrite(t);
+
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    assert.equal(counter.calls, 1);
+    assert.equal(readOauth(file).refreshToken, 'refresh-1');
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    // Still failing: the rotation stays held, despite the cooldown nothing is requested.
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    assert.equal(counter.calls, 1);
+
+    t.mock.restoreAll();
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'refreshed');
+    assert.equal(counter.calls, 1);
+    assert.equal(readOauth(file).accessToken, 'new');
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { other: number }).other, 1);
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+test('a held rotation is never left to a context that would request with the spent token', async (t) => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const { counter, fetchImpl } = rotatingFetch();
+    failPopulatedTmpWrite(t);
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    t.mock.restoreAll();
+
+    // No temporary file can be created: `failed`, so the runner does not fall back.
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
+        if (String(args[0]).endsWith('.tmp')) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+        return write(...args);
+    });
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    t.mock.restoreAll();
+
+    // The file cannot be read: `failed` rather than `inaccessible` for the same reason.
+    const read = fs.readFileSync;
+    t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+        if (String(args[0]) === file) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return read(...args);
+    });
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'failed');
+    t.mock.restoreAll();
+
+    // Not replaceable from here: the held rotation is saved for a context that can.
+    denyReplacement(t, file);
+    assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'unwritable');
+    assert.equal(rotationFiles(dir).length, 1);
+    t.mock.restoreAll();
+    resetClaudeOAuthRefreshState();
+
+    // Nothing listens on this endpoint: any token request would fail the run.
+    const stdout = await runHostScript(dir, 'http://127.0.0.1:1/');
+    assert.equal(settleClaudeHostRefresh(dir, stdout), 'refreshed');
+    assert.equal(readOauth(file).refreshToken, 'refresh-2');
+    assert.equal(counter.calls, 1);
+    assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+});
+
+for (const step of ['chmodSync', 'statSync'] as const) {
+    test(`a fully written rotation survives a ${step} failure and is installed without a new token`, async (t) => {
+        const dir = makeTempDir();
+        const file = writeExpired(dir);
+        const { counter, fetchImpl } = rotatingFetch();
+        const original = fs[step] as (...args: unknown[]) => unknown;
+        t.mock.method(fs, step, (...args: unknown[]) => {
+            if (String(args[0]).endsWith('.tmp')) throw Object.assign(new Error('io'), { code: 'EIO' });
+            return original(...args);
+        });
+
+        assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'unwritable');
+        assert.equal(readOauth(file).refreshToken, 'refresh-1');
+        assert.equal(rotationFiles(dir).length, 1);
+        assert.equal(fs.readdirSync(dir).length, 2);
+
+        t.mock.restoreAll();
+        resetClaudeOAuthRefreshState();
+        assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl }), 'refreshed');
+        assert.equal(counter.calls, 1);
+        assert.equal(readOauth(file).refreshToken, 'refresh-2');
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}
+
 test('a login after a rotation was saved makes the saved rotation obsolete', async (t) => {
     const dir = makeTempDir();
     const file = writeExpired(dir);
