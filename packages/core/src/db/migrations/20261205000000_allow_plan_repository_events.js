@@ -38,10 +38,12 @@ async function rebuild(knex, domains, keepRow) {
   }
 }
 
+// `task` (#3547) is kept in both directions: its migration may run before or
+// after this one, and neither rebuild may narrow away the other's domain.
 export async function up(knex) {
-  await rebuild(knex, ['pull_request', 'epic_queue', 'plan_issue', 'plan'], '1 = 1');
+  await rebuild(knex, ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task'], '1 = 1');
 }
 
 export async function down(knex) {
-  await rebuild(knex, ['pull_request', 'epic_queue', 'plan_issue'], "domain <> 'plan'");
+  await rebuild(knex, ['pull_request', 'epic_queue', 'plan_issue', 'task'], "domain <> 'plan'");
 }

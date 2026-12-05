@@ -28,6 +28,7 @@ import type {
     WorktreeInfo,
 } from '@propr/core';
 import { buildCompletionComment } from './prCompletionComment.js';
+import { enabledPluginCommandHelp } from '../shared/pluginCommandHelp.js';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
 import { buildCommitMessage } from './prCommentJobUtils.js';
 import { pendingChangePaths, pullRequestTitleFromTaskTitle } from './agentCommitMessage.js';
@@ -36,10 +37,7 @@ import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
 import { declinesForLoop, resolveDeclineReports, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import type { AIReviewComment } from './reviewCommentGatherer.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
-import {
-    isVisualPreviewUploadAuthenticationError,
-    publishPullRequestCommentVisualPreviews,
-} from '../github/visualPreviewAttachments.js';
+import { isVisualPreviewUploadAuthenticationError, publishPullRequestCommentVisualPreviews } from '../github/visualPreviewAttachments.js';
 import type { PullRequestPublication, PublicationSalvage } from './prPublication.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
 import { normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
@@ -264,6 +262,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
         unresolvedDeclines: options.unresolvedDeclines,
         visualPreviewSection: hasVisualPreviewContent ? VISUAL_PREVIEW_SLOT : undefined,
         reviewDigestSection: options.reviewDigestSection,
+        pluginCommands: await enabledPluginCommandHelp(`${repoOwner}/${repoName}`, 'pull_request'),
         workspaceLinks: {
             ...(context.publication.target ?? { repoOwner, repoName }),
             headSha: commitResult?.commitHash ?? state.followupHandoff?.head_sha ?? context.publication.headSha,

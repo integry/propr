@@ -3,22 +3,14 @@ import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
-    submissionTriggerEvents,
+    submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
+    getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
+    getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
-    type RunReceiptFence, type TriggerLabelEvent,
+    type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
-import { generateCorrelationId, parentScopeFromIssueBody } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { getAuthenticatedOctokit } from '@propr/core';
-import { withRetry, retryConfigs } from '@propr/core';
-import { validateRepositoryInfo } from '@propr/core';
-import type { RepoValidationResult } from '@propr/core';
-
-type RepoValidation = RepoValidationResult;
-import { issueQueue, type IssueJobData, type JobResult } from '@propr/core';
-import { getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError } from '@propr/core';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
-import { AgentRegistry } from '@propr/core';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -91,6 +83,15 @@ export interface DispatcherDeps {
      * so a child that runs after a later request's children is still known to be older.
      */
     registerRequest?: (issueRef: IssueJobData) => Promise<void>;
+    /**
+     * Marks the issue's plugin command intent this job names (`pluginCommandIntent`)
+     * as carried, before any child is added: the intake's own settlement of it may
+     * have failed after queueing this job. Resolves `retired` when ProPR gave the
+     * command up (it was reported as not started) after this job was queued with
+     * it; the job then runs without the command. Rejects when the intent cannot be
+     * settled, failing this attempt so its retry settles it before starting work.
+     */
+    settleIssueCommand?: (issueRef: IssueJobData) => Promise<IssueCommandSettlement>;
 }
 
 async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promise<{ agentAlias: string; modelToUse: string | undefined }> {
@@ -142,6 +143,11 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
         getAllCustomLabels,
         resolveDefaultAgentForDispatcher,
         saveDispatchData: (dispatchJob, data) => dispatchJob.updateData(data),
+        // Loaded on use, like registerRequest: the worker's Redis connection holds the intake's records.
+        settleIssueCommand: async issue => {
+            const { redisClient } = await import('./issueJob/config.js');
+            return settleDispatchedIssueCommand(redisClient, issue);
+        },
         // Loaded on use: the obligation module opens the worker's Redis connection.
         registerRequest: async issue => {
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
@@ -161,7 +167,7 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
 }
 
 async function resolveDispatchTargets(
-    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidation; issueNumber: number },
+    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number },
     deps: DispatcherDeps,
     correlatedLogger: Logger,
 ) {
@@ -189,43 +195,38 @@ async function resolveDispatchTargets(
     const agentModelsToProcess: AgentModelToProcess[] = [];
 
     // First, process standard llm- prefixed labels
-    if (llmLabels.length > 0) {
-        for (const label of llmLabels) {
-            const llmPart = label.substring('llm-'.length);
-            const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
-            agentModelsToProcess.push({
-                agentAlias: resolution.agentAlias,
-                model: resolution.model,
-                label
-            });
-            correlatedLogger.debug({
-                label,
-                resolvedAgent: resolution.agentAlias,
-                resolvedModel: resolution.model
-            }, 'Resolved LLM label');
-        }
+    for (const label of llmLabels) {
+        const llmPart = label.substring('llm-'.length);
+        const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
+        agentModelsToProcess.push({
+            agentAlias: resolution.agentAlias,
+            model: resolution.model,
+            label
+        });
+        correlatedLogger.debug({
+            label,
+            resolvedAgent: resolution.agentAlias,
+            resolvedModel: resolution.model
+        }, 'Resolved LLM label');
     }
 
     const customLabels = await deps.getAllCustomLabels();
     const customLabelMatches = labels.filter(label => customLabels.some(custom => custom.toLowerCase() === label.toLowerCase()));
 
     // Then, process custom labels (that don't overlap with llm- labels)
-    if (customLabelMatches.length > 0) {
-        for (const label of customLabelMatches) {
-            const resolution = await deps.resolveCustomLabel(label);
-            if (resolution) {
-                agentModelsToProcess.push({
-                    agentAlias: resolution.agentAlias,
-                    model: resolution.model,
-                    label
-                });
-                correlatedLogger.debug({
-                    label,
-                    resolvedAgent: resolution.agentAlias,
-                    resolvedModel: resolution.model
-                }, 'Resolved custom label');
-            }
-        }
+    for (const label of customLabelMatches) {
+        const resolution = await deps.resolveCustomLabel(label);
+        if (!resolution) continue;
+        agentModelsToProcess.push({
+            agentAlias: resolution.agentAlias,
+            model: resolution.model,
+            label
+        });
+        correlatedLogger.debug({
+            label,
+            resolvedAgent: resolution.agentAlias,
+            resolvedModel: resolution.model
+        }, 'Resolved custom label');
     }
 
     // If no LLM or custom labels found, use the default agent
@@ -389,11 +390,6 @@ function isLastAttempt(job: Job<IssueJobData>): boolean {
     return (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1);
 }
 
-/** A retried dispatch keeps its job ID, so children it re-adds stay siblings of the first ones. */
-function dispatchIdOf(job: Job<IssueJobData>, correlationId: string): string {
-    return job.id ?? correlationId;
-}
-
 /**
  * The issue's labels when this dispatch first ran, saved before any child is added. A retry
  * reuses them: a child it adds late is not made stale by a sibling that already labelled the issue done.
@@ -409,6 +405,22 @@ async function firstDispatchLabels(job: Job<IssueJobData>, storedData: IssueJobD
 function admissionParentLink(issue: CurrentIssueData, target: IssueJobData): Pick<IssueJobData, 'agentAdmissionParent'> {
     const scope = parentScopeFromIssueBody((issue.data as { body?: unknown }).body, target);
     return { agentAdmissionParent: scope };
+}
+
+/**
+ * No child carries a plugin command until the intent the job names is settled,
+ * so a later label event cannot attach the same command to other work. A
+ * command ProPR reported as not started is dropped from the job, and from the
+ * data it saves for its retries, before any child copies it.
+ */
+async function settleCarriedCommand(issueRef: IssueJobData, storedData: IssueJobData, deps: DispatcherDeps, log: Logger): Promise<void> {
+    if (!issueRef.pluginCommandIntent || !deps.settleIssueCommand) return;
+    if (await deps.settleIssueCommand(issueRef) !== 'retired') return;
+    log.info({ issue: issueRef.number, command: issueRef.pluginCommand?.command }, 'The plugin command this job carries was reported as not started; dispatching the issue without it');
+    for (const data of [issueRef, storedData]) {
+        delete data.pluginCommand;
+        delete data.pluginCommandIntent;
+    }
 }
 
 async function handleDispatchFailure(
@@ -453,9 +465,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
     let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
     let currentIssueData: CurrentIssueData;
-    let repoValidation: RepoValidation;
+    let repoValidation: RepoValidationResult;
 
     try {
+        await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
         octokit = await deps.withRetry(
             () => deps.getAuthenticatedOctokit(),
             { ...deps.retryConfigs.githubApi, correlationId },
@@ -498,7 +511,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     modelLabel: agentModel.label,
                     reasoningLevel,
                     isChildJob: true,
-                    dispatchId: dispatchIdOf(job, correlationId),
+                    // A retried dispatch keeps its job ID so re-added children remain siblings.
+                    dispatchId: jobId ?? correlationId,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

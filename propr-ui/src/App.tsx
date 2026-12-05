@@ -49,6 +49,7 @@ import {
   McpLogsPage,
   ConnectAgentPage,
   PlansPage,
+  PluginsPage,
   PlanStudioPage,
   RepositoriesPage,
   RevertPage,
@@ -270,6 +271,7 @@ const AppContent: React.FC = () => {
                         </Layout>
                       }
                     />
+                    <Route path="/plugins/:pluginId?" element={<Layout><PermissionRequired permission="instance.manage_settings"><PluginsPage /></PermissionRequired></Layout>} />
                     <Route path="/summaries/:owner/:repo" element={<Layout><SummaryBrowserPage /></Layout>} />
                     <Route path="/llm-logs" element={<Layout><LlmLogsPage /></Layout>} />
                     <Route
