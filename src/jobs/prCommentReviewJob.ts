@@ -402,6 +402,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // The plan's merged issues are an epic review's objective, so the first linked
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
+            acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
             tokenStats: new ReviewTokenStatsCache(),
