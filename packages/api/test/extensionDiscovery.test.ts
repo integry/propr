@@ -164,6 +164,7 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   const store = new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-test-custody-root' });
   const routes = createExtensionLibraryRoutes(store);
   const app = express();
+  app.use(createApiRequestRateLimiter({ PROPR_API_RATE_LIMIT_MAX: '100' }));
   app.use(express.json());
   app.use((req, _res, next) => {
     req.user = { id: '1' } as typeof req.user;
