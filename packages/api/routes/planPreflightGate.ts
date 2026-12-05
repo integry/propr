@@ -1,3 +1,4 @@
+import type { Response } from 'express';
 import { EpicQueueRequestError } from './planIssueEpicQueue.js';
 import { evaluatePlanPreflight, recordPlanPreflightAcknowledged, type PlanPreflightFinding, type PlanPreflightMode, type PlanPreflightReport } from '@propr/core';
 
@@ -85,4 +86,11 @@ export function restStartPreflight(params: { draftId: string; repository: string
       return result && typeof result === 'object' && !Array.isArray(result) ? { ...result, preflight: passed.outcome } : result;
     },
   };
+}
+
+/** Answers a start the preflight refused (its status, code and findings); false for any other error. */
+export function sendPlanPreflightError(res: Response, error: unknown): boolean {
+  if (!(error instanceof PlanPreflightRefusedError)) return false;
+  res.status(error.status).json({ error: error.message, code: error.code, preflight: error.preflight });
+  return true;
 }

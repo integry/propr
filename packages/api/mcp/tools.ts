@@ -648,6 +648,12 @@ function graphQueueOptions(dispatch: EpicDispatch) {
   return dispatch.mode === 'graph' ? { mode: 'graph' as const, maxParallel: dispatch.maxParallel, dependsOn: dispatch.dependsOn } : {};
 }
 
+/** The Ultrafix settings a start records on its issues; none without runUltrafix. */
+async function implementationUltrafix(args: Args): Promise<{ ultrafixGoal: number | null; ultrafixMaxCycles: number | null }> {
+  if (!args.runUltrafix) return { ultrafixGoal: null, ultrafixMaxCycles: null };
+  return { ultrafixGoal: await resolveUltrafixGoal(args.ultrafixGoal), ultrafixMaxCycles: args.ultrafixMaxCycles };
+}
+
 /** A graph starts every ready issue up to its limit once ready; report what the queue holds now. */
 async function implementationResponse({ planId, issues, dispatch, executionId, results, preflight }: {
   planId: string; issues: number[]; dispatch: EpicDispatch; executionId?: string; results: unknown[]; preflight?: PlanPreflightOutcome;
@@ -699,8 +705,7 @@ export function addPlanImplementationTool(
       // A chain and a graph dispatch only their head now; the queue starts the rest.
       const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
       const queued = new Set(dispatch.queued);
-      const ultrafixGoal = args.runUltrafix ? await resolveUltrafixGoal(args.ultrafixGoal) : null;
-      const ultrafixMaxCycles = args.runUltrafix ? args.ultrafixMaxCycles : null;
+      const { ultrafixGoal, ultrafixMaxCycles } = await implementationUltrafix(args);
       const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
         const previous = await getEpicExecutionQueue(args.planId, { database: tx });
         if (previous?.unstarted) {

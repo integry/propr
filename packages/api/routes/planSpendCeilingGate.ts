@@ -69,6 +69,16 @@ export async function assertPlanSpendBelowCeiling(draftId: string, database: Kne
 }
 
 /**
+ * A REST start's plan spend ceiling: stores `maxPlanCostUsd` when the request gives it, then refuses
+ * a plan whose spend already reached its ceiling. Returns the ceiling with the spend (null without one).
+ */
+export async function applyRequestPlanSpendCeiling(draftId: string, maxPlanCostUsd: unknown): Promise<PlanSpendCeilingStatus | null> {
+  const ceilingUsd = parseMaxPlanCostUsd(maxPlanCostUsd);
+  if (ceilingUsd !== undefined) await storePlanSpendCeiling(draftId, ceilingUsd);
+  return assertPlanSpendBelowCeiling(draftId);
+}
+
+/**
  * The ceiling with the spend for a plan read, or null without a ceiling; a failed read never
  * fails the plan read. `spentUsd`, when the read already has the plan's spend, avoids reading it twice.
  */

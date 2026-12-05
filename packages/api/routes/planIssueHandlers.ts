@@ -39,8 +39,8 @@ import {
 } from './planIssueRouteUtils.js';
 import { assertConsistentWithRunningEpic, enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
-import { PlanPreflightRefusedError, restStartPreflight } from './planPreflightGate.js';
-import { assertPlanSpendBelowCeiling, parseMaxPlanCostUsd, sendPlanSpendCeilingError, storePlanSpendCeiling } from './planSpendCeilingGate.js';
+import { restStartPreflight, sendPlanPreflightError } from './planPreflightGate.js';
+import { applyRequestPlanSpendCeiling, sendPlanSpendCeilingError } from './planSpendCeilingGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
 }
@@ -308,11 +308,7 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
     res.status(409).json({ error: error.message });
     return;
   }
-  if (sendPlanSpendCeilingError(res, error)) return;
-  if (error instanceof PlanPreflightRefusedError) {
-    res.status(error.status).json({ error: error.message, code: error.code, preflight: error.preflight });
-    return;
-  }
+  if (sendPlanSpendCeilingError(res, error) || sendPlanPreflightError(res, error)) return;
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
     res.status(error.status).json({ error: error.message });
     return;
@@ -347,9 +343,7 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
-      const ceilingUsd = parseMaxPlanCostUsd(target.body.maxPlanCostUsd);
-      if (ceilingUsd !== undefined) await storePlanSpendCeiling(draftId, ceilingUsd);
-      const ceiling = await assertPlanSpendBelowCeiling(draftId);
+      const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
       const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.

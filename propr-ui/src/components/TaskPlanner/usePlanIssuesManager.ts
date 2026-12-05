@@ -259,11 +259,9 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
 
   const handleImplementIssue = useCallback(async function implement(issueNumber: number, models?: AgentModelPair[], acknowledgePreflight = false): Promise<void> {
     setImplementingIssue(issueNumber);
-    const { useEpic, autoMerge } = actionSettings;
     try {
-      const acknowledged = acknowledgePreflight ? { acknowledgePreflight } : {};
-      const options = models && models.length > 0 ? { models, useEpic, autoMerge, ...acknowledged }
-        : useEpic || autoMerge ? { useEpic, autoMerge, ...acknowledged } : undefined;
+      const settings = { ...actionSettings, ...(acknowledgePreflight ? { acknowledgePreflight } : {}) };
+      const options = models && models.length > 0 ? { models, ...settings } : settings.useEpic || settings.autoMerge ? settings : undefined;
       await implementIssue(draftId, issueNumber, options);
 
       // Preserve selected models for display during processing (if multi-agent)
