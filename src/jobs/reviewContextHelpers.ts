@@ -149,7 +149,7 @@ export async function fetchReviewContext(
     });
     const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     const commentsByTime = [...allComments].sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-    const linkedIssueResult = await fetchLinkedIssueContext(octokit as unknown as Parameters<typeof fetchLinkedIssueContext>[0], prData, { repoOwner, repoName, pullRequestNumber }, { correlationId, correlatedLogger });
+    const linkedIssueResult = await fetchLinkedIssueContext(octokit as unknown as Parameters<typeof fetchLinkedIssueContext>[0], prData, { repoOwner, repoName, pullRequestNumber }, { correlationId, correlatedLogger, forReview: true });
     const commentHistory = buildCommentHistory(commentsByTime, prData, correlationId);
 
     correlatedLogger.info({ pullRequestNumber }, 'Fetching PR diff for review');

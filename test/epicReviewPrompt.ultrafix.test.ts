@@ -135,7 +135,7 @@ await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: {
         const { preparedDiff, prDiff } = prepareDiff();
         return {
             allComments: [], commentHistory: '',
-            linkedIssueResult: { context: '', linkedIssueNumber: 102, linkedIssueLabels: [], acceptanceCriteria: linkedIssueAcceptanceCriteria },
+            linkedIssueResult: { context: '', linkedIssueNumber: 102, linkedIssueLabels: [], acceptanceCriteria: linkedIssueAcceptanceCriteria, acceptanceCriteriaOmittedIssues: [103] },
             prDiff, preparedDiff, prepareDiff,
             changedFilePaths: diffFiles.map(file => file.filename), fileContents: '', checkSummary: '', hasCurrentCheckFailure: false,
         };
@@ -245,6 +245,7 @@ test('an Ultrafix review cycle on an epic PR uses the epic integration prompt', 
     // The excluded first linked issue's criteria are not merge criteria of the epic review.
     assert.ok(!prompt.includes('**ACCEPTANCE CRITERIA'), 'no linked-issue acceptance criteria section');
     assert.ok(!prompt.includes(EXCLUDED_ISSUE_CRITERION));
+    assert.ok(!prompt.includes('were left out'), 'no note about criteria the total cap left out');
 });
 
 test('when the epic plan does not resolve, the linked issue acceptance criteria are kept', async () => {

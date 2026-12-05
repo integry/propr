@@ -602,3 +602,33 @@ describe('buildCommandMeta', () => {
         assert.strictEqual((meta as { goal?: number }).goal, 5);
     });
 });
+
+describe('/scope', () => {
+    test('parses /scope with the decision on the command line', () => {
+        const parsed = parseSlashCommand('/scope The retry cap moves to a separate PR.');
+        assert.deepStrictEqual(parsed, { command: 'scope', args: ['The', 'retry', 'cap', 'moves', 'to', 'a', 'separate', 'PR.'], instructions: '' });
+        assert.deepStrictEqual(buildCommandMeta(parsed!), { mode: 'scope', text: 'The retry cap moves to a separate PR.' });
+    });
+
+    test('the decision continues onto the lines below the command', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/scope F17 is not required:\nrenames after a direct commit are out of scope.')!);
+        assert.deepStrictEqual(meta, { mode: 'scope', text: 'F17 is not required:\nrenames after a direct commit are out of scope.' });
+    });
+
+    test('the decision may start on the line below the command', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/scope\nCriterion 3 means every issue in the epic\'s execution.')!);
+        assert.deepStrictEqual(meta, { mode: 'scope', text: 'Criterion 3 means every issue in the epic\'s execution.' });
+    });
+
+    test('/scope with no text yields an empty decision', () => {
+        assert.deepStrictEqual(buildCommandMeta(parseSlashCommand('/scope')!), { mode: 'scope', text: '' });
+        assert.deepStrictEqual(buildCommandMeta(parseSlashCommand('/scope   \n  ')!), { mode: 'scope', text: '' });
+    });
+
+    test('only a first-line /scope is a command', () => {
+        assert.strictEqual(parseSlashCommand('Scope change: remove the derived image from this PR'), null);
+        assert.strictEqual(parseSlashCommand('please /scope this'), null);
+        assert.strictEqual(parseSlashCommand('\n/scope Remove it.'), null);
+        assert.strictEqual(parseSlashCommand('/scoped Remove it.'), null);
+    });
+});

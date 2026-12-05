@@ -30,3 +30,16 @@ export const EPIC_INTEGRATION_REVIEW_GUIDANCE = `This pull request is an epic pu
 - plan completeness: each merged issue's stated outcome still holds in the current state;
 - whole-epic concerns such as migration ordering, documentation, changelog, and checks that only fail on the combined diff.
 A defect confined to a single issue's change is still a blocker when it is verified, but spend the review effort on the seams between issues. The effective objective is the plan: the plan name plus each merged issue's title and summary. There is no change-size comparison for an epic review; judge unrequested complexity against the plan. In the Overall Evaluation, name the issues involved (by issue number) in each integration problem you report. When an unresolved findings from issue reviews section is present, check each carried finding against the current epic code: a finding that still holds is reported as an F# finding of this review that cites the originating issue by number; a finding that was fixed later is mentioned in the Overall Evaluation as resolved and is not a blocker. Carried findings are leads, not requirements: every blocker must still be demonstrated against the current diff as required below.`;
+
+/**
+ * Fixed guidance for findings a `/fix` run declined on this pull request. It
+ * is appended after the task guidance — the default or an operator
+ * `pr_review_prompt` override — only when the review prompt carries a
+ * declined findings section, and is never itself overridable.
+ */
+export const DECLINED_FINDINGS_REVIEW_GUIDANCE = `The declined findings section above lists findings of earlier reviews that a fix run declined, each with its reason and the fix agent's explanation. A declined finding is not a blocker by default: do not report it again, and do not lower the score for it. You may raise it again only with new evidence that answers its stated reason specifically:
+- \`not_reproduced\`: a concrete reproduction of the failure on the current code;
+- \`already_fixed\`: why the code the explanation names does not resolve it;
+- \`contradicts_decision\`: why the cited decision does not cover it;
+- \`immaterial\`: a reachable trigger and a consequence that matters.
+Restating the original finding is not new evidence. A finding raised again is a new F# record that meets every requirement below and adds the field \`- **reraises:** <declined id>\` (for example \`- **reraises:** F3\`) as its last field. In the Overall Evaluation, list each declined finding on one line as accepted or raised again (naming the new F# id).`;

@@ -33,6 +33,7 @@ import { buildCommitMessage } from './prCommentJobUtils.js';
 import { pendingChangePaths, pullRequestTitleFromTaskTitle } from './agentCommitMessage.js';
 import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
 import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
+import { declinesForLoop, resolveDeclineReports, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import type { AIReviewComment } from './reviewCommentGatherer.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import {
@@ -210,6 +211,8 @@ interface CompletionCommentPublicationOptions {
     unprocessedReviewComments: AIReviewComment[];
     visualPreviewEvidence?: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>>['evidence'];
     reviewDigestSection?: string;
+    declinedFindings?: DeclinedFinding[];
+    unresolvedDeclines?: UnresolvedDecline[];
 }
 
 async function updateCompletionComment(state: ReadyPostExecutionState, context: PostExecutionContext, body: string) {
@@ -257,6 +260,8 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
         taskUrl,
         consumedReviewCommentIds,
         addressedFeedback,
+        declinedFindings: options.declinedFindings,
+        unresolvedDeclines: options.unresolvedDeclines,
         visualPreviewSection: hasVisualPreviewContent ? VISUAL_PREVIEW_SLOT : undefined,
         reviewDigestSection: options.reviewDigestSection,
         workspaceLinks: {
@@ -337,7 +342,10 @@ function conflictIntegrator(params: PostExecutionParams) {
     }, worktreePath);
 }
 
-export async function handlePostExecution(params: PostExecutionParams, taskUrl: string): Promise<{ commitHash?: string; partial: boolean; blocked?: boolean }> {
+/** What a published run hands back: the declines the host accepted, and refused ones (still open). */
+export type PostExecutionResult = { commitHash?: string; partial: boolean; blocked?: boolean } & ReturnType<typeof declinesForLoop>;
+
+export async function handlePostExecution(params: PostExecutionParams, taskUrl: string): Promise<PostExecutionResult> {
     // `on_blocker: report`: a run whose agent reported a blocker commits and pushes nothing.
     if (params.reportsBlockers && await (await import('./prCommentBlocked.js')).settleReportedFollowUpBlocker(params, taskUrl, updateCompletionComment)) {
         return { partial: false, blocked: true };
@@ -345,7 +353,7 @@ export async function handlePostExecution(params: PostExecutionParams, taskUrl: 
     return publishPostExecution(params, taskUrl);
 }
 
-async function publishPostExecution(params: PostExecutionParams, taskUrl: string): Promise<{ commitHash?: string; partial: boolean }> {
+async function publishPostExecution(params: PostExecutionParams, taskUrl: string): Promise<PostExecutionResult> {
     const {
         state,
         job,
@@ -382,6 +390,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedReviewComments, llm, taskUrl, linkedIssue: params.linkedIssue,
         });
         requirePartialExecutionChanges(partial, commitResult, terminationReason);
+        const { declined: declinedFindings, unresolved: unresolvedDeclines } = resolveDeclineReports(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;
 
         const completionComment = await publishCompletionComment({
@@ -395,19 +404,17 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedReviewComments,
             visualPreviewEvidence: preparedVisualPreview?.evidence,
             reviewDigestSection,
+            declinedFindings,
+            unresolvedDeclines,
         });
         await markExecutionHandoffCommentPublished(state, completionComment.data.html_url);
         correlatedLogger.info({ pullRequestNumber, commitHash: commitResult?.commitHash, commentUrl: completionComment.data.html_url, partial, terminationReason }, partial ? 'Published partial follow-up changes after interrupted execution' : 'Successfully applied follow-up changes');
 
         if (unprocessedReviewComments.length > 0) {
             await markReviewFindingsProcessed(unprocessedReviewComments, {
-                repoOwner,
-                repoName,
-                pullRequestNumber,
-                redisClient,
-                correlatedLogger,
-                prProcessingLockKey,
-                prProcessingLockToken,
+                repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey, prProcessingLockToken,
+                // A declined finding is consumed and recorded as declined; one declined without an explanation is not consumed.
+                ...(declinedFindings.length > 0 && { declined: declinedFindings }), unresolved: unresolvedDeclines,
             });
         }
 
@@ -438,7 +445,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         });
 
         await persistCommitHash(taskId, commitResult?.commitHash, correlatedLogger);
-        return { commitHash: commitResult?.commitHash, partial };
+        return { commitHash: commitResult?.commitHash, partial, ...declinesForLoop(declinedFindings, unresolvedDeclines) };
     } finally {
         await cleanupPostExecutionPreviews(preparedVisualPreview, correlatedLogger);
     }

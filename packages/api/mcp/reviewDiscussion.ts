@@ -101,13 +101,21 @@ export async function projectDiscussionComment(deps: ToolDeps, comment: ReviewCo
   if (marker) {
     const [owner, repo] = target.repository.split('/');
     const key = getProcessedReviewCommentsKey(owner, repo, target.pullRequest);
-    const [processedComments, processedFindings] = await Promise.all([deps.redisClient.sMembers(key), deps.redisClient.sMembers(`${key}:findings`)]);
+    const [processedComments, processedFindings, declinedFindings] = await Promise.all([
+      deps.redisClient.sMembers(key), deps.redisClient.sMembers(`${key}:findings`), deps.redisClient.sMembers(`${key}:declined`),
+    ]);
     const parsed = parseStructuredReview(body);
     const recent = Date.parse(comment.created_at) >= Date.now() - FIX_REVIEW_MAX_AGE_MS;
     const eligible = recent && (reviewedHead === null || reviewedHead === target.head);
     const findings = parsed.actionableFindings.map(finding => {
-      const consumed = processedComments.includes(String(comment.id)) || processedFindings.includes(`${comment.id}:F:${finding.id}`);
-      return { ...finding, consumed, current: eligible && !consumed, selectable: recent && !consumed };
+      const record = `${comment.id}:F:${finding.id.toUpperCase()}`;
+      const commentConsumed = processedComments.includes(String(comment.id));
+      const consumed = commentConsumed || processedFindings.includes(record);
+      // Like the worker's `/fix`: a finding an earlier run declined stays out of the
+      // current (bare `/fix`) set, but naming it explicitly selects it again. A whole
+      // review consumed at comment level is skipped by the worker, so not here either.
+      const declined = consumed && !commentConsumed && declinedFindings.includes(record);
+      return { ...finding, consumed, declined, current: eligible && !consumed, selectable: recent && (!consumed || declined) };
     });
     // Suggestions get the identical consumed filtering as findings: a suggestion
     // an earlier /fix run already implemented must not be selectable again, or a

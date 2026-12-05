@@ -129,3 +129,22 @@ export function describeReviewFeedbackSelection(selection: ReviewFeedbackSelecti
     }
     return parts.join(' · ');
 }
+
+/**
+ * The `/fix` outcome line: what was addressed and what the agent declined,
+ * e.g. `Addressed findings F1, F2 · declined F3 · suggestions S4`. Without
+ * declines it is exactly the `Addressed …` form; when nothing was addressed it
+ * reads `Declined F3`.
+ */
+export function describeReviewFeedbackOutcome(selection: ReviewFeedbackSelection, declinedIds: readonly string[]): string {
+    const declined = new Set(declinedIds);
+    const addressed: ReviewFeedbackSelection = {
+        findingIds: selection.findingIds.filter(id => !declined.has(id)),
+        suggestionIds: selection.suggestionIds.filter(id => !declined.has(id)),
+    };
+    const declinedPart = declinedIds.length > 0 ? `declined ${declinedIds.join(', ')}` : '';
+    if (isEmptyReviewFeedbackSelection(addressed)) return declinedPart ? `Declined ${declinedIds.join(', ')}` : '';
+    const findings = describeReviewFeedbackSelection({ findingIds: addressed.findingIds, suggestionIds: [] });
+    const suggestions = describeReviewFeedbackSelection({ findingIds: [], suggestionIds: addressed.suggestionIds });
+    return `Addressed ${[findings, declinedPart, suggestions].filter(Boolean).join(' · ')}`;
+}

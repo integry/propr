@@ -161,6 +161,7 @@ describe('repository event journal', () => {
 
   test('maps journal events onto the activity envelope', () => {
     assert.equal(repositoryEventActivity(event({ type: 'ultrafix_ended', payload: { outcome: 'stopped' } }))?.change, 'cancelled');
+    assert.equal(repositoryEventActivity(event({ type: 'ultrafix_ended', payload: { outcome: 'findings_disputed' } }))?.change, 'failed');
     assert.equal(repositoryEventActivity(event({ type: 'review_scored' }))?.change, 'progressed');
     assert.deepEqual(repositoryEventActivity({ repository: 'acme/app', domain: 'epic_queue', type: 'blocked', entityId: 'e', planId: 'draft' }),
       { domain: 'plan', change: 'blocked', entityId: 'draft', repository: 'acme/app' });

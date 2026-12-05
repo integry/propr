@@ -288,6 +288,8 @@ const SIGNAL_BEARING_KINDS: ReadonlySet<NotificationKind> = new Set(
 const FAILED_STATE_VALUES: ReadonlySet<string> = new Set([
   'failed', 'failure', 'cancelled', 'canceled', 'aborted', 'error', 'errored',
   'timed_out', 'timeout', 'blocked', 'awaiting_input', 'needs_input',
+  // An ultrafix loop that stopped because a person must decide a disputed finding.
+  'findings_disputed',
 ]);
 
 /** Machine stop reasons that mean an ultrafix loop was aborted, not finished. */

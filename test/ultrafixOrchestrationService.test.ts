@@ -750,3 +750,47 @@ describe('shared label transition ownership', () => {
         assert.strictEqual(clearCount, 1);
     });
 });
+
+describe('declined findings in the finding lifecycle', () => {
+    const identity = { owner: 'o', repo: 'r', pr: 77 };
+
+    test('state written before declines were tracked keeps working', async () => {
+        const redis = createMockRedis();
+        const legacy = { ...createDefaultState(identity), lastAction: 'review' as const, findingLifecycle: {
+            '5:F1': { id: 'F1', sourceCommentId: 5, title: 'Old', status: 'selected' as const, firstSeenCycle: 0, lastSeenCycle: 0 },
+        } };
+        await saveState(redis as never, legacy);
+        const afterFix = await recordAction(redis as never, { ...identity, action: 'fix' });
+        assert.equal(afterFix!.findingLifecycle!['5:F1'].status, 'addressed');
+        const afterReview = await recordReviewFindings(redis as never, { ...identity, findings: [{ id: 'F1', sourceCommentId: 6, title: 'New', reraises: 'F9' }] });
+        // A raise of a decline this loop never saw starts its own chain.
+        assert.equal(afterReview!.findingLifecycle!['5:F1'].status, 'resolved');
+        assert.equal(afterReview!.findingLifecycle!['6:F1'].reraisesKey, '0:F9');
+        assert.equal(afterReview!.findingLifecycle!['6:F1'].reraiseCount, 1);
+    });
+
+    test('recording the same review twice counts a raise once', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as never, { ...createDefaultState(identity), findingLifecycle: {
+            '5:F2': { id: 'F2', sourceCommentId: 5, title: 'Declined', status: 'declined' as const, firstSeenCycle: 0, lastSeenCycle: 0 },
+        } });
+        const findings = [{ id: 'F1', sourceCommentId: 6, title: 'Again', reraises: 'f2' }];
+        await recordReviewFindings(redis as never, { ...identity, findings });
+        const state = await recordReviewFindings(redis as never, { ...identity, findings });
+        assert.equal(state!.findingLifecycle!['6:F1'].reraiseCount, 1);
+        assert.equal(state!.findingLifecycle!['5:F2'].reraiseCount, 1);
+        assert.equal(state!.findingLifecycle!['5:F2'].status, 'declined');
+    });
+
+    test('determineNextAction stops on disputed findings before the style and cycle rules', () => {
+        const state = { ...createDefaultState(identity), lastAction: 'review' as const, fixCount: 9 };
+        const disputed = [{ id: 'F4', declinedId: 'F2', title: 'Cap', reviewerPosition: 'Cap it' }];
+        const decision = determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['style'], disputedFindings: disputed });
+        assert.equal(decision.action, null);
+        assert.deepEqual(decision.disputedFindings, disputed);
+        assert.match(decision.reason, /^Findings stayed disputed after a decline: F4/);
+        // Without disputes the existing rules apply unchanged.
+        assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['style'] }).styleFindingsOnly, true);
+        assert.equal(determineNextAction({ ...state, fixCount: 0 }, 6, 'valid_with_blockers', {}).action, 'fix');
+    });
+});

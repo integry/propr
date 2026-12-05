@@ -147,6 +147,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandCommentType?: 'review' | 'issue';
     /** Ultrafix-specific settings when commandMode is 'ultrafix' */
     ultrafixMeta?: UltrafixCommandMeta;
+    /** Ultrafix fix step: findings raised again after a decline, which this run may not decline again. */
+    ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }>;
     /** Reasoning level override resolved from PR or linked issue level-* labels. */
     reasoningLevel?: ReasoningLevel;
     /** Internal PR lease token for the most recent execution of this job. */

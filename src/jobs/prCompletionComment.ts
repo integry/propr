@@ -10,10 +10,11 @@ import {
 } from '@propr/shared';
 import { buildMetricsSection } from './prCommentJobUtils.js';
 import { buildAttributionLine, buildSlashCommandsBlock } from '../shared/slashCommandsBlock.js';
-import { buildAcceptedRequestMarkers, buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
+import { buildAcceptedRequestMarkers, buildDeclinedFindingMarkers, buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
+import { buildDeclinedFindingsSection, buildReviewFeedbackOutcomeLine, buildUnresolvedDeclinesSection, type DeclinedFinding, type UnresolvedDecline } from './reviewFindingDeclines.js';
 import { describeUncommittedFiles, quoteBlockerExplanation } from './blockedRunText.js';
 import { describeAgentTermination, resolveAgentTerminationReason, sanitizeAgentReport, redactSecrets, VISUAL_PREVIEW_DIRECTORY, redactVisualPreviewPaths } from '@propr/core';
-import { committedFilesList, isUnfinishedRun, stripProprAgentTrailer, unfinishedRunWarning } from '@propr/shared';
+import { committedFilesList, isUnfinishedRun, stripDeclinedFindingLines, stripProprAgentTrailer, unfinishedRunWarning } from '@propr/shared';
 
 /** Build the processing comment IDs suffix, or empty string if no real comments */
 function buildCommentIdsSuffix(comments: UnprocessedComment[]): string {
@@ -28,12 +29,15 @@ function buildCommentIdsSuffix(comments: UnprocessedComment[]): string {
  * bodies, which is what lets a later review treat them as completed requests;
  * a partial run keeps its completed marker but binds nothing.
  */
-function buildCompletionFooter(comments: UnprocessedComment[], options: { partial: boolean }): string {
+function buildCompletionFooter(comments: UnprocessedComment[], options: { partial: boolean; declined?: readonly DeclinedFinding[] }): string {
     const real = filterRealComments(comments);
     const completedEvidence = buildWorkEvidenceMarker('completed', real.map(comment => comment.id));
-    if (!completedEvidence) return buildCommentIdsSuffix(comments);
+    // One marker per declined finding, bound to this comment beside the work evidence.
+    const declinedMarkers = buildDeclinedFindingMarkers(options.declined ?? []);
+    const declinedSuffix = declinedMarkers ? `\n${declinedMarkers}` : '';
+    if (!completedEvidence) return `${buildCommentIdsSuffix(comments)}${declinedSuffix}`;
     const acceptedRequests = options.partial ? '' : buildAcceptedRequestMarkers(real);
-    return `${buildCommentIdsSuffix(comments)}\n${completedEvidence}${acceptedRequests ? `\n${acceptedRequests}` : ''}`;
+    return `${buildCommentIdsSuffix(comments)}\n${completedEvidence}${acceptedRequests ? `\n${acceptedRequests}` : ''}${declinedSuffix}`;
 }
 
 export interface CommentContext {
@@ -46,6 +50,10 @@ export interface CommentContext {
     consumedReviewCommentIds?: number[];
     /** Review records this /fix run acted on; absent for non-fix workflows. */
     addressedFeedback?: ReviewFeedbackSelection;
+    /** Selected findings the agent declined, already validated against the selection. */
+    declinedFindings?: DeclinedFinding[];
+    /** Selected findings declined without an explanation: refused declines, left unresolved. */
+    unresolvedDeclines?: UnresolvedDecline[];
     visualPreviewSection?: string;
     /** Rendered review digest of the follow-up commit; empty or absent without a diff. */
     reviewDigestSection?: string;
@@ -173,6 +181,13 @@ function buildAddressedFeedbackLine(addressed: ReviewFeedbackSelection | undefin
     return `> Addressed ${describeReviewFeedbackSelection(addressed)}\n\n`;
 }
 
+/** The scope line; it names declined and unresolved findings separately only when there are any. */
+function buildOutcomeLine(addressed: ReviewFeedbackSelection | undefined, declined: readonly DeclinedFinding[], unresolved: readonly UnresolvedDecline[]): string {
+    return declined.length > 0 || unresolved.length > 0
+        ? buildReviewFeedbackOutcomeLine(addressed, declined, unresolved)
+        : buildAddressedFeedbackLine(addressed);
+}
+
 /** The follow-up commit's review digest, then what a partial run left undone. */
 function buildDigestAndRemainingWork(reviewDigestSection: string | undefined, partial: boolean): string {
     const remaining = partial
@@ -186,7 +201,7 @@ function buildRepositoryValidationSection(report: string | undefined, extensionN
 }
 
 function cleanCompletionReport(text: string): string {
-    return sanitizeAgentReport(redactVisualPreviewPaths(text)
+    return sanitizeAgentReport(redactVisualPreviewPaths(stripDeclinedFindingLines(text))
         .replace(/^(PR|Comment by|Model):.*/gm, '')
         .split('\n')
         .filter(line => !line.replaceAll('\\', '/').includes(`${VISUAL_PREVIEW_DIRECTORY}/`))
@@ -257,7 +272,10 @@ export async function buildCompletionComment(
     claudeResult: ClaudeCodeResponse
 ): Promise<string> {
     const { changesSummary, commitMessage, llm, authorsText, undoContext, taskUrl, consumedReviewCommentIds, addressedFeedback, visualPreviewSection } = commentContext;
-    const addressedLine = buildAddressedFeedbackLine(addressedFeedback);
+    const declined = commentContext.declinedFindings ?? [];
+    const unresolved = commentContext.unresolvedDeclines ?? [];
+    const addressedLine = buildOutcomeLine(addressedFeedback, declined, unresolved);
+    const declinedSection = buildDeclinedFindingsSection(declined, redactSecrets) + buildUnresolvedDeclinesSection(unresolved);
     const { terminationReason, partial, unfinished, unfinishedWarning, noChangeWarning, unconfirmed } = describeRunOutcome(claudeResult);
 
     const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(text), commentContext.workspaceLinks);
@@ -284,6 +302,7 @@ export async function buildCompletionComment(
         } else if (partial && claudeResult.modifiedFiles.length > 0) {
             prCommentBody += `## Work Completed Before Interruption\n\n${claudeResult.modifiedFiles.slice(0, 20).map(file => `- \`${file}\``).join('\n')}\n\n`;
         }
+        prCommentBody += declinedSection;
         prCommentBody += unfinished ? buildCommittedFilesSection(claudeResult.modifiedFiles) : '';
 
         prCommentBody += buildDigestAndRemainingWork(rewriteWorkspaceLinks(commentContext.reviewDigestSection ?? '', commentContext.workspaceLinks), partial);
@@ -308,7 +327,7 @@ export async function buildCompletionComment(
         prCommentBody += `\n\n---\n`;
         prCommentBody += buildSlashCommandsBlock();
         prCommentBody += `${buildAttributionLine()}\n`;
-        prCommentBody += buildCompletionFooter(unprocessedComments, { partial: unconfirmed });
+        prCommentBody += buildCompletionFooter(unprocessedComments, { partial: unconfirmed, declined });
 
         return prCommentBody;
     } else {
@@ -320,6 +339,7 @@ export async function buildCompletionComment(
         if (changesSummary) {
             noChangesBody += `## Analysis Summary\n\n${cleanBody(changesSummary)}\n\n`;
         }
+        noChangesBody += declinedSection;
 
         noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection);
         noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
@@ -332,7 +352,7 @@ export async function buildCompletionComment(
         noChangesBody += `\n\n---\n`;
         noChangesBody += buildSlashCommandsBlock();
         noChangesBody += `${buildAttributionLine()}\n`;
-        noChangesBody += buildCompletionFooter(unprocessedComments, { partial: unconfirmed });
+        noChangesBody += buildCompletionFooter(unprocessedComments, { partial: unconfirmed, declined });
 
         return noChangesBody;
     }
