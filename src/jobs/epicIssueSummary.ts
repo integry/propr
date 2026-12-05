@@ -12,19 +12,18 @@
  * whole sentences and list items that still fit are added, in the same order
  * of priority, with `[…]` where text between them is left out.
  *
- * The floor and whole-unit cutting conflict: 50 long issues share the budget
- * at exactly the floor each, and whole sentences rarely end exactly there (a
- * body with no sentence end in reach has none to keep). Where the allowance
- * holds the floor, the floor wins for the shortfall only: the first text left
- * out is excerpted up to the floor, cut inside its sentence or list item and
- * marked with `…`, so it reads as unfinished. Everything else is kept whole.
- * Below the floor (a plan past 50 issues, where the budget cannot hold it)
- * text is only kept whole, and a body with no whole sentence or list item in
- * reach is summarised by the marker alone.
+ * Source text is only ever kept whole, never cut inside a sentence or list
+ * item. 50 long issues share the budget at exactly the floor each, and whole
+ * sentences rarely end exactly there (a body with no sentence end in reach has
+ * none to keep), so where the allowance holds the floor, blank space before
+ * the marker makes up what whole units leave short of it. Below the floor (a
+ * plan past 50 issues, where the budget cannot hold it) nothing is added, and
+ * a body with no whole sentence or list item in reach is summarised by the
+ * marker alone.
  */
 
 import { extractAcceptanceCriteria } from '@propr/shared';
-import { FENCE, LIST_ITEM, boundaryUnits, cutAtBoundary, headingAt, listContainment, readLine, splitBlocks } from './epicIssueMarkdown.js';
+import { LIST_ITEM, boundaryUnits, closesFence, cutAtBoundary, headingAt, listContainment, readLine, splitBlocks, type Fence } from './epicIssueMarkdown.js';
 
 export { cutAtBoundary } from './epicIssueMarkdown.js';
 
@@ -88,15 +87,14 @@ function isAcceptanceHeadingText(text: string): boolean {
 function splitAcceptanceSection(body: string): { body: string; section: string | null } {
     const lines = body.split('\n');
     const lists = listContainment();
-    let fence: string | null = null;
+    let fence: Fence | null = null;
     let start = -1;
     let level = 0;
     let size = 1;
     let startDepth = 0;
     for (let index = 0; index < lines.length; index++) {
-        const fenceMatch = FENCE.exec(lines[index]);
         if (fence !== null) {
-            if (fenceMatch && fence === fenceMatch[1]) fence = null;
+            if (closesFence(lines[index], fence)) fence = null;
             continue;
         }
         if (!lines[index].trim()) {
@@ -155,7 +153,7 @@ function continuesBlock(
 function acceptanceCriteriaBody(section: string): string {
     const blocks: Array<{ list: boolean; lines: string[] }> = [];
     let current: { list: boolean; lines: string[] } | null = null;
-    let fence: string | null = null;
+    let fence: Fence | null = null;
     let afterBlank = false;
     const lines = section.split('\n');
     const lists = listContainment();
@@ -163,8 +161,7 @@ function acceptanceCriteriaBody(section: string): string {
         const line = lines[index];
         if (fence !== null && current) {
             current.lines.push(line);
-            const close = FENCE.exec(line);
-            if (close && close[1] === fence) fence = null;
+            if (closesFence(line, fence)) fence = null;
             continue;
         }
         if (!line.trim()) {
@@ -217,19 +214,10 @@ function splitOpening(body: string): { opening: string; rest: string } {
     return { opening: blocks.slice(0, end).join(SEPARATOR), rest: blocks.slice(end).join(SEPARATOR) };
 }
 
-/** Ends the excerpt that takes a summary up to the floor, cut inside a sentence or list item. */
-const CUT = '…';
-
-/**
- * A kept stretch of a piece's body: whole sentences and list items or, with
- * `cut`, the start of one ended by that mark. `joiner`, when set, is written
- * before it in place of the text between it and the stretch before.
- */
+/** A kept stretch of a piece's body: whole sentences and list items. */
 interface Span {
     start: number;
     end: number;
-    cut?: string;
-    joiner?: string;
 }
 
 /** One part of a shortened summary: the kept `spans` of `body`, in order, shown after `head`. */
@@ -248,8 +236,7 @@ function keptText(part: SummaryPiece): string {
     return part.spans.map((span, index) => {
         const previous = part.spans[index - 1];
         const between = previous ? part.body.slice(previous.end, span.start) : '';
-        const lead = previous ? span.joiner ?? (between.trim() ? GAP : between) : '';
-        return `${lead}${part.body.slice(span.start, span.end)}${span.cut ?? ''}`;
+        return `${between.trim() ? GAP : between}${part.body.slice(span.start, span.end)}`;
     }).join('');
 }
 
@@ -270,13 +257,12 @@ function joinSummary(layout: readonly SummaryPiece[]): string {
  * reserved before the opening is cut. While the summary is below the floor
  * (`EPIC_ISSUE_SUMMARY_MIN_CHARS`, or the allowance when smaller), later
  * whole sentences and list items that fit are added (see `fillToFloor`).
- * When the allowance holds the floor and whole ones still fall short of it,
- * the first text left out is excerpted up to the floor, cut inside its
- * sentence or list item and marked with `…` (see `excerptToFloor`): the floor
- * wins over whole-unit cutting for that shortfall only. Below the floor, as in
- * a plan past 50 issues, text is kept only whole, and with not one sentence or
- * list item in reach the summary is the marker alone. It is empty when not
- * even the marker fits.
+ * Source text is only ever kept whole, so the kept text ends at a sentence or
+ * list-item boundary. When the allowance holds the floor and whole ones still
+ * fall short of it, blank space before the marker makes up the shortfall (see
+ * `padToFloor`). Below the floor, as in a plan past 50 issues, nothing is
+ * added, and with not one sentence or list item in reach the summary is the
+ * marker alone. It is empty when not even the marker fits.
  */
 export function summarizeEpicIssueBody(body: string | null | undefined, allowance: number): string {
     const original = body ?? '';
@@ -314,8 +300,7 @@ export function summarizeEpicIssueBody(body: string | null | undefined, allowanc
     const restPiece = piece('', rest, keptRest);
     const layout = [openingPiece, restPiece, criteriaPiece];
     const summary = fillToFloor(layout, [openingPiece, criteriaPiece, restPiece], allowance);
-    // A cut criterion is the likeliest to be misread, so criteria are excerpted only when nothing else is left out.
-    return excerptToFloor(layout, [[openingPiece, restPiece], [criteriaPiece]], allowance, summary);
+    return padToFloor(summary, allowance, layout.some(leavesOut));
 }
 
 /**
@@ -342,113 +327,27 @@ function fillToFloor(layout: readonly SummaryPiece[], priority: readonly Summary
     return summary;
 }
 
-/** Where text of a piece is left out: the first sentence or list item there, the span index an excerpt of it takes, and whether it follows kept text. */
-interface Omission {
-    part: SummaryPiece;
-    index: number;
-    start: number;
-    /** The longest excerpt of the unit that is still not all of it. */
-    max: number;
-    continues: boolean;
-}
-
-function omissions(part: SummaryPiece): Omission[] {
-    const units = boundaryUnits(part.body);
-    const found: Omission[] = [];
-    let from = 0;
-    [...part.spans, { start: part.body.length, end: part.body.length }].forEach((span, index) => {
-        const unit = units.find(candidate => candidate.start >= from && candidate.start < span.start);
-        if (unit) found.push({ part, index, start: unit.start, max: unit.end - unit.start - 1, continues: index > 0 });
-        from = span.end;
-    });
-    return found;
-}
-
-function isHighSurrogate(code: number): boolean {
-    return code >= 0xd800 && code <= 0xdbff;
+/** Whether any whole sentence or list item of `part` is left out of its kept text. */
+function leavesOut(part: SummaryPiece): boolean {
+    return boundaryUnits(part.body).some(unit => !part.spans.some(span => span.start <= unit.start && unit.end <= span.end));
 }
 
 /**
- * The excerpt of `body` from `start`: at least `need` and at most `max`
- * characters long, at the end of a word when there is one in that range, else
- * exactly `need`, with the mark that ends it. A surrogate pair is never split:
- * the excerpt takes the whole pair when `max` allows, else drops it and the
- * mark takes a space before `…`, so the length is the same.
+ * The summary taken to the floor when its allowance holds the floor (every
+ * summary of a plan of up to 50 issues) and the whole sentences and list items
+ * that fit fall short of it: blank space after the kept text, before the
+ * truncation marker, makes up the shortfall. Whole units rarely end exactly at
+ * the floor, and a body with no sentence end in reach has none to keep, so
+ * the floor is met without cutting into a sentence or list item: no source
+ * text is added, and the kept text still ends at a sentence or list-item
+ * boundary. Unchanged at or above the floor, below an allowance smaller than
+ * it, or with nothing of the body left out.
  */
-function excerptEnd(body: string, start: number, { need, max }: { need: number; max: number }): { end: number; cut: string } {
-    for (let length = Math.max(need, 1); length <= max; length++) {
-        if (/\s/.test(body[start + length]) && !/\s/.test(body[start + length - 1])) return { end: start + length, cut: CUT };
-    }
-    if (need === 0 || !isHighSurrogate(body.charCodeAt(start + need - 1))) return { end: start + need, cut: CUT };
-    return need + 1 <= max ? { end: start + need + 1, cut: CUT } : { end: start + need - 1, cut: ` ${CUT}` };
-}
-
-/**
- * The excerpt of `omission` placed in its piece, when its length can take the
- * summary to exactly the floor (or past it to the end of a word, within the
- * allowance); null when it cannot. Written as in the source, after the kept
- * text it continues, or as a new piece. `compact` tries the forms with less
- * around the excerpt, for a shortfall too small for the others: a shorter
- * joiner, no `[…]` after a leading excerpt, no criteria heading.
- */
-function placeExcerpt(layout: readonly SummaryPiece[], omission: Omission, compact: boolean, allowance: number): string | null {
-    const { part, index, start } = omission;
-    const next = part.spans[index];
-    const variants: Array<{ joiner?: string; nextJoiner?: string; headless?: boolean }> = !compact
-        ? [{}]
-        : omission.continues ? [{ joiner: ' ' }, { joiner: '' }] : next ? [{ nextJoiner: '\n' }] : part.head ? [{ headless: true }] : [];
-    for (const variant of variants) {
-        const saved = { head: part.head, nextJoiner: next?.joiner };
-        const span: Span = { start, end: start, cut: CUT, joiner: variant.joiner };
-        part.spans.splice(index, 0, span);
-        if (variant.headless) part.head = '';
-        if (next && variant.nextJoiner !== undefined) next.joiner = variant.nextJoiner;
-        const base = joinSummary(layout).length;
-        const need = EPIC_ISSUE_SUMMARY_MIN_CHARS - base;
-        const max = Math.min(omission.max, allowance - base);
-        if (need >= 0 && need <= max) {
-            Object.assign(span, excerptEnd(part.body, start, { need, max }));
-            return joinSummary(layout);
-        }
-        part.spans.splice(index, 1);
-        part.head = saved.head;
-        if (next) next.joiner = saved.nextJoiner;
-    }
-    return null;
-}
-
-/**
- * The summary taken up to the floor when its allowance holds the floor and
- * whole sentences and list items fall short of it (every summary of a plan of
- * up to 50 issues has at least the floor): the first text left out, by `tiers` of pieces
- * and in layout order within one, preferring text that continues kept text,
- * is excerpted from the start of its sentence or list item, cut inside it and
- * ended with `…`, so the shortfall reads as unfinished text, never as a whole
- * sentence or requirement. Kept whole text is untouched, so a summary still
- * ends at a sentence or list-item boundary whenever kept text follows the
- * excerpt. A shortfall of one or two characters that no excerpt fits is made
- * up with `…` after the kept text. Unchanged at or above the floor, below an
- * allowance smaller than it, or with nothing left out.
- */
-function excerptToFloor(layout: readonly SummaryPiece[], tiers: readonly (readonly SummaryPiece[])[], allowance: number, summary: string): string {
+function padToFloor(summary: string, allowance: number, omitted: boolean): string {
     const shortfall = EPIC_ISSUE_SUMMARY_MIN_CHARS - summary.length;
-    if (allowance < EPIC_ISSUE_SUMMARY_MIN_CHARS || shortfall <= 0) return summary;
-    const ordered = tiers.flatMap(tier => {
-        const found = tier.flatMap(omissions);
-        return [...found.filter(omission => omission.continues), ...found.filter(omission => !omission.continues)];
-    });
-    if (ordered.length === 0) return summary;
-    for (const compact of [false, true]) {
-        for (const omission of ordered) {
-            const excerpt = placeExcerpt(layout, omission, compact, allowance);
-            if (excerpt !== null) return excerpt;
-        }
-    }
-    const last = [...layout].reverse().find(part => part.spans.length > 0);
-    if (!last || shortfall > 2) return summary;
-    const end = last.spans[last.spans.length - 1].end;
-    last.spans.push({ start: end, end, cut: CUT, joiner: shortfall === 2 ? ' ' : '' });
-    return joinSummary(layout);
+    if (allowance < EPIC_ISSUE_SUMMARY_MIN_CHARS || shortfall <= 0 || !omitted) return summary;
+    const tail = summary === EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER ? summary : `${SEPARATOR}${EPIC_ISSUE_SUMMARY_TRUNCATION_MARKER}`;
+    return `${summary.slice(0, summary.length - tail.length)}${' '.repeat(shortfall)}${tail}`;
 }
 
 /** The summary of each issue body, in the given order, within the shared budget. */

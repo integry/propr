@@ -27,13 +27,12 @@ function lineStructure(lines: readonly string[]): { goesOn: boolean[]; commentEn
     const goesOn = new Array<boolean>(lines.length).fill(false);
     const inComment = new Array<number>(lines.length).fill(-1);
     const lists = listContainment();
-    let fence: string | null = null;
+    let fence: Fence | null = null;
     for (let index = 0; index < lines.length; index++) {
         const line = lines[index];
-        const fenceMatch = FENCE.exec(line);
         if (fence !== null) {
             // Code lines open no item; the lines of a fence inside an item stay in it.
-            if (fenceMatch && fenceMatch[1] === fence) fence = null;
+            if (closesFence(line, fence)) fence = null;
         } else if (!line.trim()) {
             lists.markBlank();
             continue;
@@ -118,8 +117,33 @@ export function boundaryUnits(text: string): Array<{ start: number; end: number 
     return units;
 }
 
-/** Fenced code opener or closer. */
-export const FENCE = /^\s{0,3}(```|~~~)/;
+/** A fenced code delimiter run opening a line: three or more backticks or tildes. */
+const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
+/** A line that is a fence delimiter run and nothing else but blank space. */
+const FENCE_CLOSE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
+
+/** An open fenced code block: its delimiter character and how many of it opened the block. */
+export interface Fence {
+    char: string;
+    length: number;
+}
+
+/** The fence `line`, outside fenced code, opens; null when it opens none. Text after the run is its info string. */
+function fenceOpenedBy(line: string): Fence | null {
+    const match = FENCE.exec(line);
+    return match ? { char: match[1][0], length: match[1].length } : null;
+}
+
+/**
+ * Whether `line` closes `fence`: a run of the same character at least as long
+ * as the one that opened it, with nothing but blank space after it. Anything
+ * else, such as ```` ``` example ```` or a shorter run, is a code line.
+ */
+export function closesFence(line: string, fence: Fence): boolean {
+    const match = FENCE_CLOSE.exec(line);
+    return !!match && match[1][0] === fence.char && match[1].length >= fence.length;
+}
+
 const ATX_HEADING = /^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$/;
 /** Setext underline: `=` for level 1, `-` for level 2. */
 const SETEXT_UNDERLINE = /^\s{0,3}(=+|-+)\s*$/;
@@ -228,8 +252,8 @@ export function listContainment(): {
 
 /** How `readLine` reads a line. */
 export interface LineReading {
-    /** The fence the line opens: its ``` or ~~~. */
-    fence: string | null;
+    /** The fence the line opens, closed only by `closesFence`. */
+    fence: Fence | null;
     heading: { level: number; text: string; size: number } | null;
     /** How many list items the line is nested in. */
     depth: number;
@@ -245,16 +269,16 @@ export interface LineReading {
  */
 export function readLine(lines: readonly string[], index: number, lists: ReturnType<typeof listContainment>): LineReading {
     const line = lines[index];
-    const fenceMatch = FENCE.exec(line);
-    const comment = !fenceMatch && COMMENT_OPEN.test(line);
-    const heading = fenceMatch || comment ? null : headingAt(lines, index);
-    const depth = lists.depth(line, !!fenceMatch || comment || !!heading || BLOCK_START.test(line));
+    const fence = fenceOpenedBy(line);
+    const comment = !fence && COMMENT_OPEN.test(line);
+    const heading = fence || comment ? null : headingAt(lines, index);
+    const depth = lists.depth(line, !!fence || comment || !!heading || BLOCK_START.test(line));
     if (comment && opensComment(line, lists.column())) {
         lists.markBlank();
         return { fence: null, heading: null, depth, commentEnd: commentEnd(lines, index) };
     }
-    lists.markParagraph(!fenceMatch && !heading);
-    return { fence: fenceMatch?.[1] ?? null, heading, depth, commentEnd: -1 };
+    lists.markParagraph(!fence && !heading);
+    return { fence, heading, depth, commentEnd: -1 };
 }
 
 /** A list item marker opening a line. */
