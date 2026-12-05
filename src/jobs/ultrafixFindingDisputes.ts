@@ -16,6 +16,7 @@
  * behaves exactly as before.
  */
 import type { UltrafixFindingLifecycle } from './ultrafixOrchestrationService.js';
+import type { DeclineSourceComment } from './reviewDeclinedFindings.js';
 
 /** A review blocker as the loop records it. */
 export interface UltrafixReviewFinding {
@@ -26,6 +27,11 @@ export interface UltrafixReviewFinding {
     reraises?: string;
     /** The reviewer's position in one line: what the finding requires. */
     position?: string;
+    /**
+     * The decline `reraises` names, read from ProPR's own completion comments on
+     * the PR: used when the loop recorded no decline (a manual `/fix` before it).
+     */
+    priorDecline?: PriorDecline;
 }
 
 /** A finding the fix cycle declined, as the fix job accepted it. */
@@ -131,9 +137,12 @@ export function linkReraisedFindings(
         if (!root) {
             // Declined before this loop tracked declines (a manual `/fix`): start the chain here.
             root = lifecycleKey(0, reraises);
-            lifecycle[root] ??= {
+            const synthetic = lifecycle[root] ??= {
                 id: reraises, sourceCommentId: 0, title: finding.title, status: 'declined', firstSeenCycle: cycle, lastSeenCycle: cycle,
             };
+            if (!synthetic.decline && finding.priorDecline) {
+                synthetic.decline = { reason: finding.priorDecline.reason, explanation: oneLine(finding.priorDecline.explanation) };
+            }
         }
         const count = counted.get(root) ?? (lifecycle[root].reraiseCount ?? 0) + 1;
         counted.set(root, count);
@@ -141,6 +150,37 @@ export function linkReraisedFindings(
         record.reraisesKey = root;
         record.reraiseCount = count;
     }
+}
+
+type PriorDecline = { reason: string; explanation: string };
+
+/**
+ * The newest authenticated decline of a finding id on the PR, by the identity
+ * that posted the review (`botLogin`): the decline a `reraises` id names when
+ * the loop has no record of it (a manual `/fix` before the loop). Each login's
+ * declines are read once. The reader is loaded here, not imported, so the
+ * loop's Redis-only callers keep their small dependency set.
+ */
+export async function loadPriorDeclineLookup(
+    comments: readonly DeclineSourceComment[],
+): Promise<(botLogin: string, findingId: string) => PriorDecline | undefined> {
+    const { collectReviewDeclinedFindings } = await import('./reviewDeclinedFindings.js');
+    const byLogin = new Map<string, Map<string, PriorDecline & { declinedAt: number }>>();
+    return (botLogin, findingId) => {
+        let latest = byLogin.get(botLogin);
+        if (!latest) {
+            latest = new Map();
+            for (const decline of collectReviewDeclinedFindings(comments, botLogin)) {
+                const declinedAt = new Date(decline.declinedAt).getTime();
+                const known = latest.get(decline.findingId);
+                if (known && known.declinedAt > declinedAt) continue;
+                latest.set(decline.findingId, { reason: decline.reason, explanation: decline.explanation, declinedAt });
+            }
+            byLogin.set(botLogin, latest);
+        }
+        const decline = latest.get(findingId.toUpperCase());
+        return decline && { reason: decline.reason, explanation: decline.explanation };
+    };
 }
 
 /** Open findings raised again after a decline: the next fix cycle must implement them. */

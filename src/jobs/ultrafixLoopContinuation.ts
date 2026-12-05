@@ -46,7 +46,7 @@ import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
 import { getNextStepNumber } from './ultrafixResumeClaim.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
 import {
-    disputedFindings as findDisputedFindings, type UltrafixDeclinedFinding, type UltrafixDisputedFinding,
+    disputedFindings as findDisputedFindings, loadPriorDeclineLookup, type UltrafixDeclinedFinding, type UltrafixDisputedFinding,
 } from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
@@ -188,6 +188,22 @@ interface CollectedReviewOutput {
     disputedFindings?: UltrafixDisputedFinding[];
 }
 
+/** Reads the PR's own declines only when a finding raises one again; an unreadable reader leaves them unknown. */
+async function priorDeclineReader(
+    params: UltrafixContinuationParams,
+    comments: Parameters<typeof loadPriorDeclineLookup>[0],
+    reviews: ReadonlyArray<{ actionableFindings: ReadonlyArray<{ reraises?: string }> }>,
+): Promise<(botLogin: string, findingId: string) => { reason: string; explanation: string } | undefined> {
+    if (!reviews.some(review => review.actionableFindings.some(finding => finding.reraises))) return () => undefined;
+    try {
+        return await loadPriorDeclineLookup(comments);
+    } catch (err) {
+        params.correlatedLogger.warn({ error: (err as Error).message, pullRequestNumber: params.pullRequestNumber },
+            'Ultrafix loop: could not read declines made before the loop');
+        return () => undefined;
+    }
+}
+
 async function collectReviewOutput(
     params: UltrafixContinuationParams,
     goal: number,
@@ -210,12 +226,15 @@ async function collectReviewOutput(
         });
         let disputedFindings: UltrafixDisputedFinding[] = [];
         if (pendingState.reviewStatus !== 'invalid') {
+            const priorDecline = await priorDeclineReader(params, allComments, pendingState.unprocessedComments);
             const findings = pendingState.unprocessedComments.flatMap(comment =>
                 comment.actionableFindings.map(finding => ({
                     id: finding.id,
                     sourceCommentId: comment.id,
                     title: finding.title,
                     ...(finding.reraises && { reraises: finding.reraises }),
+                    // A current review comment's author is the authenticated ProPR identity whose declines count.
+                    ...(finding.reraises && { priorDecline: priorDecline(comment.author, finding.reraises) }),
                     position: [finding.title, finding.violatedRequirement].filter(Boolean).join(': '),
                 })),
             );

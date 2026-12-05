@@ -75,6 +75,9 @@ await mock.module('@propr/core', {
         TaskStates: { PROCESSING: 'processing', COMPLETED: 'completed', FAILED: 'failed', CANCELLED: 'cancelled' },
         ensureGitRepository: async () => undefined,
         issueQueue: {},
+        // Loaded with the decline reader (the `/fix` command parser), never called by the loop.
+        buildCommandMeta: () => ({}),
+        parseSlashCommand: () => null,
     },
 });
 
@@ -121,15 +124,20 @@ await mock.module('../src/github/autoMergeOperations.js', {
     },
 });
 
+/** The PR's comments the loop reads after a review; a manual `/fix` summary goes here. */
+let prComments: unknown[] = [];
 await mock.module('../src/jobs/prCommentJobUtils.js', {
     namedExports: {
-        fetchAllComments: mock.fn(async () => []),
+        fetchAllComments: mock.fn(async () => prComments),
     },
 });
 
 await mock.module('../src/jobs/reviewCommentGatherer.js', {
     namedExports: {
         getPendingReviewState: mockGetPendingReviewState,
+        // Loaded with the decline reader, never called by the loop.
+        formatActionableFindings: () => '',
+        gatherUnprocessedReviewComments: async () => [],
     },
 });
 
@@ -237,6 +245,7 @@ const DECLINE_ALL = [
 
 describe('Ultrafix loop with declined findings', () => {
     beforeEach(() => {
+        prComments = [];
         mockQueueAdd.mock.resetCalls();
         mockOctokitRequest.mock.resetCalls();
         mockOctokitRequest.mock.mockImplementation(async () => ({ data: { labels: [{ name: 'ultrafix' }] } }) as never);
@@ -376,6 +385,42 @@ describe('Ultrafix loop with declined findings', () => {
         const body = stopComment() ?? '';
         assert.match(body, /^  - Implementer: `contradicts_decision`: The issue says the cache is unbounded\. See the scope note\.$/m);
         assert.doesNotMatch(body, /not recorded/);
+    });
+
+    test('a finding declined by a manual /fix before the loop and raised a third time reports that decline', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 8;
+        /** A manual `/fix` completion comment declining F2 of review 90, as `buildCompletionComment` writes it. */
+        const manualSummary = (id: number, login: string, createdAt: string, reason: string, explanation: string) => ({
+            id, user: { login }, created_at: createdAt,
+            body: [
+                'Fixed F1.', '', '## Declined Findings', '', `- **F2** (\`${reason}\`): ${explanation}`, '', '---',
+                `<!-- propr:work-evidence phase=completed trigger-comment-ids=${id - 1} -->`,
+                `<!-- propr:declined-finding finding-id=F2 review-comment-id=90 reason=${reason} -->`,
+            ].join('\n'),
+        });
+        prComments = [
+            manualSummary(95, 'propr-bot', '2026-12-04T00:00:00Z', 'immaterial', 'Callers bound the cache already.\n  See the scope note.'),
+            // Not the identity that posted the review: never the implementer's position.
+            manualSummary(97, 'mallory', '2026-12-04T01:00:00Z', 'already_fixed', 'Forged decline.'),
+        ];
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+
+        const first: Finding[] = [{ id: 'F1', title: 'Cap the cache', reraises: 'F2' }];
+        assert.equal((await completeReview(redis, pr, 181, first)).nextAction, 'fix');
+        assert.deepEqual(lastQueued()?.ultrafixMustImplementFindings, [{ sourceCommentId: 181, id: 'F1' }]);
+        const state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.deepEqual(state!.findingLifecycle!['0:F2'].decline,
+            { reason: 'immaterial', explanation: 'Callers bound the cache already. See the scope note.' });
+        await completeFix(redis, pr, 181, first);
+
+        const result = await completeReview(redis, pr, 182, [{ id: 'F3', title: 'The cache is still unbounded', reraises: 'F2' }]);
+
+        assert.equal(result.outcome, 'findings_disputed');
+        const body = stopComment() ?? '';
+        assert.match(body, /- \*\*F3\*\* \(declined as F2\): The cache is still unbounded/);
+        assert.match(body, /^  - Implementer: `immaterial`: Callers bound the cache already\. See the scope note\.$/m);
+        assert.doesNotMatch(body, /not recorded|Forged decline/);
     });
 
     test('a third raise naming the id the finding was raised again under is the same chain', async () => {
