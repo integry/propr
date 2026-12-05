@@ -342,8 +342,8 @@ function conflictIntegrator(params: PostExecutionParams) {
     }, worktreePath);
 }
 
-/** What a published run hands back; `declinedFindings` are the declines the host accepted. */
-export type PostExecutionResult = { commitHash?: string; partial: boolean; blocked?: boolean; declinedFindings?: DeclinedFinding[] };
+/** What a published run hands back: the declines the host accepted, and refused ones (still open). */
+export type PostExecutionResult = { commitHash?: string; partial: boolean; blocked?: boolean } & ReturnType<typeof declinesForLoop>;
 
 export async function handlePostExecution(params: PostExecutionParams, taskUrl: string): Promise<PostExecutionResult> {
     // `on_blocker: report`: a run whose agent reported a blocker commits and pushes nothing.
@@ -445,7 +445,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         });
 
         await persistCommitHash(taskId, commitResult?.commitHash, correlatedLogger);
-        return { commitHash: commitResult?.commitHash, partial, ...declinesForLoop(declinedFindings) };
+        return { commitHash: commitResult?.commitHash, partial, ...declinesForLoop(declinedFindings, unresolvedDeclines) };
     } finally {
         await cleanupPostExecutionPreviews(preparedVisualPreview, correlatedLogger);
     }

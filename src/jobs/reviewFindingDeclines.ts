@@ -153,9 +153,19 @@ export function resolveDeclinedFindings(
     return resolveDeclineReports(reports, selectedComments, logger).declined;
 }
 
-/** Accepted declines handed to the Ultrafix loop; nothing without declines, so such a result is unchanged. */
-export function declinesForLoop(declined: readonly DeclinedFinding[]): { declinedFindings?: DeclinedFinding[] } {
-    return declined.length > 0 ? { declinedFindings: [...declined] } : {};
+/**
+ * Decline outcomes handed to the Ultrafix loop: accepted declines, and selected
+ * findings whose decline was refused (they stay open, not addressed). Nothing
+ * without either, so such a result is unchanged.
+ */
+export function declinesForLoop(
+    declined: readonly DeclinedFinding[],
+    unresolved: readonly UnresolvedDecline[] = [],
+): { declinedFindings?: DeclinedFinding[]; unresolvedFindings?: UnresolvedDecline[] } {
+    return {
+        ...(declined.length > 0 && { declinedFindings: [...declined] }),
+        ...(unresolved.length > 0 && { unresolvedFindings: [...unresolved] }),
+    };
 }
 
 /** The `> Addressed …` line of a `/fix` completion comment, naming declined findings separately. */

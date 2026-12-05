@@ -42,6 +42,12 @@ export interface UltrafixDeclinedFinding {
     explanation: string;
 }
 
+/** A selected finding the fix declined without an explanation: the decline was refused and it stays open. */
+export interface UltrafixUnresolvedFinding {
+    findingId: string;
+    commentId: number;
+}
+
 /** A finding raised a third time after a decline: both positions, for the end comment. */
 export interface UltrafixDisputedFinding {
     /** The id the latest review gave it. */
@@ -86,15 +92,21 @@ export function ensureLifecycleEntry(
     return key;
 }
 
-/** Selected findings the fix declined become `declined`; the rest of the selected ones `addressed`. */
+/**
+ * Selected findings the fix declined become `declined`; those whose decline was
+ * refused (no explanation) go back to `open`, since nothing implemented them;
+ * the rest of the selected ones `addressed`.
+ */
 export function settleSelectedFindings(
     lifecycle: Record<string, UltrafixFindingLifecycle>,
     declined: readonly UltrafixDeclinedFinding[] = [],
+    unresolved: readonly UltrafixUnresolvedFinding[] = [],
 ): void {
+    const open = new Set(unresolved.map(entry => lifecycleKey(entry.commentId, entry.findingId)));
     for (const [key, finding] of Object.entries(lifecycle)) {
         if (finding.status !== 'selected') continue;
         const decline = declined.find(entry => lifecycleKey(entry.commentId, entry.findingId) === key);
-        finding.status = decline ? 'declined' : 'addressed';
+        finding.status = decline ? 'declined' : open.has(key) ? 'open' : 'addressed';
         if (decline) finding.decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
     }
 }

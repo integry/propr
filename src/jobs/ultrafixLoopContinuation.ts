@@ -46,7 +46,7 @@ import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
 import { getNextStepNumber } from './ultrafixResumeClaim.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
 import {
-    disputedFindings as findDisputedFindings, loadPriorDeclineLookup, type UltrafixDeclinedFinding, type UltrafixDisputedFinding,
+    disputedFindings as findDisputedFindings, loadPriorDeclineLookup, type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding,
 } from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
@@ -69,6 +69,8 @@ export interface UltrafixContinuationParams {
     blockedStep?: boolean;
     /** Findings the completed fix step declined; the loop records them as `declined` and reviews next. */
     declinedFindings?: UltrafixDeclinedFinding[];
+    /** Selected findings the completed fix declined without an explanation; they stay `open`. */
+    unresolvedFindings?: UltrafixUnresolvedFinding[];
     /**
      * The completed review was a partial epic review: the epic PR's plan still
      * has issues that are neither merged nor skipped. Such a review never ends
@@ -353,6 +355,7 @@ export async function continueUltrafixLoop(
         owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch,
         // Only a fix settles selected findings; a review ignores them.
         declinedFindings: params.declinedFindings,
+        unresolvedFindings: params.unresolvedFindings,
     });
     if (!updatedState) {
         // One epoch read decides both fields, so they cannot disagree when the

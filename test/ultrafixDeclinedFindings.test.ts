@@ -87,6 +87,7 @@ await mock.module('@propr/core', {
  */
 let recoveredCompletion: Record<string, unknown> | undefined;
 let recoveredDeclines: Array<{ findingId: string; commentId: number; reason: string; explanation: string }> = [];
+let recoveredUnresolved: Array<{ findingId: string; commentId: number }> = [];
 await mock.module('../src/jobs/prContinuation.js', {
     namedExports: {
         findPRContinuation: async () => ({ publication_completion: JSON.stringify(recoveredCompletion) }),
@@ -106,7 +107,10 @@ await mock.module('../src/jobs/prPublication.js', {
 });
 await mock.module('../src/jobs/prCommentPostExecution.js', {
     namedExports: {
-        handlePostExecution: async () => ({ commitHash: undefined, partial: false, declinedFindings: recoveredDeclines }),
+        handlePostExecution: async () => ({
+            commitHash: undefined, partial: false, declinedFindings: recoveredDeclines,
+            ...(recoveredUnresolved.length > 0 && { unresolvedFindings: recoveredUnresolved }),
+        }),
     },
 });
 await mock.module('../src/jobs/prContinuationReview.js', { namedExports: { stopOriginalPRReviewCycle: async () => false } });
@@ -225,11 +229,13 @@ async function completeReview(redis: ReturnType<typeof createMockRedis>, pr: num
 async function completeFix(
     redis: ReturnType<typeof createMockRedis>, pr: number, commentId: number, findings: Finding[],
     declined: Array<{ findingId: string; reason: string; explanation: string }> = [],
+    unresolved: string[] = [],
 ) {
     await markFindingsSelected(redis as never, { owner: 'acme', repo: 'web', pr,
         findings: findings.map(finding => ({ id: finding.id, sourceCommentId: commentId, title: finding.title })) });
     return continueUltrafixLoop({ ...base(redis, pr), completedAction: 'fix', currentJobId: `fix-${commentId}`,
-        ...(declined.length > 0 && { declinedFindings: declined.map(decline => ({ ...decline, commentId })) }) });
+        ...(declined.length > 0 && { declinedFindings: declined.map(decline => ({ ...decline, commentId })) }),
+        ...(unresolved.length > 0 && { unresolvedFindings: unresolved.map(findingId => ({ findingId, commentId })) }) });
 }
 
 const lastQueued = () => mockQueueAdd.mock.calls.at(-1)?.arguments[1] as Record<string, unknown> | undefined;
@@ -454,6 +460,56 @@ describe('Ultrafix loop with declined findings', () => {
         );
 
         assert.equal(mockQueueAdd.mock.callCount(), queuedBefore, 'no unconstrained fix job is queued');
+    });
+
+    test('a finding declined without an explanation stays open through the fix and the next review, never resolved', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 8;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        await completeReview(redis, pr, 181, FIRST);
+
+        // F1 was implemented; F2's decline had no explanation and was refused.
+        await completeFix(redis, pr, 181, FIRST, [], ['F2']);
+        let state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['181:F1'].status, 'addressed');
+        assert.equal(state!.findingLifecycle!['181:F2'].status, 'open');
+        assert.equal('decline' in state!.findingLifecycle!['181:F2'], false);
+
+        await completeReview(redis, pr, 182, [{ id: 'F1', title: 'Another blocker' }]);
+        state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['181:F1'].status, 'resolved');
+        assert.equal(state!.findingLifecycle!['181:F2'].status, 'open', 'an unimplemented finding is not resolved by the next review');
+    });
+
+    test('publication recovery forwards a refused decline to the loop, which keeps the finding open', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 9;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        await completeReview(redis, pr, 191, FIRST);
+        await markFindingsSelected(redis as never, { owner: 'acme', repo: 'web', pr,
+            findings: FIRST.map(finding => ({ id: finding.id, sourceCommentId: 191, title: finding.title })) });
+        recoveredDeclines = [];
+        recoveredUnresolved = [{ findingId: 'F2', commentId: 191 }];
+        recoveredCompletion = {
+            taskId: 'fix-191', instructionCommentIds: [], claudeResult: { success: true },
+            jobData: { repoOwner: 'acme', repoName: 'web', pullRequestNumber: pr, commandMode: 'fix', correlationId: 'declines', ultrafixMeta: meta },
+            authorsText: '', unprocessedComments: [], startingWorkComment: null, unprocessedReviewComments: [], taskUrl: '',
+        };
+        const stateManager = { getTaskState: async () => ({ state: 'processing' }), updateTaskState: async () => undefined };
+        try {
+            await recoverPendingPublication({
+                job: { id: 'request-192', data: {} } as never, llm: null, taskId: 'request-192', stateManager: stateManager as never,
+                state: { octokit: {} } as never, lockKey: 'lock', lockToken: 'token',
+                context: { repoOwner: 'acme', repoName: 'web', pullRequestNumber: pr, correlationId: 'declines',
+                    correlatedLogger: logger, commentsToProcess: [] } as never,
+            }, redis as never);
+        } finally {
+            recoveredUnresolved = [];
+        }
+
+        const state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['191:F1'].status, 'addressed');
+        assert.equal(state!.findingLifecycle!['191:F2'].status, 'open');
     });
 
     test('a loop with no declines records addressed findings and requires nothing extra of its fixes', async () => {

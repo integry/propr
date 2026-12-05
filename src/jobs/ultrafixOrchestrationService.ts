@@ -15,7 +15,7 @@ import { hasOnlyStyleFindings, type ReviewFindingCategory } from './reviewFindin
 import { saveUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
 import {
     disputedFindingsReason, ensureLifecycleEntry, linkReraisedFindings, settleSelectedFindings,
-    type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixReviewFinding,
+    type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding, type UltrafixReviewFinding,
 } from './ultrafixFindingDisputes.js';
 import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome } from '@propr/shared';
@@ -413,7 +413,11 @@ export async function startLoop(redis: Redis, options: StartLoopOptions, hasPend
  * Record that an action was completed and advance the cycle count if appropriate.
  */
 // `declinedFindings`: findings the completed fix declined; recorded as `declined`, not `addressed`.
-export async function recordAction(redis: Redis, params: { owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number; declinedFindings?: readonly UltrafixDeclinedFinding[] }): Promise<UltrafixLoopState | null> {
+// `unresolvedFindings`: findings whose decline was refused; they stay `open`, not `addressed`.
+export async function recordAction(redis: Redis, params: {
+    owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number;
+    declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[];
+}): Promise<UltrafixLoopState | null> {
     const { owner, repo, pr, action, workEpoch } = params;
     const state = await loadOwnedState(redis, { owner, repo, pr }, workEpoch);
     if (!state) return null;
@@ -426,7 +430,7 @@ export async function recordAction(redis: Redis, params: { owner: string; repo: 
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
 
-    if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings);
+    if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings, params.unresolvedFindings);
 
     return await saveOwnedState(redis, state, workEpoch) ? state : null;
 }

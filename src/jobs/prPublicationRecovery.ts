@@ -224,6 +224,7 @@ async function completePendingPublication(
         repoOwner: originalContext.repoOwner, repoName: originalContext.repoName,
         pullRequestNumber: originalContext.pullRequestNumber, correlatedLogger: context.correlatedLogger,
         correlationId: originalContext.correlationId, declinedFindings: result.declinedFindings,
+        unresolvedFindings: result.unresolvedFindings,
     });
     const completedIds = new Set(completion.instructionCommentIds);
     context.commentsToProcess = context.commentsToProcess.filter(comment => !completedIds.has(comment.id));

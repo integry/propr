@@ -10,7 +10,7 @@ import { extractDeclinedFindings } from '@propr/shared';
 
 const { gatherUnprocessedReviewComments, markReviewFindingsProcessed, CLEAR_REVIEW_FINDING_RECORDS_SCRIPT } = await import('../src/jobs/reviewCommentGatherer.js');
 const { resolveReviewFeedback, parseFixSelection, selectedReviewFeedbackIds, formatReviewCommentsSection } = await import('../src/jobs/reviewFindingSelector.js');
-const { resolveDeclinedFindings, resolveDeclineReports, withRequiredFindings } = await import('../src/jobs/reviewFindingDeclines.js');
+const { declinesForLoop, resolveDeclinedFindings, resolveDeclineReports, withRequiredFindings } = await import('../src/jobs/reviewFindingDeclines.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
 const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js');
 
@@ -235,6 +235,10 @@ describe('declined review findings', () => {
         assert.deepEqual(resolution.unresolved, [{ findingId: 'F3', commentId: REVIEW_COMMENT_ID }, { findingId: 'F2', commentId: REVIEW_COMMENT_ID }]);
         assert.equal(warnings.filter(warning => /no explanation was given; the finding stays unresolved/.test(warning)).length, 2);
         assert.deepEqual(resolveDeclinedFindings(reports, first.comments, logger as any), []);
+        // The Ultrafix loop is told the refused declines too, so it keeps them open instead of addressed.
+        assert.deepEqual(declinesForLoop(resolution.declined, resolution.unresolved),
+            { unresolvedFindings: [{ findingId: 'F3', commentId: REVIEW_COMMENT_ID }, { findingId: 'F2', commentId: REVIEW_COMMENT_ID }] });
+        assert.deepEqual(declinesForLoop([], []), {});
 
         const body = await completion(resolution.declined, selectedReviewFeedbackIds(first.comments), prose, true, resolution.unresolved);
         assert.match(body, /^> Addressed finding F1$/m);
