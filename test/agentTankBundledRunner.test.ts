@@ -6,7 +6,7 @@
  * coalescing a burst of calls would each start their own container.
  */
 
-import { after, afterEach, beforeEach, mock, test } from 'node:test';
+import { after, afterEach, beforeEach, mock, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,6 +27,8 @@ await mock.module('../packages/core/src/utils/logger.js', {
 });
 
 let dockerRuns: string[][] = [];
+/** The stdin each run was handed, in run order. */
+let dockerStdin: Array<string | undefined> = [];
 let dockerResult: ExecutionResult = {
     exitCode: 0,
     stdout: '{}',
@@ -55,6 +57,15 @@ function mountSpec(hostPath: string, containerPath: string): string {
     return `type=bind,source=${hostPath},target=${containerPath},readonly`;
 }
 
+/** The writable mount only the host credential refresh container gets. */
+function writableMountSpec(hostPath: string): string {
+    return `type=bind,source=${hostPath},target=/home/node/.claude`;
+}
+
+function hostRefreshResult(status: string): ExecutionResult {
+    return { exitCode: 0, stdout: `${JSON.stringify({ status, mtimeMs: 1 })}\n`, stderr: '', messageTimestamps: new Map() };
+}
+
 /** The container command (everything after the image). */
 function containerCommand(args: string[]): string[] {
     return args.slice(args.indexOf('propr/agent:test') + 1);
@@ -68,8 +79,9 @@ function configEnvValue(args: string[]): string {
 
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
     namedExports: {
-        executeDockerCommand: async (_command: string, args: string[]): Promise<ExecutionResult> => {
+        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }): Promise<ExecutionResult> => {
             dockerRuns.push(args);
+            dockerStdin.push(options?.stdinData);
             if (dockerGate) await dockerGate;
             return dockerResultQueue.shift() ?? dockerResult;
         },
@@ -126,6 +138,7 @@ const {
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
 
 function agent(overrides: Partial<AgentConfig>): AgentConfig {
     return {
@@ -146,7 +159,9 @@ const SAMPLE_OUTPUT = JSON.stringify({
 });
 
 beforeEach(() => {
+    resetClaudeOAuthRefreshState();
     dockerRuns = [];
+    dockerStdin = [];
     dockerGate = undefined;
     dockerResultQueue = [];
     dockerResult = { exitCode: 0, stdout: SAMPLE_OUTPUT, stderr: '', messageTimestamps: new Map() };
@@ -407,10 +422,14 @@ test('a credential directory the backend cannot see is still handed to the Docke
     configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: hostOnlyClaude })];
     clearBundledAgentTankCache();
 
+    dockerResultQueue = [hostRefreshResult('fresh')];
+
     const result = await refreshBundledStatuses();
 
-    assert.equal(dockerRuns.length, 1);
-    assert.deepEqual(bindMounts(dockerRuns[0]), [mountSpec(hostOnlyClaude, '/home/node/.claude')]);
+    // The credentials are checked on the host first, then probed read-only.
+    assert.equal(dockerRuns.length, 2);
+    assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec(hostOnlyClaude)]);
+    assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(hostOnlyClaude, '/home/node/.claude')]);
     assert.ok(result?.claude);
 });
 
@@ -422,8 +441,10 @@ test('a containerized Claude default is mounted from its launcher mapping, never
         process.env.CLAUDE_CONFIG_PATH = '/home/desktop-user/.claude';
         delete process.env.HOST_CLAUDE_DIR;
         configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: '~/.claude' })];
+        dockerResultQueue = [hostRefreshResult('fresh')];
         await refreshBundledStatuses({ force: true });
-        assert.deepEqual(bindMounts(dockerRuns[0]), [mountSpec('/home/desktop-user/.claude', '/home/node/.claude')]);
+        assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec('/home/desktop-user/.claude')]);
+        assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec('/home/desktop-user/.claude', '/home/node/.claude')]);
 
         // Without a mapping the agent is left out rather than bound to /root/.claude.
         delete process.env.CLAUDE_CONFIG_PATH;
@@ -491,6 +512,200 @@ test('a bind source the daemon rejects drops that agent instead of the whole run
     assert.equal(dockerRuns.length, 2);
     assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(codexHome, '/home/node/.codex')]);
     assert.ok(result?.codex);
+});
+
+/** Expired Claude credentials on disk plus a stubbed token endpoint. */
+function expireClaudeCredentials(
+    t: TestContext,
+    respond: () => Response | Promise<Response>,
+): { tokenRequests: () => number; credentialsPath: string } {
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'expired', refreshToken: 'refresh-1', expiresAt: Date.now() - 1_000 },
+    }));
+    resetClaudeOAuthRefreshState();
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => respond());
+    t.after(() => {
+        fs.rmSync(credentialsPath, { force: true });
+        resetClaudeOAuthRefreshState();
+    });
+    return { tokenRequests: () => fetchMock.mock.callCount(), credentialsPath };
+}
+
+for (const [failure, respond] of [
+    ['a 429', () => new Response('{}', { status: 429 })],
+    ['a response without an access token', () => new Response('{}', { status: 200 })],
+    ['a network error', () => Promise.reject(new Error('offline'))],
+] as const) {
+    test(`Claude stays out of every probe while its refresh fails and cools down after ${failure}`, async (t) => {
+        const { tokenRequests } = expireClaudeCredentials(t, respond);
+
+        for (let poll = 0; poll < 3; poll++) await refreshBundledStatuses({ force: true });
+
+        assert.equal(tokenRequests(), 1);
+        assert.equal(dockerRuns.length, 3);
+        for (const run of dockerRuns) {
+            assert.deepEqual(bindMounts(run), [mountSpec(codexHome, '/home/node/.codex')]);
+            const config = JSON.parse(configEnvValue(run)) as { agents: Array<{ provider: string }> };
+            assert.deepEqual(config.agents.map(entry => entry.provider), ['codex']);
+        }
+        assert.equal(getBundledStatusForAlias('claude'), undefined);
+    });
+}
+
+test('no container starts when the cooling-down Claude account is the only source', async (t) => {
+    configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: claudeHome })];
+    const { tokenRequests } = expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
+
+    for (let poll = 0; poll < 3; poll++) {
+        assert.deepEqual(await refreshBundledStatuses({ force: true }), {});
+    }
+
+    assert.equal(tokenRequests(), 1);
+    assert.equal(dockerRuns.length, 0);
+});
+
+test('Claude is probed again after a successful refresh or a re-login during the cooldown', async (t) => {
+    let succeed = false;
+    const { tokenRequests, credentialsPath } = expireClaudeCredentials(t, () => succeed
+        ? new Response(JSON.stringify({ access_token: 'new', refresh_token: 'refresh-2', expires_in: 28800 }))
+        : new Response('{}', { status: 429 }));
+    const expectBoth = (run: string[]) => assert.deepEqual(bindMounts(run), [
+        mountSpec(claudeHome, '/home/node/.claude'),
+        mountSpec(codexHome, '/home/node/.codex'),
+    ]);
+
+    await refreshBundledStatuses({ force: true });
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'relogin', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    await refreshBundledStatuses({ force: true });
+    expectBoth(dockerRuns[1]);
+    assert.equal(tokenRequests(), 1);
+
+    succeed = true;
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'expired', refreshToken: 'refresh-1', expiresAt: Date.now() - 1_000 },
+    }));
+    await refreshBundledStatuses({ force: true });
+    expectBoth(dockerRuns[2]);
+    assert.equal(tokenRequests(), 2);
+});
+
+const HOST_ONLY_CLAUDE = '/host-only/propr-agent-tank/.claude';
+
+function configureHostOnlyClaude(): void {
+    process.env.PROPR_CONTAINERIZED = '1';
+    configuredAgents = [
+        agent({ alias: 'claude', type: 'claude', configPath: HOST_ONLY_CLAUDE }),
+        agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
+    ];
+}
+
+for (const [label, result] of [
+    ['fails', hostRefreshResult('failed')],
+    ['is cooling down', hostRefreshResult('cooldown')],
+    ['cannot write', hostRefreshResult('unwritable')],
+    ['cannot read', hostRefreshResult('inaccessible')],
+    ['reports an unknown status', hostRefreshResult('surprise')],
+    ['prints nothing', { exitCode: 0, stdout: '', stderr: '', messageTimestamps: new Map() }],
+    ['exits non-zero', { ...hostRefreshResult('fresh'), exitCode: 1 }],
+    ['cannot start', { exitCode: 125, stdout: '', stderr: 'no such image', messageTimestamps: new Map() }],
+] as Array<[string, ExecutionResult]>) {
+    test(`host-only Claude is withheld and Codex retained when the host refresh ${label}`, async () => {
+        configureHostOnlyClaude();
+        dockerResultQueue = [result];
+
+        const statuses = await refreshBundledStatuses();
+
+        assert.equal(dockerRuns.length, 2);
+        assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec(HOST_ONLY_CLAUDE)]);
+        assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(codexHome, '/home/node/.codex')]);
+        assert.ok(statuses?.codex);
+        assert.equal(getBundledStatusForAlias('claude'), undefined);
+    });
+}
+
+test('host-only Claude is probed read-only once the host refresh has persisted new tokens', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('refreshed')];
+
+    await refreshBundledStatuses();
+
+    assert.deepEqual(bindMounts(dockerRuns[1]), [
+        mountSpec(HOST_ONLY_CLAUDE, '/home/node/.claude'),
+        mountSpec(codexHome, '/home/node/.codex'),
+    ]);
+    assert.equal(dockerRuns[0][dockerRuns[0].indexOf('--entrypoint') + 1], 'node');
+});
+
+test('a failed host refresh hands its cooldown to the next one', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('failed')];
+    await refreshBundledStatuses({ force: true });
+    dockerResultQueue = [hostRefreshResult('cooldown')];
+    await refreshBundledStatuses({ force: true });
+
+    assert.match(dockerRuns[0].at(-1)!, /"priorFailure":null/);
+    assert.match(dockerRuns[2].at(-1)!, /"priorFailure":\{"mtimeMs":1,"retryAt":\d+\}/);
+});
+
+test('the host refresh carries no credential material on its command line or stdin', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('refreshed')];
+    await refreshBundledStatuses({ force: true });
+
+    const hostRun = dockerRuns.findIndex(args => bindMounts(args).includes(writableMountSpec(HOST_ONLY_CLAUDE)));
+    assert.ok(hostRun >= 0);
+    assert.equal(dockerRuns[hostRun].includes('-i'), false);
+    assert.equal(dockerStdin[hostRun], undefined);
+});
+
+test('a containerized backend judges Claude by the daemon store, not a same-path local file', async (t) => {
+    // The path exists in both namespaces but names two different directories:
+    // fresh credentials here, expired ones in the directory the daemon mounts.
+    process.env.PROPR_CONTAINERIZED = '1';
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'local', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 429 }));
+    t.after(() => fs.rmSync(credentialsPath, { force: true }));
+    dockerResultQueue = [hostRefreshResult('failed')];
+
+    const statuses = await refreshBundledStatuses();
+
+    assert.equal(fetchMock.mock.callCount(), 0, 'the backend-local copy must not be refreshed or trusted');
+    assert.equal(dockerRuns.length, 2);
+    assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec(claudeHome)]);
+    assert.deepEqual(bindMounts(dockerRuns[1]), [mountSpec(codexHome, '/home/node/.codex')]);
+    assert.ok(statuses?.codex);
+    assert.equal(getBundledStatusForAlias('claude'), undefined);
+
+    // Once the daemon-mounted store reports fresh credentials, Claude is probed.
+    dockerResultQueue = [hostRefreshResult('fresh')];
+    await refreshBundledStatuses({ force: true });
+    assert.deepEqual(bindMounts(dockerRuns[2]), [writableMountSpec(claudeHome)]);
+    assert.deepEqual(bindMounts(dockerRuns[3]), [
+        mountSpec(claudeHome, '/home/node/.claude'),
+        mountSpec(codexHome, '/home/node/.codex'),
+    ]);
+});
+
+test('credentials the backend can read but not replace are refreshed on the host', async (t) => {
+    const { tokenRequests } = expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof write>) => {
+        if (String(args[0]).endsWith('.tmp')) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+        return write(...args);
+    });
+    dockerResultQueue = [hostRefreshResult('refreshed')];
+
+    await refreshBundledStatuses();
+
+    assert.equal(tokenRequests(), 0);
+    assert.deepEqual(bindMounts(dockerRuns[0]), [writableMountSpec(claudeHome)]);
+    assert.equal(bindMounts(dockerRuns[1]).length, 2);
 });
 
 test('the daemon error naming a missing bind source is parsed back to the path', () => {
