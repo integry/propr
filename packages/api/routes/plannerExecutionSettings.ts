@@ -1,3 +1,4 @@
+import type { Knex } from 'knex';
 import { parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
 import {
   buildNormalizedUltrafixUpdate,
@@ -146,4 +147,25 @@ export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecu
   const parsedConfig = parseExistingContextConfig(contextConfig as TaskDraftConfig | string | null | undefined);
   if (parsedConfig) return parsedConfig as DraftExecutionConfig;
   return parseExecutionConfigRecord(contextConfig) as DraftExecutionConfig;
+}
+
+/**
+ * Records the settings an implementation start actually runs with on the draft, through the same
+ * merge as the execution settings route, so Planner Studio shows the most recent start's settings.
+ * Only the keys present in `settings` change; pass `database` as a transaction to commit them with the start.
+ */
+export async function persistDraftExecutionSettings(
+  database: Knex | Knex.Transaction,
+  draftId: string,
+  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles'>
+): Promise<DraftExecutionConfig | null> {
+  const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
+  if (!Object.keys(body).length) return null;
+  const draft = await database('task_drafts').where({ draft_id: draftId }).first('context_config');
+  if (!draft) return null;
+  const updatedConfig = buildUpdatedExecutionConfig(parseExistingExecutionConfig(draft.context_config), body);
+  const persistedConfig = mergeExecutionContextConfig(draft.context_config, updatedConfig);
+  await database('task_drafts').where({ draft_id: draftId })
+    .update({ context_config: JSON.stringify(persistedConfig), updated_at: database.fn.now() });
+  return updatedConfig;
 }
