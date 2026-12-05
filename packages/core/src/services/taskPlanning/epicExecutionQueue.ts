@@ -19,7 +19,7 @@ import { deliverPendingEpicQueueBlockedEvents, withBlockedEvents } from './epicQ
 import { dispatchRetriedParallelChildren } from './epicQueueParallelRetry.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { epicQueueAdvancedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
-import { gatePlanDispatch } from './planSpendCeiling.js';
+import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';
@@ -367,6 +367,9 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
   // Blocked events whose delivery a crash interrupted.
   await deliverPendingEpicQueueBlockedEvents({ database, now: deps.now ?? Date.now })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to deliver pending epic queue blocked events'));
+  // Spend-ceiling pause notifications whose delivery failed or a crash interrupted.
+  await deliverPendingPlanSpendCeilingNotifications({ database, now: deps.now ?? Date.now })
+    .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to deliver pending plan spend-ceiling notifications'));
   let reconciled = 0;
   for (const queue of queues) {
     try {

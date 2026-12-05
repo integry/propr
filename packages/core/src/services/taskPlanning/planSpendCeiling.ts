@@ -11,7 +11,9 @@
  * cycles of open pull requests are not touched: the ceiling only stops new issues.
  *
  * Under a ceiling, each dispatched issue's implementation run is capped at the
- * remaining plan budget when that is lower than its own cap (`planBudget`).
+ * remaining plan budget when that is lower than its own cap (`planBudget`). Without one,
+ * the dispatch clears any budget an earlier dispatch of the same issue stored, so a
+ * cleared ceiling never keeps capping a restarted issue.
  */
 
 import type { Knex } from 'knex';
@@ -56,8 +58,6 @@ export interface PlanSpendCeilingDeps {
   loadInstanceCeiling?: () => Promise<unknown>;
   /** The plan's total spend in USD, or null when the plan is missing. */
   readSpend?: (draftId: string, database: Knex) => Promise<number | null>;
-  /** Remembers the remaining plan budget of a dispatched issue for its implementation run. */
-  storePlanBudget?: (repository: string, issueNumber: number, remainingUsd: number) => Promise<void>;
   /** Raises the owner's Inbox notification after a spend-ceiling pause. */
   notify?: (pause: PlanSpendPause) => Promise<void>;
 }
@@ -136,10 +136,35 @@ async function notifySpendCeilingPause(pause: PlanSpendPause): Promise<void> {
 }
 
 /**
+ * Delivers the owed notification of one spend-ceiling pause, then releases the obligation
+ * (`pause_notification_pending`) of that same pause only. A failed delivery keeps it owed for
+ * the recovery sweep; the notification's deduplication key (the plan and `pausedAt`) keeps a
+ * repeated delivery to one card. `pausedAtValue` is `paused_at` as stored, to match that pause.
+ */
+async function deliverSpendCeilingNotification(pause: PlanSpendPause, pausedAtValue: unknown, database: Knex,
+  notify: (pause: PlanSpendPause) => Promise<void>): Promise<boolean> {
+  try {
+    await notify(pause);
+  } catch (error) {
+    logger.warn({ draftId: pause.draftId, error: (error as Error).message }, 'Could not notify the plan owner of the spend-ceiling pause; the sweep retries');
+    return false;
+  }
+  try {
+    await database('task_drafts').where({ draft_id: pause.draftId, paused: true, pause_reason: PLAN_PAUSE_REASON_SPEND_CEILING,
+      pause_notification_pending: true, paused_at: pausedAtValue as string }).update({ pause_notification_pending: false });
+  } catch (error) {
+    // Delivered; the sweep may deliver it again, which the deduplication key absorbs.
+    logger.warn({ draftId: pause.draftId, error: (error as Error).message }, 'Could not record the spend-ceiling pause notification as delivered');
+  }
+  return true;
+}
+
+/**
  * Pauses the plan for its spend ceiling. Only the write that turns `paused` on records
- * the reason, journals the `plan` / `paused` event (in the same transaction) and then
- * notifies the owner; a plan already paused, manually or by an earlier observer, is left
- * as it is. Returns whether this call paused the plan.
+ * the reason and the owed owner notification, journals the `plan` / `paused` event (in the
+ * same transaction) and then notifies the owner; a plan already paused, manually or by an
+ * earlier observer, is left as it is. A notification that fails stays owed and is retried by
+ * `deliverPendingPlanSpendCeilingNotifications`. Returns whether this call paused the plan.
  */
 export async function pausePlanForSpendCeiling(draftId: string, status: PlanSpendPauseDetails, deps: PlanSpendCeilingDeps = {}): Promise<boolean> {
   const database = deps.database ?? db;
@@ -147,7 +172,8 @@ export async function pausePlanForSpendCeiling(draftId: string, status: PlanSpen
   const details: PlanSpendPauseDetails = { spentUsd: status.spentUsd, ceilingUsd: status.ceilingUsd, source: status.source };
   const work = async (trx: Knex) => {
     const changed = await trx('task_drafts').where({ draft_id: draftId, paused: false }).update({ paused: true, paused_at: pausedAt,
-      pause_reason: PLAN_PAUSE_REASON_SPEND_CEILING, pause_details: JSON.stringify(details), updated_at: trx.fn.now() });
+      pause_reason: PLAN_PAUSE_REASON_SPEND_CEILING, pause_details: JSON.stringify(details), pause_notification_pending: true,
+      updated_at: trx.fn.now() });
     if (!changed) return null;
     const draft = await trx('task_drafts').where({ draft_id: draftId }).first('user_id', 'repository', 'name') ?? {};
     if (typeof draft.repository === 'string' && draft.repository.includes('/')) {
@@ -159,17 +185,31 @@ export async function pausePlanForSpendCeiling(draftId: string, status: PlanSpen
   const draft = (database as Knex.Transaction).isTransaction ? await work(database) : await database.transaction(trx => work(trx));
   if (!draft) return false;
   logger.info({ draftId, ...details }, 'Plan paused: spend ceiling reached');
-  try {
-    await (deps.notify ?? notifySpendCeilingPause)({ draftId, pausedAt, draft, ...details });
-  } catch (error) {
-    logger.warn({ draftId, error: (error as Error).message }, 'Could not notify the plan owner of the spend-ceiling pause');
-  }
+  await deliverSpendCeilingNotification({ draftId, pausedAt, draft, ...details }, pausedAt, database, deps.notify ?? notifySpendCeilingPause);
   return true;
 }
 
-async function defaultStorePlanBudget(repository: string, issueNumber: number, remainingUsd: number): Promise<void> {
-  const { storeIssuePlanBudget } = await import('../../budget/runCostCapStore.js');
-  await storeIssuePlanBudget(repository, issueNumber, remainingUsd);
+/**
+ * Delivers the owner notifications of spend-ceiling pauses still owed: a delivery that failed,
+ * or a process that stopped between the pause and its notification. Run by the epic queue
+ * recovery sweep. A pause younger than `graceMs` is left to the delivery that follows its write;
+ * a plan resumed (or paused again by hand) since no longer owes one. Returns how many it delivered.
+ */
+export async function deliverPendingPlanSpendCeilingNotifications({ database = db, now = Date.now, graceMs = 60_000, notify, limit = 100 }:
+  { database?: Knex; now?: () => number; graceMs?: number; notify?: (pause: PlanSpendPause) => Promise<void>; limit?: number } = {}): Promise<number> {
+  const rows = await database('task_drafts').where({ paused: true, pause_reason: PLAN_PAUSE_REASON_SPEND_CEILING, pause_notification_pending: true })
+    .orderBy('draft_id').limit(limit).select('draft_id', 'paused_at', 'pause_details', 'user_id', 'repository', 'name') as Array<{
+      draft_id: string; paused_at: unknown; pause_details: unknown; user_id?: string | null; repository?: string | null; name?: string | null }>;
+  let delivered = 0;
+  for (const row of rows) {
+    const pausedAtMs = row.paused_at instanceof Date ? row.paused_at.getTime() : Date.parse(String(row.paused_at));
+    const details = parsePlanPauseDetails(row.pause_details);
+    if (!Number.isFinite(pausedAtMs) || pausedAtMs > now() - graceMs || !details) continue;
+    const pause: PlanSpendPause = { draftId: row.draft_id, pausedAt: new Date(pausedAtMs).toISOString(),
+      draft: { user_id: row.user_id ?? null, repository: row.repository ?? null, name: row.name ?? null }, ...details };
+    if (await deliverSpendCeilingNotification(pause, row.paused_at, database, notify ?? notifySpendCeilingPause)) delivered++;
+  }
+  return delivered;
 }
 
 type StartIssue<T> = (input: T) => Promise<void>;
@@ -177,20 +217,18 @@ type StartIssue<T> = (input: T) => Promise<void>;
 /**
  * The guard every plan dispatch path calls before it claims an issue. Returns null when
  * the issue must not be dispatched (the spend reached the ceiling: the plan is now paused),
- * otherwise the start function to dispatch with: unchanged without a ceiling, or one that
- * first stores the remaining plan budget for the issue's implementation run.
+ * otherwise the start function to dispatch with. It passes the start `planBudgetUsd`: the
+ * remaining plan budget under a ceiling, or null without one. The start stores it for the
+ * issue's implementation run before it starts the issue; null clears a budget an earlier
+ * dispatch of the issue stored (`labelPlanIssueForProcessing`).
  */
-export async function gatePlanDispatch<T extends { repository: string; issueNumber: number }>(draftId: string, start: StartIssue<T>,
-  deps: PlanSpendCeilingDeps = {}): Promise<StartIssue<T> | null> {
+export async function gatePlanDispatch<T extends { repository: string; issueNumber: number; planBudgetUsd?: number | null }>(draftId: string,
+  start: StartIssue<T>, deps: PlanSpendCeilingDeps = {}): Promise<StartIssue<T> | null> {
   const status = await readPlanSpendCeilingStatus(draftId, deps);
-  if (!status) return start;
-  if (status.reached) {
+  if (status?.reached) {
     await pausePlanForSpendCeiling(draftId, status, deps);
     return null;
   }
-  const store = deps.storePlanBudget ?? defaultStorePlanBudget;
-  return async input => {
-    await store(input.repository, input.issueNumber, status.remainingUsd);
-    await start(input);
-  };
+  const planBudgetUsd = status ? status.remainingUsd : null;
+  return input => start({ ...input, planBudgetUsd });
 }

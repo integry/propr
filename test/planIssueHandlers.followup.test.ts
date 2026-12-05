@@ -14,6 +14,9 @@ const mockLoggerWithCorrelation = mock.fn(() => ({
   debug: mock.fn(),
 }));
 const mockHandleSingleAgentImplementation = mock.fn();
+// No plan spend ceiling applies to these fixtures unless a test sets one.
+const mockReadPlanSpendCeilingStatus = mock.fn(async (): Promise<unknown> => null);
+const mockStoreIssuePlanBudget = mock.fn(async (_repository: string, _issueNumber: number, _remainingUsd: number | null) => undefined);
 
 await mock.module('@propr/core', {
   namedExports: {
@@ -35,9 +38,8 @@ await mock.module('@propr/core', {
     // Unattended starts run the plan preflight; these fixtures pass it.
     evaluatePlanPreflight: async () => ({ ok: true, errors: [], warnings: [], assumes: { issues: [], executionMode: 'sequential' } }),
     recordPlanPreflightAcknowledged: async () => ({ status: 'appended', seq: 1 }),
-    // No plan spend ceiling applies to these fixtures.
-    readPlanSpendCeilingStatus: async () => null,
-    storeIssuePlanBudget: async () => undefined,
+    readPlanSpendCeilingStatus: mockReadPlanSpendCeilingStatus,
+    storeIssuePlanBudget: mockStoreIssuePlanBudget,
     parseContextConfigRecord: () => ({}),
     parsePlanPauseDetails: () => null,
     planSpendCeilingMessage: () => '',
@@ -77,6 +79,9 @@ function resetMocks(): void {
   mockSafeUpdateLabels.mock.resetCalls();
   mockLoggerWithCorrelation.mock.resetCalls();
   mockHandleSingleAgentImplementation.mock.resetCalls();
+  mockReadPlanSpendCeilingStatus.mock.resetCalls();
+  mockStoreIssuePlanBudget.mock.resetCalls();
+  mockReadPlanSpendCeilingStatus.mock.mockImplementation(async () => null);
   mockGetPlanIssue.mock.mockImplementation(async () => null);
   mockGetPlanIssuesByDraft.mock.mockImplementation(async () => []);
   mockUpdatePlanIssue.mock.mockImplementation(async () => null);
@@ -302,6 +307,32 @@ test('planIssueHandlers follow-up fixes', async (t) => {
       ultrafix_max_cycles: 2,
     });
     assert.strictEqual(res.statusCode, 200);
+  });
+
+  await t.test('implementIssue clears a stored plan budget when an issue is restarted after its ceiling is cleared', async () => {
+    resetMocks();
+    const handler = createImplementIssueHandler({
+      verifyOwnership: async () => ({ authorized: true, draft: { repository: 'owner/repo', name: 'Plan', context_config: '{}' } }),
+    });
+    const issue = { issue_number: 17, status: 'pending', agent_alias: 'codex', model_name: 'gpt-5.4' };
+    mockGetPlanIssue.mock.mockImplementation(async () => issue);
+    mockUpdatePlanIssue.mock.mockImplementation(async () => issue);
+    mockHandleSingleAgentImplementation.mock.mockImplementation(async (params) => ({ success: true, planIssue: params.planIssue }));
+    const start = async () => {
+      const res = createResponse();
+      await handler({ params: { id: 'draft-budget', issueNumber: '17' }, user: { id: 'user-1' }, body: {} } as never, res as never);
+      assert.strictEqual(res.statusCode, 200);
+    };
+
+    // Under a ceiling with 3 USD left, the run is capped at 3 USD.
+    mockReadPlanSpendCeilingStatus.mock.mockImplementation(async () => ({ ceilingUsd: 10, source: 'plan', spentUsd: 7, remainingUsd: 3, reached: false }));
+    await start();
+    // The owner clears the ceiling (no instance default) and starts the issue again: the stale budget is cleared.
+    mockReadPlanSpendCeilingStatus.mock.mockImplementation(async () => null);
+    await start();
+
+    assert.deepStrictEqual(mockStoreIssuePlanBudget.mock.calls.map(call => call.arguments), [['owner/repo', 17, 3], ['owner/repo', 17, null]]);
+    assert.strictEqual(mockHandleSingleAgentImplementation.mock.callCount(), 2);
   });
 
   await t.test('implementIssue rejects a repository assertion that does not match the draft', async () => {

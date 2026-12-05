@@ -157,14 +157,14 @@ A plan without its own ceiling uses the instance setting `default_max_plan_cost_
 **What it stops.** Before the plan starts an issue (the first one, the next one of a sequential epic or auto-merge chain, a ready issue in graph mode, or a retried parallel child), ProPR compares the plan's spend with the ceiling. When spend has reached it:
 
 - the issue is not started and the plan is paused with the reason `spend_ceiling`, the spend and the ceiling;
-- the plan's owner gets one Inbox notification, "Plan paused: spend ceiling reached", with both amounts and a link to the plan, and a `plan` / `paused` event is written to the [repository event journal](../architecture/repository-event-journal.md);
+- the plan's owner gets one Inbox notification, "Plan paused: spend ceiling reached", with both amounts and a link to the plan (if delivering it fails, the recovery sweep delivers it later, still only once), and a `plan` / `paused` event is written to the [repository event journal](../architecture/repository-event-journal.md);
 - the Execution view shows **Paused: spend ceiling** and both amounts.
 
 However often the check runs (each webhook, the recovery sweep), one pause produces one notification and one journal event.
 
 **What it does not stop.** Tasks already running, and the review and fix cycles (`/review`, `/fix`, Ultrafix, follow-ups) of pull requests already open, are not cancelled or held: the ceiling only stops new issues from starting. The final spend can therefore exceed the ceiling by what that in-flight work costs. Starts that dispatch right away without a queue (a single issue, or the issues of a parallel start) are checked once before anything starts.
 
-**Remaining budget for each issue.** When an issue starts under a ceiling, its implementation run's [spend cap](./execution-safety.md#spend-caps) is lowered to what is left of the plan's ceiling, if that is lower than the cap it would otherwise get. With 3 USD left and a 10 USD instance run cap the run is capped at 3 USD; with 30 USD left it keeps its 10 USD cap.
+**Remaining budget for each issue.** When an issue starts under a ceiling, its implementation run's [spend cap](./execution-safety.md#spend-caps) is lowered to what is left of the plan's ceiling, if that is lower than the cap it would otherwise get. With 3 USD left and a 10 USD instance run cap the run is capped at 3 USD; with 30 USD left it keeps its 10 USD cap. Once the ceiling is cleared, an issue started again runs without the plan budget it was given before.
 
 **Resuming.** Resuming a plan paused for `spend_ceiling` (**Resume** in Planner Studio, `POST /api/planner/drafts/{id}/resume`, MCP `resume_plan`) is refused while its spend is still at or above the ceiling that applies; the message names both amounts (MCP error code and REST `code`: `PLAN_SPEND_CEILING_REACHED`). Raise or clear the ceiling first, then resume: the plan continues with its next issue. Starting a plan whose spend already reached its ceiling is refused with the same message. A manual pause has no reason (`pause_reason: null`) and always resumes; `get_plan` and the REST plan read return `pause_reason`, `pause_details` and `spendCeiling` (`ceilingUsd`, `source`, `spentUsd`, `remainingUsd`, `reached`), so the two are told apart.
 

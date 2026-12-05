@@ -27,7 +27,11 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
   updatePlanIssue: async () => {},
 } });
 await mock.module('../src/webhook/planIssueTrigger.js', { namedExports: {
-  labelPlanIssueForProcessing: async ({ issueNumber }: { issueNumber: number }) => { starts.push(issueNumber); },
+  // The real start stores `planBudgetUsd` for the run (null clears it); planIssueTriggerPlanBudget.test.ts covers that.
+  labelPlanIssueForProcessing: async ({ repository, issueNumber, planBudgetUsd }: { repository: string; issueNumber: number; planBudgetUsd?: number | null }) => {
+    if (planBudgetUsd !== undefined) budgets.push({ repository, issueNumber, remainingUsd: planBudgetUsd });
+    starts.push(issueNumber);
+  },
   reconcileTerminalInProgressIssues: async (_repository: string, issues: unknown[]) => issues,
   finalizeEpicPlanIfComplete: async () => true,
 } });
@@ -35,15 +39,17 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticate
 await mock.module('../src/services/taskPlanning/planSpend.js', { namedExports: {
   readPlanSpend: async (draftId: string) => { spendReads++; return { draftId, totalUsd: spentUsd }; },
 } });
+let notifyFailure: Error | null = null;
 await mock.module('../src/services/taskPlanning/planSpendCeilingNotify.js', { namedExports: {
-  notifyPlanSpendCeilingPause: async (pause: { draftId: string; spentUsd: number; ceilingUsd: number }) => { notifications.push(pause); },
-} });
-await mock.module('../src/budget/runCostCapStore.js', { namedExports: {
-  storeIssuePlanBudget: async (repository: string, issueNumber: number, remainingUsd: number | null) => { budgets.push({ repository, issueNumber, remainingUsd }); },
+  notifyPlanSpendCeilingPause: async (pause: { draftId: string; spentUsd: number; ceilingUsd: number }) => {
+    if (notifyFailure) throw notifyFailure;
+    notifications.push(pause);
+  },
 } });
 
 const { resolveRunCostCap } = await import('../src/budget/runCostCap.js');
-const { decidePlanSpendDispatch, resolvePlanSpendCeiling, planSpendCeilingMessage, gatePlanDispatch } = await import('../src/services/taskPlanning/planSpendCeiling.js');
+const { decidePlanSpendDispatch, resolvePlanSpendCeiling, planSpendCeilingMessage, gatePlanDispatch, deliverPendingPlanSpendCeilingNotifications } =
+  await import('../src/services/taskPlanning/planSpendCeiling.js');
 const { createEpicExecutionQueue, getEpicExecutionQueue, startEpicQueueHead, onPlanIssueStatusChanged, reconcileEpicExecutionQueues } =
   await import('../src/services/taskPlanning/epicExecutionQueue.js');
 const { pauseDraft, resumeDraft, getDraftPauseState } = await import('../src/services/taskPlanning/draftPauseResume.js');
@@ -59,7 +65,7 @@ beforeEach(async () => {
   await database('plan_issues').delete();
   await database('task_drafts').delete();
   await database('repository_events').delete();
-  starts.length = 0; notifications.length = 0; budgets.length = 0; spentUsd = 0; spendReads = 0;
+  starts.length = 0; notifications.length = 0; budgets.length = 0; spentUsd = 0; spendReads = 0; notifyFailure = null;
 });
 
 async function seed(contextConfig: Record<string, unknown> = { maxPlanCostUsd: 10 }, issues = [10, 30, 40]) {
@@ -118,13 +124,29 @@ test('the remaining plan budget lowers a run cap and never raises it', () => {
 test('a dispatched issue gets the remaining plan budget for its run (3 USD left with a 10 USD instance cap runs at 3)', async () => {
   await seed({ maxPlanCostUsd: 20 });
   spentUsd = 17;
-  const started: number[] = [];
-  const start = await gatePlanDispatch(DRAFT, async (input: { repository: string; issueNumber: number }) => { started.push(input.issueNumber); });
+  const started: Array<{ issueNumber: number; planBudgetUsd?: number | null }> = [];
+  const start = await gatePlanDispatch(DRAFT, async (input: { repository: string; issueNumber: number; planBudgetUsd?: number | null }) => {
+    started.push({ issueNumber: input.issueNumber, planBudgetUsd: input.planBudgetUsd });
+  });
   assert.ok(start);
   await start!({ repository: 'acme/repo', issueNumber: 10 });
+  assert.deepEqual(started, [{ issueNumber: 10, planBudgetUsd: 3 }]);
+  assert.deepEqual(resolveRunCostCap({ instanceDefault: 10, planBudget: started[0].planBudgetUsd! }), { capUsd: 3, source: 'override' });
+});
+
+test('an issue restarted after its ceiling is cleared dispatches without a plan budget, clearing the stored one', async () => {
+  await seed({ maxPlanCostUsd: 20 });
+  await createEpicExecutionQueue({ draftId: DRAFT, repository: 'acme/repo', issues: [10, 30] });
+  spentUsd = 17;
+  await startEpicQueueHead(DRAFT);
   assert.deepEqual(budgets, [{ repository: 'acme/repo', issueNumber: 10, remainingUsd: 3 }]);
-  assert.deepEqual(started, [10]);
-  assert.deepEqual(resolveRunCostCap({ instanceDefault: 10, planBudget: budgets[0].remainingUsd }), { capUsd: 3, source: 'override' });
+  // The owner clears the ceiling (the instance default is off) and issue #10 is started again.
+  await database('task_drafts').where({ draft_id: DRAFT }).update({ context_config: JSON.stringify({ epicLabel: 'base-epic' }) });
+  await database('epic_execution_queue_issues').where({ draft_id: DRAFT, issue_number: 10 }).update({ state: 'pending', dispatched_at: null });
+  await startEpicQueueHead(DRAFT);
+  assert.deepEqual(starts, [10, 10]);
+  assert.deepEqual(budgets.at(-1), { repository: 'acme/repo', issueNumber: 10, remainingUsd: null }, 'the stale 3 USD budget is cleared');
+  assert.equal(spendReads, 1, 'only the dispatch under the ceiling read the spend');
 });
 
 test('sequential: the next issue is not dispatched once spend reaches the ceiling; the plan pauses once', async () => {
@@ -245,7 +267,8 @@ test('a plan without a ceiling, with the instance default off, never reads its s
   await mergeAndObserveRepeatedly(10);
   assert.deepEqual(starts, [10, 30]);
   assert.equal(spendReads, 0);
-  assert.deepEqual(budgets, []);
+  // No budget is stored; any an earlier dispatch under a ceiling stored is cleared.
+  assert.deepEqual(budgets, [{ repository: 'acme/repo', issueNumber: 10, remainingUsd: null }, { repository: 'acme/repo', issueNumber: 30, remainingUsd: null }]);
   assert.equal(Boolean((await draftRow()).paused), false);
   assert.equal(notifications.length, 0);
 });
@@ -258,4 +281,49 @@ test('the instance default applies to a plan without its own ceiling', async () 
   const draft = await draftRow();
   assert.equal(draft.pause_reason, 'spend_ceiling');
   assert.deepEqual(JSON.parse(draft.pause_details), { spentUsd: 50, ceilingUsd: 40, source: 'instance_default' });
+});
+
+test('a failed pause notification stays owed and the recovery sweep delivers it once', async () => {
+  await seed();
+  await createEpicExecutionQueue({ draftId: DRAFT, repository: 'acme/repo', issues: [10, 30] });
+  await startEpicQueueHead(DRAFT);
+  spentUsd = 11;
+  notifyFailure = new Error('notification store unavailable');
+  await setStatus(10, 'merged');
+  await onPlanIssueStatusChanged(DRAFT, 10, S.MERGED);
+  assert.equal(Boolean((await draftRow()).paused), true);
+  assert.equal(notifications.length, 0);
+  assert.equal(Boolean((await draftRow()).pause_notification_pending), true, 'the failed delivery stays owed');
+
+  // Later observers see a paused plan; the sweep retries the owed delivery once its grace has passed.
+  notifyFailure = null;
+  await onPlanIssueStatusChanged(DRAFT, 10, S.MERGED);
+  await startEpicQueueHead(DRAFT);
+  assert.equal(notifications.length, 0);
+  assert.equal(await deliverPendingPlanSpendCeilingNotifications({ database, now: () => Date.now() + 120_000 }), 1);
+  await reconcileEpicExecutionQueues({ now: () => Date.now() + 120_000 });
+  assert.equal(await deliverPendingPlanSpendCeilingNotifications({ database, now: () => Date.now() + 120_000 }), 0);
+  assert.equal(Boolean((await draftRow()).pause_notification_pending), false);
+  await assertPausedOnce(10);
+  assert.equal((notifications[0] as { pausedAt?: string }).pausedAt, new Date(Date.parse((await draftRow()).paused_at)).toISOString(), 'the original pause is notified');
+});
+
+test('a pause interrupted before its notification is delivered by the recovery sweep, not for a resumed plan', async () => {
+  await seed();
+  // The pause committed with its notification owed; the process stopped before delivering it.
+  const pausedAt = new Date(Date.now() - 300_000).toISOString();
+  await database('task_drafts').where({ draft_id: DRAFT }).update({ paused: true, paused_at: pausedAt, pause_reason: 'spend_ceiling',
+    pause_details: JSON.stringify({ spentUsd: 12, ceilingUsd: 10, source: 'plan' }), pause_notification_pending: true });
+  await reconcileEpicExecutionQueues();
+  assert.equal(notifications.length, 1);
+  assert.deepEqual({ ...notifications[0], draft: undefined },
+    { draftId: DRAFT, pausedAt, spentUsd: 12, ceilingUsd: 10, source: 'plan', draft: undefined });
+  await reconcileEpicExecutionQueues();
+  assert.equal(notifications.length, 1, 'delivered once');
+
+  // A plan resumed before the sweep no longer owes the card.
+  await database('task_drafts').where({ draft_id: DRAFT }).update({ pause_notification_pending: true });
+  assert.equal((await resumeDraft(DRAFT)).success, true);
+  await reconcileEpicExecutionQueues();
+  assert.equal(notifications.length, 1);
 });

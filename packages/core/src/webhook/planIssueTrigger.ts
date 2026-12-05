@@ -151,9 +151,13 @@ async function addProcessingLabelToEpicPR(
     }
 }
 
-/** Starts an issue using the processing-label path owned by the epic queue. */
+/**
+ * Starts an issue using the processing-label path owned by the epic queue. `planBudgetUsd`
+ * (set by the plan spend ceiling guard) is stored for the issue's implementation run before
+ * the label triggers it: the remaining plan budget, or null to clear one an earlier dispatch stored.
+ */
 export async function labelPlanIssueForProcessing({
-    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true
+    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true, planBudgetUsd
 }: {
     repository: string;
     issueNumber: number;
@@ -161,6 +165,7 @@ export async function labelPlanIssueForProcessing({
     draftId?: string;
     epicLabel?: string;
     autoMerge?: boolean;
+    planBudgetUsd?: number | null;
 }): Promise<void> {
     const log = logger.withCorrelation(correlationId || `epic-queue-${draftId}-${issueNumber}`);
     const [owner, repo] = repository.split('/');
@@ -179,6 +184,11 @@ export async function labelPlanIssueForProcessing({
         nextIssueNumber: issueNumber,
         labels: labelsToAdd
     }, 'Triggering next pending issue in plan');
+
+    if (planBudgetUsd !== undefined) {
+        const { storeIssuePlanBudget } = await import('../budget/runCostCapStore.js');
+        await storeIssuePlanBudget(repository, issueNumber, planBudgetUsd);
+    }
 
     const octokit = await getAuthenticatedOctokit();
 

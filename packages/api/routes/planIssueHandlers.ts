@@ -290,8 +290,9 @@ async function implementLoadedIssue(params: {
   const effectivePlanIssue = buildEffectivePlanIssue(issueForImplementation, body);
   // Stored before the trigger label so whichever worker picks the issue up applies it.
   if (maxCostUsd !== undefined) await storeIssueCostCapOverride(`${owner}/${repo}`, issueNumber, maxCostUsd);
-  // Under a plan spend ceiling the run is capped at the remaining plan budget when that is lower.
-  if (params.planBudgetUsd !== null) await storeIssuePlanBudget(`${owner}/${repo}`, issueNumber, params.planBudgetUsd);
+  // Under a plan spend ceiling the run is capped at the remaining plan budget when that is lower;
+  // without one (null) a budget an earlier start of this issue stored is cleared.
+  await storeIssuePlanBudget(`${owner}/${repo}`, issueNumber, params.planBudgetUsd);
   return runIssueImplementation({ ...context, draftId, planIssue: effectivePlanIssue, models });
 }
 function parseIssueNumberParam(req: FlatRequest, res: Response): number | null {

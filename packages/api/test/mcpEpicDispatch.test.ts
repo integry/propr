@@ -52,6 +52,9 @@ const githubRoutes: GithubRoute[] = [
     return { data };
   }],
 ];
+// Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
+const budgetStore = await import('../../core/src/budget/runCostCapStore.js');
+await mock.module('../../core/src/budget/runCostCapStore.js', { namedExports: { ...budgetStore, storeIssuePlanBudget: async () => {} } });
 const auth = await import('../../core/src/auth/githubAuth.js');
 await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth,
   getAuthenticatedOctokit: async () => {
