@@ -109,6 +109,7 @@ function toRow(event: RepositoryEventInput): Record<string, unknown> {
 
 const ULTRAFIX_END_CHANGES: Record<string, ActivityChange> = {
     goal_reached: 'completed', cycles_exhausted: 'failed', style_findings_only: 'completed', failed: 'failed', stopped: 'cancelled',
+    epic_incomplete: 'completed',
 };
 const PULL_REQUEST_CHANGES: Record<string, ActivityChange> = {
     opened: 'created', ultrafix_started: 'started', merged: 'completed', closed: 'cancelled',

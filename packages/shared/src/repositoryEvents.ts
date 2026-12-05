@@ -46,7 +46,11 @@ export function isRepositoryEventType(domain: unknown, type: unknown): boolean {
  * How an Ultrafix loop ended. Shared by the MCP command progress view, which
  * reconstructs it from task history, and the journal's `ultrafix_ended` event.
  */
-export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed'] as const;
+/**
+ * `epic_incomplete`: a partial epic review (the epic PR's plan still had issues
+ * neither merged nor skipped) met the goal. The run ended, but not as a success.
+ */
+export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed', 'epic_incomplete'] as const;
 export type UltrafixOutcome = (typeof ULTRAFIX_OUTCOMES)[number];
 
 export function isUltrafixOutcome(value: unknown): value is UltrafixOutcome {
@@ -61,6 +65,12 @@ export interface ReviewScoredEventPayload {
   source: 'review' | 'ultrafix';
   cycle: number | null;
   reviewerModel: string | null;
+  /** Present only for a review of an epic PR whose plan resolved: true when the epic was incomplete. */
+  epicPartial?: boolean;
+  /** Plan issues merged into the epic branch when reviewed; present with `epicPartial`. */
+  epicMergedCount?: number | null;
+  /** Plan issues of the epic; present with `epicPartial`. */
+  epicTotalCount?: number | null;
 }
 
 /** Payload of `pull_request` / `ultrafix_started`. */

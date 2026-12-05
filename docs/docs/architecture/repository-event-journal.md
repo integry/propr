@@ -54,9 +54,9 @@ Payloads carry identifiers and small scalars only. They never include PR bodies,
 | --- | --- | --- | --- |
 | `opened` | `pull_request` webhook, `opened` | `baseRef`, `draft` | `pr:{n}:opened` |
 | `head_changed` | `pull_request` webhook, `synchronize` | `previousHeadSha` (`head_sha` holds the new head) | `pr:{n}:head_changed:delivery:{X-GitHub-Delivery}` (none without a delivery id) |
-| `review_scored` | `recordReviewScores` | `score`, `goal`, `goalReached`, `source`, `cycle`, `reviewerModel` | `pr:{n}:review_scored:{review_scores.id}` |
+| `review_scored` | `recordReviewScores` | `score`, `goal`, `goalReached`, `source`, `cycle`, `reviewerModel`; for an epic PR whose plan resolved also `epicPartial`, `epicMergedCount`, `epicTotalCount` | `pr:{n}:review_scored:{review_scores.id}` |
 | `ultrafix_started` | `startLoop` | `goal`, `maxCycles`, `workEpoch` | `pr:{n}:ultrafix_started:{epoch}:{command comment}` |
-| `ultrafix_ended` | `completeLoop`, `stopLoop` | `outcome` (`goal_reached`, `cycles_exhausted`, `style_findings_only`, `stopped` or `failed`), `finalScore`, `reason`, `workEpoch` | `pr:{n}:ultrafix_ended:{epoch}:{command comment}` |
+| `ultrafix_ended` | `completeLoop`, `stopLoop` | `outcome` (`goal_reached`, `cycles_exhausted`, `style_findings_only`, `epic_incomplete`, `stopped` or `failed`), `finalScore`, `reason`, `workEpoch` | `pr:{n}:ultrafix_ended:{epoch}:{command comment}` |
 | `auto_merge_decision` | `recordAutoMergeDecisionEvent` | The `autoMergeDecision` metadata of the task timeline event | `pr:{n}:auto_merge:{head}:{opportunity}:{action}:{reason}` (only when the head is known) |
 | `merged` | `recordPullRequestOutcome`, and the Inbox merge marker in `notificationService` | none | `pr:{n}:merged` |
 | `closed` | `recordPullRequestOutcome` | none | `pr:{n}:closed:{closedAt}` |
@@ -94,7 +94,7 @@ The activity envelope (`packages/shared/src/activityEvents.ts`) has a `pull_requ
 | --- | --- | --- |
 | `pull_request`/`opened` | `pull_request` | `created` |
 | `pull_request`/`ultrafix_started` | `pull_request` | `started` |
-| `pull_request`/`ultrafix_ended` | `pull_request` | `completed` (goal reached), `failed` (cycles exhausted or failed), or `cancelled` (stopped) |
+| `pull_request`/`ultrafix_ended` | `pull_request` | `completed` (the loop ended on its own: goal reached, only stylistic findings left, or a partial epic review that met the goal, `epic_incomplete`, which is not a success), `failed` (cycles exhausted or failed), or `cancelled` (stopped); read the event's `outcome` to tell success apart |
 | `pull_request`/`merged`, `closed` | `pull_request` | `completed`, `cancelled` |
 | other `pull_request` events | `pull_request` | `progressed` |
 | `epic_queue`/`started`, `blocked`, `completed` | `plan` (entity: the plan id) | `started`, `blocked`, `completed` |

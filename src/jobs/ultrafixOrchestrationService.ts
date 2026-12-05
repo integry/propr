@@ -7,6 +7,7 @@
  */
 
 import type { Redis } from 'ioredis';
+import type { RetainedEpicReview } from './ultrafixReviewScope.js';
 import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { UltrafixEscalationState } from './ultrafixEscalationPolicy.js';
 import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
@@ -23,22 +24,10 @@ export {
     isUltrafixAutomaticWorkCurrent, saveUltrafixStateIfCurrent,
 } from './ultrafixAutomaticWorkEpoch.js';
 export {
-    claimDeferredContinuation,
-    claimDeferredContinuationIfUnchanged,
-    clearDeferredContinuation,
-    commitStartedLoopState,
-    clearRearmRetryIfClaimHeld,
-    getUltrafixRearmRetryKey,
-    listDeferredContinuationKeys,
-    listRearmRetryKeys,
-    loadDeferredContinuation,
-    loadDeferredContinuationSnapshot,
-    loadRearmRetry,
-    loadRearmRetryRaw,
-    parseDeferredKey,
-    parseRearmRetryKey,
-    saveDeferredContinuation,
-    saveRearmRetryUnlessClaimTaken,
+    claimDeferredContinuation, claimDeferredContinuationIfUnchanged, clearDeferredContinuation, commitStartedLoopState,
+    clearRearmRetryIfClaimHeld, getUltrafixRearmRetryKey, listDeferredContinuationKeys, listRearmRetryKeys,
+    loadDeferredContinuation, loadDeferredContinuationSnapshot, loadRearmRetry, loadRearmRetryRaw,
+    parseDeferredKey, parseRearmRetryKey, saveDeferredContinuation, saveRearmRetryUnlessClaimTaken,
 } from './ultrafixDeferredContinuationStore.js';
 export type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixRearmRetry } from './ultrafixDeferredContinuationStore.js';
 export {
@@ -104,6 +93,14 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields {
     originalScope?: string;
     /** Whether originalScope has been captured, including when it was empty. */
     originalScopeCaptured?: boolean;
+    /** Whether originalScope is a resolved epic plan objective rather than the PR body or linked-issue fallback. */
+    originalScopeIsEpic?: boolean;
+    /** The plan and progress section last resolved with the epic originalScope, reused when a later cycle cannot resolve the plan. */
+    originalScopeEpicPlan?: string;
+    /** Epic review scope, partial line and progress read with originalScopeEpicPlan, reused with it. */
+    originalScopeEpicReview?: RetainedEpicReview;
+    /** The unresolved findings from issue reviews last resolved with the epic plan, reused with it. */
+    originalScopeEpicCarriedFindings?: string;
     /** Per-review actionable finding lifecycle, keyed by comment ID and F# ID. */
     findingLifecycle?: Record<string, UltrafixFindingLifecycle>;
     escalation?: UltrafixEscalationState;
@@ -335,7 +332,7 @@ export async function clearState(redis: Redis, owner: string, repo: string, pr: 
     await redis.del(key);
 }
 
-async function loadOwnedState(
+export async function loadOwnedState(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
     workEpoch?: number,
@@ -348,7 +345,7 @@ async function loadOwnedState(
     return state;
 }
 
-async function saveOwnedState(redis: Redis, state: UltrafixLoopState, workEpoch?: number): Promise<boolean> {
+export async function saveOwnedState(redis: Redis, state: UltrafixLoopState, workEpoch?: number): Promise<boolean> {
     if (workEpoch === undefined) {
         await saveState(redis, state);
         return true;
@@ -409,7 +406,10 @@ export async function recordAction(redis: Redis, params: { owner: string; repo: 
     return await saveOwnedState(redis, state, workEpoch) ? state : null;
 }
 
-/** Capture the original objective once; later cycles always receive this value. */
+/**
+ * Capture the original objective once; later cycles always receive this value. A review whose
+ * scope may be an epic plan uses retainOriginalReviewScope (ultrafixReviewScope.ts) instead.
+ */
 export async function retainOriginalScope(
     redis: Redis,
     params: { owner: string; repo: string; pr: number; scope: string; workEpoch?: number },

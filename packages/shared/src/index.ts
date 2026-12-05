@@ -288,7 +288,7 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { DEFAULT_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
 
 export {
   REVIEW_CONTEXT_BUDGET_PERCENT_MIN,

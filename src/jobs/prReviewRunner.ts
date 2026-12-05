@@ -7,6 +7,7 @@ import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings }
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
 import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
+import type { EpicReviewScopeText } from './epicReviewPrompt.js';
 import {
     analyzeReviewResponse, buildReviewErrorComment, formatReviewRejection, type ReviewRecordStartNumbers,
 } from './reviewCommentFormatter.js';
@@ -54,6 +55,16 @@ export interface RunReviewsContext {
     originalTaskSpec: string;
     /** Formatted follow-up requests ProPR accepted and completed on this PR. */
     authorizedFollowups?: string;
+    /** Epic plan and progress; set only for an epic PR whose plan resolved. */
+    epicPlan?: string;
+    /** Epic seam files and unreviewed commits; set only for an epic review whose GitHub reads succeeded. */
+    epicSeams?: string;
+    /** Epic review scope (merged and not-yet-implemented issues, issues merged since the previous review). */
+    epicScope?: EpicReviewScopeText;
+    /** Required first Overall Evaluation line of a partial epic review. */
+    epicPartialLine?: string;
+    /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
+    epicCarriedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     commandInstructions?: string;
@@ -73,6 +84,11 @@ export interface RunReviewsContext {
     reviewBudgetSettings: ReviewBudgetSettings;
     reasoningLevel?: ReasoningLevel;
     correlatedLogger: Logger;
+}
+
+/** The prompt options of an epic review scope: fixed rules, and issue lists in full and compact form. */
+function epicScopeOptions(scope: EpicReviewScopeText | undefined): { epicScope?: string; epicScopeIssues?: string; epicScopeIssuesCompact?: string } {
+    return scope ? { epicScope: scope.rules, epicScopeIssues: scope.issues, epicScopeIssuesCompact: scope.compactIssues } : {};
 }
 
 export async function runSingleReview(
@@ -107,6 +123,12 @@ export async function runSingleReview(
             originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria, repoOwner, repoName, instructions: ctx.commandInstructions,
             fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
             checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
+            ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
+            ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
+            // The rules are fixed; the issue lists are budgeted separately (compacted, then cut).
+            ...epicScopeOptions(ctx.epicScope),
+            epicPartialLine: ctx.epicPartialLine,
+            epicCarriedFindings: ctx.epicCarriedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),
