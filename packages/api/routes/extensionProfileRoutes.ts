@@ -16,7 +16,7 @@ import { resolvePypiPackage } from '../../core/src/extensions/pypiPackageRegistr
 import { resolveNpmPackage } from '../../core/src/extensions/packageRegistry.js';
 import { createExtensionOAuthRoutes, extensionOAuthInstanceInfo } from './extensionOAuthRoutes.js';
 
-async function fetchGithubSkillFiles(github: Octokit, owner: string, repo: string, commit: string, directory: string): Promise<SkillFile[]> {
+async function fetchGithubSkillFiles(github: Octokit, { owner, repo, commit, directory }: { owner: string; repo: string; commit: string; directory: string }): Promise<SkillFile[]> {
   const pinned = (await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner, repo, commit_sha: commit })).data;
   if (pinned.sha !== commit) throw new ExtensionError(400, 'Git source must resolve to the exact commit');
   const tree = (await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner, repo, tree_sha: pinned.tree.sha, recursive: '1' })).data;
@@ -140,7 +140,7 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       skillPath(directory);
       const token = await resolveGitHubMetadataToken(req); await verifyGitHubRepositoryAccess(repository, token);
       const [owner, repo] = repository.split('/'); const github = new Octokit({ auth: token, request: { timeout: EXTENSION_LIMITS.timeoutMs } });
-      const files = await fetchGithubSkillFiles(github, owner, repo, commit, directory);
+      const files = await fetchGithubSkillFiles(github, { owner, repo, commit, directory });
       const source: ExtensionSkillBundle['source'] = {
         kind: 'github', repository, commit, directory,
         ...(trackingBranch !== undefined ? { trackingBranch } : {}),
@@ -166,7 +166,7 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
         await store.assertSkillActive(actor, existing.id);
         return { status: 'up_to_date' as const, commit: resolvedCommit, bundle: existing };
       }
-      const files = await fetchGithubSkillFiles(github, owner, repo, resolvedCommit, directory);
+      const files = await fetchGithubSkillFiles(github, { owner, repo, commit: resolvedCommit, directory });
       // Avoid storing a bundle for a sync already known to be stale; the swap rechecks under the library lock.
       await store.assertSkillActive(actor, existing.id);
       const nextBundle = await store.importSkill(actor, files, { kind: 'github', repository, commit: resolvedCommit, directory, trackingBranch });

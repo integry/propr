@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- library revisions, skill imports and swaps, resolution and run grants share one transactional store boundary */
 import logger from '../utils/logger.js';
 import { OperatorCatalog, operatorCatalogDigest } from './operatorCatalog.js';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
