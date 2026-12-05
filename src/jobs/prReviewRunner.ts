@@ -65,6 +65,8 @@ export interface RunReviewsContext {
     epicPartialLine?: string;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
     epicCarriedFindings?: string;
+    /** Findings declined by fix runs on this PR (see `formatReviewDeclinedFindings`); absent without declines. */
+    declinedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     commandInstructions?: string;
@@ -129,6 +131,7 @@ export async function runSingleReview(
             ...epicScopeOptions(ctx.epicScope),
             epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
+            declinedFindings: ctx.declinedFindings,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),
