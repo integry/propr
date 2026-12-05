@@ -267,6 +267,7 @@ export function summarizeLifecycle(tool: string, lifecycle: Record<string, unkno
     if (progress.outcome === 'goal_reached') return `Ultrafix reached goal ${goal} after ${cycle} cycle${cycle === 1 ? '' : 's'}; ${scoreText}.`;
     if (progress.outcome === 'cycles_exhausted') return `Ultrafix stopped after exhausting ${cycle || maxCycles} cycles; ${scoreText} did not reach goal ${goal}.`;
     if (progress.outcome === 'epic_incomplete') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'}: a partial epic review met goal ${goal}, but the epic still has plan issues that are not merged; ${scoreText}.`;
+    if (progress.outcome === 'findings_disputed') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'} because a finding stayed disputed after a decline; a person must decide (fix it, or record the decision with /scope); ${scoreText}.`;
     if (progress.outcome === 'style_findings_only') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'} because only stylistic findings remain; ${scoreText}.`;
     if (progress.outcome === 'stopped') return `Ultrafix was stopped after ${cycle} cycle${cycle === 1 ? '' : 's'}; ${scoreText}.`;
     if (progress.outcome === 'failed') return `Ultrafix failed during cycle ${cycle || 1}; ${scoreText}.`;

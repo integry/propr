@@ -7,9 +7,9 @@ import type { WorkerStateManager } from '@propr/core';
 import { db } from '@propr/core';
 import { filterCommentByAuthor } from '@propr/core';
 import type { UnprocessedComment, CommentJobData } from '@propr/core';
-import { extractAcceptanceCriteria, isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
+import { extractLinkedIssuesAcceptanceCriteria, isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 import type { AcceptanceCriterion, ReasoningLevel, ReasoningLevelLabel } from '@propr/shared';
-import { parseLinkedIssueNumbers } from '../github/linkedIssueReferences.js';
+import { resolveLinkedIssues } from '../github/linkedIssueReferences.js';
 import type { LinkedIssueReference } from '../github/prAutoAssignment.js';
 import { acceptedRequestDigest } from '../shared/workEvidenceMarker.js';
 import { receiptConsumesRequest } from './requestReceipts.js';
@@ -45,7 +45,14 @@ interface RepoContext {
 interface FetchLinkedIssueOptions {
     correlationId: string;
     correlatedLogger: Logger;
+    /** A review objective caps each issue body at REVIEW_ISSUE_BODY_MAX_LENGTH; otherwise, and for comments, COMMENT_MAX_LENGTH. */
+    forReview?: boolean;
 }
+
+/** Cap on each comment, and by default each issue body, quoted into a prompt. */
+export const COMMENT_MAX_LENGTH = 1000;
+/** Cap on each linked issue body in the review objective. */
+export const REVIEW_ISSUE_BODY_MAX_LENGTH = 12_000;
 
 interface SessionIdOptions {
     llm: string;
@@ -150,8 +157,13 @@ export interface LinkedIssueResult {
     linkedIssue?: LinkedIssueReference | null;
     bodyHtml?: string;  // HTML with signed image URLs
     linkedIssueLabels: ReasoningLevelLabel[];
-    /** Acceptance criteria parsed from the first linked issue's full, untruncated body; empty without them. */
+    /**
+     * Acceptance criteria parsed from every linked issue's full, untruncated body, in link order;
+     * ids are `AC1`, … for one issue and `#12-AC1`, … for several. Empty without them.
+     */
     acceptanceCriteria?: AcceptanceCriterion[];
+    /** Linked issues some or all of whose criteria the total cap left out. */
+    acceptanceCriteriaOmittedIssues?: number[];
 }
 
 function getLabelName(label: ReasoningLevelLabel): string | null {
@@ -196,6 +208,10 @@ export function resolvePrReasoningLevelOverride(
     return reasoningLevel;
 }
 
+function issueBodyCap(options: FetchLinkedIssueOptions): number {
+    return options.forReview ? REVIEW_ISSUE_BODY_MAX_LENGTH : COMMENT_MAX_LENGTH;
+}
+
 export async function fetchLinkedIssueContext(
     octokit: Octokit,
     prData: PRData,
@@ -204,58 +220,15 @@ export async function fetchLinkedIssueContext(
 ): Promise<LinkedIssueResult> {
     const { repoOwner, repoName, pullRequestNumber } = repoContext;
     const { correlationId, correlatedLogger } = options;
+    const issueBodyMaxLength = issueBodyCap(options);
     let originalTaskSpec = '';
     const bodyHtmlParts: string[] = [];
 
-    // Use GraphQL to get linked issues (cleaner than regex parsing)
-    let linkedIssueNumbers: number[] = [];
-    let linkedIssue: LinkedIssueReference | null = null;
-    try {
-        const graphqlResponse = await octokit.graphql<{
-            repository: {
-                pullRequest: {
-                    closingIssuesReferences: {
-                        nodes: Array<{ number: number; repository?: { name?: string; owner?: { login?: string } } }>;
-                    };
-                };
-            };
-        }>(`
-            query($owner: String!, $repo: String!, $prNumber: Int!) {
-                repository(owner: $owner, name: $repo) {
-                    pullRequest(number: $prNumber) {
-                        closingIssuesReferences(first: 20) {
-                            nodes {
-                                number
-                                repository { name owner { login } }
-                            }
-                        }
-                    }
-                }
-            }
-        `, { owner: repoOwner, repo: repoName, prNumber: pullRequestNumber });
-
-        const linkedIssues = graphqlResponse.repository.pullRequest.closingIssuesReferences.nodes;
-        if (linkedIssues.length > 0) {
-            const [{ number, repository }] = linkedIssues;
-            linkedIssue = { owner: repository?.owner?.login ?? repoOwner, repo: repository?.name ?? repoName, number };
-            linkedIssueNumbers = linkedIssues
-                .map(issue => issue.number)
-                .filter((issueNumber, index, all) => all.indexOf(issueNumber) === index);
-            correlatedLogger.info({ pullRequestNumber, linkedIssueNumbers }, 'Found linked issues via GraphQL');
-        }
-    } catch (graphqlError) {
-        correlatedLogger.warn({ pullRequestNumber, error: (graphqlError as Error).message }, 'GraphQL query for linked issues failed, falling back to regex');
-        // Fallback to regex parsing
-        linkedIssueNumbers = parseLinkedIssueNumbers(prData.data.body);
-        if (linkedIssueNumbers.length > 0) {
-            correlatedLogger.info({ pullRequestNumber, linkedIssueNumbers }, 'Found linked issues via regex fallback');
-        }
-    }
-
+    const { linkedIssueNumbers, linkedIssue: closingIssue } = await resolveLinkedIssues(octokit, prData.data.body, repoContext, correlatedLogger);
     const linkedIssueNumber = linkedIssueNumbers[0] ?? null;
     if (linkedIssueNumbers.length === 0) return { context: originalTaskSpec, linkedIssueNumber: null, linkedIssue: null, linkedIssueLabels: [] };
     // The body fallback only parses local `Closes #n` references.
-    linkedIssue ??= { owner: repoOwner, repo: repoName, number: linkedIssueNumber! };
+    const linkedIssue = closingIssue ?? { owner: repoOwner, repo: repoName, number: linkedIssueNumber! };
 
     originalTaskSpec += linkedIssueNumbers.length > 1
         ? `Here are the linked issue specifications for this pull request:\n\n`
@@ -289,7 +262,7 @@ export async function fetchLinkedIssueContext(
                 return !filterResult.shouldFilter;
             });
 
-            originalTaskSpec += `---\n**Issue #${issueNumber}:** ${linkedIssueData.data.title}\n**Author:** @${linkedIssueData.data.user.login}\n**Body:**\n${formatCommentForPrompt(linkedIssueData.data.body)}\n---\n`;
+            originalTaskSpec += `---\n**Issue #${issueNumber}:** ${linkedIssueData.data.title}\n**Author:** @${linkedIssueData.data.user.login}\n**Body:**\n${formatCommentForPrompt(linkedIssueData.data.body, issueBodyMaxLength)}\n---\n`;
 
             if (clarifyingComments.length > 0) {
                 originalTaskSpec += `\n**Clarifying Comments on Issue #${issueNumber}:**\n\n`;
@@ -304,13 +277,16 @@ export async function fetchLinkedIssueContext(
     }
 
     const bodyHtml = bodyHtmlParts.length > 0 ? bodyHtmlParts.join('\n') : undefined;
-    // The run that opened the PR numbered the first linked issue's criteria.
-    return { context: originalTaskSpec, linkedIssueNumber, linkedIssue, bodyHtml, linkedIssueLabels, acceptanceCriteria: extractAcceptanceCriteria(issueBodies.get(linkedIssueNumber!)) };
+    // Every fetched linked issue contributes its criteria, in link order.
+    const { criteria, omittedIssueNumbers } = extractLinkedIssuesAcceptanceCriteria([...issueBodies].map(([number, body]) => ({ number, body })));
+    return {
+        context: originalTaskSpec, linkedIssueNumber, linkedIssue, bodyHtml, linkedIssueLabels,
+        acceptanceCriteria: criteria, acceptanceCriteriaOmittedIssues: omittedIssueNumbers,
+    };
 }
 
-export function formatCommentForPrompt(body: string | null): string {
+export function formatCommentForPrompt(body: string | null, maxLength = COMMENT_MAX_LENGTH): string {
     if (!body) return '[Empty comment]';
-    const maxLength = 1000;
     return body.length > maxLength ? body.substring(0, maxLength) + '... (comment truncated)' : body;
 }
 

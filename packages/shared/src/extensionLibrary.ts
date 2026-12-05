@@ -75,6 +75,8 @@ export interface ExtensionLibraryRevision extends ExtensionLibraryItems {
    * acknowledged that those values are readable inside the task container.
    */
   acknowledgements?: Record<string, ExtensionSecretAcknowledgement>;
+  /** Bundle ids replaced by syncing a tracked skill, with the library bundle that replaced each; explicit references follow it. */
+  replacedSkills?: Record<string, string>;
 }
 
 /** Library items an automation adds on top of what applies automatically. */
@@ -281,7 +283,7 @@ export interface TaskExtensionsPreview {
   revision: number;
   servers: { name: string; capability: 'read' | 'write' }[];
   skills: { name: string }[];
-  runtimeHints?: { runtime: string; restrictedNetwork?: 'refused' | 'dns-allowlist'; droppedExtensions?: string[]; droppedCatalogStdio?: string[] };
+  runtimeHints?: { runtime: string; restrictedNetwork?: 'refused' | 'dns-allowlist'; droppedExtensions?: string[]; droppedCatalogStdio?: string[]; droppedPypi?: string[] };
   /** Present when the agent's runtime cannot receive extensions but library items would otherwise apply. */
   unsupported?: { agentAlias: string; runtime: string };
 }

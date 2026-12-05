@@ -1,7 +1,7 @@
 import type { Request, RequestHandler } from 'express';
 import { Octokit } from '@octokit/core';
 import { db } from '@propr/core';
-import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, extensionPackageCheckSchema, type ExtensionSkillBundle } from '@propr/shared';
+import { EXTENSION_LIBRARY_CONTRACT, EXTENSION_LIMITS, extensionPackageCheckSchema, isValidGitBranchName, type ExtensionSkillBundle } from '@propr/shared';
 import { ExtensionError, ExtensionLibraryStore, type ExtensionLibraryItemRef } from '../../core/src/extensions/extensionProfileStore.js';
 import { ExtensionError as BaseExtensionError } from '../../core/src/extensions/extensionErrors.js';
 import { extensionLibraryUsage } from '../../core/src/extensions/extensionLibraryUsage.js';
@@ -15,6 +15,22 @@ import { refuseDemoViewer } from '../permissionGuards.js';
 import { resolvePypiPackage } from '../../core/src/extensions/pypiPackageRegistry.js';
 import { resolveNpmPackage } from '../../core/src/extensions/packageRegistry.js';
 import { createExtensionOAuthRoutes, extensionOAuthInstanceInfo } from './extensionOAuthRoutes.js';
+
+async function fetchGithubSkillFiles(github: Octokit, { owner, repo, commit, directory }: { owner: string; repo: string; commit: string; directory: string }): Promise<SkillFile[]> {
+  const pinned = (await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner, repo, commit_sha: commit })).data;
+  if (pinned.sha !== commit) throw new ExtensionError(400, 'Git source must resolve to the exact commit');
+  const tree = (await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner, repo, tree_sha: pinned.tree.sha, recursive: '1' })).data;
+  if (tree.truncated || tree.tree.length > 10_000) throw new ExtensionError(400, 'Repository tree is too large');
+  const entries = tree.tree.filter(e => e.path?.startsWith(directory + '/') && e.type !== 'tree');
+  if (!entries.length || entries.length > EXTENSION_LIMITS.files || entries.some(e => e.type !== 'blob' || !['100644', '100755'].includes(e.mode ?? '') || !e.sha || (e.size ?? EXTENSION_LIMITS.bytes + 1) > EXTENSION_LIMITS.bytes) || entries.reduce((n, e) => n + (e.size ?? 0), 0) > EXTENSION_LIMITS.bytes) throw new ExtensionError(400, 'Repository skill bundle is invalid or oversized');
+  const files: SkillFile[] = [];
+  for (const entry of entries) {
+    const blob = (await github.request('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', { owner, repo, file_sha: entry.sha! })).data;
+    if (blob.encoding !== 'base64') throw new ExtensionError(400, 'Invalid Git skill blob');
+    files.push({ path: entry.path!.slice(directory.length + 1), content: blob.content.replace(/\s/g, '') });
+  }
+  return files;
+}
 
 export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(db)) {
   const handle = (run: (req: Request, actor: string) => Promise<unknown>): RequestHandler => async (req, res, next) => {
@@ -115,25 +131,47 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       return { bundle: await store.importSkill(actor, readSkillArchive(Buffer.from(req.body.archive, 'base64')), { kind: 'archive', filename: req.body.filename }) };
     }),
     importGithub: handle(async (req, actor) => {
-      exact(req, ['repository', 'commit', 'directory']);
-      const { repository, commit, directory } = req.body;
+      exact(req, ['repository', 'commit', 'directory', 'trackingBranch']);
+      const { repository, commit, directory, trackingBranch } = req.body;
       if (typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit) || typeof directory !== 'string') throw new ExtensionError(400, 'An authorized repository, exact commit and relative directory are required');
+      if (trackingBranch !== undefined && (typeof trackingBranch !== 'string' || !isValidGitBranchName(trackingBranch))) {
+        throw new ExtensionError(400, 'Invalid Git tracking branch name');
+      }
       skillPath(directory);
       const token = await resolveGitHubMetadataToken(req); await verifyGitHubRepositoryAccess(repository, token);
       const [owner, repo] = repository.split('/'); const github = new Octokit({ auth: token, request: { timeout: EXTENSION_LIMITS.timeoutMs } });
-      const pinned = (await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner, repo, commit_sha: commit })).data;
-      if (pinned.sha !== commit) throw new ExtensionError(400, 'Git source must resolve to the exact commit');
-      const tree = (await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner, repo, tree_sha: pinned.tree.sha, recursive: '1' })).data;
-      if (tree.truncated || tree.tree.length > 10_000) throw new ExtensionError(400, 'Repository tree is too large');
-      const entries = tree.tree.filter(e => e.path?.startsWith(directory + '/') && e.type !== 'tree');
-      if (!entries.length || entries.length > EXTENSION_LIMITS.files || entries.some(e => e.type !== 'blob' || !['100644', '100755'].includes(e.mode ?? '') || !e.sha || (e.size ?? EXTENSION_LIMITS.bytes + 1) > EXTENSION_LIMITS.bytes) || entries.reduce((n, e) => n + (e.size ?? 0), 0) > EXTENSION_LIMITS.bytes) throw new ExtensionError(400, 'Repository skill bundle is invalid or oversized');
-      const files: SkillFile[] = [];
-      for (const entry of entries) {
-        const blob = (await github.request('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', { owner, repo, file_sha: entry.sha! })).data;
-        if (blob.encoding !== 'base64') throw new ExtensionError(400, 'Invalid Git skill blob');
-        files.push({ path: entry.path!.slice(directory.length + 1), content: blob.content.replace(/\s/g, '') });
+      const files = await fetchGithubSkillFiles(github, { owner, repo, commit, directory });
+      const source: ExtensionSkillBundle['source'] = {
+        kind: 'github', repository, commit, directory,
+        ...(trackingBranch !== undefined ? { trackingBranch } : {}),
+      };
+      return { bundle: await store.importSkill(actor, files, source) };
+    }),
+    syncGithub: handle(async (req, actor) => {
+      exact(req, ['bundleId']);
+      const { bundleId } = req.body;
+      if (typeof bundleId !== 'string' || !bundleId.length || bundleId.length > 128) throw new ExtensionError(400, 'A valid skill bundleId is required');
+      const existing = await store.getSkillBundle(actor, bundleId);
+      if (!existing) throw new ExtensionError(404, 'Skill bundle unavailable');
+      if (existing.source.kind !== 'github' || !existing.source.trackingBranch) {
+        throw new ExtensionError(400, 'Only GitHub skills with opt-in branch tracking can be synced');
       }
-      return { bundle: await store.importSkill(actor, files, { kind: 'github', repository, commit, directory } satisfies ExtensionSkillBundle['source']) };
+      const { repository, commit: previousCommit, directory, trackingBranch } = existing.source;
+      const token = await resolveGitHubMetadataToken(req); await verifyGitHubRepositoryAccess(repository, token);
+      const [owner, repo] = repository.split('/'); const github = new Octokit({ auth: token, request: { timeout: EXTENSION_LIMITS.timeoutMs } });
+      const resolvedCommit = (await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { owner, repo, ref: `refs/heads/${trackingBranch}` })).data.sha;
+      if (!/^[0-9a-f]{40}$/.test(resolvedCommit)) throw new ExtensionError(502, 'Git source commit unavailable');
+      if (resolvedCommit === previousCommit) {
+        // The branch can be back at this commit after the library moved to another bundle.
+        await store.assertSkillActive(actor, existing.id);
+        return { status: 'up_to_date' as const, commit: resolvedCommit, bundle: existing };
+      }
+      const files = await fetchGithubSkillFiles(github, { owner, repo, commit: resolvedCommit, directory });
+      // Avoid storing a bundle for a sync already known to be stale; the swap rechecks under the library lock.
+      await store.assertSkillActive(actor, existing.id);
+      const nextBundle = await store.importSkill(actor, files, { kind: 'github', repository, commit: resolvedCommit, directory, trackingBranch });
+      const library = await store.replaceSkillBundle(actor, existing.id, nextBundle.id);
+      return { status: 'updated' as const, previousCommit, commit: resolvedCommit, bundle: nextBundle, library };
     }),
     gateway: (async (req, res) => {
       try {

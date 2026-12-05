@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 350
-    documented: 108
+    total: 351
+    documented: 109
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -5359,7 +5359,7 @@ paths:
         - bearerAuth: []
       requestBody:
         required: true
-        description: repository, 40-character commit SHA, directory. Caller repository authorization is required.
+        description: repository, 40-character commit SHA, directory, and optional opt-in trackingBranch. Caller repository authorization is required.
         content:
           application/json:
             schema:
@@ -5400,6 +5400,39 @@ paths:
       responses:
         "200":
           description: Ref choices or exact commit for confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/extensions/v1/skills/github/sync:
+    post:
+      operationId: syncAgentExtensionGitSkill
+      summary: Sync an opt-in branch-tracked GitHub skill bundle to the latest commit on its tracked branch.
+      description: Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: bundleId of a GitHub skill in the current library imported with trackingBranch. Fails closed on validation errors; 409 when the library does not reference the bundle, for example because another sync replaced it.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: up_to_date or updated status with resolved 40-character commit SHA and immutable bundle.
           content:
             application/json:
               schema:
@@ -15387,6 +15420,10 @@ components:
               items:
                 type: string
             droppedCatalogStdio:
+              type: array
+              items:
+                type: string
+            droppedPypi:
               type: array
               items:
                 type: string

@@ -224,6 +224,7 @@ const modules: Record<string, Record<string, unknown>> = {
         applyPendingCommentCommandContext: (...args: Parameters<typeof realPending.applyPendingCommentCommandContext>) => { if (realReentryHelpers) realPending.applyPendingCommentCommandContext(...args); },
     },
     prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
+    reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
     prCommentAgentUtils: {
         generateSummaryTitle: noOp, resolvePRCommentModelName: async () => 'model',
         resolvePRCommentRuntime: async () => spriteRuntime ?? { kind: 'docker' },
