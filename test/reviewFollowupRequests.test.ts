@@ -363,8 +363,8 @@ describe('/scope decisions', () => {
         const section = scopeDecisionsSectionForFix(comments, { data: { id: 1, user: { login: BOT } } }, undefined);
         assert.equal(section, formatScopeDecisionsForFix(collectAuthorizedFollowupRequests(comments, BOT)));
         assert.ok(section.startsWith('**Recorded Scope Decisions:**'));
-        assert.ok(section.includes(`- Comment 1000 (2026-10-15T09:00:00Z, by @integry):\n  > ${SCOPE_TEXT}`));
-        assert.ok(!section.includes(ROW20_FOLLOWUP), 'ordinary follow-ups are not scope decisions');
+        assert.ok(section.includes(`- Scope decision, comment 1000 (2026-10-15T09:00:00Z, by @integry):\n  > ${SCOPE_TEXT}`));
+        assert.ok(!section.includes(ROW20_FOLLOWUP), 'a follow-up older than every decision cannot supersede one and is not listed');
         // Edited after the acknowledgement: gone.
         assert.equal(scopeDecisionsSectionForFix(comments.map(comment => comment.id === 1000 ? { ...comment, body: '/scope Other.' } : comment), null, BOT), '');
 
@@ -385,16 +385,63 @@ describe('/scope decisions', () => {
         const comments = [older, acknowledged(1001, older, '2026-10-15T09:00:05Z'), newer, acknowledged(1101, newer, '2026-10-15T10:00:05Z')];
         const section = scopeDecisionsSectionForFix(comments, null, BOT);
         // Both stay recorded, newest first.
-        const newerAt = section.indexOf('Comment 1100'), olderAt = section.indexOf('Comment 1000');
+        const newerAt = section.indexOf('comment 1100'), olderAt = section.indexOf('comment 1000');
         assert.ok(newerAt >= 0 && olderAt > newerAt);
-        assert.ok(section.includes('Where two decisions conflict, the newer one supersedes the older one'));
-        assert.ok(section.includes('Work that a newer decision puts back in scope is not excluded by an older one.'));
+        assert.ok(section.includes('the newer request supersedes it, and only the decisions still in effect bind this fix'));
+        assert.ok(section.includes('Work that a newer request puts back in scope is not excluded by an older decision.'));
         assert.ok(!section.includes('never implement work a decision removes from scope'), 'no unqualified prohibition');
 
         const prompt = buildPrompt({
             pullRequestNumber: 15, combinedCommentBody: 'Address F1: add the retry cap.', commentHistory: '', originalTaskSpec: ORIGINAL_OBJECTIVE,
             worktreeInfo: { worktreePath: '/tmp/w', branchName: 'feature' }, repoOwner: 'o', repoName: 'r', commentCount: 1, scopeDecisionsSection: section,
         } as Parameters<typeof buildPrompt>[0]);
-        assert.ok(prompt.includes('- Respect every **Recorded Scope Decision** still in effect (a newer decision supersedes a conflicting older one)'));
+        assert.ok(prompt.includes('- Respect every **Recorded Scope Decision** still in effect. A newer conflicting authorized request supersedes an older decision'));
+    });
+
+    test('a newer completed follow-up reinstating excluded work supersedes the older decision in review and fix prompts alike', () => {
+        const REINSTATED = 'Implement the retry cap in this PR after all; it must not move to a separate PR.';
+        const older = user(900, 'Keep the existing retry loop.', '2026-10-15T08:00:00Z');
+        const decision = scope(1000, `/scope ${SCOPE_TEXT}`, '2026-10-15T09:00:00Z');
+        const reinstatement = user(1100, REINSTATED, '2026-10-15T10:00:00Z');
+        const comments = [
+            older, completed(901, [older], '2026-10-15T08:10:00Z'),
+            decision, acknowledged(1001, decision, '2026-10-15T09:00:05Z'),
+            reinstatement, completed(1101, [reinstatement], '2026-10-15T10:10:00Z'),
+        ];
+        const requests = collectAuthorizedFollowupRequests(comments, BOT);
+        assert.deepEqual(requests.map(request => request.commentId), [1100, 1000, 900]);
+
+        // The review treats the newer ordinary request as authoritative over the decision.
+        const review = followupSection(buildReviewPrompt(reviewOptions({ authorizedFollowups: formatAuthorizedFollowupRequests(requests) })));
+        assert.ok(review.indexOf(REINSTATED) < review.indexOf(SCOPE_TEXT));
+        assert.ok(review.includes('unless a newer conflicting request puts that work back in scope'));
+
+        // The fix sees the same superseding request, ahead of the decision it supersedes, and the same rule.
+        const section = scopeDecisionsSectionForFix(comments, null, BOT);
+        assert.equal(section, formatScopeDecisionsForFix(requests));
+        const reinstatedAt = section.indexOf(`- Follow-up request, comment 1100 (2026-10-15T10:00:00Z, by @integry):\n  > ${REINSTATED}`);
+        const decisionAt = section.indexOf(`- Scope decision, comment 1000 (2026-10-15T09:00:00Z, by @integry):\n  > ${SCOPE_TEXT}`);
+        assert.ok(reinstatedAt >= 0 && decisionAt > reinstatedAt, 'newest first, superseding request included');
+        assert.ok(!section.includes('Keep the existing retry loop.'), 'a follow-up older than every decision is not listed');
+        assert.ok(section.includes('a newer follow-up request listed here'));
+        assert.ok(section.includes('Work that a newer request puts back in scope is not excluded by an older decision.'));
+        assert.ok(section.includes('neither a decision nor a listed follow-up request adds work to this run'), 'listed requests are context, not work');
+        // Input order does not matter: the formatter orders by time itself.
+        assert.equal(formatScopeDecisionsForFix([...requests].reverse()), section);
+
+        // Selected records stay the implementation boundary.
+        const prompt = buildPrompt({
+            pullRequestNumber: 15, combinedCommentBody: '/fix F1', commentHistory: '', originalTaskSpec: ORIGINAL_OBJECTIVE,
+            worktreeInfo: { worktreePath: '/tmp/w', branchName: 'feature' }, repoOwner: 'o', repoName: 'r', commentCount: 1,
+            reviewCommentsSection: '**Selected Review Finding Records:**\n### F1: Add the retry cap', scopeDecisionsSection: section,
+        } as Parameters<typeof buildPrompt>[0]);
+        assert.ok(prompt.includes('a newer follow-up request listed with the decisions, or the prose of this run\'s **New Request(s)**'));
+        assert.ok(prompt.includes('neither a decision nor a request that supersedes one widens the implementation scope defined above'));
+        assert.ok(prompt.includes('- Implement ONLY the records in **Selected Review Finding Records**.'));
+    });
+
+    test('an ordinary follow-up with no recorded decision adds no scope section to the fix prompt', () => {
+        const request = user(1200, 'Tighten the retry loop.', '2026-10-15T11:00:00Z');
+        assert.equal(scopeDecisionsSectionForFix([request, completed(1201, [request], '2026-10-15T11:10:00Z')], null, BOT), '');
     });
 });

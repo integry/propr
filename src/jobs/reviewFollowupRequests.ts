@@ -158,7 +158,7 @@ export function collectFollowupRequestEvidence(
             requests.push({ commentId: comment.id, createdAt: comment.created_at, requester, text, ...(kind && { kind }) });
         }
     }
-    requests.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.commentId - a.commentId);
+    requests.sort(newestFirst);
     return { requests, unverified };
 }
 
@@ -179,23 +179,38 @@ export function formatAuthorizedFollowupRequests(requests: readonly AuthorizedFo
     }).join('');
 }
 
+/** Newest first: the order reviews and fix prompts list authorized requests in. */
+function newestFirst(a: AuthorizedFollowupRequest, b: AuthorizedFollowupRequest): number {
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.commentId - a.commentId;
+}
+
 /**
- * Bound `/scope` decisions for a fix prompt: a fix must respect them, but they
- * are not work to implement. Newest first; empty when there are none.
+ * Bound `/scope` decisions for a fix prompt: a fix must respect the ones still
+ * in effect, but they are not work to implement. A decision follows the
+ * review's effective-objective precedence, so any newer conflicting authorized
+ * request supersedes it — a newer decision or a newer ordinary follow-up
+ * request. Every authorized request newer than the oldest decision is
+ * therefore listed with the decisions (newest first), as context for that
+ * supersession only, never as work for this run. Empty when there is no decision.
  */
 export function formatScopeDecisionsForFix(requests: readonly AuthorizedFollowupRequest[]): string {
-    const decisions = requests.filter(request => request.kind === 'scope');
-    if (decisions.length === 0) return '';
-    const entries = decisions.map(request => {
+    const ordered = [...requests].sort(newestFirst);
+    const oldestDecision = ordered.findLastIndex(request => request.kind === 'scope');
+    if (oldestDecision < 0) return '';
+    const entries = ordered.slice(0, oldestDecision + 1).map(request => {
         const source = request.requester ? `by ${formatGitHubActor(request.requester)}` : 'through ProPR by an authorized user';
-        return `- Comment ${request.commentId} (${request.createdAt}, ${source}):\n${request.text.replace(/^/gm, '  > ')}`;
+        const label = request.kind === 'scope' ? 'Scope decision' : 'Follow-up request';
+        return `- ${label}, comment ${request.commentId} (${request.createdAt}, ${source}):\n${request.text.replace(/^/gm, '  > ')}`;
     }).join('\n');
     return '**Recorded Scope Decisions:**\n'
-        + 'The pull request owner recorded these decisions with `/scope` (newest first). Where two decisions conflict, '
-        + 'the newer one supersedes the older one, and only the decisions still in effect bind this fix: '
+        + 'The pull request owner recorded the scope decisions below with `/scope`. They are listed newest first together with every '
+        + 'authorized follow-up request ProPR completed on this PR after the oldest decision, because a newer request can supersede an older decision. '
+        + 'Where a scope decision conflicts with a newer authorized request — a newer scope decision, a newer follow-up request listed here, '
+        + 'or the prose of this run\'s **New Request(s)** — the newer request supersedes it, and only the decisions still in effect bind this fix: '
         + 'never implement work an effective decision removes from scope, interpret ambiguous requirements as an effective decision settles them, '
-        + 'and do not address a finding an effective decision dismisses. Work that a newer decision puts back in scope is not excluded by an older one. '
-        + 'They are constraints, not work to implement on their own.\n'
+        + 'and do not address a finding an effective decision dismisses. Work that a newer request puts back in scope is not excluded by an older decision. '
+        + 'The entries here are constraints, not work to implement: neither a decision nor a listed follow-up request adds work to this run, '
+        + 'whose implementation scope stays as the critical instructions below define it.\n'
         + `${entries}\n`;
 }
 

@@ -302,7 +302,7 @@ The decision is the text after `/scope` on the command line plus any lines below
 `/scope` starts no agent run and queues nothing. ProPR replies with a short acknowledgement that quotes the decision. The reply binds the decision to the comment as it reads at that moment, the same binding a completed follow-up request gets (see [`/review`](#review)). From then on:
 
 - Every review, manual or an [`/ultrafix`](#ultrafix) cycle, lists the decision under the authorized follow-up requests, marked as a scope decision, with the same precedence rules: newest first, and a decision that explicitly changes an original requirement supersedes it.
-- Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do.
+- Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do. A newer conflicting request supersedes it there just as in reviews, whether that request is a later `/scope`, a later follow-up ProPR completed, or the run's own request, so the run also receives the completed follow-ups posted after the decision. They are context only: a `/fix` run still implements only the records it selected.
 
 Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: reviews stop seeing it, and ProPR replies once to say so. The edited comment is not recorded again; post a new `/scope` comment to record the changed decision. A `/scope` comment that was never recorded, such as one refused for having no text, is recorded when you edit it to add the decision.
 
