@@ -61,6 +61,19 @@ function isDuplicateDelivery(disposition: DeliveryDisposition | undefined): bool
     return disposition?.status === 'ignored' && disposition.reason === 'duplicate_delivery';
 }
 
+/**
+ * The comment handler refused the command (an ignore keyword, a filtered author, the assignment
+ * gate, paused intake, ...): no loop started from it, and dispatching the same comment again is
+ * refused the same way, so the start is reported as failed rather than recorded or kept owed.
+ */
+export class EpicPRUltrafixRefusedError extends Error {
+    constructor(readonly commentId: number, readonly disposition: DeliveryDisposition) {
+        super(`The comment handler did not start Ultrafix from the epic PR command (comment ${commentId}): `
+            + `${disposition.status}${disposition.reason ? ` (${disposition.reason})` : ''}`);
+        this.name = 'EpicPRUltrafixRefusedError';
+    }
+}
+
 /** The command as posted, without the hidden marker, so the marker never becomes loop instructions. */
 function commandBody(body: string, marker: string): string {
     return body.replace(marker, '').trimEnd();
@@ -87,7 +100,9 @@ async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): 
  * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
  * without posting a second one. A dispatch the comment handler ignored as a duplicate delivery is
  * confirmed only by loop state started from that comment; otherwise it returns `pending`, keeping
- * the start owed, since the other delivery may still fail before it starts the loop.
+ * the start owed, since the other delivery may still fail before it starts the loop. A command the
+ * comment handler refused (an ignore keyword, say) records nothing and throws
+ * {@link EpicPRUltrafixRefusedError}, so finalization reports the start as failed.
  */
 export async function startEpicPRUltrafix(
     request: EpicPRUltrafixRequest,
@@ -127,11 +142,18 @@ export async function startEpicPRUltrafix(
         log.info({ owner, repo, prNumber, draftId }, 'Epic finalization lost authority; Ultrafix start on the epic PR deferred');
         return 'deferred';
     };
-    // Records the dispatch only once it is confirmed to have started the loop.
+    // Records the dispatch only once it is confirmed to have started the loop: an accepted command
+    // started it (the handler throws otherwise), and any other disposition only counts when loop
+    // state started from this comment (another delivery of it, such as its webhook, started it).
     const confirmDispatched = async (commentId: number, disposition: DeliveryDisposition): Promise<EpicPRUltrafixOutcome> => {
-        if (isDuplicateDelivery(disposition)) {
+        if (disposition?.status !== 'accepted') {
             const current = await loadState(redis as Redis, owner, repo, prNumber);
             if (current?.sourceCommentId !== commentId) {
+                if (!isDuplicateDelivery(disposition)) {
+                    // Refused: nothing is recorded, and the error (the claim is released by the
+                    // caller's catch) reports the start as failed.
+                    throw new EpicPRUltrafixRefusedError(commentId, disposition);
+                }
                 // Another delivery of the command holds its processing claim but has not started a
                 // loop from it (and may still fail): nothing is recorded, and the start stays owed.
                 await redis.del(claimKey).catch(() => undefined);

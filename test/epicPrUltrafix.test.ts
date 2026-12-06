@@ -273,3 +273,40 @@ test('a recovery dispatch ignored as a duplicate delivery without a loop from th
     assert.equal(dispatchedRecord(), '501');
     assert.deepEqual(posted, []);
 });
+
+test('a command the comment handler refuses (an ignore keyword) is reported as failed, not recorded as started', async () => {
+    processingOverride = async () => ({ status: 'ignored', reason: 'ignore_keyword' });
+    await assert.rejects(start(), /did not start Ultrafix.*ignored \(ignore_keyword\)/);
+    assert.equal(posted.length, 1);
+    assert.equal(dispatchedRecord(), undefined);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    // A later finalization does not report it as already started: it dispatches the posted
+    // command again (no second post), and is refused the same way.
+    await assert.rejects(start(), /ignore_keyword/);
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 2);
+    assert.equal(dispatchedRecord(), undefined);
+});
+
+test('a recovery dispatch refused by paused intake or the assignment gate records nothing', async () => {
+    for (const disposition of [{ status: 'ignored', reason: 'agent_intake_paused' }, { status: 'ignored', reason: 'author_not_assigned' },
+        { status: 'blocked', reason: 'user_not_allowed' }]) {
+        redis = fakeRedis();
+        existingComments = [{ id: 501, body: marked(), user: { type: 'Bot', login: 'propr-dev[bot]' } }];
+        processingOverride = async () => disposition;
+        await assert.rejects(start(), new RegExp(`\\(${disposition.reason}\\)`));
+        assert.equal(dispatchedRecord(), undefined);
+        assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    }
+    assert.deepEqual(posted, []);
+});
+
+test('a refused dispatch whose loop another delivery of the same comment started is recorded as started', async () => {
+    processingOverride = async payload => {
+        redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
+            JSON.stringify({ active: true, completionStatus: null, sourceCommentId: payload.comment.id }));
+        return { status: 'ignored', reason: 'agent_intake_paused' };
+    };
+    assert.equal(await start(), 'started');
+    assert.equal(dispatchedRecord(), '1');
+});
