@@ -19,7 +19,8 @@ import {
 } from './ultrafixFindingDisputes.js';
 import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
-import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome } from '@propr/shared';
+import { nextActionAfterValidation, recordValidationStep, type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
+import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
 export {
@@ -43,11 +44,13 @@ export {
 
 import type { UltrafixLoopWaitFields } from './ultrafixDiskPressureWait.js';
 
-export type UltrafixAction = 'review' | 'fix';
+/** `validate`: a finding validation before a fix; it is not counted as a step of a cycle. */
+export type UltrafixAction = 'review' | 'fix' | 'validate';
 
 // Its stop-notice fields (`lastScore`, `diskPressureWait`) live in `ultrafixDiskPressureWait.ts`,
 // its score history and stall count in `ultrafixStall.ts`.
-export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStallFields {
+// Its validation mode and last validation result live in `ultrafixValidationStep.ts`.
+export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStallFields, UltrafixValidationFields {
     /** Repository owner */
     owner: string;
     /** Repository name */
@@ -169,6 +172,8 @@ export interface StartLoopOptions {
     maxCycles?: number;
     pauseSeconds?: number;
     reviewModel?: string;
+    /** Validation before fixes; absent: `off`. */
+    validation?: UltrafixValidationMode;
     workEpoch?: number;
     /** GitHub comment ID of the `/ultrafix` command starting this loop. */
     sourceCommentId?: number;
@@ -221,7 +226,7 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
         goal: options.goal ?? DEFAULT_GOAL,
         maxCycles: options.maxCycles ?? DEFAULT_MAX_CYCLES,
         pauseSeconds: options.pauseSeconds ?? DEFAULT_PAUSE_SECONDS,
-        reviewModel: options.reviewModel ?? '',
+        reviewModel: options.reviewModel ?? '', ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
         cycleCount: 0,
         reviewCount: 0,
         fixCount: 0,
@@ -248,7 +253,7 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
  * If there are unprocessed reviews pending, the first action should be "fix".
  * Otherwise, start with "review".
  */
-export function determineInitialAction(hasPendingReviews: boolean): UltrafixAction {
+export function determineInitialAction(hasPendingReviews: boolean): 'review' | 'fix' {
     return hasPendingReviews ? 'fix' : 'review';
 }
 
@@ -340,6 +345,8 @@ export function determineNextAction(
         return { action: 'fix', reason: 'Actionable review findings remain, next is fix' };
     }
 
+    if (state.lastAction === 'validate') return nextActionAfterValidation(state, reviewCount, fixCount);
+
     // lastAction === 'fix'
     if (reviewCount >= state.maxCycles) {
         return { action: null, reason: `Max cycles reached: ${reviewCount} ${reviewCount === 1 ? 'review step has' : 'review steps have'} completed (limit ${state.maxCycles})` };
@@ -397,7 +404,7 @@ export async function saveOwnedState(redis: Redis, state: UltrafixLoopState, wor
  * Start a new ultrafix loop. Writes initial state to Redis.
  * Returns the created state.
  */
-export async function startLoop(redis: Redis, options: StartLoopOptions, hasPendingReviews: boolean): Promise<{ state: UltrafixLoopState; initialAction: UltrafixAction }> {
+export async function startLoop(redis: Redis, options: StartLoopOptions, hasPendingReviews: boolean): Promise<{ state: UltrafixLoopState; initialAction: 'review' | 'fix' }> {
     const state = createDefaultState(options);
     const initialAction = determineInitialAction(hasPendingReviews);
     state.lastAction = initialAction;
@@ -421,9 +428,10 @@ export async function startLoop(redis: Redis, options: StartLoopOptions, hasPend
  */
 // `declinedFindings`: findings the completed fix declined; recorded as `declined`, not `addressed`.
 // `unresolvedFindings`: findings whose decline was refused; they stay `open`, not `addressed`.
+// `validation`: what a completed validation step left; a validation is not counted as a step.
 export async function recordAction(redis: Redis, params: {
     owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number;
-    declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[];
+    declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[]; validation?: UltrafixValidationResult;
 }): Promise<UltrafixLoopState | null> {
     const { owner, repo, pr, action, workEpoch } = params;
     const state = await loadOwnedState(redis, { owner, repo, pr }, workEpoch);
@@ -438,6 +446,7 @@ export async function recordAction(redis: Redis, params: {
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
 
     if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings, params.unresolvedFindings);
+    recordValidationStep(state, action, params.declinedFindings, params.validation);
 
     return await saveOwnedState(redis, state, workEpoch) ? state : null;
 }
@@ -539,7 +548,7 @@ export async function completeLoop(
         /** Coded outcome; derived from the status and reason when omitted. */
         outcome?: UltrafixOutcome;
         /** Step the loop stopped on, for its cycle: the last completed one unless given (a blocked fix, a review held back by CI). */
-        endedOn?: { action: UltrafixAction; completed: boolean };
+        endedOn?: { action: 'review' | 'fix'; completed: boolean };
     },
 ): Promise<UltrafixLoopState | null> {
     const state = await loadOwnedState(redis, params, params.workEpoch);
@@ -550,7 +559,8 @@ export async function completeLoop(
     state.completionReason = params.completionReason;
     state.finalScore = params.finalScore ?? state.lastReviewScore ?? null;
     state.finalCycle = ultrafixStepCycle({ ...getActionCounts(state), maxCycles: state.maxCycles },
-        params.endedOn ?? { action: state.lastAction ?? 'review', completed: true });
+        // A validation belongs to the cycle of the review it followed.
+        params.endedOn ?? { action: state.lastAction === 'fix' ? 'fix' : 'review', completed: true });
     state.completedAt = new Date().toISOString();
 
     if (!await saveOwnedState(redis, state, params.workEpoch)) return null;

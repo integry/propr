@@ -201,12 +201,13 @@ function ultrafixAdmissionParent(params: UltrafixContinuationParams): string | u
  * Job data of a fix step: the loop's open findings raised again after a decline.
  * A failed state read is thrown, never treated as "none": a fix queued without
  * these findings could decline them again, so no job is queued and the step fails.
+ * A validation step receives them too, to leave them out: it may not decline them.
  */
 async function mustImplementJobData(
     params: UltrafixContinuationParams,
     nextAction: UltrafixAction,
 ): Promise<{ ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
-    if (nextAction !== 'fix') return {};
+    if (nextAction !== 'fix' && nextAction !== 'validate') return {};
     const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
     const required = mustImplementFindings(state?.findingLifecycle);
     return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
@@ -231,7 +232,7 @@ export async function enqueueNextStep(
         workEpoch: ultrafixMeta?.workEpoch ?? 0,
         stepNumber,
     });
-    const commandMode = nextAction === 'review' ? 'review' as const : 'fix' as const;
+    const commandMode = nextAction;
     const requestedModels = nextAction === 'review' && ultrafixMeta?.reviewModel
         ? [ultrafixMeta.reviewModel]
         : undefined;

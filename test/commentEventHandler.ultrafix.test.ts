@@ -511,6 +511,66 @@ describe('commentEventHandler — /ultrafix command', () => {
         assert.strictEqual(loopOptions.reviewModel, 'claude-sonnet-4-6');
     });
 
+    const postedCommentBodies = (): string[] => mockOctokit.request.mock.calls
+        .filter((c: { arguments: unknown[] }) => (c.arguments[0] as string).includes('POST') && (c.arguments[0] as string).includes('comments'))
+        .map((c: { arguments: unknown[] }) => (c.arguments[1] as Record<string, unknown>).body as string);
+
+    /** Runs `body` with the instance `ultrafix_validation` set to `mode`. */
+    async function withInstanceValidation(mode: 'off' | 'static' | 'on_stall', body: () => Promise<void>) {
+        const deps = {
+            loadUltrafixRatingGoal: mock.fn(async () => 7),
+            loadUltrafixMaxCycles: mock.fn(async () => 5),
+            loadUltrafixPauseSeconds: mock.fn(async () => 60),
+            loadPrReviewModel: mock.fn(async () => ''),
+            startLoop: mockStartLoop,
+            clearStateIfCurrent: mockClearStateIfCurrent,
+            hasAutomaticWork: mockHasAutomaticWork,
+            reserveAutomaticWork: mockReserveAutomaticWork,
+            invalidateAutomaticWork: mockInvalidateAutomaticWork,
+            getPendingReviewState: mockGetPendingReviewState,
+        };
+        setUltrafixDeps({ ...deps, loadUltrafixValidation: mock.fn(async () => mode) });
+        try {
+            await body();
+        } finally {
+            setUltrafixDeps(deps);
+        }
+    }
+
+    test('/ultrafix validate=static overrides the instance value for that loop and names it in the started comment', async () => {
+        await withInstanceValidation('off', async () => {
+            await processCommentEvent(createPRCommentEvent('/ultrafix validate=static'), 'issue_comment', 'corr-uf-validate', createTestConfig());
+        });
+
+        const loopOptions = mockStartLoop.mock.calls[0].arguments[1] as Record<string, unknown>;
+        assert.strictEqual(loopOptions.validation, 'static');
+        const jobData = mockQueueAdd.mock.calls[0].arguments[1] as { ultrafixMeta: { validation?: string } };
+        assert.strictEqual(jobData.ultrafixMeta.validation, 'static');
+        assert.match(postedCommentBodies().at(-1)!, /Ultrafix loop started\*\* \(goal: 7\/10, max cycles: 5, validation: `static`/);
+    });
+
+    test('/ultrafix without validate= uses the instance value; off is not named in the started comment', async () => {
+        await withInstanceValidation('off', async () => {
+            await processCommentEvent(createPRCommentEvent('/ultrafix'), 'issue_comment', 'corr-uf-validate-off', createTestConfig());
+        });
+
+        assert.strictEqual((mockStartLoop.mock.calls[0].arguments[1] as Record<string, unknown>).validation, 'off');
+        const started = postedCommentBodies().at(-1)!;
+        assert.match(started, /Ultrafix loop started\*\* \(goal: 7\/10, max cycles: 5\)/);
+        assert.doesNotMatch(started, /validation/);
+    });
+
+    test('/ultrafix with an unknown validate= value is rejected with the valid values and starts no loop', async () => {
+        await processCommentEvent(createPRCommentEvent('/ultrafix validate=sometimes'), 'issue_comment', 'corr-uf-validate-bad', createTestConfig());
+
+        assert.strictEqual(mockStartLoop.mock.callCount(), 0);
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 0);
+        assert.strictEqual(mockReserveAutomaticWork.mock.callCount(), 0);
+        const reply = postedCommentBodies().at(-1)!;
+        assert.match(reply, /Ultrafix loop not started\.\*\* validate must be one of off, static, on_stall, got 'sometimes'/);
+        assert.match(reply, /Valid `validate=` values: `off`, `static`, `on_stall`\./);
+    });
+
     test('first action is fix when pending reviews exist', async () => {
         // Mock pending reviews
         mockGetPendingReviewState.mock.mockImplementation(async () => ({

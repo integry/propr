@@ -44,6 +44,7 @@ interface SettingsApiData {
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
   ultrafix_stall_limit?: number;
+  ultrafix_validation?: string;
   default_max_cost_usd?: number;
   default_max_plan_cost_usd?: number;
   plan_unattended_max_issues?: number;
@@ -163,6 +164,7 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
     ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
     ultrafix_stall_limit: settingsData.ultrafix_stall_limit ?? 4,
+    ultrafix_validation: settingsData.ultrafix_validation ?? 'on_stall',
     default_max_cost_usd: costCapInput(settingsData.default_max_cost_usd),
     default_max_plan_cost_usd: costCapInput(settingsData.default_max_plan_cost_usd),
     plan_unattended_max_issues: planIssueLimitInput(settingsData.plan_unattended_max_issues),

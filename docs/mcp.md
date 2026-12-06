@@ -85,7 +85,10 @@ the review/fix loop on the resulting pull request as soon as it opens, bounded b
 `ultrafixMaxCycles` (1-10, default 3); both bounds apply only when `runUltrafix`
 is true. An omitted `ultrafixGoal` is resolved from the instance setting when
 the call is made, so it always matches what the Settings page shows; the same
-holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `autoMerge` (merge scope) merges
+holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
+`start_ultrafix` (`ultrafixValidation`) and `implement_plan` (`ultrafixValidation`, stored as the plan's
+setting) accept `off`, `static` or `on_stall` to choose when the loop validates findings before a fix;
+omitted, the plan's setting and then the instance `ultrafix_validation` apply. `autoMerge` (merge scope) merges
 the pull request once it is ready. Both opt-ins are applied as the shared
 `ultrafix` and `auto-merge` issue labels, so removing a label stops the
 automation exactly as it does for planned work.

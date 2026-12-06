@@ -53,7 +53,7 @@ interface UltrafixCycleFields {
     reviewCount?: number;
     fixCount?: number;
     cycleCount: number;
-    lastAction: 'review' | 'fix' | null;
+    lastAction: 'review' | 'fix' | 'validate' | null;
     maxCycles: number;
 }
 

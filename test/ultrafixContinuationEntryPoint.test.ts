@@ -668,6 +668,149 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(state?.stalledReviews, 0);
     });
 
+    /** A review whose findings carry this evidence, one finding per entry. */
+    const reviewWithEvidence = (commentId: number, evidence: string[], score = 6) => {
+        const review = reviewWithBlockers(commentId, evidence.map(() => 'correctness'));
+        review.latestScore = score;
+        review.unprocessedComments[0].actionableFindings.forEach((finding, index) => { finding.evidence = evidence[index]; });
+        return review;
+    };
+
+    const completeValidation = (
+        redis: ReturnType<typeof createMockRedis>,
+        pullRequestNumber: number,
+        result?: { remaining: number; declined: number },
+        declinedFindings: Array<{ findingId: string; commentId: number; reason: string; explanation: string }> = [],
+    ) => continueUltrafixLoop({
+        owner: 'acme', repo: 'web', pullRequestNumber, completedAction: 'validate',
+        ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions: '' },
+        redisClient: redis as never, correlatedLogger: logger as never,
+        correlationId: `validate-${pullRequestNumber}`, currentJobId: `completed-validate-${pullRequestNumber}`,
+        ...(result && { validationResult: result }),
+        ...(declinedFindings.length > 0 && { declinedFindings }),
+    });
+
+    const queuedModes = (): string[] => mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { commandMode: string }).map(data => data.commandMode);
+
+    test('validation off: a stalled loop still goes straight from review to fix', async () => {
+        stallLimit = 4;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 70, goal: 9, maxCycles: 10, validation: 'off' }, false);
+
+        const { results } = await runReviews(redis, 70, [6, 6, 6, 6]);
+
+        assert.ok(results.every(result => result.continued && result.nextAction === 'fix'));
+        assert.equal((await loadState(redis as never, 'acme', 'web', 70))?.stalledReviews, 3);
+        assert.equal(queuedModes().includes('validate'), false);
+    });
+
+    test('validation static: a review with a finding lacking executed evidence queues a validation before the fix', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 71, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7101, [
+            'src/a.ts:1\n1. call it\nexecuted: `npm test` fails with TypeError', 'src/b.ts:2\nstatic trace: the guard is skipped',
+        ]));
+
+        const result = await completeReview(redis, 71, 7101);
+
+        assert.equal(result.continued, true);
+        assert.equal(result.nextAction, 'validate');
+        assert.deepEqual(queuedModes(), ['validate']);
+        const data = (mockQueueAdd.mock.calls[0].arguments as unknown[])[1] as { comments: Array<{ body: string }> };
+        assert.match(data.comments[0].body, /^\/validate\n/);
+    });
+
+    test('validation static: no validation runs when every selected finding was executed', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 72, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7201, [
+            'executed: `npm test` fails', 'Executed: node repro.js prints the wrong total',
+        ]));
+
+        const result = await completeReview(redis, 72, 7201);
+
+        assert.equal(result.nextAction, 'fix');
+        assert.deepEqual(queuedModes(), ['fix']);
+    });
+
+    test('validation on_stall: no validation below a stall count of 2, then one before each fix', async () => {
+        stallLimit = 0;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 73, goal: 9, maxCycles: 10, validation: 'on_stall' }, false);
+
+        const first = await runReviews(redis, 73, [6, 6]);
+        assert.deepEqual(first.results.map(result => result.nextAction), ['fix', 'fix']);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 73))?.stalledReviews, 1);
+        await completeFix(redis, 73);
+
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7399, ['executed: npm test fails']));
+        const third = await completeReview(redis, 73, 7399);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 73))?.stalledReviews, 2);
+        // on_stall validates all selected findings, executed ones included.
+        assert.equal(third.nextAction, 'validate');
+        assert.deepEqual(queuedModes().slice(-1), ['validate']);
+        stallLimit = 4;
+    });
+
+    test('a validation is not a cycle: it changes no step count and the fix after it still fits the cycle limit', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 74, goal: 9, maxCycles: 1, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7401, ['static trace: x', 'proposed regression: y']));
+        assert.equal((await completeReview(redis, 74, 7401)).nextAction, 'validate');
+        const before = await loadState(redis as never, 'acme', 'web', 74);
+
+        const result = await completeValidation(redis, 74, { remaining: 1, declined: 1 },
+            [{ findingId: 'F1', commentId: 7401, reason: 'not_reproduced', explanation: 'ran node repro.js; total was correct' }]);
+
+        assert.equal(result.continued, true);
+        assert.equal(result.nextAction, 'fix');
+        const after = await loadState(redis as never, 'acme', 'web', 74);
+        assert.deepEqual([after?.reviewCount, after?.fixCount, after?.cycleCount], [before?.reviewCount, before?.fixCount, before?.cycleCount]);
+        assert.equal(after?.lastAction, 'validate');
+        // Declined exactly like a fix decline, so the next review sees it and the dispute rules apply.
+        assert.equal(after?.findingLifecycle?.['7401:F1']?.status, 'declined');
+        assert.equal(after?.findingLifecycle?.['7401:F1']?.decline?.reason, 'not_reproduced');
+        assert.equal(after?.findingLifecycle?.['7401:F2']?.status, 'open');
+    });
+
+    test('when validation declines every selected finding, no fix runs and the next step is a review', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 75, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7501, ['static trace: x']));
+        await completeReview(redis, 75, 7501);
+        mockQueueAdd.mock.resetCalls();
+        mockAreAllChecksPassing.mock.mockImplementation(async () => true);
+        mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+
+        try {
+            const result = await completeValidation(redis, 75, { remaining: 0, declined: 1 },
+                [{ findingId: 'F1', commentId: 7501, reason: 'not_reproduced', explanation: 'could not reproduce' }]);
+
+            assert.equal(result.continued, true);
+            assert.equal(result.nextAction, 'review');
+            assert.deepEqual(queuedModes(), ['review']);
+        } finally {
+            mockAreAllChecksPassing.mock.mockImplementation(async () => false);
+            mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: false, anyPending: false, anyFailed: true }));
+        }
+    });
+
+    test('a failed validation run continues with the fix on all selected findings', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 76, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7601, ['static trace: x', 'static trace: y']));
+        await completeReview(redis, 76, 7601);
+        mockQueueAdd.mock.resetCalls();
+
+        const result = await completeValidation(redis, 76);
+
+        assert.equal(result.nextAction, 'fix');
+        assert.deepEqual(queuedModes(), ['fix']);
+        const state = await loadState(redis as never, 'acme', 'web', 76);
+        assert.equal(state?.lastValidation?.failed, true);
+        assert.ok(Object.values(state?.findingLifecycle ?? {}).every(finding => finding.status === 'open'));
+    });
+
     test('state lost after record decides reason and outcome from one epoch read', async () => {
         const { getUltrafixStateKey } = await import('../src/jobs/ultrafixOrchestrationService.js');
         const { getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');

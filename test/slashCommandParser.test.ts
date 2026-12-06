@@ -414,6 +414,21 @@ describe('buildCommandMeta', () => {
         });
     });
 
+    test('builds ultrafix meta with a validation mode', () => {
+        for (const mode of ['off', 'static', 'on_stall'] as const) {
+            const meta = buildCommandMeta(parseSlashCommand(`/ultrafix goal=8 validate=${mode}`)!);
+            assert.deepStrictEqual(meta, { mode: 'ultrafix', goal: 8, validation: mode, instructions: '' });
+        }
+        const upper = buildCommandMeta(parseSlashCommand('/ultrafix validate=STATIC')!);
+        assert.strictEqual((upper as { validation?: string }).validation, 'static');
+    });
+
+    test('rejects an unknown ultrafix validation mode with the list of valid ones', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/ultrafix validate=always')!) as { validation?: string; error?: string };
+        assert.strictEqual(meta.validation, undefined);
+        assert.strictEqual(meta.error, "validate must be one of off, static, on_stall, got 'always'");
+    });
+
     test('builds ultrafix meta with multiline instructions', () => {
         const parsed = parseSlashCommand('/ultrafix goal=3\nFocus on the auth module')!;
         const meta = buildCommandMeta(parsed);

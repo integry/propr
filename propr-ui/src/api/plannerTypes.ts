@@ -210,6 +210,9 @@ export interface ChatMessage {
   timestamp: string;
 }
 
+/** Ultrafix validation mode: when a loop validates findings before a fix. */
+export type UltrafixValidationSetting = 'off' | 'static' | 'on_stall';
+
 export interface DraftContextConfig {
   mode?: 'generate' | 'import';
   baseBranch?: string;
@@ -239,6 +242,8 @@ export interface DraftContextConfig {
   ultrafixGoal?: number | null;
   /** Optional default ultrafix max loop count */
   ultrafixMaxCycles?: number | null;
+  /** When the plan's Ultrafix loops validate findings before a fix; absent: the instance setting. */
+  ultrafixValidation?: UltrafixValidationSetting | null;
   /** The epic label name (e.g., "base-478-epic-name-abc") - stored after first creation */
   epicLabel?: string;
 }

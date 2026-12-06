@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, type TokenOutlierSettingName } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixValidationModeError, type TokenOutlierSettingName } from '@propr/shared';
 import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel, validatePrReviewModelValue } from '@propr/core';
 
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
@@ -18,6 +18,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   ultrafix_max_cycles?: unknown;
   ultrafix_pause_seconds?: unknown;
   ultrafix_stall_limit?: unknown;
+  ultrafix_validation?: unknown;
   default_max_cost_usd?: unknown;
   default_max_plan_cost_usd?: unknown;
   plan_unattended_max_issues?: unknown;
@@ -51,6 +52,7 @@ export type SettingSaveName =
   | 'ultrafix_max_cycles'
   | 'ultrafix_pause_seconds'
   | 'ultrafix_stall_limit'
+  | 'ultrafix_validation'
   | 'default_max_cost_usd'
   | 'default_max_plan_cost_usd'
   | 'plan_unattended_max_issues'
@@ -297,6 +299,11 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     if (value === null) return { error: `${name} must be a safe integer >= ${min}`, saves: [], normalized };
     normalized[name] = value;
     saves.push({ name });
+  }
+  if (fields.ultrafix_validation !== undefined) {
+    if (!isUltrafixValidationMode(fields.ultrafix_validation)) return { error: ultrafixValidationModeError('ultrafix_validation', fields.ultrafix_validation), saves: [], normalized };
+    normalized.ultrafix_validation = fields.ultrafix_validation;
+    saves.push({ name: 'ultrafix_validation' });
   }
   if (fields.ultrafix_escalation_models !== undefined) {
     const models = fields.ultrafix_escalation_models;

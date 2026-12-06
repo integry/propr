@@ -21,6 +21,7 @@ import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
 import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
+import { DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
@@ -36,8 +37,10 @@ export interface UltrafixDeps {
     loadUltrafixRatingGoal: () => Promise<number>;
     loadUltrafixMaxCycles: () => Promise<number>;
     loadUltrafixPauseSeconds: () => Promise<number>;
+    /** Instance `ultrafix_validation`; absent: the default mode. */
+    loadUltrafixValidation?: () => Promise<UltrafixValidationMode>;
     loadPrReviewModel: () => Promise<string>;
-    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean) => Promise<{ state: unknown; initialAction: 'review' | 'fix' }>;
+    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean) => Promise<{ state: unknown; initialAction: 'review' | 'fix' }>;
     clearStateIfCurrent: (redis: Redis, identity: { owner: string; repo: string; pr: number }, workEpoch: number) => Promise<boolean>;
     hasAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<boolean>;
     reserveAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<number>;
@@ -481,6 +484,28 @@ async function handleSwitchCommand(opts: SwitchCommandOptions): Promise<CommentD
 
 type UltrafixCommandOptions = Omit<SlashCommandHandlerOptions, 'parsedCommand'> & { commandMeta: UltrafixCommandMeta };
 
+/** How the loop-started comment names a validation mode; `off` is not mentioned. */
+export function ultrafixValidationNote(mode: UltrafixValidationMode): string {
+    if (mode === 'off') return '';
+    return `, validation: \`${mode}\` (${mode === 'static' ? 'findings without executed evidence are validated before each fix' : 'findings are validated before each fix once the score stalls'})`;
+}
+
+/** Replies to an `/ultrafix` command that cannot run as written; no loop is started. */
+async function rejectUltrafixCommand(opts: UltrafixCommandOptions, error: string): Promise<CommentDispatchOutcome> {
+    const { eventContext: { prNumber, owner, repo }, comment, correlatedLogger } = opts;
+    correlatedLogger.info({ pullRequestNumber: prNumber, commentId: comment.id, error }, '/ultrafix command rejected');
+    const octokit = await getAuthenticatedOctokit();
+    await withRetry(
+        () => octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+            owner, repo, issue_number: prNumber,
+            body: `❌ **Ultrafix loop not started.** ${error}.\n\nValid \`validate=\` values: ${ULTRAFIX_VALIDATION_MODES.map(mode => `\`${mode}\``).join(', ')}.`,
+        }),
+        { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
+        `post_ultrafix_rejection_${owner}_${repo}_${prNumber}`,
+    );
+    return { state: 'refused', message: error };
+}
+
 async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
     const { commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger } = opts;
     const { prNumber, owner, repo } = eventContext;
@@ -490,11 +515,14 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
 
     // 1. Load configured defaults from settings, then override with command arguments
     const deps = loadUltrafixDeps();
-    const [dbGoal, dbMaxCycles, dbPauseSeconds, dbReviewModel] = await Promise.all([
+    // A value the loop cannot run with (an unknown `validate=` mode) refuses the command before any state or label changes.
+    if (commandMeta.error) return rejectUltrafixCommand(opts, commandMeta.error);
+    const [dbGoal, dbMaxCycles, dbPauseSeconds, dbReviewModel, dbValidation] = await Promise.all([
         deps.loadUltrafixRatingGoal(),
         deps.loadUltrafixMaxCycles(),
         deps.loadUltrafixPauseSeconds(),
         deps.loadPrReviewModel(),
+        deps.loadUltrafixValidation ? deps.loadUltrafixValidation() : DEFAULT_ULTRAFIX_VALIDATION_MODE,
     ]);
 
     // Command args override DB defaults; undefined means "not provided by user".
@@ -502,6 +530,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     const effectiveMaxCycles = commandMeta.maxCycles ?? dbMaxCycles;
     const effectivePauseSeconds = commandMeta.pauseSeconds ?? dbPauseSeconds;
     const effectiveReviewModel = commandMeta.reviewModel ?? dbReviewModel;
+    // A plan's setting reaches this point as the `validate=` key of its automatic command.
+    const effectiveValidation = commandMeta.validation ?? dbValidation;
 
     // A fresh loop must not be reinterpreted as an ordinary follow-up by the
     // worker that owns older PR work. When work is already in flight, queue a
@@ -545,7 +575,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // Snapshot live or deferred work before reservation invalidates it.
             const hadAutomaticWork = await deps.hasAutomaticWork(redisClient, owner, repo, prNumber);
             workEpoch = await deps.reserveAutomaticWork(redisClient, owner, repo, prNumber);
-            loopMeta = { ...commandMeta, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
+            loopMeta = { ...commandMeta, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
             // Close the gap between the first queue snapshot and reservation. Work
             // that appeared in that interval must settle before this loop reviews it.
             olderPrWorkExists = Boolean(hadAutomaticWork || existingJob || await checkExistingJob(prNumber, owner, repo));
@@ -572,6 +602,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 maxCycles: effectiveMaxCycles,
                 pauseSeconds: effectivePauseSeconds,
                 reviewModel: effectiveReviewModel,
+                validation: effectiveValidation,
                 workEpoch,
                 sourceCommentId: comment.id,
                 sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue',
@@ -581,7 +612,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
         });
 
         correlatedLogger.info(
-            { pullRequestNumber: prNumber, initialAction, olderPrWorkExists, workEpoch, effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel },
+            { pullRequestNumber: prNumber, initialAction, olderPrWorkExists, workEpoch, effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation },
             `/ultrafix initialized, first action: ${initialAction}`,
         );
 
@@ -654,7 +685,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 owner,
                 repo,
                 issue_number: prNumber,
-                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles})\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
+                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
             }),
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `post_ultrafix_comment_${owner}_${repo}_${prNumber}`

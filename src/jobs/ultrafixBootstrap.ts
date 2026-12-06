@@ -1,5 +1,5 @@
 import type { UltrafixDeps } from '@propr/core';
-import { loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel } from '@propr/core';
+import { loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadUltrafixValidation, loadPrReviewModel } from '@propr/core';
 import {
     clearUltrafixStateIfCurrent,
     hasUltrafixAutomaticWork,
@@ -20,6 +20,7 @@ export function createUltrafixDeps(): UltrafixDeps {
         loadUltrafixRatingGoal,
         loadUltrafixMaxCycles,
         loadUltrafixPauseSeconds,
+        loadUltrafixValidation,
         loadPrReviewModel,
         startLoop,
         clearStateIfCurrent: clearUltrafixStateIfCurrent,

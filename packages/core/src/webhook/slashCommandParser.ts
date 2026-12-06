@@ -5,7 +5,10 @@
  * Splits the comment into command name, arguments, and trailing multiline instructions.
  */
 
-import { BUILT_IN_COMMAND_NAMES, type BuiltInCommandName } from '@propr/shared';
+import {
+    BUILT_IN_COMMAND_NAMES, isUltrafixValidationMode, ultrafixValidationModeError,
+    type BuiltInCommandName, type UltrafixValidationMode,
+} from '@propr/shared';
 
 /** The built-in commands, from the one list in `@propr/shared` that plugin commands may never shadow. */
 export type SlashCommandName = BuiltInCommandName;
@@ -98,10 +101,14 @@ export interface UltrafixCommandMeta {
     pauseSeconds?: number;
     /** Model to use for review cycles (undefined = not provided, use DB default) */
     reviewModel?: string;
+    /** Validation before fix runs (`validate=`; undefined = not provided, use the plan or instance value) */
+    validation?: UltrafixValidationMode;
     /** Extra instructions from lines below the command */
     instructions: string;
     /** Warning message if unknown keys were encountered */
     warning?: string;
+    /** A value the command cannot run with (e.g. an unknown `validate=` mode): the loop is not started. */
+    error?: string;
 }
 
 /**
@@ -225,7 +232,7 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
     }
 }
 
-const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model']);
+const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model', 'validate']);
 
 /** Parse a string as a positive integer, or return undefined. Rejects scientific notation and decimals. */
 function parsePositiveInt(value: string, allowZero = false): number | undefined {
@@ -259,6 +266,16 @@ function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: st
         case 'model':
             meta.reviewModel = normalizeModelLabel(value);
             return undefined;
+        case 'validate': {
+            const mode = value.toLowerCase();
+            if (!isUltrafixValidationMode(mode)) {
+                // Rejected, not ignored: running the loop with another mode than asked could cost validation runs.
+                meta.error = ultrafixValidationModeError('validate', value);
+                return meta.error;
+            }
+            meta.validation = mode;
+            return undefined;
+        }
         default:
             return undefined;
     }
@@ -269,7 +286,7 @@ function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: st
  *
  * - `/ultrafix` → all defaults
  * - `/ultrafix 8` → goal=8
- * - `/ultrafix goal=8 max=10 pause=60 model=claude-sonnet-4-6`
+ * - `/ultrafix goal=8 max=10 pause=60 model=claude-sonnet-4-6 validate=static`
  */
 function parseUltrafixArgs(parsed: ParsedSlashCommand): UltrafixCommandMeta {
     const meta: UltrafixCommandMeta = {

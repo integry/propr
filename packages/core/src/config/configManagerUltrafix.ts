@@ -2,6 +2,9 @@ import logger from '../utils/logger.js';
 import { getConfig, saveConfig } from './configManager.js';
 import { validatePrReviewModelValue } from './prReviewModelValidator.js';
 import { MAX_RUN_COST_CAP_USD, parseCostCapUsd } from '../budget/runCostCap.js';
+import {
+    DEFAULT_ULTRAFIX_VALIDATION_MODE, isUltrafixValidationMode, ultrafixValidationModeError, type UltrafixValidationMode,
+} from '@propr/shared';
 
 // --- PR Review Model ---
 
@@ -222,6 +225,30 @@ export async function saveUltrafixStallLimit(limit: number): Promise<boolean> {
     }
     await saveConfig('ultrafix_stall_limit', limit);
     logger.info({ ultrafix_stall_limit: limit }, 'Successfully saved ultrafix stall limit');
+    return true;
+}
+
+// --- Validation mode ---
+
+/**
+ * Instance `ultrafix_validation`: when an Ultrafix loop validates findings
+ * before a fix (`off`, `static`, `on_stall`). A `/ultrafix validate=` key and a
+ * plan setting take precedence. A malformed stored value is logged and the
+ * default (`on_stall`) is used.
+ */
+export async function loadUltrafixValidation(): Promise<UltrafixValidationMode> {
+    const mode = await getConfig<unknown>('ultrafix_validation', DEFAULT_ULTRAFIX_VALIDATION_MODE);
+    if (!isUltrafixValidationMode(mode)) {
+        logger.warn({ stored_value: mode }, 'Invalid ultrafix_validation in DB, using default');
+        return DEFAULT_ULTRAFIX_VALIDATION_MODE;
+    }
+    return mode;
+}
+
+export async function saveUltrafixValidation(mode: unknown): Promise<boolean> {
+    if (!isUltrafixValidationMode(mode)) throw new Error(ultrafixValidationModeError('ultrafix_validation', mode));
+    await saveConfig('ultrafix_validation', mode);
+    logger.info({ ultrafix_validation: mode }, 'Successfully saved ultrafix validation mode');
     return true;
 }
 
