@@ -13,6 +13,7 @@ const requests: string[] = [];
 const mutations: Array<Record<string, unknown> | undefined> = [];
 let epicPR: { number: number; node_id: string; draft: boolean; labels: Array<{ name: string }> } | null;
 let graphqlError: Error | null = null;
+let onLabelRequest: (() => void) | null = null;
 
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
@@ -28,6 +29,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: {
     request: async (route: string) => {
       requests.push(route.split(' ')[0]);
       if (route.startsWith('GET')) return { data: epicPR ? [epicPR] : [] };
+      onLabelRequest?.();
       if (epicPR) epicPR.labels.push({ name: 'AI' });
       return { data: {} };
     },
@@ -54,7 +56,7 @@ async function planWith(epicOnComplete?: string) {
 }
 
 beforeEach(() => {
-  requests.length = 0; mutations.length = 0; graphqlError = null;
+  requests.length = 0; mutations.length = 0; graphqlError = null; onLabelRequest = null;
   epicPR = { number: 7, node_id: 'PR_node7', draft: true, labels: [] };
 });
 
@@ -109,4 +111,15 @@ test('no open epic PR leaves nothing to mark ready', async () => {
   epicPR = null;
   assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
   assert.deepEqual(mutations, []);
+});
+
+test('a finalizer that loses authority while labeling does not mark the epic PR ready', async () => {
+  await planWith('review');
+  let owner = true;
+  // A replacement execution takes over while the label request is pending.
+  onLabelRequest = () => { owner = false; };
+  assert.equal(await finalizeEpicPlanIfComplete('draft', async () => owner), false);
+  assert.deepEqual(requests, ['GET', 'POST']);
+  assert.deepEqual(mutations, []);
+  assert.equal(epicPR?.draft, true);
 });

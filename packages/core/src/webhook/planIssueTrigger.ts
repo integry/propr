@@ -187,6 +187,13 @@ async function addProcessingLabelToEpicPR(
             prNumber: epicPR.number,
             label: primaryLabel
         }, 'Added processing label to Epic PR - all child issues are done');
+        // The label request was awaited: a replacement execution may have taken over meanwhile.
+        // Recheck authority before the completion policy mutates the epic PR.
+        if (epicOnCompleteMarksReady(completion.epicOnComplete) && !await canFinalize()) {
+            log.info({ repository, prNumber: epicPR.number },
+                'Epic finalization lost authority after labeling; not applying epicOnComplete');
+            return false;
+        }
         await applyEpicOnComplete({ octokit, epicPR, repository, log }, completion);
         return true;
 
