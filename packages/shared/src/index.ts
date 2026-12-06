@@ -290,7 +290,7 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
 
 export {
   REVIEW_REPOSITORY_ACCESS_MODES,

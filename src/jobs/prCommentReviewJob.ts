@@ -36,6 +36,7 @@ import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
+import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
 import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
@@ -356,6 +357,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const followupRequests = collectLoggedFollowupRequests(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     // Read from ProPR's own fix summaries, so Ultrafix reviews (without comment history) honour declines too.
     const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
+    // Likewise read from ProPR's own comments: the findings fix runs addressed since the previous review.
+    const addressedFindings = collectLoggedAddressedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
@@ -401,6 +404,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
             declinedFindings,
+            addressedFindings,
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
