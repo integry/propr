@@ -38,11 +38,18 @@ const instances = new Map<string, { runtime: ProviderAgentRuntime; runner: Agent
 
 const RUNTIME_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
+/** Closes of retired instances still in flight; shutdown waits for them as for cached instances. */
+const retiring = new Set<Promise<void>>();
+
 function retireInstance(id: string): void {
     const entry = instances.get(id);
     if (!entry) return;
     instances.delete(id);
-    void Promise.resolve(entry.runtime.close?.()).catch(() => undefined);
+    const closing: Promise<void> = Promise.resolve()
+        .then(() => entry.runtime.close?.())
+        .then(() => undefined, () => undefined)
+        .finally(() => retiring.delete(closing));
+    retiring.add(closing);
 }
 
 const sameRunner = (a: AgentRunnerDefinition | undefined, b: AgentRunnerDefinition | undefined) => JSON.stringify(a) === JSON.stringify(b);
@@ -62,11 +69,11 @@ export function registerAgentRuntime(kind: string, factory: AgentRuntimeFactory)
     noteAgentRuntimeRegistered(kind);
 }
 
-/** Close every runner's runtime instance (worker shutdown). */
+/** Close every runner's runtime instance (worker shutdown), including retired instances still closing. */
 export async function closeAgentRuntimes(): Promise<void> {
     const runtimes = [...instances.values()].map(entry => entry.runtime);
     instances.clear();
-    await Promise.all(runtimes.map(runtime => runtime.close?.()));
+    await Promise.all([...runtimes.map(runtime => runtime.close?.()), ...retiring]);
 }
 
 /** The registered runtime kinds. */

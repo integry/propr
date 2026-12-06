@@ -423,7 +423,7 @@ export {
 } from './agents/runtime/remoteLogin.js';
 export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export {
-    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
     type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';

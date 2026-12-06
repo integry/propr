@@ -74,7 +74,7 @@ export function agentRunnerEnvironment(runner: Pick<AgentRunnerDefinition, 'sett
  * Built-in and registered runners have no stored definition: their kind is
  * their id and they read `environment` unchanged.
  */
-export interface SelectedAgentRunner { id: string; kind: string; environment: NodeJS.ProcessEnv; definitionKey: string }
+export interface SelectedAgentRunner { id: string; kind: string; environment: NodeJS.ProcessEnv; definitionKey: string; enabled: boolean }
 
 export function selectedAgentRunner(id: string, environment: NodeJS.ProcessEnv = process.env): SelectedAgentRunner {
     const runner = operatorRunners.get(id);
@@ -83,7 +83,13 @@ export function selectedAgentRunner(id: string, environment: NodeJS.ProcessEnv =
         kind: runner?.kind ?? id,
         environment: runner ? agentRunnerEnvironment(runner, environment) : environment,
         definitionKey: runner ? JSON.stringify(runner) : id,
+        enabled: runner?.enabled ?? true,
     };
+}
+
+/** Why a runner refuses new launches (it is disabled), or undefined. The same refusal the registry gives at launch. */
+export function disabledAgentRunnerRefusal(runner: Pick<SelectedAgentRunner, 'id' | 'enabled'>): string | undefined {
+    return runner.enabled ? undefined : `Agent runner "${runner.id}" is disabled`;
 }
 
 /**

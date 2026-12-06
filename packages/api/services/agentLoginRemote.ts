@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import {
+  disabledAgentRunnerRefusal,
   effectiveAgentRunner,
   redactSecrets,
   RemoteLoginCapacityError,
@@ -57,7 +58,8 @@ const closeRemoteLoginRuntime = (runtime: RemoteLoginRuntime): Promise<void> =>
  * The login runs on the runner the agent selects, configured from that
  * runner's settings over `environment`: one runtime per runner id, rebuilt
  * (for later logins) when the runner's definition changes, so two runners of one kind (e.g. two
- * Sprites accounts) never share a login runtime.
+ * Sprites accounts) never share a login runtime. A disabled runner refuses
+ * the login, also when it was disabled after the backend was resolved.
  */
 export function createDefaultRemoteLoginResolver(
   environment: NodeJS.ProcessEnv = process.env,
@@ -81,12 +83,17 @@ export function createDefaultRemoteLoginResolver(
       const runner = await effectiveAgentRunner(agent, environment);
       const runtime = runner.kind;
       if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) return undefined;
+      const refusal = disabledAgentRunnerRefusal(runner);
+      if (refusal) throw new Error(refusal);
       // Resolved when the login starts, so a definition changed since `resolve` is not used stale.
       return {
         runtime,
         start: async request => {
           const current = await effectiveAgentRunner(agent, environment);
           if (current.kind !== runtime) throw new Error(`Agent runner "${current.id}" no longer runs on ${runtime}`);
+          // Disabled since `resolve`: refused before any Sprite or Machine is provisioned.
+          const disabled = disabledAgentRunnerRefusal(current);
+          if (disabled) throw new Error(disabled);
           return runtimeFor(current, runtime).startLogin(request);
         },
       };

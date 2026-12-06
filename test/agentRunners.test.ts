@@ -105,6 +105,31 @@ test('a settings reload closes changed or removed runners and keeps unchanged on
     setAgentRunnerDefinitions([]);
 });
 
+test('shutdown waits for a retired runner whose close is still pending', async () => {
+    let finishClose!: () => void;
+    let closeStarted = false;
+    registerAgentRuntime('slow-close', runner => ({
+        kind: 'slow-close', runnerId: runner.id, capabilities: new DockerRuntime().capabilities,
+        start() { throw new Error('not launched in tests'); },
+        close: () => { closeStarted = true; return new Promise<void>(resolve => { finishClose = resolve; }); },
+    }) as never);
+    setAgentRunnerDefinitions([runner('slow', 'slow-close')]);
+    getAgentRuntime({ runtime: 'slow' }, {});
+    // Removing the runner retires its instance; its close is still in flight.
+    setAgentRunnerDefinitions([]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(closeStarted);
+    let shutDown = false;
+    const shutdown = closeAgentRuntimes().then(() => { shutDown = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(shutDown, false, 'shutdown must not resolve before the retired runner has closed');
+    finishClose();
+    await shutdown;
+    assert.equal(shutDown, true);
+    // Settled retirements are not awaited again.
+    await closeAgentRuntimes();
+});
+
 test('runner definitions are validated: built-in ids reserved, duplicates and bad limits refused', () => {
     const { runners, errors } = parseAgentRunnerDefinitions([
         { id: 'Team-A', kind: 'Sprites', settings: { PROPR_SPRITES_TOKEN: 't' }, limit: 3 },
@@ -153,5 +178,14 @@ test('remote readiness checks the selected runner with its own settings, per run
     assert.match((await check('sprites'))?.error ?? '', /PROPR_SPRITES_TOKEN/);
     // Docker runners have no remote readiness.
     assert.equal(await check('docker'), undefined);
+    // A disabled runner reports the launch refusal instead of being checked (and reported ready).
+    setAgentRunnerDefinitions([
+        runner('sprites-a', 'sprites', { PROPR_SPRITES_TOKEN: 'token-a' }, { enabled: false }),
+        runner('docker-off', 'docker', {}, { enabled: false }),
+    ]);
+    tokens.length = 0;
+    await assert.rejects(check('sprites-a'), /Agent runner "sprites-a" is disabled/);
+    await assert.rejects(check('docker-off'), /Agent runner "docker-off" is disabled/);
+    assert.deepEqual(tokens, []);
     setAgentRunnerDefinitions([]);
 });

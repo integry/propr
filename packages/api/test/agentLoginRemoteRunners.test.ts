@@ -75,3 +75,15 @@ test('a changed runner definition builds a new login runtime with the new settin
   await resolver.close();
   assert.ok(built.every(entry => entry.closed));
 });
+
+test('a disabled runner refuses the login, also when disabled after the backend was resolved', async () => {
+  setAgentRunnerDefinitions([{ id: 'sprites-a', kind: 'sprites', enabled: false, settings: { PROPR_SPRITES_TOKEN: 'token-a' } }]);
+  const { built, resolver } = fakeResolver(apiEnvironment);
+  await assert.rejects(resolver.resolve(agent('sprites-a')), /Agent runner "sprites-a" is disabled/);
+  setAgentRunnerDefinitions([{ id: 'sprites-a', kind: 'sprites', enabled: true, settings: { PROPR_SPRITES_TOKEN: 'token-a' } }]);
+  const backend = await resolver.resolve(agent('sprites-a'));
+  setAgentRunnerDefinitions([{ id: 'sprites-a', kind: 'sprites', enabled: false, settings: { PROPR_SPRITES_TOKEN: 'token-a' } }]);
+  await assert.rejects(backend!.start(request), /Agent runner "sprites-a" is disabled/);
+  assert.equal(built.length, 0, 'no login runtime is built for a disabled runner');
+  await resolver.close();
+});
