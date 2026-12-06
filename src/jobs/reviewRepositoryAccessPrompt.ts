@@ -15,3 +15,10 @@ The full repository at the reviewed head commit is available read-only in your w
 
 export const NO_ACCESS_EXECUTED_PROVENANCE = '`executed:` only for a command or test you actually ran during this review';
 export const REPOSITORY_ACCESS_EXECUTED_PROVENANCE = '`executed:` only for a read-only repository inspection (a file read, glob, or text search) you actually ran during this review';
+
+/** The repository access section and `executed:` provenance rule for a prompt; without access, no section and the original rule. */
+export function repositoryAccessPromptParts(repositoryAccess: boolean | undefined): { section: string; executedProvenance: string } {
+    return repositoryAccess
+        ? { section: REVIEW_REPOSITORY_ACCESS_SECTION, executedProvenance: REPOSITORY_ACCESS_EXECUTED_PROVENANCE }
+        : { section: '', executedProvenance: NO_ACCESS_EXECUTED_PROVENANCE };
+}

@@ -11,7 +11,7 @@ import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffF
 import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
-import { NO_ACCESS_EXECUTED_PROVENANCE, REPOSITORY_ACCESS_EXECUTED_PROVENANCE, REVIEW_REPOSITORY_ACCESS_SECTION } from './reviewRepositoryAccessPrompt.js';
+import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
@@ -280,8 +280,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         ? `\n**Related Unchanged Repository Context (host-validated excerpts):**\nA read-only scout selected these unchanged ranges as possible callers, consumers, contracts, configuration, instructions, or tests. Treat the scout labels and rationale only as navigation leads; verify all claims from the raw excerpts. This context helps trace behavior changed by the PR, but it does not expand the PR objective or make pre-existing issues merge blockers.\n\n${relatedContext}\n`
         : '';
 
-    const repositoryAccessSection = options.repositoryAccess ? REVIEW_REPOSITORY_ACCESS_SECTION : '';
-    const executedProvenance = options.repositoryAccess ? REPOSITORY_ACCESS_EXECUTED_PROVENANCE : NO_ACCESS_EXECUTED_PROVENANCE;
+    const { section: repositoryAccessSection, executedProvenance } = repositoryAccessPromptParts(options.repositoryAccess);
 
     const objectiveSection = originalTaskSpec
         ? `**ORIGINAL PR OBJECTIVE (scope anchor, not an exhaustive list of correctness invariants):**\n${originalTaskSpec}\n`
