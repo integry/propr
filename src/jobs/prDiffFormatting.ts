@@ -145,10 +145,16 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number, priority
     return prepared;
 }
 
-/** Build the diff text for the files a reviewer's budget selected. */
-export function assemblePRDiff(prepared: PreparedPRDiff, includedFilenames: ReadonlySet<string>): AssembledPRDiff {
+/**
+ * Build the diff text for the files a reviewer's budget selected. Files in
+ * `shownElsewhere` (shown in full by the changes-since-the-previous-review
+ * section) are left out of the text without counting as omitted, and named.
+ */
+export function assemblePRDiff(prepared: PreparedPRDiff, includedFilenames: ReadonlySet<string>, shownElsewhere?: ReadonlySet<string>): AssembledPRDiff {
+    const isShownElsewhere = (file: PreparedPRDiffFile) => !includedFilenames.has(file.filename) && !!shownElsewhere?.has(file.filename);
     const included = prepared.files.filter(file => includedFilenames.has(file.filename));
-    const budgetOmittedFiles = prepared.files.filter(file => !includedFilenames.has(file.filename)).map(file => file.filename);
+    const budgetOmittedFiles = prepared.files.filter(file => !includedFilenames.has(file.filename) && !isShownElsewhere(file)).map(file => file.filename);
+    const shownAbove = prepared.files.filter(isShownElsewhere).map(file => file.filename);
     const omittedFiles = [...prepared.missingPatchFiles, ...prepared.ioGuardOmittedFiles, ...budgetOmittedFiles];
     const note = buildOmittedFilesNote({
         missingPatchFiles: prepared.missingPatchFiles,
@@ -156,7 +162,7 @@ export function assemblePRDiff(prepared: PreparedPRDiff, includedFilenames: Read
         budgetOmittedFiles,
     });
     return {
-        diff: prepared.summary ? `${prepared.summary}\n\n${included.map(file => file.section).join('\n')}${note}` : '',
+        diff: prepared.summary ? `${prepared.summary}\n\n${included.map(file => file.section).join('\n')}${shownAboveNote(shownAbove)}${note}` : '',
         includedFiles: included.map(file => file.filename),
         budgetOmittedFiles,
         missingPatchFiles: [...prepared.missingPatchFiles],
@@ -166,6 +172,12 @@ export function assemblePRDiff(prepared: PreparedPRDiff, includedFilenames: Read
 }
 
 const MAX_LISTED_OMITTED_FILES = 50;
+
+function shownAboveNote(filenames: string[]): string {
+    if (filenames.length === 0) return '';
+    return ['', '', `*${filenames.length} ${filenames.length === 1 ? 'file is' : 'files are'} not repeated here: the changes since the previous review above show their whole change.*`,
+        ...listOmittedFiles('Shown in full in the changes since the previous review', filenames)].join('\n');
+}
 
 function listOmittedFiles(heading: string, filenames: string[]): string[] {
     if (filenames.length === 0) return [];

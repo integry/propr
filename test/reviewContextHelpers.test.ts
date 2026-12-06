@@ -1,6 +1,8 @@
 import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
+let previousReview: { headSha: string; mergedIssues: number[] | null } | null = null;
+
 await mock.module('@propr/core', {
     namedExports: {
         calculateCostWithCachePricing: mock.fn(),
@@ -10,6 +12,8 @@ await mock.module('@propr/core', {
         getOpenRouterId: mock.fn(),
         getNonBlockingChecksForRepository: mock.fn(async () => []),
         isNonBlockingCheck: mock.fn(() => false),
+        db: {},
+        findPreviousReview: mock.fn(async () => previousReview),
     },
 });
 await mock.module('../src/jobs/prCommentJobHelpers.js', {
@@ -101,4 +105,52 @@ test('review context pins file content to the reviewed SHA and rejects head move
     assert.equal(calls.at(-1)!.arguments[0].prHeadRef, head);
     head = 'b'.repeat(40);
     await assert.rejects(fetchReviewContext(octokit as never, data, params as never), /head changed/);
+});
+
+test('review context carries the changes since the previous review of any pull request', async () => {
+    const head = 'c'.repeat(40);
+    const previous = 'd'.repeat(40);
+    const base = 'b'.repeat(40);
+    const compareCalls: Array<Record<string, unknown>> = [];
+    let compare: { status: string; files?: unknown[] } | Error = {
+        status: 'ahead',
+        files: [
+            { filename: 'src/config.ts', status: 'modified', additions: 1, deletions: 0, patch: '+safe change' },
+            { filename: 'src/merged-from-base.ts', status: 'modified', additions: 1, deletions: 0, patch: '+upstream' },
+        ],
+    };
+    const octokit = {
+        paginate: async () => [],
+        request: async (route: string, params: Record<string, unknown>) => {
+            if (route.includes('/compare/')) {
+                // Merge base lookups of each head against the base branch: no base merged in between.
+                if (String(params.basehead).startsWith(`${base}...`)) return { data: { status: 'ahead', merge_base_commit: { sha: 'e'.repeat(40) } } };
+                compareCalls.push(params);
+                if (compare instanceof Error) throw compare;
+                return { data: compare };
+            }
+            return { data: { head: { sha: head } } };
+        },
+    };
+    // A non-epic branch: the previous review head is looked up all the same.
+    const data = { data: { head: { ref: 'feature/fix', sha: head }, base: { sha: base }, body: '', labels: [], user: { login: 'fixture' }, title: 'Fixture' } };
+    const params = { repoOwner: 'acme', repoName: 'repo', pullRequestNumber: 42, correlationId: 'fixture', correlatedLogger: { info() {}, warn() {}, debug() {} } };
+
+    previousReview = null;
+    assert.equal((await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview, null, 'a first review has no section');
+
+    previousReview = { headSha: head, mergedIssues: null };
+    assert.equal((await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview, null, 'an unchanged head has no section');
+    assert.equal(compareCalls.length, 0);
+
+    previousReview = { headSha: previous, mergedIssues: null };
+    const changes = (await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview;
+    assert.equal(compareCalls.at(-1)!.basehead, `${previous}...${head}`);
+    assert.equal(changes?.status, 'changes');
+    if (changes?.status === 'changes') assert.deepEqual(changes.preparedDiff.files.map(file => file.filename), ['src/config.ts']);
+
+    compare = Object.assign(new Error('Not Found'), { status: 404 });
+    const unreachable = await fetchReviewContext(octokit as never, data, params as never);
+    assert.equal(unreachable.changesSinceReview?.status, 'unavailable', 'a force push never fails the review');
+    previousReview = null;
 });

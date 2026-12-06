@@ -5,6 +5,7 @@ import { rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel } 
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
 import { buildReviewPromptWithinBudget } from './reviewPromptBuilder.js';
+import { changesSinceReviewPromptInputs, type ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
 import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
 import type { EpicReviewScopeText } from './epicReviewPrompt.js';
@@ -74,6 +75,8 @@ export interface RunReviewsContext {
     commandInstructions?: string;
     /** Untrimmed diff; each reviewer selects the files that fit its own budget. */
     preparedDiff: PreparedPRDiff;
+    /** Changes since the previous review at another head; absent or null without one. */
+    changesSinceReview?: ChangesSinceLastReview | null;
     /** Tokenizer statistics shared by every reviewer of this job. */
     tokenStats: ReviewTokenStatsCache;
     changedFilePaths: string[];
@@ -122,6 +125,7 @@ export async function runSingleReview(
             model: executionModel,
             runtimeEnv: agent.config.envVars,
         }, ctx.reviewBudgetSettings);
+        const sinceReview = changesSinceReviewPromptInputs(ctx.changesSinceReview);
         const promptResult = buildReviewPromptWithinBudget({
             pullRequestNumber, combinedCommentBody: ctx.combinedCommentBody, commentHistory: ctx.commentHistory,
             originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria,
@@ -135,8 +139,10 @@ export async function runSingleReview(
             epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
             declinedFindings: ctx.declinedFindings,
+            ...sinceReview.options,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
+            ...sinceReview.budget,
             estimator: new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats),
         });
         reviewPrompt = promptResult.prompt;
