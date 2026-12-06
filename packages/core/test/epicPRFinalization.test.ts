@@ -31,6 +31,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: {
 const { epicFinalizationResult, epicPlanOnComplete, recordEpicPRFinalization, epicFinalizationNotification } =
   await import('../src/services/taskPlanning/epicPRFinalization.js');
 const { resolveEpicPullRequestPlan } = await import('../src/services/epicReviewContext.js');
+const { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey } = await import('../src/services/taskPlanning/epicMergeHandoff.js');
 const { NotificationService } = await import('../src/services/notificationService.js');
 
 await database.migrate.latest({ directory: fileURLToPath(new URL('../src/db/migrations/', import.meta.url)) });
@@ -158,4 +159,50 @@ test('a repository that opted out of notifications still gets the event; every o
     assert.ok(content?.body.includes(outcome), outcome);
     assert.match(content.body, /no score was recorded/);
   }
+});
+
+/** An in-memory stand-in for the pending store; `eval` runs its delete-if-unchanged script. */
+function fakeRedis() {
+  const values = new Map<string, string>();
+  return {
+    values,
+    get: async (key: string) => values.get(key) ?? null,
+    set: async (key: string, value: string) => { values.set(key, value); return 'OK'; },
+    eval: async (_script: string, _keys: number, key: string, expected: string) => {
+      if (values.get(key) !== expected) return 0;
+      values.delete(key);
+      return 1;
+    },
+  };
+}
+
+test('a merge handed to auto-merge records merged only once GitHub reports the merge', async () => {
+  await seedPlan('merge');
+  const redis = fakeRedis();
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 5 }, { redis });
+  assert.deepEqual(await finalizedEvents(), [], 'nothing is recorded while the merge is pending');
+
+  assert.equal(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), 'merged');
+  const [event] = await finalizedEvents();
+  assert.deepEqual(JSON.parse(event.payload), { prNumber: 900, result: 'merged', outcome: 'goal_reached', score: 9 });
+  assert.deepEqual(await inbox(), []);
+  assert.equal(redis.values.has(epicMergeHandoffKey('acme/repo', 900)), false, 'the hold is released');
+  assert.equal(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), null, 'a redelivered merge settles nothing');
+  assert.equal((await finalizedEvents()).length, 1);
+});
+
+test('a pending handoff closed without merging, or refused, records needs attention', async () => {
+  await seedPlan('merge');
+  const redis = fakeRedis();
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 6 }, { redis });
+  assert.equal(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
+    { redis, database }), 'needs_attention');
+  const [event] = await finalizedEvents();
+  assert.equal(JSON.parse(event.payload).result, 'needs_attention');
+  const [card] = await inbox();
+  assert.equal(card.title, 'Epic PR #900 needs attention');
+  assert.match(card.body, /closed without merging/);
+  assert.equal(await settleEpicMergeHandoff(target, { merged: false, detail: 'x' }, { redis, database }), null, 'no handoff, nothing settled');
 });

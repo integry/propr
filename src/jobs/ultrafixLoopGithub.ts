@@ -158,18 +158,32 @@ export async function updatePrComment(options: {
 export type UltrafixPullRequest = { owner: string; repo: string; pullRequestNumber: number; correlationId?: string; currentJobId?: string };
 
 /**
+ * What arming auto-merge after an Ultrafix goal did. `refused`: the auto-merge gate decided not to
+ * arm (its decision comment is on the PR); `armed`: GitHub's auto-merge waits to merge the PR;
+ * `evaluated`: ProPR's own guarded merge path evaluated the PR, which may or may not have merged
+ * it; `not_armed`: GitHub refused to arm for another reason, and the `auto-merge` label leaves the
+ * merge to the next check event. Only `refused` is definitive; none of them confirms a merge.
+ */
+export type AutoMergeHandoff =
+    | { kind: 'refused'; reason: string }
+    | { kind: 'armed' }
+    | { kind: 'evaluated' }
+    | { kind: 'not_armed'; error?: string };
+
+/**
  * Arms GitHub's auto-merge for a PR whose Ultrafix loop reached its goal, through the
  * auto-merge gate; where GitHub cannot wait for the PR (the repository's setting is off, the
  * PR is already mergeable, or `require_up_to_date` is on), ProPR's own guarded merge path
  * evaluates and merges it instead. Never requires native auto-merge or branch protection.
  */
-export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNumber: number | undefined, correlatedLogger: Logger): Promise<void> {
+export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNumber: number | undefined, correlatedLogger: Logger): Promise<AutoMergeHandoff> {
     const { owner, repo, pullRequestNumber } = pr;
     const gate = await gateAutoMergeArming({
         owner, repo, prNumber: pullRequestNumber, opportunity: 'ultrafix_goal',
         ...(issueNumber !== undefined ? { issueNumber } : {}), log: correlatedLogger,
     });
-    if (!gate.arm || !gate.pullRequest) return;
+    if (!gate.arm) return { kind: 'refused', reason: gate.reason };
+    if (!gate.pullRequest) return { kind: 'not_armed', error: 'pull request snapshot unavailable' };
     if (gate.directMergeOnly) {
         // `require_up_to_date`: GitHub's auto-merge would merge a behind head, so it
         // is not armed; ProPR's guarded merge path updates or merges the PR instead.
@@ -180,9 +194,9 @@ export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNu
             owner, repoName: repo, prNumber: pullRequestNumber, mergeMethod: gate.mergeMethod,
             expectedHead: { headSha: gate.pullRequest.headSha, baseRef: gate.pullRequest.baseRef },
         });
-        if (result.success) return;
+        if (result.success) return { kind: 'armed' };
         correlatedLogger.warn({ pullRequestNumber, error: result.error }, 'Failed to enable auto-merge after ultrafix success');
-        if (!result.unavailable) return;
+        if (!result.unavailable) return { kind: 'not_armed', ...(result.error ? { error: result.error } : {}) };
         if (isAutoMergeDisabledForRepository(result.error)) {
             const suggestionError = await suggestEnablingAutoMerge(owner, repo, pullRequestNumber);
             if (suggestionError) correlatedLogger.warn({ pullRequestNumber, error: suggestionError.message }, 'Failed to suggest enabling GitHub auto-merge');
@@ -197,6 +211,7 @@ export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNu
         correlationId: pr.correlationId ?? `ultrafix-automerge-${owner}-${repo}-${pullRequestNumber}`,
         ignoreWorkIds: pr.currentJobId ? [pr.currentJobId] : [],
     });
+    return { kind: 'evaluated' };
 }
 
 export async function maybeEnableAutoMerge(

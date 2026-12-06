@@ -16,6 +16,7 @@ import {
 import { getUltrafixStateRedis } from './checkRunHelpers.js';
 import { db } from '../db/connection.js';
 import { recordPlanEpicPullRequest } from '../services/taskPlanning/planSpendSources.js';
+import { settleEpicMergeHandoff } from '../services/taskPlanning/epicMergeHandoff.js';
 import type { PlanIssue } from '../config/planIssueManager.js';
 import { buildEpicPRBody, fetchIssueDetails, loadEpicBodyIssueNumbers } from './epicPRBody.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
@@ -128,6 +129,26 @@ async function loadPlanDetails(
         lookup = await getPlanDetailsFromBranch(epicBranchName, repository, log);
     }
     return lookup;
+}
+
+/**
+ * Records the finalization a `merge` epic PR's auto-merge handoff was waiting for, once GitHub
+ * reports its result: `merged` when the epic PR merged, `needs_attention` when it was closed
+ * without merging. Nothing happens unless a handoff is pending for the PR. Never throws.
+ */
+export async function settleEpicMergeHandoffOnClose(
+    payload: PullRequestEvent,
+    correlatedLogger: ReturnType<typeof logger.withCorrelation>,
+): Promise<void> {
+    if (payload.action !== 'closed') return;
+    const headBranch = payload.pull_request.head?.ref;
+    if (!headBranch || !isEpicBranch(headBranch)) return;
+    const target = { repository: payload.repository.full_name, prNumber: payload.pull_request.number };
+    const settlement = payload.pull_request.merged
+        ? { merged: true as const }
+        : { merged: false as const, detail: 'The epic pull request was closed without merging.' };
+    const result = await settleEpicMergeHandoff(target, settlement, { redis: getUltrafixStateRedis(), log: correlatedLogger });
+    if (result) correlatedLogger.info({ ...target, result }, 'Epic merge handoff settled');
 }
 
 /**

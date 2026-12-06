@@ -136,9 +136,10 @@ export const EPIC_FINALIZATION_RESULTS = ['merged', 'ready_to_merge', 'needs_att
 export type EpicFinalizationResult = (typeof EPIC_FINALIZATION_RESULTS)[number];
 
 /**
- * Payload of `epic_queue` / `finalized`: the epic PR, the result (`merged`: the PR was handed to
- * ProPR's auto-merge; `ready_to_merge`: policy `review`, left for a person; `needs_attention`: the
- * loop did not reach its goal, or the merge could not be requested), the Ultrafix outcome and the
+ * Payload of `epic_queue` / `finalized`: the epic PR, the result (`merged`: GitHub reported the PR
+ * merged after it was handed to ProPR's auto-merge; `ready_to_merge`: policy `review`, left for a person; `needs_attention`: the
+ * loop did not reach its goal, the merge could not be requested,
+ * the auto-merge gate refused it, or the PR was closed without merging), the Ultrafix outcome and the
  * last score (null when the loop recorded none).
  */
 export interface EpicQueueFinalizedEventPayload {

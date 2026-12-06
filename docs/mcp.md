@@ -477,7 +477,9 @@ completes and start Ultrafix on it once, with the plan's Ultrafix goal and cycle
 limit or the instance defaults. When that loop reaches its goal, `merge` merges the
 pull request through auto-merge and `review` sends a "ready to merge" notification;
 any other loop end merges nothing and sends a "needs attention" notification. A value other than `none` without
-`useEpic: true` is refused with `INVALID_INPUT`. See
+`useEpic: true` is refused with `INVALID_INPUT`. An epic start whose effective policy (the requested one, else the
+plan's stored one) is `review` or `merge` requires review scope, and `merge` additionally requires merge scope,
+like `runUltrafix` and `autoMerge`. See
 [When the epic completes](./docs/features/planning.md#when-the-epic-completes).
 
 `epicExecution: "graph"` schedules the selected issues by the dependencies the

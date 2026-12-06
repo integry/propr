@@ -5,7 +5,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
-import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
+import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
 import {
   DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES, GOAL_BASE_BRANCH_MAX_LENGTH, GOAL_LAUNCH_STRATEGIES, MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
@@ -13,7 +13,7 @@ import {
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
-import { persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
+import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { createGoalRoutes } from '../routes/goalRoutes.js';
 import type { createTaskSubmissionRoutes } from '../routes/taskSubmissionRoutes.js';
 import type { ReadinessEvaluator } from '../routes/pullRequestReadinessRoutes.js';
@@ -615,6 +615,26 @@ export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, han
 /** Dispatch, authorization and access recording for one call live beside the catalog. */
 export { executeTool } from './toolExecution.js';
 
+/**
+ * The finalization policy an epic start runs with: the requested one, else the policy already stored
+ * on the plan, which the start retains (`persistDraftExecutionSettings` keeps omitted keys).
+ */
+async function effectiveEpicOnComplete(db: ToolDeps['db'], args: Args): Promise<EpicOnComplete> {
+  if (args.epicOnComplete !== undefined) return resolveEpicOnComplete(args.epicOnComplete);
+  const draft = await db('task_drafts').where({ draft_id: args.planId }).first('context_config');
+  return resolveEpicOnComplete(draft ? parseExistingExecutionConfig(draft.context_config).epicOnComplete : undefined);
+}
+
+/**
+ * Epic finalization starts Ultrafix on the epic pull request (`review`, `merge`) and hands it to
+ * auto-merge (`merge`), so it needs the same scopes as `runUltrafix` and `autoMerge`.
+ */
+function requireEpicFinalizationScopes(principal: McpPrincipal, epicOnComplete: EpicOnComplete, policy: Pick<McpPolicy, 'requireScope'>): void {
+  if (epicOnComplete === 'none') return;
+  policy.requireScope(principal, 'review');
+  if (epicOnComplete === 'merge') policy.requireScope(principal, 'merge');
+}
+
 /** Validate the selection before claiming issues or making GitHub changes. */
 async function validatePlanImplementation(principal: McpPrincipal, args: Args,
   { db, policy }: Pick<ToolDeps, 'db' | 'policy'>,
@@ -622,6 +642,7 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
   if (args.autoMerge) policy.requireScope(principal, 'merge');
   if (args.runUltrafix) policy.requireScope(principal, 'review');
   if (args.epicOnComplete && args.epicOnComplete !== 'none' && !args.useEpic) throw new McpError('INVALID_INPUT', EPIC_ON_COMPLETE_REQUIRES_EPIC);
+  if (args.useEpic) requireEpicFinalizationScopes(principal, await effectiveEpicOnComplete(db, args), policy);
   if (new Set(args.issues).size !== args.issues.length) throw new McpError('INVALID_INPUT', 'Select each issue only once.');
   // Reject comparisons before any claims or GitHub calls.
   planEpicDispatch({ issues: args.issues, planOrder: args.issues, useEpic: args.useEpic,

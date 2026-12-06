@@ -130,6 +130,8 @@ let dispatchFailure = false;
 let configFailure = false;
 let dispatchFailureNumber: number | undefined;
 let prepareFailureNumber: number | undefined;
+/** Scopes the calling principal lacks. */
+const deniedScopes = new Set<string>();
 const principal = { user: { id: 'user' }, grant: { id: 'grant' }, github: {
   request: async (route: string, input: Record<string, unknown>) => {
     githubCalls.push(route);
@@ -140,7 +142,9 @@ const principal = { user: { id: 'user' }, grant: { id: 'grant' }, github: {
 const deps = { db: database, policy: { repository: async () => {
   if (dispatches.length === 0 && prepareFailureNumber === 0) throw new Error('prepare failed');
   if (prepareFailureNumber !== undefined && dispatches.at(-1) === prepareFailureNumber) throw new Error('prepare failed');
-}, requireScope: () => {},
+}, requireScope: (_principal: unknown, scope: string) => {
+  if (deniedScopes.has(scope)) throw new McpError('INSUFFICIENT_SCOPE', `This operation requires ${scope}.`, 403);
+},
   oauth: { store: { seal: (value: unknown) => JSON.stringify(value), unseal: (value: string) => JSON.parse(value) } },
 } as unknown as McpPolicy, taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never } satisfies ToolDeps;
 const planner = {
@@ -191,6 +195,7 @@ beforeEach(async () => {
   initialEpicFailure = false; interruptHeadPersistence = false; afterIssueLoad = undefined; beforeAuth = undefined; afterIssueRead = undefined;
   dispatchFailure = false; configFailure = false; dispatchFailureNumber = undefined; prepareFailureNumber = undefined;
   readyMutations.length = 0;
+  deniedScopes.clear();
   epicPR = null; epicLookups = 0; epicLabelFailure = false; queuedLabelFailure = false; afterEpicLookup = undefined;
 });
 
@@ -302,6 +307,38 @@ test('epicOnComplete on a plan without an epic is refused before any claim or di
   assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
   // `none` is the default and is accepted anywhere.
   await run({ useEpic: false, epicOnComplete: 'none', models: [...models, ...models] });
+  assert.deepEqual(dispatches, [40, 10, 30]);
+});
+
+test('epicOnComplete review and merge need the review and merge scopes, checked before any claim or dispatch', async () => {
+  const refusedFor = (scope: string) => (error: unknown) => error instanceof McpError && error.code === 'INSUFFICIENT_SCOPE' && error.message.includes(scope);
+  const nothingStarted = async () => {
+    assert.deepEqual(dispatches, []);
+    assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+    assert.equal(JSON.parse((await database('task_drafts').where({ draft_id: planId }).first()).context_config).epicOnComplete, undefined);
+  };
+  deniedScopes.add('review');
+  await assert.rejects(run({ epicExecution: 'parallel', epicOnComplete: 'review' }), refusedFor('review'));
+  await assert.rejects(run({ epicExecution: 'parallel', epicOnComplete: 'merge' }), refusedFor('review'));
+  await nothingStarted();
+  deniedScopes.clear();
+  deniedScopes.add('merge');
+  await assert.rejects(run({ epicExecution: 'parallel', epicOnComplete: 'merge' }), refusedFor('merge'));
+  await nothingStarted();
+  // `review` needs no merge scope, and `none` needs neither.
+  await run({ epicExecution: 'parallel', epicOnComplete: 'review' });
+  assert.deepEqual(dispatches, [40, 10, 30]);
+});
+
+test('an epic start that inherits a stored review or merge policy needs the same scopes', async () => {
+  await database('task_drafts').where({ draft_id: planId })
+    .update({ context_config: JSON.stringify({ epicLabel: 'base-epic', useEpic: true, epicOnComplete: 'merge' }) });
+  deniedScopes.add('merge');
+  await assert.rejects(run({ epicExecution: 'parallel' }), error => error instanceof McpError && error.code === 'INSUFFICIENT_SCOPE');
+  assert.deepEqual(dispatches, []);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+  // Replacing the stored policy with one the caller may set is allowed.
+  await run({ epicExecution: 'parallel', epicOnComplete: 'none' });
   assert.deepEqual(dispatches, [40, 10, 30]);
 });
 

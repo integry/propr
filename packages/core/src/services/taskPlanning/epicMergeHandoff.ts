@@ -1,0 +1,106 @@
+/**
+ * A pending epic merge handoff: under policy `merge`, an epic PR whose Ultrafix loop reached its
+ * goal is handed to auto-merge, which may merge it later (GitHub's auto-merge waiting for checks,
+ * or ProPR's own guarded merge on the next check event). Its finalization result is not known
+ * until the PR actually merges or the handoff is refused, so the finalization is held here and
+ * recorded only then: `merged` once GitHub reports the PR merged, `needs_attention` for a
+ * definitive refusal or a PR closed without merging.
+ *
+ * Settling is safe to repeat: the journal event and the notification are deduplicated per loop
+ * end, and the pending record is removed only when it is still the one that was settled.
+ */
+import type { Knex } from 'knex';
+import type { UltrafixOutcome } from '@propr/shared';
+import { db } from '../../db/connection.js';
+import logger from '../../utils/logger.js';
+import type { EpicPullRequestPlan } from '../epicReviewContext.js';
+import { recordEpicPRFinalization } from './epicPRFinalization.js';
+
+type Log = Pick<typeof logger, 'info' | 'warn'>;
+
+/** The minimal Redis surface the pending store needs. */
+export interface EpicMergeHandoffRedis {
+    get(key: string): Promise<string | null>;
+    set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
+    eval(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
+}
+
+export interface PendingEpicMergeHandoff {
+    repository: string;
+    prNumber: number;
+    plan: EpicPullRequestPlan;
+    outcome: UltrafixOutcome;
+    score: number | null;
+    goal: number | null;
+    workEpoch: number;
+}
+
+/** A handoff waits at most this long for GitHub to report the merge. */
+const PENDING_TTL_SECONDS = 90 * 24 * 60 * 60;
+
+/** Deletes the key only while it still holds the settled value. */
+const DELETE_IF_UNCHANGED = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0";
+
+export function epicMergeHandoffKey(repository: string, prNumber: number): string {
+    return `epic-finalization:merge-handoff:${repository}:${prNumber}`;
+}
+
+async function defaultRedis(): Promise<EpicMergeHandoffRedis> {
+    const { getUltrafixStateRedis } = await import('../../webhook/checkRunHelpers.js');
+    return getUltrafixStateRedis() as unknown as EpicMergeHandoffRedis;
+}
+
+/**
+ * Holds the finalization of an epic PR handed to auto-merge. Written before the handoff, so a
+ * merge GitHub reports before the handoff returns still finds it. Throws when it cannot be stored.
+ */
+export async function recordPendingEpicMergeHandoff(
+    handoff: PendingEpicMergeHandoff, { redis }: { redis?: EpicMergeHandoffRedis } = {},
+): Promise<void> {
+    const client = redis ?? await defaultRedis();
+    await client.set(epicMergeHandoffKey(handoff.repository, handoff.prNumber), JSON.stringify(handoff), 'EX', PENDING_TTL_SECONDS);
+}
+
+function parsePending(raw: string): PendingEpicMergeHandoff | null {
+    try {
+        const value = JSON.parse(raw) as Partial<PendingEpicMergeHandoff>;
+        if (typeof value.repository !== 'string' || typeof value.prNumber !== 'number' || !value.plan
+            || typeof value.outcome !== 'string' || typeof value.workEpoch !== 'number') return null;
+        return value as PendingEpicMergeHandoff;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Records the actual result of a pending epic merge handoff: `merged` when GitHub reported the PR
+ * merged, otherwise `needs_attention` with `detail`. Returns the recorded result, or null when no
+ * handoff was pending for the PR. Never throws.
+ */
+export async function settleEpicMergeHandoff(
+    target: { repository: string; prNumber: number },
+    settlement: { merged: true } | { merged: false; detail: string },
+    { redis, database = db, log = logger }: { redis?: EpicMergeHandoffRedis; database?: Knex; log?: Log } = {},
+): Promise<'merged' | 'needs_attention' | null> {
+    const key = epicMergeHandoffKey(target.repository, target.prNumber);
+    try {
+        const client = redis ?? await defaultRedis();
+        const raw = await client.get(key);
+        if (!raw) return null;
+        const pending = parsePending(raw);
+        if (!pending) {
+            await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
+            return null;
+        }
+        const result = settlement.merged ? 'merged' as const : 'needs_attention' as const;
+        await recordEpicPRFinalization({
+            ...pending, result, ...(settlement.merged ? {} : { detail: settlement.detail }),
+        }, { database, log });
+        // Removed only after the result is recorded, so a failure before this point is settled again later.
+        await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
+        return result;
+    } catch (error) {
+        log.warn({ ...target, error: (error as Error).message }, 'Could not settle the epic merge handoff');
+        return null;
+    }
+}
