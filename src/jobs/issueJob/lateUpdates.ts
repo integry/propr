@@ -36,16 +36,19 @@ function lineOperations(a: readonly string[], b: readonly string[]): DiffOp[] {
 /**
  * The edit's actual hunks, without context lines. Lines the edit left
  * unchanged never appear, even between changed lines: they may come from an
- * earlier edit that was rejected. When `authorizedLines` is given, an added
- * line that already existed in the edited body without being authorized
- * (text an editor only moved) is withheld rather than attributed to them.
+ * earlier edit that was rejected. When `authorizedLines` is given, only
+ * authorized text is reproduced: an added line that already existed in the
+ * edited body without being authorized (text an editor only moved) is
+ * withheld rather than attributed to them, and a removed line outside the
+ * authorized scope (rejected text the editor deleted) is counted, not quoted.
  */
 export function renderIssueBodyDiff(before: string, after: string, authorizedLines?: ReadonlySet<string>): string {
     const a = before.split('\n'), b = after.split('\n');
     const previous = new Set(a);
+    const unauthorized = (line: string) => Boolean(authorizedLines && line.trim() && !authorizedLines.has(line));
     const ops = lineOperations(a, b);
     const hunks: string[] = [];
-    let withheld = 0;
+    let withheldMoved = 0, withheldRemoved = 0;
     let oldLine = 1, newLine = 1;
     for (let k = 0; k < ops.length;) {
         if (ops[k].kind === 'same') { oldLine++; newLine++; k++; continue; }
@@ -53,16 +56,23 @@ export function renderIssueBodyDiff(before: string, after: string, authorizedLin
         const start = { old: oldLine, new: newLine };
         for (; k < ops.length && ops[k].kind !== 'same'; k++) {
             const { kind, line } = ops[k];
-            if (kind === 'removed') { removed.push(line); oldLine++; continue; }
+            if (kind === 'removed') {
+                oldLine++;
+                if (unauthorized(line)) withheldRemoved++;
+                else removed.push(line);
+                continue;
+            }
             newLine++;
-            if (authorizedLines && line.trim() && previous.has(line) && !authorizedLines.has(line)) withheld++;
+            if (previous.has(line) && unauthorized(line)) withheldMoved++;
             else added.push(line);
         }
         if (!removed.length && !added.length) continue;
         hunks.push([`@@ -${start.old},${removed.length} +${start.new},${added.length} @@`,
             ...removed.map(line => `-${line}`), ...added.map(line => `+${line}`)].join('\n'));
     }
-    if (withheld) hunks.push(`(${withheld} moved line${withheld === 1 ? '' : 's'} from unauthorized text withheld)`);
+    const plural = (count: number) => `${count} ${count === 1 ? 'line' : 'lines'}`;
+    if (withheldMoved) hunks.push(`(${plural(withheldMoved)} moved from unauthorized text withheld)`);
+    if (withheldRemoved) hunks.push(`(${plural(withheldRemoved)} of unauthorized text removed; content withheld)`);
     return hunks.join('\n');
 }
 

@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -26,17 +26,18 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
 async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number; since: number; applied: ReadonlySet<string> },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
   const { pr, since, applied } = opened;
-  let unhandled: Awaited<ReturnType<typeof readIssueUpdates>>;
+  let unhandled: Awaited<ReturnType<typeof drainIssueUpdatesToPullRequest>>;
   try {
-    await recordIssueUpdatePullRequest(redisClient, issueRef, pr);
-    // Capture arrivals between the final agent checkpoint and PR publication.
-    unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
+    // The drain is retained before the PR pointer is published and released
+    // only once every pending update is owed a redirection, so a failure here
+    // is retried by the redirect sweep rather than abandoning the updates.
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, since, applied });
   } catch (error) {
-    correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request');
+    correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
     return;
   }
-  // Each redirection is retained before it is attempted; a failed one stays
-  // owed to the redirect sweep, and does not stop the rest of this drain.
+  // Each redirection is already retained; a failed one stays owed to the
+  // redirect sweep, and does not stop the rest of this drain.
   for (const update of unhandled) {
     try {
       await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });

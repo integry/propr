@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
 import type { Redis } from 'ioredis';
 import { loadFollowupIgnoreKeywords, loadPrimaryProcessingLabels } from '../config/configManager.js';
@@ -24,10 +24,22 @@ const key = (scope: IssueUpdateTarget) => `issue-updates:v1:${scope.repoOwner.to
 const RECORD = `redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]); redis.call('expire', KEYS[1], ARGV[3])
 local pr = redis.call('get', KEYS[2]); if pr then return pr end; return 0`;
 const CLEAR_PR = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end; return 0`;
+// Pull request numbers only grow within a repository, so a retried drain for
+// an older PR never replaces the pointer a later task already published.
+const RECORD_PR_IF_NEWER = `local current = tonumber(redis.call('get', KEYS[1]))
+if current and current > tonumber(ARGV[1]) then return 0 end; redis.call('set', KEYS[1], ARGV[1]); return 1`;
 
 /** Redirections owed to an opened PR, retried by the sweep until routing settles. */
 export const ISSUE_UPDATE_REDIRECTS_KEY = 'issue-updates:v1:redirects';
+/** Final drains whose PR pointer or pending updates have not yet been durably handed to the redirect sweep. */
+export const ISSUE_UPDATE_DRAINS_KEY = 'issue-updates:v1:drains';
 const SENT = 'sent';
+/**
+ * How long a router may hold a notice claim. It covers two GitHub requests and
+ * is far shorter than an obligation's retention, so a claim abandoned by a
+ * crashed router lapses and the sweep retries well before the obligation expires.
+ */
+export const ISSUE_UPDATE_NOTICE_LEASE_SECONDS = 10 * 60;
 
 // Only ignore line-ending differences and blank lines at either end. Indentation
 // and trailing spaces on content lines are Markdown (code blocks, hard breaks).
@@ -150,38 +162,92 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
     const field = obligationField(target, update);
     // Retain the obligation before routing; only a settled outcome releases it.
     await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation));
-    if (await redis.set(claim, '1', 'EX', WEEK, 'NX') !== 'OK') {
+    // The claim is a bounded lease owned by this attempt, distinct from the
+    // longer-lived sent marker; a lapsed lease makes the obligation retryable.
+    const token = randomUUID();
+    if (await redis.set(claim, token, 'EX', ISSUE_UPDATE_NOTICE_LEASE_SECONDS, 'NX') !== 'OK') {
         // Another router holds the claim; it is settled only once that router has posted.
         if (await redis.get(claim) === SENT) await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
         return { status: 'ignored', reason: 'duplicate_delivery' };
     }
+    // Release only our own lease: if it lapsed, a later router may own the claim or have marked it sent.
+    const release = () => redis.eval(CLEAR_PR, 1, claim, token);
     let routed: boolean;
     try {
         routed = await route(target, pr, update);
     } catch (error) {
-        await redis.del(claim);
+        await release();
         throw error;
     }
     if (routed) {
+        // The notice is posted, whoever holds the claim now: record that durably.
         await redis.set(claim, SENT, 'EX', WEEK);
         await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
         return { status: 'accepted', billing: { seatConsumed: false } };
     }
     // The PR is no longer open: there is nothing to redirect the update to.
-    await redis.del(claim);
+    await release();
     await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
     return null;
 }
 
+type DrainObligation = { target: IssueUpdateTarget; pr: number; since: number; applied: string[]; owedAt: number };
+const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
+
 /**
- * Retries redirections a worker or intake could not complete (for example a
- * GitHub error while posting the notice). Each obligation is released only
- * after its notice is posted or its PR is found closed.
- * @returns the number of obligations settled in this pass.
+ * Publishes an opened PR's pointer and hands every update the worker did not
+ * apply to the redirect sweep as its own obligation. The drain itself is
+ * retained first and released only after the pointer is published and every
+ * pending update is retained, so a failure at any step stays retryable.
+ * @returns the updates now owed a redirection to the PR.
+ */
+export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
+    drain: { pr: number; since: number; applied: Iterable<string>; owedAt?: number }): Promise<IssueUpdate[]> {
+    const field = drainField(target, drain.pr);
+    const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
+    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, JSON.stringify(obligation));
+    await redis.eval(RECORD_PR_IF_NEWER, 1, `${key(target)}:pr`, String(drain.pr));
+    const applied = new Set(obligation.applied);
+    // Capture arrivals between the final agent checkpoint and PR publication.
+    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
+    for (const update of unhandled) {
+        await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, obligationField(target, update),
+            JSON.stringify({ target, pr: drain.pr, update, owedAt: obligation.owedAt } satisfies RedirectObligation));
+    }
+    await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+    return unhandled;
+}
+
+/**
+ * Retries final drains and redirections a worker or intake could not complete
+ * (for example a Redis or GitHub error, or a crash mid-way). Each drain is
+ * released once its updates are retained, and each redirection only after its
+ * notice is posted or its PR is found closed.
+ * @returns the number of redirections settled in this pass.
  */
 export async function settleIssueUpdateRedirects(redis: UpdateStore,
     options: { route?: IntakeDeps['routeToPullRequest']; now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
     const { route, now = Date.now, onError } = options;
+    // An update this old is beyond the update store's own retention.
+    const expired = (owedAt: number) => now() - owedAt > WEEK * 1000;
+    for (const [field, raw] of Object.entries(await redis.hgetall(ISSUE_UPDATE_DRAINS_KEY) ?? {})) {
+        let drain: DrainObligation;
+        try {
+            drain = JSON.parse(raw) as DrainObligation;
+        } catch {
+            await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+            continue;
+        }
+        if (expired(drain.owedAt)) {
+            await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+            continue;
+        }
+        try {
+            await drainIssueUpdatesToPullRequest(redis, drain.target, drain);
+        } catch (error) {
+            onError?.(field, error as Error);
+        }
+    }
     const owed = await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY);
     let settled = 0;
     for (const [field, raw] of Object.entries(owed ?? {})) {
@@ -192,8 +258,7 @@ export async function settleIssueUpdateRedirects(redis: UpdateStore,
             await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
             continue;
         }
-        // An update this old is beyond the update store's own retention.
-        if (now() - obligation.owedAt > WEEK * 1000) {
+        if (expired(obligation.owedAt)) {
             await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
             continue;
         }
