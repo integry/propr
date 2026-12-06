@@ -100,10 +100,12 @@ interface EpicCompletionOptions {
  * already not a draft is left alone. A failure is logged and reported, never thrown.
  */
 async function applyEpicOnComplete(
-    octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
-    epicPR: ReadyForReviewPullRequest,
-    repository: string,
-    log: ReturnType<typeof logger.withCorrelation>,
+    { octokit, epicPR, repository, log }: {
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        epicPR: ReadyForReviewPullRequest;
+        repository: string;
+        log: ReturnType<typeof logger.withCorrelation>;
+    },
     { epicOnComplete, onFailure }: EpicCompletionOptions
 ): Promise<void> {
     if (!epicOnCompleteMarksReady(epicOnComplete)) return;
@@ -132,8 +134,7 @@ async function addProcessingLabelToEpicPR(
     repository: string,
     epicLabel: string,
     log: ReturnType<typeof logger.withCorrelation>,
-    canFinalize: () => Promise<boolean>,
-    completion: EpicCompletionOptions = {}
+    { canFinalize, ...completion }: EpicCompletionOptions & { canFinalize: () => Promise<boolean> }
 ): Promise<boolean> {
     try {
         // Extract the Epic branch name from the label (format: base-{branchName})
@@ -169,7 +170,7 @@ async function addProcessingLabelToEpicPR(
         const existingLabels = epicPR.labels?.map(l => typeof l === 'string' ? l : l.name) || [];
         if (existingLabels.includes(primaryLabel)) {
             log.debug({ repository, prNumber: epicPR.number, primaryLabel }, 'Epic PR already has processing label');
-            await applyEpicOnComplete(octokit, epicPR, repository, log, completion);
+            await applyEpicOnComplete({ octokit, epicPR, repository, log }, completion);
             return true;
         }
 
@@ -186,7 +187,7 @@ async function addProcessingLabelToEpicPR(
             prNumber: epicPR.number,
             label: primaryLabel
         }, 'Added processing label to Epic PR - all child issues are done');
-        await applyEpicOnComplete(octokit, epicPR, repository, log, completion);
+        await applyEpicOnComplete({ octokit, epicPR, repository, log }, completion);
         return true;
 
     } catch (error) {
@@ -294,5 +295,5 @@ export async function finalizeEpicPlanIfComplete(
     }
     // After labeling, the plan's finalization policy (`epicOnComplete`) may mark the epic PR ready for review.
     return addProcessingLabelToEpicPR(draft.repository, epicLabel,
-        logger.withCorrelation(`epic-complete-${draftId}`), isReady, { epicOnComplete: context.epicOnComplete, onFailure });
+        logger.withCorrelation(`epic-complete-${draftId}`), { canFinalize: isReady, epicOnComplete: context.epicOnComplete, onFailure });
 }

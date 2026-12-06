@@ -27,3 +27,8 @@ export function epicOnCompleteMarksReady(value: unknown): boolean {
 
 /** The message a start or settings update gets when it sets a policy on a plan without an epic. */
 export const EPIC_ON_COMPLETE_REQUIRES_EPIC = 'epicOnComplete can only be set on a plan that uses an epic (useEpic: true)';
+
+/** Whether a requested policy is refused because the plan does not use an epic. */
+export function epicOnCompleteRequiresEpic(value: unknown, useEpic: boolean): boolean {
+  return !useEpic && isEpicOnComplete(value) && value !== 'none';
+}
