@@ -34,6 +34,7 @@ import type {
     GetCheckRunsStatusFn,
 } from './ultrafixLoopContinuation.js';
 import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
+import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader, stopNoticeExplanation } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
 import { ULTRAFIX_EPIC_INCOMPLETE_REASON } from './ultrafixJournal.js';
@@ -138,6 +139,8 @@ export async function finishUltrafixLoop(input: {
         return true;
     });
     if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
+    // The loop is over: the last reviewed head's `ProPR review` status shows the final review.
+    await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber, goalReached, redis: redisClient }, { logger: correlatedLogger });
 
     correlatedLogger.info(
         { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },

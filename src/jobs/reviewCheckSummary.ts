@@ -1,5 +1,8 @@
+import { isProprReviewCheckRun } from '@propr/shared';
+
 export interface ReviewCheckRun {
     name?: string;
+    external_id?: string | null;
     status?: string;
     conclusion?: string | null;
 }
@@ -33,8 +36,13 @@ function classifyCheckRun(checkRun: ReviewCheckRun, isNonBlocking: NonBlockingCh
     return 'neutral';
 }
 
+/** ProPR's own `ProPR review` status is its earlier verdict, not CI: a review never reads or caps on it. */
+function ciCheckRuns(checkRuns: readonly ReviewCheckRun[]): ReviewCheckRun[] {
+    return checkRuns.filter(checkRun => !isProprReviewCheckRun(checkRun));
+}
+
 export function currentHeadChecksHaveFailures(checkRuns: ReviewCheckRun[], isNonBlocking: NonBlockingCheck = NONE_NON_BLOCKING): boolean {
-    return checkRuns.some(checkRun => classifyCheckRun(checkRun, isNonBlocking) === 'failed');
+    return ciCheckRuns(checkRuns).some(checkRun => classifyCheckRun(checkRun, isNonBlocking) === 'failed');
 }
 
 function sanitizeCheckName(name: string | undefined): string {
@@ -42,7 +50,8 @@ function sanitizeCheckName(name: string | undefined): string {
 }
 
 /** Format current-head check runs into a compact, deterministic prompt section. */
-export function formatCurrentHeadCheckSummary(checkRuns: ReviewCheckRun[], isNonBlocking: NonBlockingCheck = NONE_NON_BLOCKING): string {
+export function formatCurrentHeadCheckSummary(allCheckRuns: ReviewCheckRun[], isNonBlocking: NonBlockingCheck = NONE_NON_BLOCKING): string {
+    const checkRuns = ciCheckRuns(allCheckRuns);
     if (checkRuns.length === 0) return 'No check runs were reported for the current head commit.';
 
     const stateOrder: Record<ReviewCheckState, number> = { failed: 0, pending: 1, passed: 2, neutral: 3 };

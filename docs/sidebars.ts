@@ -79,6 +79,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'features/pr-followup',
         'features/pr-status',
+        'features/review-status-check',
         'features/assignment',
         'features/pr-commands',
         'features/mcp-chat',

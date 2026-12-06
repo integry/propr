@@ -242,6 +242,8 @@ export interface SystemSettings {
   auto_resolve_merge_conflicts?: boolean;
   /** Only users assigned to a task may start follow-up work on it. */
   followup_requires_assignment?: boolean;
+  /** Publish each review result as a `ProPR review` check run or commit status (default true). */
+  review_status_check_enabled?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
   pr_review_prompt?: string;

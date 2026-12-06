@@ -1,3 +1,4 @@
+import { isProprReviewCheckName } from '@propr/shared';
 import { McpError } from './config.js';
 
 interface CheckContext {
@@ -87,17 +88,47 @@ function checksSnapshot(source: PullRequestStateSource): PullRequestChecks {
   const rollup = checkRollup(source);
   const failing: string[] = [];
   const pending: string[] = [];
+  let ownFailing = false;
+  let ownPending = false;
   for (const item of rollup?.contexts?.nodes ?? []) {
     if (!item) continue;
     const name = item.name ?? item.context;
     if (!name) continue;
-    const conclusion = upper(item.conclusion);
-    const status = upper(item.status);
-    const state = upper(item.state);
-    if ((conclusion && FAILURE_CONCLUSIONS.has(conclusion)) || (state && FAILURE_STATES.has(state))) failing.push(name);
-    else if ((status && status !== 'COMPLETED') || (!conclusion && !!status) || (state && PENDING_STATES.has(state))) pending.push(name);
+    const { isFailing, isPending } = classifyContext(item);
+    // ProPR's own `ProPR review` status is information, never a merge gate for ProPR.
+    if (isProprReviewCheckName(name)) {
+      ownFailing ||= isFailing;
+      ownPending ||= isPending;
+      continue;
+    }
+    if (isFailing) failing.push(name);
+    else if (isPending) pending.push(name);
   }
-  return { state: upper(rollup?.state), failing: unique(failing), pending: unique(pending) };
+  return { state: withoutOwnReviewState(upper(rollup?.state), { failing, pending, ownFailing, ownPending }), failing: unique(failing), pending: unique(pending) };
+}
+
+/** Whether one rollup context (a check run or a commit status) is failing or still pending. */
+function classifyContext(item: CheckContext): { isFailing: boolean; isPending: boolean } {
+  const conclusion = upper(item.conclusion);
+  const status = upper(item.status);
+  const state = upper(item.state);
+  const isFailing = !!((conclusion && FAILURE_CONCLUSIONS.has(conclusion)) || (state && FAILURE_STATES.has(state)));
+  const isPending = !isFailing && !!((status && status !== 'COMPLETED') || (!conclusion && !!status) || (state && PENDING_STATES.has(state)));
+  return { isFailing, isPending };
+}
+
+/**
+ * The rollup state without ProPR's own review status: a failing or pending
+ * rollup that only that status explains reads as what the other contexts say.
+ */
+function withoutOwnReviewState(
+  state: string | null, own: { failing: string[]; pending: string[]; ownFailing: boolean; ownPending: boolean },
+): string | null {
+  if (state && FAILURE_STATES.has(state) && own.ownFailing && own.failing.length === 0) {
+    return own.pending.length > 0 ? 'PENDING' : 'SUCCESS';
+  }
+  if (state === 'PENDING' && own.ownPending && own.pending.length === 0 && own.failing.length === 0) return 'SUCCESS';
+  return state;
 }
 
 function head(source: PullRequestStateSource): string | null {

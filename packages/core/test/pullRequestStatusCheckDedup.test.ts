@@ -169,3 +169,26 @@ test('does not collapse two distinct workflows sharing a job name when one passe
 
     assert.deepEqual(kept.map(r => r.id), [10, 20]);
 });
+
+test('ProPR\'s own review status, failing or pending, is neither a failed nor a pending check of the head', async () => {
+    const checkRuns = [
+        { id: 1, name: 'build', status: 'completed', conclusion: 'success', check_suite: { id: 10 } },
+        { id: 2, name: 'ProPR review', status: 'completed', conclusion: 'failure', check_suite: { id: 11 }, external_id: 'propr-review:abc123' },
+    ];
+    const statuses = [{ context: 'ProPR review', state: 'failure' }, { context: 'legacy', state: 'success' }];
+    const github: PullRequestStatusGitHub = {
+        request: async (route: string) => {
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs') return { data: { total_count: checkRuns.length, check_runs: checkRuns } };
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/status') return { data: { state: 'failure', total_count: statuses.length, statuses } };
+            throw new Error(`unexpected route ${route}`);
+        },
+    };
+    const checks = await loadPullRequestStatusChecks({ github, loadNonBlockingChecks: async () => [] }, 'acme', 'widgets', 'abc123');
+    assert.deepEqual(checks, { complete: true, reported: true, readFailed: false, passed: 2, failed: 0, pending: 0, failedNames: [] });
+
+    checkRuns[1] = { ...checkRuns[1], status: 'in_progress', conclusion: null as unknown as string };
+    statuses[0] = { context: 'ProPR review', state: 'pending' };
+    const pending = await loadPullRequestStatusChecks({ github, loadNonBlockingChecks: async () => [] }, 'acme', 'widgets', 'abc123');
+    assert.equal(pending.pending, 0);
+    assert.equal(pending.failed, 0);
+});

@@ -28,6 +28,7 @@ import {
 import type { ContinuationResult, UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 import { postPrComment, removeUltrafixLabel, updatePrComment } from './ultrafixLoopContinuationHelpers.js';
 import { stashUltrafixCiWaitNotice } from './ultrafixCiWaitNotice.js';
+import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader } from './ultrafixStopNotice.js';
 
 const CI_WAIT_KEY_PREFIX = 'ultrafix:ci-wait';
@@ -206,6 +207,7 @@ export async function stopUltrafixLoopForCiTimeout(input: UltrafixCiTimeoutStopI
     });
     if (stopped) {
         await clearUltrafixCiWait(redis, owner, repo, pr);
+        await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber: pr, goalReached: false, redis }, { logger: correlatedLogger });
         correlatedLogger.info(
             { pullRequestNumber: pr, waitedMs: input.waitedMs, blockingChecks: input.blockingChecks },
             'Ultrafix loop: stopped because CI did not settle',

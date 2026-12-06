@@ -19,7 +19,8 @@ import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, ty
 import { recordReviewMetrics } from './reviewResultMetrics.js';
 import { buildReviewCompletionCommentBody, countReviewOutcomes } from './reviewCompletionComment.js';
 import { taskPageUrl } from './taskPageUrl.js';
-import { persistReviewScores } from './reviewScorePersistence.js';
+import { persistReviewScores, type ReviewScoreContext } from './reviewScorePersistence.js';
+import { publishReviewOutcomeStatus } from './proprReviewVerdict.js';
 import { generateSummaryTitle } from './prCommentAgentUtils.js';
 import { admitAgentCapacity } from './agentCapacityDeferral.js';
 import { continueUltrafixLoop } from './ultrafixLoopContinuation.js';
@@ -437,9 +438,13 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
 
     const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, redisClient, { repoOwner, repoName, pullRequestNumber });
-    await persistReviewScores(reviewResults, { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
+    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
         headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta,
-        epic: epicProgress }, correlatedLogger);
+        epic: epicProgress };
+    await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
+    // The `ProPR review` status on the reviewed head; best effort, never fails the review.
+    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext,
+        redis: redisClient }, { logger: correlatedLogger });
 
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Review processing completed successfully',
