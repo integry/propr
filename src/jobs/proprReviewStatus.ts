@@ -11,7 +11,8 @@
  *   partial; failure otherwise, with the score, goal and blocker count.
  * - While an Ultrafix loop is active the reviewed head shows `in_progress`
  *   (`pending` as a commit status); the final verdict is kept and published
- *   when the loop ends.
+ *   when the loop ends by updating that same check run, found by its stored
+ *   id or by its `external_id`, so no ProPR run is left in progress.
  * - The status belongs to the reviewed commit: a new commit has none until it
  *   is reviewed.
  *
@@ -52,6 +53,8 @@ export interface ReviewStatusPublication {
     title: string;
     summary: string;
     detailsUrl?: string;
+    /** The ProPR check run already published on `headSha`, when known; it is updated instead of creating another. */
+    checkRunId?: number;
 }
 
 export type ReviewStatusPublishOutcome = 'check_run' | 'commit_status' | 'disabled' | 'refused' | 'failed';
@@ -120,21 +123,86 @@ function truncate(text: string, limit: number): string {
     return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
 }
 
-async function createCheckRun(github: ReviewStatusGitHub, publication: ReviewStatusPublication, now: number): Promise<void> {
-    const { owner, repo, headSha, state, title, summary, detailsUrl } = publication;
-    const { data } = await github.request('POST /repos/{owner}/{repo}/check-runs', {
-        owner,
-        repo,
-        name: PROPR_REVIEW_CHECK_NAME,
-        head_sha: headSha,
-        external_id: `${PROPR_REVIEW_EXTERNAL_ID_PREFIX}:${headSha}`,
+interface CheckRunRecord {
+    id?: unknown;
+    status?: unknown;
+    external_id?: unknown;
+}
+
+const checkRunExternalId = (headSha: string): string => `${PROPR_REVIEW_EXTERNAL_ID_PREFIX}:${headSha}`;
+
+/**
+ * The ids of ProPR's own review check runs on `headSha` that are not completed
+ * yet, newest first. ProPR's check runs carry an `external_id` naming the
+ * commit, so a run left in progress by another process (or before a restart)
+ * is found again here.
+ */
+async function findOpenCheckRunIds(github: ReviewStatusGitHub, publication: ReviewStatusPublication): Promise<number[]> {
+    const { owner, repo, headSha } = publication;
+    const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
+        owner, repo, ref: headSha, check_name: PROPR_REVIEW_CHECK_NAME, filter: 'all', per_page: 100,
+    });
+    const runs = ((data as { check_runs?: CheckRunRecord[] } | null)?.check_runs ?? []);
+    return runs
+        .filter(run => run.external_id === checkRunExternalId(headSha) && run.status !== 'completed' && typeof run.id === 'number')
+        .map(run => run.id as number)
+        .sort((a, b) => b - a);
+}
+
+function checkRunBody(publication: ReviewStatusPublication, now: number): Record<string, unknown> {
+    const { state, title, summary, detailsUrl } = publication;
+    return {
         ...(detailsUrl ? { details_url: detailsUrl } : {}),
         ...(state === 'in_progress'
             ? { status: 'in_progress', started_at: new Date(now).toISOString() }
             : { status: 'completed', conclusion: state, completed_at: new Date(now).toISOString() }),
         output: { title: truncate(title, 255), summary: truncate(summary, 65_000) },
+    };
+}
+
+async function updateCheckRun(github: ReviewStatusGitHub, publication: ReviewStatusPublication, id: number, now: number): Promise<void> {
+    const { owner, repo } = publication;
+    await github.request('PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}', {
+        owner, repo, check_run_id: id, ...checkRunBody(publication, now),
     });
-    (await core()).rememberProprReviewApp?.((data as { app?: { id?: unknown } } | null)?.app?.id);
+}
+
+/**
+ * Publish the check run for `publication` and return its id. A ProPR run on
+ * the same commit that is still in progress (the one an Ultrafix loop review
+ * opened) is updated rather than joined by a second run, so the loop's end
+ * completes it. `publication.checkRunId`, when known, is tried first; a run
+ * that no longer exists is looked up again by its `external_id`.
+ */
+async function upsertCheckRun(github: ReviewStatusGitHub, publication: ReviewStatusPublication, now: number): Promise<number | undefined> {
+    const known = publication.checkRunId;
+    if (typeof known === 'number') {
+        try {
+            await updateCheckRun(github, publication, known, now);
+            return known;
+        } catch (error) {
+            if (httpStatus(error) !== 404) throw error;
+        }
+    }
+    const open = await findOpenCheckRunIds(github, publication);
+    if (open.length > 0) {
+        // Normally one; any older leftover is completed too when the result is final.
+        const targets = publication.state === 'in_progress' ? open.slice(0, 1) : open;
+        for (const id of targets) await updateCheckRun(github, publication, id, now);
+        return open[0];
+    }
+    const { owner, repo, headSha } = publication;
+    const { data } = await github.request('POST /repos/{owner}/{repo}/check-runs', {
+        owner,
+        repo,
+        name: PROPR_REVIEW_CHECK_NAME,
+        head_sha: headSha,
+        external_id: checkRunExternalId(headSha),
+        ...checkRunBody(publication, now),
+    });
+    const created = data as { id?: unknown; app?: { id?: unknown } } | null;
+    (await core()).rememberProprReviewApp?.(created?.app?.id);
+    return typeof created?.id === 'number' ? created.id : undefined;
 }
 
 async function createCommitStatus(github: ReviewStatusGitHub, publication: ReviewStatusPublication): Promise<void> {
@@ -155,15 +223,15 @@ type PublishLog = ReviewStatusDeps['logger'];
 /** Try a check run unless the repository refused one recently; null when refused. */
 async function tryCheckRun(
     github: ReviewStatusGitHub, publication: ReviewStatusPublication, context: { repository: string; now: number; log: PublishLog },
-): Promise<'check_run' | null> {
+): Promise<{ checkRunId?: number } | null> {
     const { repository, now, log } = context;
     const refusedAt = checkRunRefusedAt.get(repository);
     if (refusedAt !== undefined && now - refusedAt < CHECK_RUN_REFUSAL_TTL_MS) return null;
     try {
-        await createCheckRun(github, publication, now);
+        const checkRunId = await upsertCheckRun(github, publication, now);
         checkRunRefusedAt.delete(repository);
-        log?.debug?.({ repository, headSha: publication.headSha, state: publication.state }, 'Published ProPR review check run');
-        return 'check_run';
+        log?.debug?.({ repository, headSha: publication.headSha, state: publication.state, checkRunId }, 'Published ProPR review check run');
+        return checkRunId === undefined ? {} : { checkRunId };
     } catch (error) {
         if (!isPermissionRefusal(error)) throw error;
         checkRunRefusedAt.set(repository, now);
@@ -199,17 +267,25 @@ async function tryCommitStatus(
  * published and the refusal is logged once per repository. Never throws.
  */
 export async function publishReviewStatus(publication: ReviewStatusPublication, deps: ReviewStatusDeps = {}): Promise<ReviewStatusPublishOutcome> {
+    return (await publishReviewStatusWithId(publication, deps)).outcome;
+}
+
+/** {@link publishReviewStatus}, also returning the id of the check run it published. */
+export async function publishReviewStatusWithId(
+    publication: ReviewStatusPublication, deps: ReviewStatusDeps = {},
+): Promise<{ outcome: ReviewStatusPublishOutcome; checkRunId?: number }> {
     const log = deps.logger;
     const repository = `${publication.owner}/${publication.repo}`;
     try {
-        if (!await (deps.isEnabled ?? (await core()).loadReviewStatusCheckEnabled)()) return 'disabled';
+        if (!await (deps.isEnabled ?? (await core()).loadReviewStatusCheckEnabled)()) return { outcome: 'disabled' };
         const github = deps.github ?? await (await core()).getAuthenticatedOctokit() as ReviewStatusGitHub;
         const now = (deps.now ?? Date.now)();
-        return await tryCheckRun(github, publication, { repository, now, log })
-            ?? await tryCommitStatus(github, publication, { repository, log });
+        const checkRun = await tryCheckRun(github, publication, { repository, now, log });
+        if (checkRun) return { outcome: 'check_run', ...checkRun };
+        return { outcome: await tryCommitStatus(github, publication, { repository, log }) };
     } catch (error) {
         log?.warn?.({ repository, headSha: publication.headSha, error: (error as Error).message }, 'Failed to publish the ProPR review status');
-        return 'failed';
+        return { outcome: 'failed' };
     }
 }
 
@@ -218,6 +294,31 @@ export const loopVerdictKey = (owner: string, repo: string, prNumber: number): s
 
 export interface StoredLoopVerdict extends ReviewStatusVerdict {
     headSha: string;
+    /** The in-progress check run the loop review opened on `headSha`; the loop's end completes it. */
+    checkRunId?: number;
+}
+
+/** The terminal status for a loop's stored verdict; a loop that did not reach its goal never shows success. */
+export function loopEndPublication(owner: string, repo: string, stored: StoredLoopVerdict, goalReached: boolean): ReviewStatusPublication {
+    const downgraded = stored.state === 'success' && !goalReached;
+    const state = downgraded ? 'failure' : stored.state;
+    const title = downgraded ? `Ultrafix loop ended without reaching its goal: ${stored.title}` : stored.title;
+    const summary = downgraded
+        ? ['The Ultrafix loop ended without reaching its goal, so its final review does not pass.', '', stored.summary].join('\n')
+        : stored.summary;
+    return {
+        owner, repo, headSha: stored.headSha, state, title, summary,
+        ...(stored.detailsUrl ? { detailsUrl: stored.detailsUrl } : {}),
+        ...(typeof stored.checkRunId === 'number' ? { checkRunId: stored.checkRunId } : {}),
+    };
+}
+
+/** A stored loop verdict, or null when the value is missing or not one. */
+export function parseStoredLoopVerdict(raw: string | null): StoredLoopVerdict | null {
+    if (!raw) return null;
+    const stored = JSON.parse(raw) as StoredLoopVerdict;
+    if (!stored?.headSha || (stored.state !== 'success' && stored.state !== 'failure')) return null;
+    return stored;
 }
 
 /**
@@ -235,17 +336,9 @@ export async function publishUltrafixLoopEndStatus(
         const raw = await redis.get(key);
         if (!raw) return 'skipped';
         await redis.del(key);
-        const stored = JSON.parse(raw) as StoredLoopVerdict;
-        if (!stored?.headSha || (stored.state !== 'success' && stored.state !== 'failure')) return 'skipped';
-        const downgraded = stored.state === 'success' && !goalReached;
-        const state = downgraded ? 'failure' : stored.state;
-        const title = downgraded ? `Ultrafix loop ended without reaching its goal: ${stored.title}` : stored.title;
-        const summary = downgraded
-            ? ['The Ultrafix loop ended without reaching its goal, so its final review does not pass.', '', stored.summary].join('\n')
-            : stored.summary;
-        return await publishReviewStatus({
-            owner, repo, headSha: stored.headSha, state, title, summary, ...(stored.detailsUrl ? { detailsUrl: stored.detailsUrl } : {}),
-        }, deps);
+        const stored = parseStoredLoopVerdict(raw);
+        if (!stored) return 'skipped';
+        return await publishReviewStatus(loopEndPublication(owner, repo, stored, goalReached), deps);
     } catch (error) {
         deps.logger?.warn?.({ repository: `${owner}/${repo}`, pullRequestNumber, error: (error as Error).message }, 'Failed to publish the ProPR review status at the end of the Ultrafix loop');
         return 'failed';

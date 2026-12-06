@@ -7,7 +7,8 @@ import { effectiveReviewScore, type EffectiveReviewScore } from './reviewComment
 import { jobReachedGoal, positiveInteger } from './reviewGoalRule.js';
 import type { ReviewScoreContext } from './reviewScorePersistence.js';
 import {
-    buildLoopInProgressStatus, core, INFORMATION_NOTE, LOOP_VERDICT_TTL_SECONDS, loopVerdictKey, publishReviewStatus,
+    buildLoopInProgressStatus, core, INFORMATION_NOTE, LOOP_VERDICT_TTL_SECONDS, loopEndPublication, loopVerdictKey,
+    parseStoredLoopVerdict, publishReviewStatus, publishReviewStatusWithId,
     type ReviewStatusDeps, type ReviewStatusPublishOutcome, type ReviewStatusVerdict, type StoredLoopVerdict,
 } from './proprReviewStatus.js';
 
@@ -106,10 +107,22 @@ export async function publishReviewOutcomeStatus(input: ReviewOutcomeInput, deps
         if (!verdict) return 'skipped';
         const enabled = { ...deps, isEnabled: async () => true };
         if (context.ultrafix && redis) {
+            const key = loopVerdictKey(owner, repo, pullRequestNumber);
+            const previous = parseStoredLoopVerdict(await redis.get(key));
             const stored: StoredLoopVerdict = { ...verdict, headSha };
-            await redis.set(loopVerdictKey(owner, repo, pullRequestNumber), JSON.stringify(stored), 'EX', LOOP_VERDICT_TTL_SECONDS);
+            await redis.set(key, JSON.stringify(stored), 'EX', LOOP_VERDICT_TTL_SECONDS);
             const cycle = positiveInteger(context.ultrafix.ultrafixCycle);
-            return await publishReviewStatus({ owner, repo, headSha, ...buildLoopInProgressStatus(verdict, cycle) }, enabled);
+            const published = await publishReviewStatusWithId({ owner, repo, headSha, ...buildLoopInProgressStatus(verdict, cycle) }, enabled);
+            if (published.checkRunId !== undefined) {
+                // The loop's end completes this run; keep its id so any process can update it.
+                await redis.set(key, JSON.stringify({ ...stored, checkRunId: published.checkRunId }), 'EX', LOOP_VERDICT_TTL_SECONDS);
+            }
+            if (previous && previous.headSha !== headSha) {
+                // The loop moved to a new commit: the earlier reviewed commit keeps its own review's
+                // result instead of staying in progress.
+                await publishReviewStatus(loopEndPublication(owner, repo, previous, true), enabled);
+            }
+            return published.outcome;
         }
         return await publishReviewStatus({ owner, repo, headSha, ...verdict }, enabled);
     } catch (error) {
