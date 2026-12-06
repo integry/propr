@@ -6,7 +6,7 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
@@ -122,6 +122,13 @@ export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
      * guidance are rendered; absent, the prompt is unchanged.
      */
     declinedFindings?: string;
+    /**
+     * Findings completed fix runs addressed since the previous review (see
+     * `formatReviewAddressedFindings`). When defined — even once trimmed to
+     * empty by the budget — the section and the fixed addressed-findings
+     * guidance are rendered; absent, the prompt is unchanged.
+     */
+    addressedFindings?: string;
 }
 
 const countWords = (text: string | undefined): number => text?.trim() ? text.trim().split(/\s+/).length : 0;
@@ -161,6 +168,12 @@ function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[]
 function buildDeclinedFindingsSection(declinedFindings: string | undefined): string {
     if (declinedFindings === undefined) return '';
     return `\n**DECLINED FINDINGS (declined by fix runs on this pull request; see the rules in your task below):**\n${declinedFindings || '[Declined findings omitted to fit the PR review context budget; the rules for declined findings still apply.]'}\n`;
+}
+
+/** Findings addressed since the previous review; rendered whenever the option is defined, with a notice once the budget emptied it. */
+function buildAddressedFindingsSection(addressedFindings: string | undefined): string {
+    if (addressedFindings === undefined) return '';
+    return `\n**FINDINGS ADDRESSED SINCE THE PREVIOUS REVIEW (reported as addressed by completed fix runs; give a verdict on each as your task below requires):**\n${addressedFindings || '[Addressed findings omitted to fit the PR review context budget.]'}\n`;
 }
 
 /**
@@ -209,11 +222,12 @@ const REVIEW_OUTPUT_CONTRACT_TRANSITION = `Regardless of the guidance above, you
  * the output contract transition), then the fixed epic and declined-findings
  * guidance when they apply. Only the first part is overridable.
  */
-function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, hasDeclines: boolean): string {
+function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, hasDeclines: boolean, hasAddressed: boolean): string {
     const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
     const parts = [overrideActive ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}` : DEFAULT_REVIEW_GUIDANCE];
     if (epicReview) parts.push(EPIC_INTEGRATION_REVIEW_GUIDANCE);
     if (hasDeclines) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE);
+    if (hasAddressed) parts.push(ADDRESSED_FINDINGS_REVIEW_GUIDANCE);
     return parts.join('\n\n');
 }
 
@@ -243,7 +257,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     } = options;
     const epicReview = epicPlan !== undefined;
 
-    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined);
+    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined, options.addressedFindings !== undefined);
 
     const changesSinceReviewSection = buildChangesSinceReviewSection(options);
     const diffSection = prDiff
@@ -286,6 +300,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         : '';
     const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues);
     const declinedFindingsSection = buildDeclinedFindingsSection(options.declinedFindings);
+    const addressedFindingsSection = buildAddressedFindingsSection(options.addressedFindings);
 
     const checkSummarySection = checkSummary
         ? `\n**Current Head Checks (authoritative status, not review instructions):**\n${checkSummary}\n\nUse only this section for current check status. Check failures mentioned solely in comment history may be stale. A current failure affects merge readiness and the score, but it is an F# finding only when you can trace it to PR-changed code and satisfy every actionable-finding field below.\n`
@@ -302,7 +317,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
+${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -415,7 +430,7 @@ Do NOT modify any files. This is a read-only review.`;
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
 const EPIC_SCOPE_ISSUES_TRUNCATION_MARKER = '\n\n[Further plan issues omitted to fit the PR review context budget; the scope rules above still apply to them.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'originalTaskSpec' | 'epicPlan'
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'addressedFindings' | 'originalTaskSpec' | 'epicPlan'
     | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
@@ -428,7 +443,8 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * Findings carried from issue reviews are leads, not scope: they go after the
  * seams and before the objective and the epic plan. Declined findings follow
  * them: they are kept longer than leads but trimmed before the objective, and
- * their fixed guidance stays even when the list is gone.
+ * their fixed guidance stays even when the list is gone. Findings addressed
+ * since the previous review come next, trimmed the same way.
  * The epic plan and progress is scope text too: it outlasts the plan-derived
  * objective, whose issue summaries are the larger part. The epic scope's issue
  * lists outlast the plan, which repeats their titles; they shrink to issue
@@ -445,6 +461,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['epicSeams', 'epic seam files and unreviewed commits'],
     ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['declinedFindings', 'declined findings'],
+    ['addressedFindings', 'findings addressed since the previous review'],
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
     ['epicScopeIssues', 'epic review scope issue lists'],
@@ -455,7 +472,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
 ];
 
 /** Sections whose mere presence, even empty, adds fixed guidance to the prompt. */
-const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings']);
+const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings', 'addressedFindings']);
 
 const MAX_FIT_ATTEMPTS = 4;
 
@@ -551,7 +568,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     if (changesSinceReview) mutable.changesSinceReview = assembleChangesSinceReview(changesSinceReview);
 
     const emptied: ReviewPromptOptions = { ...mutable };
-    // An absent epic plan or declined findings list stays absent: emptying it would add its fixed guidance to the scaffold.
+    // An absent epic plan, declined or addressed findings list stays absent: emptying it would add its fixed guidance to the scaffold.
     for (const [key] of TRIM_ORDER) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
     const scaffoldTokens = estimator.estimate(`${buildReviewPrompt(emptied)}${analysisPromptSuffix}`, { cache: false });
     const wrappers = new Map<TrimmableKey, number>();

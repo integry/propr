@@ -12,6 +12,14 @@
  * - Raised again twice (a third time overall): the implementer and the reviewer
  *   disagree, and the loop ends with `findings_disputed`.
  *
+ * A review also raises a finding again when a fix run reported it addressed but
+ * the code still does not meet it (`reraises` naming an addressed finding).
+ * That chain is linked the same way, but its root was never declined: nobody
+ * disagrees, the fix just has not worked yet. Only a chain whose root is a
+ * decline (the loop's own or one read from ProPR's completion comments) counts
+ * toward the must-implement and dispute rules; an unsuccessful-fix chain keeps
+ * cycling like any other open finding, within the loop's cycle limits.
+ *
  * Loop state written before declines were tracked has none of these fields and
  * behaves exactly as before.
  */
@@ -107,8 +115,36 @@ export function settleSelectedFindings(
         if (finding.status !== 'selected') continue;
         const decline = declined.find(entry => lifecycleKey(entry.commentId, entry.findingId) === key);
         finding.status = decline ? 'declined' : open.has(key) ? 'open' : 'addressed';
-        if (decline) finding.decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
+        if (!decline) continue;
+        finding.decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
+        // Declining a finding of an unsuccessful-fix chain starts a decline chain of its own at this record.
+        if (finding.reraisesKey && !isDeclineRoot(lifecycle[finding.reraisesKey])) {
+            delete finding.reraisesKey;
+            delete finding.reraiseCount;
+        }
     }
+}
+
+/** Whether a chain root carries decline provenance; a root an unsuccessful fix left behind does not. */
+function isDeclineRoot(root: UltrafixFindingLifecycle | undefined): boolean {
+    return root?.status === 'declined';
+}
+
+/** The newest record with this id outside the current review, whatever its status. */
+function newestEarlierRecord(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    id: string,
+    currentCommentIds: ReadonlySet<number>,
+): string | undefined {
+    let best: [string, UltrafixFindingLifecycle] | undefined;
+    for (const entry of Object.entries(lifecycle)) {
+        const [, finding] = entry;
+        if (finding.id !== id || finding.sourceCommentId <= 0 || currentCommentIds.has(finding.sourceCommentId)) continue;
+        const newer = !best || finding.lastSeenCycle > best[1].lastSeenCycle
+            || (finding.lastSeenCycle === best[1].lastSeenCycle && finding.sourceCommentId > best[1].sourceCommentId);
+        if (newer) best = entry;
+    }
+    return best?.[0];
 }
 
 /** The chain root a `reraises` id refers to: the newest declined (or already raised again) record with that id. */
@@ -130,8 +166,10 @@ function findChainRoot(
 }
 
 /**
- * Link every record of this review that raises a declined finding again to its
- * chain root and count the raise once per review. Recording the same review
+ * Link every record of this review that raises a finding again to its chain
+ * root and count the raise once per review. The root is a decline when one
+ * names the id (the loop's own, then one read from ProPR's comments); otherwise
+ * it is the earlier record a fix reported addressed, which carries no decline. Recording the same review
  * twice (a retried continuation) counts nothing twice.
  */
 export function linkReraisedFindings(
@@ -146,15 +184,24 @@ export function linkReraisedFindings(
         const record = lifecycle[lifecycleKey(finding.sourceCommentId, finding.id)];
         if (!reraises || !record || record.reraisesKey) continue;
         let root = findChainRoot(lifecycle, reraises, currentCommentIds);
-        if (!root) {
+        if (!root && finding.priorDecline) {
             // Declined before this loop tracked declines (a manual `/fix`): start the chain here.
             root = lifecycleKey(0, reraises);
             const synthetic = lifecycle[root] ??= {
                 id: reraises, sourceCommentId: 0, title: finding.title, status: 'declined', firstSeenCycle: cycle, lastSeenCycle: cycle,
             };
-            if (!synthetic.decline && finding.priorDecline) {
+            if (!synthetic.decline) {
                 synthetic.decline = { reason: finding.priorDecline.reason, explanation: oneLine(finding.priorDecline.explanation) };
             }
+        }
+        // No decline names it: a fix reported it addressed and the review found it still unmet. The chain starts
+        // at that finding's record (or, when this loop never saw it, a placeholder) and has no decline provenance.
+        root ??= newestEarlierRecord(lifecycle, reraises, currentCommentIds);
+        if (!root) {
+            root = lifecycleKey(0, reraises);
+            lifecycle[root] ??= {
+                id: reraises, sourceCommentId: 0, title: finding.title, status: 'resolved', firstSeenCycle: cycle, lastSeenCycle: cycle,
+            };
         }
         const count = counted.get(root) ?? (lifecycle[root].reraiseCount ?? 0) + 1;
         counted.set(root, count);
@@ -200,7 +247,8 @@ export function mustImplementFindings(
     lifecycle: Record<string, UltrafixFindingLifecycle> | undefined,
 ): Array<{ sourceCommentId: number; id: string }> {
     return Object.values(lifecycle ?? {})
-        .filter(finding => finding.status === 'open' && (finding.reraiseCount ?? 0) >= 1 && finding.sourceCommentId > 0)
+        .filter(finding => finding.status === 'open' && (finding.reraiseCount ?? 0) >= 1 && finding.sourceCommentId > 0
+            && finding.reraisesKey !== undefined && isDeclineRoot(lifecycle?.[finding.reraisesKey]))
         .map(finding => ({ sourceCommentId: finding.sourceCommentId, id: finding.id }));
 }
 
@@ -215,6 +263,8 @@ export function disputedFindings(
     for (const finding of findings) {
         const record = lifecycle[lifecycleKey(finding.sourceCommentId, finding.id)];
         if (!record?.reraisesKey || (record.reraiseCount ?? 0) <= ULTRAFIX_MAX_RERAISES || roots.has(record.reraisesKey)) continue;
+        // A chain without a decline is an unsuccessful fix, not a dispute.
+        if (!isDeclineRoot(lifecycle[record.reraisesKey])) continue;
         roots.add(record.reraisesKey);
         const root = lifecycle[record.reraisesKey];
         disputed.push({
