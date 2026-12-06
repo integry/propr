@@ -9,7 +9,7 @@ import { extractAcceptanceCriteria } from '@propr/shared';
 
 export type PlanPreflightLevel = 'error' | 'warning';
 
-export const PLAN_PREFLIGHT_ERROR_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY'] as const;
+export const PLAN_PREFLIGHT_ERROR_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY', 'DEPENDENCY_CYCLE'] as const;
 export const PLAN_PREFLIGHT_WARNING_CODES = ['SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
 export type PlanPreflightCode = (typeof PLAN_PREFLIGHT_ERROR_CODES)[number] | (typeof PLAN_PREFLIGHT_WARNING_CODES)[number];
 
@@ -64,6 +64,11 @@ export interface PlanPreflightInput {
   issues: readonly PlanPreflightIssue[];
   mode: PlanPreflightMode;
   settings: PlanPreflightSettings;
+  /**
+   * A cycle in the plan's GitHub "blocked by" links, as read back at this start (the issues along it,
+   * the first repeated). The stored dependencies were left unchanged.
+   */
+  dependencyCycle?: readonly number[] | null;
 }
 
 /** A selected issue whose body is shorter than this many characters is flagged. */
@@ -116,6 +121,13 @@ function graphFinding(input: PlanPreflightInput, selectedIssues: readonly PlanPr
     `Graph mode with ${input.selected.length} issues and no dependencies starts them all at once (within maxParallel); a sequential epic may be what you want.`)];
 }
 
+function cycleFinding(cycle: readonly number[] | null | undefined): PlanPreflightFinding[] {
+  if (!cycle?.length) return [];
+  return [finding('DEPENDENCY_CYCLE', cycle[0],
+    `The GitHub "blocked by" links of ${[...new Set(cycle)].map(issue => `#${issue}`).join(', ')} form a cycle (${cycle.map(issue => `#${issue}`).join(' -> ')}); `
+    + 'the stored dependencies were kept. Remove one of these links on GitHub and start again.')];
+}
+
 function spendFinding(settings: PlanPreflightSettings): PlanPreflightFinding[] {
   const set = (value: number | null) => typeof value === 'number' && Number.isFinite(value) && value > 0;
   if (set(settings.planSpendCeilingUsd) || set(settings.instanceSpendCeilingUsd)) return [];
@@ -133,6 +145,7 @@ export function runPlanPreflight(input: PlanPreflightInput): PlanPreflightResult
     ...countFinding(input.selected.length, input.settings.maxIssues),
     ...input.selected.flatMap(number => bodyFindings(number, bodyByNumber.get(number) ?? '')),
     ...selectedIssues.flatMap(issue => dependencyFindings(issue, selected, merged)),
+    ...cycleFinding(input.dependencyCycle),
     ...graphFinding(input, selectedIssues),
     ...spendFinding(input.settings),
   ];

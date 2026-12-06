@@ -11,9 +11,10 @@ import {
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
 } from '@propr/shared';
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
-import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue } from '@propr/core';
+import { type EpicExternalBlocker, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
+import { establishPlanEpic } from '../routes/planIssueEpicQueue.js';
 import { createGoalRoutes } from '../routes/goalRoutes.js';
 import type { createTaskSubmissionRoutes } from '../routes/taskSubmissionRoutes.js';
 import type { ReadinessEvaluator } from '../routes/pullRequestReadinessRoutes.js';
@@ -670,7 +671,54 @@ async function planGraphInput(db: ToolDeps['db'], args: Args) {
 }
 
 function graphQueueOptions(dispatch: EpicDispatch) {
-  return dispatch.mode === 'graph' ? { mode: 'graph' as const, maxParallel: dispatch.maxParallel, dependsOn: dispatch.dependsOn } : {};
+  return dispatch.mode === 'graph' ? { mode: 'graph' as const, maxParallel: dispatch.maxParallel, dependsOn: dispatch.dependsOn,
+    externalBlockers: dispatch.externalBlockers } : {};
+}
+
+/**
+ * A graph epic start reads the GitHub "blocked by" links of its selected issues first: links between plan
+ * issues replace their stored prerequisites, open issues outside the plan become external blockers. Sequential
+ * and parallel starts read nothing. A read that fails or finds a cycle changes nothing (a cycle is a preflight error).
+ */
+async function readBackGraphStartLinks(principal: McpPrincipal, args: Args): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
+  if (!args.useEpic || args.epicExecution !== 'graph') return {};
+  return readBackPlanDependencyLinks(args.planId, { issues: args.issues,
+    request: (route, parameters) => principal.github.request(route, parameters) as Promise<{ data: unknown }> });
+}
+
+/**
+ * Validates a graph dispatch. Its ordering judges the stored prerequisites, which a read-back that found a cycle in the
+ * GitHub links left unchanged: when that ordering refuses the start, the start's preflight runs first so the refusal names
+ * the cycle (DEPENDENCY_CYCLE) rather than the stale prerequisites. An acknowledged preflight still meets the dispatch refusal.
+ */
+async function reportCycleBeforeDispatchRefusal(args: Args, cycle: readonly number[] | null | undefined,
+  dispatch: () => EpicDispatch): Promise<EpicDispatch> {
+  try {
+    return dispatch();
+  } catch (error) {
+    if (!cycle?.length || !(error instanceof McpError) || error.code !== 'PRECONDITION_FAILED') throw error;
+    // The same order as an accepted dispatch: the spend ceiling is stored, then the preflight reads it.
+    await implementPlanSpendCeiling(args);
+    await implementPlanPreflight(args, { mode: 'graph' }, { dependencyCycle: cycle });
+    throw error;
+  }
+}
+
+/**
+ * Configures the issues a chain or graph queues. A graph whose ready issues all wait for open issues outside the plan
+ * dispatches no head: the epic branch is established here instead (the queue's dispatches target it), and a failed
+ * setup withdraws the execution, which never dispatched, so the start can be requested again.
+ */
+async function configureQueuedIssues({ args, dispatch, executionId }: { args: Args; dispatch: EpicDispatch; executionId?: string },
+  configure: (number: number) => Promise<void>): Promise<void> {
+  const headless = !dispatch.dispatchNow.length;
+  try {
+    if (headless) await establishPlanEpic(args.planId, args.repository, dispatch.queued[0]);
+    for (const number of dispatch.queued) await configure(number);
+  } catch (error) {
+    if (headless && executionId) await withdrawUnstartedEpicExecutionQueue(args.planId, executionId).catch(() => false);
+    throw error;
+  }
 }
 
 /** The Ultrafix settings a start records on its issues; none without runUltrafix. */
@@ -694,7 +742,7 @@ async function implementationResponse({ planId, issues, dispatch, executionId, r
 
 function implementationMessage(mode: string): string {
   if (mode === 'sequential') return 'Epic implementation requested. Remaining selected issues are queued in publication order.';
-  if (mode === 'graph') return 'Epic implementation requested. Each remaining issue starts once its prerequisites are merged into the epic branch, within maxParallel, in publication order.';
+  if (mode === 'graph') return 'Epic implementation requested. Each remaining issue starts once its prerequisites are merged into the epic branch and any open issue outside the plan blocking it is closed, within maxParallel, in publication order.';
   return 'Implementation requested. Inspect plan issues and tasks for execution state.';
 }
 
@@ -716,17 +764,19 @@ export function addPlanImplementationTool(
   tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>, target: McpTool['target'],
 ): void {
   const { db, policy } = deps;
-  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. Paused plans hold the next issue. epicOnComplete (epics only) sets what happens to the epic pull request when the epic completes: none (default) leaves it a draft, review and merge mark it ready for review and start Ultrafix on it once; when Ultrafix reaches its goal, merge merges it through auto-merge and review notifies that it is ready to merge, and any other loop end notifies that it needs attention. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue. The response names baseBranch, the branch the plan\'s work targets (the plan\'s base branch, else the repository default branch); a plan base branch that does not exist is created from the default branch head, and one that cannot be created refuses the start with PLAN_BASE_BRANCH_UNAVAILABLE before anything is dispatched.', scope: 'execute', target,
+  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. A graph start first reads the GitHub "blocked by" links of the selected issues (instance setting plan_dependency_links_readback, on by default, only for plans whose links were all written at publish): links between plan issues replace their stored prerequisites, and an open issue outside the plan holds its dependant until it closes. Paused plans hold the next issue. epicOnComplete (epics only) sets what happens to the epic pull request when the epic completes: none (default) leaves it a draft, review and merge mark it ready for review and start Ultrafix on it once; when Ultrafix reaches its goal, merge merges it through auto-merge and review notifies that it is ready to merge, and any other loop end notifies that it needs attention. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged, GitHub "blocked by" links that form a cycle) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue. The response names baseBranch, the branch the plan\'s work targets (the plan\'s base branch, else the repository default branch); a plan base branch that does not exist is created from the default branch head, and one that cannot be created refuses the start with PLAN_BASE_BRANCH_UNAVAILABLE before anything is dispatched.', scope: 'execute', target,
     schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('What happens to the epic pull request when the epic completes: none (default, it stays a draft), review (marked ready for review, Ultrafix runs, then a ready-to-merge notification) or merge (the same, but merged through auto-merge once Ultrafix reaches its goal). Epics only.'), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), ultrafixValidation: ultrafixValidationSchema.describe('Plan setting: when the Ultrafix loops of this plan\'s pull requests validate findings before a fix (off, static, on_stall); passed to their automatic /ultrafix as validate=. Omitted: the stored plan setting, else the instance ultrafix_validation.'), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
       const available = await validatePlanImplementation(principal, args, deps);
+      const readback = await readBackGraphStartLinks(principal, args);
       const graphInput = await planGraphInput(db, args);
-      const dispatch = planEpicDispatch({ issues: args.issues, planOrder: available.map(issue => issue.issue_number),
-        useEpic: args.useEpic, epicExecution: args.epicExecution, epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length,
-        maxParallel: args.maxParallel, ...graphInput });
+      const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
+        planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,
+        epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel, ...graphInput,
+        externalBlockers: readback.externalBlockers }));
       // Stores maxPlanCostUsd and refuses a plan whose spend reached its ceiling; the preflight then reads the stored ceiling.
       await implementPlanSpendCeiling(args);
       // Refuses before any claim, queue row or dispatch.
-      const preflight = await implementPlanPreflight(args, dispatch);
+      const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
       // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
       const baseBranch = await implementPlanBaseBranch(db, args);
       // A chain and a graph dispatch only their head now; the queue starts the rest.
@@ -765,7 +815,8 @@ export function addPlanImplementationTool(
         if (queuedMode) {
           const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
             issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,
-            autoMerge: args.autoMerge, headSelection: args.models[0], ready: false, headStartedAt: Date.now(),
+            autoMerge: args.autoMerge, headSelection: args.models[0], ready: false,
+            ...(dispatch.dispatchNow.length ? { headStartedAt: Date.now() } : {}),
             ...graphQueueOptions(dispatch) }, { database: tx });
           await tx('mcp_records').where({ kind: 'issue_execution' })
             .whereIn('id', args.issues.map((number: number) => `${args.planId}:${number}`))
@@ -825,11 +876,11 @@ export function addPlanImplementationTool(
         throw error;
       }
       if (queuedMode) {
-        for (const number of dispatch.queued) {
+        await configureQueuedIssues({ args, dispatch, executionId }, async number => {
           await prepareIssue(number);
           await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
             body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });
-        }
+        });
         await readyEpicExecutionQueue(args.planId, executionId);
       }
       return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results, preflight: preflight?.outcome, baseBranch });

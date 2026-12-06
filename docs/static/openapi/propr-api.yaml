@@ -8131,7 +8131,7 @@ paths:
     get:
       operationId: getApiPlannerDraftsIdIssues
       summary: List the issues of a plan
-      description: "Every published issue of the plan. Without `page` and `limit` the response is a bare array (kept for the released CLI and existing UI clients); with either one it is `{ issues, total, page, limit, hasMore }`. In both forms each issue carries `execution`: its standing in the plan's epic execution exactly as `GET …/execution-queue` reports it (`state`, including `skipped`, while `status` keeps the plan status; `schedule`; the execution's `dependsOn` edges, the chain of a sequential execution; `waitingOn` naming the unfinished prerequisites, through skipped ones; `waitingOnSkipped`; `skipSatisfiesDependents`; `executionId`, `executionMode`, `queueStatus`), or null when the issue is not in the execution. `depends_on_issues` stays the plan's declared dependencies."
+      description: "Every published issue of the plan. Without `page` and `limit` the response is a bare array (kept for the released CLI and existing UI clients); with either one it is `{ issues, total, page, limit, hasMore }`. In both forms each issue carries `execution`: its standing in the plan's epic execution exactly as `GET …/execution-queue` reports it (`state`, including `skipped`, while `status` keeps the plan status; `schedule`; the execution's `dependsOn` edges, the chain of a sequential execution; `waitingOn` naming the unfinished prerequisites, through skipped ones; `waitingOnSkipped`; `waitingOnExternal` (open issues outside the plan, read back from GitHub \"blocked by\" links, that hold a graph issue; `blockedReason` then explains it); `skipSatisfiesDependents`; `executionId`, `executionMode`, `queueStatus`), or null when the issue is not in the execution. `depends_on_issues` stays the plan's declared dependencies."
       tags:
         - Planner
       security:
@@ -15457,6 +15457,7 @@ components:
             - ISSUE_COUNT_EXCEEDED
             - MISSING_ACCEPTANCE_CRITERIA
             - UNMET_DEPENDENCY
+            - DEPENDENCY_CYCLE
             - SHORT_ISSUE_BODY
             - GRAPH_WITHOUT_DEPENDENCIES
             - NO_SPEND_CEILING

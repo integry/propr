@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getEpicExecutionQueue, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
+import { DEPENDENCY_LINKS_READBACK_KEY, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
 import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -76,7 +76,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       await markMergedPullRequests(db, args.repository, pullRequests, { number: 'number', state: 'state' });
       return ok({ plans, nextOffset: rows.length === args.limit ? args.offset + args.limit : null });
     } });
-  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). spendCeiling is the ceiling that applies (maxPlanCostUsd on the plan, else the instance default_max_plan_cost_usd) with spentUsd, remainingUsd and reached, or null without one; pause_reason is spend_ceiling (with pause_details: spentUsd, ceilingUsd) when the ceiling paused the plan, null for a manual pause. For a published, unfinished plan, preflight lists the errors and warnings an epic or auto-merge start of its pending issues would report (assumes names the issues and mode). epicOnComplete is the epic finalization policy of the plan (none, review or merge; set with implement_plan). baseBranch is the branch the plan\'s work targets (its epic pull request, or the pull requests of a plan without an epic); null means the repository default branch. Several plans can share one base branch as an integration branch; implement_plan creates it from the default branch head when it does not exist. landedAt is when the plan\'s work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged), or null while it has not. mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
+  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). spendCeiling is the ceiling that applies (maxPlanCostUsd on the plan, else the instance default_max_plan_cost_usd) with spentUsd, remainingUsd and reached, or null without one; pause_reason is spend_ceiling (with pause_details: spentUsd, ceilingUsd) when the ceiling paused the plan, null for a manual pause. For a published, unfinished plan, preflight lists the errors and warnings an epic or auto-merge start of its pending issues would report (assumes names the issues and mode). epicOnComplete is the epic finalization policy of the plan (none, review or merge; set with implement_plan). dependencyLinksReadback says whether a graph epic reads the GitHub "blocked by" links back (authoritative: github) or keeps the stored dependencies (authoritative: database, with the reason, e.g. links that failed at publish or plan_dependency_links_readback off); epicQueue.issueStates[].waitingOnExternal lists open issues outside the plan holding an issue, with blockedReason explaining it. baseBranch is the branch the plan\'s work targets (its epic pull request, or the pull requests of a plan without an epic); null means the repository default branch. Several plans can share one base branch as an integration branch; implement_plan creates it from the default branch head when it does not exist. landedAt is when the plan\'s work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged), or null while it has not. mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
     run: async ({ args }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId }).first(columns);
       const attachments = JSON.parse(draft.attachments || '[]');
@@ -84,6 +84,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const context = parseContextConfig(draft.context_config);
       const revisions = await listPlanRevisions(db, args.planId);
       return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
+        // Whether graph epics schedule by the GitHub "blocked by" links (read back) or by the stored copy, and why.
+        dependencyLinksReadback: await readPlanDependencyReadbackSummary(args.planId, draft.context_config, db),
         attachments: attachments.map(({ id, originalName, mimeType, size }: Record<string, unknown>) => ({ id, originalName, mimeType, size })),
         plan: draft.plan_json ? JSON.parse(draft.plan_json) : [], plan_json: undefined,
         revisionHistory: {
@@ -425,6 +427,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         .map(({ number, url, title }) => ({ number, url, title }));
       const finalContext: Record<string, unknown> = { ...activeContext };
       delete finalContext.publication;
+      // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
+      delete finalContext[DEPENDENCY_LINKS_READBACK_KEY];
       if (dependencyLinks) finalContext.dependencyLinks = dependencyLinks; else delete finalContext.dependencyLinks;
       const linkedTasks = tasks.map((task, index) => ({ ...task,
         issue_number: created.get(index)!.number, issue_url: created.get(index)!.url }));
