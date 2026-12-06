@@ -7,7 +7,7 @@ import { startUsageTipsSelectionRunner } from './usageTipsSelectionRunner.js';
 import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
-import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
+import { GITHUB_ISSUE_QUEUE_NAME, startIssueDispatchRecovery, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
 import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
 import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo } from '@propr/core';
 import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig, bootstrapEnvironmentSettings, detectBotUsername } from '@propr/core';
@@ -395,6 +395,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         },
     });
     intakeReadiness.markMainWorkerStarted();
+    const issueDispatchRecovery = startIssueDispatchRecovery();
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
@@ -421,7 +422,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         // leaves the slot held by a dead owner.
         agentImageWatchdog.close(); await abortAgentImageBuildsForShutdown();
         await usageTipsRunner.close();
-        await taskStateRecovery.close();
+        await taskStateRecovery.close(); await issueDispatchRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
         await closeAgentRuntimes();

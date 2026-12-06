@@ -101,21 +101,21 @@ Reasoning level labels override the global `model_reasoning_level` setting for o
 
 ## Job Creation
 
-When the daemon finds an eligible issue, it creates one parent `processGitHubIssue` job in Redis containing the repository owner/name, issue number, triggering label, triggering user, and correlation metadata. The parent job ID is deterministic:
+When the daemon finds an eligible issue, it creates one parent `processGitHubIssue` job in Redis containing the repository owner/name, issue number, triggering label, triggering user, and correlation metadata. Each dispatch of an issue has a job ID of its own:
 
 ```text
-issue-<owner>-<repo>-<number>
+issue-<owner>-<repo>-<number>-<dispatchId>
 ```
 
-A worker runs the parent job as a dispatcher: it reads the issue's current labels, resolves the `base-*` and `llm-*` labels and any reasoning level override, and enqueues one child job per base branch × model so each result can be tracked independently. Child jobs also get deterministic IDs:
+A worker runs the parent job as a dispatcher: it reads the issue's current labels, resolves the `base-*` and `llm-*` labels and any reasoning level override, and enqueues one child job per base branch × model so each result can be tracked independently. Child job IDs name the execution's target and end in the dispatch ID; children of a task submission or a retry request use IDs tied to that request instead:
 
 ```text
-issue-<owner>-<repo>-<number>-<agent>-<model>-<base-branch>
+issue-<owner>-<repo>-<number>-<agent>-<model>-<base-branch>-<dispatchId>
 ```
 
 ## Deduplication
 
-Deterministic job IDs are the primary deduplication mechanism: enqueueing the same issue, or the same issue/agent/model/base combination, again is a no-op while the original job exists. The daemon also checks state labels and task state before enqueueing, which prevents repeated processing when polling sees the same issue across multiple cycles, or when a webhook event arrives for an issue that is already being processed.
+One durable record per issue (`issue_dispatch`) is the primary deduplication mechanism: a trigger starts a dispatch only when the issue has no dispatch or its last one is over, and is otherwise ignored as already queued. Likewise, a dispatcher keeps an earlier dispatch's child that is still waiting or running for the same agent, model and base (`issue_dispatch_executions`) instead of adding another. Jobs are never replaced or deleted to make room for a new one, so failed jobs stay for inspection. A record is committed before its job is added: if the add fails, the next trigger or the worker's recovery adds it. A worker checks the record's generation before running a job, so a job of a dispatch that was taken over is skipped. The daemon also checks state labels and task state before enqueueing, which prevents repeated processing when polling sees the same issue across multiple cycles, or when a webhook event arrives for an issue that is already being processed.
 
 ## Relationship To Workers
 
