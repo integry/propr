@@ -69,32 +69,46 @@ export function assembleChangesSinceReview(input: ChangesSinceReviewBudgetInput)
 /**
  * Trims the two diff sections of one prompt by whole files and tracks the
  * full-diff files the budget omitted. The full diff is trimmed first and may
- * skip the files the changes since the previous review show in full; those
- * count as omitted again once that section drops them too.
+ * skip the files the changes since the previous review show in full; once that
+ * section drops some of them too they count as omitted again, and the full
+ * diff must be selected again (`prDiffStale`) so it no longer claims they are
+ * shown above.
  */
 export class DiffSectionTrimmer {
     budgetOmittedFiles: string[] = [];
+    /** Set when the rendered full diff names files as shown in full that the changes since the previous review no longer show. */
+    prDiffStale = false;
     private shownElsewhereFiles: string[] = [];
+    /** Files the full diff may skip: those the changes since the previous review still show in full. */
+    private coveredFiles: ReadonlySet<string> | undefined;
 
     constructor(
         private readonly estimator: ReviewTokenEstimator,
         private readonly preparedDiff: PreparedPRDiff | undefined,
         private readonly changesSinceReview: ChangesSinceReviewBudgetInput | undefined,
-    ) {}
+    ) {
+        this.coveredFiles = changesSinceReview?.fullyShownFiles;
+    }
 
     /** The trimmed section, or null when `key` is not a diff section with prepared files. */
     trim(key: string, allowance: number): string | null {
         if (key === 'prDiff' && this.preparedDiff) {
-            const selected = selectDiffFiles(this.preparedDiff, allowance, this.estimator, { shownElsewhere: this.changesSinceReview?.fullyShownFiles });
+            const selected = selectDiffFiles(this.preparedDiff, allowance, this.estimator, { shownElsewhere: this.coveredFiles });
             this.budgetOmittedFiles = selected.budgetOmittedFiles;
             this.shownElsewhereFiles = selected.shownElsewhereFiles;
+            this.prDiffStale = false;
             return selected.diff;
         }
         if (key === 'changesSinceReview' && this.changesSinceReview) {
             const selected = selectDiffFiles(this.changesSinceReview.preparedDiff, allowance, this.estimator, { emptyMarker: '' });
             const kept = new Set(selected.includedFiles);
-            this.budgetOmittedFiles = [...this.budgetOmittedFiles, ...this.shownElsewhereFiles.filter(file => !kept.has(file))];
-            this.shownElsewhereFiles = this.shownElsewhereFiles.filter(file => kept.has(file));
+            const dropped = this.shownElsewhereFiles.filter(file => !kept.has(file));
+            this.coveredFiles = new Set([...this.changesSinceReview.fullyShownFiles].filter(file => kept.has(file)));
+            if (dropped.length > 0) {
+                this.budgetOmittedFiles = [...this.budgetOmittedFiles, ...dropped];
+                this.shownElsewhereFiles = this.shownElsewhereFiles.filter(file => kept.has(file));
+                this.prDiffStale = true;
+            }
             return selected.diff;
         }
         return null;

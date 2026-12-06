@@ -616,6 +616,17 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
             originalTokens: estimator.estimate(current),
             keptTokens: next ? estimator.estimate(next) : 0,
         });
+        // Dropping files from the changes since the previous review invalidates the full
+        // diff's "shown in full above" notice for them. Select the full diff again within
+        // the room it already had, so those files read as omitted and the total does not grow.
+        if (key === 'changesSinceReview' && diffTrimmer.prDiffStale && mutable.prDiff) {
+            const prDiffCost = sectionCost('prDiff', mutable.prDiff);
+            const revised = diffTrimmer.trim('prDiff', prDiffCost + Math.max(0, target - total) - wrapperTokens('prDiff'))!;
+            total += sectionCost('prDiff', revised) - prDiffCost;
+            mutable.prDiff = revised;
+            const prDiffTrim = trimmedSections.find(trim => trim.section === 'PR diff');
+            if (prDiffTrim) prDiffTrim.keptTokens = revised ? estimator.estimate(revised) : 0;
+        }
     }
 
     const sectionTokens: Record<string, number> = { scaffold: scaffoldTokens };
