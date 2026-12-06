@@ -124,6 +124,37 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
+describe('AgentTankSidebar OpenCode Go rows', () => {
+  it('renders OpenCode with Session, Weekly, and Monthly quota bars', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true,
+      agents: {
+        opencode: {
+          name: 'opencode',
+          usage: {
+            fiveHour: { percentUsed: 3, resetsIn: '4h 12m' },
+            weekly: { percentUsed: 11, resetsIn: '3d 6h' },
+            monthly: { percentUsed: 55, resetsIn: '12d 4h' },
+          },
+        },
+      },
+    } satisfies AgentTankUsageResponse);
+
+    await renderSidebar();
+
+    expect(providerRow('OpenCode')).toBeInTheDocument();
+    const session = screen.getByText('Session');
+    const weekly = screen.getByText('Weekly');
+    const monthly = screen.getByText('Monthly');
+    expect(session).toHaveAttribute('title', 'Resets in 4h 12m');
+    expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
+    expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+    expect(session.parentElement).toHaveTextContent('3%');
+    expect(weekly.parentElement).toHaveTextContent('11%');
+    expect(monthly.parentElement).toHaveTextContent('55%');
+  });
+});
+
 // Agent Tank names Antigravity quotas after the window they cover, e.g.
 // "Gemini · Weekly Limit Remaining", and reports a countdown for the windows it
 // has started tracking (null for the rest).

@@ -142,11 +142,12 @@ export interface AgentUsageData {
     weeklyAll?: AgentUsageMetric;
     weeklySonnet?: AgentUsageMetric;
     weeklyFable?: AgentUsageMetric;
-    weekly?: AgentUsageMetric;
+    weekly?: AgentUsageMetric | { percentUsed: number; resetsIn?: string };
     // `group`/`cycle` arrive from Agent Tank 0.9.9+ for grouped Antigravity
     // pools, including the separately tracked Gemini 4 Argon quota.
     models?: Array<{ model: string; percentUsed: number; resetsIn?: string; group?: string; cycle?: string }>;
     fiveHour?: { percentUsed: number; resetsIn?: string };
+    monthly?: { percentUsed: number; resetsIn?: string };
   } | null;
   error?: string | null;
   isRefreshing?: boolean;
