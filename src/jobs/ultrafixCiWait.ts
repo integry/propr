@@ -27,6 +27,7 @@ import {
 } from './ultrafixOrchestrationService.js';
 import type { ContinuationResult, UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 import { postPrComment, removeUltrafixLabel, updatePrComment } from './ultrafixLoopContinuationHelpers.js';
+import { finalizeEpicPullRequest } from './epicPrFinalization.js';
 import { stashUltrafixCiWaitNotice } from './ultrafixCiWaitNotice.js';
 import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader } from './ultrafixStopNotice.js';
@@ -203,6 +204,11 @@ export async function stopUltrafixLoopForCiTimeout(input: UltrafixCiTimeoutStopI
             await postPrComment({ owner, repo, pullRequestNumber: pr, body, correlatedLogger });
         }
         await removeUltrafixLabel(owner, repo, pr, correlatedLogger);
+        // A completed epic's PR: nothing is merged; the plan's policy sends a "needs attention" notification.
+        await finalizeEpicPullRequest({
+            owner, repo, pullRequestNumber: pr, outcome: 'failed', score: completed.finalScore,
+            goal: input.goal ?? completed.goal, workEpoch,
+        }, correlatedLogger);
         return true;
     });
     if (stopped) {

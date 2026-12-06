@@ -2495,7 +2495,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2538,7 +2538,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

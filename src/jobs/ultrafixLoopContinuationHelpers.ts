@@ -34,6 +34,7 @@ import type {
     GetCheckRunsStatusFn,
 } from './ultrafixLoopContinuation.js';
 import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
+import { finalizeEpicPullRequest } from './epicPrFinalization.js';
 import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader, stopNoticeExplanation } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
@@ -95,6 +96,10 @@ export async function finishUltrafixLoop(input: {
     const completionReason = epicIncomplete
         ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
         : decisionReason;
+    const epicFinalization = {
+        owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId,
+        outcome, goal: state.goal, workEpoch,
+    };
     const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
         if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         const completedState = await completeLoop(redisClient, {
@@ -125,6 +130,8 @@ export async function finishUltrafixLoop(input: {
             });
             // The loop is over: the label must not keep advertising it as in progress.
             await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
+            // A completed epic's PR: nothing is merged; the plan's policy sends a "needs attention" notification.
+            await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
             return true;
         }
 
@@ -136,6 +143,8 @@ export async function finishUltrafixLoop(input: {
             { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId },
             correlatedLogger,
         );
+        // A completed epic's PR: policy `merge` hands it to auto-merge, `review` notifies it is ready.
+        await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
         return true;
     });
     if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };

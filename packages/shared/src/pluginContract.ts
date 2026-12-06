@@ -5,7 +5,7 @@ import type {
   PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginStateStore, PluginWebhookInput,
 } from './pluginSdk.js';
 import {
-  REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type PlanIssueStatusChangedEventPayload, type RepositoryEvent,
+  REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type RepositoryEvent,
   type ReviewScoredEventPayload, type TaskEventPayload, type TaskTerminalEventPayload, type UltrafixEndedEventPayload,
   type UltrafixStartedEventPayload,
 } from './repositoryEvents.js';
@@ -73,6 +73,7 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   'epic_queue.blocked': { headIssue: 'number | null', blockedReason: 'string' },
   'epic_queue.completed': { 'fromIssue?': 'number', cursor: 'number' },
   'epic_queue.finalization_failed': { step: 'string', prNumber: 'number', error: 'string | null' },
+  'epic_queue.finalized': { prNumber: 'number', result: 'string', outcome: 'string', score: 'number | null' },
   'plan_issue.status_changed': { from: 'string | null', to: 'string' },
   'plan.preflight_acknowledged': {
     codes: 'string[]', errorIssues: 'number[]', warningCodes: 'string[]', issueCount: 'number', acknowledgedBy: 'string', source: 'string',
@@ -132,6 +133,7 @@ assertExact<Exact<FieldKey<UltrafixEndedEventPayload>, PayloadKeys<'pull_request
 assertExact<Exact<FieldKey<EpicQueueAdvancedEventPayload>, PayloadKeys<'epic_queue.advanced'>>>();
 assertExact<Exact<FieldKey<EpicQueueBlockedEventPayload>, PayloadKeys<'epic_queue.blocked'>>>();
 assertExact<Exact<FieldKey<EpicQueueFinalizationFailedEventPayload>, PayloadKeys<'epic_queue.finalization_failed'>>>();
+assertExact<Exact<FieldKey<EpicQueueFinalizedEventPayload>, PayloadKeys<'epic_queue.finalized'>>>();
 assertExact<Exact<FieldKey<PlanIssueStatusChangedEventPayload>, PayloadKeys<'plan_issue.status_changed'>>>();
 assertExact<Exact<FieldKey<TaskEventPayload>, PayloadKeys<'task.queued'>>>();
 assertExact<Exact<FieldKey<TaskTerminalEventPayload>, PayloadKeys<'task.completed'>>>();

@@ -3,8 +3,9 @@
  * Stored as `epicOnComplete` in the plan's execution settings (`task_drafts.context_config`).
  *
  * - `none`: nothing; the epic pull request stays as it is (a draft). The default.
- * - `review`: mark the epic pull request ready for review.
- * - `merge`: mark it ready for review; merging it is a later step.
+ * - `review`: mark the epic pull request ready for review and run Ultrafix on it; when Ultrafix
+ *   reaches its goal, notify that it is ready to merge.
+ * - `merge`: the same, but when Ultrafix reaches its goal, ProPR merges it through auto-merge.
  */
 export const EPIC_ON_COMPLETE_VALUES = ['none', 'review', 'merge'] as const;
 export type EpicOnComplete = (typeof EPIC_ON_COMPLETE_VALUES)[number];

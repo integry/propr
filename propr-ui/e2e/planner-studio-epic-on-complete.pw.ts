@@ -54,6 +54,19 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
   });
 }
 
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`the merge policy says ProPR merges the epic PR once Ultrafix reaches its goal at ${viewport.width}px`, async ({ page }) => {
+    await epicPlan(page, viewport, { useEpic: true, epicOnComplete: 'merge' });
+    await page.goto(`/studio/${draftId}`);
+    await page.getByTestId('execution-config-button').click();
+    const policy = page.getByRole('combobox', { name: 'When the epic completes' });
+    await expect(policy).toHaveValue('merge');
+    await expect(policy.locator('option:checked')).toHaveText('Merge when Ultrafix passes');
+    await expect(page.getByTestId('epic-on-complete-control')).toContainText('ProPR merges it once its checks pass');
+    await capture(page, `plan-epic-on-complete-merge-${viewport.width}`);
+  });
+}
+
 test('a plan that does not run as an epic has no completion policy control', async ({ page }) => {
   await epicPlan(page, { width: 1440, height: 900 }, { useEpic: false });
   await page.goto(`/studio/${draftId}`);

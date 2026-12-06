@@ -57,6 +57,8 @@ const GREEN: CheckStatus = { count: 2, allPassing: true, anyPending: false, anyF
 let ciStatus: CheckStatus = RED;
 let prHead = 'red-head';
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts).
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
         ...admissionNesting,

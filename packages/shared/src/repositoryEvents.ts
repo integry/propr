@@ -24,8 +24,12 @@ export const PULL_REQUEST_EVENT_TYPES = [
 ] as const;
 export type PullRequestEventType = (typeof PULL_REQUEST_EVENT_TYPES)[number];
 
-/** `finalization_failed`: a step of finalizing a completed epic (marking its pull request ready) failed. */
-export const EPIC_QUEUE_EVENT_TYPES = ['started', 'advanced', 'blocked', 'completed', 'finalization_failed'] as const;
+/**
+ * `finalization_failed`: a step of finalizing a completed epic (marking its pull request ready) failed.
+ * `finalized`: the Ultrafix loop on the completed epic's pull request ended and the plan's
+ * finalization policy was applied (merged, ready to merge, or needs attention).
+ */
+export const EPIC_QUEUE_EVENT_TYPES = ['started', 'advanced', 'blocked', 'completed', 'finalization_failed', 'finalized'] as const;
 export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
@@ -122,6 +126,23 @@ export interface EpicQueueFinalizationFailedEventPayload {
   step: string;
   prNumber: number;
   error: string | null;
+}
+
+/** How finalization of a completed epic's pull request ended (`epic_queue` / `finalized`). */
+export const EPIC_FINALIZATION_RESULTS = ['merged', 'ready_to_merge', 'needs_attention'] as const;
+export type EpicFinalizationResult = (typeof EPIC_FINALIZATION_RESULTS)[number];
+
+/**
+ * Payload of `epic_queue` / `finalized`: the epic PR, the result (`merged`: the PR was handed to
+ * ProPR's auto-merge; `ready_to_merge`: policy `review`, left for a person; `needs_attention`: the
+ * loop did not reach its goal, or the merge could not be requested), the Ultrafix outcome and the
+ * last score (null when the loop recorded none).
+ */
+export interface EpicQueueFinalizedEventPayload {
+  prNumber: number;
+  result: EpicFinalizationResult;
+  outcome: UltrafixOutcome;
+  score: number | null;
 }
 
 /** Payload of `plan_issue` / `status_changed`. */

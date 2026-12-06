@@ -1024,6 +1024,12 @@
         "prNumber": "number",
         "error": "string | null"
       },
+      "epic_queue.finalized": {
+        "prNumber": "number",
+        "result": "\"merged\" | \"needs_attention\" | \"ready_to_merge\"",
+        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stopped\" | \"style_findings_only\"",
+        "score": "number | null"
+      },
       "plan_issue.status_changed": {
         "from": "string | null",
         "to": "string"
