@@ -254,6 +254,10 @@ export interface SystemSettings {
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
+  /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
+  ultrafix_stall_limit?: number;
+  /** When Ultrafix validates findings before a fix: off, static or on_stall. */
+  ultrafix_validation?: string;
   /** Instance default per-run spend cap in USD; 0 = no cap. */
   default_max_cost_usd?: number;
   /** Instance default plan spend ceiling in USD for plans without their own; 0 = none. */

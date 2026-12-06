@@ -13,7 +13,8 @@ export const COMMAND_NOT_PICKED_UP_FAILURE = {
 } as const;
 
 export type { UltrafixOutcome };
-export type UltrafixPhase = 'review' | 'fix' | 'waiting_for_ci' | 'paused' | 'stopping' | 'done';
+/** `validate`: a finding validation runs before the fix (it is not a cycle). */
+export type UltrafixPhase = 'review' | 'fix' | 'validate' | 'waiting_for_ci' | 'paused' | 'stopping' | 'done';
 
 export interface CommandPickup {
   task_id: string;
@@ -135,6 +136,11 @@ function taskMode(data: Record<string, unknown>): 'review' | 'fix' | undefined {
   return data.commandMode === 'review' || data.commandMode === 'fix' ? data.commandMode : undefined;
 }
 
+/** The phase of a running step; a validation step is not a cycle but is reported while it runs. */
+function stepPhase(data: Record<string, unknown>): 'review' | 'fix' | 'validate' | undefined {
+  return data.commandMode === 'validate' ? 'validate' : taskMode(data);
+}
+
 function outcomeFrom(value: unknown): UltrafixOutcome | null {
   return isUltrafixOutcome(value) ? value : null;
 }
@@ -232,10 +238,12 @@ export async function ultrafixProgress(db: Knex, input: {
   const latestMetadata = jsonRecord(latest?.metadata);
   let phase: UltrafixPhase;
   if (outcome) phase = 'done';
+  // A failed validation does not pause the loop: it goes on to the fix on all selected findings.
+  else if (latest && String(latest.state) === 'failed' && stepPhase(latestTask!.data) === 'validate') phase = 'fix';
   else if (latest && ['cancelled', 'failed'].includes(String(latest.state))) phase = 'paused';
-  else if (latest && !['completed'].includes(String(latest.state))) phase = taskMode(latestTask!.data) ?? 'waiting_for_ci';
+  else if (latest && !['completed'].includes(String(latest.state))) phase = stepPhase(latestTask!.data) ?? 'waiting_for_ci';
   else if (latestMetadata.ultrafixDeferred === true || latestMetadata.ultrafixNextAction) phase = 'waiting_for_ci';
-  else phase = taskMode(latestTask?.data ?? {}) ?? 'waiting_for_ci';
+  else phase = stepPhase(latestTask?.data ?? {}) ?? 'waiting_for_ci';
 
   const boundedCycles = [...cycles.values()].sort((a, b) => a.cycle - b.cycle).slice(-10);
   const deferral = phase === 'waiting_for_ci' ? deferralFrom(latestMetadata) : undefined;
@@ -268,13 +276,14 @@ export function summarizeLifecycle(tool: string, lifecycle: Record<string, unkno
     if (progress.outcome === 'cycles_exhausted') return `Ultrafix stopped after exhausting ${cycle || maxCycles} cycles; ${scoreText} did not reach goal ${goal}.`;
     if (progress.outcome === 'epic_incomplete') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'}: a partial epic review met goal ${goal}, but the epic still has plan issues that are not merged; ${scoreText}.`;
     if (progress.outcome === 'findings_disputed') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'} because a finding stayed disputed after a decline; a person must decide (fix it, or record the decision with /scope); ${scoreText}.`;
+    if (progress.outcome === 'stalled') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'} because the review score stopped improving; a person should check whether the findings are converging (record a decision with /scope, resume with /ultrafix); ${scoreText}.`;
     if (progress.outcome === 'style_findings_only') return `Ultrafix stopped after ${cycle} cycle${cycle === 1 ? '' : 's'} because only stylistic findings remain; ${scoreText}.`;
     if (progress.outcome === 'stopped') return `Ultrafix was stopped after ${cycle} cycle${cycle === 1 ? '' : 's'}; ${scoreText}.`;
     if (progress.outcome === 'failed') return `Ultrafix failed during cycle ${cycle || 1}; ${scoreText}.`;
     if (state === 'completed') return `Ultrafix completed after ${cycle} cycle${cycle === 1 ? '' : 's'}; ${scoreText}.`;
     if (progress.phase === 'stopping') return `Ultrafix is stopping after cycle ${cycle}; the circuit-breaker label was removed.`;
     const phase = progress.phase === 'waiting_for_ci' ? 'waiting for CI'
-      : progress.phase === 'paused' ? 'paused' : `${String(progress.phase)}ing`;
+      : progress.phase === 'paused' ? 'paused' : progress.phase === 'validate' ? 'validating findings before the fix' : `${String(progress.phase)}ing`;
     const deferral = jsonRecord(progress.deferral);
     const blocking = progress.phase === 'waiting_for_ci' && Array.isArray(deferral.blockingChecks) && deferral.blockingChecks.length
       ? ` Blocking checks: ${deferral.blockingChecks.map(String).join(', ')}.` : '';

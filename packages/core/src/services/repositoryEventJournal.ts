@@ -112,6 +112,8 @@ const ULTRAFIX_END_CHANGES: Record<string, ActivityChange> = {
     epic_incomplete: 'completed',
     // Implementer and reviewer disagree on a finding: the loop ended short of the goal.
     findings_disputed: 'failed',
+    // The review score stopped improving: the loop ended short of the goal.
+    stalled: 'failed',
 };
 const PULL_REQUEST_CHANGES: Record<string, ActivityChange> = {
     opened: 'created', ultrafix_started: 'started', merged: 'completed', closed: 'cancelled',

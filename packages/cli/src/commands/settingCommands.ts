@@ -92,6 +92,8 @@ function getSettingDescription(key: SettingKey): string {
     ultrafix_rating_goal: "Target quality rating for ultrafix cycles",
     ultrafix_max_cycles: "Maximum number of ultrafix cycles",
     ultrafix_pause_seconds: "Pause duration between ultrafix cycles",
+    ultrafix_stall_limit: "Ultrafix reviews without a better score before the loop stops as stalled (0 = off, default 4)",
+    ultrafix_validation: "When ultrafix loops validate findings before a fix: off, static or on_stall (default on_stall)",
     default_max_cost_usd: "Default per-run spend cap in USD (0 = no cap; task override and workflow.yml take precedence)",
     default_max_plan_cost_usd: "Default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none); a plan that reaches it pauses",
     plan_unattended_max_issues: "Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25)",

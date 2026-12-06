@@ -23,7 +23,7 @@ import type { ExecutionType, ConversationStep } from '../utils/llmMetrics.types.
 import { executeWithUsageTracking, type UsageTrackingMetrics } from '../agents/impl/utils/index.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import { DEFAULT_AGENT_DOCKER_IMAGES, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../agents/constants.js';
-import type { DeclinedFindingReport, ReasoningLevel } from '@propr/shared';
+import type { DeclinedFindingReport, ReasoningLevel, ValidatedFindingReport } from '@propr/shared';
 import { loadSummarizationSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { resolveAgentTerminationReason } from '../agents/termination.js';
@@ -93,6 +93,8 @@ export interface ClaudeCodeResponse {
     agentAlias?: string;
     /** `PROPR_DECLINED:` lines taken out of the agent's final message, not yet checked against the selection. */
     declinedFindings?: DeclinedFindingReport[];
+    /** `/validate` verdict lines (`PROPR_VALIDATED:`) taken out of the final message; validated by the host. */
+    validatedFindings?: ValidatedFindingReport[];
     prompt?: string;
     error?: string;
     terminationReason?: AgentTerminationReason;
