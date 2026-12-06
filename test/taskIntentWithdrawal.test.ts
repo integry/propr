@@ -121,7 +121,10 @@ await mock.module('../packages/core/src/db/connection.js', { namedExports: { db:
     };
     return query;
 } } });
-await mock.module('../packages/core/src/queue/issueDispatch.js', { namedExports: { enqueueIssueDispatch: async (
+// Keep the real dispatch helpers (isLiveDispatch, readIssueDispatch, ...) that modules loaded later
+// import; only the enqueue path is replaced with the legacy single-job-per-issue behaviour.
+const realIssueDispatch = await import('../packages/core/src/queue/issueDispatch.js');
+await mock.module('../packages/core/src/queue/issueDispatch.js', { namedExports: { ...realIssueDispatch, enqueueIssueDispatch: async (
     { owner, repo, issueNumber, data }: any,
 ) => {
     const jobId = `issue-${owner}-${repo}-${issueNumber}`;
