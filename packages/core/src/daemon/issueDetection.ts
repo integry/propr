@@ -32,6 +32,7 @@ function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumbe
 }
 
 interface GitHubIssue {
+    body?: string | null;
     id: number;
     number: number;
     title: string;
@@ -324,6 +325,8 @@ export async function processDetectedIssue(
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
             number: issue.number,
+            ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
+            issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
             ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
             triggeringLabel,
             correlationId: generateCorrelationId(),
@@ -509,6 +512,7 @@ export async function fetchIssuesForRepo(
                     labels,
                     createdAt: issue.created_at,
                     updatedAt: issue.updated_at,
+                    issueBodySnapshot: { body: issue.body ?? null },
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
                     source: 'polling' as const,

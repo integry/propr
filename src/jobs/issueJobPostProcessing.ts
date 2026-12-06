@@ -132,6 +132,7 @@ export interface PostProcessOptions {
     visualPreviewSettings: VisualPreviewSettings; // Already restricted by the run's workflow snapshot.
     /** `on_blocker: report` in the run's workflow snapshot: a reported blocker ends the run without publishing. */
     reportsBlockers?: boolean;
+    issueUpdateCount?: number;
     /** The task's starting commit, for the review digest. */
     diffBase?: string;
     /** `review` from the run's workflow snapshot. */
@@ -207,6 +208,7 @@ async function openPullRequest(
             diffBase: options.diffBase,
             review: options.review,
             issueBody: currentIssueData.data.body,
+            issueUpdateCount: options.issueUpdateCount,
         }
     );
     // Committed and pushed work without a pull request must never reach the success path.

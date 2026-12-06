@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -11,6 +11,8 @@ import { executeAgentAndRecordMetrics } from './agent.js';
 import { performPostProcessing } from '../issueJobPostProcessing.js';
 import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
+import { redisClient } from './config.js';
+import { runIssueUpdateTurns } from './lateUpdates.js';
 
 export async function executeWorktreeOperations(params: ExecuteWorktreeParams): Promise<ExecuteWorktreeResult> {
   const { job, context, octokit, currentIssueData, repoValidation, githubToken, repoUrl, localRepoPath } = params;
@@ -51,10 +53,40 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   }
   await job.updateProgress(80);
 
-  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
+  // Use the original dispatch boundary on deferred or rate-limited retries.
+  // New comments are delivered only through the authorized intake path.
+  const since = Math.floor((issueRef.issueUpdatesSince ?? job.timestamp) / 1000) * 1000;
+  const issueComments = (await fetchIssueComments(octokit, issueRef, correlatedLogger)).filter(comment =>
+    comment.id === issueRef.retryCommentId || !comment.created_at || Date.parse(comment.created_at) < since);
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const claudeResult = await executeAgentAndRecordMetrics({ octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings }, context);
+  const authorizedBody = issueRef.issueBodySnapshot;
+  const promptIssue = authorizedBody && authorizedBody.body !== currentIssueData.data.body
+    ? { data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } }
+    : currentIssueData;
+  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: promptIssue, issueComments, visualPreviewSettings };
+  const terminalStates: string[] = [TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED];
+  const activeState = async () => {
+    const state = await stateManager.getTaskState(taskId);
+    return state && !terminalStates.includes(state.state) ? state : null;
+  };
+  const { result: claudeResult, applied } = await runIssueUpdateTurns({
+    read: () => readIssueUpdates(redisClient, issueRef, since),
+    canContinue: async () => Boolean(await activeState()),
+    execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueUpdatePrompt }, context),
+    record: async (updates, outcome, continuation) => {
+      const state = await activeState();
+      if (!state) return;
+      await stateManager.updateTaskStateIfCurrent(taskId, state, state.state, {
+        reason: {
+          applied: 'Issue updated while running: applied',
+          agent_failed: 'Issue updated while running: not applied (agent did not complete)',
+          no_boundary: 'Issue updated while running: not applied (execution ended before another safe boundary)',
+        }[outcome],
+        historyMetadata: { issueUpdateIds: updates.map(update => update.id), phase: continuation ? 'continuation' : 'initial_prompt' },
+      });
+    },
+  });
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -64,9 +96,20 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   }
 
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
+  if (postProcessingResult?.pr) {
+    try {
+      const pr = postProcessingResult.pr.number;
+      await recordIssueUpdatePullRequest(redisClient, issueRef, pr);
+      // Capture arrivals between the final agent checkpoint and PR publication.
+      const unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
+      for (const update of unhandled) await directIssueUpdateToPullRequest(redisClient, issueRef, pr, update);
+    } catch (error) {
+      correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request');
+    }
+  }
 
   // Update file changes after post-processing to capture final state
   try {

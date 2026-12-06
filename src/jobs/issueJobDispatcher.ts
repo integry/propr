@@ -15,6 +15,7 @@ import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/sha
 
 interface CurrentIssueData {
     data: {
+        body?: string | null;
         labels: Array<{ name: string }>;
     };
 }
@@ -513,6 +514,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
                     dispatchId: jobId ?? correlationId,
+                    issueUpdatesSince: issueRef.issueUpdatesSince ?? job.timestamp,
+                    issueBodySnapshot: issueRef.issueBodySnapshot ?? { body: currentIssueData.data.body ?? null },
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

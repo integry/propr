@@ -43,6 +43,7 @@ export interface CurrentIssueData {
 export interface IssueComment {
   id: number;
   body: string;
+  created_at?: string;
   body_html?: string;  // HTML with signed image URLs
   user: { login: string; type?: string };
 }
@@ -91,6 +92,7 @@ export interface ExecutionParams {
   githubToken: GitHubToken;
   currentIssueData: CurrentIssueData;
   issueComments: IssueComment[];
+  issueUpdatePrompt?: string;
   /** Effective preview settings for the whole run, shared by the prompt and post-processing. */
   visualPreviewSettings: import('@propr/core').VisualPreviewSettings;
 }
