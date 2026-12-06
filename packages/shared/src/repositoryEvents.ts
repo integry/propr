@@ -117,7 +117,7 @@ export interface EpicQueueBlockedEventPayload {
   blockedReason: string;
 }
 
-/** Payload of `epic_queue` / `finalization_failed`: the failed step (`mark_ready`), the epic PR and the capped error. */
+/** Payload of `epic_queue` / `finalization_failed`: the failed step (`mark_ready` or `start_ultrafix`), the epic PR and the capped error. */
 export interface EpicQueueFinalizationFailedEventPayload {
   step: string;
   prNumber: number;

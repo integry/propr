@@ -470,7 +470,8 @@ ignore these epic execution options.
 `epicOnComplete` sets the plan's epic finalization policy, stored with the plan
 and returned by `get_plan`: `none` (default) leaves the completed epic's pull
 request a draft; `review` and `merge` mark it ready for review once the epic
-completes (merging it is not automated yet). A value other than `none` without
+completes and start Ultrafix on it once, with the plan's Ultrafix goal and cycle
+limit or the instance defaults (merging it is not automated yet). A value other than `none` without
 `useEpic: true` is refused with `INVALID_INPUT`. See
 [When the epic completes](./docs/features/planning.md#when-the-epic-completes).
 

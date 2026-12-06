@@ -32,3 +32,31 @@ export const EPIC_ON_COMPLETE_REQUIRES_EPIC = 'epicOnComplete can only be set on
 export function epicOnCompleteRequiresEpic(value: unknown, useEpic: boolean): boolean {
   return !useEpic && isEpicOnComplete(value) && value !== 'none';
 }
+
+/** The plan id as it appears in the epic PR Ultrafix marker and its registration key. */
+function markerDraftId(draftId: string): string {
+  return draftId.replace(/[^A-Za-z0-9_.:-]/g, '');
+}
+
+/**
+ * The hidden marker on the system `/ultrafix` command that the finalization policy posts on a
+ * completed epic's pull request: one per plan and epic PR.
+ */
+export function epicPRUltrafixMarker(draftId: string, prNumber: number): string {
+  return `<!-- propr:epic-ultrafix draft="${markerDraftId(draftId)}" pr=${prNumber} -->`;
+}
+
+/** The plan and pull request an epic PR Ultrafix marker in a comment body names, or null. */
+export function parseEpicPRUltrafixMarker(body: string): { draftId: string; prNumber: number } | null {
+  const match = /<!-- propr:epic-ultrafix draft="([A-Za-z0-9_.:-]+)" pr=([1-9][0-9]*) -->/.exec(body);
+  return match ? { draftId: match[1], prNumber: Number(match[2]) } : null;
+}
+
+/**
+ * Registers an epic PR Ultrafix command before it is posted (GitHub can deliver the comment's
+ * webhook before the post returns). Webhook intake leaves a registered command to epic
+ * finalization, which starts the loop from it only while it holds the plan's start authority.
+ */
+export function epicPRUltrafixCommandKey(owner: string, repo: string, prNumber: number, draftId: string): string {
+  return `epic-pr-ultrafix:command:${owner}/${repo}#${prNumber}:${markerDraftId(draftId)}`;
+}
