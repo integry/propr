@@ -3,7 +3,7 @@ import { cleanupWorktree, createHooklessGit, ensureGitRepository } from '@propr/
 import type { WorktreeInfo } from '@propr/core';
 import type { ReviewRepositoryAccessMode } from '@propr/shared';
 import type { Logger } from 'pino';
-import { createPullRequestHeadWorktree } from './prGitOperations.js';
+import { createPullRequestHeadWorktree, DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import type { PullRequestGitTarget } from './prGitTarget.js';
 
 /** A checkout of the reviewed head a reviewer reads through a read-only mount. */
@@ -77,8 +77,8 @@ export function createReviewRepositoryWorkspaceAcquirer(options: ReviewRepositor
             if (released) return;
             released = true;
             try {
-                // Always removed, whatever the review outcome: nothing in it is worth keeping.
-                await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, { deleteBranch: false, success: true });
+                // Always removed, whatever the review outcome or retention strategy: nothing in it is worth keeping.
+                await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, { ...DISPOSABLE_CHECKOUT_CLEANUP });
             } catch (error) {
                 correlatedLogger.warn({ worktreePath: worktreeInfo.worktreePath, error: (error as Error).message },
                     'Failed to remove the review repository worktree');

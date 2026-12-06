@@ -30,6 +30,7 @@ await mock.module('@propr/core', {
 });
 await mock.module('../src/jobs/prGitOperations.js', {
     namedExports: {
+        DISPOSABLE_CHECKOUT_CLEANUP: Object.freeze({ deleteBranch: false, success: true, retentionStrategy: 'always_delete' }),
         createPullRequestHeadWorktree: async (options: Record<string, unknown>) => {
             createCalls.push(options);
             return { localRepoPath: '/tmp/git-processor/clones/acme/repo', worktreeInfo: { worktreePath: `/tmp/git-processor/worktrees/acme/repo/${options.worktreeDirName}`, branchName: 'feature' } };
@@ -73,6 +74,7 @@ describe('review repository workspace', () => {
         assert.equal(cleanupCalls[0].worktreePath, workspace.path);
         assert.equal(cleanupCalls[0].options.success, true, 'never kept by a keep-on-failure retention strategy');
         assert.equal(cleanupCalls[0].options.deleteBranch, false);
+        assert.equal(cleanupCalls[0].options.retentionStrategy, 'always_delete', 'never kept by an always_keep retention strategy');
     });
 
     test('detaches at the reviewed head when the branch has moved past it', async () => {

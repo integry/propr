@@ -21,11 +21,20 @@ interface CreatePullRequestHeadWorktreeOptions {
     requiredHeadSha?: string;
     /**
      * The checkout is disposable (a reviewer's read-only checkout): a failed
-     * validation removes it regardless of the worktree retention strategy.
+     * validation removes it regardless of the worktree retention strategy
+     * (subject to cleanupWorktree's liveness and Git safety checks).
      * Implementation callers leave this unset and keep the retention behavior.
      */
     removeOnFailure?: boolean;
 }
+
+/**
+ * Cleanup options for a disposable checkout (a reviewer's read-only checkout).
+ * `success: true` skips keep-on-failure retention, and an explicit removal-enabled
+ * strategy overrides an ambient `WORKTREE_RETENTION_STRATEGY=always_keep`.
+ * cleanupWorktree's liveness and Git safety checks still apply.
+ */
+export const DISPOSABLE_CHECKOUT_CLEANUP = Object.freeze({ deleteBranch: false, success: true, retentionStrategy: 'always_delete' });
 
 async function containsCommit(worktreePath: string, commit: string): Promise<boolean> {
     try {
@@ -53,9 +62,8 @@ export async function createPullRequestHeadWorktree(
         repoName: target.repoName,
     });
     const discardAndFail = async (message: string) => {
-        // `success: true` bypasses keep-on-failure retention, so a disposable checkout never lingers.
         await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName,
-            options.removeOnFailure ? { deleteBranch: false, success: true } : { success: false });
+            options.removeOnFailure ? { ...DISPOSABLE_CHECKOUT_CLEANUP } : { success: false });
         throw new Error(message);
     };
     if (options.requiredHeadSha && !await containsCommit(worktreeInfo.worktreePath, options.requiredHeadSha)) {

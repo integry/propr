@@ -1,0 +1,124 @@
+/**
+ * A reviewer's disposable checkout is actually removed from disk, through the
+ * real cleanupWorktree, even when the instance turns automatic worktree removal
+ * off with WORKTREE_RETENTION_STRATEGY=always_keep: after the review, and when
+ * the prepared branch fails the reviewed-head check.
+ */
+import { test, beforeEach, after, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs-extra';
+import path from 'node:path';
+import os from 'node:os';
+import knex from 'knex';
+import { simpleGit, type SimpleGit } from 'simple-git';
+
+const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-review-checkout-removal-'));
+process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
+process.env.GIT_WORKTREES_BASE_PATH = path.join(root, 'worktrees');
+process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
+process.env.PUSH_RESCUE_WORKTREE_RECORD_DIR = path.join(root, 'salvage-records');
+process.env.WORKTREE_RETENTION_STRATEGY = 'always_keep';
+const bin = path.join(root, 'bin');
+await fs.ensureDir(bin);
+// No running containers mount the checkout.
+await fs.writeFile(path.join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await handoffDb.schema.createTable('pr_followup_handoffs', table => {
+    table.string('worktree_path'); table.string('status'); table.string('phase');
+});
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
+
+const { cleanupWorktree } = await import('../packages/core/src/git/worktreeOperations.js');
+const { createHooklessGit } = await import('../packages/core/src/git/hooklessGit.js');
+
+let repo: string;
+let git: SimpleGit;
+let head: string;
+let serial = 0;
+
+await mock.module('@propr/core', {
+    namedExports: {
+        cleanupWorktree,
+        createHooklessGit,
+        ensureGitRepository: async () => undefined,
+        pushBranch: async () => { throw new Error('not used'); },
+        getRepoUrl: () => 'https://github.invalid/owner/repo.git',
+        ensureRepoCloned: async () => repo,
+        createWorktreeFromExistingBranch: async (localRepoPath: string, branchName: string, options: { worktreeDirName: string }) => {
+            const worktreePath = path.join(root, 'worktrees', 'owner', path.basename(localRepoPath), options.worktreeDirName);
+            await fs.ensureDir(path.dirname(worktreePath));
+            await simpleGit(localRepoPath).raw(['worktree', 'add', worktreePath, branchName]);
+            return { worktreePath, branchName };
+        },
+    },
+});
+
+const { createReviewRepositoryWorkspaceAcquirer } = await import('../src/jobs/reviewRepositoryWorkspace.js');
+const { createPullRequestHeadWorktree } = await import('../src/jobs/prGitOperations.js');
+
+const logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+const target = { repoOwner: 'owner', repoName: 'repo', branchName: 'feature', isFork: false };
+
+beforeEach(async () => {
+    repo = path.join(root, 'clones', 'owner', `repo-${++serial}`);
+    await fs.ensureDir(repo);
+    git = simpleGit(repo);
+    await git.init(['--initial-branch=main']);
+    await git.addConfig('user.name', 'Test User');
+    await git.addConfig('user.email', 'test@example.com');
+    await fs.writeFile(path.join(repo, 'tracked'), 'initial');
+    await git.add('.').commit('initial');
+    await git.raw(['branch', 'feature']);
+    head = (await git.revparse(['feature'])).trim();
+});
+after(async () => { await handoffDb.destroy(); await fs.remove(root); });
+
+const registered = async (worktreePath: string) => (await git.raw(['worktree', 'list', '--porcelain'])).includes(worktreePath);
+
+function acquire(headSha: string) {
+    return createReviewRepositoryWorkspaceAcquirer({
+        state: { localRepoPath: undefined, worktreeInfo: undefined },
+        resolveTarget: () => target, githubToken: 'token', headSha, pullRequestNumber: 7, correlatedLogger: logger as never,
+    })();
+}
+
+test('the ambient strategy keeps an ordinary finished checkout', async () => {
+    // Control: without the disposable override, always_keep retains it.
+    const worktreePath = path.join(root, 'worktrees', 'owner', 'control');
+    await fs.ensureDir(path.dirname(worktreePath));
+    await git.raw(['worktree', 'add', worktreePath, 'feature']);
+    await cleanupWorktree(repo, worktreePath, 'feature', { success: true });
+    assert.equal(await fs.pathExists(worktreePath), true);
+    await git.raw(['worktree', 'remove', '--force', worktreePath]);
+});
+
+test('a reviewer checkout is removed on release despite always_keep', async () => {
+    const workspace = await acquire(head);
+    assert.equal(await fs.pathExists(workspace.path), true);
+    await workspace.release();
+    assert.equal(await fs.pathExists(workspace.path), false);
+    assert.equal(await registered(workspace.path), false);
+    assert.equal((await git.revparse(['refs/heads/feature'])).trim(), head, 'the branch is kept');
+});
+
+test('a reviewer checkout pinned behind its branch is removed on release despite always_keep', async () => {
+    await git.raw(['checkout', 'feature']);
+    await fs.writeFile(path.join(repo, 'tracked'), 'moved on');
+    await git.add('.').commit('moved on');
+    await git.raw(['checkout', 'main']);
+    const workspace = await acquire(head);
+    assert.equal((await simpleGit(workspace.path).revparse(['HEAD'])).trim(), head);
+    await workspace.release();
+    assert.equal(await fs.pathExists(workspace.path), false);
+});
+
+test('a disposable checkout that fails the reviewed-head check is removed despite always_keep', async () => {
+    const worktreeDirName = 'pr-7-review-repository-missing-head';
+    await assert.rejects(createPullRequestHeadWorktree({
+        target, authToken: 'token', worktreeDirName, requiredHeadSha: 'f'.repeat(40), removeOnFailure: true,
+    }), /does not contain the pull request head/);
+    const worktreePath = path.join(root, 'worktrees', 'owner', path.basename(repo), worktreeDirName);
+    assert.equal(await fs.pathExists(worktreePath), false);
+    assert.equal(await registered(worktreePath), false);
+});

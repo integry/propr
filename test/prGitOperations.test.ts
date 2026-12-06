@@ -92,7 +92,7 @@ describe('fork PR git operations', () => {
         );
 
         // `success: true` is never retained by keep_on_failure / keep_for_hours.
-        assert.deepEqual(calls.find(call => call.operation === 'cleanupWorktree')?.arguments[3], { deleteBranch: false, success: true });
+        assert.deepEqual(calls.find(call => call.operation === 'cleanupWorktree')?.arguments[3], { deleteBranch: false, success: true, retentionStrategy: 'always_delete' });
     });
 
     test('clones and creates the worktree from the PR head repository', async () => {
