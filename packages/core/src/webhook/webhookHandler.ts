@@ -199,20 +199,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
         async () => {
             try {
                 const octokit = await getAuthenticatedOctokit();
-                const response = await withRetry(
-                    () => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-                        owner,
-                        repo,
-                        issue_number: prNumber,
-                    }),
-                    retryConfigs.githubApi,
-                    'verify_ultrafix_label_removal',
-                );
+                const response = await withRetry(() => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: prNumber }),
+                    retryConfigs.githubApi, 'verify_ultrafix_label_removal');
                 const labels = response.data.labels as Array<string | { name?: string }>;
-                const labelPresent = labels.some(label =>
-                    (typeof label === 'string' ? label : label.name) === 'ultrafix',
-                );
-                return labelPresent;
+                return labels.some(label => (typeof label === 'string' ? label : label.name) === 'ultrafix');
             } catch (error) {
                 verificationError = error;
                 throw error;
@@ -222,15 +212,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
     );
     if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
     if (result === 'label_present') {
-        log.info(
-            { owner, repo, prNumber },
-            'Ignoring stale Ultrafix label-removal event after label was re-added',
-        );
+        log.info({ owner, repo, prNumber }, 'Ignoring stale Ultrafix label-removal event after label was re-added');
     } else if (result === 'unverified') {
-        log.warn(
-            { owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
-            'Failed to verify current Ultrafix label state; preserving loop state',
-        );
+        log.warn({ owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
+            'Failed to verify current Ultrafix label state; preserving loop state');
         throw verificationError ?? new Error('Failed to verify current Ultrafix label state');
     }
     return result === 'cleared';

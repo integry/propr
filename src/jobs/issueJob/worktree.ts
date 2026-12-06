@@ -14,6 +14,28 @@ import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
 import { redisClient } from './config.js';
 import { runIssueUpdateTurns } from './lateUpdates.js';
 
+type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
+type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
+
+/** Prompt with the body observed at trigger time; later edits arrive only through authorized intake. */
+function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBody: IssueRef['issueBodySnapshot']): CurrentIssueData {
+  if (!authorizedBody || authorizedBody.body === currentIssueData.data.body) return currentIssueData;
+  return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
+}
+
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number; since: number; applied: ReadonlySet<string> },
+  correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
+  const { pr, since, applied } = opened;
+  try {
+    await recordIssueUpdatePullRequest(redisClient, issueRef, pr);
+    // Capture arrivals between the final agent checkpoint and PR publication.
+    const unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
+    for (const update of unhandled) await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
+  } catch (error) {
+    correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request');
+  }
+}
+
 export async function executeWorktreeOperations(params: ExecuteWorktreeParams): Promise<ExecuteWorktreeResult> {
   const { job, context, octokit, currentIssueData, repoValidation, githubToken, repoUrl, localRepoPath } = params;
   const { issueRef, agentAlias, modelName, taskId, correlatedLogger, stateManager, AI_PROCESSING_TAG, AI_DONE_TAG, PR_LABEL } = context;
@@ -60,11 +82,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     comment.id === issueRef.retryCommentId || !comment.created_at || Date.parse(comment.created_at) < since);
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const authorizedBody = issueRef.issueBodySnapshot;
-  const promptIssue = authorizedBody && authorizedBody.body !== currentIssueData.data.body
-    ? { data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } }
-    : currentIssueData;
-  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: promptIssue, issueComments, visualPreviewSettings };
+  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: authorizedPromptIssue(currentIssueData, issueRef.issueBodySnapshot), issueComments, visualPreviewSettings };
   const terminalStates: string[] = [TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED];
   const activeState = async () => {
     const state = await stateManager.getTaskState(taskId);
@@ -99,17 +117,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
-  if (postProcessingResult?.pr) {
-    try {
-      const pr = postProcessingResult.pr.number;
-      await recordIssueUpdatePullRequest(redisClient, issueRef, pr);
-      // Capture arrivals between the final agent checkpoint and PR publication.
-      const unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
-      for (const update of unhandled) await directIssueUpdateToPullRequest(redisClient, issueRef, pr, update);
-    } catch (error) {
-      correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request');
-    }
-  }
+  if (postProcessingResult?.pr) await routeRemainingIssueUpdates(issueRef, { pr: postProcessingResult.pr.number, since, applied }, correlatedLogger);
 
   // Update file changes after post-processing to capture final state
   try {

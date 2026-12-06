@@ -189,6 +189,11 @@ function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger)
     return false;
 }
 
+/** The trigger-time body and the boundary after which issue updates go through authorized intake. */
+function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): { issueBodySnapshot?: { body: string | null }; issueUpdatesSince: number } {
+    return { ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}), issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp };
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -325,8 +330,7 @@ export async function processDetectedIssue(
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
             number: issue.number,
-            ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
-            issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
+            ...issueUpdateJobFields(issue, timestamp),
             ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
             triggeringLabel,
             correlationId: generateCorrelationId(),

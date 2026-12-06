@@ -233,6 +233,11 @@ function pullRequestLabelsFor(issueRef: Pick<IssueJobData, 'agentAlias' | 'model
     return modelLabel ? [prLabel, modelLabel] : [prLabel];
 }
 
+function withIssueUpdateSummary(body: string, count = 0): string {
+    if (count <= 0) return body;
+    return `${body}\n\n## Issue updates\n\nApplied ${count} maintainer update${count === 1 ? '' : 's'} received after this task was queued.`;
+}
+
 export async function createPullRequest(
     octokit: Octokit,
     issueRef: IssueJobData,
@@ -275,8 +280,7 @@ export async function createPullRequest(
         onError: message => recordPullRequestTemplateError({ stateManager: options.stateManager, taskId: options.taskId, message, correlatedLogger }),
         context: { jobId, issueNumber: issueRef.number },
     });
-    const count = options.issueUpdateCount ?? 0;
-    const basePrBody = count > 0 ? `${renderedBody}\n\n## Issue updates\n\nApplied ${count} maintainer update${count === 1 ? '' : 's'} received after this task was queued.` : renderedBody;
+    const basePrBody = withIssueUpdateSummary(renderedBody, options.issueUpdateCount);
     const prBody = withPullRequestStatusBlock(appendVisualPreviewSection(basePrBody, visualPreviewSection), statusBlock);
     const createdTitle = await initialPullRequestTitle(`${issueRef.repoOwner}/${issueRef.repoName}`, prTitle);
 
