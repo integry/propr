@@ -243,6 +243,24 @@ export async function processDetectedIssue(
     // producer verified an application of its own.
     triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger ?? cleanup.renewedTrigger) ?? triggeringLabel;
 
+    return enqueueDetectedIssue(issue, triggeringLabel, redisClient, { correlationId, correlatedLogger, repoFullName });
+}
+
+function checkActivePublisher(publisher: string, observed: Awaited<ReturnType<typeof observeIssueDispatch>>): DeliveryDisposition | undefined {
+    if (observed && observed.state !== 'terminal') return { status: 'ignored', reason: 'duplicate_delivery' };
+    const previous = observed && JSON.parse(observed.payload);
+    if (publisher !== previous?.correlationId && publisher !== previous?.pluginCommandIntent) {
+        // No durable work covers this delivery yet. A crashed publisher must
+        // not consume the webhook simply by leaving a short-lived Redis key.
+        throw new Error('Issue trigger publication is still in progress');
+    }
+}
+
+async function enqueueDetectedIssue(
+    issue: DetectedIssue, triggeringLabel: string, redisClient: Redis,
+    context: { correlationId: string; correlatedLogger: Logger; repoFullName: string },
+): Promise<DeliveryDisposition> {
+    const { correlationId, correlatedLogger, repoFullName } = context;
     // Command and follow-up publishers hold this short window while authorizing
     // and publishing their trigger. A delivery during publication must be retried.
     const queue = await getIssueQueue();
@@ -250,13 +268,8 @@ export async function processDetectedIssue(
     const windowKey = `issue:dedup:${issue.repoOwner}:${issue.repoName}:${issue.number}`;
     const publisher = await redisClient.get(windowKey);
     if (publisher) {
-        if (observed && observed.state !== 'terminal') return { status: 'ignored', reason: 'duplicate_delivery' };
-        const previous = observed && JSON.parse(observed.payload);
-        if (publisher !== previous?.correlationId && publisher !== previous?.pluginCommandIntent) {
-            // No durable work covers this delivery yet. A crashed publisher must
-            // not consume the webhook simply by leaving a short-lived Redis key.
-            throw new Error('Issue trigger publication is still in progress');
-        }
+        const disposition = checkActivePublisher(publisher, observed);
+        if (disposition) return disposition;
     }
 
     if (observed?.state === 'queued') return { status: 'ignored', reason: 'job_already_queued' };

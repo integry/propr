@@ -413,6 +413,17 @@ async function checkRetryable(db: Knex, input: IssueFollowupInput): Promise<Foll
   return null;
 }
 
+async function selectRetryTrigger(task: IssueFollowupInput['task'], issue: IssueData, issueNumber: number, deps: IssueFollowupDeps) {
+  const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
+  const triggers = await (deps.processingLabels ?? loadPrimaryProcessingLabels)();
+  const trigger = retryTrigger(task, labels, triggers);
+  if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');
+  if (labels.includes(`${trigger}-done`) || labels.includes(`${trigger}-cancelled`)) {
+    return refused(409, `Issue #${issueNumber} is marked ${labels.includes(`${trigger}-done`) ? 'done' : 'cancelled'}; remove that label before retrying.`);
+  }
+  return { trigger, triggers };
+}
+
 /**
  * Retries a failed issue-only implementation through the issue execution
  * path: the request is posted on the issue (the run reads issue comments as
@@ -436,13 +447,9 @@ export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input
   if (admissibleAt === null) {
     return refused(409, `Issue #${issueNumber}'s latest run is not recorded as finished, so a new trigger would not start a run. Refresh the task before retrying.`);
   }
-  const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
-  const triggers = await (deps.processingLabels ?? loadPrimaryProcessingLabels)();
-  const trigger = retryTrigger(task, labels, triggers);
-  if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');
-  if (labels.includes(`${trigger}-done`) || labels.includes(`${trigger}-cancelled`)) {
-    return refused(409, `Issue #${issueNumber} is marked ${labels.includes(`${trigger}-done`) ? 'done' : 'cancelled'}; remove that label before retrying.`);
-  }
+  const selection = await selectRetryTrigger(task, issue, issueNumber, deps);
+  if ('status' in selection) return selection;
+  const { trigger, triggers } = selection;
 
   // Re-applying records a trigger after the failure; an already present label
   // would emit no event, and submission-backed issues only rerun on a new one.

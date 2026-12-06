@@ -412,11 +412,10 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
       if (body.extensionProfile) await legacyExtensionReplay(req, row);
       if (!row) {
         const { agentAlias, model, routingLabel } = await resolveRouting(body);
-        const selection = { agentAlias, model, routingLabel };
         const octokit = await getOctokit();
         const [owner, repo] = repository.split('/');
         await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
-        const payload: SubmissionPayload = { instruction: body.instruction, ...selection, baseBranch: config.baseBranch,
+        const payload: SubmissionPayload = { instruction: body.instruction, agentAlias, model, routingLabel, baseBranch: config.baseBranch,
           trigger: (await processingLabels())[0] || 'AI', username: req.user!.username, todoIds: body.todoIds,
           ...submissionAutomation(body), ...submissionBudget(body), ...submissionExtensions(body) };
         let attachments: SubmissionAttachment[];

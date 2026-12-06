@@ -15,6 +15,7 @@ import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/sha
 
 interface CurrentIssueData {
     data: {
+        body?: unknown;
         labels: Array<{ name: string }>;
     };
 }
@@ -408,12 +409,6 @@ async function firstDispatchLabels(job: Job<IssueJobData>, storedData: IssueJobD
     return dispatchIssueLabels;
 }
 
-/** The orchestrating goal named by the issue body's parent marker, as child job data (#3480). */
-function admissionParentLink(issue: CurrentIssueData, target: IssueJobData): Pick<IssueJobData, 'agentAdmissionParent'> {
-    const scope = parentScopeFromIssueBody((issue.data as { body?: unknown }).body, target);
-    return { agentAdmissionParent: scope };
-}
-
 /**
  * No child carries a plugin command until the intent the job names is settled,
  * so a later label event cannot attach the same command to other work. A
@@ -434,9 +429,12 @@ async function handleDispatchFailure(
     error: unknown,
     context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
     deps: DispatcherDeps,
-): Promise<never> {
+): Promise<JobResult> {
     const { job, issueRef, submission, octokit, log } = context;
     const { id: jobId } = job;
+    if (issueRef.dispatchGeneration && error instanceof SupersededIssueDispatchError) {
+        return { status: 'skipped', reason: 'dispatch_superseded', issueNumber: issueRef.number };
+    }
     if (error instanceof UnknownAgentAliasError && octokit) {
         log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
         await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
@@ -447,12 +445,30 @@ async function handleDispatchFailure(
     }
     if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
     log.error({
-        jobId,
-        issue: issueRef.number,
-        errMessage: (error as Error).message,
-        stack: (error as Error).stack
+        jobId, issue: issueRef.number, errMessage: (error as Error).message, stack: (error as Error).stack
     }, 'Error in matrix dispatcher, job will fail and not dispatch children');
     throw error;
+}
+
+function buildDispatchChildren(
+    name: string, parent: IssueJobData, targets: Awaited<ReturnType<typeof resolveDispatchTargets>>,
+    delivery: { scope: string; removeAfterRun: boolean; dispatchId: string },
+): RetryRunChild[] {
+    const { scope, removeAfterRun } = delivery;
+    // Requested retries keep their per-child receipts across partial matrix delivery.
+    const prefix = !scope && parent.dispatchGeneration ? parent.dispatchId
+        : `issue-${parent.repoOwner}-${parent.repoName}-${parent.number}`;
+    return targets.basesToProcess.flatMap(base => targets.agentModelsToProcess.map(agent => ({
+        name,
+        data: {
+            ...parent, dispatchId: delivery.dispatchId, baseBranch: base.branch, baseLabel: base.label,
+            agentAlias: agent.agentAlias, modelName: agent.model, modelLabel: agent.label,
+        },
+        opts: {
+            jobId: `${prefix}-${agent.agentAlias}-${agent.model}-${base.branch}${scope}`,
+            removeOnComplete: removeAfterRun, removeOnFail: removeAfterRun,
+        },
+    })));
 }
 
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
@@ -471,8 +487,6 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');
 
     let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
-    let currentIssueData: CurrentIssueData;
-    let repoValidation: RepoValidationResult;
 
     try {
         await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
@@ -483,7 +497,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         );
 
         const issueClient = octokit;
-        currentIssueData = await deps.withRetry(
+        const currentIssueData = await deps.withRetry(
             () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
                 owner: issueRef.repoOwner,
                 repo: issueRef.repoName,
@@ -493,53 +507,27 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
-        repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
+        const repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
         if (!repoValidation.isValid) {
-            const errorMessage = repoValidation.error || 'Repository validation failed';
-            throw new Error(errorMessage);
+            throw new Error(repoValidation.error || 'Repository validation failed');
         }
 
-        const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
+        const targets = await resolveDispatchTargets(
             { currentIssueData, repoValidation, issueNumber: issueRef.number }, deps, correlatedLogger,
         );
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
-        const children: RetryRunChild[] = [];
-        // Explicit parent link from an orchestrating goal (#3480); never inferred from timing.
-        const parentLink = admissionParentLink(currentIssueData, issueRef);
-        for (const base of basesToProcess) {
-            for (const agentModel of agentModelsToProcess) {
-                const newJobData: IssueJobData = {
-                    ...issueRef,
-                    baseBranch: base.branch,
-                    baseLabel: base.label,
-                    agentAlias: agentModel.agentAlias,
-                    modelName: agentModel.model,
-                    modelLabel: agentModel.label,
-                    reasoningLevel,
-                    isChildJob: true,
-                    // A retried dispatch keeps its job ID so re-added children remain siblings.
-                    dispatchId: issueRef.dispatchId ?? jobId ?? correlationId,
-                    issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
-                    repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
-                    ...parentLink,
-                };
-
-                // A retry request has its own durable per-child receipt, even across a
-                // partial matrix delivery. Ordinary runs use the unique parent ID.
-                const scope = childRunSuffix(retryRequest, retry);
-                const prefix = !scope && issueRef.dispatchGeneration ? issueRef.dispatchId
-                    : `issue-${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}`;
-                const childJobId = `${prefix}-${agentModel.agentAlias}-${agentModel.model}-${base.branch}${scope}`;
-                children.push({ name: jobName, data: newJobData, opts: {
-                    jobId: childJobId,
-                    // Retain the initial delivery until its durable dispatch receipt exists.
-                    // Late webhook deliveries consult that receipt, even after queue cleanup.
-                    removeOnComplete: !submission && !issueRef.dispatchGeneration,
-                    removeOnFail: !submission && !issueRef.dispatchGeneration,
-                } });
-            }
-        }
+        const children = buildDispatchChildren(jobName, {
+            ...issueRef, isChildJob: true, reasoningLevel: targets.reasoningLevel,
+            issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
+            repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
+            agentAdmissionParent: parentScopeFromIssueBody(currentIssueData.data.body, issueRef),
+        }, targets, {
+            dispatchId: issueRef.dispatchId ?? jobId ?? correlationId,
+            scope: childRunSuffix(retryRequest, retry),
+            // Retain the initial delivery until its durable dispatch receipt exists.
+            removeAfterRun: !submission && !issueRef.dispatchGeneration,
+        });
 
         const receiptEventId = consumedTrigger(run, trigger);
         if (!await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) {
@@ -549,13 +537,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
         for (const child of children) {
             correlatedLogger.info({
-                jobId,
-                childJobId: child.opts.jobId,
-                issue: issueRef.number,
-                base: child.data.baseBranch,
-                agent: child.data.agentAlias,
-                model: child.data.modelName,
-                reasoningLevel
+                jobId, childJobId: child.opts.jobId, issue: issueRef.number, base: child.data.baseBranch,
+                agent: child.data.agentAlias, model: child.data.modelName, reasoningLevel: targets.reasoningLevel
             }, 'Enqueued child job');
         }
         const jobsEnqueued = children.length;
@@ -567,9 +550,6 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         return { status: 'dispatched', jobsEnqueued, issueNumber: issueRef.number };
 
     } catch (error) {
-        if (issueRef.dispatchGeneration && error instanceof SupersededIssueDispatchError) {
-            return { status: 'skipped', reason: 'dispatch_superseded', issueNumber: issueRef.number };
-        }
         return handleDispatchFailure(error, { job, issueRef, submission, octokit, log: correlatedLogger }, deps);
     }
 }
