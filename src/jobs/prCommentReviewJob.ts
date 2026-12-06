@@ -410,6 +410,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
+            // Ultrafix reviews carry it too: their re-reviews are the main case.
+            changesSinceReview: reviewContext.changesSinceReview,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,

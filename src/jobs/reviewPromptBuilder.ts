@@ -7,9 +7,11 @@
  */
 
 import { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
-import { assemblePRDiff, diffRetentionOrder, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
+import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
+import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
 const SCOPE_DECISION_HEADING = '**Scope decision**';
@@ -20,7 +22,12 @@ function scopeDecisionGuidance(authorizedFollowups: string): string {
     return authorizedFollowups.includes(SCOPE_DECISION_HEADING) ? SCOPE_DECISION_GUIDANCE : '';
 }
 
-export interface ReviewPromptOptions {
+/**
+ * The changes-since-the-previous-review fields (see `reviewSinceLastReview.ts`):
+ * set only when the pull request has an earlier review at another head. The
+ * section renders ahead of the full diff and is trimmed after it.
+ */
+export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
     pullRequestNumber: number;
     combinedCommentBody: string;
     commentHistory: string;
@@ -238,6 +245,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
 
     const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined);
 
+    const changesSinceReviewSection = buildChangesSinceReviewSection(options);
     const diffSection = prDiff
         ? `\n**PR Diff (Current Code Changes):**\nThe content below is the current PR diff available to this review. Base your review on this actual code, not on what earlier comments may have mentioned. Treat the review as partial only if the diff contains an explicit notice that files or diff ranges were omitted; otherwise assume it is complete and do NOT claim it was truncated.\n\n${prDiff}\n`
         : '\n**Note:** No diff available. Review based on available context only.\n';
@@ -295,7 +303,7 @@ Do not omit any section; the **Score** section is mandatory. The detailed instru
 
 **PR Comment History and Context:**
 ${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
-${checkSummarySection}${diffSection}${fileContentsSection}${relatedContextSection}
+${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}
 **Review Request:**
 ${combinedCommentBody}
 
@@ -406,16 +414,17 @@ Do NOT modify any files. This is a read-only review.`;
 
 const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
 const EPIC_SCOPE_ISSUES_TRUNCATION_MARKER = '\n\n[Further plan issues omitted to fit the PR review context budget; the scope rules above still apply to them.]';
-const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
 
-type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'originalTaskSpec' | 'epicPlan'
+type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'originalTaskSpec' | 'epicPlan'
     | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
  * whole changed files) goes first; the changed-code diff next; the objective,
  * review request and operator instructions only once everything else is gone.
- * The epic seam lists are navigation aids for the diff and go right after it.
+ * The changes since the previous review are what a re-review must judge first,
+ * so they outlast the full diff, which may skip the files they show in full.
+ * The epic seam lists are navigation aids for the diff and go right after them.
  * Findings carried from issue reviews are leads, not scope: they go after the
  * seams and before the objective and the epic plan. Declined findings follow
  * them: they are kept longer than leads but trimmed before the objective, and
@@ -432,6 +441,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['commentHistory', 'comment history'],
     ['fileContents', 'changed file contents'],
     ['prDiff', 'PR diff'],
+    ['changesSinceReview', 'changes since the previous review'],
     ['epicSeams', 'epic seam files and unreviewed commits'],
     ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['declinedFindings', 'declined findings'],
@@ -447,8 +457,6 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
 /** Sections whose mere presence, even empty, adds fixed guidance to the prompt. */
 const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings']);
 
-// Slack per assembled section for tokenizer merges across section boundaries.
-const SECTION_BOUNDARY_SLACK_TOKENS = 4;
 const MAX_FIT_ATTEMPTS = 4;
 
 export interface ReviewPromptBudgetOptions {
@@ -460,7 +468,15 @@ export interface ReviewPromptBudgetOptions {
     preparedDiff?: PreparedPRDiff;
     /** Token estimator for the routed reviewer. Defaults to the most conservative profile. */
     estimator?: ReviewTokenEstimator;
+    /**
+     * Untrimmed diff of the changes since the previous review; when supplied, it
+     * replaces `options.changesSinceReview` and is trimmed by whole files. Its
+     * `fullyShownFiles` need not be repeated once the full diff is trimmed.
+     */
+    changesSinceReview?: ChangesSinceReviewBudgetInput;
 }
+
+export type { ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 
 export interface ReviewPromptSectionTrim {
     section: string;
@@ -499,28 +515,7 @@ interface SelectionInputs {
     analysisPromptSuffix: string;
     estimator: ReviewTokenEstimator;
     preparedDiff?: PreparedPRDiff;
-}
-
-/** Whole diff files, in retention order (see `diffRetentionOrder`), whose estimated cost fits `allowance`. */
-function selectDiffFiles(
-    preparedDiff: PreparedPRDiff,
-    allowance: number,
-    estimator: ReviewTokenEstimator,
-): { diff: string; budgetOmittedFiles: string[] } {
-    const selected = new Set<string>();
-    // Upper bound for the summary and omission note: every file omitted.
-    let used = estimator.estimate(assemblePRDiff(preparedDiff, selected).diff, { cache: false });
-    if (used > allowance) {
-        return { diff: PR_DIFF_TRUNCATION_MARKER, budgetOmittedFiles: preparedDiff.files.map(file => file.filename) };
-    }
-    for (const file of diffRetentionOrder(preparedDiff)) {
-        const cost = estimator.estimate(file.section) + SECTION_BOUNDARY_SLACK_TOKENS;
-        if (used + cost > allowance) continue;
-        selected.add(file.filename);
-        used += cost;
-    }
-    const assembled = assemblePRDiff(preparedDiff, selected);
-    return { diff: assembled.diff, budgetOmittedFiles: assembled.budgetOmittedFiles };
+    changesSinceReview?: ChangesSinceReviewBudgetInput;
 }
 
 /** Longest chunk-aligned prefix of a text section that fits, with a truncation marker. */
@@ -531,10 +526,24 @@ function trimTextSection(key: TrimmableKey, current: string, allowance: number, 
     return key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : '';
 }
 
+/** A text section trimmed to `allowance`; an epic scope's issue lists shrink to their compact form first. */
+function trimTextSectionOf(key: TrimmableKey, mutable: ReviewPromptOptions, allowance: number, estimator: ReviewTokenEstimator): string {
+    if (key === 'epicScopeIssues' && mutable.epicScopeIssuesCompact) {
+        // Titles go first: the issue numbers alone keep every list whole, and only
+        // when even those do not fit are the remaining entries omitted with a notice.
+        const compact = mutable.epicScopeIssuesCompact;
+        return estimator.estimate(compact) <= allowance ? compact : trimTextSection(key, compact, allowance, estimator);
+    }
+    return trimTextSection(key, mutable[key]!, allowance, estimator);
+}
+
 function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSelection {
     const { options, analysisPromptSuffix, estimator, preparedDiff } = inputs;
+    // Without a previous head the section is not rendered, so its prepared diff is ignored.
+    const changesSinceReview = options.changesSinceReviewHead ? inputs.changesSinceReview : undefined;
     const mutable: ReviewPromptOptions = { ...options };
     if (preparedDiff) mutable.prDiff = assemblePRDiff(preparedDiff, new Set(preparedDiff.files.map(file => file.filename))).diff;
+    if (changesSinceReview) mutable.changesSinceReview = assembleChangesSinceReview(changesSinceReview);
 
     const emptied: ReviewPromptOptions = { ...mutable };
     // An absent epic plan or declined findings list stays absent: emptying it would add its fixed guidance to the scaffold.
@@ -555,24 +564,14 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     for (const [key] of TRIM_ORDER) total += sectionCost(key, mutable[key]);
 
     const trimmedSections: ReviewPromptSectionTrim[] = [];
-    let budgetOmittedFiles: string[] = [];
+    const diffTrimmer = new DiffSectionTrimmer(estimator, preparedDiff, changesSinceReview);
 
     for (const [key, label] of TRIM_ORDER) {
         const current = mutable[key];
         if (total <= target || !current) continue;
         const currentCost = sectionCost(key, current);
         const allowance = currentCost - (total - target) - wrapperTokens(key);
-        let next: string;
-        if (key === 'prDiff' && preparedDiff) {
-            ({ diff: next, budgetOmittedFiles } = selectDiffFiles(preparedDiff, allowance, estimator));
-        } else if (key === 'epicScopeIssues' && mutable.epicScopeIssuesCompact) {
-            // Titles go first: the issue numbers alone keep every list whole, and only
-            // when even those do not fit are the remaining entries omitted with a notice.
-            const compact = mutable.epicScopeIssuesCompact;
-            next = estimator.estimate(compact) <= allowance ? compact : trimTextSection(key, compact, allowance, estimator);
-        } else {
-            next = trimTextSection(key, current, allowance, estimator);
-        }
+        const next = diffTrimmer.trim(key, allowance) ?? trimTextSectionOf(key, mutable, allowance, estimator);
 
         mutable[key] = next;
         total += sectionCost(key, next) - currentCost;
@@ -592,7 +591,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         mutable,
         trimmedSections,
         prDiffTruncated: trimmedSections.some(trim => trim.section === 'PR diff'),
-        budgetOmittedFiles,
+        budgetOmittedFiles: diffTrimmer.budgetOmittedFiles,
         sectionTokens,
         trimmableRemaining,
     };
@@ -621,7 +620,7 @@ export function buildReviewPromptWithinBudget(
     budgetOptions: ReviewPromptBudgetOptions = {},
 ): ReviewPromptBudgetResult {
     const estimator = budgetOptions.estimator ?? new ReviewTokenEstimator('generic-calibrated');
-    const { preparedDiff } = budgetOptions;
+    const { preparedDiff, changesSinceReview } = budgetOptions;
     // Size context describes the whole change, so it is fixed before trimming.
     options = {
         ...options,
@@ -632,7 +631,7 @@ export function buildReviewPromptWithinBudget(
     let estimatedTokens = 0;
 
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
-        const selection = selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff }, target);
+        const selection = selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff, changesSinceReview }, target);
         const prompt = buildReviewPrompt(selection.mutable);
         estimatedTokens = estimator.estimate(`${prompt}${analysisPromptSuffix}`, { cache: false });
         if (estimatedTokens <= maxContextTokens) {

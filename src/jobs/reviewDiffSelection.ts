@@ -1,0 +1,94 @@
+/**
+ * Whole-file budget selection for the diff sections of a review prompt: the
+ * full base-to-head diff and the changes since the previous review (see
+ * `reviewSinceLastReview.ts`). Used by `selectWithinBudget` in
+ * `reviewPromptBuilder.ts`.
+ */
+
+import { assemblePRDiff, diffRetentionOrder, type PreparedPRDiff } from './prDiffFormatting.js';
+import { NO_CHANGES_SINCE_REVIEW_TEXT } from './reviewSinceLastReviewText.js';
+import type { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+
+export const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
+
+// Slack per assembled section for tokenizer merges across section boundaries.
+export const SECTION_BOUNDARY_SLACK_TOKENS = 4;
+
+export interface ChangesSinceReviewBudgetInput {
+    preparedDiff: PreparedPRDiff;
+    /** Files whose whole change the section shows; a trimmed full diff need not repeat them. */
+    fullyShownFiles: ReadonlySet<string>;
+}
+
+interface SelectedDiff { diff: string; budgetOmittedFiles: string[]; includedFiles: string[]; shownElsewhereFiles: string[] }
+
+/**
+ * Whole diff files, in retention order (see `diffRetentionOrder`), whose
+ * estimated cost fits `allowance`. Files in `shownElsewhere` (shown in full by
+ * the changes since the previous review) are not repeated and do not count as
+ * omitted; `emptyMarker` replaces the diff when not even its summary fits.
+ */
+export function selectDiffFiles(
+    preparedDiff: PreparedPRDiff,
+    allowance: number,
+    estimator: ReviewTokenEstimator,
+    { shownElsewhere, emptyMarker = PR_DIFF_TRUNCATION_MARKER }: { shownElsewhere?: ReadonlySet<string>; emptyMarker?: string } = {},
+): SelectedDiff {
+    const selected = new Set<string>();
+    // Upper bound for the summary and omission note: every file omitted.
+    let used = estimator.estimate(assemblePRDiff(preparedDiff, selected, shownElsewhere).diff, { cache: false });
+    if (used > allowance) {
+        return { diff: emptyMarker, budgetOmittedFiles: preparedDiff.files.map(file => file.filename), includedFiles: [], shownElsewhereFiles: [] };
+    }
+    for (const file of diffRetentionOrder(preparedDiff)) {
+        if (shownElsewhere?.has(file.filename)) continue;
+        const cost = estimator.estimate(file.section) + SECTION_BOUNDARY_SLACK_TOKENS;
+        if (used + cost > allowance) continue;
+        selected.add(file.filename);
+        used += cost;
+    }
+    const assembled = assemblePRDiff(preparedDiff, selected, shownElsewhere);
+    const shownElsewhereFiles = preparedDiff.files.filter(file => !selected.has(file.filename) && shownElsewhere?.has(file.filename)).map(file => file.filename);
+    return { diff: assembled.diff, budgetOmittedFiles: assembled.budgetOmittedFiles, includedFiles: assembled.includedFiles, shownElsewhereFiles };
+}
+
+/** The untrimmed changes since the previous review, or a sentence when none of the pull request's files changed. */
+export function assembleChangesSinceReview(input: ChangesSinceReviewBudgetInput): string {
+    const { preparedDiff } = input;
+    return assemblePRDiff(preparedDiff, new Set(preparedDiff.files.map(file => file.filename))).diff || NO_CHANGES_SINCE_REVIEW_TEXT;
+}
+
+/**
+ * Trims the two diff sections of one prompt by whole files and tracks the
+ * full-diff files the budget omitted. The full diff is trimmed first and may
+ * skip the files the changes since the previous review show in full; those
+ * count as omitted again once that section drops them too.
+ */
+export class DiffSectionTrimmer {
+    budgetOmittedFiles: string[] = [];
+    private shownElsewhereFiles: string[] = [];
+
+    constructor(
+        private readonly estimator: ReviewTokenEstimator,
+        private readonly preparedDiff: PreparedPRDiff | undefined,
+        private readonly changesSinceReview: ChangesSinceReviewBudgetInput | undefined,
+    ) {}
+
+    /** The trimmed section, or null when `key` is not a diff section with prepared files. */
+    trim(key: string, allowance: number): string | null {
+        if (key === 'prDiff' && this.preparedDiff) {
+            const selected = selectDiffFiles(this.preparedDiff, allowance, this.estimator, { shownElsewhere: this.changesSinceReview?.fullyShownFiles });
+            this.budgetOmittedFiles = selected.budgetOmittedFiles;
+            this.shownElsewhereFiles = selected.shownElsewhereFiles;
+            return selected.diff;
+        }
+        if (key === 'changesSinceReview' && this.changesSinceReview) {
+            const selected = selectDiffFiles(this.changesSinceReview.preparedDiff, allowance, this.estimator, { emptyMarker: '' });
+            const kept = new Set(selected.includedFiles);
+            this.budgetOmittedFiles = [...this.budgetOmittedFiles, ...this.shownElsewhereFiles.filter(file => !kept.has(file))];
+            this.shownElsewhereFiles = this.shownElsewhereFiles.filter(file => kept.has(file));
+            return selected.diff;
+        }
+        return null;
+    }
+}

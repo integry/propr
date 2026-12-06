@@ -470,3 +470,78 @@ describe('buildReviewPrompt — acceptance criteria', () => {
         assert.ok(result.prompt.includes('- AC2: Shows the checklist'));
     });
 });
+
+describe('buildReviewPromptWithinBudget — changes since the previous review', async () => {
+    const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+    const PREVIOUS = '0123456789abcdef0123456789abcdef01234567';
+    const HEADING = '**Changes since the previous review (head `0123456789ab`):**';
+    const file = (filename: string, lines: number, marker: string) => ({
+        filename, status: 'modified', additions: lines, deletions: 0,
+        patch: `@@ -0,0 +1,${lines} @@\n${`+const ${marker} = callChangedApi();\n`.repeat(lines)}`,
+    });
+    // A large pull request: the fix touched only src/fix.ts since the previous review.
+    const prFiles = [
+        file('src/fix.ts', 40, 'fixedValue'),
+        ...Array.from({ length: 12 }, (_, index) => file(`src/bulk${index}.ts`, 600, `bulk${index}`)),
+    ];
+    const sinceFiles = [file('src/fix.ts', 40, 'fixedValue')];
+    const budgetInputs = (fullyShown: string[]) => ({
+        preparedDiff: preparePRDiff(prFiles, Number.POSITIVE_INFINITY),
+        changesSinceReview: { preparedDiff: preparePRDiff(sinceFiles, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(fullyShown) },
+    });
+    const sectionOf = (prompt: string) => prompt.slice(prompt.indexOf(HEADING), prompt.indexOf('**PR Diff (Current Code Changes):**'));
+
+    test('shortens the full diff before the changes since the previous review', () => {
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', budgetInputs([]));
+        assert.ok(result.truncatedSections.includes('PR diff'));
+        assert.ok(!result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.prDiffTruncated);
+        assert.ok(sectionOf(result.prompt).includes('## src/fix.ts'));
+        assert.ok(!sectionOf(result.prompt).includes('omitted'));
+        assert.ok(result.estimatedTokens <= REVIEW_TOKEN_CEILING);
+    });
+
+    test('does not repeat a file the section shows in full once the full diff is trimmed', () => {
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', budgetInputs(['src/fix.ts']));
+        const fullDiff = result.prompt.slice(result.prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(!fullDiff.includes('## src/fix.ts'));
+        assert.ok(fullDiff.includes('Shown in full in the changes since the previous review (1):\n  - src/fix.ts'));
+        assert.ok(!result.budgetOmittedFiles.includes('src/fix.ts'), 'a file shown in full is not omitted from the review');
+        assert.ok(result.budgetOmittedFiles.length > 0);
+    });
+
+    test('keeps the full diff whole, with every file, when it fits', () => {
+        const small = [file('src/fix.ts', 3, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff(small, Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(small, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.deepEqual(result.truncatedSections, []);
+        const fullDiff = result.prompt.slice(result.prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(fullDiff.includes('## src/fix.ts'));
+    });
+
+    test('counts a skipped full-diff file as omitted once the section is trimmed too', () => {
+        const hugeFix = [file('src/fix.ts', 4_000, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff([...hugeFix, ...prFiles.slice(1)], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(hugeFix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.budgetOmittedFiles.includes('src/fix.ts'));
+        const section = sectionOf(result.prompt);
+        assert.ok(section.includes('Did not fit the review context budget (1):\n  - src/fix.ts'));
+        assert.ok(!section.includes('fixedValue'));
+        assert.ok(result.estimatedTokens <= REVIEW_TOKEN_CEILING);
+    });
+
+    test('an epic review gets the section and keeps its scope text unchanged', () => {
+        const epicScope = 'This is a repeat review: concentrate on the changes made since that review (head `0123456789ab`). Issues merged since the previous review: #1.';
+        const epic = { epicPlan: 'plan', epicScope, prDiff: 'diff' };
+        const without = buildReviewPrompt(baseOptions(epic));
+        const withSection = buildReviewPrompt(baseOptions({ ...epic, changesSinceReviewHead: PREVIOUS, changesSinceReview: '## src/fix.ts' }));
+        assert.ok(withSection.includes(HEADING));
+        assert.ok(withSection.includes(epicScope));
+        assert.equal(withSection.replace(/\n\*\*Changes since the previous review[\s\S]*?## src\/fix\.ts\n/, ''), without);
+    });
+});

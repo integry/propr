@@ -19,6 +19,7 @@ import type { AnalysisResult } from '@propr/core';
 import { fetchLinkedIssueContext, buildCommentHistory } from './prCommentJobHelpers.js';
 import { fetchAllComments, fetchPRFiles, fetchPRFileContents, formatFileContents } from './prCommentJobUtils.js';
 import { assemblePRDiff, preparePRDiff } from './prDiffFormatting.js';
+import { loadChangesSinceLastReview, type SinceReviewGitHub } from './reviewSinceLastReview.js';
 import type { PullRequestHead } from './prGitTarget.js';
 import {
     currentHeadChecksHaveFailures,
@@ -181,11 +182,16 @@ export async function fetchReviewContext(
         }, 'PR diff exceeded the diff size I/O guard; files were omitted independently of model context capacity');
     }
 
+    // Read for every pull request, epic or not; a failure only leaves the section out.
+    const changesSinceReviewPromise = loadChangesSinceLastReview(octokit as unknown as SinceReviewGitHub, {
+        repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
+    });
     const fileContentsMap = await fetchPRFileContents({ octokit, repoOwner, repoName, prHeadRef: prData.data.head.sha || prData.data.head.ref, files: prFiles });
     const fileContents = formatFileContents(fileContentsMap);
     correlatedLogger.info({ pullRequestNumber, filesWithContent: fileContentsMap.size, contentLength: fileContents.length }, 'Fetched full file contents');
 
     const checkContext = await checkSummaryPromise;
+    const changesSinceReview = await changesSinceReviewPromise;
     // PR file lists are addressed by PR number. Verify the snapshot did not
     // move while reading them before publishing an exact reviewed-head marker.
     const { data: currentPr } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
@@ -205,6 +211,8 @@ export async function fetchReviewContext(
          */
         prepareDiff,
         changedFilePaths: prFiles.map(file => file.filename),
+        /** Changes since the previous review of another head (see `reviewSinceLastReview.ts`); null without one. */
+        changesSinceReview,
         fileContents,
         ...checkContext,
     };
