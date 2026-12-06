@@ -21,6 +21,7 @@ export const SPECIALIZED_SETTING_NAMES = [
   'ultrafix_rating_goal',
   'ultrafix_max_cycles',
   'ultrafix_pause_seconds',
+  'ultrafix_stall_limit',
   'default_max_cost_usd',
   'default_max_plan_cost_usd',
   'plan_unattended_max_issues',

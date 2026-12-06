@@ -533,6 +533,14 @@ On an [epic PR](#epic-pull-requests) whose plan still has issues that are neithe
 
 A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning. Lines below the command become extra instructions for the cycles.
 
+#### Stall Stop
+
+The loop keeps a history of its reviews: the cycle, the score and the number of merge blockers each review raised. It also counts the reviews in a row since the best score last improved. A review that beats the best score resets the count to zero; a partial review, or one that reported no score, leaves it unchanged. [Automatic escalation](#automatic-escalation) does not reset it.
+
+When the count reaches the instance setting `ultrafix_stall_limit` (Settings → Ultrafix & escalation → Ultrafix, default `4`), the loop ends with the outcome `stalled` before starting another fix. For example, with the default limit a loop whose reviews score 4, 5, 6, 5, 6, 6, 6 stops after the seventh review. The stop comment shows a table of cycle, score and blocker count, states how many reviews the score has not improved for, and asks a person to look at whether the findings are converging or the approach needs to change: record a decision with [`/scope`](#scope), then run `/ultrafix` to resume. Its completion status is not `succeeded`, so the PR does not become eligible for auto-merge through Ultrafix.
+
+Set `ultrafix_stall_limit` to `0` to turn the stall stop off; the loop then runs until its goal or its maximum cycles as before.
+
 #### Automatic Escalation
 
 Settings → Ultrafix & escalation → Ultrafix provides an instance-wide escalation policy, disabled by default. It does not add repository or PR overrides.
@@ -602,7 +610,7 @@ The loop is controlled by the visible `ultrafix` PR label, which acts as a circu
 #### Completion
 
 - **Goal reached**: the `ultrafix` label is removed. If the PR belongs to a planned issue labeled `auto-merge`, ProPR re-enables GitHub auto-merge on the PR.
-- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
+- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), a review score that stopped improving (`stalled`, see [Stall stop](#stall-stop)), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
 - **Style-only findings**: when every merge blocker in the latest review has category `style`, Ultrafix schedules no further fix and stops with the "stopped before reaching its goal" comment, which says only stylistic findings remain. The goal is not counted as reached, because the review still has blockers. Review the remaining findings yourself, or run [`/fix`](#fix) for the ones worth applying. A review that mixes `style` blockers with any other category continues the loop as usual.
 
 Reserve `/ultrafix` for stronger cleanup passes. For small edits and direct changes, a normal PR comment is usually better.

@@ -147,6 +147,11 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   ultrafix_pause_seconds: number;
 
   /**
+   * Consecutive ultrafix reviews without a better score before the loop ends as stalled (0 = off).
+   */
+  ultrafix_stall_limit: number;
+
+  /**
    * Instance default per-run spend cap in USD (0 = no cap).
    */
   default_max_cost_usd?: number;
@@ -329,6 +334,11 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_pause_seconds?: number;
 
   /**
+   * Consecutive ultrafix reviews without a better score before the loop ends as stalled (0 = off).
+   */
+  ultrafix_stall_limit?: number;
+
+  /**
    * Instance default per-run spend cap in USD (0 = no cap).
    */
   default_max_cost_usd?: number;
@@ -420,6 +430,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_rating_goal",
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
+  "ultrafix_stall_limit",
   "default_max_cost_usd",
   "default_max_plan_cost_usd",
   "plan_unattended_max_issues",
@@ -567,6 +578,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
+    case "ultrafix_stall_limit":
     case "ultrafix_pause_seconds": {
       if (!/^\d+$/.test(value)) {
         throw new Error(`Invalid value for ${key}: must be a non-negative integer`);

@@ -63,8 +63,11 @@ export function isRepositoryEventType(domain: unknown, type: unknown): boolean {
  * `findings_disputed`: a finding a fix cycle declined was raised again, the next
  * fix cycle did not resolve it, and a review raised it a third time. The
  * implementer and the reviewer disagree and a person must decide; not a success.
+ *
+ * `stalled`: the review score did not improve for `ultrafix_stall_limit`
+ * consecutive reviews, so the loop ended before another fix; not a success.
  */
-export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed', 'epic_incomplete', 'findings_disputed'] as const;
+export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed', 'epic_incomplete', 'findings_disputed', 'stalled'] as const;
 export type UltrafixOutcome = (typeof ULTRAFIX_OUTCOMES)[number];
 
 export function isUltrafixOutcome(value: unknown): value is UltrafixOutcome {

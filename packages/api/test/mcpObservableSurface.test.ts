@@ -314,7 +314,7 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     // Reasons fix_review_findings gives for an identifier it cannot locate.
     'not_in_review', 'consumed', 'expired',
     // Instance settings the omitted ultrafix bounds resolve from.
-    'ultrafix_rating_goal', 'ultrafix_max_cycles', 'goal', 'maxCycles',
+    'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_stall_limit', 'goal', 'maxCycles',
     // Input fields and categories accepted by generate_repository_improvements.
     'branch', 'categories', 'architecture', 'documentation', 'performance', 'scalability', 'security', 'testing',
     // Agent run receipt fields, run states, autonomy modes and capabilities of the agent run tools.
@@ -353,7 +353,7 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'ultrafix_active', 'ultrafix_pending', 'ultrafix_failed', 'ultrafix_succeeded', 'ultrafix_state_unavailable', 'ultrafix_not_requested',
     'no_active_work', 'propr_work_active', 'active_work_unavailable',
     'armed', 'skipped_protected_path', 'skipped_disabled', 'skipped_empty_diff', 'skipped_policy_invalid', 'skipped_diff_unavailable', 'auto_merge_not_requested', 'auto_merge_request_unavailable', 'pull_request_changed',
-    'eligible', 'ineligible', 'transient', 'pr_label', 'linked_issue_label', 'no_auto_merge_label', 'epic_without_label', 'epic_incomplete', 'findings_disputed', 'epic_progress_unavailable',
+    'eligible', 'ineligible', 'transient', 'pr_label', 'linked_issue_label', 'no_auto_merge_label', 'epic_without_label', 'epic_incomplete', 'findings_disputed', 'stalled', 'epic_progress_unavailable',
     'ultrafix_not_succeeded', 'linked_issue_unavailable',
     // Outcomes, filters, domains and event types of list_repository_events and wait_repository_events.
     'events', 'timeout', 'domains', 'types', 'domain', 'type', 'payload',

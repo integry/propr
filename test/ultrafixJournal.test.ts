@@ -5,6 +5,7 @@ import { evalUltrafixScript } from './fixtures/ultrafixRedisDouble.js';
 import { startLoop, completeLoop, stopLoop } from '../src/jobs/ultrafixOrchestrationService.js';
 import { setUltrafixJournalWriter, ULTRAFIX_EPIC_INCOMPLETE_REASON, ultrafixOutcomeFromCompletion } from '../src/jobs/ultrafixJournal.js';
 import { disputedFindingsReason } from '../src/jobs/ultrafixFindingDisputes.js';
+import { reviewStallStop } from '../src/jobs/ultrafixStall.js';
 import { up as createJournal } from '../packages/core/src/db/migrations/20261112160000_create_repository_events.js';
 import { appendRepositoryEvent, listRepositoryEvents } from '../packages/core/src/services/repositoryEventJournal.js';
 
@@ -104,4 +105,18 @@ test('a run ended by a partial epic review that met the goal is coded epic_incom
 
 test('a run stopped on a finding raised a third time after a decline is coded findings_disputed', () => {
     assert.equal(ultrafixOutcomeFromCompletion('failed', disputedFindingsReason([{ id: 'F2', declinedId: 'F3', title: 't', reviewerPosition: 'p' }])), 'findings_disputed');
+});
+
+test('a run stopped because its review score stopped improving is coded stalled', () => {
+    const reason = reviewStallStop({ stalledReviews: 4, stallBestScore: 6 }, 4)!.reason;
+    assert.equal(ultrafixOutcomeFromCompletion('failed', reason), 'stalled');
+});
+
+test('a stalled loop journals ultrafix_ended with the outcome stalled', async () => {
+    const redis = createMockRedis();
+    await startLoop(redis as never, loop, false);
+    await completeLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, completionStatus: 'failed',
+        completionReason: reviewStallStop({ stalledReviews: 4, stallBestScore: 6 }, 4)!.reason, finalScore: 6 });
+    const ended = (await journal()).find(event => event.type === 'ultrafix_ended');
+    assert.equal((ended?.payload as { outcome?: string }).outcome, 'stalled');
 });

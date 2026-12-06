@@ -87,6 +87,7 @@ const ULTRAFIX_OUTCOMES: Record<string, { text: string; tone: NotificationTone }
   stopped: { text: 'was stopped', tone: 'warning' },
   failed: { text: 'failed', tone: 'failure' },
   epic_incomplete: { text: 'met its goal on an incomplete epic', tone: 'warning' },
+  stalled: { text: 'stopped improving', tone: 'warning' },
 };
 const TASK_KINDS: Record<string, string> = {
   implementation: 'Implementation task', 'follow-up': 'Follow-up task', review: 'Review task', 'merge-conflict': 'Merge conflict task', automation: 'Automation run',

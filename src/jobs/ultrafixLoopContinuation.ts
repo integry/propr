@@ -11,6 +11,7 @@ import { recordUltrafixEscalationReview } from './ultrafixEscalation.js';
 import type { Redis } from 'ioredis';
 import {
     getAuthenticatedOctokit,
+    loadUltrafixStallLimit,
     withRetry,
     retryConfigs,
     type UltrafixCommandMeta,
@@ -45,6 +46,7 @@ import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
 import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
 import { getNextStepNumber } from './ultrafixResumeClaim.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
+import type { UltrafixStallFields } from './ultrafixStall.js';
 import {
     disputedFindings as findDisputedFindings, loadPriorDeclineLookup, type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding,
 } from './ultrafixFindingDisputes.js';
@@ -188,6 +190,8 @@ interface CollectedReviewOutput {
     findingCategories: ReviewFindingCategory[];
     /** Findings of this review raised a third time after a decline. */
     disputedFindings?: UltrafixDisputedFinding[];
+    /** Score history and stall count after this review was recorded. */
+    stall?: UltrafixStallFields;
 }
 
 /** Reads the PR's own declines only when a finding raises one again; an unreadable reader leaves them unknown. */
@@ -227,6 +231,10 @@ async function collectReviewOutput(
             currentReviewResultCount: params.currentReviewResultCount ?? 0,
         });
         let disputedFindings: UltrafixDisputedFinding[] = [];
+        let stall: UltrafixStallFields | undefined;
+        const findingCategories = pendingState.reviewStatus === 'valid_with_blockers'
+            ? pendingState.unprocessedComments.flatMap(comment => comment.actionableFindings.map(finding => finding.category))
+            : [];
         if (pendingState.reviewStatus !== 'invalid') {
             const priorDecline = await priorDeclineReader(params, allComments, pendingState.unprocessedComments);
             const findings = pendingState.unprocessedComments.flatMap(comment =>
@@ -247,13 +255,14 @@ async function collectReviewOutput(
                 workEpoch: params.ultrafixMeta?.workEpoch ?? 0,
                 score: pendingState.latestScore,
                 findings,
+                review: { blockers: findingCategories.length, isPartial: pendingState.isPartial },
             });
+            if (recorded) {
+                stall = { scoreHistory: recorded.scoreHistory, stalledReviews: recorded.stalledReviews, stallBestScore: recorded.stallBestScore };
+            }
             disputedFindings = pendingState.reviewStatus === 'valid_with_blockers'
                 ? findDisputedFindings(recorded?.findingLifecycle, findings) : [];
         }
-        const findingCategories = pendingState.reviewStatus === 'valid_with_blockers'
-            ? pendingState.unprocessedComments.flatMap(comment => comment.actionableFindings.map(finding => finding.category))
-            : [];
         correlatedLogger.info(
             {
                 pullRequestNumber,
@@ -261,6 +270,7 @@ async function collectReviewOutput(
                 reviewStatus: pendingState.reviewStatus,
                 isPartial: pendingState.isPartial,
                 findingCategories,
+                stalledReviews: stall?.stalledReviews,
                 goal,
             },
             'Ultrafix loop: parsed latest review output',
@@ -271,6 +281,7 @@ async function collectReviewOutput(
             isPartial: pendingState.isPartial,
             findingCategories,
             ...(disputedFindings.length > 0 && { disputedFindings }),
+            ...(stall && { stall }),
         };
     } catch (err) {
         correlatedLogger.warn(
@@ -279,6 +290,19 @@ async function collectReviewOutput(
         );
         return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
     }
+}
+
+/** The next-action decision after a step; a recorded review's history and stall count decide the stall stop. */
+async function decideNextAction(
+    state: UltrafixLoopState,
+    review: CollectedReviewOutput,
+): Promise<{ state: UltrafixLoopState; decision: ReturnType<typeof determineNextAction> }> {
+    const current = review.stall ? { ...state, ...review.stall } : state;
+    const decision = determineNextAction(current, review.latestScore, review.reviewStatus, {
+        isPartial: review.isPartial, findingCategories: review.findingCategories, disputedFindings: review.disputedFindings,
+        stallLimit: review.stall ? await loadUltrafixStallLimit() : 0,
+    });
+    return { state: current, decision };
 }
 
 async function applyReviewEscalation(
@@ -402,10 +426,9 @@ export async function continueUltrafixLoop(
     }
 
     // 5. Determine next action
-    const decision = determineNextAction(updatedState, latestScore, reviewStatus, {
-        isPartial, findingCategories: review.findingCategories, disputedFindings: review.disputedFindings,
-    });
-    updatedState = await applyReviewEscalation(params, updatedState, review, decision);
+    const decided = await decideNextAction(updatedState, review);
+    const { decision } = decided;
+    updatedState = await applyReviewEscalation(params, decided.state, review, decision);
     if (!updatedState) return { continued: false, reason: 'ultrafix_superseded' };
     correlatedLogger.info(
         { pullRequestNumber, nextAction: decision.action, reason: decision.reason, latestScore, isPartial },
@@ -423,6 +446,7 @@ export async function continueUltrafixLoop(
             decisionReason: decision.reason,
             styleFindingsOnly: decision.styleFindingsOnly,
             disputedFindings: decision.disputedFindings,
+            stalled: decision.stalled,
         });
     }
 

@@ -35,3 +35,16 @@ test('rejects invalid toggles, counts, lists, and unavailable models atomically'
         assert.deepEqual(result.saves, []);
     }
 });
+
+test('validates and saves the stall limit, where 0 turns the stall stop off', async () => {
+    const off = await extractSettingSaves({ ultrafix_stall_limit: 0 });
+    assert.equal(off.error, undefined);
+    assert.deepEqual(off.saves, [{ name: 'ultrafix_stall_limit' }]);
+    assert.equal(off.normalized.ultrafix_stall_limit, 0);
+    assert.equal((await extractSettingSaves({ ultrafix_stall_limit: 6 })).normalized.ultrafix_stall_limit, 6);
+    for (const value of [-1, 1.5, 'four']) {
+        const result = await extractSettingSaves({ ultrafix_stall_limit: value });
+        assert.match(result.error ?? '', /ultrafix_stall_limit must be a safe integer >= 0/);
+        assert.deepEqual(result.saves, []);
+    }
+});
