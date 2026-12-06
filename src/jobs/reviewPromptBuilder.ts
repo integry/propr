@@ -11,6 +11,7 @@ import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffF
 import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+import { trimReviewTextSection } from './reviewTextSectionTrim.js';
 import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
 
@@ -441,9 +442,6 @@ Do NOT modify any files. This is a read-only review.`;
     return prompt;
 }
 
-const TRUNCATION_MARKER = '\n\n[Context truncated to fit the PR review context budget.]';
-const EPIC_SCOPE_ISSUES_TRUNCATION_MARKER = '\n\n[Further plan issues omitted to fit the PR review context budget; the scope rules above still apply to them.]';
-
 type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'addressedFindings' | 'originalTaskSpec' | 'epicPlan'
     | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
@@ -554,25 +552,6 @@ interface SelectionInputs {
     changesSinceReview?: ChangesSinceReviewBudgetInput;
 }
 
-/** Longest chunk-aligned prefix of a text section that fits, with a truncation marker. */
-function trimTextSection(key: TrimmableKey, current: string, allowance: number, estimator: ReviewTokenEstimator): string {
-    const marker = key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : key === 'epicScopeIssues' ? EPIC_SCOPE_ISSUES_TRUNCATION_MARKER : TRUNCATION_MARKER;
-    const prefixLength = allowance > 0 ? estimator.fitPrefixLength(current, allowance - estimator.estimate(marker)) : 0;
-    if (prefixLength > 0) return `${current.slice(0, prefixLength)}${marker}`;
-    return key === 'prDiff' ? PR_DIFF_TRUNCATION_MARKER : '';
-}
-
-/** A text section trimmed to `allowance`; an epic scope's issue lists shrink to their compact form first. */
-function trimTextSectionOf(key: TrimmableKey, mutable: ReviewPromptOptions, allowance: number, estimator: ReviewTokenEstimator): string {
-    if (key === 'epicScopeIssues' && mutable.epicScopeIssuesCompact) {
-        // Titles go first: the issue numbers alone keep every list whole, and only
-        // when even those do not fit are the remaining entries omitted with a notice.
-        const compact = mutable.epicScopeIssuesCompact;
-        return estimator.estimate(compact) <= allowance ? compact : trimTextSection(key, compact, allowance, estimator);
-    }
-    return trimTextSection(key, mutable[key]!, allowance, estimator);
-}
-
 function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSelection {
     const { options, analysisPromptSuffix, estimator, preparedDiff } = inputs;
     // Without a previous head the section is not rendered, so its prepared diff is ignored.
@@ -601,13 +580,26 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
 
     const trimmedSections: ReviewPromptSectionTrim[] = [];
     const diffTrimmer = new DiffSectionTrimmer(estimator, preparedDiff, changesSinceReview);
+    // Dropping files from the changes since the previous review invalidates the full
+    // diff's "shown in full above" notice for them. Select the full diff again within
+    // the room it already had, so those files read as omitted and the total does not grow.
+    const reselectStalePRDiff = (): void => {
+        if (!diffTrimmer.prDiffStale || !mutable.prDiff) return;
+        const prDiffCost = sectionCost('prDiff', mutable.prDiff);
+        const revised = diffTrimmer.trim('prDiff', prDiffCost + Math.max(0, target - total) - wrapperTokens('prDiff'))!;
+        total += sectionCost('prDiff', revised) - prDiffCost;
+        mutable.prDiff = revised;
+        const prDiffTrim = trimmedSections.find(trim => trim.section === 'PR diff');
+        if (prDiffTrim) prDiffTrim.keptTokens = revised ? estimator.estimate(revised) : 0;
+    };
 
     for (const [key, label] of TRIM_ORDER) {
         const current = mutable[key];
         if (total <= target || !current) continue;
         const currentCost = sectionCost(key, current);
         const allowance = currentCost - (total - target) - wrapperTokens(key);
-        const next = diffTrimmer.trim(key, allowance) ?? trimTextSectionOf(key, mutable, allowance, estimator);
+        const next = diffTrimmer.trim(key, allowance)
+            ?? trimReviewTextSection(key, { current, compact: key === 'epicScopeIssues' ? mutable.epicScopeIssuesCompact : undefined }, allowance, estimator);
 
         mutable[key] = next;
         total += sectionCost(key, next) - currentCost;
@@ -616,17 +608,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
             originalTokens: estimator.estimate(current),
             keptTokens: next ? estimator.estimate(next) : 0,
         });
-        // Dropping files from the changes since the previous review invalidates the full
-        // diff's "shown in full above" notice for them. Select the full diff again within
-        // the room it already had, so those files read as omitted and the total does not grow.
-        if (key === 'changesSinceReview' && diffTrimmer.prDiffStale && mutable.prDiff) {
-            const prDiffCost = sectionCost('prDiff', mutable.prDiff);
-            const revised = diffTrimmer.trim('prDiff', prDiffCost + Math.max(0, target - total) - wrapperTokens('prDiff'))!;
-            total += sectionCost('prDiff', revised) - prDiffCost;
-            mutable.prDiff = revised;
-            const prDiffTrim = trimmedSections.find(trim => trim.section === 'PR diff');
-            if (prDiffTrim) prDiffTrim.keptTokens = revised ? estimator.estimate(revised) : 0;
-        }
+        if (key === 'changesSinceReview') reselectStalePRDiff();
     }
 
     const sectionTokens: Record<string, number> = { scaffold: scaffoldTokens };
