@@ -20,6 +20,7 @@ import { fetchLinkedIssueContext, buildCommentHistory } from './prCommentJobHelp
 import { fetchAllComments, fetchPRFiles, fetchPRFileContents, formatFileContents } from './prCommentJobUtils.js';
 import { assemblePRDiff, preparePRDiff } from './prDiffFormatting.js';
 import { loadChangesSinceLastReview, type SinceReviewGitHub } from './reviewSinceLastReview.js';
+import { filesChangedSinceReview } from './reviewSinceLastReviewText.js';
 import type { PullRequestHead } from './prGitTarget.js';
 import {
     currentHeadChecksHaveFailures,
@@ -156,10 +157,22 @@ export async function fetchReviewContext(
     correlatedLogger.info({ pullRequestNumber }, 'Fetching PR diff for review');
     const prFiles = await fetchPRFiles({ octokit, repoOwner, repoName, pullRequestNumber });
     const ioGuard = resolveReviewDiffIoGuard();
+    // Read for every pull request, epic or not; a failure only leaves the section out.
+    const changesSinceReviewPromise = loadChangesSinceLastReview(octokit as unknown as SinceReviewGitHub, {
+        repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, baseSha: prData.data.base?.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
+    });
+    const fileContentsMap = await fetchPRFileContents({ octokit, repoOwner, repoName, prHeadRef: prData.data.head.sha || prData.data.head.ref, files: prFiles });
+    const fileContents = formatFileContents(fileContentsMap);
+    correlatedLogger.info({ pullRequestNumber, filesWithContent: fileContentsMap.size, contentLength: fileContents.length }, 'Fetched full file contents');
+
+    const checkContext = await checkSummaryPromise;
+    const changesSinceReview = await changesSinceReviewPromise;
     // Untrimmed apart from the I/O guard: each reviewer selects what fits its
-    // own token budget when its prompt is assembled.
+    // own token budget when its prompt is assembled. Files changed since the
+    // previous review are kept ahead of the other files of their tier.
+    const recentFiles = filesChangedSinceReview(changesSinceReview);
     const prepareDiff = (priorityFiles?: ReadonlySet<string>) => {
-        const prepared = preparePRDiff(prFiles, ioGuard.maxChars, priorityFiles);
+        const prepared = preparePRDiff(prFiles, ioGuard.maxChars, priorityFiles, recentFiles);
         return { preparedDiff: prepared, prDiff: assemblePRDiff(prepared, new Set(prepared.files.map(file => file.filename))).diff };
     };
     const { preparedDiff, prDiff } = prepareDiff();
@@ -168,6 +181,7 @@ export async function fetchReviewContext(
         fileCount: prFiles.length,
         diffFilesWithPatch: preparedDiff.files.length,
         diffLength: prDiff.length,
+        recentFileCount: recentFiles.size,
         ioGuardMaxChars: ioGuard.maxChars,
         ioGuardSource: ioGuard.source,
         missingPatchFileCount: preparedDiff.missingPatchFiles.length,
@@ -182,16 +196,6 @@ export async function fetchReviewContext(
         }, 'PR diff exceeded the diff size I/O guard; files were omitted independently of model context capacity');
     }
 
-    // Read for every pull request, epic or not; a failure only leaves the section out.
-    const changesSinceReviewPromise = loadChangesSinceLastReview(octokit as unknown as SinceReviewGitHub, {
-        repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, baseSha: prData.data.base?.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
-    });
-    const fileContentsMap = await fetchPRFileContents({ octokit, repoOwner, repoName, prHeadRef: prData.data.head.sha || prData.data.head.ref, files: prFiles });
-    const fileContents = formatFileContents(fileContentsMap);
-    correlatedLogger.info({ pullRequestNumber, filesWithContent: fileContentsMap.size, contentLength: fileContents.length }, 'Fetched full file contents');
-
-    const checkContext = await checkSummaryPromise;
-    const changesSinceReview = await changesSinceReviewPromise;
     // PR file lists are addressed by PR number. Verify the snapshot did not
     // move while reading them before publishing an exact reviewed-head marker.
     const { data: currentPr } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
@@ -207,7 +211,8 @@ export async function fetchReviewContext(
         preparedDiff,
         /**
          * Re-select this snapshot's patches under the I/O guard with priority files (an epic
-         * review's seam and unreviewed files) kept ahead of the other files of their tier.
+         * review's seam and unreviewed files) kept ahead of the other files of their tier,
+         * and files changed since the previous review after them.
          */
         prepareDiff,
         changedFilePaths: prFiles.map(file => file.filename),

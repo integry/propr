@@ -137,14 +137,20 @@ test('review context carries the changes since the previous review of any pull r
     const params = { repoOwner: 'acme', repoName: 'repo', pullRequestNumber: 42, correlationId: 'fixture', correlatedLogger: { info() {}, warn() {}, debug() {} } };
 
     previousReview = null;
-    assert.equal((await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview, null, 'a first review has no section');
+    const first = await fetchReviewContext(octokit as never, data, params as never);
+    assert.equal(first.changesSinceReview, null, 'a first review has no section');
+    assert.equal(first.preparedDiff.recentFiles, undefined, 'a first review has no recently changed files');
 
     previousReview = { headSha: head, mergedIssues: null };
     assert.equal((await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview, null, 'an unchanged head has no section');
     assert.equal(compareCalls.length, 0);
 
     previousReview = { headSha: previous, mergedIssues: null };
-    const changes = (await fetchReviewContext(octokit as never, data, params as never)).changesSinceReview;
+    const withChanges = await fetchReviewContext(octokit as never, data, params as never);
+    const changes = withChanges.changesSinceReview;
+    // A trimmed full diff keeps the files changed since the previous review first, epic or not.
+    assert.deepEqual([...withChanges.preparedDiff.recentFiles!], ['src/config.ts']);
+    assert.deepEqual([...withChanges.prepareDiff(new Set(['src/huge.ts'])).preparedDiff.recentFiles!], ['src/config.ts']);
     assert.equal(compareCalls.at(-1)!.basehead, `${previous}...${head}`);
     assert.equal(changes?.status, 'changes');
     if (changes?.status === 'changes') assert.deepEqual(changes.preparedDiff.files.map(file => file.filename), ['src/config.ts']);

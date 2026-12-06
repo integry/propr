@@ -3,7 +3,7 @@
  * dependencies so prompt budgeting can be exercised without @propr/core.
  */
 
-import { isBinaryFile, isDocumentationFile, isGeneratedOrVendorFile, isLockfile } from '@propr/shared';
+import { isBinaryFile, isDocumentationFile, isGeneratedOrVendorFile, isLockfile, isTestFile } from '@propr/shared';
 
 export interface PRFile {
     filename: string;
@@ -75,18 +75,28 @@ export interface PreparedPRDiff {
      * are kept, never the order of the diff text.
      */
     priorityFiles?: ReadonlySet<string>;
+    /**
+     * Files changed since the previous review. A reviewer's budget keeps them
+     * ahead of the other files of their tier and priority; like
+     * `priorityFiles`, this never changes the order of the diff text.
+     */
+    recentFiles?: ReadonlySet<string>;
 }
 
 /**
  * The order in which a reviewer's budget retains files: the prepared order,
- * with priority files moved ahead of the other files of their tier.
+ * with priority files (an epic review's seam and unreviewed files) moved ahead
+ * of the other files of their tier, then files changed since the previous
+ * review ahead of the rest of their tier and priority.
  */
 export function diffRetentionOrder(prepared: PreparedPRDiff): PreparedPRDiffFile[] {
     const priority = prepared.priorityFiles;
-    if (!priority || priority.size === 0) return prepared.files;
-    const rank = (file: PreparedPRDiffFile): number => (priority.has(file.filename) ? 0 : 1);
-    // Stable: within a tier and priority, the size order of `preparePRDiff` holds.
-    return [...prepared.files].sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0) || rank(a) - rank(b));
+    const recent = prepared.recentFiles;
+    if ((!priority || priority.size === 0) && (!recent || recent.size === 0)) return prepared.files;
+    const rank = (file: PreparedPRDiffFile): number => (priority?.has(file.filename) ? 0 : 1);
+    const recency = (file: PreparedPRDiffFile): number => (recent?.has(file.filename) ? 0 : 1);
+    // Stable: within a tier, priority and recency, the size order of `preparePRDiff` holds.
+    return [...prepared.files].sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0) || rank(a) - rank(b) || recency(a) - recency(b));
 }
 
 export interface AssembledPRDiff {
@@ -104,9 +114,13 @@ export interface AssembledPRDiff {
  * Prepare every patch that fits the in-memory I/O guard. Patches are selected
  * for the guard in retention order (see `diffRetentionOrder`), so a priority
  * file of an epic review is kept ahead of the other files of its tier; the
- * diff text and the omission list keep the size order either way.
+ * diff text and the omission list keep the size order either way. Files
+ * changed since the previous review (`recentFiles`) are likewise kept ahead
+ * of the other files of their tier and priority.
  */
-export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number, priorityFiles?: ReadonlySet<string>): PreparedPRDiff {
+export function preparePRDiff(
+    files: PRFile[], ioGuardMaxChars: number, priorityFiles?: ReadonlySet<string>, recentFiles?: ReadonlySet<string>,
+): PreparedPRDiff {
     const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
     const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
     const prepared: PreparedPRDiff = {
@@ -116,6 +130,7 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number, priority
         missingPatchFiles: [],
         ioGuardOmittedFiles: [],
         ...(priorityFiles && priorityFiles.size > 0 && { priorityFiles }),
+        ...(recentFiles && recentFiles.size > 0 && { recentFiles }),
     };
 
     const candidates: PreparedPRDiffFile[] = [];
@@ -215,11 +230,18 @@ function comparePRFilesForReview(a: PRFile, b: PRFile): number {
         || a.filename.localeCompare(b.filename);
 }
 
+/**
+ * Review-priority tier, lower first: runtime source, then tests, fixtures and
+ * snapshots, then docs, generated/vendored files, lockfiles and binaries.
+ * Generated (`.snap`) and docs checks run first, so those files keep their
+ * lower tier even inside a test directory.
+ */
 function reviewPriority(file: PRFile): number {
     if (!file.patch || isBinaryFile(file.filename)) return 50;
     if (isLockfile(file.filename)) return 40;
     if (isGeneratedOrVendorFile(file.filename)) return 35;
     if (isDocumentationFile(file.filename)) return 20;
+    if (isTestFile(file.filename)) return 10;
     return 0;
 }
 
