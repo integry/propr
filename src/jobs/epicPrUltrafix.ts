@@ -3,18 +3,16 @@ import type { Redis } from 'ioredis';
 // Core is loaded lazily: this module is wired in through `createUltrafixDeps`, which every
 // process that runs loops imports early.
 import type { DeliveryDisposition, EpicPRUltrafixOutcome, EpicPRUltrafixRequest } from '@propr/core';
+import { epicPRUltrafixCommandKey, epicPRUltrafixMarker } from '@propr/shared';
 import { loadState } from './ultrafixOrchestrationService.js';
+
+export { epicPRUltrafixMarker };
 
 /** The line under the posted `/ultrafix` command. */
 export const EPIC_PR_ULTRAFIX_REASON = "Triggered automatically by the plan's finalization policy.";
 
 /** How long a start holds its claim; the dispatched record is the durable evidence afterwards. */
 const START_CLAIM_TTL_SECONDS = 10 * 60;
-
-/** Hidden marker in the posted command: one per plan and epic PR. */
-export function epicPRUltrafixMarker(draftId: string, prNumber: number): string {
-    return `<!-- propr:epic-ultrafix draft="${draftId.replace(/[^A-Za-z0-9_.:-]/g, '')}" pr=${prNumber} -->`;
-}
 
 interface PullRequestComment {
     id?: number;
@@ -55,9 +53,10 @@ export function epicPRUltrafixDispatchedKey(owner: string, repo: string, prNumbe
 }
 
 /**
- * A duplicate delivery only means another delivery of the same comment (its real webhook, say) holds
- * or held the comment's processing claim. That delivery may still fail before starting the loop and
- * release its claim, so only loop state started from this comment confirms the start.
+ * A duplicate delivery only means another delivery of the same comment (an earlier attempt's dispatch
+ * still in flight, say; the comment's webhook is left to finalization) holds or held the comment's
+ * processing claim. That delivery may still fail before starting the loop and release its claim, so
+ * only loop state started from this comment confirms the start.
  */
 function isDuplicateDelivery(disposition: DeliveryDisposition | undefined): boolean {
     return disposition?.status === 'ignored' && disposition.reason === 'duplicate_delivery';
@@ -99,7 +98,9 @@ async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): 
  * already posted and dispatched, or a concurrent start leaves it alone (the concurrent start
  * returns `pending`, keeping it owed). A finalizer that lost authority during the comment lookup, or
  * while the command was being posted, releases its claim and returns `deferred`: a posted command
- * stays on the PR and is dispatched from that comment once finalization runs again. A command that was
+ * stays on the PR and is dispatched from that comment once finalization runs again. The command is
+ * registered before it is posted, so comment intake never starts the loop from its webhook: only
+ * this function's dispatches, while finalization holds the plan's authority, do. A command that was
  * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
  * without posting a second one. A dispatch the comment handler ignored as a duplicate delivery is
  * confirmed only by loop state started from that comment; otherwise it returns `pending`, keeping
@@ -151,7 +152,7 @@ export async function startEpicPRUltrafix(
     };
     // Records the dispatch only once it is confirmed to have started the loop: an accepted command
     // started it (the handler throws otherwise), and any other disposition only counts when loop
-    // state started from this comment (another delivery of it, such as its webhook, started it).
+    // state started from this comment (another delivery of it, such as an earlier attempt's dispatch, started it).
     const confirmDispatched = async (commentId: number, disposition: DeliveryDisposition): Promise<EpicPRUltrafixOutcome> => {
         if (disposition?.status !== 'accepted') {
             const current = await loadState(redis as Redis, owner, repo, prNumber);
@@ -198,6 +199,10 @@ export async function startEpicPRUltrafix(
         }
         const lostAuthority = await deferred();
         if (lostAuthority) return lostAuthority;
+        // Registered before posting, since GitHub can deliver the comment's webhook before the post
+        // returns: comment intake then leaves the command to this dispatch (and, after a pause, to the
+        // recovery dispatch from the posted comment), which only runs while finalization holds the plan's authority.
+        await redis.set(epicPRUltrafixCommandKey(owner, repo, prNumber, draftId), String(Date.now()));
         // The post is awaited too, so authority is rechecked again before the loop is started from it.
         const posted = await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
             reason: EPIC_PR_ULTRAFIX_REASON, marker, canDispatch: request.canStart });

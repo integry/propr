@@ -12,7 +12,7 @@ let failPost = false;
 /** Runs while the comment POST is in flight, before GitHub answers (a user pausing the plan, say). */
 let duringPost: (() => void) | null = null;
 let failProcessing = false;
-/** Runs in place of the comment handler for one dispatch (a webhook delivery that got there first). */
+/** Runs in place of the comment handler for one dispatch (another delivery of the comment that got there first). */
 let processingOverride: ((payload: { comment: { id: number; body: string } }) => Promise<unknown>) | null = null;
 const processCommentEvent = mock.fn(async (payload: { comment: { id: number; body: string } }) => {
     if (failProcessing) throw new Error('process stopped');
@@ -55,6 +55,7 @@ await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClien
 
 const { startEpicPRUltrafix, epicPRUltrafixMarker, epicPRUltrafixDispatchedKey, EPIC_PR_ULTRAFIX_REASON } = await import('../src/jobs/epicPrUltrafix.js');
 const { getUltrafixStateKey } = await import('../src/jobs/ultrafixOrchestrationService.js');
+const { epicPRUltrafixCommandKey } = await import('@propr/shared');
 
 function fakeRedis() {
     const store = new Map<string, string>();
@@ -158,9 +159,15 @@ test('a finalizer that loses authority during the lookup does not dispatch an al
 
 test('a plan paused while the command is being posted keeps the posted command undispatched and the start owed', async () => {
     let authorized = true;
-    duringPost = () => { authorized = false; };
+    let registeredDuringPost = false;
+    duringPost = () => {
+        authorized = false;
+        // Registered before the POST: comment intake leaves the command's webhook to finalization.
+        registeredDuringPost = redis.store.has(epicPRUltrafixCommandKey('acme', 'repo', 77, 'draft-1'));
+    };
     const run = () => startEpicPRUltrafix({ ...request, canStart: async () => authorized }, { redis: redis as never, log });
     assert.equal(await run(), 'deferred');
+    assert.equal(registeredDuringPost, true);
     // The command is posted, but the loop is not started from it while the plan is paused.
     assert.equal(posted.length, 1);
     assert.equal(processCommentEvent.mock.callCount(), 0);
@@ -248,9 +255,10 @@ test('a finished loop started from the posted command is not started again when 
 const DUPLICATE = { status: 'ignored', reason: 'duplicate_delivery' };
 const dispatchedRecord = () => redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1'));
 
-test('a posted command whose webhook got there first and then failed keeps the start owed, and recovery starts it', async () => {
-    // The real webhook holds the comment's processing claim, so the local dispatch is a duplicate
-    // delivery; that webhook then fails before starting the loop and releases its claim.
+test('a posted command another delivery got to first and then failed keeps the start owed, and recovery starts it', async () => {
+    // Another delivery of the comment (an earlier attempt's dispatch still in flight; the webhook is
+    // left to finalization) holds its processing claim, so this dispatch is a duplicate delivery; that
+    // delivery then fails before starting the loop and releases its claim.
     processingOverride = async () => DUPLICATE;
     assert.equal(await start(), 'pending');
     assert.equal(posted.length, 1);
@@ -265,7 +273,7 @@ test('a posted command whose webhook got there first and then failed keeps the s
     assert.equal(dispatchedRecord(), '1');
 });
 
-test('a posted command whose webhook got there first and started the loop is recorded as started', async () => {
+test('a posted command another delivery got to first and started the loop from is recorded as started', async () => {
     processingOverride = async payload => {
         redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
             JSON.stringify({ active: true, completionStatus: null, sourceCommentId: payload.comment.id }));
@@ -276,10 +284,10 @@ test('a posted command whose webhook got there first and started the loop is rec
     assert.equal(posted.length, 1);
 });
 
-test('a webhook still in flight that later starts the loop is found by the owed finalization', async () => {
+test('another delivery still in flight that later starts the loop is found by the owed finalization', async () => {
     processingOverride = async () => DUPLICATE;
     assert.equal(await start(), 'pending');
-    // The webhook finishes and starts the loop from the command.
+    // That delivery finishes and starts the loop from the command.
     redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
         JSON.stringify({ active: true, completionStatus: null, sourceCommentId: 1 }));
     assert.equal(await start(), 'loop_active');

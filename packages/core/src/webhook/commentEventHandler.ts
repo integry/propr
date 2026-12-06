@@ -31,6 +31,7 @@ import { commentAuthorMayFollowUp, commentSeatConsumed, getSystemBotUsernames, i
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type MatchedPluginCommand, type PluginCommandRun } from '../plugins/pluginCommands.js';
 import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.js';
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
+import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 
 export interface UltrafixDeps {
     loadUltrafixRatingGoal: () => Promise<number>;
@@ -921,6 +922,31 @@ async function isRegisteredApiFollowup(
 }
 
 /**
+ * A comment ProPR registered before posting it, whose poster starts its work itself, so this delivery
+ * (its webhook, which can arrive before or after that dispatch) must not: an API follow-up, or the
+ * system `/ultrafix` command epic finalization posts on the epic PR. Finalization starts the loop from
+ * that command only while it holds the plan's start authority, so a plan paused while the command was
+ * being posted keeps the start owed until it resumes. Nothing is claimed or refused, so the poster's
+ * own dispatch still runs.
+ */
+async function registeredPostedCommentDisposition({ redis, context, comment, configuredBots, parsedCommand, log }: {
+    redis: Redis; context: RepoContext; comment: PRComment; configuredBots: Set<string>;
+    parsedCommand: ReturnType<typeof parseSlashCommand>; log: ReturnType<typeof logger.withCorrelation>;
+}): Promise<DeliveryDisposition | null> {
+    // Only a server-registered, exact submission from a configured bot defers
+    // intake. A marker alone never authorizes work or bypasses author filters.
+    if (await isRegisteredApiFollowup(redis, context, comment, configuredBots)) {
+        return { status: 'ignored', reason: 'duplicate_delivery' };
+    }
+    if (parsedCommand?.command === 'ultrafix' && await isRegisteredEpicPRUltrafixCommand(redis, context, comment, configuredBots)) {
+        log.info({ repository: `${context.owner}/${context.repo}`, pullRequestNumber: context.prNumber, commentId: comment.id },
+            'Epic PR Ultrafix command is started by epic finalization, not by comment intake; skipping');
+        return { status: 'ignored', reason: 'epic_finalization_command' };
+    }
+    return null;
+}
+
+/**
  * Dispatch a comment already authorized and posted by the API. Keep webhook
  * author/trigger filters at the webhook boundary; never impersonate a human to
  * make a bot-authored API comment pass those filters.
@@ -973,11 +999,10 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const commentAuthor = rawComment.user.login;
     const parsedCommand = parseSlashCommand(rawComment.body);
     const configuredBotUsernames = getSystemBotUsernames();
-    // Only a server-registered, exact submission from a configured bot defers
-    // intake. A marker alone never authorizes work or bypasses author filters.
-    if (await isRegisteredApiFollowup(redisClient, { owner, repo, prNumber }, rawComment, configuredBotUsernames)) {
-        return { status: 'ignored', reason: 'duplicate_delivery' };
-    }
+    // An API follow-up or an epic finalization's /ultrafix command: its poster dispatches it.
+    const registered = await registeredPostedCommentDisposition({ redis: redisClient, context: { owner, repo, prNumber },
+        comment: rawComment, configuredBots: configuredBotUsernames, parsedCommand, log: correlatedLogger });
+    if (registered) return registered;
     const isSystemUltrafixComment = parsedCommand?.command === 'ultrafix'
         && (
             configuredBotUsernames.has(commentAuthor)

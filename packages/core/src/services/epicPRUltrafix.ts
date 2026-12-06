@@ -1,3 +1,6 @@
+import type { Redis } from 'ioredis';
+import { epicPRUltrafixCommandKey, parseEpicPRUltrafixMarker } from '@propr/shared';
+
 /**
  * Starts Ultrafix on a completed epic's pull request. The trigger itself (posting the system
  * `/ultrafix` command and starting the loop) lives in the application, which registers it at
@@ -37,6 +40,26 @@ export function epicPRUltrafixStillOwed(outcome: EpicPRUltrafixOutcome): boolean
 }
 
 export type EpicPRUltrafixTrigger = (request: EpicPRUltrafixRequest) => Promise<EpicPRUltrafixOutcome>;
+
+/**
+ * Whether a comment as GitHub delivers it is an epic PR Ultrafix command that epic finalization
+ * registered before posting it: by one of ProPR's logins, carrying the marker for this pull request,
+ * with that plan's registration present. Only finalization starts the loop from such a command, and
+ * only while it holds the plan's start authority, so a plan paused while the command was being posted
+ * keeps the start owed. Finalization's own dispatch omits the marker, so it never matches.
+ */
+export async function isRegisteredEpicPRUltrafixCommand(
+    redis: Pick<Redis, 'get'>,
+    pullRequest: { owner: string; repo: string; prNumber: number },
+    comment: { body: string; user: { login: string } },
+    configuredBotUsernames: Set<string>,
+): Promise<boolean> {
+    if (!configuredBotUsernames.has(comment.user.login)) return false;
+    const marked = parseEpicPRUltrafixMarker(comment.body);
+    if (!marked || marked.prNumber !== pullRequest.prNumber) return false;
+    const { owner, repo, prNumber } = pullRequest;
+    return Boolean(await redis.get(epicPRUltrafixCommandKey(owner, repo, prNumber, marked.draftId)));
+}
 
 let trigger: EpicPRUltrafixTrigger | null = null;
 
