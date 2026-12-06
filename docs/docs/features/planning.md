@@ -94,6 +94,20 @@ After finalization, ProPR runs the planned work in a controlled way:
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
 
+### When The Epic Completes
+
+An epic pull request is created as a draft (or ready for review on a GitHub Free private repository, where drafts are unavailable). When the last issue of the epic is done, ProPR adds the processing label to the epic pull request and then applies the plan's finalization policy, `epicOnComplete`:
+
+| Value | What happens to the epic pull request |
+| --- | --- |
+| `none` (default) | Nothing more: it stays a draft and a person finishes the epic. |
+| `review` | It is marked ready for review, so CI runs on it. |
+| `merge` | It is marked ready for review. Merging the epic pull request is not automated yet; for now `merge` behaves like `review`. |
+
+Set it in Planner Studio (the **When the epic completes** option, shown in the execution options when the plan runs as an epic), with the execution settings route (`PATCH /api/planner/drafts/{id}/execution-settings`), the REST implement route, or MCP `implement_plan`. MCP `get_plan` returns it. It is stored with the plan's other execution settings and applies to the plan's epic whenever it completes. A value other than `none` is refused on a plan that does not use an epic.
+
+Marking ready happens once, inside the epic's finalization, and is safe to repeat: a pull request that is already not a draft is left alone. It uses GitHub's `markPullRequestReadyForReview` and needs no branch protection or other paid feature. If it fails, ProPR logs it, records a `finalization_failed` event (`step: mark_ready`) in the repository event journal, and still completes the rest of finalization; mark the pull request ready by hand.
+
 ### Preflight Before An Unattended Run
 
 Starting a plan as an epic or with auto-merge runs it without someone watching each issue, so ProPR first runs a deterministic preflight on the selected issues (no model call). It runs for MCP `implement_plan` with `useEpic` or `autoMerge`, the REST implement route with either (set in the request or in the plan's execution settings), **Queue Remaining**, and Planner Studio's Start buttons. A single issue started by hand without either option has no preflight.

@@ -9,6 +9,8 @@ import { useUltrafixDefaults } from './useUltrafixDefaults';
 import { ExecutionConfigPopover } from './ExecutionConfigPopover';
 import { getExecutionConfigSummary } from './planIssueRowUtils';
 import { getOutlineTitle } from './planDisplayName';
+import { EpicOnCompleteControl } from './EpicOnCompleteControl';
+import type { EpicOnComplete } from '../../api/plannerTypes';
 
 type CreatedIssueRef = { number: number; url?: string; title?: string };
 type ReceivedIssueRef = CreatedIssueRef & { taskIndex: number };
@@ -92,6 +94,8 @@ interface ExecutionOptionsToolbarProps {
   handleApplyToAll: () => void;
   autoMerge?: boolean; onAutoMergeChange?: (value: boolean) => void;
   useEpic?: boolean; onUseEpicChange?: (value: boolean) => void;
+  /** The epic finalization policy; its control shows only for an epic plan. */
+  epicOnComplete?: EpicOnComplete; onEpicOnCompleteChange?: (value: EpicOnComplete) => void;
   runUltrafix?: boolean; onRunUltrafixChange?: (value: boolean) => void;
   ultrafixGoal?: number | null; onUltrafixGoalChange?: (value: number | null) => void;
   ultrafixMaxCycles?: number | null; onUltrafixMaxCyclesChange?: (value: number | null) => void;
@@ -190,7 +194,7 @@ export const ExecutionOptionsToolbar: React.FC<ExecutionOptionsToolbarProps> = (
   agents, globalAgent, globalModel, globalIsMulti, globalSelectedModels,
   applyingGlobal, handleGlobalAgentChange, handleGlobalModelChange,
   handleGlobalMultiToggle, handleGlobalMultiModelChange, handleApplyToAll,
-  autoMerge, onAutoMergeChange, useEpic, onUseEpicChange,
+  autoMerge, onAutoMergeChange, useEpic, onUseEpicChange, epicOnComplete = 'none', onEpicOnCompleteChange,
   runUltrafix, onRunUltrafixChange, ultrafixGoal, onUltrafixGoalChange, ultrafixMaxCycles, onUltrafixMaxCyclesChange,
   tasks, disableImplementation = false,
 }) => {
@@ -235,6 +239,9 @@ export const ExecutionOptionsToolbar: React.FC<ExecutionOptionsToolbarProps> = (
               <span>Auto-merge if checks pass</span>
               <Info size={14} className="text-slate-400 hover:text-slate-600 transition-colors" />
             </label>
+            {isBatchPlan && useEpic && (
+              <EpicOnCompleteControl value={epicOnComplete} onChange={onEpicOnCompleteChange} disabled={disableImplementation} />
+            )}
             <div className="flex flex-col gap-1.5">
               <label className="flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer select-none" title="Automatically run ultrafix after the PR is opened">
                 <input type="checkbox" checked={runUltrafix || false} onChange={(e) => onRunUltrafixChange?.(e.target.checked)} disabled={disableImplementation} className="w-4 h-4 text-primary-600 border-slate-300 rounded focus:ring-primary-500 cursor-pointer disabled:cursor-not-allowed" />

@@ -15,7 +15,8 @@ process.env.DATA_DIR = root;
 process.env.DB_FILENAME = path.join(root, 'test.sqlite');
 const labelCalls: Array<{ number: number; labels: string[] }> = [];
 const issueLabels = new Map<number, string[]>();
-let epicPR: { number: number; labels: string[] } | null = null;
+let epicPR: { number: number; labels: string[]; draft?: boolean; node_id?: string } | null = null;
+const readyMutations: unknown[] = [];
 let epicLookups = 0;
 let epicLabelFailure = false;
 let queuedLabelFailure = false;
@@ -63,6 +64,11 @@ await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth
       const handler = githubRoutes.find(([matches]) => matches(route))?.[1];
       if (!handler) throw new Error(`Unexpected route: ${route}`);
       return handler(Number(input.issue_number), input);
+    }, graphql: async (_query: string, variables: Record<string, unknown>) => {
+      // markPullRequestReadyForReview: the epic PR stops being a draft.
+      readyMutations.push(variables);
+      if (epicPR) epicPR.draft = false;
+      return {};
     } };
   },
 } });
@@ -184,6 +190,7 @@ beforeEach(async () => {
   for (const number of [10, 20, 30, 40]) issueLabels.set(number, ['llm-old', 'base-old', 'auto-merge']);
   initialEpicFailure = false; interruptHeadPersistence = false; afterIssueLoad = undefined; beforeAuth = undefined; afterIssueRead = undefined;
   dispatchFailure = false; configFailure = false; dispatchFailureNumber = undefined; prepareFailureNumber = undefined;
+  readyMutations.length = 0;
   epicPR = null; epicLookups = 0; epicLabelFailure = false; queuedLabelFailure = false; afterEpicLookup = undefined;
 });
 
@@ -258,6 +265,44 @@ test('a parallel epic labels its epic PR once after all children finish, without
   assert.ok((await core.getEpicExecutionQueue(planId))?.finalizedAt);
   await core.reconcileEpicExecutionQueues();
   assert.deepEqual(labelCalls.filter(call => call.labels.includes('AI')), [{ number: 999, labels: ['AI'] }]);
+});
+
+test('epicOnComplete is stored with the plan, read back by get_plan, and marks the completed epic PR ready once', async () => {
+  epicPR = { number: 999, labels: [], draft: true, node_id: 'PR_epic' };
+  await run({ epicExecution: 'parallel', epicOnComplete: 'review' });
+  const stored = JSON.parse((await database('task_drafts').where({ draft_id: planId }).first()).context_config);
+  assert.equal(stored.epicOnComplete, 'review');
+  const plan = await getPlan.run({ principal, args: { repository, planId } } as never);
+  assert.equal((plan.data as { epicOnComplete: string }).epicOnComplete, 'review');
+  await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).update({ status: 'merged' });
+  for (const number of [40, 10, 30]) await completePlanIssue(number);
+  await core.reconcileEpicExecutionQueues();
+  assert.ok((await core.getEpicExecutionQueue(planId))?.finalizedAt);
+  assert.deepEqual(readyMutations, [{ pullRequestId: 'PR_epic' }]);
+  assert.equal(epicPR.draft, false);
+});
+
+test('without epicOnComplete a completed epic PR stays a draft', async () => {
+  epicPR = { number: 999, labels: [], draft: true, node_id: 'PR_epic' };
+  await run({ epicExecution: 'parallel' });
+  const plan = await getPlan.run({ principal, args: { repository, planId } } as never);
+  assert.equal((plan.data as { epicOnComplete: string }).epicOnComplete, 'none');
+  await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).update({ status: 'merged' });
+  for (const number of [40, 10, 30]) await completePlanIssue(number);
+  assert.ok((await core.getEpicExecutionQueue(planId))?.finalizedAt);
+  assert.deepEqual(labelCalls.filter(call => call.number === 999), [{ number: 999, labels: ['AI'] }]);
+  assert.deepEqual(readyMutations, []);
+  assert.equal(epicPR.draft, true);
+});
+
+test('epicOnComplete on a plan without an epic is refused before any claim or dispatch', async () => {
+  await assert.rejects(run({ useEpic: false, epicOnComplete: 'merge' }), error => error instanceof McpError
+    && error.code === 'INVALID_INPUT' && /useEpic/.test(error.message));
+  assert.deepEqual(dispatches, []);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+  // `none` is the default and is accepted anywhere.
+  await run({ useEpic: false, epicOnComplete: 'none', models: [...models, ...models] });
+  assert.deepEqual(dispatches, [40, 10, 30]);
 });
 
 test('a parallel epic cannot start under a non-epic queue that owes no epic finalization', async () => {

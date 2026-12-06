@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EPIC_ON_COMPLETE_VALUES } from '@propr/shared';
 import { apiQuerySets, apiSchemas, LegacyError } from './schemas.js';
 
 /** Schemas of a plan's epic execution queue: blocked events and the skip and retry actions. */
@@ -121,6 +122,7 @@ export const ImplementPlanIssueRequest = component('ImplementPlanIssueRequest', 
   model_name: z.string().optional(),
   useEpic: z.boolean().optional(),
   autoMerge: z.boolean().optional(),
+  epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('The plan\'s epic finalization policy, stored on the plan: `none` (default), `review` or `merge` (both mark the epic pull request ready for review when the epic completes). A value other than `none` without an epic is refused (400).'),
   epicExecution: z.enum(['sequential', 'graph']).optional(),
   maxParallel: z.number().int().min(1).max(20).optional(),
   max_cost_usd: z.number().min(0).optional(),
