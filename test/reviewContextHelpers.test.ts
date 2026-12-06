@@ -110,6 +110,7 @@ test('review context pins file content to the reviewed SHA and rejects head move
 test('review context carries the changes since the previous review of any pull request', async () => {
     const head = 'c'.repeat(40);
     const previous = 'd'.repeat(40);
+    const base = 'b'.repeat(40);
     const compareCalls: Array<Record<string, unknown>> = [];
     let compare: { status: string; files?: unknown[] } | Error = {
         status: 'ahead',
@@ -122,6 +123,8 @@ test('review context carries the changes since the previous review of any pull r
         paginate: async () => [],
         request: async (route: string, params: Record<string, unknown>) => {
             if (route.includes('/compare/')) {
+                // Merge base lookups of each head against the base branch: no base merged in between.
+                if (String(params.basehead).startsWith(`${base}...`)) return { data: { status: 'ahead', merge_base_commit: { sha: 'e'.repeat(40) } } };
                 compareCalls.push(params);
                 if (compare instanceof Error) throw compare;
                 return { data: compare };
@@ -130,7 +133,7 @@ test('review context carries the changes since the previous review of any pull r
         },
     };
     // A non-epic branch: the previous review head is looked up all the same.
-    const data = { data: { head: { ref: 'feature/fix', sha: head }, body: '', labels: [], user: { login: 'fixture' }, title: 'Fixture' } };
+    const data = { data: { head: { ref: 'feature/fix', sha: head }, base: { sha: base }, body: '', labels: [], user: { login: 'fixture' }, title: 'Fixture' } };
     const params = { repoOwner: 'acme', repoName: 'repo', pullRequestNumber: 42, correlationId: 'fixture', correlatedLogger: { info() {}, warn() {}, debug() {} } };
 
     previousReview = null;

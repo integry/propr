@@ -24,6 +24,12 @@ export type ChangesSinceLastReview =
          * a trimmed full diff need not repeat them.
          */
         fullyShownFiles: ReadonlySet<string>;
+        /**
+         * Pull request files the base branch merged since the previous review
+         * also changed: their own changes cannot be told apart from the merged
+         * ones, so the section names them instead of showing them.
+         */
+        notIsolatedFiles: readonly string[];
     }
     | { status: 'unavailable'; previousHeadSha: string; reason: string };
 
@@ -38,18 +44,32 @@ export interface ChangesSinceReviewSectionInput {
     changesSinceReviewHead?: string;
     /** Diff of the pull request files changed since that head; possibly trimmed. */
     changesSinceReview?: string;
+    /** Pull request files left out of the section because a merged base branch also changed them. */
+    changesSinceReviewNotIsolatedFiles?: readonly string[];
     /** Head SHA of the previous review when the changes since it could not be isolated. */
     changesSinceReviewUnavailableHead?: string;
 }
 
 const shortSha = (sha: string): string => `\`${sha.slice(0, 12)}\``;
 
+const MAX_LISTED_NOT_ISOLATED_FILES = 20;
+
+function notIsolatedSentence(files: readonly string[]): string {
+    const listed = files.slice(0, MAX_LISTED_NOT_ISOLATED_FILES).map(file => `\`${file}\``).join(', ');
+    const more = files.length > MAX_LISTED_NOT_ISOLATED_FILES ? ` and ${files.length - MAX_LISTED_NOT_ISOLATED_FILES} more` : '';
+    return ` The base branch merged since then also changed ${files.length === 1 ? 'this pull request file' : `these ${files.length} pull request files`}, so ${files.length === 1 ? 'its' : 'their'} changes since the previous review could not be separated from the merged ones and are not shown here; review them in the full PR diff: ${listed}${more}.`;
+}
+
 /** The section, the one-sentence notice when the changes could not be isolated, or nothing. */
 export function buildChangesSinceReviewSection(input: ChangesSinceReviewSectionInput): string {
     if (input.changesSinceReviewHead) {
-        const body = input.changesSinceReview || CHANGES_SINCE_REVIEW_TRUNCATION_MARKER;
+        const notIsolated = input.changesSinceReviewNotIsolatedFiles ?? [];
+        let body = input.changesSinceReview || CHANGES_SINCE_REVIEW_TRUNCATION_MARKER;
+        if (notIsolated.length > 0 && body === NO_CHANGES_SINCE_REVIEW_TEXT) body = 'No other pull request file changed since the previous review.';
+        const scope = notIsolated.length > 0 ? 'the pull request\'s other files' : 'the pull request\'s files';
         return `\n**Changes since the previous review (head ${shortSha(input.changesSinceReviewHead)}):**\n`
-            + 'These are the complete changes to the pull request\'s files since the previous review, so review them first; the full PR diff below may be shortened to fit the review budget.\n\n'
+            + `These are the complete changes to ${scope} since the previous review, so review them first; the full PR diff below may be shortened to fit the review budget.`
+            + `${notIsolated.length > 0 ? notIsolatedSentence(notIsolated) : ''}\n\n`
             + `${body}\n`;
     }
     if (input.changesSinceReviewUnavailableHead) {
@@ -60,13 +80,16 @@ export function buildChangesSinceReviewSection(input: ChangesSinceReviewSectionI
 
 /** The prompt options and budget input of the section; empty without an earlier review at another head. */
 export function changesSinceReviewPromptInputs(changes: ChangesSinceLastReview | null | undefined): {
-    options: { changesSinceReviewHead?: string; changesSinceReviewUnavailableHead?: string };
+    options: { changesSinceReviewHead?: string; changesSinceReviewNotIsolatedFiles?: readonly string[]; changesSinceReviewUnavailableHead?: string };
     budget: { changesSinceReview?: { preparedDiff: PreparedPRDiff; fullyShownFiles: ReadonlySet<string> } };
 } {
     if (!changes) return { options: {}, budget: {} };
     if (changes.status === 'unavailable') return { options: { changesSinceReviewUnavailableHead: changes.previousHeadSha }, budget: {} };
     return {
-        options: { changesSinceReviewHead: changes.previousHeadSha },
+        options: {
+            changesSinceReviewHead: changes.previousHeadSha,
+            ...(changes.notIsolatedFiles.length > 0 ? { changesSinceReviewNotIsolatedFiles: changes.notIsolatedFiles } : {}),
+        },
         budget: { changesSinceReview: { preparedDiff: changes.preparedDiff, fullyShownFiles: changes.fullyShownFiles } },
     };
 }

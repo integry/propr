@@ -521,6 +521,20 @@ describe('buildReviewPromptWithinBudget — changes since the previous review', 
         assert.ok(fullDiff.includes('## src/fix.ts'));
     });
 
+    test('is not partial when trimming only drops a duplicate the section shows in full', () => {
+        const fix = [{ ...file('src/fix.ts', 400, 'fixedValue'), status: 'added' }];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff([...fix, file('src/small.ts', 3, 'smallValue')], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('PR diff'), 'the duplicate is removed from the full diff');
+        assert.ok(!result.truncatedSections.includes('changes since the previous review'));
+        assert.deepEqual(result.budgetOmittedFiles, []);
+        assert.equal(result.prDiffTruncated, false, 'every change is still shown in one of the two sections');
+        assert.ok(result.prompt.includes('## src/small.ts'));
+        assert.ok(!result.prompt.includes('this review is partial'));
+    });
+
     test('counts a skipped full-diff file as omitted once the section is trimmed too', () => {
         const hugeFix = [file('src/fix.ts', 4_000, 'fixedValue')];
         const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
@@ -529,6 +543,7 @@ describe('buildReviewPromptWithinBudget — changes since the previous review', 
         });
         assert.ok(result.truncatedSections.includes('changes since the previous review'));
         assert.ok(result.budgetOmittedFiles.includes('src/fix.ts'));
+        assert.equal(result.prDiffTruncated, true);
         const section = sectionOf(result.prompt);
         assert.ok(section.includes('Did not fit the review context budget (1):\n  - src/fix.ts'));
         assert.ok(!section.includes('fixedValue'));

@@ -492,6 +492,11 @@ export interface ReviewPromptBudgetResult {
     trimmedSections: ReviewPromptSectionTrim[];
     /** Estimated tokens per section in the final prompt ('scaffold' is the fixed instructions). */
     sectionTokens: Record<string, number>;
+    /**
+     * The budget removed changes the prompt no longer shows anywhere, so the
+     * review is partial. Not set when the full diff only skips files the
+     * changes since the previous review show in full.
+     */
     prDiffTruncated: boolean;
     /** Diff files with patch content that did not fit this reviewer's budget. */
     budgetOmittedFiles: string[];
@@ -590,7 +595,9 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     return {
         mutable,
         trimmedSections,
-        prDiffTruncated: trimmedSections.some(trim => trim.section === 'PR diff'),
+        // Partial only when trimming lost coverage: a full diff that merely skips files the
+        // changes since the previous review show in full still covers every change.
+        prDiffTruncated: trimmedSections.some(trim => trim.section === 'PR diff') && (!preparedDiff || diffTrimmer.budgetOmittedFiles.length > 0),
         budgetOmittedFiles: diffTrimmer.budgetOmittedFiles,
         sectionTokens,
         trimmableRemaining,

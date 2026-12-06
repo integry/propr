@@ -21,20 +21,40 @@ const PR_FILES = [
     prFile('src/untouched.ts', '@@ -1 +1 @@\n+const untouched = 1;'),
 ];
 
-function github(response: { status?: string; files?: unknown[] } | Error) {
+const BASE = 'b'.repeat(40);
+const OLD_MERGE_BASE = '1'.repeat(40);
+const NEW_MERGE_BASE = '2'.repeat(40);
+
+type CompareData = { status?: string; files?: unknown[]; merge_base_commit?: { sha: string } };
+
+/**
+ * `response` answers the comparison of the two heads; `baseMerge` the
+ * comparisons with the base branch. By default no base was merged in between.
+ */
+function github(response: CompareData | Error, baseMerge: {
+    previousMergeBase?: string; currentMergeBase?: string; mergedBase?: CompareData | Error;
+} = {}) {
     const calls: Array<Record<string, unknown>> = [];
+    const { previousMergeBase = OLD_MERGE_BASE, currentMergeBase = OLD_MERGE_BASE, mergedBase = { status: 'ahead', files: [] } } = baseMerge;
+    const answer = (data: CompareData | Error) => {
+        if (data instanceof Error) throw data;
+        return { data };
+    };
     return {
         calls,
         request: async (_route: string, params: Record<string, unknown>) => {
             calls.push(params);
-            if (response instanceof Error) throw response;
-            return { data: response };
+            const basehead = String(params.basehead);
+            if (basehead === `${BASE}...${PREVIOUS}`) return answer({ status: 'diverged', merge_base_commit: { sha: previousMergeBase } });
+            if (basehead === `${BASE}...${HEAD}`) return answer({ status: 'diverged', merge_base_commit: { sha: currentMergeBase } });
+            if (basehead === `${previousMergeBase}...${currentMergeBase}`) return answer(mergedBase);
+            return answer(response);
         },
     };
 }
 
 const load = (gh: ReturnType<typeof github>, previous: string | null, overrides: Record<string, unknown> = {}) => loadChangesSinceLastReview(gh, {
-    repoOwner: 'acme', repoName: 'repo', pullRequestNumber: 7, headSha: HEAD, prFiles: PR_FILES,
+    repoOwner: 'acme', repoName: 'repo', pullRequestNumber: 7, headSha: HEAD, baseSha: BASE, prFiles: PR_FILES,
     ioGuardMaxChars: 1_000_000, logger, readPreviousHeadSha: async () => previous, ...overrides,
 });
 
@@ -56,6 +76,63 @@ describe('loadChangesSinceLastReview', () => {
         // Only the file whose whole pull request change happened since the previous review is shown in full.
         assert.deepEqual([...changes.fullyShownFiles], ['src/new.ts']);
         assert.equal(gh.calls[0].basehead, `${PREVIOUS}...${HEAD}`);
+    });
+
+    test('leaves out a pull request file the merged base branch also changed, and names it', async () => {
+        // The previous head already changed src/fixed.ts; the author then merged a base branch that changed
+        // another part of it, and touched only src/new.ts. The comparison mixes both into src/fixed.ts.
+        const gh = github({
+            status: 'ahead',
+            files: [
+                prFile('src/fixed.ts', '@@ -40 +40 @@\n+const upstreamEdit = 1;'),
+                prFile('src/new.ts', '@@ -0,0 +1 @@\n+export const added = 1;'),
+            ],
+        }, {
+            currentMergeBase: NEW_MERGE_BASE,
+            mergedBase: { status: 'ahead', files: [prFile('src/fixed.ts', '@@ -40 +40 @@\n+const upstreamEdit = 1;'), prFile('src/elsewhere.ts', '+x')] },
+        });
+        const changes = await load(gh, PREVIOUS);
+        assert.equal(changes?.status, 'changes');
+        if (changes?.status !== 'changes') return;
+        assert.deepEqual(changes.preparedDiff.files.map(file => file.filename), ['src/new.ts']);
+        assert.deepEqual(changes.notIsolatedFiles, ['src/fixed.ts']);
+        assert.ok(!changes.fullyShownFiles.has('src/fixed.ts'));
+        assert.ok(gh.calls.some(call => call.basehead === `${OLD_MERGE_BASE}...${NEW_MERGE_BASE}`));
+
+        const inputs = changesSinceReviewPromptInputs(changes);
+        const prompt = buildReviewPrompt({
+            pullRequestNumber: 7, combinedCommentBody: '/review', commentHistory: '', prDiff: 'diff', ...inputs.options,
+            changesSinceReview: '## src/new.ts',
+        });
+        const section = prompt.slice(prompt.indexOf('**Changes since the previous review'), prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(section.includes('These are the complete changes to the pull request\'s other files since the previous review'));
+        assert.ok(section.includes('could not be separated from the merged ones and are not shown here; review them in the full PR diff: `src/fixed.ts`.'));
+        assert.ok(!section.includes('upstreamEdit'));
+    });
+
+    test('does not claim no file changed when every changed file mixes in a merged base branch', async () => {
+        const gh = github({ status: 'ahead', files: [prFile('src/fixed.ts', '+upstreamEdit')] }, {
+            currentMergeBase: NEW_MERGE_BASE, mergedBase: { status: 'ahead', files: [prFile('src/fixed.ts', '+upstreamEdit')] },
+        });
+        const inputs = changesSinceReviewPromptInputs(await load(gh, PREVIOUS));
+        const result = buildReviewPromptWithinBudget({
+            pullRequestNumber: 7, combinedCommentBody: '/review', commentHistory: '', ...inputs.options,
+        }, 200_000, '', { preparedDiff: preparePRDiff(PR_FILES, 1_000_000), ...inputs.budget });
+        assert.ok(!result.prompt.includes('None of the pull request\'s files changed since the previous review.'));
+        assert.ok(result.prompt.includes('No other pull request file changed since the previous review.'));
+    });
+
+    test('cannot isolate the changes when the merged base branch range cannot be read', async () => {
+        const files = [prFile('src/fixed.ts', '+x')];
+        for (const [baseMerge, overrides] of [
+            [{ currentMergeBase: NEW_MERGE_BASE, mergedBase: new Error('socket hang up') }, {}],
+            [{ currentMergeBase: NEW_MERGE_BASE, mergedBase: { status: 'diverged', files: [] } }, {}],
+            [{ currentMergeBase: NEW_MERGE_BASE, mergedBase: { status: 'ahead', files: Array.from({ length: 300 }, (_, index) => prFile(`u${index}.ts`, '+x')) } }, {}],
+            [{}, { baseSha: null }],
+        ] as const) {
+            const changes = await load(github({ status: 'ahead', files }, baseMerge), PREVIOUS, overrides);
+            assert.equal(changes?.status, 'unavailable');
+        }
     });
 
     test('is absent without an earlier review, at an unchanged head, and when the read fails', async () => {

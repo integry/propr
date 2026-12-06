@@ -652,3 +652,36 @@ describe('buildReviewComment', () => {
         assert.strictEqual(reparsed.actionableFindings[0].minimumCorrection, scenarioCorrection);
     });
 });
+
+describe('buildReviewComment — changes since the previous review', async () => {
+    const { buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
+    const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+    const file = (filename: string, lines: number, marker: string) => ({
+        filename, status: 'added', additions: lines, deletions: 0,
+        patch: `@@ -0,0 +1,${lines} @@\n${`+const ${marker} = callChangedApi();\n`.repeat(lines)}`,
+    });
+    const review = ['## Overall Evaluation', 'Fine.', '## Actionable Findings', 'None.', '## Suggestions and Follow-ups', 'None.', '## Score', 'Score: 9/10'].join('\n');
+    const assignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
+    const analysis = { response: review, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
+
+    test('a full diff that only skips a file the section shows in full is not published as partial', () => {
+        const fix = [file('src/fix.ts', 400, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget({
+            pullRequestNumber: 42, combinedCommentBody: '/review', commentHistory: 'some history', originalTaskSpec: 'original spec',
+            repoOwner: 'integry', repoName: 'propr', changesSinceReviewHead: '0123456789abcdef0123456789abcdef01234567',
+        }, 16_000, '', {
+            preparedDiff: preparePRDiff([...fix, file('src/small.ts', 3, 'smallValue')], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('PR diff'));
+        // The same options `runSingleReview` passes to the comment and its isPartial flag.
+        const omittedDiffFiles = [...result.missingPatchFiles, ...result.ioGuardOmittedFiles, ...result.budgetOmittedFiles];
+        const comment = buildReviewComment(assignment, analysis, undefined, {
+            omittedDiffFiles, budgetOmittedFiles: result.budgetOmittedFiles, prDiffTruncated: result.prDiffTruncated,
+        });
+        assert.strictEqual(omittedDiffFiles.length, 0);
+        assert.strictEqual(result.prDiffTruncated, false);
+        assert.ok(!comment.includes('Review scope:** Partial'));
+        assert.ok(!comment.includes('partial="true"'));
+    });
+});

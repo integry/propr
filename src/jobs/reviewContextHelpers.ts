@@ -27,7 +27,7 @@ import {
     type ReviewCheckRun,
 } from './reviewCheckSummary.js';
 
-export interface PRData { data: { head: PullRequestHead & { sha?: string }; body: string | null; labels: Array<{ name: string }>; user: { login: string }; title: string } }
+export interface PRData { data: { head: PullRequestHead & { sha?: string }; base?: { ref?: string; sha?: string }; body: string | null; labels: Array<{ name: string }>; user: { login: string }; title: string } }
 
 async function fetchCurrentHeadCheckSummary(
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
@@ -184,7 +184,7 @@ export async function fetchReviewContext(
 
     // Read for every pull request, epic or not; a failure only leaves the section out.
     const changesSinceReviewPromise = loadChangesSinceLastReview(octokit as unknown as SinceReviewGitHub, {
-        repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
+        repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, baseSha: prData.data.base?.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
     });
     const fileContentsMap = await fetchPRFileContents({ octokit, repoOwner, repoName, prHeadRef: prData.data.head.sha || prData.data.head.ref, files: prFiles });
     const fileContents = formatFileContents(fileContentsMap);

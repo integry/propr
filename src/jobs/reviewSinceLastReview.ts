@@ -8,6 +8,12 @@
  * files, so the reviewer gets those changes as a separate prompt section that
  * outlasts the full diff under budget trimming (see `reviewPromptBuilder.ts`).
  *
+ * The comparison of the two heads also carries any base branch merged in
+ * between. Files that merge changed are recognised by comparing the merge base
+ * of each head with the base branch: when it moved, a pull request file the
+ * base branch also changed in that range cannot be split into the author's
+ * change and the merged one, so it is named instead of shown.
+ *
  * Nothing here may fail a review: every read that fails leaves the section out,
  * and a comparison that cannot be isolated becomes a one-sentence notice.
  */
@@ -32,6 +38,8 @@ export interface LoadChangesSinceLastReviewParams {
     pullRequestNumber: number;
     /** Head SHA of the reviewed snapshot. */
     headSha: string | null | undefined;
+    /** Base branch SHA of the reviewed snapshot; locates the base merged into each head. */
+    baseSha: string | null | undefined;
     /** The pull request's own files at that head (from `fetchPRFiles`). */
     prFiles: readonly PRFile[];
     /** In-memory diff size guard shared with the full diff. */
@@ -42,7 +50,7 @@ export interface LoadChangesSinceLastReviewParams {
 }
 
 interface CompareFile extends PRFile { previous_filename?: string }
-interface CompareResponse { status?: string; files?: CompareFile[] }
+interface CompareResponse { status?: string; files?: CompareFile[]; merge_base_commit?: { sha?: string } }
 
 class NotIsolatedError extends Error {}
 
@@ -68,6 +76,16 @@ async function readPreviousHeadSha(params: LoadChangesSinceLastReviewParams): Pr
 async function loadComparison(
     github: SinceReviewGitHub, repo: { owner: string; repo: string }, previous: string, head: string,
 ): Promise<CompareFile[] | null> {
+    const data = await requestComparison(github, repo, previous, head);
+    if (data.status === 'identical') return null;
+    // A force push or rebase leaves the previous head off the current history.
+    if (data.status !== 'ahead') throw new NotIsolatedError(`the previous review head is not an ancestor of the current head (${data.status ?? 'unknown'})`);
+    return completeFileList(data, 'the comparison');
+}
+
+async function requestComparison(
+    github: SinceReviewGitHub, repo: { owner: string; repo: string }, previous: string, head: string,
+): Promise<CompareResponse> {
     let data: CompareResponse;
     try {
         // The file list comes with the first page only and covers the whole comparison;
@@ -77,17 +95,47 @@ async function loadComparison(
         }) as { data: CompareResponse });
     } catch (error) {
         const status = (error as { status?: number }).status;
-        if (status === 404 || status === 422) throw new NotIsolatedError(`the previous review head is no longer reachable (${status})`);
+        if (status === 404 || status === 422) throw new NotIsolatedError(`${previous.slice(0, 12)}...${head.slice(0, 12)} is no longer reachable (${status})`);
         throw error;
     }
-    if (data.status === 'identical') return null;
-    // A force push or rebase leaves the previous head off the current history.
-    if (data.status !== 'ahead') throw new NotIsolatedError(`the previous review head is not an ancestor of the current head (${data.status ?? 'unknown'})`);
-    if (!Array.isArray(data.files)) throw new NotIsolatedError('the comparison has no file list');
+    return data;
+}
+
+function completeFileList(data: CompareResponse, what: string): CompareFile[] {
+    if (!Array.isArray(data.files)) throw new NotIsolatedError(`${what} has no file list`);
     if (data.files.length >= SINCE_REVIEW_COMPARE_FILES_MAX) {
-        throw new NotIsolatedError(`the comparison changes at least ${SINCE_REVIEW_COMPARE_FILES_MAX} files, more than GitHub lists`);
+        throw new NotIsolatedError(`${what} changes at least ${SINCE_REVIEW_COMPARE_FILES_MAX} files, more than GitHub lists`);
     }
     return data.files;
+}
+
+async function mergeBaseWith(
+    github: SinceReviewGitHub, repo: { owner: string; repo: string }, baseSha: string, head: string,
+): Promise<string> {
+    const sha = (await requestComparison(github, repo, baseSha, head)).merge_base_commit?.sha;
+    if (!sha) throw new NotIsolatedError(`the merge base of ${head.slice(0, 12)} with the base branch is unknown`);
+    return sha;
+}
+
+/**
+ * Files the base branch changed between the base merged into the previous head
+ * and the one merged into the current head; empty when no base was merged in
+ * between. Throws `NotIsolatedError` when that cannot be established.
+ */
+async function loadMergedBaseFiles(
+    github: SinceReviewGitHub, repo: { owner: string; repo: string }, baseSha: string | null | undefined, heads: { previous: string; head: string },
+): Promise<Set<string>> {
+    const { previous, head } = heads;
+    if (!baseSha) throw new NotIsolatedError('the base branch head is unknown, so a merged base branch cannot be told apart');
+    const [previousBase, currentBase] = await Promise.all([
+        mergeBaseWith(github, repo, baseSha, previous), mergeBaseWith(github, repo, baseSha, head),
+    ]);
+    if (previousBase === currentBase) return new Set();
+    const data = await requestComparison(github, repo, previousBase, currentBase);
+    // A retargeted or rewritten base branch leaves no linear range of merged base changes.
+    if (data.status !== 'ahead') throw new NotIsolatedError(`the base merged since the previous review does not follow the one before (${data.status ?? 'unknown'})`);
+    const files = completeFileList(data, 'the merged base branch range');
+    return new Set(files.flatMap(file => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]));
 }
 
 /**
@@ -101,19 +149,29 @@ export async function loadChangesSinceLastReview(
     if (!headSha) return null;
     const previousHeadSha = await readPreviousHeadSha(params);
     if (!previousHeadSha || previousHeadSha === headSha) return null;
+    const repo = { owner: params.repoOwner, repo: params.repoName };
+    const prFilesByName = new Map(params.prFiles.map(file => [file.filename, file]));
     let compared: CompareFile[] | null;
+    let ownFiles: CompareFile[] = [];
+    let notIsolatedFiles: string[] = [];
     try {
-        compared = await loadComparison(github, { owner: params.repoOwner, repo: params.repoName }, previousHeadSha, headSha);
+        compared = await loadComparison(github, repo, previousHeadSha, headSha);
+        // Only the pull request's own files: a file that changed only by merging the base branch is not the author's change.
+        ownFiles = compared?.filter(file => prFilesByName.has(file.filename)) ?? [];
+        if (ownFiles.length > 0) {
+            // A pull request file the merged base branch also changed mixes both changes in the comparison.
+            const mergedBaseFiles = await loadMergedBaseFiles(github, repo, params.baseSha, { previous: previousHeadSha, head: headSha });
+            const mixed = (file: CompareFile) => mergedBaseFiles.has(file.filename) || (!!file.previous_filename && mergedBaseFiles.has(file.previous_filename));
+            notIsolatedFiles = ownFiles.filter(mixed).map(file => file.filename);
+            ownFiles = ownFiles.filter(file => !mixed(file));
+        }
     } catch (error) {
         const reason = error instanceof NotIsolatedError ? error.message : `the comparison failed: ${(error as Error).message}`;
         logger.warn({ pullRequestNumber, previousHeadSha, headSha, reason }, 'Could not isolate the changes since the previous review');
         return { status: 'unavailable', previousHeadSha, reason };
     }
     if (!compared) return null;
-    // Only the pull request's own files: a file that changed only by merging the base branch is not the author's change.
-    const prFilesByName = new Map(params.prFiles.map(file => [file.filename, file]));
-    const files = compared.filter(file => prFilesByName.has(file.filename))
-        .map(({ filename, status, additions, deletions, patch }) => ({ filename, status, additions, deletions, patch }));
+    const files = ownFiles.map(({ filename, status, additions, deletions, patch }) => ({ filename, status, additions, deletions, patch }));
     const preparedDiff = preparePRDiff(files, params.ioGuardMaxChars);
     const prepared = new Set(preparedDiff.files.map(file => file.filename));
     // The section shows a file's whole change when its patch since the previous review is the pull request's patch.
@@ -121,6 +179,7 @@ export async function loadChangesSinceLastReview(
         .map(file => file.filename));
     logger.info({
         pullRequestNumber, previousHeadSha, headSha, comparedFileCount: compared.length, sinceReviewFileCount: files.length, fullyShownFileCount: fullyShownFiles.size,
+        notIsolatedFileCount: notIsolatedFiles.length,
     }, 'Isolated the changes since the previous review');
-    return { status: 'changes', previousHeadSha, preparedDiff, fullyShownFiles };
+    return { status: 'changes', previousHeadSha, preparedDiff, fullyShownFiles, notIsolatedFiles };
 }
