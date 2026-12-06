@@ -403,6 +403,7 @@ export {
     loadUltrafixRatingGoal, saveUltrafixRatingGoal,
     loadUltrafixMaxCycles, saveUltrafixMaxCycles,
     loadUltrafixPauseSeconds, saveUltrafixPauseSeconds,
+    loadUltrafixStallLimit, saveUltrafixStallLimit, DEFAULT_ULTRAFIX_STALL_LIMIT,
     loadDefaultMaxCostUsd, saveDefaultMaxCostUsd,
     loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
     loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,

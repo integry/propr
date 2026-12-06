@@ -12,6 +12,7 @@ interface UltrafixSettings {
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
+  ultrafix_stall_limit: number;
 }
 
 interface UltrafixSettingsSectionProps {
@@ -104,6 +105,24 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
           onBlur={onBlur}
           min={0}
           placeholder="60"
+          className={SETTINGS_CONTROL}
+        />
+      </SettingsField>
+
+      <SettingsField
+        label="Stall limit"
+        htmlFor="ultrafix_stall_limit"
+        helperText="Reviews in a row without a new best score before Ultrafix stops as stalled. E.g. 4: best 6/10, then 5, 6, 6, 6 → stop. 0 turns it off."
+      >
+        <input
+          type="number"
+          id="ultrafix_stall_limit"
+          name="ultrafix_stall_limit"
+          value={settings.ultrafix_stall_limit}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          min={0}
+          placeholder="4"
           className={SETTINGS_CONTROL}
         />
       </SettingsField>

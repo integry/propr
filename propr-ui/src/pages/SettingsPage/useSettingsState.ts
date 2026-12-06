@@ -61,6 +61,7 @@ export function useSettingsState() {
     ultrafix_rating_goal: 7,
     ultrafix_max_cycles: 5,
     ultrafix_pause_seconds: 60,
+    ultrafix_stall_limit: 4,
     default_max_cost_usd: '',
     default_max_plan_cost_usd: '',
     plan_unattended_max_issues: '',
@@ -166,6 +167,7 @@ export function useSettingsState() {
         ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal,
         ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles,
         ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
+        ultrafix_stall_limit: settingsToSave.ultrafix_stall_limit,
         ...runLimitSettingsToSave(settingsToSave)
       });
       completeSave(result.warnings);

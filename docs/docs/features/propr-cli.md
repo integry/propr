@@ -637,6 +637,7 @@ Settings keys:
 | `ultrafix_rating_goal` | Target quality rating for ultrafix cycles |
 | `ultrafix_max_cycles` | Maximum number of ultrafix cycles |
 | `ultrafix_pause_seconds` | Pause duration between ultrafix cycles |
+| `ultrafix_stall_limit` | Ultrafix reviews in a row without a better score before the loop [stops as stalled](./pr-commands.md#stall-stop) (`0` = off, default `4`) |
 | `ultrafix_escalation_enabled` | Enable [automatic Ultrafix escalation](./pr-commands.md#automatic-escalation) of reasoning level and model (`true`/`false`) |
 | `ultrafix_escalation_models` | Ordered escalation models, a JSON array of model IDs or `agent:model` pairs |
 | `ultrafix_escalation_patience` | Stalled reviews before each escalation step (positive integer) |

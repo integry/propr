@@ -197,6 +197,34 @@ export async function saveUltrafixCiWaitTimeoutMs(timeoutMs: number): Promise<bo
     return true;
 }
 
+// --- Stall limit ---
+
+/** Default `ultrafix_stall_limit`: reviews without a better score before the loop ends as `stalled`. */
+export const DEFAULT_ULTRAFIX_STALL_LIMIT = 4;
+
+/**
+ * Consecutive Ultrafix reviews without a better score before the loop ends
+ * with the outcome `stalled`. 0 turns the stall stop off; a malformed stored
+ * value is logged and the default is used.
+ */
+export async function loadUltrafixStallLimit(): Promise<number> {
+    const limit = await getConfig<unknown>('ultrafix_stall_limit', DEFAULT_ULTRAFIX_STALL_LIMIT);
+    if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0) {
+        logger.warn({ stored_value: limit }, 'Invalid ultrafix_stall_limit in DB, using default');
+        return DEFAULT_ULTRAFIX_STALL_LIMIT;
+    }
+    return limit;
+}
+
+export async function saveUltrafixStallLimit(limit: number): Promise<boolean> {
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+        throw new Error('ultrafix_stall_limit must be a non-negative safe integer (0 turns the stall stop off)');
+    }
+    await saveConfig('ultrafix_stall_limit', limit);
+    logger.info({ ultrafix_stall_limit: limit }, 'Successfully saved ultrafix stall limit');
+    return true;
+}
+
 export interface UltrafixEscalationSettings {
     enabled: boolean;
     models: string[];

@@ -69,6 +69,8 @@ export async function finishUltrafixLoop(input: {
     styleFindingsOnly?: boolean;
     /** Findings raised a third time after a decline: the loop ends with `findings_disputed`. */
     disputedFindings?: readonly UltrafixDisputedFinding[];
+    /** The review score stopped improving for the stall limit: the loop ends with `stalled`. */
+    stalled?: boolean;
     /** Plain-words reason for the stop notice when none of the cases above applies. */
     stopExplanation?: string;
 }): Promise<ContinuationResult> {
@@ -89,7 +91,7 @@ export async function finishUltrafixLoop(input: {
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
     const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
-        : disputed ? 'findings_disputed'
+        : disputed ? 'findings_disputed' : input.stalled ? 'stalled'
         : styleFindingsOnly ? 'style_findings_only' : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
     const completionReason = epicIncomplete
         ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
@@ -111,7 +113,11 @@ export async function finishUltrafixLoop(input: {
         finalCycle = completedState.finalCycle ?? finalCycle;
         if (!goalReached) {
             const redact = disputed ? await loadSecretRedaction() : (text: string) => text;
-            const manualReason = stopNoticeExplanation({ ...input, completedAction, epicIncomplete, disputed, redact });
+            const manualReason = stopNoticeExplanation({
+                ...input, completedAction, epicIncomplete, disputed, redact,
+                // The saved state holds the history including the review that stalled.
+                stalled: input.stalled ? completedState : null,
+            });
             await postPrComment({
                 owner,
                 repo,

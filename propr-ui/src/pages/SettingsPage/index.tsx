@@ -73,7 +73,7 @@ const AdminSettingsPage: React.FC = () => {
   const handleGeneralSettingChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const settingName = event.target.name;
     let value: string | number | boolean;
-    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds'];
+    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds', 'ultrafix_stall_limit'];
     if (numericFields.includes(settingName)) {
       const raw = event.target.value;
       // Only accept strings that are strictly integer digits (with optional leading minus)
@@ -260,7 +260,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'ultrafix',
       category: 'ultrafix',
-      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds automatic escalation chain models fallback order patience reasoning levels',
+      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving automatic escalation chain models fallback order patience reasoning levels',
       content: (
         <UltrafixSettingsSection
           modelAgents={catalogAgents?.length ? catalogAgents : agents}
@@ -272,7 +272,8 @@ const AdminSettingsPage: React.FC = () => {
             ultrafix_escalation_max_reasoning_levels: settings.ultrafix_escalation_max_reasoning_levels,
             ultrafix_rating_goal: settings.ultrafix_rating_goal,
             ultrafix_max_cycles: settings.ultrafix_max_cycles,
-            ultrafix_pause_seconds: settings.ultrafix_pause_seconds
+            ultrafix_pause_seconds: settings.ultrafix_pause_seconds,
+            ultrafix_stall_limit: settings.ultrafix_stall_limit
           }}
           onSettingChange={handleGeneralSettingChange}
           onBlur={triggerSettingsSave}

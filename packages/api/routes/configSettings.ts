@@ -17,6 +17,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   ultrafix_rating_goal?: unknown;
   ultrafix_max_cycles?: unknown;
   ultrafix_pause_seconds?: unknown;
+  ultrafix_stall_limit?: unknown;
   default_max_cost_usd?: unknown;
   default_max_plan_cost_usd?: unknown;
   plan_unattended_max_issues?: unknown;
@@ -49,6 +50,7 @@ export type SettingSaveName =
   | 'ultrafix_rating_goal'
   | 'ultrafix_max_cycles'
   | 'ultrafix_pause_seconds'
+  | 'ultrafix_stall_limit'
   | 'default_max_cost_usd'
   | 'default_max_plan_cost_usd'
   | 'plan_unattended_max_issues'
@@ -289,7 +291,7 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     normalized.ultrafix_escalation_enabled = fields.ultrafix_escalation_enabled;
     saves.push({ name: 'ultrafix_escalation_enabled' });
   }
-  for (const [name, min] of [['ultrafix_escalation_patience', 1], ['ultrafix_escalation_max_reasoning_levels', 0]] as const) {
+  for (const [name, min] of [['ultrafix_escalation_patience', 1], ['ultrafix_escalation_max_reasoning_levels', 0], ['ultrafix_stall_limit', 0]] as const) {
     if (fields[name] === undefined) continue;
     const value = validateStrictInt(fields[name], min, Infinity);
     if (value === null) return { error: `${name} must be a safe integer >= ${min}`, saves: [], normalized };

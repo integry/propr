@@ -23,6 +23,7 @@ const ULTRAFIX_SETTINGS = {
   ultrafix_rating_goal: 7,
   ultrafix_max_cycles: 5,
   ultrafix_pause_seconds: 60,
+  ultrafix_stall_limit: 4,
 };
 
 it('shows the follow-up assignment toggle with copy covering unassigned tasks', () => {

@@ -793,4 +793,61 @@ describe('declined findings in the finding lifecycle', () => {
         assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['style'] }).styleFindingsOnly, true);
         assert.equal(determineNextAction({ ...state, fixCount: 0 }, 6, 'valid_with_blockers', {}).action, 'fix');
     });
+    test('recordReviewFindings keeps a per-review score history and a stall count independent of escalation', async () => {
+        const redis = createMockRedis();
+        await saveState(redis as never, { ...createDefaultState({ ...identity, maxCycles: 10 }), lastAction: 'review' as const });
+        const review = async (score: number | null, blockers: number, isPartial = false, reviewCount = 1) => {
+            const current = await loadState(redis as never, identity.owner, identity.repo, identity.pr);
+            await saveState(redis as never, { ...current!, reviewCount, fixCount: reviewCount - 1 });
+            return recordReviewFindings(redis as never, { ...identity, findings: [], score, review: { blockers, isPartial } });
+        };
+        assert.equal((await review(5, 3, false, 1))!.stalledReviews, 0);
+        assert.equal((await review(5, 2, false, 2))!.stalledReviews, 1);
+        // A partial review and one without a score are recorded but leave the count unchanged.
+        assert.equal((await review(4, 2, true, 3))!.stalledReviews, 1);
+        assert.equal((await review(null, 1, false, 4))!.stalledReviews, 1);
+        assert.equal((await review(4, 1, false, 5))!.stalledReviews, 2);
+        // Escalation state does not touch the stall count.
+        const current = await loadState(redis as never, identity.owner, identity.repo, identity.pr);
+        await saveState(redis as never, { ...current!, escalation: {
+            models: ['base'], patience: 1, maxReasoningLevels: 0, modelIndex: 0, current: { model: 'base', levels: [] },
+            climbs: 0, bestScore: 5, stalledReviews: 0, exhausted: false,
+        } });
+        assert.equal((await review(5, 1, false, 6))!.stalledReviews, 3);
+        const improved = await review(6, 0, false, 7);
+        assert.equal(improved!.stalledReviews, 0);
+        assert.equal(improved!.stallBestScore, 6);
+        assert.deepEqual(improved!.scoreHistory, [
+            { cycle: 1, score: 5, blockers: 3 }, { cycle: 2, score: 5, blockers: 2 }, { cycle: 3, score: 4, blockers: 2, partial: true },
+            { cycle: 4, score: null, blockers: 1 }, { cycle: 5, score: 4, blockers: 1 }, { cycle: 6, score: 5, blockers: 1 },
+            { cycle: 7, score: 6, blockers: 0 },
+        ]);
+    });
+
+    test('determineNextAction stops a stalled loop before another fix, and only when the limit is on', () => {
+        const state = { ...createDefaultState(identity), lastAction: 'review' as const, reviewCount: 7, fixCount: 6, maxCycles: 10, stalledReviews: 4, stallBestScore: 6 };
+        const stalled = determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['correctness'], stallLimit: 4 });
+        assert.equal(stalled.action, null);
+        assert.equal(stalled.stalled, true);
+        assert.equal(stalled.reason, 'Review score stopped improving: no improvement for 4 reviews since the best score of 6/10 (stall limit 4)');
+        assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['correctness'], stallLimit: 5 }).action, 'fix');
+        assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['correctness'], stallLimit: 0 }).action, 'fix');
+        assert.equal(determineNextAction(state, 6, 'valid_with_blockers', { findingCategories: ['correctness'] }).action, 'fix');
+        // A loop that reaches its goal is unaffected.
+        assert.match(determineNextAction(state, 9, 'valid_clean', { stallLimit: 4 }).reason, /reaches goal/);
+        // A state saved before the stall stop has no count and goes on.
+        const legacy = { ...createDefaultState(identity), lastAction: 'review' as const };
+        delete (legacy as Partial<UltrafixLoopState>).stalledReviews;
+        assert.equal(determineNextAction(legacy, 5, 'valid_with_blockers', { findingCategories: ['correctness'], stallLimit: 4 }).action, 'fix');
+    });
+
+    test('a loop state saved before the score history loads and records its next review', async () => {
+        const redis = createMockRedis();
+        const legacy = JSON.parse(JSON.stringify({ ...createDefaultState(identity), lastAction: 'review', reviewCount: 2, fixCount: 1, cycleCount: 1, lastReviewScore: 5 }));
+        await redis.set(getUltrafixStateKey(identity.owner, identity.repo, identity.pr), JSON.stringify(legacy));
+        const state = await recordReviewFindings(redis as never, { ...identity, findings: [], score: 5, review: { blockers: 2, isPartial: false } });
+        assert.deepEqual(state!.scoreHistory, [{ cycle: 2, score: 5, blockers: 2 }]);
+        assert.equal(state!.stalledReviews, 0);
+        assert.equal(state!.stallBestScore, 5);
+    });
 });

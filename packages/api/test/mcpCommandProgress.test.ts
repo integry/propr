@@ -208,7 +208,7 @@ test('ultrafixProgress rejects null, boolean, and empty numeric metadata', async
 
 for (const [outcome, expectedState] of [
   ['goal_reached', 'completed'], ['cycles_exhausted', 'completed'], ['style_findings_only', 'completed'],
-  ['epic_incomplete', 'completed'], ['findings_disputed', 'completed'], ['stopped', 'cancelled'], ['failed', 'failed'],
+  ['epic_incomplete', 'completed'], ['findings_disputed', 'completed'], ['stalled', 'completed'], ['stopped', 'cancelled'], ['failed', 'failed'],
 ] as const) {
   test(`durable ultrafix ${outcome} metadata maps to ${expectedState}`, async t => {
     const db = await fixture(t);
@@ -241,6 +241,10 @@ for (const [outcome, expectedState] of [
     if (outcome === 'findings_disputed') {
       assert.equal(String((final.lifecycle as { summary: string }).summary),
         'Ultrafix stopped after 3 cycles because a finding stayed disputed after a decline; a person must decide (fix it, or record the decision with /scope); last score 7/10.');
+    }
+    if (outcome === 'stalled') {
+      assert.equal(String((final.lifecycle as { summary: string }).summary),
+        'Ultrafix stopped after 3 cycles because the review score stopped improving; a person should check whether the findings are converging (record a decision with /scope, resume with /ultrafix); last score 7/10.');
     }
     if (outcome === 'failed') {
       assert.deepEqual((final.lifecycle as { failure: unknown }).failure, {

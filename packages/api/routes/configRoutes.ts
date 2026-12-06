@@ -34,6 +34,7 @@ const DEFAULT_ULTRAFIX_RATING_GOAL = 7;
 const DEFAULT_ULTRAFIX_MAX_CYCLES = 5;
 const DEFAULT_ULTRAFIX_PAUSE_SECONDS = 60;
 const DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_ULTRAFIX_STALL_LIMIT = 4;
 const MAX_PR_REVIEW_PROMPT_LENGTH = 20000;
 function validateStringArray(value: unknown, fieldName: string): string[] | string {
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return `${fieldName} must be an array of strings`;
@@ -251,9 +252,10 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       const ultrafixGoal = getIntegerSettingOrDefault({ name: 'ultrafix_rating_goal', value: ultrafixRatingGoal, defaultValue: DEFAULT_ULTRAFIX_RATING_GOAL, minimum: 1, maximum: 10 });
       const ultrafixCycles = getIntegerSettingOrDefault({ name: 'ultrafix_max_cycles', value: ultrafixMaxCycles, defaultValue: DEFAULT_ULTRAFIX_MAX_CYCLES, minimum: 1 });
       const ultrafixPause = getIntegerSettingOrDefault({ name: 'ultrafix_pause_seconds', value: ultrafixPauseSeconds, defaultValue: DEFAULT_ULTRAFIX_PAUSE_SECONDS, minimum: 0 });
+      const ultrafixStall = getIntegerSettingOrDefault({ name: 'ultrafix_stall_limit', value: await configStore.getConfig('ultrafix_stall_limit', DEFAULT_ULTRAFIX_STALL_LIMIT), defaultValue: DEFAULT_ULTRAFIX_STALL_LIMIT, minimum: 0 });
       const ultrafixCiWait = getIntegerSettingOrDefault({ name: 'ultrafix_ci_wait_timeout_ms', value: await configStore.getConfig('ultrafix_ci_wait_timeout_ms', DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS), defaultValue: DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS, minimum: 1 });
       const goalQuestionWait = getIntegerSettingOrDefault({ name: GOAL_QUESTION_MAX_WAIT_SETTING, value: await configStore.getConfig(GOAL_QUESTION_MAX_WAIT_SETTING, DEFAULT_GOAL_QUESTION_MAX_WAIT_MS), defaultValue: DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, minimum: MIN_GOAL_QUESTION_MAX_WAIT_MS });
-      for (const entry of [autoFollowup, ultrafixGoal, ultrafixCycles, ultrafixPause, ultrafixCiWait, goalQuestionWait]) {
+      for (const entry of [autoFollowup, ultrafixGoal, ultrafixCycles, ultrafixPause, ultrafixStall, ultrafixCiWait, goalQuestionWait]) {
         if (entry.invalid) {
           invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
         }
@@ -292,6 +294,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         ultrafix_rating_goal: ultrafixGoal.value,
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,
+        ultrafix_stall_limit: ultrafixStall.value,
         default_max_cost_usd: defaultMaxCostUsd,
         plan_unattended_max_issues: planUnattendedMaxIssues,
         default_max_plan_cost_usd: defaultMaxPlanCostUsd,

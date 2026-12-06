@@ -18,6 +18,7 @@ import {
     type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding, type UltrafixReviewFinding,
 } from './ultrafixFindingDisputes.js';
 import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
+import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
 import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
@@ -44,8 +45,9 @@ import type { UltrafixLoopWaitFields } from './ultrafixDiskPressureWait.js';
 
 export type UltrafixAction = 'review' | 'fix';
 
-// Its stop-notice fields (`lastScore`, `diskPressureWait`) live in `ultrafixDiskPressureWait.ts`.
-export interface UltrafixLoopState extends UltrafixLoopWaitFields {
+// Its stop-notice fields (`lastScore`, `diskPressureWait`) live in `ultrafixDiskPressureWait.ts`,
+// its score history and stall count in `ultrafixStall.ts`.
+export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStallFields {
     /** Repository owner */
     owner: string;
     /** Repository name */
@@ -141,6 +143,8 @@ export interface NextActionDecision {
     styleFindingsOnly?: boolean;
     /** The loop stops because these findings were raised a third time after a decline. */
     disputedFindings?: UltrafixDisputedFinding[];
+    /** The loop stops because the review score has stopped improving (see ultrafixStall.ts). */
+    stalled?: true;
 }
 
 /** Stop reason of a loop whose review left only `style` blockers. */
@@ -153,6 +157,8 @@ export interface ReviewDecisionInput {
     findingCategories?: readonly ReviewFindingCategory[];
     /** The review's findings raised a third time after a decline (see ultrafixFindingDisputes.ts). */
     disputedFindings?: readonly UltrafixDisputedFinding[];
+    /** Instance `ultrafix_stall_limit`; 0 or absent turns the stall stop off. */
+    stallLimit?: number;
 }
 
 export interface StartLoopOptions {
@@ -260,8 +266,8 @@ export function hasReviewReachedGoal(
     return !isPartial && reviewStatus === 'valid_clean' && currentScore !== null && currentScore >= goal;
 }
 
-/** A review with blockers that still ends the loop: disputed findings, or only stylistic ones. */
-function reviewFindingsStop({ findingCategories = [], disputedFindings = [] }: ReviewDecisionInput): NextActionDecision | null {
+/** A review with blockers that still ends the loop: disputed findings, only stylistic ones, or a stalled score. */
+function reviewFindingsStop(state: UltrafixLoopState, { findingCategories = [], disputedFindings = [], stallLimit }: ReviewDecisionInput): NextActionDecision | null {
     // A finding declined, raised again, not resolved and raised a third time
     // would only cycle: implementer and reviewer disagree, a person decides.
     if (disputedFindings.length > 0) {
@@ -272,7 +278,8 @@ function reviewFindingsStop({ findingCategories = [], disputedFindings = [] }: R
     if (hasOnlyStyleFindings(findingCategories.map(category => ({ category })))) {
         return { action: null, reason: ULTRAFIX_STYLE_FINDINGS_ONLY_REASON, styleFindingsOnly: true };
     }
-    return null;
+    // The score has not improved for `stallLimit` reviews: end before another fix.
+    return reviewStallStop(state, stallLimit);
 }
 
 /**
@@ -325,7 +332,7 @@ export function determineNextAction(
             }
             return { action: 'review', reason: 'Review output is invalid, retrying review' };
         }
-        const findingsStop = reviewFindingsStop(reviewInput);
+        const findingsStop = reviewFindingsStop(state, reviewInput);
         if (findingsStop) return findingsStop;
         if (fixCount >= state.maxCycles) {
             return { action: null, reason: `Max cycles reached: ${fixCount} ${fixCount === 1 ? 'fix step has' : 'fix steps have'} completed (limit ${state.maxCycles})` };
@@ -464,11 +471,14 @@ export async function recordReviewFindings(
         findings: UltrafixReviewFinding[];
         workEpoch?: number;
         score?: number | null; // kept as the loop's last review score
+        /** The review's blockers and coverage, recorded in the score history and stall count. */
+        review?: { blockers: number; isPartial: boolean };
     },
 ): Promise<UltrafixLoopState | null> {
     const state = await loadOwnedState(redis, params, params.workEpoch);
     if (!state) return null;
     if (typeof params.score === 'number') state.lastReviewScore = params.score;
+    if (params.review) recordStallReview(state, { score: params.score ?? null, ...params.review });
     const lifecycle = state.findingLifecycle ?? {};
     for (const finding of Object.values(lifecycle)) {
         if (finding.status === 'addressed') finding.status = 'resolved';

@@ -24,6 +24,8 @@ export interface Settings {
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
+  /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
+  ultrafix_stall_limit: number;
   /** Instance default per-run spend cap in USD as typed; empty or 0 = no cap. */
   default_max_cost_usd: string;
   default_max_plan_cost_usd: string;

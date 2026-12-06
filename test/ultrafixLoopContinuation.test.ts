@@ -321,3 +321,29 @@ describe('Ultrafix loop continuation logic', () => {
         });
     });
 });
+
+describe('Ultrafix stall stop notice', () => {
+    test('the stalled stop notice shows the per-cycle table and the reviews without improvement', async () => {
+        const { stopNoticeExplanation } = await import('../src/jobs/ultrafixStopNotice.js');
+        const stalled = {
+            stalledReviews: 4, stallBestScore: 6,
+            scoreHistory: [
+                { cycle: 1, score: 4, blockers: 5 }, { cycle: 2, score: 5, blockers: 4 }, { cycle: 3, score: 6, blockers: 3 },
+                { cycle: 4, score: 5, blockers: 3, partial: true as const }, { cycle: 5, score: 6, blockers: 3 },
+            ],
+        };
+        const notice = stopNoticeExplanation({
+            completedAction: 'review', reviewStatus: 'valid_with_blockers', isPartial: false,
+            state: makeState({ lastAction: 'review' }), epicIncomplete: null, disputed: null,
+            redact: (text: string) => text, stalled,
+        });
+        assert.match(notice, /has not improved for 4 reviews/);
+        assert.ok(notice.includes('| Cycle | Score | Blockers |'));
+        assert.ok(notice.includes('| 1 | 4/10 | 5 |'));
+        assert.ok(notice.includes('| 4 | 5/10 (partial) | 3 |'));
+        assert.ok(notice.includes('| 5 | 6/10 | 3 |'));
+        assert.match(notice, /whether the findings are converging or whether the approach needs to change/);
+        assert.match(notice, /`\/scope`/);
+        assert.match(notice, /`\/ultrafix` to resume/);
+    });
+});
