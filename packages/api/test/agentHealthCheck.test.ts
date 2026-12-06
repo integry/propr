@@ -21,7 +21,7 @@ test('probes use configured lightweight models for each provider and respect cus
     ['claude', ['claude-opus-5-5', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5'], 'claude-haiku-5-5'],
     ['claude', ['claude-opus-5-5', 'claude-sonnet-5-5'], 'claude-sonnet-5-5'],
     ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
-    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-argon'],
+    ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
     ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
     ['opencode', ['opencode-big-pickle', 'opencode-deepseek-v4.1-flash-free'], 'opencode-deepseek-v4.1-flash-free'],
     ['vibe', ['zai-glm-5-3', 'mistral-medium-3.5'], 'mistral-medium-3.5'],

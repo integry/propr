@@ -22,7 +22,10 @@ function flashEffort(effort: ReasoningLevel): ReasoningLevel {
     // The closest supported level at or below the saved one, else the lowest.
     return [...FLASH_LEVELS].reverse().find(level => REASONING_LEVELS.indexOf(level) <= index) ?? FLASH_LEVELS[0];
 }
+const HYDROGEN = 'antigravity-gemini-4-hydrogen';
+const ARGON = 'antigravity-gemini-4-argon';
 for (const model of ANTIGRAVITY_RETAINED_MODELS) {
+    if (model.id === ARGON) continue;
     ANTIGRAVITY_COMPATIBILITY_ROUTES[model.id] = { model: FLASH };
     ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${model.shortAlias}`] = FLASH;
     for (const effort of getReasoningLevelsForAgentType('antigravity', model.id)) {
@@ -31,14 +34,18 @@ for (const model of ANTIGRAVITY_RETAINED_MODELS) {
         ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${model.shortAlias}-${effort}`] = id;
     }
 }
-// Antigravity CLI 1.4.0 dropped Gemini 3.1 Pro and serves Gemini 4 Argon in its
-// place, so saved Pro selections and labels run on Argon.
-const ARGON = 'antigravity-gemini-4-argon';
-ANTIGRAVITY_COMPATIBILITY_ROUTES['antigravity-gemini-3.1-pro'] = { model: ARGON };
-ANTIGRAVITY_COMPATIBILITY_ALIASES['antigravity-pro'] = ARGON;
-for (const effort of ['low', 'high'] as const) {
-    ANTIGRAVITY_COMPATIBILITY_ROUTES[`antigravity-gemini-3.1-pro-${effort}`] = { model: ARGON, effort };
-    ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-pro-${effort}`] = `antigravity-gemini-3.1-pro-${effort}`;
+// Keep old IDs in labels so the runtime can report the reroute and preserve effort.
+for (const [id, alias, efforts] of [
+    [ARGON, 'antigravity-argon', getReasoningLevelsForAgentType('antigravity', ARGON)],
+    ['antigravity-gemini-3.1-pro', 'antigravity-pro', ['low', 'high']],
+] as const) {
+    ANTIGRAVITY_COMPATIBILITY_ROUTES[id] = { model: HYDROGEN };
+    ANTIGRAVITY_COMPATIBILITY_ALIASES[alias] = id;
+    for (const effort of efforts) {
+        const saved = `${id}-${effort}`;
+        ANTIGRAVITY_COMPATIBILITY_ROUTES[saved] = { model: HYDROGEN, effort };
+        ANTIGRAVITY_COMPATIBILITY_ALIASES[`${alias}-${effort}`] = saved;
+    }
 }
 for (const family of ['opus', 'sonnet']) {
     const id = `antigravity-claude-${family}-4.6-thinking`;
@@ -48,7 +55,10 @@ for (const family of ['opus', 'sonnet']) {
 
 export function getAntigravityCompatibilityRoute(id: string) {
     const clean = id.toLowerCase().replace(/^antigravity:/, '');
-    return ANTIGRAVITY_COMPATIBILITY_ROUTES[clean];
+    const saved = /^antigravity-(?:argon|pro)(?:-|$)/.test(clean)
+        ? ANTIGRAVITY_COMPATIBILITY_ALIASES[clean] ?? clean
+        : clean;
+    return ANTIGRAVITY_COMPATIBILITY_ROUTES[saved];
 }
 
 function savedModelBase(type: string, id: string): string {

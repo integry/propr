@@ -485,23 +485,19 @@ test('Antigravity migration retains retired Claude custom routes and existing ba
     }
 });
 
-test('Antigravity migration moves retired Gemini 3.1 Pro selections to Gemini 4 Argon', () => {
-    const pro = 'antigravity-gemini-3.1-pro';
-    const argon = 'antigravity-gemini-4-argon';
-    const withOverride = createAgent({ type: 'antigravity', supportedModels: [pro], defaultModel: pro,
-        modelReasoningLevels: { [pro]: 'high' } });
-    assert.equal(migrateAgentConfig(withOverride), true);
-    assert.equal(withOverride.defaultModel, argon);
-    assert.ok(!withOverride.supportedModels.includes(pro));
-    assert.equal(withOverride.supportedModels.filter(model => model === argon).length, 1);
-    assert.deepEqual(withOverride.modelReasoningLevels, { [argon]: 'high' });
-    assert.equal(migrateAgentConfig(withOverride), false);
-
-    // Without a saved Pro override, Argon follows the system reasoning preference.
-    const plain = createAgent({ type: 'antigravity', supportedModels: [pro], defaultModel: pro });
-    migrateAgentConfig(plain);
-    assert.equal(plain.defaultModel, argon);
-    assert.equal(plain.modelReasoningLevels?.[argon], undefined);
+test('Antigravity migration reroutes saved Gemini 3.1 Pro and Argon selections', () => {
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    for (const old of ['antigravity-gemini-3.1-pro', 'antigravity-gemini-4-argon', 'antigravity-pro']) {
+        const agent = createAgent({ type: 'antigravity', supportedModels: [old, hydrogen], defaultModel: old,
+            modelReasoningLevels: { [old]: 'high' }, modelCustomLabels: { [old]: 'legacy-label' } });
+        assert.equal(migrateAgentConfig(agent), true);
+        assert.equal(agent.defaultModel, hydrogen);
+        assert.ok(!agent.supportedModels.includes(old));
+        assert.equal(agent.supportedModels.filter(model => model === hydrogen).length, 1);
+        assert.deepEqual(agent.modelReasoningLevels, { [hydrogen]: 'high' });
+        assert.equal(agent.modelCustomLabels?.[old], 'legacy-label');
+        assert.equal(migrateAgentConfig(agent), false);
+    }
 });
 
 test('Antigravity migration rewrites legacy credential paths only', () => {

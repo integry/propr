@@ -76,8 +76,8 @@ const AGY_CYCLES: Record<string, string> = {
 
 /**
  * Antigravity reports the remaining quota, so `percentUsed` is derived from
- * `usageLeft` when it is present. Grouped pools - including the separately
- * tracked Gemini 4 Argon quota - keep their group as `model`.
+ * `usageLeft` when it is present. Grouped pools retain their provider-reported
+ * group as `model`, including historical pools.
  */
 function antigravityMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
     if (!Array.isArray(usage.models)) return [];
