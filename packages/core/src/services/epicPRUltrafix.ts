@@ -23,7 +23,8 @@ export interface EpicPRUltrafixRequest {
 /**
  * `started` posted (or dispatched) the command; `loop_active` and `already_requested` found the
  * loop already started for this epic PR. The start is still owed after `pending` (another start
- * holds the claim and has not confirmed a dispatch) and `deferred` (authority was lost before
+ * holds the claim and has not confirmed a dispatch, or the comment handler ignored the command as a
+ * duplicate delivery and no loop started from it yet) and `deferred` (authority was lost before
  * posting): finalization must run again.
  */
 export type EpicPRUltrafixOutcome = 'started' | 'loop_active' | 'already_requested' | 'pending' | 'deferred';

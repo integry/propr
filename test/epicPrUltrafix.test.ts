@@ -10,9 +10,12 @@ const posted: Array<{ issue_number: number; body: string }> = [];
 let existingComments: Array<{ id?: number; body: string; user: { type: string; login?: string } }> = [];
 let failPost = false;
 let failProcessing = false;
-const processCommentEvent = mock.fn(async (_payload: { comment: { id: number; body: string } }) => {
+/** Runs in place of the comment handler for one dispatch (a webhook delivery that got there first). */
+let processingOverride: ((payload: { comment: { id: number; body: string } }) => Promise<unknown>) | null = null;
+const processCommentEvent = mock.fn(async (payload: { comment: { id: number; body: string } }) => {
     if (failProcessing) throw new Error('process stopped');
-    return undefined;
+    if (processingOverride) return processingOverride(payload);
+    return { status: 'accepted' };
 });
 
 await mock.module('@propr/core', {
@@ -73,6 +76,7 @@ beforeEach(() => {
     existingComments = [];
     failPost = false;
     failProcessing = false;
+    processingOverride = null;
     processCommentEvent.mock.resetCalls();
     redis = fakeRedis();
 });
@@ -211,4 +215,61 @@ test('a finished loop started from the posted command is not started again when 
     assert.equal(processCommentEvent.mock.callCount(), 0);
     assert.deepEqual(posted, []);
     assert.ok(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')));
+});
+
+const DUPLICATE = { status: 'ignored', reason: 'duplicate_delivery' };
+const dispatchedRecord = () => redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1'));
+
+test('a posted command whose webhook got there first and then failed keeps the start owed, and recovery starts it', async () => {
+    // The real webhook holds the comment's processing claim, so the local dispatch is a duplicate
+    // delivery; that webhook then fails before starting the loop and releases its claim.
+    processingOverride = async () => DUPLICATE;
+    assert.equal(await start(), 'pending');
+    assert.equal(posted.length, 1);
+    assert.equal(dispatchedRecord(), undefined);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    // The owed finalization runs again: it dispatches from the posted command, without a second post.
+    processingOverride = null;
+    assert.equal(await start(), 'started');
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 2);
+    assert.equal(processCommentEvent.mock.calls[1].arguments[0].comment.id, 1);
+    assert.equal(dispatchedRecord(), '1');
+});
+
+test('a posted command whose webhook got there first and started the loop is recorded as started', async () => {
+    processingOverride = async payload => {
+        redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
+            JSON.stringify({ active: true, completionStatus: null, sourceCommentId: payload.comment.id }));
+        return DUPLICATE;
+    };
+    assert.equal(await start(), 'started');
+    assert.equal(dispatchedRecord(), '1');
+    assert.equal(posted.length, 1);
+});
+
+test('a webhook still in flight that later starts the loop is found by the owed finalization', async () => {
+    processingOverride = async () => DUPLICATE;
+    assert.equal(await start(), 'pending');
+    // The webhook finishes and starts the loop from the command.
+    redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
+        JSON.stringify({ active: true, completionStatus: null, sourceCommentId: 1 }));
+    assert.equal(await start(), 'loop_active');
+    assert.equal(posted.length, 1);
+});
+
+test('a recovery dispatch ignored as a duplicate delivery without a loop from that comment keeps the start owed', async () => {
+    existingComments = [{ id: 501, body: marked(), user: { type: 'Bot', login: 'propr-dev[bot]' } }];
+    // A loop from some other command does not confirm this one.
+    redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
+        JSON.stringify({ active: false, completionStatus: 'succeeded', sourceCommentId: 400 }));
+    processingOverride = async () => DUPLICATE;
+    assert.equal(await start(), 'pending');
+    assert.equal(dispatchedRecord(), undefined);
+    assert.deepEqual(posted, []);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    processingOverride = null;
+    assert.equal(await start(), 'started');
+    assert.equal(dispatchedRecord(), '501');
+    assert.deepEqual(posted, []);
 });

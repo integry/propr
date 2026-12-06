@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 // Core is loaded lazily: this module is wired in through `createUltrafixDeps`, which every
 // process that runs loops imports early.
-import type { EpicPRUltrafixOutcome, EpicPRUltrafixRequest } from '@propr/core';
+import type { DeliveryDisposition, EpicPRUltrafixOutcome, EpicPRUltrafixRequest } from '@propr/core';
 import { loadState } from './ultrafixOrchestrationService.js';
 
 /** The line under the posted `/ultrafix` command. */
@@ -28,11 +28,11 @@ interface EpicPRUltrafixDeps {
     trigger: (options: {
         owner: string; repo: string; prNumber: number; goal: number | null; maxCycles: number | null;
         correlatedLogger: Logger; reason: string; marker: string;
-    }) => Promise<void>;
+    }) => Promise<{ commentId: number; disposition: DeliveryDisposition }>;
     /** Starts the loop from the already posted command comment (body without the marker). */
     dispatch: (options: {
         owner: string; repo: string; prNumber: number; commentId: number; body: string; botLogin?: string | null;
-    }) => Promise<void>;
+    }) => Promise<DeliveryDisposition>;
     log: Logger;
 }
 
@@ -50,6 +50,15 @@ async function listPullRequestComments(owner: string, repo: string, prNumber: nu
  */
 export function epicPRUltrafixDispatchedKey(owner: string, repo: string, prNumber: number, draftId: string): string {
     return `epic-pr-ultrafix:dispatched:${owner}/${repo}#${prNumber}:${draftId}`;
+}
+
+/**
+ * A duplicate delivery only means another delivery of the same comment (its real webhook, say) holds
+ * or held the comment's processing claim. That delivery may still fail before starting the loop and
+ * release its claim, so only loop state started from this comment confirms the start.
+ */
+function isDuplicateDelivery(disposition: DeliveryDisposition | undefined): boolean {
+    return disposition?.status === 'ignored' && disposition.reason === 'duplicate_delivery';
 }
 
 /** The command as posted, without the hidden marker, so the marker never becomes loop instructions. */
@@ -76,7 +85,9 @@ async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): 
  * returns `pending`, keeping it owed). A finalizer that lost authority during the comment lookup
  * releases its claim and returns `deferred`. A command that was
  * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
- * without posting a second one.
+ * without posting a second one. A dispatch the comment handler ignored as a duplicate delivery is
+ * confirmed only by loop state started from that comment; otherwise it returns `pending`, keeping
+ * the start owed, since the other delivery may still fail before it starts the loop.
  */
 export async function startEpicPRUltrafix(
     request: EpicPRUltrafixRequest,
@@ -96,9 +107,9 @@ export async function startEpicPRUltrafix(
         log.info({ owner, repo, prNumber, draftId }, 'Ultrafix was already started on the epic PR');
         return 'already_requested';
     }
-    const recordDispatched = async (commentId: number | null) => {
+    const recordDispatched = async (commentId: number) => {
         // No expiry: this is what keeps a finished loop from being started again.
-        await redis.set(dispatchedKey, String(commentId ?? Date.now()));
+        await redis.set(dispatchedKey, String(commentId));
     };
 
     const marker = epicPRUltrafixMarker(draftId, prNumber);
@@ -115,6 +126,22 @@ export async function startEpicPRUltrafix(
         await redis.del(claimKey).catch(() => undefined);
         log.info({ owner, repo, prNumber, draftId }, 'Epic finalization lost authority; Ultrafix start on the epic PR deferred');
         return 'deferred';
+    };
+    // Records the dispatch only once it is confirmed to have started the loop.
+    const confirmDispatched = async (commentId: number, disposition: DeliveryDisposition): Promise<EpicPRUltrafixOutcome> => {
+        if (isDuplicateDelivery(disposition)) {
+            const current = await loadState(redis as Redis, owner, repo, prNumber);
+            if (current?.sourceCommentId !== commentId) {
+                // Another delivery of the command holds its processing claim but has not started a
+                // loop from it (and may still fail): nothing is recorded, and the start stays owed.
+                await redis.del(claimKey).catch(() => undefined);
+                log.info({ owner, repo, prNumber, draftId, commentId },
+                    'Another delivery of the epic PR Ultrafix command is in flight without a started loop; start stays owed');
+                return 'pending';
+            }
+        }
+        await recordDispatched(commentId);
+        return 'started';
     };
     try {
         const comments = await listComments(owner, repo, prNumber);
@@ -136,17 +163,15 @@ export async function startEpicPRUltrafix(
             if (lostAuthority) return lostAuthority;
             log.warn({ owner, repo, prNumber, draftId, commentId: requested.id },
                 'Ultrafix was requested on the epic PR but not started; starting it from the posted command');
-            await dispatch({ owner, repo, prNumber, commentId: requested.id,
+            const disposition = await dispatch({ owner, repo, prNumber, commentId: requested.id,
                 body: commandBody(requested.body ?? '', marker), botLogin: requested.user?.login });
-            await recordDispatched(requested.id);
-            return 'started';
+            return await confirmDispatched(requested.id, disposition);
         }
         const lostAuthority = await deferred();
         if (lostAuthority) return lostAuthority;
-        await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
+        const posted = await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
             reason: EPIC_PR_ULTRAFIX_REASON, marker });
-        await recordDispatched(null);
-        return 'started';
+        return await confirmDispatched(posted.commentId, posted.disposition);
     } catch (error) {
         // Nothing durable was recorded as started: release the claim so a later run can retry,
         // dispatching from the posted command if it was posted.

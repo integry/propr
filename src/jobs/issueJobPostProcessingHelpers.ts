@@ -13,6 +13,7 @@ import {
     db,
     type CommentEventConfig,
     type ClaudeCodeResponse,
+    type DeliveryDisposition,
     type IssueJobData,
     type SubmissionPayload,
 } from '@propr/core';
@@ -191,7 +192,7 @@ export async function triggerSystemUltrafix(options: {
     reason?: string;
     /** A hidden marker appended to the posted comment only, so a later run can find it. */
     marker?: string;
-}): Promise<void> {
+}): Promise<SystemUltrafixDispatch> {
     const { owner, repo, prNumber, goal, maxCycles, correlatedLogger, reason, marker } = options;
     const sanitizedGoal = sanitizeUltrafixGoal(goal);
     const sanitizedMaxCycles = sanitizeUltrafixMaxCycles(maxCycles);
@@ -204,15 +205,28 @@ export async function triggerSystemUltrafix(options: {
         body: marker ? `${body}\n\n${marker}` : body,
     });
 
-    await dispatchSystemUltrafixComment({ owner, repo, prNumber, commentId: response.data.id, body,
+    const commentId = response.data.id;
+    const disposition = await dispatchSystemUltrafixComment({ owner, repo, prNumber, commentId, body,
         botLogin: response.data.user?.login });
-    correlatedLogger.info({ prNumber, goal: sanitizedGoal, maxCycles: sanitizedMaxCycles }, 'Triggered system ultrafix for PR');
+    correlatedLogger.info({ prNumber, goal: sanitizedGoal, maxCycles: sanitizedMaxCycles, disposition }, 'Triggered system ultrafix for PR');
+    return { commentId, disposition };
+}
+
+/** The posted command and what the comment handler did with it. */
+export interface SystemUltrafixDispatch {
+    commentId: number;
+    /**
+     * `ignored` / `duplicate_delivery` only means another delivery of the same comment (such as its
+     * real webhook) holds or held the processing claim; it does not prove that delivery started a loop.
+     */
+    disposition: DeliveryDisposition;
 }
 
 /**
  * Starts the loop from a system `/ultrafix` comment already on the PR, as its webhook would.
  * `body` is the command without any hidden marker, so the marker never becomes loop instructions.
- * Repeating it for the same comment is a duplicate delivery the comment handler ignores.
+ * Repeating it for the same comment is a duplicate delivery the comment handler ignores. Returns the
+ * handler's disposition, so a caller can tell a started command from one another delivery claimed.
  */
 export async function dispatchSystemUltrafixComment(options: {
     owner: string;
@@ -221,7 +235,7 @@ export async function dispatchSystemUltrafixComment(options: {
     commentId: number;
     body: string;
     botLogin?: string | null;
-}): Promise<void> {
+}): Promise<DeliveryDisposition> {
     const { owner, repo, prNumber, commentId, body } = options;
     const botLogin = options.botLogin || getBotUsername() || 'propr-dev[bot]';
     const syntheticPayload = {
@@ -245,7 +259,7 @@ export async function dispatchSystemUltrafixComment(options: {
         },
     } as Parameters<typeof processCommentEvent>[0];
 
-    await processCommentEvent(
+    return await processCommentEvent(
         syntheticPayload,
         'issue_comment',
         `system-ultrafix-${owner}-${repo}-${prNumber}`,
