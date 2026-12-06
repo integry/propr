@@ -546,6 +546,7 @@ A loop can run a [`/validate`](#validate) run between a review and the fix it ca
 
 - Findings judged `not_reproduced` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
 - If the validation declines every selected finding, the loop skips the fix and goes straight to the next review. Otherwise the fix runs on the remaining findings.
+- A loop that starts on reviews already pending when `/ultrafix` is posted applies the same rule to its first fix: under `static`, the first step is a validation when a pending finding has no `executed:` evidence, and the fix otherwise. A new loop has no stall count, so `on_stall` starts with the fix.
 - If the validation run fails, the loop continues with the fix on all selected findings.
 - A validation run is not a cycle: it does not change the cycle count and does not count toward `max`.
 - Where it is set: the command key `validate=`, then the plan's execution setting (passed on as `validate=` in the automatic `/ultrafix` of the plan's pull requests), then the instance setting `ultrafix_validation` (Settings → Ultrafix & escalation → Ultrafix, default `on_stall`).

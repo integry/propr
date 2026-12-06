@@ -19,7 +19,8 @@ import {
 } from './ultrafixFindingDisputes.js';
 import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
-import { nextActionAfterValidation, recordValidationStep, type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
+import { initialUltrafixAction, nextActionAfterValidation, recordValidationStep, type UltrafixInitialAction, type UltrafixValidationCandidateComment as PendingReviewComment,
+    type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
 import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
@@ -248,14 +249,8 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
 
 // --- Decision logic ---
 
-/**
- * Determine the initial action for an ultrafix loop.
- * If there are unprocessed reviews pending, the first action should be "fix".
- * Otherwise, start with "review".
- */
-export function determineInitialAction(hasPendingReviews: boolean): 'review' | 'fix' {
-    return hasPendingReviews ? 'fix' : 'review';
-}
+// A loop's first step: a review, or with pending reviews the fix, preceded by the validation its mode asks for.
+export { initialUltrafixAction as determineInitialAction, type UltrafixInitialAction } from './ultrafixValidationStep.js';
 
 /**
  * A review only reaches the requested Ultrafix goal when it is both clean and
@@ -404,9 +399,11 @@ export async function saveOwnedState(redis: Redis, state: UltrafixLoopState, wor
  * Start a new ultrafix loop. Writes initial state to Redis.
  * Returns the created state.
  */
-export async function startLoop(redis: Redis, options: StartLoopOptions, hasPendingReviews: boolean): Promise<{ state: UltrafixLoopState; initialAction: 'review' | 'fix' }> {
+// `pendingReviewComments` decide whether a validation precedes the first fix.
+export async function startLoop(redis: Redis, options: StartLoopOptions, hasPendingReviews: boolean,
+    pendingReviewComments?: readonly PendingReviewComment[]): Promise<{ state: UltrafixLoopState; initialAction: UltrafixInitialAction }> {
     const state = createDefaultState(options);
-    const initialAction = determineInitialAction(hasPendingReviews);
+    const initialAction = initialUltrafixAction(hasPendingReviews, state.validationMode, pendingReviewComments);
     state.lastAction = initialAction;
     state.lastActionTimestamp = new Date().toISOString();
     const saved = options.workEpoch === undefined

@@ -40,12 +40,21 @@ export interface UltrafixDeps {
     /** Instance `ultrafix_validation`; absent: the default mode. */
     loadUltrafixValidation?: () => Promise<UltrafixValidationMode>;
     loadPrReviewModel: () => Promise<string>;
-    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean) => Promise<{ state: unknown; initialAction: 'review' | 'fix' }>;
+    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
     clearStateIfCurrent: (redis: Redis, identity: { owner: string; repo: string; pr: number }, workEpoch: number) => Promise<boolean>;
     hasAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<boolean>;
     reserveAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<number>;
     invalidateAutomaticWork: (redis: Redis, identity: { owner: string; repo: string; pr: number; sourceCommentId: number; sourceCommentRevision: string }) => Promise<{ workEpoch: number; hadAutomaticWork: boolean }>;
-    getPendingReviewState: (allComments: Array<{ id: number; body: string | null; user: { login: string; type?: string }; created_at: string }>, options: { repoOwner: string; repoName: string; pullRequestNumber: number; redisClient: Redis; correlatedLogger: ReturnType<typeof logger.withCorrelation> }) => Promise<{ hasPendingReview: boolean }>;
+    getPendingReviewState: (allComments: Array<{ id: number; body: string | null; user: { login: string; type?: string }; created_at: string }>, options: { repoOwner: string; repoName: string; pullRequestNumber: number; redisClient: Redis; correlatedLogger: ReturnType<typeof logger.withCorrelation> }) => Promise<{ hasPendingReview: boolean; unprocessedComments?: UltrafixPendingReviewComment[] }>;
+}
+
+/** First step of a new Ultrafix loop; `validate` precedes a fix on pending findings when the loop's mode asks for it. */
+export type UltrafixInitialAction = 'review' | 'fix' | 'validate';
+
+/** The parts of a pending review comment the loop reads to decide whether its first fix is validated first. */
+export interface UltrafixPendingReviewComment {
+    id: number;
+    actionableFindings: ReadonlyArray<{ id: string; evidence?: string | null }>;
 }
 
 let _ultrafixDeps: UltrafixDeps | null = null;
@@ -541,13 +550,14 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
 
     const octokit = await getAuthenticatedOctokit();
     let hasPendingReview = false;
+    let pendingReviewComments: UltrafixPendingReviewComment[] = [];
     if (!existingJob) {
         const prComments = await withRetry(
             () => octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, per_page: 100 }),
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `get_pr_comments_${owner}_${repo}_${prNumber}`
         ) as Array<{ id: number; body: string | null; user: { login: string; type?: string }; created_at: string }>;
-        ({ hasPendingReview } = await deps.getPendingReviewState(
+        ({ hasPendingReview, unprocessedComments: pendingReviewComments = [] } = await deps.getPendingReviewState(
             prComments,
             { repoOwner: owner, repoName: repo, pullRequestNumber: prNumber, redisClient, correlatedLogger },
         ));
@@ -557,7 +567,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     let prData: PRBranchAndLabels | undefined;
     let workEpoch: number | undefined;
     let loopMeta: UltrafixCommandMeta = commandMeta;
-    let initialAction: 'review' | 'fix' = 'review';
+    let initialAction: UltrafixInitialAction = 'review';
     let labelIntroduced = false;
     let outcome: CommentDispatchOutcome;
     let enqueueAttempted = false;
@@ -580,7 +590,6 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // that appeared in that interval must settle before this loop reviews it.
             olderPrWorkExists = Boolean(hadAutomaticWork || existingJob || await checkExistingJob(prNumber, owner, repo));
             const startWithPendingReview = !olderPrWorkExists && hasPendingReview;
-            initialAction = startWithPendingReview ? 'fix' : 'review';
 
             // Publish the circuit breaker before the active state. Terminal label
             // removal uses this same transition lock, so no stale teardown can
@@ -594,7 +603,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             if (!labelAsserted) throw new Error('Failed to add the ultrafix circuit-breaker label');
             labelIntroduced = !labelWasPresent;
 
-            await deps.startLoop(redisClient, {
+            // The loop decides its first step: a fix on pending findings may need a validation first.
+            ({ initialAction } = await deps.startLoop(redisClient, {
                 owner,
                 repo,
                 pr: prNumber,
@@ -608,7 +618,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue',
                 instructions: commandMeta.instructions,
                 ...(payload.sender?.id === undefined ? {} : { userId: String(payload.sender.id) }),
-            }, startWithPendingReview);
+            }, startWithPendingReview, startWithPendingReview ? pendingReviewComments : []));
         });
 
         correlatedLogger.info(
@@ -621,7 +631,9 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             ? { mode: 'review', models: effectiveReviewModel ? [effectiveReviewModel] : [], instructions: commandMeta.instructions }
             // No command line: an ultrafix loop selects blockers itself, so none of
             // its instruction prose may ever be read as a record selection.
-            : { mode: 'fix', commandLine: '', bodyInstructions: commandMeta.instructions, instructions: commandMeta.instructions };
+            : initialAction === 'validate'
+                ? { mode: 'validate', commandLine: '', instructions: commandMeta.instructions }
+                : { mode: 'fix', commandLine: '', bodyInstructions: commandMeta.instructions, instructions: commandMeta.instructions };
 
         // 8. Enqueue the first step with ultrafix metadata
         enqueueAttempted = true;

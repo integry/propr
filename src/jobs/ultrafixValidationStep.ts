@@ -106,6 +106,25 @@ export function insertValidationStep(
     decision.reason = `Actionable review findings remain, next is validation before the fix (mode ${state.validationMode})`;
 }
 
+export type UltrafixInitialAction = 'review' | 'fix' | 'validate';
+
+/**
+ * The first step of a new loop: a review, or, when reviews with findings are
+ * already pending, the fix they call for, preceded by a validation when the
+ * loop's mode asks for one, exactly as after a review the loop ran itself.
+ * A new loop has no stall count, so only `static` can validate here.
+ */
+export function initialUltrafixAction(
+    hasPendingReviews: boolean,
+    validationMode: UltrafixValidationMode | undefined,
+    pendingReviewComments: readonly UltrafixValidationCandidateComment[] = [],
+): UltrafixInitialAction {
+    if (!hasPendingReviews) return 'review';
+    // A new loop has declined nothing yet, so no pending finding is must-implement.
+    const candidates = countValidationCandidates(pendingReviewComments);
+    return shouldValidateBeforeFix({ validationMode, stalledReviews: 0 }, candidates) ? 'validate' : 'fix';
+}
+
 function maxCyclesReached(count: number, kind: 'review' | 'fix', maxCycles: number): NextActionDecision {
     return { action: null, reason: `Max cycles reached: ${count} ${kind} ${count === 1 ? 'step has' : 'steps have'} completed (limit ${maxCycles})` };
 }
@@ -137,9 +156,15 @@ function isRequired(required: readonly FindingRef[], commentId: number, findingI
     return required.some(entry => entry.sourceCommentId === commentId && entry.id.toUpperCase() === findingId.toUpperCase());
 }
 
+/** The parts of a review comment that decide which of its findings a validation could check. */
+export interface UltrafixValidationCandidateComment {
+    id: number;
+    actionableFindings: ReadonlyArray<{ id: string; evidence?: string | null }>;
+}
+
 /** Counts the findings of `comments` a validation could check. */
 export function countValidationCandidates(
-    comments: ReadonlyArray<Pick<AIReviewComment, 'id' | 'actionableFindings'>>,
+    comments: readonly UltrafixValidationCandidateComment[],
     mustImplement: readonly FindingRef[] = [],
 ): UltrafixValidationCandidates {
     const findings = comments.flatMap(comment => comment.actionableFindings

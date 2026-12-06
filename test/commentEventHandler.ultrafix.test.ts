@@ -595,6 +595,27 @@ describe('commentEventHandler — /ultrafix command', () => {
         assert.strictEqual(jobData.commandMode, 'fix');
     });
 
+    test('the first step is the validation startLoop chose for pending findings, before any fix', async () => {
+        const unprocessedComments = [{ id: 1, actionableFindings: [{ id: 'F1', evidence: 'static trace: the guard is skipped' }] }];
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({ unprocessedComments, latestScore: 4, hasPendingReview: true }) as never);
+        mockStartLoop.mock.mockImplementation(async () => ({ state: {}, initialAction: 'validate' as never }));
+
+        await withInstanceValidation('off', async () => {
+            await processCommentEvent(createPRCommentEvent('/ultrafix validate=static'), 'issue_comment', 'corr-uf-initial-validate', createTestConfig());
+        });
+
+        // The loop decides from the pending findings themselves, under the command's mode.
+        const call = mockStartLoop.mock.calls[0].arguments as unknown[];
+        assert.strictEqual(call[2], true);
+        assert.deepStrictEqual(call[3], unprocessedComments);
+        assert.strictEqual((call[1] as Record<string, unknown>).validation, 'static');
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 1);
+        const jobData = mockQueueAdd.mock.calls[0].arguments[1] as { commandMode: string; ultrafixMeta: { validation?: string } };
+        assert.strictEqual(jobData.commandMode, 'validate');
+        assert.strictEqual(jobData.ultrafixMeta.validation, 'static');
+        assert.match(postedCommentBodies().at(-1)!, /First action: `\/validate`/);
+    });
+
     test('first action is review when no pending reviews exist', async () => {
         const event = createPRCommentEvent('/ultrafix');
         const config = createTestConfig();

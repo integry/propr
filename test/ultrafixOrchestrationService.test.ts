@@ -108,6 +108,39 @@ describe('determineInitialAction', () => {
     test('returns review when there are no pending reviews', () => {
         assert.strictEqual(determineInitialAction(false), 'review');
     });
+
+    // Pending review findings; only F2 was demonstrated by running something.
+    const pending = [{ id: 11, actionableFindings: [
+        { id: 'F1', evidence: 'static trace: the guard is skipped' },
+        { id: 'F2', evidence: 'executed: `npm test` fails' },
+    ] }];
+    const executedOnly = [{ id: 12, actionableFindings: [{ id: 'F1', evidence: 'executed: `node repro.js` throws' }] }];
+
+    test('static: pending findings without executed evidence are validated before the first fix', () => {
+        assert.strictEqual(determineInitialAction(true, 'static', pending), 'validate');
+    });
+
+    test('static: pending findings that were all executed go straight to the first fix', () => {
+        assert.strictEqual(determineInitialAction(true, 'static', executedOnly), 'fix');
+        assert.strictEqual(determineInitialAction(true, 'static', []), 'fix');
+    });
+
+    test('off and on_stall (no stall yet) start with the fix; nothing pending still starts with a review', () => {
+        assert.strictEqual(determineInitialAction(true, 'off', pending), 'fix');
+        assert.strictEqual(determineInitialAction(true, undefined, pending), 'fix');
+        assert.strictEqual(determineInitialAction(true, 'on_stall', pending), 'fix');
+        assert.strictEqual(determineInitialAction(false, 'static', pending), 'review');
+    });
+
+    test('startLoop records a static loop\'s initial validation as its first step, counting no cycle', async () => {
+        const redis = createMockRedis();
+        const { state, initialAction } = await startLoop(redis as any, { owner: 'o', repo: 'r', pr: 77, validation: 'static' }, true, pending);
+        assert.strictEqual(initialAction, 'validate');
+        assert.strictEqual(state.lastAction, 'validate');
+        assert.deepStrictEqual([state.reviewCount, state.fixCount, state.cycleCount], [0, 0, 0]);
+        const executed = await startLoop(redis as any, { owner: 'o', repo: 'r', pr: 78, validation: 'static' }, true, executedOnly);
+        assert.strictEqual(executed.initialAction, 'fix');
+    });
 });
 
 // --- determineNextAction ---
