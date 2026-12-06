@@ -1,5 +1,5 @@
-import { getIntegerSettingOrDefault } from './configSettings.js';
-import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE, isUltrafixValidationMode, type UltrafixValidationMode } from '@propr/shared';
+import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
+import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
 import { assertConfigRevision, configRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
@@ -77,11 +77,6 @@ function createJsonGetHandler<T>(load: () => Promise<T>, body: (value: T) => Rec
     }
   };
 }
-/** The stored `ultrafix_validation`, or the default for a malformed value. */
-function storedUltrafixValidation(value: unknown): UltrafixValidationMode {
-  return isUltrafixValidationMode(value) ? value : DEFAULT_ULTRAFIX_VALIDATION_MODE;
-}
-
 export function createConfigRoutes(deps: ConfigRoutesDeps) {
   const { redisClient, database = configManager.db } = deps;
   const configStore = resolveConfigStore(deps.configStore);

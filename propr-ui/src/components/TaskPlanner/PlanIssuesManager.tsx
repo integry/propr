@@ -121,19 +121,12 @@ function findBatchHeadIssue(issues: PlanIssue[]): PlanIssue | null {
 }
 
 export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
-  draftId,
-  repository,
-  tasks,
-  onRefresh,
-  onViewPlanClick,
-  onIssuesChange, onCountsChange,
+  draftId, repository, tasks, onRefresh, onViewPlanClick, onIssuesChange, onCountsChange,
   refreshKey,
   useEpic, autoMerge, runUltrafix, ultrafixGoal, ultrafixMaxCycles,
   onUseEpicChange, onAutoMergeChange, onRunUltrafixChange, onUltrafixGoalChange, onUltrafixMaxCyclesChange,
   ultrafixValidation, onUltrafixValidationChange,
-  draftStatus,
-  onCreationComplete,
-  onCreationProgressChange,
+  draftStatus, onCreationComplete, onCreationProgressChange,
   isSavingExecutionSettings = false,
   isReadOnly = false,
   notificationIntent = null,

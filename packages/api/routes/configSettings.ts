@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixValidationModeError, type TokenOutlierSettingName } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixValidationModeError, DEFAULT_ULTRAFIX_VALIDATION_MODE, type TokenOutlierSettingName, type UltrafixValidationMode } from '@propr/shared';
 import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel, validatePrReviewModelValue } from '@propr/core';
 
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
@@ -341,4 +341,9 @@ export function getIntegerSettingOrDefault({ name, value, defaultValue, minimum,
   if (parsed !== null) return { value: parsed };
   if (value === undefined || value === null) return { value: defaultValue };
   return { value: defaultValue, invalid: { name, value } };
+}
+
+/** The stored `ultrafix_validation`, or the default for a malformed value. */
+export function storedUltrafixValidation(value: unknown): UltrafixValidationMode {
+  return isUltrafixValidationMode(value) ? value : DEFAULT_ULTRAFIX_VALIDATION_MODE;
 }

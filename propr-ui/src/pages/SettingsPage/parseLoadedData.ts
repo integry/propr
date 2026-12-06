@@ -136,6 +136,21 @@ export function runLimitSettingsToSave(settings: Settings) {
   };
 }
 
+/** The Ultrafix settings, with the defaults an older server leaves out. */
+function ultrafixSettings(settingsData: SettingsApiData) {
+  return {
+    ultrafix_escalation_enabled: settingsData.ultrafix_escalation_enabled ?? false,
+    ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
+    ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,
+    ultrafix_escalation_max_reasoning_levels: settingsData.ultrafix_escalation_max_reasoning_levels ?? 2,
+    ultrafix_rating_goal: settingsData.ultrafix_rating_goal ?? 7,
+    ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
+    ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
+    ultrafix_stall_limit: settingsData.ultrafix_stall_limit ?? 4,
+    ultrafix_validation: settingsData.ultrafix_validation ?? 'on_stall',
+  };
+}
+
 function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig[]): Settings {
   return {
     worker_concurrency: settingsData.worker_concurrency || '',
@@ -156,15 +171,7 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
     // Older servers omit the percentage; missing means automatic (100%).
     pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
-    ultrafix_escalation_enabled: settingsData.ultrafix_escalation_enabled ?? false,
-    ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
-    ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,
-    ultrafix_escalation_max_reasoning_levels: settingsData.ultrafix_escalation_max_reasoning_levels ?? 2,
-    ultrafix_rating_goal: settingsData.ultrafix_rating_goal ?? 7,
-    ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
-    ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
-    ultrafix_stall_limit: settingsData.ultrafix_stall_limit ?? 4,
-    ultrafix_validation: settingsData.ultrafix_validation ?? 'on_stall',
+    ...ultrafixSettings(settingsData),
     default_max_cost_usd: costCapInput(settingsData.default_max_cost_usd),
     default_max_plan_cost_usd: costCapInput(settingsData.default_max_plan_cost_usd),
     plan_unattended_max_issues: planIssueLimitInput(settingsData.plan_unattended_max_issues),

@@ -33,6 +33,18 @@ function parsePlanTasks(planJson: DraftWithPlan['plan_json']): PlanTask[] {
   return Array.isArray(planJson) ? planJson : [];
 }
 
+/** The plan's stored execution settings, with the defaults for any it has not set. */
+function initialExecutionSettings(config: DraftWithPlan['context_config']) {
+  return {
+    useEpic: config?.useEpic ?? false,
+    autoMerge: config?.autoMerge ?? false,
+    runUltrafix: config?.runUltrafix ?? false,
+    ultrafixGoal: config?.ultrafixGoal ?? null,
+    ultrafixMaxCycles: config?.ultrafixMaxCycles ?? null,
+    ultrafixValidation: config?.ultrafixValidation ?? null,
+  };
+}
+
 async function persistExecutionSetting(draftId: string, update: Parameters<typeof updateExecutionSettings>[1]): Promise<Awaited<ReturnType<typeof updateExecutionSettings>>> {
   return updateExecutionSettings(draftId, update);
 }
@@ -56,12 +68,13 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   // Why the plan is paused: `spend_ceiling` when its spend ceiling paused it, null for a manual pause.
   const [pauseReason, setPauseReason] = useState<string | null>(draft.paused ? draft.pause_reason ?? null : null);
   const [isPauseLoading, setIsPauseLoading] = useState(false);
-  const [useEpic, setUseEpic] = useState(draft.context_config?.useEpic ?? false);
-  const [autoMerge, setAutoMerge] = useState(draft.context_config?.autoMerge ?? false);
-  const [runUltrafix, setRunUltrafix] = useState(draft.context_config?.runUltrafix ?? false);
-  const [ultrafixGoal, setUltrafixGoal] = useState<number | null>(draft.context_config?.ultrafixGoal ?? null);
-  const [ultrafixMaxCycles, setUltrafixMaxCycles] = useState<number | null>(draft.context_config?.ultrafixMaxCycles ?? null);
-  const [ultrafixValidation, setUltrafixValidation] = useState<UltrafixValidationSetting | null>(draft.context_config?.ultrafixValidation ?? null);
+  const [initialSettings] = useState(() => initialExecutionSettings(draft.context_config));
+  const [useEpic, setUseEpic] = useState(initialSettings.useEpic);
+  const [autoMerge, setAutoMerge] = useState(initialSettings.autoMerge);
+  const [runUltrafix, setRunUltrafix] = useState(initialSettings.runUltrafix);
+  const [ultrafixGoal, setUltrafixGoal] = useState<number | null>(initialSettings.ultrafixGoal);
+  const [ultrafixMaxCycles, setUltrafixMaxCycles] = useState<number | null>(initialSettings.ultrafixMaxCycles);
+  const [ultrafixValidation, setUltrafixValidation] = useState<UltrafixValidationSetting | null>(initialSettings.ultrafixValidation);
   const [pendingExecutionSettingsSaves, setPendingExecutionSettingsSaves] = useState(0);
   const isSavingExecutionSettings = pendingExecutionSettingsSaves > 0;
 
