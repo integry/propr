@@ -33,6 +33,22 @@ export type ChangesSinceLastReview =
     }
     | { status: 'unavailable'; previousHeadSha: string; reason: string };
 
+/**
+ * Pull request files changed since the previous review, whether the section
+ * shows them or not; empty without isolated changes. A trimmed full diff keeps
+ * them ahead of the other files of their tier (see `diffRetentionOrder`).
+ */
+export function filesChangedSinceReview(changes: ChangesSinceLastReview | null | undefined): Set<string> {
+    if (!changes || changes.status !== 'changes') return new Set();
+    const { preparedDiff } = changes;
+    return new Set([
+        ...preparedDiff.files.map(file => file.filename),
+        ...preparedDiff.missingPatchFiles,
+        ...preparedDiff.ioGuardOmittedFiles,
+        ...changes.notIsolatedFiles,
+    ]);
+}
+
 /** Rendered in place of the section body once the review budget emptied it. */
 export const CHANGES_SINCE_REVIEW_TRUNCATION_MARKER = '[Changes since the previous review omitted to fit the PR review context budget.]';
 
