@@ -1,0 +1,184 @@
+/**
+ * The `/validate` run: an agent tries to demonstrate the selected merge-blocker
+ * findings in a checkout of the pull request head, and ProPR posts a "Finding
+ * validation" comment with a verdict per finding.
+ *
+ * The run never commits or pushes. Not by asking the agent: this path has no
+ * commit or push step at all (unlike `handlePostExecution`), the agent's
+ * GitHub token is the read-only one every follow-up agent gets, and the
+ * worktree is removed with everything the agent wrote by the job's cleanup.
+ */
+import type { Redis } from 'ioredis';
+import { formatGitHubActor } from '@propr/shared';
+import {
+    TaskStates, createLogFiles, ensureGitRepository, getAuthenticatedOctokit, recordLLMMetrics, redactSecrets, retryConfigs, withRetry,
+} from '@propr/core';
+import type { JobResult } from '@propr/core';
+import { buildCombinedComment, fetchAllComments, toClaudeResult } from './prCommentJobUtils.js';
+import { updateTaskTitleForPR } from './prCommentJobHelpers.js';
+import { prepareReviewRepositoryWorkflow, type ExecuteReviewParams } from './prCommentReviewJob.js';
+import type { ExecuteProcessingParams } from './prPublicationRecovery.js';
+import type { PRData } from './reviewContextHelpers.js';
+import { createPullRequestHeadWorktree, resolvePullRequestGitTarget } from './prGitOperations.js';
+import { admitAgentCapacity, checkJobAgentCapacity, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
+import { resolveAndExecuteAgent, resolvePRCommentAgent } from './prCommentAgentUtils.js';
+import { buildPrTaskTitle } from './prTaskTitleHelpers.js';
+import { taskPageUrl } from './taskPageUrl.js';
+import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
+import { buildWorkEvidenceMarker, buildDeclinedFindingMarkers, filterRealComments } from '../shared/workEvidenceMarker.js';
+import { buildAttributionLine, buildSlashCommandsBlock } from '../shared/slashCommandsBlock.js';
+import {
+    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, type ValidationSelection,
+} from './reviewFindingValidation.js';
+import { buildNothingToValidateBody, buildValidatedFindingMarkers, buildValidationCommentBody } from './reviewFindingValidationComment.js';
+import type { GitHubToken } from './githubTypes.js';
+
+export interface ExecuteValidationParams extends ExecuteProcessingParams {
+    redisClient: Redis;
+    validatePRAndComments: ExecuteReviewParams['validatePRAndComments'];
+}
+
+type Octokit = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+
+/** `_Processing comment ID…_` and the completed work-evidence marker, so the command is not taken up again. */
+function completedEvidence(params: ExecuteValidationParams, markers: string[] = []): { processed: string; markers: string } {
+    const ids = filterRealComments(params.state.unprocessedComments).map(comment => comment.id);
+    return {
+        processed: ids.length > 0 ? `_Processing comment ID${ids.length > 1 ? 's' : ''}: ${ids.map(id => `${id}✓`).join(', ')}_` : '',
+        markers: [buildWorkEvidenceMarker('completed', ids), ...markers].filter(Boolean).join('\n'),
+    };
+}
+
+function selectionProblems(selection: ValidationSelection): string[] {
+    const problems: string[] = [];
+    if (selection.malformedIds.length > 0) problems.push(`These are not valid review identifiers: ${selection.malformedIds.join(', ')}.`);
+    if (selection.unresolvedIds.length > 0) {
+        problems.push(`No current review offers ${selection.unresolvedIds.join(', ')} as an open merge blocker. `
+            + 'They may have been addressed or declined already, or they belong to a review of an older head.');
+    }
+    if (selection.ignoredSuggestionIds.length > 0) problems.push(`Suggestions are not validated: ${selection.ignoredSuggestionIds.join(', ')}.`);
+    return problems;
+}
+
+/** Replies that there is nothing to validate; no agent run is started. */
+async function replyNothingToValidate(params: ExecuteValidationParams, octokit: Octokit, selection: ValidationSelection): Promise<JobResult> {
+    const { taskId, stateManager, context: { repoOwner, repoName, pullRequestNumber, correlatedLogger } } = params;
+    const { processed, markers } = completedEvidence(params);
+    const footer = `${processed ? `\n\n---\n${processed}` : ''}${markers ? `\n${markers}` : ''}`;
+    const body = buildNothingToValidateBody(selectionProblems(selection), taskPageUrl(taskId), footer);
+    const reply = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+        owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body,
+    }) as { data: { html_url: string } };
+    correlatedLogger.info({ pullRequestNumber, unresolved: selection.unresolvedIds, malformedIds: selection.malformedIds }, 'Skipping validation: no open merge blockers were selected');
+    await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
+        reason: 'Validation skipped because no open merge blockers were selected',
+        historyMetadata: { commandMode: 'validate', notificationRecap: 'Nothing to validate: no open merge blockers were selected.', githubComment: { url: reply.data.html_url, body } },
+    });
+    return { status: 'skipped', reason: 'no_open_merge_blockers', pullRequestNumber };
+}
+
+async function runValidationAgent(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, selection: ValidationSelection) {
+    const { job, taskId, stateManager, state, redisClient, context: { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } } = params;
+    const headSha = prData.data.head.sha ?? '';
+    await ensureGitRepository(correlatedLogger);
+    const githubToken = await octokit.auth({ type: 'installation' }) as GitHubToken;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
+    const prepared = await createPullRequestHeadWorktree({
+        target: resolvePullRequestGitTarget(prData.data.head, { repoOwner, repoName }),
+        authToken: githubToken.token, worktreeDirName: `pr-${pullRequestNumber}-validate-${timestamp}`,
+        ...(headSha && { requiredHeadSha: headSha }),
+    });
+    // Recorded at once, so the job's cleanup discards the worktree and everything written in it.
+    state.localRepoPath = prepared.localRepoPath;
+    state.worktreeInfo = prepared.worktreeInfo;
+    const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection });
+    const agentCapacity = await checkJobAgentCapacity(job, async () => [await resolvePRCommentAgent(params.llm, correlatedLogger)]);
+    await admitAgentCapacity(job);
+    const { claudeResult } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
+        llm: params.llm, worktreePath: prepared.worktreeInfo.worktreePath, branchName: prepared.worktreeInfo.branchName, prompt,
+        pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
+        reasoningLevel: job.data.reasoningLevel, repositoryWorkflow: params.state.repositoryWorkflow,
+    }));
+    state.claudeResult = claudeResult;
+    await recordLLMMetrics(toClaudeResult(claudeResult), { number: pullRequestNumber, repoOwner, repoName }, { jobType: 'pr_comment', correlationId, taskId, reasoningLevel: claudeResult.reasoningLevel });
+    await createLogFiles(claudeResult as unknown, { number: pullRequestNumber, repoOwner, repoName });
+    return claudeResult;
+}
+
+/** Posts the starting comment, which the result (or a failure notice) later replaces. */
+async function postStartingComment(params: ExecuteValidationParams, octokit: Octokit, selection: ValidationSelection): Promise<void> {
+    const { state, taskId, context: { repoOwner, repoName, pullRequestNumber } } = params;
+    const ids = filterRealComments(state.unprocessedComments).map(comment => comment.id);
+    const started = buildWorkEvidenceMarker('started', ids);
+    const suffix = ids.length > 0 ? `\n\n---\n_Processing comment ID${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}_` : '';
+    state.startingWorkComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+        owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
+        body: `🧪 **Validating review findings** ${selection.findingIds.join(', ')}, requested by ${state.authorsText}\n\n`
+            + `Trying to demonstrate each finding in a checkout of the pull request head. Nothing will be committed or pushed.\n\n[View Task Progress](${taskPageUrl(taskId)})${suffix}${started ? `\n${started}` : ''}`,
+    });
+}
+
+export async function executeValidationProcessing(params: ExecuteValidationParams): Promise<JobResult> {
+    const { job, context, taskId, stateManager, state, redisClient, lockKey, lockToken } = params;
+    const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger } = context;
+    const octokit = state.octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
+    const validation = await params.validatePRAndComments(octokit, { ...context, llm: params.llm });
+    if (validation.skip) {
+        correlatedLogger.info({ pullRequestNumber, reason: validation.reason }, 'Skipping validation processing');
+        return { status: 'skipped', reason: validation.reason, pullRequestNumber };
+    }
+    const prData = validation.prData!;
+    state.unprocessedComments = validation.unprocessedComments!;
+    params.llm = validation.llm;
+    state.authorsText = buildCombinedComment(state.unprocessedComments).commentAuthors.map(formatGitHubActor).join(', ');
+    // Like a review: no repository workflow run, but its spend cap and network block apply.
+    state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(octokit, prData, context);
+
+    const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
+    const selection = await prepareValidationFindings({ commandMeta: job.data.commandMeta, allComments, repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger });
+    if (selection.comments.length === 0) return replyNothingToValidate(params, octokit, selection);
+
+    job.data.title = buildPrTaskTitle({ workflow: 'validate', pullRequestNumber, prTitle: prData.data.title });
+    job.data.subtitle = `Validate ${selection.findingIds.join(', ')}`;
+    await updateTaskTitleForPR({ taskId, jobData: job.data, stateManager, correlatedLogger, redisClient });
+    await postStartingComment(params, octokit, selection);
+    await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Validating review findings', historyMetadata: { commandMode: 'validate' } });
+
+    const claudeResult = await runValidationAgent(params, octokit, prData, selection);
+    const current = await stateManager.getTaskState(taskId);
+    if (current?.state === TaskStates.CANCELLED) throw new Error('Execution aborted by user request');
+    // A failed run records no verdict: every finding stays open and unchanged.
+    if (!claudeResult.success) throw new Error(claudeResult.error || 'The validation run did not complete');
+
+    const { verdicts, declined } = resolveValidationReports(claudeResult.validatedFindings, selection, correlatedLogger);
+    const body = buildValidationCommentBody({
+        authorsText: state.authorsText, headSha: prData.data.head.sha ?? '', findingIds: selection.findingIds, verdicts, declined,
+        ignoredSuggestionIds: selection.ignoredSuggestionIds, taskUrl: taskPageUrl(taskId), redact: redactSecrets,
+        footer: {
+            help: buildSlashCommandsBlock(), attribution: buildAttributionLine(),
+            evidence: Object.values(completedEvidence(params, [buildDeclinedFindingMarkers(declined), buildValidatedFindingMarkers(verdicts)])).filter(Boolean).join('\n'),
+        },
+    });
+    const result = await octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
+        owner: repoOwner, repo: repoName, comment_id: state.startingWorkComment!.data.id, body,
+    }) as { data: { html_url: string } };
+    if (declined.length > 0) {
+        // A not-reproduced finding is consumed and recorded as declined, exactly like a `/fix` decline.
+        await markReviewFindingsProcessed(declinedComments(selection.comments, declined), {
+            repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, declined,
+        });
+    }
+    const counts = verdicts.reduce<Record<string, number>>((acc, verdict) => ({ ...acc, [verdict.verdict]: (acc[verdict.verdict] ?? 0) + 1 }), {});
+    await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
+        reason: 'Finding validation completed',
+        historyMetadata: {
+            commandMode: 'validate',
+            validation: { findingIds: selection.findingIds, verdicts: verdicts.map(({ findingId, commentId, verdict }) => ({ findingId, commentId, verdict })) },
+            notificationRecap: `Validated ${selection.findingIds.length} finding${selection.findingIds.length === 1 ? '' : 's'}: `
+                + (Object.entries(counts).map(([verdict, count]) => `${count} ${verdict}`).join(', ') || 'no verdicts'),
+            githubComment: { url: result.data.html_url, body },
+        },
+    });
+    correlatedLogger.info({ pullRequestNumber, verdicts: counts, declined: declined.map(decline => decline.findingId) }, 'Finding validation completed');
+    return { status: 'complete', pullRequestNumber, verdicts: verdicts.length };
+}

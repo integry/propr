@@ -147,7 +147,7 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     /** Structured slash-command metadata (e.g. /review, /fix) */
     commandMeta?: CommandMeta;
     /** Flattened command mode for queue serialization; defaults to 'default' when absent */
-    commandMode?: 'default' | 'review' | 'fix' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     /** Extra instructions from the slash command body */
@@ -194,7 +194,7 @@ export interface UnprocessedComment {
     type: 'review' | 'issue';
     hasCodeContext?: boolean;
     commandMeta?: CommandMeta;
-    commandMode?: 'default' | 'review' | 'fix' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     commandInstructions?: string;

@@ -18,6 +18,7 @@ import { formatRecordFields } from './reviewRecordFields.js';
 import {
     declinePolicySection, explicitFindingCandidates, reselectedDeclinedIds, withRequiredFindings, withoutDeclinedFindings,
 } from './reviewFindingDeclines.js';
+import { collectConfirmedReproductions, withConfirmedReproductions } from './reviewFindingValidationComment.js';
 
 /**
  * Everything a `/fix` command line carried: what was selected, what was typed,
@@ -329,6 +330,8 @@ export async function prepareFixReviewFeedback(params: {
     pullRequestNumber: number;
     redisClient: Redis;
     correlatedLogger: Logger;
+    /** The authenticated ProPR identity; only its finding validation comments supply reproductions. */
+    proprLogin?: string;
 }): Promise<{
     isFixMode: boolean;
     fixSelection: FixSelection;
@@ -377,7 +380,8 @@ export async function prepareFixReviewFeedback(params: {
     job.data.commandInstructions = fixSelection.instructions || undefined;
     const resolved = resolveReviewFeedback(unprocessedReviewComments, fixSelection);
     // An Ultrafix fix after a review raised a declined finding again must implement it.
-    const resolution = { ...resolved, comments: withRequiredFindings(resolved.comments, job.data.ultrafixMustImplementFindings) };
+    const required = withRequiredFindings(resolved.comments, job.data.ultrafixMustImplementFindings);
+    const resolution = { ...resolved, comments: withConfirmedReproductions(required, collectConfirmedReproductions(allComments, params.proprLogin)) };
     return {
         isFixMode: true,
         fixSelection,
@@ -387,7 +391,7 @@ export async function prepareFixReviewFeedback(params: {
     };
 }
 
-function formatActionableRecord(finding: ActionableFinding, commentId: number): string {
+export function formatActionableRecord(finding: ActionableFinding, commentId: number, reproduction?: string): string {
     return [
         `### ${finding.id}: ${finding.title}`,
         formatRecordFields([
@@ -397,6 +401,8 @@ function formatActionableRecord(finding: ActionableFinding, commentId: number): 
             ['Changed-code evidence', finding.evidence],
             ['Why introduced by this PR', finding.introducedByPRExplanation],
             ['Minimum necessary correction', finding.minimumCorrection],
+            // A `/validate` run demonstrated the failure: the fix starts from its reproduction.
+            ...(reproduction ? [['Confirmed reproduction (from finding validation)', reproduction] as const] : []),
         ]),
     ].join('\n');
 }
@@ -416,7 +422,7 @@ export function formatReviewCommentsSection(
     selection?: ReviewFeedbackSelection,
 ): string {
     const actionable = selectedComments.flatMap(comment =>
-        comment.actionableFindings.map(finding => formatActionableRecord(finding, comment.id)),
+        comment.actionableFindings.map(finding => formatActionableRecord(finding, comment.id, comment.confirmedReproductions?.[finding.id.toUpperCase()])),
     );
     const suggestions = selectedComments.flatMap(comment =>
         comment.suggestions.map(suggestion => formatSuggestionRecord(suggestion, comment.id)),

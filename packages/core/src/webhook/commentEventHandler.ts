@@ -1024,7 +1024,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
-    // Parse slash commands (/review, /fix, /merge, /switch, /use, /ultrafix, /scope) before generic follow-up logic
+    // Parse slash commands (/review, /fix, /validate, /merge, /switch, /use, /ultrafix, /scope) before generic follow-up logic
     if (parsedCommand) {
         return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
     }
@@ -1206,6 +1206,7 @@ function resolveLlm(llmFromKeywords: string | null, prLabels: Label[], options: 
 function buildCommandJobFields(commandMeta: CommandMeta): CommandJobFields {
     const commandMode = commandMeta.mode === 'review'
         || commandMeta.mode === 'fix'
+        || commandMeta.mode === 'validate'
         || commandMeta.mode === 'switch'
         || commandMeta.mode === 'use'
         || commandMeta.mode === 'ultrafix'
@@ -1257,7 +1258,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         ...(pluginCommand ? { pluginCommand } : {}),
     };
     jobData.agentAdmissionParent = parentScopeFromCommentJob(jobData, jobData.comments);
-    const manualCommand = commandMeta?.mode === 'fix' || commandMeta?.mode === 'review';
+    const manualCommand = commandMeta?.mode === 'fix' || commandMeta?.mode === 'review' || commandMeta?.mode === 'validate';
     const commentRevisionSlug = (commentRevisionIdentity ?? getCommentRevisionIdentity(comment, eventType)).replace(/[^a-zA-Z0-9_-]/g, '-');
     const jobId = options.jobId ?? (pluginCommand
         ? pluginCommandCommentJobId({ owner, repo, prNumber }, comment, eventType, commentRevisionIdentity)
