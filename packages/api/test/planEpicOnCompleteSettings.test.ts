@@ -30,7 +30,7 @@ await mock.module('@propr/core', { namedExports: { ...core,
   loadPrimaryProcessingLabels: async () => ['AI'],
   safeAddLabel: async () => true, safeRemoveLabel: async () => true,
   safeUpdateLabels: async () => ({ success: true, removed: [], added: [], errors: [] }),
-  getIssueQueue: async () => ({ add: async () => ({}) }),
+  getIssueQueue: async () => ({ getJob: async () => undefined, add: async () => ({}) }),
 } });
 const testAgent = { config: { alias: 'test', type: 'codex', supportedModels: ['model'], defaultModel: 'model', enabled: true } };
 const registry = core.AgentRegistry.getInstance();

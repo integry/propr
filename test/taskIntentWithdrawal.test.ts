@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { beforeEach, mock, test } from 'node:test';
+import { after, beforeEach, mock, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import knex from 'knex';
+import { commitDispatchPublication, publishDispatchChildren } from '../packages/core/src/queue/issueDispatch.js';
 import { isBookkeepingCancellation } from '../packages/core/src/utils/workerStateManager.types.js';
 
 const states = new Map<string, any>();
@@ -27,6 +30,7 @@ const redis = {
     get: async (key: string) => key.startsWith('worker:state:')
         ? (states.has(key.slice(13)) ? JSON.stringify(states.get(key.slice(13))) : null)
         : redisValues.get(key) ?? null,
+    exists: async (key: string) => Number(redisValues.has(key) || redisSets.has(key)),
     set: async (key: string, value: string) => { redisValues.set(key, value); return 'OK'; },
     rpush: async (key: string, value: string) => {
         const messages = conversations.get(key) ?? [];
@@ -66,6 +70,7 @@ const queue = {
 };
 const reconciliationWarn = mock.fn();
 await mock.module('@propr/core', { namedExports: {
+    commitDispatchPublication, publishDispatchChildren,
     isBookkeepingCancellation,
     issueQueue: queue,
     reconcileTaskIntents: (...args: Parameters<typeof reconcileTaskIntents>) => reconcileTaskIntents(...args),
@@ -112,15 +117,10 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
         },
     },
 });
-// Completed task history rows returned to sibling-PR lookups.
-const completedTaskRows: Array<{ initial_job_data: string; metadata: string }> = [];
-await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => {
-    const query: any = {
-        join: () => query, whereRaw: () => query, where: () => query, select: () => query, first: async () => undefined,
-        then: (resolve: (rows: unknown) => unknown, reject: (error: unknown) => unknown) => Promise.resolve([...completedTaskRows]).then(resolve, reject),
-    };
-    return query;
-} } });
+const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await database.migrate.latest({ directory: fileURLToPath(new URL('../packages/core/src/db/migrations/', import.meta.url)) });
+after(() => database.destroy());
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { namedExports: { stopDockerContainer: async (id: string) => { containers.push(id); onContainerStop?.(); await stopContainerWait; return { success: true }; } } });
 await mock.module('../packages/core/src/webhook/checkRunHelpers.js', { namedExports: { getUltrafixStateRedis: () => redis, clearUltrafixLoopState: async (_owner: string, _repo: string, number: number) => { clearedLoops.push(number); }, clearUltrafixLoopStateForLabelRemoval: async (_owner: string, _repo: string, number: number) => { clearedLoops.push(number); return 'cleared' as const; } } });
 const { cancelWithdrawnIntent, reconcileTaskIntents, preventWithdrawnJob, withdrawnIntentReason, updateWithdrawnIssueLabels, taskIntentTarget, intentJobTaskId, restoreIssueTrigger } = await import('../packages/core/src/services/taskIntent.js');
@@ -141,6 +141,9 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', { nam
 } });
 await mock.module('../packages/core/src/services/autoMergeGate.js', { namedExports: { handleAutoMergePolicyPullRequestEvent: async () => {} } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
+const { reconcileTaskIntentsSafely } = await import('../src/daemon/taskIntentReconciliation.js');
+const { handleUsageLimitError } = await import('../src/jobs/errorHandlers.js');
+const { fetchIssuesForRepo, processDetectedIssue: admitDetectedIssue } = await import('../packages/core/src/daemon/issueDetection.js');
 const discovered: any[] = [];
 await initializeWebhookHandler({
     issueProcessor: async issue => { discovered.push(issue); }, commentProcessor: async () => {},
@@ -154,7 +157,12 @@ async function removeTrigger(label: string, labels: string[]) {
 }
 const target = { repoOwner: 'acme', repoName: 'widgets', number: 42, kind: 'issue' as const, type: 'issue', triggeringLabel: 'AI' };
 
-beforeEach(() => { completedTaskRows.length = 0; stopContainerWait = undefined; onContainerStop = undefined; discovered.length = 0; states.clear(); redisValues.clear(); redisSets.clear(); conversations.clear(); jobs.length = 0; requests.length = 0; containers.length = 0; clearedLoops.length = 0; tracker = { state: 'open', labels: [{ name: 'AI' }] }; trackerError = undefined; onRequest = undefined; closingPR = undefined; onClosingPR = undefined; timeline.length = 0; recordLabeled('AI'); });
+beforeEach(async () => {
+    await database('issue_dispatch').delete();
+    await database('task_history').delete();
+    await database('tasks').delete();
+});
+beforeEach(() => { stopContainerWait = undefined; onContainerStop = undefined; discovered.length = 0; states.clear(); redisValues.clear(); redisSets.clear(); conversations.clear(); jobs.length = 0; requests.length = 0; containers.length = 0; clearedLoops.length = 0; tracker = { state: 'open', labels: [{ name: 'AI' }] }; trackerError = undefined; onRequest = undefined; closingPR = undefined; onClosingPR = undefined; timeline.length = 0; recordLabeled('AI'); });
 function addJob(id: string, data: any, status = 'waiting', name = 'processGitHubIssue') {
     const job = { id, data, status, name, getState: async () => job.status, remove: async () => { jobs.splice(jobs.indexOf(job), 1); } };
     jobs.push(job);
@@ -538,7 +546,6 @@ test('known queue jobs without type metadata still reconcile issues and PRs', as
     assert.equal(states.get(pr.id).terminalReason, 'cancelled_pr_closed');
 });
 
-const { reconcileTaskIntentsSafely } = await import('../src/daemon/taskIntentReconciliation.js');
 for (const boundary of ['scanNonTerminalTasks', 'getJobs'] as const) {
     test(`daemon reconciliation isolates ${boundary} failures and retries on the next cycle`, async () => {
         reconciliationWarn.mock.resetCalls();
@@ -558,7 +565,6 @@ for (const boundary of ['scanNonTerminalTasks', 'getJobs'] as const) {
     });
 }
 
-const { handleUsageLimitError } = await import('../src/jobs/errorHandlers.js');
 test('issue usage-limit retry passes admission after its source is reconciled as cancelled', async () => {
     const data = { ...target, isChildJob: true, agentAlias: 'codex', modelName: 'model', correlationId: 'original-request' };
     const source = addJob('source', data, 'active');
@@ -800,7 +806,6 @@ test('user-stop cleanup preserves a sibling that starts during retry backoff', a
 });
 
 
-const { fetchIssuesForRepo, processDetectedIssue: admitDetectedIssue } = await import('../packages/core/src/daemon/issueDetection.js');
 const pollingOctokit = {
     paginate: async (_endpoint: string, params: any) => tracker.state === 'open' && tracker.labels.includes(params.labels) ? [{
         id: 42, number: 42, title: 'Restored request', html_url: 'https://github.com/acme/widgets/issues/42',
@@ -1109,10 +1114,14 @@ for (const sibling of ['same-trigger PR', 'other-trigger PR', 'no PR'] as const)
     test(`completion trigger cleanup with a ${sibling} sibling preserves work and the completion marker`, async () => {
         addRunning('model-b');
         tracker = { state: 'open', labels: ['AI-processing', 'AI-done'] };
-        if (sibling !== 'no PR') completedTaskRows.push({
-            initial_job_data: JSON.stringify({ triggeringLabel: sibling === 'same-trigger PR' ? 'AI' : 'build' }),
-            metadata: JSON.stringify({ pr: { number: 7, url: 'https://github.com/acme/widgets/pull/7' } }),
-        });
+        if (sibling !== 'no PR') {
+            await database('tasks').insert({ task_id: 'sibling', repository: 'acme/widgets', issue_number: 42, task_type: 'issue',
+                initial_job_data: JSON.stringify({ triggeringLabel: sibling === 'same-trigger PR' ? 'AI' : 'build' }),
+            });
+            await database('task_history').insert({ task_id: 'sibling', state: 'completed',
+                metadata: JSON.stringify({ pr: { number: 7, url: 'https://github.com/acme/widgets/pull/7' } }),
+            });
+        }
         await cancelWithdrawnIntent(target, 'cancelled_label_removed', redis as never);
         assert.equal(states.get('model-b').terminalReason, undefined);
         assert.ok(tracker.labels.includes('AI-processing'));
