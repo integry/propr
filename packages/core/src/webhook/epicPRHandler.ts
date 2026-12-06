@@ -6,6 +6,7 @@ import { isEpicBranch, EPIC_BRANCH_PATTERN } from '../services/taskExecutionServ
 import { createEpicPRWithDraftFallback } from '../services/epicPRService.js';
 import { resolvePlanBaseBranch } from '../services/planBaseBranch.js';
 import { findPlanBaseBranchForEpicBranch } from '../services/planBaseBranchLookup.js';
+import { aggregateMergedIntoEpicTarget, applyIfAggregateMergeTargeted, mergedIntoEpicTarget } from './epicAggregateMergeTarget.js';
 import { epicProgressAfterMerge, updateEpicMergeProgress } from './epicMergeProgress.js';
 import {
     canCarryChild, findEpicPRNumber, findLatestMergedEpicPRNumber, readChildMergeEvidence,
@@ -156,26 +157,6 @@ export async function settleEpicMergeHandoffOnClose(
 }
 
 /**
- * Whether an epic PR merged into the branch its plan targets: the plan's base
- * branch, else the repository default branch. A merge into the default
- * branch is always handled, as before plans could set a base branch.
- */
-async function mergedIntoEpicTarget(
-    payload: PullRequestEvent,
-    epicBranch: string,
-    correlatedLogger: ReturnType<typeof logger.withCorrelation>,
-): Promise<boolean> {
-    const base = payload.pull_request.base.ref;
-    if (base === payload.repository.default_branch) return true;
-    try {
-        return base === await findPlanBaseBranchForEpicBranch(payload.repository.full_name, epicBranch, db);
-    } catch (error) {
-        correlatedLogger.warn({ epicBranch, base, error: (error as Error).message }, 'Could not read the plan base branch of a merged epic PR');
-        return false;
-    }
-}
-
-/**
  * Ensures Epic PR exists when a child PR is merged to an epic branch.
  * When the epic branch was first created, there were no commits so the PR couldn't be created.
  * Now that a child PR has merged, we can create the Epic PR with proper details.
@@ -195,15 +176,23 @@ export async function handleEpicPRCreationOnMerge(
     // The aggregate epic PR merges out of the epic branch, rather than into it.
     // Reuse the same lease and durable retry sweep as child progress updates.
     const headBranch = payload.pull_request.head?.ref;
-    if (headBranch && isEpicBranch(headBranch)
-        && await mergedIntoEpicTarget(payload, headBranch, correlatedLogger)) {
+    const mergedIntoTarget = headBranch && isEpicBranch(headBranch) ? await mergedIntoEpicTarget(payload, headBranch, correlatedLogger) : 'no';
+    if (headBranch && mergedIntoTarget !== 'no') {
         const [owner, repo] = payload.repository.full_name.split('/');
         const target: EpicProgressTarget = {
             owner, repo, epicBranch: headBranch, epicPrNumber: payload.pull_request.number, mergedChildPrNumber: null,
         };
+        const base = payload.pull_request.base.ref;
+        // An unknown destination is checked again under the lease; a failed
+        // read there leaves the update as a retry obligation, whose sweep
+        // checks the destination again before reporting anything.
         await runEpicProgressUpdate(target, {
             redis: getUltrafixStateRedis(),
-            update: lease => applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger }),
+            update: lease => mergedIntoTarget === 'yes'
+                ? applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger })
+                : applyIfAggregateMergeTargeted(target,
+                    async () => base === await findPlanBaseBranchForEpicBranch(payload.repository.full_name, headBranch, db),
+                    () => applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger }), correlatedLogger),
             log: correlatedLogger,
         });
     }
@@ -432,7 +421,12 @@ export async function retryPendingEpicMergeProgress(
         retry: target => runEpicProgressUpdate(target, {
             redis,
             log: correlatedLogger,
-            update: lease => applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger }),
+            // An aggregate merge may have been recorded before its destination
+            // could be confirmed; confirm it before reporting the final merge.
+            update: lease => target.mergedChildPrNumber === null && target.epicPrNumber !== null
+                ? applyIfAggregateMergeTargeted(target, () => aggregateMergedIntoEpicTarget(target, target.epicPrNumber!),
+                    () => applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger }), correlatedLogger)
+                : applyEpicMergeProgress(target, { lease, correlationId, correlatedLogger }),
         }),
     });
 }

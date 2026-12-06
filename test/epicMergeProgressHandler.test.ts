@@ -20,6 +20,8 @@ const initialPlanIssueRows = (): PlanIssueRow[] => [
 let planIssueRows = initialPlanIssueRows();
 // The plan's stored context_config (its base branch); null for a plan without one.
 let planContextConfig: string | null = null;
+// Number of plan (task_drafts) reads that fail before the database recovers.
+let failingPlanReads = 0;
 // Number of plan-issue list reads that fail before the database recovers.
 let failingPlanListReads = 0;
 // Number of epic PR lookups that fail before GitHub recovers.
@@ -63,6 +65,10 @@ function fakeQuery(table: string) {
         where(conditions: Record<string, unknown>) { filter = conditions; return query; },
         select() { return query; },
         async first() {
+            if (table === 'task_drafts' && failingPlanReads > 0) {
+                failingPlanReads--;
+                throw new Error('database unavailable');
+            }
             if (table === 'task_drafts') return { name: 'Big Plan', draft_id: 'draft-1', context_config: planContextConfig };
             return planIssueRows.find(row => row.issue_number === filter.issue_number);
         },
@@ -276,6 +282,7 @@ beforeEach(() => {
     epicPrMerged = false;
     epicBase = 'main';
     planContextConfig = null;
+    failingPlanReads = 0;
     childMergedAt = '2026-10-10T19:00:00Z';
     childMergeCommitSha = null;
     epicHeadSha = null;
@@ -966,6 +973,52 @@ test('does not report an aggregate merge into a branch that is neither the defau
     const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-y' } } } as PullRequestEvent;
     await handleEpicPRCreationOnMerge(event, 'test', logger.withCorrelation('test'));
     assert.equal(progressRequests.length, 0);
+});
+
+test('a failed plan base read on an epic merged into its plan base branch is checked again under the lease', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    failingPlanReads = 1;
+    const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-x' } } } as PullRequestEvent;
+    await handleEpicPRCreationOnMerge(event, 'test', logger.withCorrelation('test'));
+    assert.equal(progressRequests.length, 1);
+    assert.equal(progressRequests[0].mergedChildPrNumber, null);
+    assert.equal(redis.hash.size, 0);
+});
+
+test('a plan base read that keeps failing keeps the aggregate merge as a retry the sweep reports', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    epicPrMerged = true;
+    epicBase = 'release-x';
+    failingPlanReads = Infinity;
+    const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-x' } } } as PullRequestEvent;
+    await handleEpicPRCreationOnMerge(event, 'test', logger.withCorrelation('test'));
+    assert.equal(progressRequests.length, 0);
+    const [retry] = [...redis.hash.values()].map(value => JSON.parse(value));
+    assert.equal(retry.epicPrNumber, 500);
+    assert.equal(retry.mergedChildPrNumber, null);
+
+    failingPlanReads = 0;
+    elapseRetryBackoff();
+    assert.equal(await retryPendingEpicMergeProgress(redis as never), 1);
+    assert.equal(progressRequests.length, 1);
+    assert.equal(progressRequests[0].mergedChildPrNumber, null);
+    assert.equal(redis.hash.size, 0);
+});
+
+test('a retried aggregate merge into an unrelated branch is released without a progress update', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    epicPrMerged = true;
+    epicBase = 'release-y';
+    failingPlanReads = Infinity;
+    const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-y' } } } as PullRequestEvent;
+    await handleEpicPRCreationOnMerge(event, 'test', logger.withCorrelation('test'));
+    assert.equal(redis.hash.size, 1);
+
+    failingPlanReads = 0;
+    elapseRetryBackoff();
+    assert.equal(await retryPendingEpicMergeProgress(redis as never), 1);
+    assert.equal(progressRequests.length, 0);
+    assert.equal(redis.hash.size, 0);
 });
 
 test('reports aggregate merges into a non-main default branch', async () => {

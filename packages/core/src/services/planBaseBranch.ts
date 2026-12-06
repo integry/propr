@@ -29,14 +29,31 @@ export function planBaseBranchFromConfig(contextConfig: unknown): string | null 
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-/** The repository default branch, falling back to 'main' only when GitHub cannot be read. */
+/**
+ * The repository default branch as GitHub reports it. Throws when it cannot
+ * be read, so callers that act on it (creating a branch from its head) never
+ * act on a guess.
+ */
+export async function readVerifiedRepositoryDefaultBranch(
+  octokit: RequestOctokit,
+  { owner, repo }: { owner: string; repo: string },
+): Promise<string> {
+  const response = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
+  const defaultBranch = (response.data as { default_branch?: unknown } | null)?.default_branch;
+  if (typeof defaultBranch !== 'string' || !defaultBranch) throw new Error(`the default branch of ${owner}/${repo} was not reported`);
+  return defaultBranch;
+}
+
+/**
+ * The repository default branch, falling back to 'main' only when GitHub
+ * cannot be read. Only for choosing a target; never to create a branch from.
+ */
 export async function readRepositoryDefaultBranch(
   octokit: RequestOctokit,
   { owner, repo, log = logger }: { owner: string; repo: string; log?: WarnLogger },
 ): Promise<string> {
   try {
-    const response = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
-    return (response.data as { default_branch?: string }).default_branch || 'main';
+    return await readVerifiedRepositoryDefaultBranch(octokit, { owner, repo });
   } catch (error) {
     log.warn({ owner, repo, error: (error as Error).message }, 'Failed to resolve repository default branch; falling back to main');
     return 'main';
@@ -79,15 +96,15 @@ function isStatus(error: unknown, status: number): boolean {
 /**
  * Makes sure a plan's base branch exists, creating it from the head of the
  * repository default branch when it does not. A branch another plan (or a
- * concurrent start) created meanwhile is reused. Throws PlanBaseBranchError
- * when the branch is missing and cannot be created.
+ * concurrent start) created meanwhile is reused. The default branch is read
+ * from GitHub here, never guessed: when it cannot be read, a missing branch
+ * is not created and PlanBaseBranchError is thrown, as for any failure to
+ * create it.
  */
 export async function ensurePlanBaseBranch(
   octokit: RequestOctokit,
-  { owner, repo, baseBranch, defaultBranch: knownDefault, log = logger }: {
+  { owner, repo, baseBranch, log = logger }: {
     owner: string; repo: string; baseBranch: string;
-    /** The repository default branch when the caller already read it. */
-    defaultBranch?: string;
     log?: WarnLogger & { info?: (obj: Record<string, unknown>, msg: string) => void };
   },
 ): Promise<{ baseBranch: string; created: boolean }> {
@@ -99,7 +116,7 @@ export async function ensurePlanBaseBranch(
     if (!isStatus(error, 404)) throw new PlanBaseBranchError(baseBranch, repository, (error as Error).message);
   }
   try {
-    const defaultBranch = knownDefault || await readRepositoryDefaultBranch(octokit, { owner, repo, log });
+    const defaultBranch = await readVerifiedRepositoryDefaultBranch(octokit, { owner, repo });
     const head = await octokit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', { owner, repo, ref: `heads/${defaultBranch}` });
     const sha = (head.data as { object?: { sha?: string } }).object?.sha;
     if (!sha) throw new Error(`the head of '${defaultBranch}' could not be read`);

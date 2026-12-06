@@ -13,12 +13,18 @@ process.env.DB_FILENAME = path.join(root, 'test.sqlite');
 const refs = new Map<string, string>();
 const created: Array<{ ref: string; sha: string }> = [];
 let createFailure: Error | null = null;
+// Number of repository metadata reads that fail before GitHub recovers.
+let failingRepoReads = 0;
+let defaultBranch = 'main';
 
 const auth = await import('../../core/src/auth/githubAuth.js');
 await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth,
   getAuthenticatedOctokit: async () => ({
     request: async (route: string, input: Record<string, unknown>) => {
-      if (route === 'GET /repos/{owner}/{repo}') return { data: { default_branch: 'main' } };
+      if (route === 'GET /repos/{owner}/{repo}') {
+        if (failingRepoReads > 0) { failingRepoReads--; throw Object.assign(new Error('Server Error'), { status: 502 }); }
+        return { data: { default_branch: defaultBranch } };
+      }
       if (route === 'GET /repos/{owner}/{repo}/git/ref/{ref}') {
         const branch = String(input.ref).replace(/^heads\//, '');
         const sha = refs.get(branch);
@@ -48,6 +54,8 @@ beforeEach(() => {
   refs.set('main', 'sha-main');
   created.length = 0;
   createFailure = null;
+  failingRepoReads = 0;
+  defaultBranch = 'main';
 });
 
 const start = (contextConfig: unknown) => preparePlanStartBaseBranch({ owner: 'acme', repo: 'shop', contextConfig });
@@ -73,6 +81,30 @@ test('a plan without a base branch, or with the default branch, uses the default
   assert.equal(await start(JSON.stringify({ granularity: 'balanced' })), 'main');
   assert.equal(await start(null), 'main');
   assert.equal(await start({ baseBranch: 'main' }), 'main');
+  assert.equal(created.length, 0);
+});
+
+test('a missing base branch is not created from a guessed default branch when the default cannot be read', async () => {
+  // The repository defaults to develop but keeps an older main.
+  defaultBranch = 'develop';
+  refs.set('develop', 'sha-develop');
+  failingRepoReads = Infinity;
+  const failure = await start({ baseBranch: 'release-x' }).then(() => null, (error: unknown) => error);
+  assert.ok(failure instanceof core.PlanBaseBranchError);
+  assert.equal(failure.baseBranch, 'release-x');
+  assert.equal(created.length, 0);
+  assert.equal(refs.has('release-x'), false);
+
+  // Once the default branch can be read, the branch starts from its head.
+  failingRepoReads = 0;
+  assert.equal(await start({ baseBranch: 'release-x' }), 'release-x');
+  assert.deepEqual(created, [{ ref: 'refs/heads/release-x', sha: 'sha-develop' }]);
+});
+
+test('an existing base branch is used even when the default branch cannot be read', async () => {
+  refs.set('release-x', 'sha-release');
+  failingRepoReads = Infinity;
+  assert.equal(await start({ baseBranch: 'release-x' }), 'release-x');
   assert.equal(created.length, 0);
 });
 

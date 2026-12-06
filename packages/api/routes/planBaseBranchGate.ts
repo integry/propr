@@ -25,10 +25,12 @@ export async function preparePlanStartBaseBranch(params: {
   const log = params.correlationId ? logger.withCorrelation(params.correlationId) : logger;
   const octokit = await getAuthenticatedOctokit();
   const planBaseBranch = planBaseBranchFromConfig(params.contextConfig);
-  const defaultBranch = await readRepositoryDefaultBranch(octokit, { owner, repo, log });
-  // The default branch exists; only another base branch may need creating.
-  if (!planBaseBranch || planBaseBranch === defaultBranch) return defaultBranch;
-  const { baseBranch } = await ensurePlanBaseBranch(octokit, { owner, repo, baseBranch: planBaseBranch, defaultBranch, log });
+  // Without a plan base branch nothing is created; the default branch is only the target, as before.
+  if (!planBaseBranch) return readRepositoryDefaultBranch(octokit, { owner, repo, log });
+  // An existing branch (the default branch included) is used as is. A missing
+  // one is created only from the default branch GitHub reports, never from a
+  // fallback guessed when that read fails.
+  const { baseBranch } = await ensurePlanBaseBranch(octokit, { owner, repo, baseBranch: planBaseBranch, log });
   return baseBranch;
 }
 
