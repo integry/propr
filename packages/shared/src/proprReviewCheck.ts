@@ -45,6 +45,14 @@ export function withoutProprReviewCheckRuns<T extends ProprReviewCheckRunLike>(r
     return runs.filter(run => !isProprReviewCheckRun(run));
 }
 
+/** A check run listing without ProPR's own review status; the total drops by the runs removed. */
+export function withoutProprReviewCheckRunListing<T extends ProprReviewCheckRunLike>(
+    read: { runs: readonly T[]; total: number },
+): { runs: T[]; total: number } {
+    const runs = withoutProprReviewCheckRuns(read.runs);
+    return { runs, total: Math.max(0, read.total - (read.runs.length - runs.length)) };
+}
+
 const FAILED_STATES = new Set(['failure', 'error']);
 
 /**

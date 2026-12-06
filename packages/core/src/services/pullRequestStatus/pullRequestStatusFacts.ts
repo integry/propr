@@ -1,5 +1,5 @@
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
-import { withoutProprReviewCheckRuns, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
+import { withoutProprReviewCheckRunListing, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -229,14 +229,13 @@ async function readCheckPages<T>(read: (page: number) => Promise<{ items: T[]; t
 }
 
 interface CheckRun extends ListedCheckRunDetails {
-    external_id?: string | null;
     started_at?: string | null;
     /** The suite the run belongs to: for GitHub Actions, one workflow run (all its attempts). */
     check_suite?: { id?: number } | null;
 }
 interface CheckRunPage { total_count?: number; check_runs?: CheckRun[] }
 
-/** The head's check runs, at most MAX_CHECK_PAGES pages (readCheckPages). */
+/** The head's check runs, at most MAX_CHECK_PAGES pages (readCheckPages), less ProPR's own review status, which is not CI (proprReviewCheck.ts). */
 async function loadCheckRuns(
     github: PullRequestStatusGitHub, owner: string, repo: string, ref: string,
 ): Promise<{ runs: CheckRun[]; complete: boolean; total: number }> {
@@ -245,9 +244,7 @@ async function loadCheckRuns(
         const runs = data.check_runs ?? [];
         return { items: runs, total: data.total_count ?? runs.length };
     });
-    // ProPR's own review status is not CI (proprReviewCheck.ts): it neither fails nor holds the status.
-    const runs = withoutProprReviewCheckRuns(items);
-    return { runs, complete, total: Math.max(0, Math.max(listed, items.length) - (items.length - runs.length)) };
+    return { ...withoutProprReviewCheckRunListing({ runs: items, total: Math.max(listed, items.length) }), complete };
 }
 
 interface LegacyStatusContext { context?: string; state?: string }
@@ -263,6 +260,7 @@ const LEGACY_PLACEHOLDER = 'commit status';
 /**
  * The head's legacy commit statuses, at most MAX_CHECK_PAGES pages
  * (readCheckPages). The combined state comes with every page; the first is kept.
+ * ProPR's own review status is dropped, as it is not CI (proprReviewCheck.ts).
  */
 async function loadLegacyStatuses(github: PullRequestStatusGitHub, owner: string, repo: string, ref: string): Promise<LegacyStatuses> {
     let state = 'pending';
@@ -272,8 +270,7 @@ async function loadLegacyStatuses(github: PullRequestStatusGitHub, owner: string
         const statuses = Array.isArray(data.statuses) ? data.statuses : [];
         return { items: statuses, total: data.total_count ?? statuses.length };
     });
-    const own = withoutProprReviewStatuses({ state, statuses: items, total: Math.max(total, items.length) });
-    return { state: own.state, statuses: own.statuses, complete, total: own.total };
+    return { ...withoutProprReviewStatuses({ state, statuses: items, total: Math.max(total, items.length) }), complete };
 }
 
 /**

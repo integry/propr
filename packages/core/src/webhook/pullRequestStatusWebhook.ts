@@ -97,6 +97,12 @@ function signalEpicOfPullRequest(event: Payload, repository: string | undefined)
     if (event.action === 'edited') requestEpicPullRequestStatusSync(repository, event.changes?.base?.ref?.from);
 }
 
+/** ProPR's own review status is not CI, so publishing it changes no status fact. */
+function isOwnReviewStatusEvent(event: Payload, eventType: string): boolean {
+    if (eventType === 'status') return isProprReviewStatusContext(event);
+    return eventType === 'check_run' && isProprReviewCheckRun(event?.check_run);
+}
+
 /** Signals a status update for the pull requests a webhook event concerns. */
 export function signalPullRequestStatusFromWebhook(payload: unknown, eventType: string): void {
     const event = payload as Payload;
@@ -106,9 +112,7 @@ export function signalPullRequestStatusFromWebhook(payload: unknown, eventType: 
         signalEpicOfPullRequest(event, repository);
         return;
     }
-    // ProPR's own review status is not CI, so publishing it changes no status fact.
-    if (eventType === 'status' && isProprReviewStatusContext(event)) return;
-    if (eventType === 'check_run' && isProprReviewCheckRun(event?.check_run)) return;
+    if (isOwnReviewStatusEvent(event, eventType)) return;
     if (eventType === 'status') {
         requestPullRequestStatusSyncForCommit(repository, event?.sha);
         return;

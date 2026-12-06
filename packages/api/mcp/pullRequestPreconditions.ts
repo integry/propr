@@ -94,21 +94,27 @@ function checksSnapshot(source: PullRequestStateSource): PullRequestChecks {
     if (!item) continue;
     const name = item.name ?? item.context;
     if (!name) continue;
-    const conclusion = upper(item.conclusion);
-    const status = upper(item.status);
-    const state = upper(item.state);
-    const isFailing = (conclusion && FAILURE_CONCLUSIONS.has(conclusion)) || (state && FAILURE_STATES.has(state));
-    const isPending = !isFailing && ((status && status !== 'COMPLETED') || (!conclusion && !!status) || (state && PENDING_STATES.has(state)));
+    const { isFailing, isPending } = classifyContext(item);
     // ProPR's own `ProPR review` status is information, never a merge gate for ProPR.
     if (isProprReviewCheckName(name)) {
-      ownFailing ||= !!isFailing;
-      ownPending ||= !!isPending;
+      ownFailing ||= isFailing;
+      ownPending ||= isPending;
       continue;
     }
     if (isFailing) failing.push(name);
     else if (isPending) pending.push(name);
   }
   return { state: withoutOwnReviewState(upper(rollup?.state), { failing, pending, ownFailing, ownPending }), failing: unique(failing), pending: unique(pending) };
+}
+
+/** Whether one rollup context (a check run or a commit status) is failing or still pending. */
+function classifyContext(item: CheckContext): { isFailing: boolean; isPending: boolean } {
+  const conclusion = upper(item.conclusion);
+  const status = upper(item.status);
+  const state = upper(item.state);
+  const isFailing = !!((conclusion && FAILURE_CONCLUSIONS.has(conclusion)) || (state && FAILURE_STATES.has(state)));
+  const isPending = !isFailing && !!((status && status !== 'COMPLETED') || (!conclusion && !!status) || (state && PENDING_STATES.has(state)));
+  return { isFailing, isPending };
 }
 
 /**

@@ -12,6 +12,7 @@ export {
     isProprReviewCheckRun,
     isProprReviewStatusContext,
     withoutProprReviewCheckRuns,
+    withoutProprReviewCheckRunListing,
     withoutProprReviewStatuses,
     type ProprReviewCheckRunLike,
 } from '@propr/shared';
