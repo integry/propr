@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { beforeEach, mock, test } from 'node:test';
+
+/**
+ * A completed epic whose finalization policy is `review` or `merge` gets the same system
+ * `/ultrafix` command an implementation PR gets, posted once on the epic PR: an active loop,
+ * a command already posted (found by its hidden marker) or a concurrent start leave it alone.
+ */
+const posted: Array<{ issue_number: number; body: string }> = [];
+let existingComments: Array<{ body: string; user: { type: string } }> = [];
+let failPost = false;
+const processCommentEvent = mock.fn(async (_payload: { comment: { body: string } }) => undefined);
+
+await mock.module('@propr/core', {
+    namedExports: {
+        getEpicExecutionQueue: mock.fn(async () => null),
+        getBotUsername: () => 'propr-dev[bot]',
+        getFollowupKeywords: () => [],
+        findIssueSubmission: mock.fn(async () => undefined),
+        findPlanIssueByRepoAndNumber: mock.fn(async () => undefined),
+        gateAutoMergeArming: mock.fn(async () => ({ arm: false })),
+        generateCompletionComment: mock.fn(async () => 'Completed.'),
+        getAuthenticatedOctokit: mock.fn(async () => ({
+            request: async (_route: string, body: { issue_number: number; body: string }) => {
+                if (failPost) throw new Error('GitHub unavailable');
+                posted.push({ issue_number: body.issue_number, body: body.body });
+                existingComments.push({ body: body.body, user: { type: 'Bot' } });
+                return { data: { id: posted.length, user: { login: 'propr-dev[bot]' } } };
+            },
+            paginate: async () => [...existingComments],
+        })),
+        linkPRToPlanIssue: mock.fn(async () => undefined),
+        processCommentEvent,
+        getPrimaryProcessingLabels: mock.fn(() => ['AI']),
+        safeUpdateLabels: mock.fn(async () => ({ success: true, removed: [], added: [], errors: [] })),
+        updatePlanIssueStatus: mock.fn(async () => true),
+        PlanIssueStatus: { MERGED: 'merged' },
+        getPlanIssuesByDraft: mock.fn(async () => []),
+        db: mock.fn(() => { throw new Error('No database access expected'); }),
+        logger: { withCorrelation: () => ({ info() {}, warn() {}, error() {}, debug() {} }) },
+    },
+});
+await mock.module('../src/github/autoMergeOperations.js', { namedExports: { enableAutoMerge: mock.fn(async () => ({ success: true })) } });
+await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
+
+const { startEpicPRUltrafix, epicPRUltrafixMarker, EPIC_PR_ULTRAFIX_REASON } = await import('../src/jobs/epicPrUltrafix.js');
+const { getUltrafixStateKey } = await import('../src/jobs/ultrafixOrchestrationService.js');
+
+function fakeRedis() {
+    const store = new Map<string, string>();
+    return {
+        store,
+        get: async (key: string) => store.get(key) ?? null,
+        set: async (key: string, value: string, ...args: unknown[]) => {
+            if (args.includes('NX') && store.has(key)) return null;
+            store.set(key, value);
+            return 'OK';
+        },
+        del: async (key: string) => Number(store.delete(key)),
+    };
+}
+
+const log = { info() {}, warn() {}, error() {}, debug() {} } as never;
+const request = { owner: 'acme', repo: 'repo', prNumber: 77, draftId: 'draft-1', goal: null, maxCycles: null };
+let redis: ReturnType<typeof fakeRedis>;
+
+beforeEach(() => {
+    posted.length = 0;
+    existingComments = [];
+    failPost = false;
+    processCommentEvent.mock.resetCalls();
+    redis = fakeRedis();
+});
+
+const start = (overrides: Partial<typeof request> = {}) =>
+    startEpicPRUltrafix({ ...request, ...overrides }, { redis: redis as never, log });
+
+test('the epic PR gets one system /ultrafix command, with the finalization-policy line and a hidden marker', async () => {
+    assert.equal(await start(), 'started');
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].issue_number, 77);
+    assert.equal(posted[0].body,
+        `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}\n\n${epicPRUltrafixMarker('draft-1', 77)}`);
+    // The loop starts from the command; the marker never reaches its instructions.
+    assert.equal(processCommentEvent.mock.callCount(), 1);
+    assert.equal(processCommentEvent.mock.calls[0].arguments[0].comment.body, `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}`);
+});
+
+test('the command carries the plan goal and cycle limit when the plan has them', async () => {
+    assert.equal(await start({ goal: 9, maxCycles: 4 }), 'started');
+    assert.match(posted[0].body, /^\/ultrafix goal=9 max=4\n/);
+});
+
+test('a repeated finalization posts the command once', async () => {
+    assert.equal(await start(), 'started');
+    assert.equal(await start(), 'already_requested');
+    // After the start claim expires (a restart, a redelivered webhook), the posted marker still holds.
+    redis.store.clear();
+    assert.equal(await start(), 'already_requested');
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 1);
+});
+
+test('concurrent finalizations post the command once', async () => {
+    const outcomes = await Promise.all([start(), start(), start()]);
+    assert.deepEqual(outcomes.sort(), ['already_requested', 'already_requested', 'started']);
+    assert.equal(posted.length, 1);
+});
+
+test('an active Ultrafix loop on the epic PR is left alone', async () => {
+    redis.store.set(getUltrafixStateKey('acme', 'repo', 77), JSON.stringify({ active: true, completionStatus: null }));
+    assert.equal(await start(), 'loop_active');
+    assert.deepEqual(posted, []);
+});
+
+test('a finished loop on the epic PR does not count as active', async () => {
+    redis.store.set(getUltrafixStateKey('acme', 'repo', 77), JSON.stringify({ active: false, completionStatus: 'succeeded' }));
+    assert.equal(await start(), 'started');
+});
+
+test('a marker in a comment that is not from a bot does not suppress the start', async () => {
+    existingComments = [{ body: epicPRUltrafixMarker('draft-1', 77), user: { type: 'User' } }];
+    assert.equal(await start(), 'started');
+});
+
+test('a failed post releases the claim so a later finalization can retry', async () => {
+    failPost = true;
+    await assert.rejects(start(), /GitHub unavailable/);
+    failPost = false;
+    assert.equal(await start(), 'started');
+    assert.equal(posted.length, 1);
+});

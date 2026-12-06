@@ -162,11 +162,14 @@ async function resolveSubmissionUltrafixSettings(
     }
 }
 
-function buildSystemUltrafixComment(goal: number | null, maxCycles: number | null): string {
+const DEFAULT_SYSTEM_ULTRAFIX_REASON = 'Triggered automatically by the requested execution settings.';
+
+export function buildSystemUltrafixComment(goal: number | null, maxCycles: number | null,
+    reason: string = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {
     const parts = ['/ultrafix'];
     if (goal != null) parts.push(`goal=${goal}`);
     if (maxCycles != null) parts.push(`max=${maxCycles}`);
-    return `${parts.join(' ')}\nTriggered automatically by the requested execution settings.`;
+    return `${parts.join(' ')}\n${reason}`;
 }
 
 function createCommentConfig(): CommentEventConfig {
@@ -184,17 +187,21 @@ export async function triggerSystemUltrafix(options: {
     goal: number | null;
     maxCycles: number | null;
     correlatedLogger: Logger;
+    /** The line under the command saying why it was posted. */
+    reason?: string;
+    /** A hidden marker appended to the posted comment only, so a later run can find it. */
+    marker?: string;
 }): Promise<void> {
-    const { owner, repo, prNumber, goal, maxCycles, correlatedLogger } = options;
+    const { owner, repo, prNumber, goal, maxCycles, correlatedLogger, reason, marker } = options;
     const sanitizedGoal = sanitizeUltrafixGoal(goal);
     const sanitizedMaxCycles = sanitizeUltrafixMaxCycles(maxCycles);
-    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles);
+    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, reason);
     const octokit = await getAuthenticatedOctokit();
     const response = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner,
         repo,
         issue_number: prNumber,
-        body,
+        body: marker ? `${body}\n\n${marker}` : body,
     });
 
     const botLogin = response.data.user?.login || getBotUsername() || 'propr-dev[bot]';

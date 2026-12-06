@@ -75,7 +75,7 @@ Ultrafix loop state lives in Redis, so its events are appended right after the s
 | `advanced` | `advanceEpicQueue` | `fromIssue`, `toIssue`, `cursor` |
 | `blocked` | Every write of a new `blocked_reason`: a head that must be merged, a missing or undispatchable head, an agent-reported blocker (`markEpicQueueHeadBlocked`), and a human-merge wait (`markEpicQueueAwaitingHumanMerge`) | `headIssue`, `blockedReason` |
 | `completed` | `advanceEpicQueue` on the last head, and parallel completion | `fromIssue` (sequential), `cursor` |
-| `finalization_failed` | `finalizeCompletedEpicQueue`, when a step of the plan's `epicOnComplete` policy (marking the epic PR ready for review) fails; finalization still completes. Once per execution and step (dedupe key). | `step` (`mark_ready`), `prNumber`, `error` |
+| `finalization_failed` | `finalizeCompletedEpicQueue`, when a step of the plan's `epicOnComplete` policy (marking the epic PR ready for review, or starting Ultrafix on it) fails; finalization still completes. Once per execution and step (dedupe key). | `step` (`mark_ready` or `start_ultrafix`), `prNumber`, `error` |
 
 A `blocked` event is appended only when the explanation changes, so rewriting the same reason appends nothing.
 

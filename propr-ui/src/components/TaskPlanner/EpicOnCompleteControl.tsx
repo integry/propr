@@ -4,8 +4,8 @@ import type { EpicOnComplete } from '../../api/plannerTypes';
 /** The plan's epic finalization policy: what happens to the epic PR once every issue of the epic is done. */
 const EPIC_ON_COMPLETE_OPTIONS: ReadonlyArray<{ value: EpicOnComplete; label: string; description: string }> = [
   { value: 'none', label: 'Leave as draft', description: 'The epic PR stays a draft; finish it by hand.' },
-  { value: 'review', label: 'Mark ready for review', description: 'The epic PR is marked ready for review, so CI runs on it.' },
-  { value: 'merge', label: 'Mark ready (merge policy)', description: 'The epic PR is marked ready for review; automatic merging of the epic PR is added in a later step.' },
+  { value: 'review', label: 'Mark ready for review', description: 'The epic PR is marked ready for review, so CI runs on it, and Ultrafix starts on it.' },
+  { value: 'merge', label: 'Mark ready (merge policy)', description: 'The epic PR is marked ready for review and Ultrafix starts on it; automatic merging of the epic PR is added in a later step.' },
 ];
 
 export const EpicOnCompleteControl: React.FC<{

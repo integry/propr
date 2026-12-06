@@ -43,6 +43,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: {
 } });
 
 const { finalizeEpicPlanIfComplete } = await import('../src/webhook/planIssueTrigger.js');
+const { setEpicPRUltrafixTrigger } = await import('../src/services/epicPRUltrafix.js');
 
 await database.schema.createTable('task_drafts', table => {
   table.string('draft_id').primary(); table.string('repository'); table.boolean('paused').defaultTo(false); table.text('context_config');
@@ -122,4 +123,92 @@ test('a finalizer that loses authority while labeling does not mark the epic PR 
   assert.deepEqual(requests, ['GET', 'POST']);
   assert.deepEqual(mutations, []);
   assert.equal(epicPR?.draft, true);
+});
+
+// --- Ultrafix on the epic PR (issue #4045) ---
+
+type UltrafixRequest = Parameters<Parameters<typeof setEpicPRUltrafixTrigger>[0] & object>[0];
+
+async function withUltrafixTrigger(run: (calls: UltrafixRequest[]) => Promise<void>,
+  trigger?: (request: UltrafixRequest) => Promise<'started' | 'loop_active' | 'already_requested'>) {
+  const calls: UltrafixRequest[] = [];
+  // Mirrors the application trigger: one start per plan and epic PR.
+  const started = new Set<string>();
+  setEpicPRUltrafixTrigger(trigger ?? (async request => {
+    calls.push(request);
+    const key = `${request.draftId}:${request.prNumber}`;
+    if (started.has(key)) return 'already_requested';
+    started.add(key);
+    return 'started';
+  }));
+  try { await run(calls); } finally { setEpicPRUltrafixTrigger(null); }
+}
+
+for (const policy of ['review', 'merge']) {
+  test(`epicOnComplete ${policy} starts Ultrafix on the epic PR with the instance defaults`, async () => {
+    await planWith(policy);
+    await withUltrafixTrigger(async calls => {
+      assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+      assert.deepEqual(calls, [{ owner: 'acme', repo: 'repo', prNumber: 7, draftId: 'draft', goal: null, maxCycles: null }]);
+    });
+  });
+}
+
+for (const policy of [undefined, 'none']) {
+  test(`epicOnComplete ${policy ?? 'unset'} does not start Ultrafix`, async () => {
+    await planWith(policy);
+    await withUltrafixTrigger(async calls => {
+      assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+      assert.deepEqual(calls, []);
+    });
+  });
+}
+
+test('the epic PR Ultrafix carries the plan goal and cycle limit, even without Ultrafix on its issue PRs', async () => {
+  await database('task_drafts').delete();
+  await database('task_drafts').insert({ draft_id: 'draft', repository: 'acme/repo', context_config: JSON.stringify({
+    useEpic: true, epicLabel: 'base-epic-branch', epicOnComplete: 'review', runUltrafix: false, ultrafixGoal: 9, ultrafixMaxCycles: 4 }) });
+  await withUltrafixTrigger(async calls => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+    assert.deepEqual(calls.map(({ goal, maxCycles }) => ({ goal, maxCycles })), [{ goal: 9, maxCycles: 4 }]);
+  });
+});
+
+test('a paused plan does not start Ultrafix on the epic PR', async () => {
+  await planWith('review');
+  await database('task_drafts').update({ paused: true });
+  await withUltrafixTrigger(async calls => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), false);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('a finalizer that loses authority after marking the epic PR ready does not start Ultrafix', async () => {
+  await planWith('review');
+  let checks = 0;
+  await withUltrafixTrigger(async calls => {
+    // Authority holds through labeling and mark-ready, and is gone at the Ultrafix recheck.
+    await finalizeEpicPlanIfComplete('draft', async () => ++checks <= 3);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(mutations, [{ pullRequestId: 'PR_node7' }]);
+  });
+});
+
+test('a failure to mark the epic PR ready does not start Ultrafix', async () => {
+  await planWith('review');
+  graphqlError = new Error('boom');
+  await withUltrafixTrigger(async calls => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('a failure to start Ultrafix is reported and finalization still completes', async () => {
+  await planWith('merge');
+  const failures: unknown[] = [];
+  await withUltrafixTrigger(async () => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft', async () => true, undefined,
+      async failure => { failures.push(failure); }), true);
+  }, async () => { throw new Error('comments unavailable'); });
+  assert.deepEqual(failures, [{ step: 'start_ultrafix', prNumber: 7, error: 'comments unavailable' }]);
 });

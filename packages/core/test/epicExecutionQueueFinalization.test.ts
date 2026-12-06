@@ -38,6 +38,15 @@ await mock.module('../src/webhook/planIssueTrigger.js', { namedExports: {
     finalizations.push(draftId);
     // The epic PR policy step failed: it is reported, and finalization still completes.
     if (markReadyFails) await onFailure?.({ step: 'mark_ready', prNumber: 77, error: 'GraphQL refused' });
+    // As the real finalizer does for `review` and `merge`: start Ultrafix on the epic PR, reporting a failure.
+    const trigger = (await import('../src/services/epicPRUltrafix.js')).getEpicPRUltrafixTrigger();
+    if (trigger) {
+      try {
+        await trigger({ owner: 'acme', repo: 'repo', prNumber: 77, draftId, goal: null, maxCycles: null });
+      } catch (error) {
+        await onFailure?.({ step: 'start_ultrafix', prNumber: 77, error: (error as Error).message });
+      }
+    }
     return true;
   },
 } });
@@ -45,8 +54,9 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticate
   throw new Error('Unexpected GitHub call');
 } } });
 const { PlanIssueStatus: S } = await import('../src/config/planIssueManager.js');
+const { setEpicPRUltrafixTrigger } = await import('../src/services/epicPRUltrafix.js');
 const { createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, startEpicQueueHead,
-  reconcileEpicExecutionQueues, onPlanIssueStatusChanged } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
+  reconcileEpicExecutionQueues, onPlanIssueStatusChanged, finalizeCompletedEpicQueue } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
 
 await database.schema.createTable('task_drafts', table => {
   table.string('draft_id').primary(); table.boolean('paused').defaultTo(false); table.text('context_config');
@@ -73,6 +83,36 @@ beforeEach(async () => {
   starts.length = 0; finalizations.length = 0; reconciled.length = 0; markReadyFails = false;
 });
 const parallel = { draftId: 'draft', repository: 'acme/repo', issues: [10, 20, 30], parallel: true };
+
+test('running finalization again for a finalized epic does not start Ultrafix on the epic PR again', async () => {
+  const ultrafixStarts: Array<{ draftId: string; prNumber: number }> = [];
+  setEpicPRUltrafixTrigger(async ({ draftId, prNumber }) => { ultrafixStarts.push({ draftId, prNumber }); return 'started'; });
+  try {
+    await createEpicExecutionQueue(parallel);
+    await database('plan_issues').where({ draft_id: 'draft' }).update({ status: 'merged' });
+    await Promise.all([reconcileEpicExecutionQueues(), startEpicQueueHead('draft'), finalizeCompletedEpicQueue('draft')]);
+    await reconcileEpicExecutionQueues();
+    await finalizeCompletedEpicQueue('draft');
+    assert.ok((await getEpicExecutionQueue('draft'))?.finalizedAt);
+    assert.deepEqual(ultrafixStarts, [{ draftId: 'draft', prNumber: 77 }]);
+  } finally {
+    setEpicPRUltrafixTrigger(null);
+  }
+});
+
+test('a failed Ultrafix start on the epic PR is journaled and finalization still completes', async () => {
+  setEpicPRUltrafixTrigger(async () => { throw new Error('GitHub unavailable'); });
+  try {
+    await createEpicExecutionQueue(parallel);
+    await database('plan_issues').where({ draft_id: 'draft' }).update({ status: 'merged' });
+    await reconcileEpicExecutionQueues();
+    assert.ok((await getEpicExecutionQueue('draft'))?.finalizedAt);
+    const events = await database('repository_events').where({ domain: 'epic_queue', type: 'finalization_failed' });
+    assert.deepEqual(events.map(event => JSON.parse(event.payload)), [{ step: 'start_ultrafix', prNumber: 77, error: 'GitHub unavailable' }]);
+  } finally {
+    setEpicPRUltrafixTrigger(null);
+  }
+});
 async function finish(issueNumber: number, status: 'merged' | 'closed') {
   await database('plan_issues').where({ draft_id: 'draft', issue_number: issueNumber }).update({ status });
   await onPlanIssueStatusChanged('draft', issueNumber, status === 'merged' ? S.MERGED : S.CLOSED);

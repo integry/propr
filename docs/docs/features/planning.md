@@ -101,12 +101,14 @@ An epic pull request is created as a draft (or ready for review on a GitHub Free
 | Value | What happens to the epic pull request |
 | --- | --- |
 | `none` (default) | Nothing more: it stays a draft and a person finishes the epic. |
-| `review` | It is marked ready for review, so CI runs on it. |
-| `merge` | It is marked ready for review. Merging the epic pull request is not automated yet; for now `merge` behaves like `review`. |
+| `review` | It is marked ready for review, so CI runs on it, and Ultrafix starts on it. |
+| `merge` | It is marked ready for review and Ultrafix starts on it. Merging the epic pull request is not automated yet; for now `merge` behaves like `review`. |
 
 Set it in Planner Studio (the **When the epic completes** option, shown in the execution options when the plan runs as an epic), with the execution settings route (`PATCH /api/planner/drafts/{id}/execution-settings`), the REST implement route, or MCP `implement_plan`. MCP `get_plan` returns it. It is stored with the plan's other execution settings and applies to the plan's epic whenever it completes. A value other than `none` is refused on a plan that does not use an epic.
 
 Marking ready happens once, inside the epic's finalization, and is safe to repeat: a pull request that is already not a draft is left alone. It uses GitHub's `markPullRequestReadyForReview` and needs no branch protection or other paid feature. If it fails, ProPR logs it, records a `finalization_failed` event (`step: mark_ready`) in the repository event journal, and still completes the rest of finalization; mark the pull request ready by hand.
+
+Once the epic pull request is ready, ProPR starts Ultrafix on it by posting the same system `/ultrafix` command an implementation pull request gets, with a line saying the plan's finalization policy triggered it. The loop uses the plan's Ultrafix goal and cycle limit when the plan sets them (even if the plan did not ask for Ultrafix on its issue pull requests), otherwise the instance defaults, and its review is the usual epic integration review. The command is posted once per plan and epic pull request: a repeated finalization, a redelivered webhook or a restart finds the earlier command by a hidden marker, and an Ultrafix loop already active on the epic pull request is left alone. A paused plan (including one paused by its spend ceiling) is not finalized, so nothing starts. If posting fails, ProPR records a `finalization_failed` event with `step: start_ultrafix` and finalization still completes; start Ultrafix by hand with `/ultrafix`.
 
 ### Preflight Before An Unattended Run
 
