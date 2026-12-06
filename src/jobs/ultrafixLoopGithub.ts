@@ -16,6 +16,8 @@ import {
 import { enableAutoMerge } from '../github/autoMergeOperations.js';
 import { isAutoMergeDisabledForRepository, suggestEnablingAutoMerge } from '../github/autoMergeAvailability.js';
 
+export const AUTO_MERGE_LABEL = 'auto-merge';
+
 async function fetchUltrafixLabelPresence(owner: string, repo: string, pullRequestNumber: number): Promise<boolean> {
     const octokit = await withRetry(
         () => getAuthenticatedOctokit(),
@@ -153,8 +155,52 @@ export async function updatePrComment(options: {
     }
 }
 
+export type UltrafixPullRequest = { owner: string; repo: string; pullRequestNumber: number; correlationId?: string; currentJobId?: string };
+
+/**
+ * Arms GitHub's auto-merge for a PR whose Ultrafix loop reached its goal, through the
+ * auto-merge gate; where GitHub cannot wait for the PR (the repository's setting is off, the
+ * PR is already mergeable, or `require_up_to_date` is on), ProPR's own guarded merge path
+ * evaluates and merges it instead. Never requires native auto-merge or branch protection.
+ */
+export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNumber: number | undefined, correlatedLogger: Logger): Promise<void> {
+    const { owner, repo, pullRequestNumber } = pr;
+    const gate = await gateAutoMergeArming({
+        owner, repo, prNumber: pullRequestNumber, opportunity: 'ultrafix_goal',
+        ...(issueNumber !== undefined ? { issueNumber } : {}), log: correlatedLogger,
+    });
+    if (!gate.arm || !gate.pullRequest) return;
+    if (gate.directMergeOnly) {
+        // `require_up_to_date`: GitHub's auto-merge would merge a behind head, so it
+        // is not armed; ProPR's guarded merge path updates or merges the PR instead.
+        correlatedLogger.info({ pullRequestNumber }, 'require_up_to_date after ultrafix success, evaluating a direct merge');
+    } else {
+        // Arm only the head the policy evaluated; a newer head needs its own decision.
+        const result = await enableAutoMerge({
+            owner, repoName: repo, prNumber: pullRequestNumber, mergeMethod: gate.mergeMethod,
+            expectedHead: { headSha: gate.pullRequest.headSha, baseRef: gate.pullRequest.baseRef },
+        });
+        if (result.success) return;
+        correlatedLogger.warn({ pullRequestNumber, error: result.error }, 'Failed to enable auto-merge after ultrafix success');
+        if (!result.unavailable) return;
+        if (isAutoMergeDisabledForRepository(result.error)) {
+            const suggestionError = await suggestEnablingAutoMerge(owner, repo, pullRequestNumber);
+            if (suggestionError) correlatedLogger.warn({ pullRequestNumber, error: suggestionError.message }, 'Failed to suggest enabling GitHub auto-merge');
+        }
+        // GitHub cannot wait for this PR (setting off, or already mergeable), and
+        // CI may have finished before the goal was reached, so no later check
+        // event would merge it. Merge directly through the same gates instead;
+        // only this finishing job is excluded from the active-work check.
+        correlatedLogger.info({ pullRequestNumber }, 'GitHub auto-merge unavailable after ultrafix success, evaluating a direct merge');
+    }
+    await reevaluatePRAutoMerge(owner, repo, pullRequestNumber, {
+        correlationId: pr.correlationId ?? `ultrafix-automerge-${owner}-${repo}-${pullRequestNumber}`,
+        ignoreWorkIds: pr.currentJobId ? [pr.currentJobId] : [],
+    });
+}
+
 export async function maybeEnableAutoMerge(
-    pr: { owner: string; repo: string; pullRequestNumber: number; correlationId?: string; currentJobId?: string },
+    pr: UltrafixPullRequest,
     correlatedLogger: Logger,
 ): Promise<void> {
     const { owner, repo, pullRequestNumber } = pr;
@@ -175,39 +221,9 @@ export async function maybeEnableAutoMerge(
         });
         const labels = (issueResponse.data.labels as Array<{ name?: string } | string>)
             .map((label) => typeof label === 'string' ? label : (label.name || ''));
-        if (!labels.includes('auto-merge')) return;
+        if (!labels.includes(AUTO_MERGE_LABEL)) return;
 
-        const gate = await gateAutoMergeArming({
-            owner, repo, prNumber: pullRequestNumber, opportunity: 'ultrafix_goal', issueNumber: planIssue.issue_number, log: correlatedLogger,
-        });
-        if (!gate.arm || !gate.pullRequest) return;
-        if (gate.directMergeOnly) {
-            // `require_up_to_date`: GitHub's auto-merge would merge a behind head, so it
-            // is not armed; ProPR's guarded merge path updates or merges the PR instead.
-            correlatedLogger.info({ pullRequestNumber }, 'require_up_to_date after ultrafix success, evaluating a direct merge');
-        } else {
-            // Arm only the head the policy evaluated; a newer head needs its own decision.
-            const result = await enableAutoMerge({
-                owner, repoName: repo, prNumber: pullRequestNumber, mergeMethod: gate.mergeMethod,
-                expectedHead: { headSha: gate.pullRequest.headSha, baseRef: gate.pullRequest.baseRef },
-            });
-            if (result.success) return;
-            correlatedLogger.warn({ pullRequestNumber, error: result.error }, 'Failed to enable auto-merge after ultrafix success');
-            if (!result.unavailable) return;
-            if (isAutoMergeDisabledForRepository(result.error)) {
-                const suggestionError = await suggestEnablingAutoMerge(owner, repo, pullRequestNumber);
-                if (suggestionError) correlatedLogger.warn({ pullRequestNumber, error: suggestionError.message }, 'Failed to suggest enabling GitHub auto-merge');
-            }
-            // GitHub cannot wait for this PR (setting off, or already mergeable), and
-            // CI may have finished before the goal was reached, so no later check
-            // event would merge it. Merge directly through the same gates instead;
-            // only this finishing job is excluded from the active-work check.
-            correlatedLogger.info({ pullRequestNumber }, 'GitHub auto-merge unavailable after ultrafix success, evaluating a direct merge');
-        }
-        await reevaluatePRAutoMerge(owner, repo, pullRequestNumber, {
-            correlationId: pr.correlationId ?? `ultrafix-automerge-${owner}-${repo}-${pullRequestNumber}`,
-            ignoreWorkIds: pr.currentJobId ? [pr.currentJobId] : [],
-        });
+        await armAutoMergeAfterUltrafix(pr, planIssue.issue_number, correlatedLogger);
     } catch (err) {
         correlatedLogger.warn({ error: (err as Error).message, pullRequestNumber }, 'Failed to evaluate auto-merge re-enable after ultrafix success');
     }

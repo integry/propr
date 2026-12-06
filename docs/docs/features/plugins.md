@@ -970,6 +970,7 @@ bodies, comments, prompts, logs or diffs.
 | `epic_queue.blocked` | The queue head is blocked | `headIssue`, `blockedReason` |
 | `epic_queue.completed` | The queue finished | `fromIssue`, `cursor` |
 | `epic_queue.finalization_failed` | A finalization step of the completed epic (marking its PR ready for review) failed | `step`, `prNumber`, `error` |
+| `epic_queue.finalized` | The Ultrafix loop on the completed epic's PR ended and the plan's policy was applied | `prNumber`, `result`, `outcome`, `score` |
 | `plan_issue.status_changed` | A plan issue changed status | `from`, `to` |
 | `plan.preflight_acknowledged` | An unattended plan start overrode its preflight errors | `codes`, `errorIssues`, `warningCodes`, `issueCount`, `acknowledgedBy`, `source` |
 | `plan.paused` | The plan spend ceiling paused the plan | `reason`, `spentUsd`, `ceilingUsd`, `source` |

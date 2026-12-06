@@ -38,6 +38,8 @@ const mockGateAutoMergeArming = mock.fn(async (_input: Record<string, unknown>) 
 }));
 let escalationEnabled = false;
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts).
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
         ...admissionNesting,

@@ -72,6 +72,8 @@ const mockAreAllChecksPassing = mock.fn(async () => ciStatus.allPassing);
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
 const mockSafeRemoveLabel = mock.fn(async (_target: unknown, _label: string) => undefined);
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts).
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
         parentScopeFromIssueBody,

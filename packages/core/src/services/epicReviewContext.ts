@@ -400,3 +400,38 @@ export async function resolveEpicReviewContext(
         return null;
     }
 }
+
+/** The plan an epic PR belongs to, as its finalization reads it. */
+export interface EpicPullRequestPlan {
+    draftId: string;
+    name: string | null;
+    /** The plan's owner, when recorded. */
+    userId: string | null;
+    /** The plan's execution settings (`task_drafts.context_config`), parsed. */
+    contextConfig: Record<string, unknown>;
+    /** The plan's epic execution, when it ran with a queue. */
+    executionId: string | null;
+}
+
+/**
+ * The plan of an epic PR, found from its head branch the same way the epic review context
+ * finds it: null when the branch is not an epic branch, no plan holds it, or several plans
+ * match. A failed read throws.
+ */
+export async function resolveEpicPullRequestPlan(
+    repository: string, pullRequest: Pick<EpicReviewPullRequest, 'number' | 'headBranch'>, { database = db }: { database?: Knex } = {},
+): Promise<EpicPullRequestPlan | null> {
+    if (!pullRequest.headBranch || !isEpicBranch(pullRequest.headBranch)) return null;
+    const lookup = await loadEpicPlanRows(database, repository, { ...pullRequest, headSha: null });
+    if (lookup.status !== 'found') return null;
+    const { draft } = lookup.rows;
+    const owner = await database('task_drafts').where({ draft_id: draft.draft_id }).first('user_id') as { user_id?: unknown } | undefined;
+    const queue = await getEpicExecutionQueue(draft.draft_id, { database });
+    return {
+        draftId: draft.draft_id,
+        name: draft.name ?? null,
+        userId: typeof owner?.user_id === 'string' && owner.user_id ? owner.user_id : null,
+        contextConfig: contextConfigOf(draft),
+        executionId: queue?.executionId ?? null,
+    };
+}

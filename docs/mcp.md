@@ -471,7 +471,9 @@ ignore these epic execution options.
 and returned by `get_plan`: `none` (default) leaves the completed epic's pull
 request a draft; `review` and `merge` mark it ready for review once the epic
 completes and start Ultrafix on it once, with the plan's Ultrafix goal and cycle
-limit or the instance defaults (merging it is not automated yet). A value other than `none` without
+limit or the instance defaults. When that loop reaches its goal, `merge` merges the
+pull request through auto-merge and `review` sends a "ready to merge" notification;
+any other loop end merges nothing and sends a "needs attention" notification. A value other than `none` without
 `useEpic: true` is refused with `INVALID_INPUT`. See
 [When the epic completes](./docs/features/planning.md#when-the-epic-completes).
 
@@ -1200,7 +1202,7 @@ Both filter with `domains` (`pull_request`, `epic_queue`, `plan_issue`),
 | Domain | Types |
 | --- | --- |
 | `pull_request` | `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed` |
-| `epic_queue` | `started`, `advanced`, `blocked`, `completed`, `finalization_failed` (a finalization step, such as marking the epic pull request ready for review, failed; `payload.step`, `payload.prNumber`, `payload.error`) |
+| `epic_queue` | `started`, `advanced`, `blocked`, `completed`, `finalization_failed` (a finalization step, such as marking the epic pull request ready for review, failed; `payload.step`, `payload.prNumber`, `payload.error`), `finalized` (the Ultrafix loop on the completed epic's pull request ended and the plan's policy was applied; `payload.prNumber`, `payload.result`: `merged`, `ready_to_merge` or `needs_attention`, `payload.outcome`, `payload.score`) |
 | `plan_issue` | `status_changed` |
 
 Each event carries `cursor`, `domain`, `type`, `repository`, `entityId`,
