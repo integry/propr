@@ -223,6 +223,13 @@ async function logIssueDetectedActivity(redisClient: Redis, issue: DetectedIssue
     }
 }
 
+async function resolvePrimaryProcessingLabels(): Promise<string[]> {
+    const labels = getPrimaryProcessingLabels();
+    if (labels.length > 0) return labels;
+    await loadPrimaryProcessingLabelsFromConfig();
+    return getPrimaryProcessingLabels();
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -230,12 +237,7 @@ export async function processDetectedIssue(
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const repoFullName = `${issue.repoOwner}/${issue.repoName}`;
 
-    let primaryProcessingLabels = getPrimaryProcessingLabels();
-    if (primaryProcessingLabels.length === 0) {
-        await loadPrimaryProcessingLabelsFromConfig();
-        primaryProcessingLabels = getPrimaryProcessingLabels();
-    }
-
+    const primaryProcessingLabels = await resolvePrimaryProcessingLabels();
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
 
     // Check for processing labels BEFORE acquiring dedup lock
