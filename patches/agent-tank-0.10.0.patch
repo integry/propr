@@ -1,3 +1,16 @@
+diff --git a/src/agent-config.js b/src/agent-config.js
+index 4271693..53ef224 100644
+--- a/src/agent-config.js
++++ b/src/agent-config.js
+@@ -3,7 +3,7 @@
+ const path = require('node:path');
+ const os = require('node:os');
+ 
+-const SUPPORTED_PROVIDERS = new Set(['claude', 'agy', 'codex']);
++const SUPPORTED_PROVIDERS = new Set(['claude', 'agy', 'codex', 'opencode']);
+ const AGENT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+ 
+ function resolveConfigPath(configPath, baseDir) {
 diff --git a/src/agents/agy.js b/src/agents/agy.js
 index f6ca9f2..fa697e6 100644
 --- a/src/agents/agy.js
@@ -208,11 +221,277 @@ index 0390da1..e8ce8fa 100644
    }
  
    // Fetch metadata by sending /status command once on first refresh
+diff --git a/src/agents/opencode.js b/src/agents/opencode.js
+new file mode 100644
+index 0000000..7928a9d
+--- /dev/null
++++ b/src/agents/opencode.js
+@@ -0,0 +1,202 @@
++const fs = require('node:fs');
++const https = require('node:https');
++const os = require('node:os');
++const path = require('node:path');
++const { BaseAgent } = require('./base.js');
++const logger = require('../logger.js');
++
++const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/zen/go/v1/usage';
++const REQUEST_TIMEOUT_MS = 10000;
++
++function formatResetsIn(resetsAtIso, nowMs = Date.now()) {
++  if (!resetsAtIso) return null;
++  const targetMs = Date.parse(resetsAtIso);
++  if (Number.isNaN(targetMs)) return null;
++  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
++  if (diffSec < 60) return '<1m';
++  const days = Math.floor(diffSec / 86400);
++  const hours = Math.floor((diffSec % 86400) / 3600);
++  const mins = Math.floor((diffSec % 3600) / 60);
++  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
++  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
++  return `${mins}m`;
++}
++
++function defaultHttpGet(url, headers, timeoutMs = REQUEST_TIMEOUT_MS) {
++  return new Promise((resolve, reject) => {
++    const req = https.get(url, { headers, timeout: timeoutMs }, (res) => {
++      let body = '';
++      res.on('data', (chunk) => { body += chunk; });
++      res.on('end', () => resolve({ statusCode: res.statusCode || 0, body }));
++    });
++    req.on('error', reject);
++    req.on('timeout', () => {
++      req.destroy(new Error('OpenCode Go usage request timed out'));
++    });
++  });
++}
++
++function readOpenCodeGoKeyFromFile(filePath) {
++  if (!filePath || !fs.existsSync(filePath)) return null;
++  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
++  const entry = parsed && typeof parsed === 'object' ? parsed['opencode-go'] : null;
++  const key = entry && typeof entry === 'object' ? entry.key : null;
++  return typeof key === 'string' && key.trim() ? key.trim() : null;
++}
++
++function candidateAuthPaths(configPath, env = process.env) {
++  const paths = [];
++  if (configPath) {
++    paths.push(path.join(configPath, 'auth.json'));
++    paths.push(path.resolve(configPath, '..', '.local', 'share', 'opencode', 'auth.json'));
++  }
++  const xdgData = env.XDG_DATA_HOME && env.XDG_DATA_HOME.trim()
++    ? env.XDG_DATA_HOME.trim()
++    : path.join(os.homedir(), '.local', 'share');
++  paths.push(path.join(xdgData, 'opencode', 'auth.json'));
++  return [...new Set(paths)];
++}
++
++function resolveOpenCodeGoKey({ configPath = null, env = process.env } = {}) {
++  const envKey = env.OPENCODE_GO_API_KEY;
++  if (typeof envKey === 'string' && envKey.trim()) {
++    return envKey.trim();
++  }
++  for (const authPath of candidateAuthPaths(configPath, env)) {
++    try {
++      const key = readOpenCodeGoKeyFromFile(authPath);
++      if (key) return key;
++    } catch {
++      // Ignore unreadable or malformed auth files and continue fallback chain.
++    }
++  }
++  return null;
++}
++
++function normalizeWindowEntry(entry, label, nowMs = Date.now()) {
++  if (!entry || typeof entry !== 'object') return null;
++  const rawPercent = entry.percent;
++  if (typeof rawPercent !== 'number' || !Number.isFinite(rawPercent)) return null;
++  const percentUsed = Math.round(Math.min(100, Math.max(0, rawPercent)) * 100) / 100;
++  const percentLeft = Math.round((100 - percentUsed) * 100) / 100;
++  const resetsAt = typeof entry.resetsAt === 'string' && entry.resetsAt ? entry.resetsAt : null;
++  const resetsInSeconds = resetsAt && !Number.isNaN(Date.parse(resetsAt))
++    ? Math.max(0, Math.floor((Date.parse(resetsAt) - nowMs) / 1000))
++    : null;
++  return {
++    percentUsed,
++    percentLeft,
++    resetsAt,
++    resetsIn: formatResetsIn(resetsAt, nowMs),
++    resetsInSeconds,
++    label,
++  };
++}
++
++function parseOpenCodeUsagePayload(payload, nowMs = Date.now()) {
++  const data = typeof payload === 'string' ? JSON.parse(payload) : payload;
++  const usage = data && typeof data === 'object' ? data.usage : null;
++  if (!usage || typeof usage !== 'object') {
++    throw new Error('Invalid OpenCode Go usage response: missing usage object');
++  }
++
++  const fiveHour = normalizeWindowEntry(usage.rolling, '5h limit', nowMs);
++  const weekly = normalizeWindowEntry(usage.weekly, 'Weekly limit', nowMs);
++  const monthly = normalizeWindowEntry(usage.monthly, 'Monthly limit', nowMs);
++
++  if (!fiveHour && !weekly && !monthly) {
++    throw new Error('OpenCode Go usage response contained no usage windows');
++  }
++
++  return {
++    ...(fiveHour && { fiveHour }),
++    ...(weekly && { weekly }),
++    ...(monthly && { monthly }),
++  };
++}
++
++class OpenCodeAgent extends BaseAgent {
++  constructor(options = {}) {
++    super('opencode', 'opencode');
++    this.configPath = options.configPath || null;
++    this.httpGet = options.httpGet || defaultHttpGet;
++    this.usageUrl = options.usageUrl || OPENCODE_GO_USAGE_URL;
++  }
++
++  getTimeout() {
++    return REQUEST_TIMEOUT_MS;
++  }
++
++  async spawnProcess() {
++    this.processReady = true;
++  }
++
++  killProcess() {
++    this.processReady = false;
++  }
++
++  async refresh() {
++    if (this.isStopping()) {
++      logger.agent(this.name, 'Skipping refresh while stopping');
++      return;
++    }
++    if (this.isRefreshing) {
++      logger.agent(this.name, 'Already refreshing, skipping...');
++      return;
++    }
++
++    this.isRefreshing = true;
++    this.error = null;
++    this.auth = null;
++
++    try {
++      const apiKey = resolveOpenCodeGoKey({ configPath: this.configPath });
++      if (!apiKey) {
++        const msg = 'OpenCode Go API key not found in auth.json or OPENCODE_GO_API_KEY';
++        this.auth = { state: 'unauthenticated', message: msg };
++        this.error = this.usage ? `${msg} — using cached data` : msg;
++        this.lastUpdated = new Date().toISOString();
++        return;
++      }
++
++      const response = await this.httpGet(this.usageUrl, {
++        Authorization: `Bearer ${apiKey}`,
++        Accept: 'application/json',
++        'User-Agent': 'agent-tank/0.10.0',
++      }, this.getTimeout());
++
++      if (response.statusCode === 401 || response.statusCode === 403) {
++        const msg = `OpenCode Go authentication failed (HTTP ${response.statusCode})`;
++        this.auth = { state: 'unauthenticated', message: msg };
++        this.error = this.usage ? `${msg} — using cached data` : msg;
++        this.lastUpdated = new Date().toISOString();
++        return;
++      }
++
++      if (response.statusCode < 200 || response.statusCode >= 300) {
++        throw new Error(`OpenCode Go usage API returned HTTP ${response.statusCode}`);
++      }
++
++      const nowMs = Date.now();
++      this.usage = parseOpenCodeUsagePayload(response.body, nowMs);
++      this.metadata = { plan: 'go' };
++      const nowIso = new Date(nowMs).toISOString();
++      this.usageUpdatedAt = nowIso;
++      this.lastUpdated = nowIso;
++    } catch (err) {
++      this.error = this.usage ? `${err.message} — using cached data` : err.message;
++      this.lastUpdated = new Date().toISOString();
++    } finally {
++      this.isRefreshing = false;
++    }
++  }
++}
++
++module.exports = {
++  OpenCodeAgent,
++  OPENCODE_GO_USAGE_URL,
++  candidateAuthPaths,
++  formatResetsIn,
++  parseOpenCodeUsagePayload,
++  resolveOpenCodeGoKey,
++};
+diff --git a/src/discovery.js b/src/discovery.js
+index 01d31dd..25af474 100644
+--- a/src/discovery.js
++++ b/src/discovery.js
+@@ -1,5 +1,6 @@
+ const { execSync } = require('node:child_process');
+ const logger = require('./logger.js');
++const { resolveOpenCodeGoKey } = require('./agents/opencode.js');
+ 
+ async function discoverAgents() {
+   const found = [];
+@@ -44,6 +45,12 @@ async function discoverAgents() {
+     found.push('codex');
+   }
+ 
++  // Check for OpenCode Go subscription key
++  if (resolveOpenCodeGoKey()) {
++    logger.success('✅ OpenCode Go credentials detected');
++    found.push('opencode');
++  }
++
+   return found;
+ }
+ 
+diff --git a/src/icons.js b/src/icons.js
+index 0200a2a..4850e6e 100644
+--- a/src/icons.js
++++ b/src/icons.js
+@@ -17,6 +17,11 @@ const agentIcons = {
+   </svg>`,
+   codex: `<svg class="agent-icon" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+     <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
++  </svg>`,
++  opencode: `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" xmlns="http://www.w3.org/2000/svg" aria-label="OpenCode">
++    <rect x="3" y="4" width="18" height="16" rx="2"/>
++    <path d="M8 9l3 3-3 3"/>
++    <line x1="13" y1="15" x2="16" y2="15"/>
+   </svg>`
+ };
+ 
 diff --git a/src/index.js b/src/index.js
-index fec9282..f24b3b4 100644
+index fec9282..e07601b 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -449,16 +449,19 @@ class AgentTank {
+@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process');
+ const { ClaudeAgent } = require('./agents/claude.js');
+ const { AgyAgent } = require('./agents/agy.js');
+ const { CodexAgent } = require('./agents/codex.js');
++const { OpenCodeAgent } = require('./agents/opencode.js');
+ const { discoverAgents } = require('./discovery.js');
+ const { fetchPublicStatus } = require('./public-status.js');
+ const { createServer, displayServerBanner } = require('./server.js');
+@@ -356,6 +357,9 @@ class AgentTank {
+       case 'codex':
+         agent = new CodexAgent({ configPath: spec.configPath });
+         break;
++      case 'opencode':
++        agent = new OpenCodeAgent({ configPath: spec.configPath });
++        break;
+       default:
+         logger.warn(`Unknown agent: ${spec.provider}`);
+         return null;
+@@ -449,16 +453,19 @@ class AgentTank {
    }
  
    _getRefreshCooldownRemainingMs(name, now = Date.now()) {
@@ -236,3 +515,186 @@ index fec9282..f24b3b4 100644
    }
  
    async _refreshAgentWithCooldown(name) {
+diff --git a/src/pace-attachment.js b/src/pace-attachment.js
+index 2a4c167..63c6a05 100644
+--- a/src/pace-attachment.js
++++ b/src/pace-attachment.js
+@@ -76,6 +76,12 @@ function attachCodexPace(usage) {
+   }
+ }
+ 
++function attachOpencodePace(usage) {
++  attachPaceToData(usage.fiveHour, 'percentUsed', 'fiveHour');
++  attachPaceToData(usage.weekly, 'percentUsed', 'weekly');
++  attachPaceToData(usage.monthly, 'percentUsed', 'monthly');
++}
++
+ /**
+  * Attach pace evaluation data to usage metrics based on agent type.
+  * @param {string} agentName - Name of the agent
+@@ -92,6 +98,9 @@ function attachPaceEvaluation(agentName, usage) {
+     case 'codex':
+       attachCodexPace(usage);
+       break;
++    case 'opencode':
++      attachOpencodePace(usage);
++      break;
+   }
+ }
+ 
+@@ -100,5 +109,6 @@ module.exports = {
+   attachClaudePace,
+   attachAgyPace,
+   attachCodexPace,
++  attachOpencodePace,
+   attachPaceToData
+ };
+diff --git a/src/snapshot-metrics.js b/src/snapshot-metrics.js
+index abf74d8..7cec4e1 100644
+--- a/src/snapshot-metrics.js
++++ b/src/snapshot-metrics.js
+@@ -168,10 +168,42 @@ function extractCodexMetrics(usage) {
+   return metrics;
+ }
+ 
++const OPENCODE_SECTIONS = [
++  { key: 'fiveHour', label: '5h limit', cycle: 'five_hour' },
++  { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
++  { key: 'monthly', label: 'Monthly limit', cycle: 'monthly' },
++];
++
++/**
++ * Extract OpenCode Go metric rows.
++ * @param {Object} usage - Raw OpenCode Go usage
++ * @returns {Object[]} Metric rows
++ */
++function extractOpencodeMetrics(usage) {
++  const metrics = [];
++  for (const { key, label, cycle } of OPENCODE_SECTIONS) {
++    const entry = usage[key];
++    if (!entry) continue;
++    const percentUsed = isFiniteNumber(entry.percentUsed)
++      ? entry.percentUsed
++      : (isFiniteNumber(entry.percentLeft) ? 100 - entry.percentLeft : null);
++    const metric = percentMetric({
++      key,
++      label: entry.label || label,
++      model: null,
++      cycle,
++      percentUsed,
++    });
++    if (metric) metrics.push(metric);
++  }
++  return metrics;
++}
++
+ const EXTRACTORS = {
+   claude: extractClaudeMetrics,
+   agy: extractAgyMetrics,
+   codex: extractCodexMetrics,
++  opencode: extractOpencodeMetrics,
+ };
+ 
+ /**
+@@ -191,4 +223,5 @@ module.exports = {
+   extractClaudeMetrics,
+   extractAgyMetrics,
+   extractCodexMetrics,
++  extractOpencodeMetrics,
+ };
+diff --git a/src/usage-formatters.js b/src/usage-formatters.js
+index efeddfd..840f15e 100644
+--- a/src/usage-formatters.js
++++ b/src/usage-formatters.js
+@@ -4,9 +4,10 @@ const { formatPaceWarning } = require('./pace-evaluator');
+ // Cycle duration constants in seconds
+ const CYCLE_DURATIONS = {
+   session: 5 * 60 * 60,        // 5 hours = 18000 seconds
+-  sessionAgy: 24 * 60 * 60, // 24 hours = 86400 seconds
++  sessionAgy: 24 * 60 * 60,    // 24 hours = 86400 seconds
+   weekly: 7 * 24 * 60 * 60,    // 7 days = 604800 seconds
+-  fiveHour: 5 * 60 * 60        // 5 hours = 18000 seconds
++  fiveHour: 5 * 60 * 60,       // 5 hours = 18000 seconds
++  monthly: 30 * 24 * 60 * 60,  // 30 days = 2592000 seconds
+ };
+ 
+ // Parse "Resets in" time string to seconds
+diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
+index 570f93b..72f12e8 100644
+--- a/src/usage-normalizer.js
++++ b/src/usage-normalizer.js
+@@ -17,13 +17,14 @@ const logger = require('./logger.js');
+ const { detectContextWindow } = require('./context-window.js');
+ 
+ /** Canonical window types. */
+-const WINDOW_TYPES = Object.freeze(['session', 'five_hour', 'weekly']);
++const WINDOW_TYPES = Object.freeze(['session', 'five_hour', 'weekly', 'monthly']);
+ 
+ /** Canonical provider family names, keyed by internal agent provider. */
+ const PROVIDER_FAMILIES = Object.freeze({
+   claude: 'claude',
+   codex: 'codex',
+   agy: 'antigravity',
++  opencode: 'opencode',
+ });
+ 
+ /**
+@@ -350,6 +351,42 @@ function codexCredits(usage) {
+   return isFiniteNumber(remaining) ? { remaining, unit: 'credits' } : null;
+ }
+ 
++// ---------------------------------------------------------------------------
++// OpenCode Go
++// ---------------------------------------------------------------------------
++
++const OPENCODE_SECTIONS = [
++  { key: 'fiveHour', type: 'five_hour', label: '5h limit' },
++  { key: 'weekly', type: 'weekly', label: 'Weekly limit' },
++  { key: 'monthly', type: 'monthly', label: 'Monthly limit' },
++];
++
++/** @returns {CanonicalWindow[]} Windows for raw OpenCode Go `usage` */
++function normalizeOpencodeWindows(usage, context) {
++  const windows = [];
++  for (const { key, type, label } of OPENCODE_SECTIONS) {
++    const entry = usage[key];
++    if (!entry) continue;
++    const window = buildWindow({
++      type,
++      label: entry.label || label,
++      model: null,
++      usedPercent: entry.percentUsed,
++      remainingPercent: entry.percentLeft,
++      resetsAt: entry.resetsAt,
++      resetsInSeconds: entry.resetsInSeconds,
++      entry,
++    }, context);
++    if (window) windows.push(window);
++  }
++  return windows;
++}
++
++function opencodePlan(agentStatus) {
++  const plan = agentStatus.metadata?.plan;
++  return plan ? String(plan).toLowerCase() : 'go';
++}
++
+ // ---------------------------------------------------------------------------
+ // Context window
+ // ---------------------------------------------------------------------------
+@@ -382,6 +419,7 @@ const NORMALIZERS = {
+   claude: { windows: normalizeClaudeWindows, plan: claudePlan, credits: () => null },
+   agy: { windows: normalizeAgyWindows, plan: agyPlan, credits: () => null },
+   codex: { windows: normalizeCodexWindows, plan: codexPlan, credits: codexCredits },
++  opencode: { windows: normalizeOpencodeWindows, plan: opencodePlan, credits: () => null },
+ };
+ 
+ function deriveStatus(agentStatus) {
+@@ -453,6 +491,7 @@ module.exports = {
+   normalizeClaudeWindows,
+   normalizeAgyWindows,
+   normalizeCodexWindows,
++  normalizeOpencodeWindows,
+   normalizePace,
+   normalizeContextWindow,
+   resolveResetsAt,
