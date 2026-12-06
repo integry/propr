@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_RUN_COST_CAP_USD } from '@propr/shared';
+import { EPIC_ON_COMPLETE_VALUES, MAX_RUN_COST_CAP_USD } from '@propr/shared';
 import { apiSchemas } from './schemas.js';
 import { PlanPreflightReport, PlanStartRefusal } from './schemasPlanQueue.js';
 
@@ -87,9 +87,12 @@ export const PlanSpendCeilingRefusal = component('PlanSpendCeilingRefusal', z.ob
   spendCeiling: PlanSpendCeilingStatus,
 }), 'A start refused because the plan\'s spend already reached its ceiling; nothing was dispatched.');
 
+const EPIC_ON_COMPLETE = z.enum(EPIC_ON_COMPLETE_VALUES).describe('What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic.');
+
 export const UpdateExecutionSettingsRequest = component('UpdateExecutionSettingsRequest', z.object({
   useEpic: z.boolean().optional(),
   autoMerge: z.boolean().optional(),
+  epicOnComplete: EPIC_ON_COMPLETE.optional(),
   runUltrafix: z.boolean().nullable().optional(),
   ultrafixGoal: z.number().int().min(1).max(10).nullable().optional(),
   ultrafixMaxCycles: z.number().int().min(1).nullable().optional(),
@@ -98,7 +101,7 @@ export const UpdateExecutionSettingsRequest = component('UpdateExecutionSettings
 }), 'Execution settings of a plan; omitted fields keep their value.');
 
 export const ExecutionSettings = component('ExecutionSettings', z.object({
-  success: z.boolean(), useEpic: z.boolean(), autoMerge: z.boolean(), runUltrafix: z.boolean(),
+  success: z.boolean(), useEpic: z.boolean(), autoMerge: z.boolean(), epicOnComplete: EPIC_ON_COMPLETE, runUltrafix: z.boolean(),
   ultrafixGoal: z.number().int().nullable(), ultrafixMaxCycles: z.number().int().nullable(),
   maxPlanCostUsd: z.number().nullable().describe('The plan\'s own spend ceiling; null when it has none.'),
 }), 'The plan\'s execution settings after the update.');

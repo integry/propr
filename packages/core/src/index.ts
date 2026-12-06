@@ -47,6 +47,7 @@ export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
 export * from './config/configManager.js';
+export * from './config/configManagerReviewStatus.js';
 export { enableConfigReadCache, invalidateConfigReadCache } from './config/configStore.js';
 // Note: loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel
 // are re-exported via configManager.ts (which re-exports from configManagerUltrafix.ts).
@@ -194,6 +195,7 @@ export type { RoutingWebSocketIntakeServiceOptions, RoutingWebSocketStatus, Conn
 // directly from ./intake/routingWebSocketProtocol.js.
 export { handleCommentDeleted, handleCommentEdited, processCommentEvent, dispatchPostedFollowup, setUltrafixDeps } from './webhook/commentEventHandler.js';
 export type { CommentPayload, CommentEventConfig, CommentEventType, UltrafixDeps } from './webhook/commentEventHandler.js';
+export { setEpicPRUltrafixTrigger, getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings, epicPRUltrafixStillOwed, type EpicPRUltrafixRequest, type EpicPRUltrafixOutcome, type EpicPRUltrafixTrigger } from './services/epicPRUltrafix.js';
 export * from './webhook/followupAssignmentGate.js';
 export { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels } from './webhook/commentEventHelpers.js';
 export { parseSlashCommand, buildCommandMeta } from './webhook/slashCommandParser.js';
@@ -737,6 +739,7 @@ export * from './services/issueRetryRequest.js';
 export * from './services/issueRetryRun.js';
 export { LIVE_OUTPUT_MAX_BYTES, LIVE_OUTPUT_TTL_SECONDS, liveOutputKey, liveOutputMetaKey, writeLiveOutput, LiveOutputLog, type LiveOutputWriteMode } from './agents/impl/utils/liveOutputLog.js';
 export { checkNameMatches, isNonBlockingCheck } from './webhook/nonBlockingChecks.js';
+export { PROPR_REVIEW_CHECK_NAME, PROPR_REVIEW_EXTERNAL_ID_PREFIX, isProprApp, isProprReviewCheckName, isProprReviewCheckRun, isProprReviewStatusContext, rememberProprReviewApp, withoutProprReviewCheckRuns, withoutProprReviewStatuses } from './webhook/proprReviewCheck.js';
 
 export * from './services/usageTips/index.js';
 
@@ -782,6 +785,8 @@ export * from './services/taskPlanning/epicQueueHumanMerge.js';
 export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
+export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis } from './services/taskPlanning/epicMergeHandoff.js';
+export { epicPlanOnComplete, epicFinalizationResult, epicFinalizationNotification, epicFinalizationNotificationKey, recordEpicPRFinalization, type EpicPRFinalizationInput } from './services/taskPlanning/epicPRFinalization.js';
 export * from './services/reviewScoreStore.js';
 export * from './services/epicReviewContext.js';
 // The one pull request status computation, its PR body block and its sync.

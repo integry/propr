@@ -94,6 +94,33 @@ After finalization, ProPR runs the planned work in a controlled way:
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
 
+### When The Epic Completes
+
+An epic pull request is created as a draft (or ready for review on a GitHub Free private repository, where drafts are unavailable). When the last issue of the epic is done, ProPR adds the processing label to the epic pull request and then applies the plan's finalization policy, `epicOnComplete`:
+
+| Value | What happens to the epic pull request |
+| --- | --- |
+| `none` (default) | Nothing more: it stays a draft and a person finishes the epic. |
+| `review` | It is marked ready for review, so CI runs on it, and Ultrafix starts on it. When Ultrafix reaches its goal, ProPR does not merge it and notifies you that it is ready to merge. |
+| `merge` | It is marked ready for review and Ultrafix starts on it. When Ultrafix reaches its goal, ProPR merges it into its base branch once its checks pass. |
+
+Set it in Planner Studio (the **When the epic completes** option, shown in the execution options when the plan runs as an epic), with the execution settings route (`PATCH /api/planner/drafts/{id}/execution-settings`), the REST implement route, or MCP `implement_plan`. MCP `get_plan` returns it. It is stored with the plan's other execution settings and applies to the plan's epic whenever it completes. A value other than `none` is refused on a plan that does not use an epic.
+
+Marking ready happens once, inside the epic's finalization, and is safe to repeat: a pull request that is already not a draft is left alone. It uses GitHub's `markPullRequestReadyForReview` and needs no branch protection or other paid feature. If it fails, ProPR logs it, records a `finalization_failed` event (`step: mark_ready`) in the repository event journal, and still completes the rest of finalization; mark the pull request ready by hand.
+
+Once the epic pull request is ready, ProPR starts Ultrafix on it by posting the same system `/ultrafix` command an implementation pull request gets, with a line saying the plan's finalization policy triggered it. The loop uses the plan's Ultrafix goal and cycle limit when the plan sets them (even if the plan did not ask for Ultrafix on its issue pull requests), otherwise the instance defaults, and its review is the usual epic integration review. The command is posted once per plan and epic pull request: a repeated finalization, a redelivered webhook or a restart finds the earlier command by a hidden marker, and an Ultrafix loop already active on the epic pull request is left alone. If ProPR stopped after posting the command but before starting the loop, the next finalization starts the loop from that same comment instead of posting another. A paused plan (including one paused by its spend ceiling) is not finalized, so nothing starts; a plan paused while its epic is being finalized keeps the Ultrafix start owed, and it starts once the plan is resumed. That includes a pause that lands while the command is being posted: the loop is not started from it until the plan is resumed, and then it starts from that same comment. Only finalization starts the loop from this command; the command's own `issue_comment` webhook never does. If posting fails, or ProPR's comment handling refuses the posted command (for example because a follow-up ignore keyword matches its text), no loop starts: ProPR records a `finalization_failed` event with `step: start_ultrafix` and finalization still completes; start Ultrafix by hand with `/ultrafix`.
+
+When the Ultrafix loop on the epic pull request ends, ProPR finishes the epic by the same policy:
+
+| Loop end | `merge` | `review` |
+| --- | --- | --- |
+| `goal_reached` | ProPR adds the `auto-merge` label to the epic pull request and merges it through the usual auto-merge path | Nothing is merged; an Inbox notification says the epic is ready to merge |
+| `cycles_exhausted`, `findings_disputed`, `style_findings_only`, `stopped`, `failed`, `epic_incomplete` | Nothing is merged; an Inbox notification says the epic needs attention, naming the outcome and the last score | The same |
+
+The merge goes through every existing auto-merge gate: the checks on the current head must pass (a failing or pending check holds the merge until the checks pass on that head), the epic must be complete, the Ultrafix result must be a success, and the repository's auto-merge policy applies. The merge method is resolved as for any other auto-merge. Where the repository allows GitHub's auto-merge, ProPR arms it as it does for an issue pull request; otherwise (the setting is off, a GitHub Free private repository, no branch protection) ProPR merges the pull request itself. The `merged` result is recorded only once GitHub reports the epic pull request merged: while GitHub's auto-merge or ProPR's merge waits for checks, the finalization is held, and it is recorded when the pull request merges (`merged`) or is closed without merging (`needs_attention`). If the auto-merge gate refuses the merge (for example a protected path or merging turned off for the repository), nothing is merged and a "needs attention" notification names the gate's reason. If ProPR cannot add the label, nothing is merged and the notification says to add it. Adding `auto-merge` to an epic pull request by hand still works as before.
+
+Notifications are plan notifications (kind `plan`) for the plan's owner and the instance members, with a link to the pull request; a repository with notifications turned off gets none. Each loop end also records one `finalized` event for the epic queue in the repository event journal, with the result (`merged`, `ready_to_merge` or `needs_attention`), the Ultrafix outcome and the last score. A plan with policy `none` is left alone, even if someone runs Ultrafix on its epic pull request.
+
 ### Preflight Before An Unattended Run
 
 Starting a plan as an epic or with auto-merge runs it without someone watching each issue, so ProPR first runs a deterministic preflight on the selected issues (no model call). It runs for MCP `implement_plan` with `useEpic` or `autoMerge`, the REST implement route with either (set in the request or in the plan's execution settings), **Queue Remaining**, and Planner Studio's Start buttons. A single issue started by hand without either option has no preflight.

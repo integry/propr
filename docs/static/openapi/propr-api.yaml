@@ -8083,7 +8083,7 @@ paths:
     patch:
       operationId: updatePlanExecutionSettings
       summary: Update a plan's execution settings
-      description: Epic, auto-merge, Ultrafix and the plan spend ceiling (`maxPlanCostUsd`), stored in the plan's `context_config`. Once the plan's spend reaches the ceiling it pauses instead of starting its next issue; tasks already running and the review and fix cycles of open pull requests continue, so the final spend can exceed the ceiling by what in-flight work costs.
+      description: Epic, auto-merge, the epic finalization policy (`epicOnComplete`), Ultrafix and the plan spend ceiling (`maxPlanCostUsd`), stored in the plan's `context_config`. Once the plan's spend reaches the ceiling it pauses instead of starting its next issue; tasks already running and the review and fix cycles of open pull requests continue, so the final spend can exceed the ceiling by what in-flight work costs.
       tags:
         - Planner
       security:
@@ -9371,7 +9371,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -9469,7 +9469,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -13022,6 +13022,13 @@ components:
           type: boolean
         autoMerge:
           type: boolean
+        epicOnComplete:
+          type: string
+          enum:
+            - none
+            - review
+            - merge
+          description: "What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic."
         runUltrafix:
           type: boolean
         ultrafixGoal:
@@ -13041,6 +13048,7 @@ components:
         - success
         - useEpic
         - autoMerge
+        - epicOnComplete
         - runUltrafix
         - ultrafixGoal
         - ultrafixMaxCycles
@@ -14609,6 +14617,13 @@ components:
           type: boolean
         autoMerge:
           type: boolean
+        epicOnComplete:
+          description: "The plan's epic finalization policy, stored on the plan: `none` (default), `review` or `merge` (both mark the epic pull request ready for review when the epic completes). A value other than `none` without an epic is refused (400)."
+          type: string
+          enum:
+            - none
+            - review
+            - merge
         epicExecution:
           type: string
           enum:
@@ -18657,6 +18672,13 @@ components:
           type: boolean
         autoMerge:
           type: boolean
+        epicOnComplete:
+          type: string
+          enum:
+            - none
+            - review
+            - merge
+          description: "What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic."
         runUltrafix:
           type:
             - boolean

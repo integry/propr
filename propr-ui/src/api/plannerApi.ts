@@ -31,7 +31,8 @@ export type {
   DraftListItem,
   GetDraftsOptions,
   PaginatedDraftsResponse,
-  RepositoryInfo
+  RepositoryInfo,
+  EpicOnComplete
 } from './plannerTypes';
 
 import type {
@@ -53,7 +54,8 @@ import type {
   FinalizeResponse,
   GetDraftsOptions,
   PaginatedDraftsResponse,
-  RepositoryInfo
+  RepositoryInfo,
+  EpicOnComplete
 } from './plannerTypes';
 
 // Re-export from plannerDraftManagementApi for backwards compatibility
@@ -187,6 +189,7 @@ export const finalizePlan = async (draftId: string): Promise<FinalizeResponse> =
 export interface UpdateExecutionSettingsOptions {
   useEpic?: boolean;
   autoMerge?: boolean;
+  epicOnComplete?: EpicOnComplete;
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
@@ -200,6 +203,7 @@ export interface UpdateExecutionSettingsResponse {
   success: boolean;
   useEpic: boolean;
   autoMerge: boolean;
+  epicOnComplete: EpicOnComplete;
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;

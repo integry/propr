@@ -253,7 +253,16 @@ await mock.module('../packages/core/src/webhook/epicMergeProgress.js', { namedEx
     },
 } });
 
-const { handleEpicPRCreationOnMerge, retryPendingEpicMergeProgress } = await import('../packages/core/src/webhook/epicPRHandler.js');
+// A `merge` epic PR's pending auto-merge handoff is settled from the closing webhook.
+const handoffSettlements: Array<{ target: unknown; settlement: unknown; redis: unknown }> = [];
+await mock.module('../packages/core/src/services/taskPlanning/epicMergeHandoff.js', { namedExports: {
+    settleEpicMergeHandoff: async (target: unknown, settlement: unknown, options: { redis: unknown }) => {
+        handoffSettlements.push({ target, settlement, redis: options.redis });
+        return null;
+    },
+} });
+
+const { handleEpicPRCreationOnMerge, retryPendingEpicMergeProgress, settleEpicMergeHandoffOnClose } = await import('../packages/core/src/webhook/epicPRHandler.js');
 const logger = (await import('../packages/core/src/utils/logger.js')).default;
 
 beforeEach(() => {
@@ -1017,4 +1026,23 @@ test('retargeting and merging during awaited history keeps the child retry and w
     assert.equal(createdEpicPRs, 1);
     assert.equal(redis.hash.size, 0);
     assert.ok(comments.every(c => c.issue_number === 501));
+});
+
+test('a closing epic PR settles its pending auto-merge handoff with the actual result', async () => {
+    handoffSettlements.length = 0;
+    const closing = (merged: boolean, head = '100-epic-checkout-flow-abc', action = 'closed') => ({
+        action, pull_request: { number: 900, merged, head: { ref: head }, base: { ref: 'main' } },
+        repository: { full_name: 'acme/shop', default_branch: 'main' },
+    }) as unknown as PullRequestEvent;
+    const log = logger.withCorrelation('handoff');
+    await settleEpicMergeHandoffOnClose(closing(true), log);
+    await settleEpicMergeHandoffOnClose(closing(false), log);
+    assert.deepEqual(handoffSettlements, [
+        { target: { repository: 'acme/shop', prNumber: 900 }, settlement: { merged: true }, redis },
+        { target: { repository: 'acme/shop', prNumber: 900 }, settlement: { merged: false, detail: 'The epic pull request was closed without merging.' }, redis },
+    ]);
+    handoffSettlements.length = 0;
+    await settleEpicMergeHandoffOnClose(closing(true, '101-feature-branch'), log);
+    await settleEpicMergeHandoffOnClose(closing(true, '100-epic-checkout-flow-abc', 'synchronize'), log);
+    assert.deepEqual(handoffSettlements, [], 'other pull requests and actions settle nothing');
 });

@@ -45,6 +45,7 @@ describe('config route follow-up helpers', () => {
     let currentAutoResolveMergeConflicts = false;
     let currentDashboardSummaryEnabled = true;
     let currentFollowupRequiresAssignment = false;
+    let currentReviewStatusCheckEnabled: boolean | undefined;
     let currentPrReviewModel = '';
     let currentUltrafixRatingGoal = 7;
     let currentUltrafixMaxCycles = 5;
@@ -61,6 +62,7 @@ describe('config route follow-up helpers', () => {
                 let stagedAutoResolve = currentAutoResolveMergeConflicts;
                 let stagedDashboardSummary = currentDashboardSummaryEnabled;
                 let stagedFollowupRequiresAssignment = currentFollowupRequiresAssignment;
+                let stagedReviewStatus = currentReviewStatusCheckEnabled;
                 let stagedPrReviewModel = currentPrReviewModel;
                 let stagedUltrafixGoal = currentUltrafixRatingGoal;
                 let stagedUltrafixCycles = currentUltrafixMaxCycles;
@@ -78,7 +80,8 @@ describe('config route follow-up helpers', () => {
                                     else if (row.key === 'auto_followup_score_threshold') stagedAutoFollowup = value as number;
                                     else if (row.key === 'auto_resolve_merge_conflicts') stagedAutoResolve = value as boolean;
                                     else if (row.key === 'dashboard_summary_enabled') stagedDashboardSummary = value as boolean;
-                                    else if (row.key === 'followup_requires_assignment') stagedFollowupRequiresAssignment = value as boolean;
+                                                    else if (row.key === 'followup_requires_assignment') stagedFollowupRequiresAssignment = value as boolean;
+                                    else if (row.key === 'review_status_check_enabled') stagedReviewStatus = value as boolean;
                                     else if (row.key === 'pr_review_model') stagedPrReviewModel = value as string;
                                     else if (row.key === 'ultrafix_rating_goal') stagedUltrafixGoal = value as number;
                                     else if (row.key === 'ultrafix_max_cycles') stagedUltrafixCycles = value as number;
@@ -95,6 +98,7 @@ describe('config route follow-up helpers', () => {
                             currentAutoResolveMergeConflicts = stagedAutoResolve;
                             currentDashboardSummaryEnabled = stagedDashboardSummary;
                             currentFollowupRequiresAssignment = stagedFollowupRequiresAssignment;
+                            currentReviewStatusCheckEnabled = stagedReviewStatus;
                             currentPrReviewModel = stagedPrReviewModel;
                             currentUltrafixRatingGoal = stagedUltrafixGoal;
                             currentUltrafixMaxCycles = stagedUltrafixCycles;
@@ -125,6 +129,7 @@ describe('config route follow-up helpers', () => {
         currentAutoResolveMergeConflicts = false;
         currentDashboardSummaryEnabled = true;
         currentFollowupRequiresAssignment = false;
+        currentReviewStatusCheckEnabled = undefined;
         currentPrReviewModel = '';
         currentUltrafixRatingGoal = 7;
         currentUltrafixMaxCycles = 5;
@@ -172,6 +177,60 @@ describe('config route follow-up helpers', () => {
         assert.strictEqual(currentFollowupRequiresAssignment, false);
         assert.strictEqual(currentSettings.followup_requires_assignment, undefined);
         assert.strictEqual(currentSettings.keep, 'unchanged');
+    });
+
+    test('review status publication setting persists atomically and rejects non-booleans', async () => {
+        const configStore = {
+            loadSettings: async () => currentSettings,
+            handleSettingsSaveSideEffects: () => {},
+        };
+        const save = (value: unknown) => saveSettingsWithRollback({
+            settings: { review_status_check_enabled: value }, configStore,
+            database: createTestDatabase(), publishConfigUpdate: async () => {},
+        });
+        assert.strictEqual((await save(false)).status, 200);
+        assert.strictEqual(currentReviewStatusCheckEnabled, false);
+        const invalid = await save('false');
+        assert.strictEqual(invalid.status, 400);
+        assert.deepStrictEqual(invalid.body, { error: 'review_status_check_enabled must be a boolean' });
+        assert.strictEqual(currentReviewStatusCheckEnabled, false);
+        assert.strictEqual((await save(true)).status, 200);
+        assert.strictEqual(currentReviewStatusCheckEnabled, true);
+        assert.strictEqual(currentSettings.review_status_check_enabled, undefined);
+    });
+
+    test('getSettings projects review status publication as on unless turned off', async () => {
+        const project = async (stored: unknown) => {
+            const routes = createConfigRoutes({
+                redisClient: {} as never,
+                configStore: {
+                    loadSettings: async () => ({}),
+                    loadModelReasoningLevel: async () => '',
+                    loadAutoFollowupScoreThreshold: async () => 4,
+                    loadAutoResolveMergeConflicts: async () => false,
+                    getConfig: async <T,>(key: string, fallback: T) => (key === 'review_status_check_enabled' && stored !== undefined ? stored as T : fallback),
+                    loadPrReviewModel: async () => '',
+                    loadUltrafixRatingGoal: async () => 7,
+                    loadUltrafixMaxCycles: async () => 5,
+                    loadUltrafixPauseSeconds: async () => 60,
+                    loadDefaultMaxCostUsd: async () => 0,
+                    loadPlanUnattendedMaxIssues: async () => 25,
+                    loadDefaultMaxPlanCostUsd: async () => 0,
+                    loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
+                },
+            });
+            const res = {
+                body: undefined as Record<string, unknown> | undefined,
+                json(payload: Record<string, unknown>) { this.body = payload; return this; },
+                status(_code: number) { return this; },
+            };
+            await routes.getSettings({} as never, res as never);
+            return res.body?.review_status_check_enabled;
+        };
+        assert.strictEqual(await project(undefined), true);
+        assert.strictEqual(await project(false), false);
+        assert.strictEqual(await project(true), true);
+        assert.strictEqual(await project('garbage'), true);
     });
 
     test('getSettings projects follow-up requires assignment as a boolean', async () => {
@@ -1241,6 +1300,7 @@ describe('config route follow-up helpers', () => {
             usage_tips_enabled: true,
             dashboard_summary_enabled: false,
             followup_requires_assignment: false,
+            review_status_check_enabled: true,
             model_reasoning_level: '',
             pr_review_model: '',
             ultrafix_rating_goal: 8,
@@ -1343,6 +1403,7 @@ describe('config route follow-up helpers', () => {
             usage_tips_enabled: true,
             dashboard_summary_enabled: false,
             followup_requires_assignment: false,
+            review_status_check_enabled: true,
             model_reasoning_level: '',
             pr_review_model: 'review-model',
             ultrafix_rating_goal: 8,
@@ -1438,6 +1499,7 @@ describe('config route follow-up helpers', () => {
             usage_tips_enabled: true,
             dashboard_summary_enabled: true,
             followup_requires_assignment: false,
+            review_status_check_enabled: true,
             model_reasoning_level: '',
             pr_review_model: '',
             ultrafix_rating_goal: 8,
@@ -3162,6 +3224,7 @@ describe('config route follow-up helpers', () => {
                 usage_tips_enabled: true,
                 dashboard_summary_enabled: false,
                 followup_requires_assignment: false,
+                review_status_check_enabled: true,
                 model_reasoning_level: '',
                 pr_review_model: 'review-model',
                 ultrafix_rating_goal: 7,

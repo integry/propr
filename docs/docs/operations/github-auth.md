@@ -161,10 +161,18 @@ handler:
 | Issues | Write | Labeled issues, labels, comments, "blocked by" links between published plan issues |
 | Pull requests | Write | Open/update PRs and review comments |
 | Metadata | Read | Required baseline |
-| Checks | Read | Check runs, output, annotations, CI readiness |
+| Checks | Write | Check runs, output, annotations, CI readiness (read); publishing the [`ProPR review` check run](../features/review-status-check.md) (write) |
 | Commit statuses | Read | Commit status readiness |
 | Actions | Write | Opt-in CI cancellation; read-only access leaves cancellation inert |
 | Workflows | Write, optional | Allow pushes modifying `.github/workflows/*` |
+
+Apps created before ProPR published its review result request Checks **Read**
+only. They keep working: ProPR then publishes the `ProPR review` result as a
+commit status if **Commit statuses** is Read and write, and otherwise publishes
+nothing. To get the check run, set **Checks** to **Read and write** in the App's
+settings and approve the updated permissions on the installation;
+`propr check --verify` warns until then. See
+[ProPR Review Status](../features/review-status-check.md).
 
 Workflows permission is **not requested by default**. Add
 `--allow-workflow-changes` if agents should modify CI definitions. Without it,

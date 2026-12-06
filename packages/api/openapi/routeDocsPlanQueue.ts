@@ -76,7 +76,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'PATCH /api/planner/drafts/:id/execution-settings': {
     operationId: 'updatePlanExecutionSettings',
     summary: 'Update a plan\'s execution settings',
-    description: 'Epic, auto-merge, Ultrafix and the plan spend ceiling (`maxPlanCostUsd`), stored in the plan\'s `context_config`. Once the plan\'s spend reaches the ceiling it pauses instead of starting its next issue; tasks already running and the review and fix cycles of open pull requests continue, so the final spend can exceed the ceiling by what in-flight work costs.',
+    description: 'Epic, auto-merge, the epic finalization policy (`epicOnComplete`), Ultrafix and the plan spend ceiling (`maxPlanCostUsd`), stored in the plan\'s `context_config`. Once the plan\'s spend reaches the ceiling it pauses instead of starting its next issue; tasks already running and the review and fix cycles of open pull requests continue, so the final spend can exceed the ceiling by what in-flight work costs.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     requestBody: { schema: UpdateExecutionSettingsRequest },

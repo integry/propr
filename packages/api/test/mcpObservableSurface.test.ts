@@ -361,7 +361,7 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'events', 'timeout', 'domains', 'types', 'domain', 'type', 'payload',
     'pull_request', 'epic_queue', 'plan_issue',
     'opened', 'head_changed', 'review_scored', 'ultrafix_started', 'ultrafix_ended', 'auto_merge_decision',
-    'advanced', 'status_changed',
+    'advanced', 'status_changed', 'finalization_failed', 'finalized', 'ready_to_merge', 'needs_attention', 'mark_ready', 'prNumber',
     // Replacement lineage of get_task: the lineage object, causes, decision states and skip reasons.
     'lineage', 'infra_lost', 'provider_transient', 'dispatched', 'exhausted',
     'cap_reached', 'budget_exhausted', 'user_cancelled', 'issue_closed', 'watchdog_stop', 'cost_cap_stop',

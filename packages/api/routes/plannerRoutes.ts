@@ -49,6 +49,7 @@ import {
   type DraftExecutionConfig
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
+import { resolveEpicOnComplete } from '@propr/shared';
 import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight } from '@propr/core';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
@@ -89,7 +90,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   const { db } = deps;
   const repositoryScope = deps.repositoryScope ?? resolveRepositoryScope;
   const ownershipVerifier = (draftId: string, userId: string, fields?: string[]) => verifyDraftOwnership(db!, draftId, userId, fields);
-  const sendExecutionSettingsResponse = (res: Response, updatedConfig: DraftExecutionConfig): void => { res.json({ success: true, useEpic: updatedConfig.useEpic ?? false, autoMerge: updatedConfig.autoMerge ?? false, runUltrafix: updatedConfig.runUltrafix ?? false, ultrafixGoal: updatedConfig.ultrafixGoal ?? null, ultrafixMaxCycles: updatedConfig.ultrafixMaxCycles ?? null, ultrafixValidation: updatedConfig.ultrafixValidation ?? null, maxPlanCostUsd: updatedConfig.maxPlanCostUsd ?? null }); };
+  const sendExecutionSettingsResponse = (res: Response, updatedConfig: DraftExecutionConfig): void => { res.json({ success: true, useEpic: updatedConfig.useEpic ?? false, autoMerge: updatedConfig.autoMerge ?? false, epicOnComplete: resolveEpicOnComplete(updatedConfig.epicOnComplete), runUltrafix: updatedConfig.runUltrafix ?? false, ultrafixGoal: updatedConfig.ultrafixGoal ?? null, ultrafixMaxCycles: updatedConfig.ultrafixMaxCycles ?? null, ultrafixValidation: updatedConfig.ultrafixValidation ?? null, maxPlanCostUsd: updatedConfig.maxPlanCostUsd ?? null }); };
   async function listRepositories(req: Request, res: Response): Promise<void> {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }

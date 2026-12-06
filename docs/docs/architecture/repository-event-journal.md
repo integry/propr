@@ -75,6 +75,8 @@ Ultrafix loop state lives in Redis, so its events are appended right after the s
 | `advanced` | `advanceEpicQueue` | `fromIssue`, `toIssue`, `cursor` |
 | `blocked` | Every write of a new `blocked_reason`: a head that must be merged, a missing or undispatchable head, an agent-reported blocker (`markEpicQueueHeadBlocked`), and a human-merge wait (`markEpicQueueAwaitingHumanMerge`) | `headIssue`, `blockedReason` |
 | `completed` | `advanceEpicQueue` on the last head, and parallel completion | `fromIssue` (sequential), `cursor` |
+| `finalization_failed` | `finalizeCompletedEpicQueue`, when a step of the plan's `epicOnComplete` policy (marking the epic PR ready for review, or starting Ultrafix on it) fails; finalization still completes. Once per execution and step (dedupe key). | `step` (`mark_ready` or `start_ultrafix`), `prNumber`, `error` |
+| `finalized` | `finalizeEpicPullRequest` (`src/jobs/epicPrFinalization.ts`), when the Ultrafix loop on the completed epic's PR ends and the plan's `epicOnComplete` policy is `review` or `merge`. Once per loop end (dedupe key: execution, PR and the loop's work epoch). Not appended for a plan run without an epic queue. | `prNumber`, `result` (`merged`: GitHub reported the epic PR merged after it was handed to auto-merge, so a pending merge is journaled when the PR merges, from the `pull_request` webhook; `ready_to_merge`; `needs_attention`), `outcome` (the Ultrafix outcome), `score` (last score or null) |
 
 A `blocked` event is appended only when the explanation changes, so rewriting the same reason appends nothing.
 
@@ -145,7 +147,7 @@ The activity envelope (`packages/shared/src/activityEvents.ts`) has a `pull_requ
 | `pull_request`/`merged`, `closed` | `pull_request` | `completed`, `cancelled` |
 | other `pull_request` events | `pull_request` | `progressed` |
 | `epic_queue`/`started`, `blocked`, `completed` | `plan` (entity: the plan id) | `started`, `blocked`, `completed` |
-| `epic_queue`/`advanced` | `plan` (entity: the plan id) | `progressed` |
+| `epic_queue`/`advanced`, `finalization_failed`, `finalized` | `plan` (entity: the plan id) | `progressed` |
 
 ## Retention
 

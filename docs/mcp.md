@@ -470,6 +470,18 @@ labels the epic PR for completion, like a sequential epic. A parallel epic is
 rejected while a non-epic queue runs for the plan. Non-epic calls keep fan-out and
 ignore these epic execution options.
 
+`epicOnComplete` sets the plan's epic finalization policy, stored with the plan
+and returned by `get_plan`: `none` (default) leaves the completed epic's pull
+request a draft; `review` and `merge` mark it ready for review once the epic
+completes and start Ultrafix on it once, with the plan's Ultrafix goal and cycle
+limit or the instance defaults. When that loop reaches its goal, `merge` merges the
+pull request through auto-merge and `review` sends a "ready to merge" notification;
+any other loop end merges nothing and sends a "needs attention" notification. A value other than `none` without
+`useEpic: true` is refused with `INVALID_INPUT`. An epic start whose effective policy (the requested one, else the
+plan's stored one) is `review` or `merge` requires review scope, and `merge` additionally requires merge scope,
+like `runUltrafix` and `autoMerge`. See
+[When the epic completes](./docs/features/planning.md#when-the-epic-completes).
+
 `epicExecution: "graph"` schedules the selected issues by the dependencies the
 plan recorded for them (`dependsOn`, stored on each published issue). An issue
 is ready when every prerequisite is merged into the epic branch; a prerequisite
@@ -1198,7 +1210,7 @@ Both filter with `domains` (`pull_request`, `epic_queue`, `plan_issue`),
 | Domain | Types |
 | --- | --- |
 | `pull_request` | `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed` |
-| `epic_queue` | `started`, `advanced`, `blocked`, `completed` |
+| `epic_queue` | `started`, `advanced`, `blocked`, `completed`, `finalization_failed` (a finalization step, such as marking the epic pull request ready for review, failed; `payload.step`, `payload.prNumber`, `payload.error`), `finalized` (the Ultrafix loop on the completed epic's pull request ended and the plan's policy was applied; `payload.prNumber`, `payload.result`: `merged`, `ready_to_merge` or `needs_attention`, `payload.outcome`, `payload.score`) |
 | `plan_issue` | `status_changed` |
 
 Each event carries `cursor`, `domain`, `type`, `repository`, `entityId`,

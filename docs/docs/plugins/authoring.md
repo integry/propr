@@ -197,6 +197,8 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | `epic_queue.advanced` | `fromIssue: number`, `toIssue: number`, `cursor: number` |
 | `epic_queue.blocked` | `headIssue: number \| null`, `blockedReason: string` |
 | `epic_queue.completed` | `fromIssue?: number`, `cursor: number` |
+| `epic_queue.finalization_failed` | `step: string`, `prNumber: number`, `error: string \| null` |
+| `epic_queue.finalized` | `prNumber: number`, `result: string`, `outcome: string`, `score: number \| null` |
 | `plan_issue.status_changed` | `from: string \| null`, `to: string` |
 | `plan.preflight_acknowledged` | `codes: string[]`, `errorIssues: number[]`, `warningCodes: string[]`, `issueCount: number`, `acknowledgedBy: string`, `source: string` |
 | `plan.paused` | `reason: string`, `spentUsd: number`, `ceilingUsd: number`, `source: string` |

@@ -348,3 +348,24 @@ test('executeTool persists specific PR state failures and get_operation returns 
   assert.ok(rejectedFalse.result.error.details.currentState);
   assert.deepEqual(mergeTitles, ['[12 by Claude Opus 5.5] Add retries (#45)'], 'the squash commit title carries no title status slot');
 });
+
+test('ProPR\'s own review status never blocks a merge precondition', () => {
+  const failingOwn = pullRequestSnapshot(rest(), graph({
+    mergeStateStatus: 'UNSTABLE',
+    commits: rollup('FAILURE', [
+      { name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' },
+      { name: 'ProPR review', status: 'COMPLETED', conclusion: 'FAILURE' },
+    ]),
+  }));
+  assert.deepEqual(failingOwn.checks, { state: 'SUCCESS', failing: [], pending: [] });
+  assert.doesNotThrow(() => assertMergePreconditions(rest(), graph({
+    mergeStateStatus: 'UNSTABLE',
+    commits: rollup('FAILURE', [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }, { context: 'ProPR review', state: 'FAILURE' }]),
+  }), HEAD));
+  const pendingOwn = pullRequestSnapshot(rest(), graph({ commits: rollup('PENDING', [{ name: 'ProPR review', status: 'IN_PROGRESS', conclusion: null }]) }));
+  assert.equal(pendingOwn.checks.state, 'SUCCESS');
+  const realFailure = pullRequestSnapshot(rest(), graph({
+    commits: rollup('FAILURE', [{ name: 'build', status: 'COMPLETED', conclusion: 'FAILURE' }, { name: 'ProPR review', status: 'COMPLETED', conclusion: 'FAILURE' }]),
+  }));
+  assert.deepEqual(realFailure.checks, { state: 'FAILURE', failing: ['build'], pending: [] });
+});

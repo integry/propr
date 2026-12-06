@@ -96,6 +96,8 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
   followup_requires_assignment: boolean;
+  /** Publish each review result as a `ProPR review` check run or commit status (default true). */
+  review_status_check_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -294,6 +296,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
   followup_requires_assignment?: boolean;
+  review_status_check_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -435,6 +438,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
   "followup_requires_assignment",
+  "review_status_check_enabled",
   "model_reasoning_level",
   "pr_review_model",
   "pr_review_prompt",
@@ -651,6 +655,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
     case "followup_requires_assignment":
+    case "review_status_check_enabled":
     case "auto_resolve_merge_conflicts":
     case "pr_review_context_enabled": {
       const lower = value.toLowerCase();

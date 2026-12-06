@@ -8,6 +8,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   auto_resolve_merge_conflicts_max_attempts?: unknown;
   dashboard_summary_enabled?: unknown;
   followup_requires_assignment?: unknown;
+  review_status_check_enabled?: unknown;
   model_reasoning_level?: unknown;
   pr_review_model?: unknown;
   ultrafix_escalation_enabled?: unknown;
@@ -42,6 +43,7 @@ export type SettingSaveName =
   | 'auto_resolve_merge_conflicts_max_attempts'
   | 'dashboard_summary_enabled'
   | 'followup_requires_assignment'
+  | 'review_status_check_enabled'
   | 'model_reasoning_level'
   | 'pr_review_model'
   | 'ultrafix_escalation_enabled'
@@ -130,7 +132,7 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
     saves.push({ name: 'auto_followup_score_threshold' });
   }
 
-  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment'] as const) {
+  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment', 'review_status_check_enabled'] as const) {
     const value = fields[name];
     if (value === undefined) continue;
     if (typeof value !== 'boolean') return { error: `${name} must be a boolean`, saves: [], normalized };
