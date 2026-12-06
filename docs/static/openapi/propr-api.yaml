@@ -8215,7 +8215,7 @@ paths:
     post:
       operationId: implementPlanIssue
       summary: Start a plan issue
-      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue's run cap is lowered to the remaining plan budget."
+      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue's run cap is lowered to the remaining plan budget. The plan's work targets its base branch (`baseBranch` in the plan configuration, else the repository default branch); a base branch that does not exist yet is created from the head of the default branch before anything is dispatched, and one that cannot be created refuses the start (409 `PLAN_BASE_BRANCH_UNAVAILABLE`). The response names the base branch in use as `baseBranch`."
       tags:
         - Planner
       security:
@@ -8242,7 +8242,7 @@ paths:
               $ref: "#/components/schemas/ImplementPlanIssueRequest"
       responses:
         "200":
-          description: The issue was started; `preflight` is present when the start ran one.
+          description: The issue was started; `baseBranch` names the base branch in use, and `preflight` is present when the start ran one.
         "400":
           description: The body is invalid.
           content:
@@ -8252,7 +8252,7 @@ paths:
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), or by the plan or queue state (only `error`)."
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), by a plan base branch that could not be created (`PLAN_BASE_BRANCH_UNAVAILABLE` with `baseBranch`), or by the plan or queue state (only `error`)."
           content:
             application/json:
               schema:
@@ -15361,11 +15361,30 @@ components:
       required:
         - unreadCount
       additionalProperties: false
+    PlanBaseBranchRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Names the base branch, the repository and why it could not be created.
+        code:
+          type: string
+          const: PLAN_BASE_BRANCH_UNAVAILABLE
+        baseBranch:
+          type: string
+          description: The plan's base branch.
+      required:
+        - error
+        - code
+        - baseBranch
+      additionalProperties: false
+      description: A start refused because the plan's base branch does not exist and could not be created from the default branch; nothing was dispatched.
     PlanImplementRefusal:
       anyOf:
         - $ref: "#/components/schemas/PlanStartRefusal"
         - $ref: "#/components/schemas/PlanSpendCeilingRefusal"
-      description: "A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state."
+        - $ref: "#/components/schemas/PlanBaseBranchRefusal"
+      description: "A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state."
     PlanIssueSpend:
       type: object
       properties:

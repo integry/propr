@@ -111,6 +111,17 @@ After finalization, ProPR runs the planned work in a controlled way:
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
 
+### The Plan's Base Branch
+
+Each plan has a base branch: the branch its work targets. It is the branch chosen when the plan was set up (stored as `baseBranch` in the plan's configuration), or the repository default branch when the plan sets none. ProPR uses it everywhere the plan's work lands:
+
+- **Epic plans.** The epic branch is created from the base branch, and the epic pull request is opened against it, whether ProPR opens it when the plan starts or later, once the first issue merges into an epic branch that had no commits yet. Merging the epic pull request into the base branch is handled the same way as a merge into the default branch: the epic's progress comment is completed, the epic's `base-<epic branch>` label is removed, and a pending merge handoff of the `merge` finalization policy is settled.
+- **Plans without an epic.** Each issue's pull request targets the base branch. ProPR finds the plan of an issue from its repository and issue number. An issue carrying a `base-` label (an epic's child) still targets the branch that label names.
+
+Several plans can share one base branch, which then works as an **integration branch**: set the same base branch (for example `release-x`) on each plan, and their epics or pull requests all land on it, while the repository default branch is left alone until you merge the integration branch yourself. ProPR does not open a pull request from the integration branch to the default branch, and does not protect, update or delete it.
+
+When a plan starts (Planner Studio, the REST implement route or MCP `implement_plan`) and its base branch does not exist yet, ProPR creates it from the current head of the repository default branch before anything is dispatched. A second plan that starts with the same base branch reuses it. If the branch cannot be created, the start is refused with `PLAN_BASE_BRANCH_UNAVAILABLE` and nothing is dispatched. The REST implement route and `implement_plan` return the base branch in use as `baseBranch`, and MCP `get_plan` shows the plan's `baseBranch` (null when the plan uses the repository default branch). The base branch of a plan that has already started cannot be changed.
+
 ### When The Epic Completes
 
 An epic pull request is created as a draft (or ready for review on a GitHub Free private repository, where drafts are unavailable). When the last issue of the epic is done, ProPR adds the processing label to the epic pull request and then applies the plan's finalization policy, `epicOnComplete`:

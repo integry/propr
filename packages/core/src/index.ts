@@ -767,6 +767,8 @@ export * from './services/taskPlanning/planPreflight.js';
 export * from './services/taskPlanning/planPreflightLoad.js';
 export * from './services/taskPlanning/planDependencyReadback.js';
 export * from './services/taskPlanning/planSpendCeiling.js';
+export * from './services/planBaseBranch.js';
+export * from './services/planBaseBranchLookup.js';
 export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';

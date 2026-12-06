@@ -1242,8 +1242,17 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
-/** A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state. */
-export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal;
+/** A start refused because the plan's base branch does not exist and could not be created from the default branch; nothing was dispatched. */
+export interface PlanBaseBranchRefusal {
+  /** Names the base branch, the repository and why it could not be created. */
+  error: string;
+  code: "PLAN_BASE_BRANCH_UNAVAILABLE";
+  /** The plan's base branch. */
+  baseBranch: string;
+}
+
+/** A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state. */
+export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal | PlanBaseBranchRefusal;
 
 /** What one plan issue has cost so far. */
 export interface PlanIssueSpend {
