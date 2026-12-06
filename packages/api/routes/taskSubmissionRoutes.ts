@@ -10,7 +10,7 @@ import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import {
   AttachmentService, AgentRegistry, getAuthenticatedOctokit, loadMonitoredReposRaw,
-  describeAgentExecutionRuntime, effectiveAgentRuntimeName, registeredAgentRuntimes,
+  describeAgentExecutionRuntime, effectiveAgentRuntimeKind, registeredAgentRuntimes,
   loadPrimaryProcessingLabels, resolvePlanIssueDefaultSelection, resolveLlmLabel, safeAddLabel, logger,
   insertTaskSubmission, resumeTaskSubmission, completeTodosForIssue, submissionMarker, submissionAssetPath, resolveVisualPreviewUploadToken,
   type MulterFile, type SubmissionAttachment, type SubmissionPayload, type TaskSubmission,
@@ -466,7 +466,7 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
       if (isDemoMode()) { res.json({ qualified: false, revision: 0, servers: [], skills: [] }); return; }
       const config = await checkAccess(req, repository);
       const resolved = await resolveRouting({ agentAlias, model });
-      const executionRuntime = await effectiveAgentRuntimeName({ runtime: resolved.runtimeOverride });
+      const executionRuntime = await effectiveAgentRuntimeKind({ runtime: resolved.runtimeOverride });
       const descriptor = registeredAgentRuntimes().includes(executionRuntime) ? describeAgentExecutionRuntime(executionRuntime) : undefined;
       const networkMode = await previewRuntimeNetworkMode(descriptor, repository, config?.baseBranch, getOctokit);
       const preview = await new ExtensionLibraryStore(db).taskPreview({

@@ -20,7 +20,8 @@ import {
   FLY_MACHINES_AGENT_RUNTIME,
   SPRITES_AGENT_RUNTIME,
   effectiveAgentRuntimeName,
-  selectedAgentRuntimeName,
+  selectedAgentRuntimeKind,
+  agentRunnerKind,
   getIndexingQueue as loadIndexingQueue,
   loadAgents as loadAgentConfigs,
   loadSyntheticAgents as loadSyntheticAgentConfigs,
@@ -707,7 +708,7 @@ async function getAgentStatusSnapshot({
     ? await withTimeout(loadDefaultAgentRuntime(), dependencyTimeoutMs, undefined)
     : undefined;
   const runtimeFor = (config: AgentConfig): 'docker' | 'remote' | 'unresolved' => {
-    const runtime = config.runtime?.trim() ? selectedAgentRuntimeName(config) : defaultRuntime;
+    const runtime = config.runtime?.trim() ? selectedAgentRuntimeKind(config) : defaultRuntime && agentRunnerKind(defaultRuntime);
     if (runtime === undefined) return 'unresolved';
     return runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME ? 'remote' : 'docker';
   };

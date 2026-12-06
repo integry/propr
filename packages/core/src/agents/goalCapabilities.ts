@@ -323,10 +323,10 @@ export class GoalCapabilityProbe {
     async getAll(agents: Agent[], options: { force?: boolean } = {}): Promise<GoalCapability[]> {
         const { goalRuntimeRefusal } = await import('./runtime/agentExecutionCapabilities.js');
         const { effectiveAgentRuntimeName } = await import('./runtime/agentRuntimePackageProfile.js');
-        const { selectedAgentRuntimeName } = await import('./runtime/runtimeSelection.js');
+        const { selectedAgentRuntimeKind } = await import('./runtime/runtimeSelection.js');
         const environment = { PROPR_AGENT_RUNTIME: await effectiveAgentRuntimeName(null) };
         return Promise.all(agents.map(async agent => {
-            const refusal = goalRuntimeRefusal(selectedAgentRuntimeName(agent.config, environment));
+            const refusal = goalRuntimeRefusal(selectedAgentRuntimeKind(agent.config, environment));
             if (refusal) return unsupportedCapability(agent, refusal);
             const cached = this.cache.get(agent.config.id);
             if (!options.force && cached && cached.expiresAt > this.now()) return cached.capability;

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import {
-  effectiveAgentRuntimeName,
+  effectiveAgentRuntimeKind,
   redactSecrets,
   RemoteLoginCapacityError,
   FLY_MACHINES_AGENT_RUNTIME,
@@ -54,7 +54,7 @@ export function createDefaultRemoteLoginResolver(
   return {
     async resolve(agent) {
       if (dockerAvailable()) return undefined;
-      const runtime = await effectiveAgentRuntimeName(agent, environment);
+      const runtime = await effectiveAgentRuntimeKind(agent, environment);
       if (runtime === SPRITES_AGENT_RUNTIME) {
         return { runtime, start: request => (runtimes.sprites ??= new SpritesRuntime(undefined, environment)).startLogin(request) };
       }

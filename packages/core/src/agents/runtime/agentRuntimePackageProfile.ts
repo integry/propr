@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import type { AgentConfig } from '../types.js';
-import { AGENT_RUNTIME_ENV, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
+import { AGENT_RUNTIME_ENV, agentRunnerKind, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
 
 /**
  * The configured instance runtime package list, without the Docker image
@@ -99,7 +99,7 @@ export interface RemoteAgentRuntimeOptions {
     published?: PublishedAgentRuntime;
 }
 
-/** The runtimes the enabled agents (or the default, without any) select, and whether any of them is Docker-based. */
+/** The runtime kinds the enabled agents (or the default, without any) select, and whether any of them is Docker-based. */
 export interface AgentRuntimeUsage { runtimes: string[]; docker: boolean }
 
 /** The runtime one agent's runs select, with the worker's published default when this process (the API) sets none. */
@@ -108,6 +108,14 @@ export async function effectiveAgentRuntimeName(
     { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
 ): Promise<string> {
     return selectedAgentRuntimeName(config, await runtimeEnvironment(environment, published));
+}
+
+/** The runtime kind of the runner `effectiveAgentRuntimeName` selects, for callers that branch on kind. */
+export async function effectiveAgentRuntimeKind(
+    config: Pick<AgentConfig, 'runtime'> | null, environment: NodeJS.ProcessEnv = process.env,
+    options: RemoteAgentRuntimeOptions = {},
+): Promise<string> {
+    return agentRunnerKind(await effectiveAgentRuntimeName(config, environment, options));
 }
 
 /**
@@ -121,7 +129,7 @@ export async function agentRuntimeUsage(
     const agents = await agentSelections(configs);
     const effective = await runtimeEnvironment(environment, published);
     const enabled = agents.filter(config => config.enabled !== false);
-    const runtimes = [...new Set((enabled.length > 0 ? enabled : [null]).map(config => selectedAgentRuntimeName(config, effective)))].sort();
+    const runtimes = [...new Set((enabled.length > 0 ? enabled : [null]).map(config => selectedAgentRuntimeKind(config, effective)))].sort();
     return { runtimes, docker: dockerAgentRuntimeInUse(agents, effective) };
 }
 
@@ -162,9 +170,9 @@ export async function remoteAgentRuntimeConfigured(
     const remote = (name: string) => name === SPRITES_AGENT_RUNTIME || name === FLY_MACHINES_AGENT_RUNTIME;
     const agents = (await agentSelections(configs).catch(() => [])).filter(config => config.enabled !== false);
     const publishedRuntime = await published().catch(() => undefined);
-    return agents.some(config => remote(selectedAgentRuntimeName(config, environment)))
-        || remote(selectedAgentRuntimeName(null, environment))
-        || (publishedRuntime !== undefined && remote(publishedRuntime));
+    return agents.some(config => remote(selectedAgentRuntimeKind(config, environment)))
+        || remote(selectedAgentRuntimeKind(null, environment))
+        || (publishedRuntime !== undefined && remote(agentRunnerKind(publishedRuntime)));
 }
 
 /** Stable digest of a normalized package list; the empty list has its own digest. */

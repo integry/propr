@@ -7,7 +7,7 @@ import {
   getAgentRegistry,
   agentDockerImageExists,
   checkRemoteRuntimeReadiness,
-  effectiveAgentRuntimeName,
+  effectiveAgentRuntimeKind,
   enqueueAgentImagePreparation,
   loadAgents,
   resolveConfigPath,
@@ -252,7 +252,7 @@ export function createAgentRoutes() {
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
     resolveExecutionImage: resolveHealthCheckImage,
-    remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeName(config)),
+    remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeKind(config)),
     remoteCredentialProblem,
   });
 
