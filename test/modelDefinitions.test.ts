@@ -264,21 +264,17 @@ test('Gemini 3.8 Flash is one namespaced Antigravity model with 1M limits', () =
     assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, AGENT_DEFAULT_VERSIONS.antigravity);
 });
 
-test('Gemini 4 Argon is one namespaced Antigravity model with 1M limits', () => {
-    const modelId = 'antigravity-gemini-4-argon';
-    const model = MODEL_INFO_MAP[modelId];
-    assert.ok(ANTIGRAVITY_MODELS.some(candidate => candidate.id === modelId));
-    assert.ok(AGENT_DEFAULTS.antigravity.defaultModels.includes(modelId));
-    assert.strictEqual(model?.name, 'Antigravity Gemini 4 Argon');
-    assert.strictEqual(model?.shortName, 'Gemini 4 Argon');
-    assert.strictEqual(model?.githubLabel, 'llm-antigravity-argon');
-    assert.strictEqual(model?.shortAlias, 'argon');
-    assert.strictEqual(model?.openRouterId, 'google/gemini-4-argon');
-    assert.strictEqual(model?.minAgentVersion, '1.4.0');
-    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, '1.5.15');
-    assert.strictEqual(model?.contextWindow, '1M');
-    assert.strictEqual(model?.maxTokens, 1_000_000);
-    assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
+test('retired Argon is hidden from the catalog but saved routes use Hydrogen', () => {
+    const argon = 'antigravity-gemini-4-argon';
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    assert.ok(!ANTIGRAVITY_MODELS.some(candidate => candidate.id === argon));
+    assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(argon));
+    assert.strictEqual(MODEL_INFO_MAP[argon], undefined);
+    assert.strictEqual(currentAntigravityModel(argon), hydrogen);
+    assert.strictEqual(currentAntigravityModel('antigravity-pro'), hydrogen);
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES['antigravity-argon'], argon);
+    assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${argon}-high`], { model: hydrogen, effort: 'high' });
+    assert.strictEqual(getModelInfoWithAntigravityCompatibility(argon)?.id, hydrogen);
 });
 
 test('Gemini 4 Hydrogen is a new Antigravity model with 1M limits and XHigh effort', () => {
@@ -320,9 +316,10 @@ test('Antigravity compatibility routes give Gemini 4 Hydrogen and Neon, and only
     for (const model of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== hydrogen && candidate.id !== neon)) {
         assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${model.id}-xhigh`], undefined, model.id);
     }
-    // A new model: no saved selection of another model is routed to Hydrogen.
+    // Only the two retired families are routed to Hydrogen, and neither gains an XHigh alias.
     assert.ok(!Object.entries(ANTIGRAVITY_COMPATIBILITY_ROUTES).some(([id, route]) =>
-        route.model === hydrogen && !id.startsWith(`${hydrogen}-`)));
+        route.model === hydrogen && !/^(?:antigravity-gemini-4-(?:hydrogen|argon)|antigravity-gemini-3\.1-pro)(?:-|$)/.test(id)));
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES['antigravity-gemini-4-argon-xhigh'], undefined);
 });
 
 test('Gemini 4 Neon is a new Antigravity model with 1M limits and XHigh effort', () => {
@@ -433,7 +430,6 @@ test('Antigravity offers one model entry with separate supported reasoning choic
     }
     const expected = [
         ['antigravity-gemini-3.8-flash', 'flash38'],
-        ['antigravity-gemini-4-argon', 'argon'],
         ['antigravity-gemini-4-hydrogen', 'hydrogen'],
         ['antigravity-gemini-4-neon', 'neon'],
         ['antigravity-gemini-4-carbon', 'carbon'],
@@ -484,7 +480,7 @@ test('retired Gemini 3.6/3.7 Flash stay out of the catalog and route to Gemini 3
 test('documented Antigravity model labels agree with the selectable catalog', () => {
     const text = readFileSync(new URL('../docs/docs/features/agents-and-models.md', import.meta.url), 'utf8');
     const section = text.split('## Antigravity Models')[1].split('## OpenCode Models')[0];
-    const labels = [...section.matchAll(/`(llm-antigravity-[^`]+)`/g)].map(match => match[1]);
+    const labels = [...section.matchAll(/^\|[^|]+\| `(llm-antigravity-[^`]+)` \|/gm)].map(match => match[1]);
     assert.deepStrictEqual(labels, ANTIGRAVITY_MODELS.map(model => model.githubLabel));
     for (const name of ['daemon', 'worker-runtime']) {
         const examples = readFileSync(new URL(`../docs/docs/architecture/${name}.md`, import.meta.url), 'utf8');

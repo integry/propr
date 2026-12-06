@@ -1,15 +1,8 @@
-import { ANTIGRAVITY_MODELS, REASONING_LEVELS, getReasoningLevelsForAgentType, getAntigravityCompatibilityRoute, type ModelReasoningLevel } from '@propr/shared';
+import { ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, REASONING_LEVELS, getReasoningLevelsForAgentType, getAntigravityCompatibilityRoute, type ModelReasoningLevel } from '@propr/shared';
 
 // Retired identities stay recognizable in reports after their saved selections
 // route to a served model; only ANTIGRAVITY_MODELS are ever launched.
-const ANTIGRAVITY_RUNTIME_MODELS = [
-    ...ANTIGRAVITY_MODELS,
-    ...['3.6', '3.7'].map(version => ({
-        id: `antigravity-gemini-${version}-flash`,
-        shortName: `Gemini ${version} Flash`,
-        shortAlias: `flash${version.replace('.', '')}`,
-    })),
-];
+const ANTIGRAVITY_RUNTIME_MODELS = [...ANTIGRAVITY_MODELS, ...ANTIGRAVITY_RETAINED_MODELS];
 
 export const ANTIGRAVITY_MODEL_LABELS: Record<string, string> = Object.fromEntries(
     ANTIGRAVITY_RUNTIME_MODELS.map(model => [model.id, model.shortName])

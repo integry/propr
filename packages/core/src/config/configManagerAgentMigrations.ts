@@ -167,6 +167,10 @@ function migrateAntigravityModels(agent: AgentConfig): boolean {
     for (const oldModel of ordered) {
         const route = getAntigravityCompatibilityRoute(oldModel);
         if (!route) continue;
+        if (route.model !== oldModel) {
+            logger.info({ agentAlias: agent.alias, requestedModel: oldModel, effectiveModel: route.model },
+                'Migrated saved Antigravity model selection');
+        }
         const effort = agent.modelReasoningLevels?.[oldModel] ?? route.effort;
         if (effort) {
             agent.modelReasoningLevels ??= {};

@@ -153,7 +153,7 @@ test('Antigravity execution lets agy read the prompt from non-TTY stdin', () => 
         assert.ok(!args.includes('--yolo'));
         assert.ok(!args.includes('--skip-trust'));
         assert.ok(args.includes('--model'));
-        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-argon-medium');
+        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
     });
 });
 
@@ -585,7 +585,7 @@ test('Antigravity agent rejects and persists a reported model that differs from 
     });
 
     assert.equal(result.success, false);
-    assert.equal(result.error, 'Antigravity reported model "antigravity-gemini-3.8-flash" but "antigravity-gemini-4-argon" was requested');
+    assert.equal(result.error, 'Antigravity reported model "antigravity-gemini-3.8-flash" but "antigravity-gemini-4-hydrogen" was requested');
     assert.equal(result.modelUsed, 'antigravity-gemini-3.8-flash');
     assert.equal(persistedModel, 'antigravity-gemini-3.8-flash');
 });
@@ -994,10 +994,10 @@ test('Antigravity compatibility aliases, review values and custom labels retain 
     t.mock.method(registry, 'getAgentByAlias', alias => alias === config.alias ? { config } as Agent : undefined);
     for (const [label, id, cli] of [
         ['antigravity-flash38-high', 'antigravity-gemini-3.8-flash-high', 'gemini-3.8-flash-high'],
-        // CLI 1.4.0 retired Gemini 3.1 Pro; saved Pro routes keep their effort on Argon.
-        ['antigravity-pro-high', 'antigravity-gemini-3.1-pro-high', 'gemini-4-argon-high'],
-        ['antigravity-pro-low', 'antigravity-gemini-3.1-pro-low', 'gemini-4-argon-low'],
-        ['antigravity-argon-high', 'antigravity-gemini-4-argon-high', 'gemini-4-argon-high'],
+        // Legacy Pro and Argon routes keep their effort on Hydrogen.
+        ['antigravity-pro-high', 'antigravity-gemini-3.1-pro-high', 'gemini-4-hydrogen-high'],
+        ['antigravity-pro-low', 'antigravity-gemini-3.1-pro-low', 'gemini-4-hydrogen-low'],
+        ['antigravity-argon-high', 'antigravity-gemini-4-argon-high', 'gemini-4-hydrogen-high'],
         ['antigravity-hydrogen-low', 'antigravity-gemini-4-hydrogen-low', 'gemini-4-hydrogen-low'],
         ['antigravity-hydrogen-xhigh', 'antigravity-gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-xhigh'],
         ['antigravity-neon-high', 'antigravity-gemini-4-neon-high', 'gemini-4-neon-high'],
@@ -1022,19 +1022,22 @@ test('Antigravity compatibility aliases, review values and custom labels retain 
     }
 });
 
-test('retired Gemini 3.1 Pro label and saved ID run on Gemini 4 Argon', async t => {
+test('retired Gemini 3.1 Pro and Argon labels run on Gemini 4 Hydrogen', async t => {
     const config = createAntigravityConfig({ alias: 'my-agy', supportedModels: ANTIGRAVITY_MODELS.map(m => m.id) });
     const registry = AgentRegistry.getInstance();
     t.mock.method(registry, 'ensureInitialized', async () => undefined);
     t.mock.method(registry, 'getAllAgents', () => [{ config } as Agent]);
     t.mock.method(registry, 'getAgentByAlias', alias => alias === config.alias ? { config } as Agent : undefined);
-    const argon = 'antigravity-gemini-4-argon';
-    assert.equal(resolveModelAlias('antigravity-pro'), argon);
-    assert.deepEqual(await resolveLlmLabel('antigravity-pro'), { agentAlias: config.alias, model: argon });
-    assert.deepEqual(await resolveLlmLabel('my-agy-pro'), { agentAlias: config.alias, model: argon });
-    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro'), 'gemini-4-argon-medium');
-    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro', 'high'), 'gemini-4-argon-high');
-    assert.equal(getModelShortName('antigravity-gemini-3.1-pro'), 'Gemini 4 Argon');
+    const pro = 'antigravity-gemini-3.1-pro';
+    assert.equal(resolveModelAlias('antigravity-pro'), pro);
+    assert.deepEqual(await resolveLlmLabel('antigravity-pro'), { agentAlias: config.alias, model: pro });
+    assert.deepEqual(await resolveLlmLabel('my-agy-pro'), { agentAlias: config.alias, model: pro });
+    const argon = await resolveLlmLabel('antigravity-argon');
+    assert.equal(argon.agentAlias, config.alias);
+    assert.equal(toAntigravityCliModelId(argon.model), 'gemini-4-hydrogen-medium');
+    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro'), 'gemini-4-hydrogen-medium');
+    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro', 'high'), 'gemini-4-hydrogen-high');
+    assert.equal(getModelShortName('antigravity-gemini-3.1-pro'), 'Gemini 4 Hydrogen');
     assert.equal(getModelHardLimit('antigravity-gemini-3.1-pro'), 980000);
 });
 
