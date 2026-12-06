@@ -40,6 +40,17 @@ test('dashboard_summary_enabled accepts booleans only', async () => {
   assert.throws(() => parseSettingValue('dashboard_summary_enabled', 'yes'), /true.*false/);
 });
 
+test('pr_review_repository_access accepts off, partial and always only', async () => {
+  const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
+  assert.ok(VALID_SETTING_KEYS.includes('pr_review_repository_access'));
+  assert.equal(parseSettingValue('pr_review_repository_access', 'off'), 'off');
+  assert.equal(parseSettingValue('pr_review_repository_access', 'Partial'), 'partial');
+  assert.equal(parseSettingValue('pr_review_repository_access', ' always '), 'always');
+  for (const value of ['', 'on', 'true', 'sometimes']) {
+    assert.throws(() => parseSettingValue('pr_review_repository_access', value), /pr_review_repository_access: must be one of off, partial, always/);
+  }
+});
+
 test('followup_requires_assignment accepts booleans only', async () => {
   const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
   assert.ok(VALID_SETTING_KEYS.includes('followup_requires_assignment'));

@@ -1,7 +1,7 @@
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseUsageTipsSettings } from '@propr/shared';
 import { AgentConfig, SummarizationSettings } from '../../api/proprApi';
 import { Settings } from './types';
-import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeReviewContextBudgetPercent } from '@propr/shared';
+import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
 
 /** Mirror DEFAULT_PLAN_UNATTENDED_MAX_ISSUES and MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
 export const DEFAULT_PLAN_UNATTENDED_MAX_ISSUES = 25;
@@ -36,6 +36,7 @@ interface SettingsApiData {
   pr_review_context_model?: string;
   pr_review_max_context_tokens?: number;
   pr_review_context_budget_percent?: number;
+  pr_review_repository_access?: string;
   ultrafix_escalation_enabled?: boolean;
   ultrafix_escalation_models?: string[];
   ultrafix_escalation_patience?: number;
@@ -154,6 +155,8 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
     // Older servers omit the percentage; missing means automatic (100%).
     pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
+    // Older servers omit it; missing means off.
+    pr_review_repository_access: normalizeReviewRepositoryAccess(settingsData.pr_review_repository_access),
     ultrafix_escalation_enabled: settingsData.ultrafix_escalation_enabled ?? false,
     ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
     ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,

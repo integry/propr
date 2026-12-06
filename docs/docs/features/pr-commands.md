@@ -154,6 +154,24 @@ A review whose diff is incomplete is marked partial (`partial="true"`), and the 
 
 The same setting is available as `propr setting update pr_review_context_budget_percent 60` and through the MCP `update_execution_settings` tool.
 
+### Reviewer Repository Access
+
+By default a review is a single prompt: the reviewer gets the supplied diff and context and no repository, which is fast, cheap and records exactly what the reviewer saw. **Settings → AI models & reasoning → Reviewer repository access** (`pr_review_repository_access`) can give the reviewer a read-only checkout of the pull request head instead:
+
+| Value | Behaviour |
+|---|---|
+| `off` (default) | One prompt, no repository. Prompts and agent invocation are unchanged. |
+| `partial` | A read-only checkout only when the review would otherwise be partial, that is when at least one changed file was omitted from this reviewer's supplied diff (by its context budget, the diff size guard, or a missing GitHub patch). Reviews of complete diffs run as with `off`. |
+| `always` | A read-only checkout for every review. |
+
+With access, the reviewer runs in a worktree at the reviewed head commit under the same restrictions as the context scout: the checkout is mounted read-only and only the runtime's repository file read, glob and text search tools are available; there is no shell, no network, no write access and no credentials. The prompt states that the full repository is available, that files omitted from the supplied diff can be read from disk, and that nothing may be modified; `executed:` provenance is allowed only for read-only inspections the reviewer actually ran. The worktree is removed after the review, including when the review fails or times out (when the context scout already prepared a checkout of the same head in the job, the reviewer reads that one, and the job removes it as before).
+
+- **Partial status is unchanged.** A review with files omitted from the supplied diff is still marked partial (`partial="true"`), because ProPR cannot know which omitted files the reviewer read. The Review Details footer adds a **Repository access** line saying the reviewer had a read-only checkout.
+- **Fallback.** A reviewer whose runtime cannot run with a read-only workspace, or whose checkout cannot be prepared, reviews from the supplied diff as with `off`, and the footer says repository access was not available for that reviewer.
+- **Cost.** Reviews with access take longer and cost more: the reviewer makes tool calls, and each one adds input tokens. Pull request code is untrusted input; the checkout never grants more than the scout's sandbox.
+
+The same setting is available as `propr setting update pr_review_repository_access partial` and through the MCP `update_execution_settings` tool.
+
 ### Review Output Format
 
 Every `/review` comment follows a fixed structure:

@@ -35,6 +35,21 @@ describe('buildReviewComment', () => {
     const copyAssignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
     const copyResult = { response: copyReview, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
 
+    test('states repository access in the footer and keeps a review with omitted files partial', () => {
+        const omitted = { omittedDiffFiles: ['src/big.ts'], budgetOmittedFiles: ['src/big.ts'] };
+        const granted = buildReviewComment(copyAssignment, copyResult, undefined, { ...omitted, repositoryAccess: { status: 'granted' } });
+        assert.match(granted, /\* \*\*Repository access:\*\* Read-only checkout of the reviewed head; the reviewer could read files omitted from the supplied diff\n/);
+        assert.match(granted, /\* \*\*Review scope:\*\* Partial — /);
+        assert.match(granted, /<!-- propr:ai-review model="claude-sonnet" partial="true"/);
+
+        const unavailable = buildReviewComment(copyAssignment, copyResult, undefined, {
+            repositoryAccess: { status: 'unavailable', reason: 'this reviewer cannot run with a read-only workspace' },
+        });
+        assert.match(unavailable, /\* \*\*Repository access:\*\* Not available for this reviewer \(this reviewer cannot run with a read-only workspace\); reviewed from the supplied diff only\n/);
+
+        assert.ok(!buildReviewComment(copyAssignment, copyResult).includes('Repository access'), 'no line when access was not requested');
+    });
+
     test('appends exactly the rendered IDs between the tip and attribution, without changing parsing', () => {
         const options = { firstFindingNumber: 9, firstSuggestionNumber: 4 };
         const formatted = buildReviewComment(copyAssignment, copyResult, undefined, options);

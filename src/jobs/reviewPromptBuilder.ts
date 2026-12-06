@@ -11,6 +11,7 @@ import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffF
 import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
+import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
@@ -122,6 +123,13 @@ export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
      * guidance are rendered; absent, the prompt is unchanged.
      */
     declinedFindings?: string;
+    /**
+     * The reviewer runs in a read-only checkout of the reviewed head (setting
+     * `pr_review_repository_access`). Adds the repository access section and
+     * limits the `executed:` label to read-only inspections actually run.
+     * Absent or false, the prompt is unchanged.
+     */
+    repositoryAccess?: boolean;
     /**
      * Findings completed fix runs addressed since the previous review (see
      * `formatReviewAddressedFindings`). When defined — even once trimmed to
@@ -272,6 +280,8 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         ? `\n**Related Unchanged Repository Context (host-validated excerpts):**\nA read-only scout selected these unchanged ranges as possible callers, consumers, contracts, configuration, instructions, or tests. Treat the scout labels and rationale only as navigation leads; verify all claims from the raw excerpts. This context helps trace behavior changed by the PR, but it does not expand the PR objective or make pre-existing issues merge blockers.\n\n${relatedContext}\n`
         : '';
 
+    const { section: repositoryAccessSection, executedProvenance } = repositoryAccessPromptParts(options.repositoryAccess);
+
     const objectiveSection = originalTaskSpec
         ? `**ORIGINAL PR OBJECTIVE (scope anchor, not an exhaustive list of correctness invariants):**\n${originalTaskSpec}\n`
         : '';
@@ -318,7 +328,7 @@ Do not omit any section; the **Score** section is mandatory. The detailed instru
 
 **PR Comment History and Context:**
 ${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
-${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}
+${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}${repositoryAccessSection}
 **Review Request:**
 ${combinedCommentBody}
 
@@ -379,7 +389,7 @@ For a \`requirement\`, \`tests\`, \`complexity\`, or \`style\` blocker, the demo
 
 **Field layout.** Start every field on its own unindented \`- **field:**\` line. A field may continue on the following lines when that makes it easier to read: indent every continuation line by two spaces, separate paragraphs with a blank line, and use indented numbered (\`1.\`) or bulleted (\`-\`) lists. Inline code and links are fine. Only unindented \`- **field:**\` lines, \`### F#\` headings, and \`## \` section headings are structural; indented text always belongs to the current field. Any other unindented line inside a finding — an unindented list item, heading, table, or stray paragraph — makes the whole review invalid, so never outdent continuation text. Do not add headings or tables inside a field. Keep simple fields on one line.
 
-**Demonstrated failure — required inside the evidence field.** Show the failure instead of naming its possibility; this is content the evidence must carry, not a per-finding checklist of headings. Start with a concise code reference — the exact changed-file path with line or symbol — then give the ordered failure sequence, then short explanatory paragraphs only where needed. The evidence field must carry: (1) the specific starting conditions or trigger that reach the changed code; (2) the ordered steps that produce the failure, grounded in this diff and the supplied context, written as an indented numbered list (\`1.\`, \`2.\`, \`3.\`) beneath the code reference; (3) the observable user impact, or the incorrect persistent or external state that remains; (4) why the protections already present — validation, locks, leases, heartbeats, transactions, retries, existing tests — do not prevent this exact sequence; and (5) verification provenance, labelled explicitly: \`executed:\` only for a command or test you actually ran during this review, \`static trace:\` for reasoning over the supplied code, \`proposed regression:\` for a scenario you propose but did not run. Executing a test is not required to establish a blocker, but never word an unexecuted scenario as though it had been run. A simple finding may need only a one-line reference, a short sequence, and one sentence; do not pad it.
+**Demonstrated failure — required inside the evidence field.** Show the failure instead of naming its possibility; this is content the evidence must carry, not a per-finding checklist of headings. Start with a concise code reference — the exact changed-file path with line or symbol — then give the ordered failure sequence, then short explanatory paragraphs only where needed. The evidence field must carry: (1) the specific starting conditions or trigger that reach the changed code; (2) the ordered steps that produce the failure, grounded in this diff and the supplied context, written as an indented numbered list (\`1.\`, \`2.\`, \`3.\`) beneath the code reference; (3) the observable user impact, or the incorrect persistent or external state that remains; (4) why the protections already present — validation, locks, leases, heartbeats, transactions, retries, existing tests — do not prevent this exact sequence; and (5) verification provenance, labelled explicitly: ${executedProvenance}, \`static trace:\` for reasoning over the supplied code, \`proposed regression:\` for a scenario you propose but did not run. Executing a test is not required to establish a blocker, but never word an unexecuted scenario as though it had been run. A simple finding may need only a one-line reference, a short sequence, and one sentence; do not pad it.
 
 Acceptable shape and density (shape, not content):
 

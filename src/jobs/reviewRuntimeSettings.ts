@@ -1,5 +1,8 @@
 import { loadSettings } from '@propr/core';
-import { DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, normalizeLegacyReviewMaxContextTokens, normalizeReviewContextBudgetPercent } from '@propr/shared';
+import {
+    DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, normalizeLegacyReviewMaxContextTokens,
+    normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess, type ReviewRepositoryAccessMode,
+} from '@propr/shared';
 import type { Logger } from 'pino';
 
 export interface ReviewRuntimeSettings {
@@ -11,6 +14,8 @@ export interface ReviewRuntimeSettings {
     configuredReviewMaxContextTokens: number;
     /** Percentage of each reviewer's safe input capacity; missing/legacy 0 = 100. */
     reviewContextBudgetPercent: number;
+    /** Whether reviewers get a read-only checkout of the reviewed head; missing = `off`. */
+    reviewRepositoryAccess: ReviewRepositoryAccessMode;
 }
 
 export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promise<ReviewRuntimeSettings> {
@@ -22,6 +27,7 @@ export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promi
         fastAnalysisModel: fastAnalysisModelDefault,
         configuredReviewMaxContextTokens: 0,
         reviewContextBudgetPercent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
+        reviewRepositoryAccess: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     };
     try {
         const configured = await loadSettings() as Record<string, unknown>;
@@ -34,6 +40,7 @@ export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promi
                 : fastAnalysisModelDefault,
             configuredReviewMaxContextTokens: normalizeLegacyReviewMaxContextTokens(configured.pr_review_max_context_tokens),
             reviewContextBudgetPercent: normalizeReviewContextBudgetPercent(configured.pr_review_context_budget_percent),
+            reviewRepositoryAccess: normalizeReviewRepositoryAccess(configured.pr_review_repository_access),
         };
     } catch (error) {
         correlatedLogger.warn({ error: (error as Error).message }, 'Failed to load review settings, using defaults');

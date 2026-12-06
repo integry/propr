@@ -432,6 +432,14 @@ export interface Agent {
     readonly goalCapable: boolean;
 
     /**
+     * Whether analyze() runs inside `readOnlyWorkspacePath` with only the
+     * runtime-enforced repository file read, glob and text search tools when
+     * `allowReadOnlyCommands` is set. Agents without it ignore the workspace,
+     * so callers must not tell the model a repository is available.
+     */
+    readonly readOnlyRepositoryInspection?: boolean;
+
+    /**
      * Executes a complex task modifying files in the worktree.
      * Typically runs inside a Docker container.
      */
@@ -507,3 +515,4 @@ export const CONTAINER_CONFIG_PATHS: Record<AgentType, string> = {
     vibe: '/home/node/.vibe',
     pi: '/home/node/.pi/agent'
 };
+

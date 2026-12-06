@@ -53,6 +53,8 @@ function buildFailedExecutionResult(error: Error & { stderr?: string }, executio
 export class OpenCodeAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = false;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly timeoutMs: number;
 
     constructor(config: AgentConfig) {
