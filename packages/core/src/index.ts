@@ -868,3 +868,5 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+
+export { readIssueUpdates, orderIssueUpdates, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';

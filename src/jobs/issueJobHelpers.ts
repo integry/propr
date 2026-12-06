@@ -80,6 +80,7 @@ interface CreatePROptions {
     review?: ReviewConfig;
     /** The issue body; its acceptance criteria become the digest checklist. */
     issueBody?: string | null;
+    issueUpdateCount?: number;
 }
 
 export function buildIssueReference(
@@ -232,6 +233,11 @@ function pullRequestLabelsFor(issueRef: Pick<IssueJobData, 'agentAlias' | 'model
     return modelLabel ? [prLabel, modelLabel] : [prLabel];
 }
 
+function withIssueUpdateSummary(body: string, count = 0): string {
+    if (count <= 0) return body;
+    return `${body}\n\n## Issue updates\n\nApplied ${count} maintainer update${count === 1 ? '' : 's'} received after this task was queued.`;
+}
+
 export async function createPullRequest(
     octokit: Octokit,
     issueRef: IssueJobData,
@@ -257,7 +263,7 @@ export async function createPullRequest(
         }, {})
         : '';
     const statusBlock = await initialPullRequestStatusBlock(`${issueRef.repoOwner}/${issueRef.repoName}`);
-    const { title: prTitle, body: basePrBody } = await describePullRequest({
+    const { title: prTitle, body: renderedBody } = await describePullRequest({
         pieces: buildIssuePullRequestBodyPieces({ issueRef, worktreeInfo, commitResult, claudeResult, completion }),
         defaultTitle: '[' + issueRef.number + ' by ' + modelShortName + '] ' + issueTitle,
         values: buildPrTemplateValues({
@@ -274,6 +280,7 @@ export async function createPullRequest(
         onError: message => recordPullRequestTemplateError({ stateManager: options.stateManager, taskId: options.taskId, message, correlatedLogger }),
         context: { jobId, issueNumber: issueRef.number },
     });
+    const basePrBody = withIssueUpdateSummary(renderedBody, options.issueUpdateCount);
     const prBody = withPullRequestStatusBlock(appendVisualPreviewSection(basePrBody, visualPreviewSection), statusBlock);
     const createdTitle = await initialPullRequestTitle(`${issueRef.repoOwner}/${issueRef.repoName}`, prTitle);
 

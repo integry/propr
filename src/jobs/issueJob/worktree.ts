@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -11,6 +11,48 @@ import { executeAgentAndRecordMetrics } from './agent.js';
 import { performPostProcessing } from '../issueJobPostProcessing.js';
 import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
+import { redisClient } from './config.js';
+import { runIssueUpdateTurns } from './lateUpdates.js';
+
+type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
+type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
+
+/** Prompt with the body observed at trigger time; later edits arrive only through authorized intake. */
+function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBody: IssueRef['issueBodySnapshot']): CurrentIssueData {
+  if (!authorizedBody || authorizedBody.body === currentIssueData.data.body) return currentIssueData;
+  return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
+}
+
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string> },
+  correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
+  const { pr, branch, since, applied } = opened;
+  if (!pr) {
+    // No PR was opened, so nothing is owed. A failed release is harmless: the
+    // sweep finds no PR on the branch and drops the drain when it lapses.
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch).catch((error: Error) =>
+      correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
+    return;
+  }
+  let unhandled: Awaited<ReturnType<typeof drainIssueUpdatesToPullRequest>>;
+  try {
+    // The drain was retained for this branch before the PR was opened and is
+    // released only once every pending update is owed a redirection, so a
+    // failure here is retried by the redirect sweep rather than abandoning the updates.
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied });
+  } catch (error) {
+    correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
+    return;
+  }
+  // Each redirection is already retained; a failed one stays owed to the
+  // redirect sweep, and does not stop the rest of this drain.
+  for (const update of unhandled) {
+    try {
+      await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
+    } catch (error) {
+      correlatedLogger.warn({ error: (error as Error).message, issueUpdateId: update.id }, 'Could not redirect an issue update to the opened pull request; retrying later');
+    }
+  }
+}
 
 export async function executeWorktreeOperations(params: ExecuteWorktreeParams): Promise<ExecuteWorktreeResult> {
   const { job, context, octokit, currentIssueData, repoValidation, githubToken, repoUrl, localRepoPath } = params;
@@ -51,10 +93,37 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   }
   await job.updateProgress(80);
 
-  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
+  // Use the original dispatch boundary on deferred or rate-limited retries.
+  // New comments are delivered only through the authorized intake path.
+  const since = Math.floor((issueRef.issueUpdatesSince ?? job.timestamp) / 1000) * 1000;
+  const issueComments = (await fetchIssueComments(octokit, issueRef, correlatedLogger)).filter(comment =>
+    comment.id === issueRef.retryCommentId || !comment.created_at || Date.parse(comment.created_at) < since);
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const claudeResult = await executeAgentAndRecordMetrics({ octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings }, context);
+  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: authorizedPromptIssue(currentIssueData, issueRef.issueBodySnapshot), issueComments, visualPreviewSettings };
+  const terminalStates: string[] = [TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED];
+  const activeState = async () => {
+    const state = await stateManager.getTaskState(taskId);
+    return state && !terminalStates.includes(state.state) ? state : null;
+  };
+  const { result: claudeResult, applied } = await runIssueUpdateTurns({
+    authorizedBody: execution.currentIssueData.data.body,
+    read: () => readIssueUpdates(redisClient, issueRef, since),
+    canContinue: async () => Boolean(await activeState()),
+    execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueUpdatePrompt }, context),
+    record: async (updates, outcome, continuation) => {
+      const state = await activeState();
+      if (!state) return;
+      await stateManager.updateTaskStateIfCurrent(taskId, state, state.state, {
+        reason: {
+          applied: 'Issue updated while running: applied',
+          agent_failed: 'Issue updated while running: not applied (agent did not complete)',
+          no_boundary: 'Issue updated while running: not applied (execution ended before another safe boundary)',
+        }[outcome],
+        historyMetadata: { issueUpdateIds: updates.map(update => update.id), phase: continuation ? 'continuation' : 'initial_prompt' },
+      });
+    },
+  });
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -63,10 +132,16 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     throw new Error('Execution aborted by user request');
   }
 
+  // Retain the final drain before a PR can be opened, so updates arriving after
+  // the last checkpoint stay owed to that PR even if recording the drain later
+  // fails. If this cannot be retained, no PR is opened that could lose them.
+  const drain = { branch: worktreeInfo.branchName, since, applied };
+  await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
+  await routeRemainingIssueUpdates(issueRef, { ...drain, pr: postProcessingResult?.pr?.number }, correlatedLogger);
 
   // Update file changes after post-processing to capture final state
   try {

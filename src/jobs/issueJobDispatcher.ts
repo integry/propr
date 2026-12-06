@@ -15,6 +15,7 @@ import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/sha
 
 interface CurrentIssueData {
     data: {
+        body?: string | null;
         labels: Array<{ name: string }>;
     };
 }
@@ -448,6 +449,11 @@ async function handleDispatchFailure(
     throw error;
 }
 
+/** Children keep the trigger-time body and update boundary across dispatch retries. */
+function issueUpdateFields(issueRef: IssueJobData, timestamp: number, issue: CurrentIssueData): Pick<IssueJobData, 'issueUpdatesSince' | 'issueBodySnapshot'> {
+    return { issueUpdatesSince: issueRef.issueUpdatesSince ?? timestamp, issueBodySnapshot: issueRef.issueBodySnapshot ?? { body: issue.data.body ?? null } };
+}
+
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
     const { id: jobId, name: jobName, data: issueRef } = job;
     const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
@@ -477,20 +483,13 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
         const issueClient = octokit;
         currentIssueData = await deps.withRetry(
-            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-                owner: issueRef.repoOwner,
-                repo: issueRef.repoName,
-                issue_number: issueRef.number,
-            }),
+            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number }),
             { ...deps.retryConfigs.githubApi, correlationId },
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
         repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
-        if (!repoValidation.isValid) {
-            const errorMessage = repoValidation.error || 'Repository validation failed';
-            throw new Error(errorMessage);
-        }
+        if (!repoValidation.isValid) throw new Error(repoValidation.error || 'Repository validation failed');
 
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
             { currentIssueData, repoValidation, issueNumber: issueRef.number }, deps, correlatedLogger,
@@ -513,6 +512,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
                     dispatchId: jobId ?? correlationId,
+                    ...issueUpdateFields(issueRef, job.timestamp, currentIssueData),
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

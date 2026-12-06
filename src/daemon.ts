@@ -55,6 +55,7 @@ import { scheduleAgentRunSweeps } from './agentRunScheduler.js';
 import { scheduleUltrafixResumeSweep } from './daemon/ultrafixResumeSweep.js';
 import { scheduleEpicMergeProgressRetrySweep } from './daemon/epicMergeProgressRetrySweep.js';
 import { scheduleNoChangeCompletionRecoverySweep } from './daemon/noChangeCompletionRecoverySweep.js';
+import { scheduleIssueUpdateRedirectSweep } from './daemon/issueUpdateRedirectSweep.js';
 import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoMergeSweep.js';
 import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
 import { createDaemonWorkProducers } from './daemon/workProducers.js';
@@ -236,9 +237,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     producers.add('Ultrafix resume sweep', () => scheduleUltrafixResumeSweep(redisClient, { canResume: canAdmitWork }));
     producers.add('epic merge progress retry sweep', () => scheduleEpicMergeProgressRetrySweep());
     producers.add('no-change completion recovery sweep', () => scheduleNoChangeCompletionRecoverySweep(redisClient));
-    producers.add('auto-merge sweep', () => scheduleAutoMergeSweep(undefined, async () => {
-        if (await canAdmitWork()) await sweepAutoMergeCandidates();
-    }));
+    producers.add('issue update redirect sweep', () => scheduleIssueUpdateRedirectSweep(redisClient));
+    producers.add('auto-merge sweep', () => scheduleAutoMergeSweep(undefined, async () => { if (await canAdmitWork()) await sweepAutoMergeCandidates(); }));
 
     const repos = getRepos();
     await reconcileTaskIntentsSafely(redisClient, repos, Boolean(await readAgentIntakeBlocker(redisClient)));

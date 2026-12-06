@@ -1,6 +1,7 @@
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
+import { processIssueUpdate } from './issueUpdates.js';
 import { resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
@@ -45,6 +46,8 @@ export interface DetectedIssue {
     labels: string[];
     createdAt: string;
     updatedAt: string;
+    /** Body snapshot as observed with the trigger; later changes enter through authorized intake. */
+    issueBodySnapshot?: { body: string | null };
     // GitHub login of the actor that triggered processing. For webhooks: the
     // sender (label applier). For polling with a whitelist: the label applier
     // resolved from the issue timeline. For polling without a whitelist: the
@@ -148,6 +151,7 @@ async function handleIssuesEvent(
             labels,
             createdAt: payload.issue.created_at,
             updatedAt: payload.issue.updated_at,
+            issueBodySnapshot: { body: payload.issue.body ?? null },
             // Fail closed: use only the webhook sender (the label applier).
             // Do NOT fall back to the issue author — see readTriggerApplicationEvidence
             // doc comment in triggerApplicationEvidence.ts for the threat model.
@@ -161,6 +165,10 @@ async function handleIssuesEvent(
         return normalizeDisposition(await processDetectedIssue(issue, correlationId));
     }
 
+    if (payload.action === 'edited') {
+        const update = await processIssueUpdate(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
+        if (update) return update;
+    }
     return { status: 'ignored', reason: 'unsupported_issue_action' };
 }
 
@@ -191,20 +199,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
         async () => {
             try {
                 const octokit = await getAuthenticatedOctokit();
-                const response = await withRetry(
-                    () => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-                        owner,
-                        repo,
-                        issue_number: prNumber,
-                    }),
-                    retryConfigs.githubApi,
-                    'verify_ultrafix_label_removal',
-                );
+                const response = await withRetry(() => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: prNumber }),
+                    retryConfigs.githubApi, 'verify_ultrafix_label_removal');
                 const labels = response.data.labels as Array<string | { name?: string }>;
-                const labelPresent = labels.some(label =>
-                    (typeof label === 'string' ? label : label.name) === 'ultrafix',
-                );
-                return labelPresent;
+                return labels.some(label => (typeof label === 'string' ? label : label.name) === 'ultrafix');
             } catch (error) {
                 verificationError = error;
                 throw error;
@@ -214,15 +212,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
     );
     if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
     if (result === 'label_present') {
-        log.info(
-            { owner, repo, prNumber },
-            'Ignoring stale Ultrafix label-removal event after label was re-added',
-        );
+        log.info({ owner, repo, prNumber }, 'Ignoring stale Ultrafix label-removal event after label was re-added');
     } else if (result === 'unverified') {
-        log.warn(
-            { owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
-            'Failed to verify current Ultrafix label state; preserving loop state',
-        );
+        log.warn({ owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
+            'Failed to verify current Ultrafix label state; preserving loop state');
         throw verificationError ?? new Error('Failed to verify current Ultrafix label state');
     }
     return result === 'cleared';
@@ -254,10 +247,13 @@ async function handlePullRequestComment(
 async function handleIssueComment(payload: IssueCommentEvent, correlationId: string, blocker?: AgentIntakeBlocker): Promise<DeliveryDisposition> {
     if ('pull_request' in payload.issue && payload.issue.pull_request) return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
     if (blocker || payload.action !== 'created') return { status: 'ignored', reason: 'not_pull_request_comment' };
+    const redis = webhookRedisClient ?? getUltrafixStateRedis();
 
     // Load the plugin command dependencies only for new comments on issues.
     const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
-    return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
+    const command = await processIssueCommentCommand(payload, correlationId, { redis });
+    if (command.status !== 'ignored' || command.reason !== 'not_pull_request_comment') return command;
+    return await processIssueUpdate(payload, correlationId, { redis }) ?? command;
 }
 
 /**
