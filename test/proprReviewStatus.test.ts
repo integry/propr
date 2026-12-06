@@ -40,13 +40,17 @@ interface Call { route: string; params: Record<string, unknown> }
 
 interface Run { id: number; head_sha: string; name: string; external_id: string; status: string; conclusion?: string }
 
+interface CommitStatus { sha: string; context: string; state: string; description: string; target_url?: string }
+
 /**
  * GitHub stub that keeps the check runs it is given, like GitHub does: POST
  * creates a run with a new id, PATCH updates one, and the commit listing
  * returns them. Each route answers with the given HTTP status (201 succeeds).
- * Pass `runs` to share state between stubs (separate processes).
+ * Commit statuses are kept too, and the combined status lists the newest per
+ * context. Pass `runs` / `commitStatuses` to share state between stubs
+ * (separate processes, or a permission change between publications).
  */
-function github(statuses: { checkRun?: number; status?: number } = {}, runs: Run[] = []) {
+function github(statuses: { checkRun?: number; status?: number } = {}, runs: Run[] = [], commitStatuses: CommitStatus[] = []) {
     const calls: Call[] = [];
     const respond = (status: number | undefined) => {
         if (!status || status < 300) return;
@@ -55,6 +59,7 @@ function github(statuses: { checkRun?: number; status?: number } = {}, runs: Run
     return {
         calls,
         runs,
+        commitStatuses,
         request: async (route: string, params: Record<string, unknown> = {}) => {
             calls.push({ route, params });
             if (route.includes('/check-runs')) {
@@ -73,7 +78,17 @@ function github(statuses: { checkRun?: number; status?: number } = {}, runs: Run
                 runs.push(run);
                 return { data: { ...run, app: { id: 99 } } };
             }
-            if (route.includes('/statuses/')) { respond(statuses.status); return { data: {} }; }
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/status') {
+                const latest = new Map<string, CommitStatus>();
+                for (const status of commitStatuses.filter(entry => entry.sha === params.ref)) latest.set(status.context, status);
+                return { data: { statuses: [...latest.values()] } };
+            }
+            if (route.includes('/statuses/')) {
+                respond(statuses.status);
+                commitStatuses.push({ sha: String(params.sha), context: String(params.context), state: String(params.state),
+                    description: String(params.description), ...(params.target_url ? { target_url: String(params.target_url) } : {}) });
+                return { data: {} };
+            }
             throw new Error(`unexpected ${route}`);
         },
     };
@@ -154,6 +169,40 @@ describe('publication', () => {
         assert.equal(await publishReviewStatus({ ...publication, state: 'in_progress' }, { github: gh, isEnabled: on }), 'commit_status');
         assert.equal(gh.calls[2].route, 'POST /repos/{owner}/{repo}/statuses/{sha}');
         assert.equal(gh.calls[2].params.state, 'pending');
+    });
+
+    test('a check run published after an earlier fallback updates the earlier commit status to the same result', async () => {
+        const runs: Run[] = [];
+        const commitStatuses: CommitStatus[] = [];
+        // Checks write is missing: the failing review is published as a commit status.
+        assert.equal(await publishReviewStatus(publication, { github: github({ checkRun: 403 }, runs, commitStatuses), isEnabled: on }), 'commit_status');
+        assert.deepEqual(commitStatuses.map(status => status.state), ['failure']);
+        // Checks write is granted and the refusal memory has expired (or another process): a passing re-review.
+        resetReviewStatusMemoryForTesting();
+        const later = github({}, runs, commitStatuses);
+        const passing = { ...publication, state: 'success' as const, title: 'Score 8/10 reached the goal of 7' };
+        assert.equal(await publishReviewStatus(passing, { github: later, isEnabled: on }), 'check_run');
+        assert.deepEqual(runs.map(run => [run.status, run.conclusion]), [['completed', 'success']]);
+        assert.deepEqual(commitStatuses.map(status => status.state), ['failure', 'success'], 'the obsolete failure is superseded');
+        assert.equal(commitStatuses[1].description, 'Score 8/10 reached the goal of 7');
+        // Once they agree, another identical publication writes no further status.
+        await publishReviewStatus(passing, { github: later, isEnabled: on });
+        assert.equal(commitStatuses.length, 2);
+    });
+
+    test('a check run without an earlier commit status creates none', async () => {
+        const gh = github();
+        assert.equal(await publishReviewStatus(publication, { github: gh, isEnabled: on }), 'check_run');
+        assert.deepEqual(gh.commitStatuses, []);
+    });
+
+    test('a refused commit status update still counts the check run as published', async () => {
+        const runs: Run[] = [];
+        const commitStatuses: CommitStatus[] = [{ sha: SHA, context: 'ProPR review', state: 'failure', description: 'old' }];
+        const gh = github({ status: 403 }, runs, commitStatuses);
+        assert.equal(await publishReviewStatus({ ...publication, state: 'success' }, { github: gh, isEnabled: on, logger }), 'check_run');
+        assert.deepEqual(runs.map(run => run.conclusion), ['success']);
+        assert.equal(logs.filter(log => log.level === 'warn').length, 1);
     });
 
     test('when both are refused nothing is published, it is logged once per repository, and nothing throws', async () => {
@@ -286,6 +335,22 @@ describe('reviews and Ultrafix loops', () => {
         assert.deepEqual(runs.map(run => [run.head_sha, run.status, run.conclusion]), [[SHA, 'completed', 'failure'], [NEXT, 'in_progress', undefined]]);
         await publishUltrafixLoopEndStatus({ owner: 'acme', repo: 'widgets', pullRequestNumber: 7, goalReached: true, redis: store as never }, { github: github({}, runs), isEnabled: on });
         assert.deepEqual(runs.map(run => [run.head_sha, run.status, run.conclusion]), [[SHA, 'completed', 'failure'], [NEXT, 'completed', 'success']]);
+    });
+
+    test('a loop that started on commit statuses and ends through a check run leaves no pending status behind', async () => {
+        const runs: Run[] = [];
+        const commitStatuses: CommitStatus[] = [];
+        const store = redis();
+        await publishReviewOutcomeStatus({
+            owner: 'acme', repo: 'widgets', pullRequestNumber: 7, results: [result(9)],
+            context: { ...context, ultrafix: { ultrafixGoal: 8, ultrafixCycle: 1 } }, redis: store as never,
+        }, { github: github({ checkRun: 403 }, runs, commitStatuses), isEnabled: on });
+        assert.deepEqual(commitStatuses.map(status => status.state), ['pending']);
+        resetReviewStatusMemoryForTesting();
+        assert.equal(await publishUltrafixLoopEndStatus({ owner: 'acme', repo: 'widgets', pullRequestNumber: 7, goalReached: true, redis: store as never },
+            { github: github({}, runs, commitStatuses), isEnabled: on }), 'check_run');
+        assert.deepEqual(runs.map(run => [run.status, run.conclusion]), [['completed', 'success']]);
+        assert.deepEqual(commitStatuses.map(status => status.state), ['pending', 'success']);
     });
 
     test('a later review of the same commit updates the open run rather than adding one', async () => {

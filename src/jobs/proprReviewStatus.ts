@@ -13,6 +13,10 @@
  *   (`pending` as a commit status); the final verdict is kept and published
  *   when the loop ends by updating that same check run, found by its stored
  *   id or by its `external_id`, so no ProPR run is left in progress.
+ * - A `ProPR review` commit status already on the commit (published while the
+ *   installation lacked Checks write access) is updated to the same result
+ *   whenever a check run is published, so no earlier verdict stays active
+ *   under the shared name.
  * - The status belongs to the reviewed commit: a new commit has none until it
  *   is reviewed.
  *
@@ -220,6 +224,37 @@ async function createCommitStatus(github: ReviewStatusGitHub, publication: Revie
 
 type PublishLog = ReviewStatusDeps['logger'];
 
+/**
+ * After a check run is published, bring any `ProPR review` commit status on
+ * the same commit up to date. A commit status is left there when the
+ * installation once lacked Checks write access (the fallback) and later gained
+ * it: without this, the commit would keep that earlier failing or pending
+ * status next to the current check run, and branch protection requiring the
+ * shared name could still read the obsolete result. Only an existing ProPR
+ * status is touched; none is created. Best effort: a failure is logged and the
+ * check run publication still counts.
+ */
+async function reconcileCommitStatus(
+    github: ReviewStatusGitHub, publication: ReviewStatusPublication, context: { repository: string; log: PublishLog },
+): Promise<void> {
+    const { owner, repo, headSha, state, title, detailsUrl } = publication;
+    try {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}/status', { owner, repo, ref: headSha, per_page: 100 });
+        const statuses = (data as { statuses?: Array<{ context?: unknown; state?: unknown; description?: unknown; target_url?: unknown }> } | null)?.statuses ?? [];
+        const existing = statuses.find(status => status.context === PROPR_REVIEW_CHECK_NAME);
+        if (!existing) return;
+        const current = existing.state === (state === 'in_progress' ? 'pending' : state)
+            && existing.description === truncate(title, STATUS_DESCRIPTION_LIMIT)
+            && (existing.target_url ?? undefined) === detailsUrl;
+        if (current) return;
+        await createCommitStatus(github, publication);
+        context.log?.debug?.({ repository: context.repository, headSha, state }, 'Updated the earlier ProPR review commit status to match the check run');
+    } catch (error) {
+        context.log?.warn?.({ repository: context.repository, headSha, status: httpStatus(error), error: (error as Error).message },
+            'Could not update the earlier ProPR review commit status; it may show an outdated result next to the check run');
+    }
+}
+
 /** Try a check run unless the repository refused one recently; null when refused. */
 async function tryCheckRun(
     github: ReviewStatusGitHub, publication: ReviewStatusPublication, context: { repository: string; now: number; log: PublishLog },
@@ -281,7 +316,10 @@ export async function publishReviewStatusWithId(
         const github = deps.github ?? await (await core()).getAuthenticatedOctokit() as ReviewStatusGitHub;
         const now = (deps.now ?? Date.now)();
         const checkRun = await tryCheckRun(github, publication, { repository, now, log });
-        if (checkRun) return { outcome: 'check_run', ...checkRun };
+        if (checkRun) {
+            await reconcileCommitStatus(github, publication, { repository, log });
+            return { outcome: 'check_run', ...checkRun };
+        }
         return { outcome: await tryCommitStatus(github, publication, { repository, log }) };
     } catch (error) {
         log?.warn?.({ repository, headSha: publication.headSha, error: (error as Error).message }, 'Failed to publish the ProPR review status');

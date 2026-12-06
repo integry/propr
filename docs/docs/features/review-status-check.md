@@ -33,7 +33,7 @@ ProPR authenticates as its GitHub App installation and publishes:
 2. otherwise a **commit status** with the same name, when the App has **Commit statuses: Read and write**;
 3. otherwise nothing. ProPR logs this once per repository and carries on; a review never fails because the status could not be published.
 
-New Apps created with `propr github-app create` request **Checks: Read and write**. For an existing App, open the App's settings on GitHub → **Permissions & events → Repository permissions**, set **Checks** to **Read and write**, save, and approve the updated permissions on the installation. `propr check --verify` warns while Checks write access is missing. See [GitHub App authentication](../operations/github-auth.md#permissions-and-events).
+New Apps created with `propr github-app create` request **Checks: Read and write**. For an existing App, open the App's settings on GitHub → **Permissions & events → Repository permissions**, set **Checks** to **Read and write**, save, and approve the updated permissions on the installation. `propr check --verify` warns while Checks write access is missing. A commit that already has a `ProPR review` commit status from before the change keeps it, but ProPR updates it to the same result each time it publishes a check run there, so an earlier failing or pending status does not linger. See [GitHub App authentication](../operations/github-auth.md#permissions-and-events).
 
 ## Turning it off
 
