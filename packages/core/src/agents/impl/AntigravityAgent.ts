@@ -81,11 +81,10 @@ export class AntigravityAgent implements Agent {
     readonly goalCapable = true;
     /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
     readonly readOnlyRepositoryInspection = true;
-    private readonly timeoutMs: number;
+    private readonly timeoutMs = parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
 
     constructor(config: AgentConfig) {
         this.config = config;
-        this.timeoutMs = parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
     }
 
     private getHostConfigPath(): string {
