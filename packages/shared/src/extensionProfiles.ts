@@ -2,7 +2,13 @@ import { z } from 'zod';
 
 export const EXTENSION_PROFILE_VERSION = 1 as const;
 /** Per-run limits: what one launch may carry, whatever the library holds. */
-export const EXTENSION_LIMITS = { servers: 8, tools: 64, bundles: 8, files: 256, bytes: 4 * 1024 * 1024, archiveBytes: 5 * 1024 * 1024, responseBytes: 1024 * 1024, calls: 256, egressBytes: 16 * 1024 * 1024, timeoutMs: 10_000 } as const;
+/**
+ * `tools` bounds a server's allow-list. `upstreamTools` bounds the catalog an
+ * upstream `tools/list` may return before the gateway filters it to that
+ * allow-list: hosted servers publish more tools than any one allow-list names
+ * (Notion's documented catalog has 70). Response bytes stay capped separately.
+ */
+export const EXTENSION_LIMITS = { servers: 8, tools: 64, upstreamTools: 256, bundles: 8, files: 256, bytes: 4 * 1024 * 1024, archiveBytes: 5 * 1024 * 1024, responseBytes: 1024 * 1024, calls: 256, egressBytes: 16 * 1024 * 1024, timeoutMs: 10_000 } as const;
 export const extensionServerNameSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,47}$/).refine(v => v !== 'propr', 'Reserved server name');
 export const extensionRepositorySchema = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
 export const extensionAgentAliasSchema = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
@@ -37,9 +43,26 @@ export interface ExtensionCatalogEntry {
   transport?: 'stdio' | 'https';
   secrets: { count: number; configured: boolean };
 }
+/** Strict Git branch name validator for opt-in branch-tracked GitHub skills (no refs/ prefix, traversal, whitespace, or control chars). */
+export function isValidGitBranchName(branch: string): boolean {
+  if (typeof branch !== 'string' || !branch.length || branch.length > 256) return false;
+  if (branch.startsWith('refs/') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.')) return false;
+  // Git applies these rules to every slash-separated ref component, not just the whole name.
+  if (branch.split('/').some(component => component.startsWith('.') || component.endsWith('.lock'))) return false;
+  if (branch.includes('..') || branch.includes('//') || branch.includes('@{')) return false;
+  return Array.from(branch).every(ch => {
+    const code = ch.charCodeAt(0);
+    return code > 32 && code !== 127 && !'~^:?*[\\'.includes(ch);
+  });
+}
+
 export interface ExtensionSkillBundle {
   id: string; instanceId: string; digest: string; name: string; files: number; bytes: number;
-  source: { kind: 'archive'; filename: string } | { kind: 'github'; repository: string; commit: string; directory: string };
+  source:
+    | { kind: 'archive'; filename: string }
+    | { kind: 'github'; repository: string; commit: string; directory: string; trackingBranch?: string }
+    /** A skill folder shipped inside an official plugin, at that plugin version. */
+    | { kind: 'plugin'; plugin: string; version: string; path: string };
   requirements: string[]; createdAt: number; auditActor: string;
 }
 /**

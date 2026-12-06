@@ -7,11 +7,16 @@
  */
 
 import type { Redis } from 'ioredis';
+import type { RetainedEpicReview } from './ultrafixReviewScope.js';
 import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { UltrafixEscalationState } from './ultrafixEscalationPolicy.js';
 import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
 import { hasOnlyStyleFindings, type ReviewFindingCategory } from './reviewFindingCategory.js';
 import { saveUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
+import {
+    disputedFindingsReason, ensureLifecycleEntry, linkReraisedFindings, settleSelectedFindings,
+    type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding, type UltrafixReviewFinding,
+} from './ultrafixFindingDisputes.js';
 import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
@@ -23,22 +28,10 @@ export {
     isUltrafixAutomaticWorkCurrent, saveUltrafixStateIfCurrent,
 } from './ultrafixAutomaticWorkEpoch.js';
 export {
-    claimDeferredContinuation,
-    claimDeferredContinuationIfUnchanged,
-    clearDeferredContinuation,
-    commitStartedLoopState,
-    clearRearmRetryIfClaimHeld,
-    getUltrafixRearmRetryKey,
-    listDeferredContinuationKeys,
-    listRearmRetryKeys,
-    loadDeferredContinuation,
-    loadDeferredContinuationSnapshot,
-    loadRearmRetry,
-    loadRearmRetryRaw,
-    parseDeferredKey,
-    parseRearmRetryKey,
-    saveDeferredContinuation,
-    saveRearmRetryUnlessClaimTaken,
+    claimDeferredContinuation, claimDeferredContinuationIfUnchanged, clearDeferredContinuation, commitStartedLoopState,
+    clearRearmRetryIfClaimHeld, getUltrafixRearmRetryKey, listDeferredContinuationKeys, listRearmRetryKeys,
+    loadDeferredContinuation, loadDeferredContinuationSnapshot, loadRearmRetry, loadRearmRetryRaw,
+    parseDeferredKey, parseRearmRetryKey, saveDeferredContinuation, saveRearmRetryUnlessClaimTaken,
 } from './ultrafixDeferredContinuationStore.js';
 export type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixRearmRetry } from './ultrafixDeferredContinuationStore.js';
 export {
@@ -104,6 +97,14 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields {
     originalScope?: string;
     /** Whether originalScope has been captured, including when it was empty. */
     originalScopeCaptured?: boolean;
+    /** Whether originalScope is a resolved epic plan objective rather than the PR body or linked-issue fallback. */
+    originalScopeIsEpic?: boolean;
+    /** The plan and progress section last resolved with the epic originalScope, reused when a later cycle cannot resolve the plan. */
+    originalScopeEpicPlan?: string;
+    /** Epic review scope, partial line and progress read with originalScopeEpicPlan, reused with it. */
+    originalScopeEpicReview?: RetainedEpicReview;
+    /** The unresolved findings from issue reviews last resolved with the epic plan, reused with it. */
+    originalScopeEpicCarriedFindings?: string;
     /** Per-review actionable finding lifecycle, keyed by comment ID and F# ID. */
     findingLifecycle?: Record<string, UltrafixFindingLifecycle>;
     escalation?: UltrafixEscalationState;
@@ -119,9 +120,16 @@ export interface UltrafixFindingLifecycle {
     id: string;
     sourceCommentId: number;
     title: string;
-    status: 'open' | 'selected' | 'addressed' | 'resolved';
+    /** `declined`: the fix cycle declined it; it stays declined unless a review raises it again. */
+    status: 'open' | 'selected' | 'addressed' | 'declined' | 'resolved';
     firstSeenCycle: number;
     lastSeenCycle: number;
+    /** The implementer's decline, when the status is `declined`. */
+    decline?: { reason: string; explanation: string };
+    /** Key of the declined finding this record raises again (its chain root); absent on ordinary records. */
+    reraisesKey?: string;
+    /** On a record raising a decline again: which raise-again it is (1, 2…). On a chain root: raises so far. */
+    reraiseCount?: number;
 }
 
 export interface NextActionDecision {
@@ -131,6 +139,8 @@ export interface NextActionDecision {
     reason: string;
     /** The loop stops because every remaining blocker is stylistic. */
     styleFindingsOnly?: boolean;
+    /** The loop stops because these findings were raised a third time after a decline. */
+    disputedFindings?: UltrafixDisputedFinding[];
 }
 
 /** Stop reason of a loop whose review left only `style` blockers. */
@@ -141,6 +151,8 @@ export interface ReviewDecisionInput {
     isPartial?: boolean;
     /** Categories of the review's remaining blockers, one entry per blocker. */
     findingCategories?: readonly ReviewFindingCategory[];
+    /** The review's findings raised a third time after a decline (see ultrafixFindingDisputes.ts). */
+    disputedFindings?: readonly UltrafixDisputedFinding[];
 }
 
 export interface StartLoopOptions {
@@ -248,6 +260,21 @@ export function hasReviewReachedGoal(
     return !isPartial && reviewStatus === 'valid_clean' && currentScore !== null && currentScore >= goal;
 }
 
+/** A review with blockers that still ends the loop: disputed findings, or only stylistic ones. */
+function reviewFindingsStop({ findingCategories = [], disputedFindings = [] }: ReviewDecisionInput): NextActionDecision | null {
+    // A finding declined, raised again, not resolved and raised a third time
+    // would only cycle: implementer and reviewer disagree, a person decides.
+    if (disputedFindings.length > 0) {
+        return { action: null, reason: disputedFindingsReason(disputedFindings), disputedFindings: [...disputedFindings] };
+    }
+    // Stylistic blockers alone never owe another fix: the review counts as
+    // clean for continuation, while score and goal rules stay unchanged.
+    if (hasOnlyStyleFindings(findingCategories.map(category => ({ category })))) {
+        return { action: null, reason: ULTRAFIX_STYLE_FINDINGS_ONLY_REASON, styleFindingsOnly: true };
+    }
+    return null;
+}
+
 /**
  * Determine whether the loop should continue and what action to take next.
  */
@@ -258,7 +285,8 @@ export function determineNextAction(
     review: boolean | ReviewDecisionInput = false,
 ): NextActionDecision {
     const { reviewCount, fixCount } = getActionCounts(state);
-    const { isPartial = false, findingCategories = [] } = typeof review === 'boolean' ? { isPartial: review } : review;
+    const reviewInput: ReviewDecisionInput = typeof review === 'boolean' ? { isPartial: review } : review;
+    const { isPartial = false } = reviewInput;
 
     if (!state.active) {
         return { action: null, reason: 'Loop is inactive' };
@@ -297,11 +325,8 @@ export function determineNextAction(
             }
             return { action: 'review', reason: 'Review output is invalid, retrying review' };
         }
-        // Stylistic blockers alone never owe another fix: the review counts as
-        // clean for continuation, while score and goal rules stay unchanged.
-        if (hasOnlyStyleFindings(findingCategories.map(category => ({ category })))) {
-            return { action: null, reason: ULTRAFIX_STYLE_FINDINGS_ONLY_REASON, styleFindingsOnly: true };
-        }
+        const findingsStop = reviewFindingsStop(reviewInput);
+        if (findingsStop) return findingsStop;
         if (fixCount >= state.maxCycles) {
             return { action: null, reason: `Max cycles reached: ${fixCount} ${fixCount === 1 ? 'fix step has' : 'fix steps have'} completed (limit ${state.maxCycles})` };
         }
@@ -335,7 +360,7 @@ export async function clearState(redis: Redis, owner: string, repo: string, pr: 
     await redis.del(key);
 }
 
-async function loadOwnedState(
+export async function loadOwnedState(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
     workEpoch?: number,
@@ -348,7 +373,7 @@ async function loadOwnedState(
     return state;
 }
 
-async function saveOwnedState(redis: Redis, state: UltrafixLoopState, workEpoch?: number): Promise<boolean> {
+export async function saveOwnedState(redis: Redis, state: UltrafixLoopState, workEpoch?: number): Promise<boolean> {
     if (workEpoch === undefined) {
         await saveState(redis, state);
         return true;
@@ -387,7 +412,12 @@ export async function startLoop(redis: Redis, options: StartLoopOptions, hasPend
 /**
  * Record that an action was completed and advance the cycle count if appropriate.
  */
-export async function recordAction(redis: Redis, params: { owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number }): Promise<UltrafixLoopState | null> {
+// `declinedFindings`: findings the completed fix declined; recorded as `declined`, not `addressed`.
+// `unresolvedFindings`: findings whose decline was refused; they stay `open`, not `addressed`.
+export async function recordAction(redis: Redis, params: {
+    owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number;
+    declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[];
+}): Promise<UltrafixLoopState | null> {
     const { owner, repo, pr, action, workEpoch } = params;
     const state = await loadOwnedState(redis, { owner, repo, pr }, workEpoch);
     if (!state) return null;
@@ -400,16 +430,15 @@ export async function recordAction(redis: Redis, params: { owner: string; repo: 
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
 
-    if (action === 'fix' && state.findingLifecycle) {
-        for (const finding of Object.values(state.findingLifecycle)) {
-            if (finding.status === 'selected') finding.status = 'addressed';
-        }
-    }
+    if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings, params.unresolvedFindings);
 
     return await saveOwnedState(redis, state, workEpoch) ? state : null;
 }
 
-/** Capture the original objective once; later cycles always receive this value. */
+/**
+ * Capture the original objective once; later cycles always receive this value. A review whose
+ * scope may be an epic plan uses retainOriginalReviewScope (ultrafixReviewScope.ts) instead.
+ */
 export async function retainOriginalScope(
     redis: Redis,
     params: { owner: string; repo: string; pr: number; scope: string; workEpoch?: number },
@@ -432,7 +461,7 @@ export async function recordReviewFindings(
         owner: string;
         repo: string;
         pr: number;
-        findings: Array<{ id: string; sourceCommentId: number; title: string }>;
+        findings: UltrafixReviewFinding[];
         workEpoch?: number;
         score?: number | null; // kept as the loop's last review score
     },
@@ -445,19 +474,12 @@ export async function recordReviewFindings(
         if (finding.status === 'addressed') finding.status = 'resolved';
     }
     for (const finding of params.findings) {
-        const key = `${finding.sourceCommentId}:${finding.id.toUpperCase()}`;
-        lifecycle[key] = lifecycle[key] ?? {
-            id: finding.id.toUpperCase(),
-            sourceCommentId: finding.sourceCommentId,
-            title: finding.title,
-            status: 'open',
-            firstSeenCycle: state.cycleCount,
-            lastSeenCycle: state.cycleCount,
-        };
+        const key = ensureLifecycleEntry(lifecycle, finding, state.cycleCount);
         lifecycle[key].title = finding.title;
         lifecycle[key].status = 'open';
         lifecycle[key].lastSeenCycle = state.cycleCount;
     }
+    linkReraisedFindings(lifecycle, params.findings, state.cycleCount);
     state.findingLifecycle = lifecycle;
     return await saveOwnedState(redis, state, params.workEpoch) ? state : null;
 }
@@ -471,15 +493,7 @@ export async function markFindingsSelected(
     if (!state) return null;
     const lifecycle = state.findingLifecycle ?? {};
     for (const selected of params.findings) {
-        const key = `${selected.sourceCommentId}:${selected.id.toUpperCase()}`;
-        lifecycle[key] = lifecycle[key] ?? {
-            id: selected.id.toUpperCase(),
-            sourceCommentId: selected.sourceCommentId,
-            title: selected.title,
-            status: 'open',
-            firstSeenCycle: state.cycleCount,
-            lastSeenCycle: state.cycleCount,
-        };
+        const key = ensureLifecycleEntry(lifecycle, selected, state.cycleCount);
         lifecycle[key].status = 'selected';
         lifecycle[key].lastSeenCycle = state.cycleCount;
     }

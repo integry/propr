@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import knex from 'knex';
 import { evalUltrafixScript } from './fixtures/ultrafixRedisDouble.js';
 import { startLoop, completeLoop, stopLoop } from '../src/jobs/ultrafixOrchestrationService.js';
-import { setUltrafixJournalWriter, ultrafixOutcomeFromCompletion } from '../src/jobs/ultrafixJournal.js';
+import { setUltrafixJournalWriter, ULTRAFIX_EPIC_INCOMPLETE_REASON, ultrafixOutcomeFromCompletion } from '../src/jobs/ultrafixJournal.js';
+import { disputedFindingsReason } from '../src/jobs/ultrafixFindingDisputes.js';
 import { up as createJournal } from '../packages/core/src/db/migrations/20261112160000_create_repository_events.js';
 import { appendRepositoryEvent, listRepositoryEvents } from '../packages/core/src/services/repositoryEventJournal.js';
 
@@ -94,4 +95,13 @@ describe('ultrafix journal events', () => {
             await broken.destroy();
         }
     });
+});
+
+test('a run ended by a partial epic review that met the goal is coded epic_incomplete, never goal_reached', () => {
+    assert.equal(ultrafixOutcomeFromCompletion('failed', `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: 3 of 5 plan issues merged (score 9/10 reaches goal 8/10)`), 'epic_incomplete');
+    assert.equal(ultrafixOutcomeFromCompletion('succeeded', 'score 9/10 reaches goal 8/10'), 'goal_reached');
+});
+
+test('a run stopped on a finding raised a third time after a decline is coded findings_disputed', () => {
+    assert.equal(ultrafixOutcomeFromCompletion('failed', disputedFindingsReason([{ id: 'F2', declinedId: 'F3', title: 't', reviewerPosition: 'p' }])), 'findings_disputed');
 });

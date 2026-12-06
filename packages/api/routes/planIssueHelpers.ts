@@ -20,7 +20,8 @@ import {
   type IssueDispatchResult,
   generateCorrelationId,
   withRetry,
-  retryConfigs
+  retryConfigs,
+  parseContextConfigRecord
 } from '@propr/core';
 import { agentSupportsSavedModel, currentAntigravityModel, currentOpenCodeModel, retiredOpenCodeModelLabel } from '@propr/shared';
 
@@ -300,7 +301,8 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
   };
 }
 
-export async function handleEpicPRCreation(params: EpicPRParams): Promise<string> {
+/** Creates (or finds) the epic PR; its number is null while the epic branch has no commits yet. */
+export async function handleEpicPRCreation(params: EpicPRParams): Promise<{ labelName: string; prNumber: number | null }> {
   const { owner, repo, planName, issueNumber, baseBranch, issueCount, correlationId, labelLogger } = params;
 
   labelLogger.info({ owner, repo, planName, issueNumber, baseBranch }, 'Creating Epic PR for implementation');
@@ -330,7 +332,7 @@ export async function handleEpicPRCreation(params: EpicPRParams): Promise<string
   );
 
   labelLogger.info({ epicLabelName: epicResult.labelName, prNumber: epicResult.prNumber }, 'Epic PR created successfully');
-  return epicResult.labelName!;
+  return { labelName: epicResult.labelName!, prNumber: epicResult.prNumber ?? null };
 }
 
 export interface GetOrCreateEpicLabelParams {
@@ -378,7 +380,7 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   const configuredBaseBranch = typeof contextConfig?.baseBranch === 'string' && contextConfig.baseBranch
     ? contextConfig.baseBranch
     : undefined;
-  const epicLabelName = await handleEpicPRCreation({
+  const { labelName: epicLabelName, prNumber: epicPrNumber } = await handleEpicPRCreation({
     owner,
     repo,
     planName,
@@ -392,13 +394,20 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   // Store the epic label in context_config for reuse
   if (epicLabelName && db) {
     try {
-      const updatedConfig = { ...contextConfig, epicLabel: epicLabelName };
-      await db('task_drafts')
-        .where({ draft_id: draftId })
-        .update({
-          context_config: JSON.stringify(updatedConfig),
-          updated_at: db.fn.now()
-        });
+      // Merged into the stored configuration, not the caller's earlier snapshot: settings saved since
+      // (such as a plan spend ceiling a start just stored) must survive. The epic PR number lets the
+      // plan spend attribute work on the epic PR without a GitHub call.
+      await db.transaction(async trx => {
+        const stored = await trx('task_drafts').where({ draft_id: draftId }).forUpdate().first('context_config');
+        if (!stored) return;
+        const updatedConfig = { ...parseContextConfigRecord(stored.context_config), epicLabel: epicLabelName, ...(epicPrNumber ? { epicPrNumber } : {}) };
+        await trx('task_drafts')
+          .where({ draft_id: draftId })
+          .update({
+            context_config: JSON.stringify(updatedConfig),
+            updated_at: trx.fn.now()
+          });
+      });
       labelLogger.info({ draftId, epicLabel: epicLabelName }, 'Stored epic label in draft context_config');
     } catch (err) {
       labelLogger.warn({ error: (err as Error).message }, 'Failed to store epic label in context_config');

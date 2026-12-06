@@ -102,6 +102,24 @@ revision. Enabling or disabling an item carries the sealed credentials into the 
 revision unchanged, without decrypting them. Removing or renaming an item that an automation adds explicitly is
 refused with a message naming those automations; remove it from them first.
 
+### Managed items
+
+An installed [plugin](./plugins.md#what-an-enabled-plugin-adds) adds its MCP
+servers and skills to the library as **managed items**, tagged with the plugin
+id (`managedBy: { plugin, item, active }`, plus `registrations` on an OAuth
+server: the client registration methods its sign-in may use; shown as a **From plugin:** *plugin name* badge linking to the
+plugin in the settings screen, where only those fields are editable). Their definition comes from the plugin manifest and is
+read-only: a save may change only `enabled`, `repositories`, `agents` and
+`autoApply`. Saves that change anything else on a managed item (for a package
+server, also its package, version, integrity value, arguments and variables),
+remove it or add an item with `managedBy` are refused, and so is replacing its
+credential: a managed item's credential or secret variables come from the
+plugin's connections. The plugin's own state wins over the item's: while the
+plugin is disabled, or a package server waits for a new acknowledgement after
+an upgrade, the item is inactive (`active: false`) and applies to no run
+whatever its enabled switch says. Uninstalling the plugin removes its managed
+items.
+
 ## Which runs use extensions
 
 At launch, Core resolves the run's extension set against the **current** library
@@ -683,6 +701,10 @@ scripts, so such a package would not work.
 
 ### Where it runs
 
+PyPI MCP servers require the Docker runtime with bind mounts. Sprites and Fly
+Machines skip auto-applied PyPI servers and refuse runs that explicitly add one.
+You can keep a PyPI server in the library for runs on Docker.
+
 - The package is installed once per pinned package and integrity value, by the
   worker, into a worker-owned cache next to the skill staging area (under
   `PROPR_EGRESS_SOCKET_DIR`). A cold cache is populated by the worker before
@@ -721,7 +743,7 @@ scripts, so such a package would not work.
 - The server process has the run's own network policy and nothing more. It is
   never reachable through Core's HTTPS gateway.
 - On Sprites and Fly Machines, which have no bind mounts, the sandbox replays the
-  worker's verified install: `npm ci --ignore-scripts` from the install's own
+  worker's verified npm install: `npm ci --ignore-scripts` from the install's own
   `package.json` and `package-lock.json`, against the same registry, so every
   dependency is checked against its integrity value. The result is root-owned and
   read-only at `/opt/propr/packages/<key>`. Sprites install while provisioning,
@@ -871,7 +893,7 @@ safe to re-run, and never blocks startup):
   marked not configured and logs a warning; replace it in Settings.
 
 The library holds at most 32 servers and 32 skill bundles, and an item at most
-64 repositories and 64 agents. If the previous configuration does not fit (for
+256 repositories and 64 agents. If the previous configuration does not fit (for
 example five bundles of eight distinct servers each), nothing is dropped: the
 copy is not committed, the startup log lists the items that do not fit, and
 it retries at the next start. Until it completes, automations that selected a
@@ -918,3 +940,4 @@ Skill-bearing runs require a Linux worker with `/proc/self/fd` available for sec
 
 - [MCP Connections and Operator Tools](/docs/features/mcp)
 - [Agents and Models](/docs/features/agents-and-models)
+- [Plugins](/docs/features/plugins): official integrations that bundle MCP servers, skills and automation templates

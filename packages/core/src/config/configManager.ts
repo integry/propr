@@ -77,7 +77,14 @@ export interface VisualPreviewSettings {
     /** Trusted runtime capability supplied by managed storage; never persisted or accepted from repository settings. */
     originalEvidenceCapability?: VisualPreviewOriginalCapability;
     enabled: boolean;
+    /** Types the agent captures on its own initiative. */
     types: VisualPreviewType[];
+    /**
+     * Types a user may still ask for explicitly in a run, beyond `types`. Computed at
+     * runtime (a repository workflow can narrow it); never read from stored settings.
+     * Undefined means every type.
+     */
+    requestableTypes?: VisualPreviewType[];
     instructions?: string;
 }
 
@@ -112,9 +119,7 @@ interface ConfigSettings {
 function redactSettingsForLog(settings: ConfigSettings): ConfigSettings {
     const redacted: ConfigSettings = {};
     for (const [key, value] of Object.entries(settings)) {
-        redacted[key] = /(api[_-]?key|token|secret|password|credential)/i.test(key)
-            ? '[REDACTED]'
-            : value;
+        redacted[key] = /(api[_-]?key|token|secret|password|credential)/i.test(key) ? '[REDACTED]' : value;
     }
     return redacted;
 }
@@ -395,14 +400,13 @@ export {
     savePrReviewModel,
     loadUltrafixEscalationSettings,
     type UltrafixEscalationSettings,
-    loadUltrafixRatingGoal,
-    saveUltrafixRatingGoal,
-    loadUltrafixMaxCycles,
-    saveUltrafixMaxCycles,
-    loadUltrafixPauseSeconds,
-    saveUltrafixPauseSeconds,
-    loadDefaultMaxCostUsd,
-    saveDefaultMaxCostUsd,
+    loadUltrafixRatingGoal, saveUltrafixRatingGoal,
+    loadUltrafixMaxCycles, saveUltrafixMaxCycles,
+    loadUltrafixPauseSeconds, saveUltrafixPauseSeconds,
+    loadDefaultMaxCostUsd, saveDefaultMaxCostUsd,
+    loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
+    loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,
+    DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES,
     loadUltrafixCiWaitTimeoutMs,
     saveUltrafixCiWaitTimeoutMs,
     DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS

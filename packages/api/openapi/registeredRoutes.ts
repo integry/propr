@@ -1,4 +1,5 @@
 import { createStorageRouteEntries } from '../instanceStorageRouteRegistry.js';
+import { createPluginRouteEntries } from '../pluginRouteRegistry.js';
 import { createIdleShutdownRouteEntries } from '../idleShutdownRouteRegistry.js';
 import { createInstanceSpritesRouteEntries } from '../instanceSpritesRouteRegistry.js';
 import type { RequestHandler } from 'express';
@@ -44,6 +45,7 @@ export function listRegistryRouteEntries(): RouteEntry[] {
   return [
     ...createOperationalRouteEntries(placeholderDeps()),
     ...createStorageRouteEntries(placeholderDeps()),
+    ...createPluginRouteEntries(placeholderDeps(), placeholderDeps(), placeholderDeps()),
     ...createMemberCatalogRouteEntries(placeholderDeps()),
     ...createIdleShutdownRouteEntries(placeholderDeps()),
     ...createInstanceSpritesRouteEntries(placeholderDeps()),

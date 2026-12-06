@@ -36,3 +36,16 @@ export function buildAcceptedRequestMarkers(comments: readonly { id: number; acc
         .map(comment => `<!-- propr:accepted-request comment-id=${comment.id} body-sha256=${comment.acceptedBodySha256} -->`)
         .join('\n');
 }
+
+/**
+ * One marker per review finding a `/fix` run declined, naming the finding, the
+ * review comment it came from and the reason. Emitted on the trailing footer of
+ * the completion comment beside the work-evidence markers.
+ */
+export function buildDeclinedFindingMarkers(declines: readonly { findingId: string; commentId: number; reason: string }[]): string {
+    return declines
+        .filter(decline => Number.isSafeInteger(decline.commentId) && decline.commentId > 0
+            && /^F[1-9][0-9]*$/.test(decline.findingId) && /^[a-z_]+$/.test(decline.reason))
+        .map(decline => `<!-- propr:declined-finding finding-id=${decline.findingId} review-comment-id=${decline.commentId} reason=${decline.reason} -->`)
+        .join('\n');
+}

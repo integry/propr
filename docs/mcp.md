@@ -123,8 +123,9 @@ schedule, next run, `eventTriggers`, capabilities and autonomy mode;
 `get_automation_definition_contract` returns the shared field contract, including
 `runTriggers` (with `event`) and `eventTriggers` (the events, here `plan.issue_blocked`,
 their reason kinds and `maxRunsPerIssue`, the loop bound of 3 runs per issue of a plan), and
-`list_automation_templates` returns the shipped template catalog (for example daily
-issue triage). A template creates nothing; it is a starting point for a new automation.
+`list_automation_templates` returns the template catalog: the shipped templates (for
+example daily issue triage) and those of enabled plugins, marked with the plugin's id and
+name. A template creates nothing; it is a starting point for a new automation.
 `list_automation_runs` lists a definition's runs newest first without report bodies,
 and `get_automation_run` returns one run with its report. A run started by an event has
 `trigger: "event"` and `triggerEvent`: the repository, plan, execution, issue number,
@@ -367,6 +368,19 @@ most 100) and the returned `nextOffset`;
 branch is freed, files and commits are never deleted; a worktree that still
 holds unpublished work is released only with force set to true). The same
 decisions are in Settings → Maintenance → Held follow-ups.
+
+Instance administrators with `instance.manage_settings` can read plugin state
+with `list_plugins` and `get_plugin`. `list_plugins` returns one compact row
+per plugin of this ProPR's registry (and per installed plugin an upgrade
+removed from it): its state (available, installed or enabled), available and
+installed manifest versions, whether it needs approval, the permissions waiting
+for approval, why enabling is refused right now, and each connection's state.
+`get_plugin` adds the public manifest, settings, repository limit, granted
+permissions, package-server secret acknowledgements and the newest management
+events of the plugin audit trail. Both are read-only: installing, configuring,
+connecting, enabling, approving and uninstalling go through the
+[plugin REST API](docs/features/plugins.md#installing-a-plugin). Connection
+secrets are write-only and never appear in either result.
 
 Start with `get_connection`, `list_repositories`, `list_models` and
 `resolve_reference`. Resolve ambiguity before mutating. `create_plan` creates
@@ -793,7 +807,11 @@ plus stable `artifacts` such as submission, task, comment and pull-request
 identities. Its `progress` is tool-specific. For `run_ultrafix` and `start_ultrafix`, progress names
 the goal, maximum cycles, current `cycle`, phase, last score, per-cycle review
 and fix task IDs, and terminal outcome (`goal_reached`, `cycles_exhausted`,
-`style_findings_only`, `stopped` or `failed`). `style_findings_only` means the
+`style_findings_only`, `epic_incomplete`, `findings_disputed`, `stopped` or `failed`). `epic_incomplete`
+means a partial review of an epic PR whose plan issues were not all merged met
+the goal; it is not a success. `findings_disputed` means a finding a fix cycle
+declined was raised a third time by a review, so the loop stopped for a person
+to decide (fix it, or record the decision with `/scope`); it is not a success. `style_findings_only` means the
 latest review's remaining blockers were all stylistic, so no further fix
 was scheduled. The lifecycle summary distinguishes reaching the goal from merely
 exhausting the allowed cycles.
@@ -1374,9 +1392,9 @@ The policy is read only when the PR or its linked issue carries the
 `auto-merge` label. Otherwise the gate is not applicable and cannot change the
 verdict. `autoMerge` reports eligibility as `eligible`, `ineligible` or
 `transient`, with a reason: `pr_label`, `linked_issue_label`,
-`no_auto_merge_label`, `epic_without_label`, `ultrafix_active`,
-`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable` or
-`linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
+`no_auto_merge_label`, `epic_without_label`, `epic_incomplete`, `ultrafix_active`,
+`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable`,
+`epic_progress_unavailable` or `linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
 requested. `checks` repeats the CI reason, with the names in `blockingFailed`
 and `blockingPending` and the `nonBlockingCount`. The same verdict is served
 at `GET /api/pull-requests/{number}/readiness?repository=owner/repo` and by

@@ -15,6 +15,7 @@ import { IDLE_PROGRESS, type IssueCreationProgress } from './planIssuesManagerUt
 import { useToast } from '../ui/useToast';
 import { useDemoMode } from '../../contexts/DemoModeContext';
 import type { PlanNotificationIntent } from '../../utils/notificationIntents';
+import type { PlanPauseState } from './planSpend';
 
 interface ApprovedPlanViewProps {
   draft: DraftWithPlan;
@@ -52,6 +53,8 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   const [showReviseDialog, setShowReviseDialog] = useState(false);
   const [isRevising, setIsRevising] = useState(false);
   const [isPaused, setIsPaused] = useState(draft.paused || false);
+  // Why the plan is paused: `spend_ceiling` when its spend ceiling paused it, null for a manual pause.
+  const [pauseReason, setPauseReason] = useState<string | null>(draft.paused ? draft.pause_reason ?? null : null);
   const [isPauseLoading, setIsPauseLoading] = useState(false);
   const [useEpic, setUseEpic] = useState(draft.context_config?.useEpic ?? false);
   const [autoMerge, setAutoMerge] = useState(draft.context_config?.autoMerge ?? false);
@@ -101,10 +104,12 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
       if (isPaused) {
         await resumeDraft(draft.draft_id);
         setIsPaused(false);
+        setPauseReason(null);
         addToast({ type: 'success', message: 'Plan execution resumed', duration: 3000 });
       } else {
-        await pauseDraft(draft.draft_id);
+        const paused = await pauseDraft(draft.draft_id);
         setIsPaused(true);
+        setPauseReason(paused.pauseReason ?? null);
         addToast({ type: 'success', message: 'Plan execution paused. Current task will complete, but next task won\'t start.', duration: 4000 });
       }
     } catch (err) { addToast({ type: 'error', message: (err as Error).message || `Failed to ${isPaused ? 'resume' : 'pause'} plan`, duration: 5000 }); } finally { setIsPauseLoading(false); }
@@ -128,6 +133,11 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   }, [addToast, draft.draft_id, isDemoMode, onRefetch]);
 
   const handleRefresh = useCallback(() => setRefreshKey(prev => prev + 1), []);
+  // The spend ceiling pauses the plan on the server; the spend read reports it.
+  const handlePauseStateChange = useCallback((pause: PlanPauseState) => {
+    setIsPaused(pause.paused);
+    setPauseReason(pause.paused ? pause.reason : null);
+  }, []);
   const handleIssuesChange = useCallback((newIssues: PlanIssue[]) => _setIssues(newIssues), []);
 
   const handleCreationComplete = useCallback((createdCount: number, failedCount: number) => {
@@ -200,9 +210,9 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
 
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="h-full bg-white overflow-hidden flex flex-col">
-      <ApprovedPlanHeader planName={planName} draftStatus={draft.status} isPaused={isPaused} repository={repository} baseBranch={baseBranch} initialPrompt={draft.initial_prompt} isPauseLoading={isPauseLoading} isRevising={isRevising} isDeleting={isDeleting} repoUrl={repoUrl} onPauseResume={handlePauseResume} onRevise={() => { if (!isDemoMode && !isCreatingIssues) setShowReviseDialog(true); }} onDelete={() => { if (!isDemoMode) setShowDeleteDialog(true); }} isReadOnly={isDemoMode} isCreatingIssues={isCreatingIssues} />
+      <ApprovedPlanHeader planName={planName} draftStatus={draft.status} isPaused={isPaused} pauseReason={pauseReason} repository={repository} baseBranch={baseBranch} initialPrompt={draft.initial_prompt} isPauseLoading={isPauseLoading} isRevising={isRevising} isDeleting={isDeleting} repoUrl={repoUrl} onPauseResume={handlePauseResume} onRevise={() => { if (!isDemoMode && !isCreatingIssues) setShowReviseDialog(true); }} onDelete={() => { if (!isDemoMode) setShowDeleteDialog(true); }} isReadOnly={isDemoMode} isCreatingIssues={isCreatingIssues} />
       <div className="flex-1 overflow-auto p-4">
-        <PlanIssuesManager draftId={draft.draft_id} repository={repository} tasks={tasks} onRefresh={onRefetch} onIssuesChange={handleIssuesChange} onCountsChange={setIssueCounts} refreshKey={refreshKey} useEpic={useEpic} autoMerge={autoMerge} onUseEpicChange={handleUseEpicChange} onAutoMergeChange={handleAutoMergeChange} runUltrafix={runUltrafix} ultrafixGoal={ultrafixGoal} ultrafixMaxCycles={ultrafixMaxCycles} onRunUltrafixChange={handleRunUltrafixChange} onUltrafixGoalChange={handleUltrafixGoalChange} onUltrafixMaxCyclesChange={handleUltrafixMaxCyclesChange} draftStatus={draft.status} onCreationComplete={handleCreationComplete} onCreationProgressChange={setCreationProgress} isSavingExecutionSettings={isSavingExecutionSettings} isReadOnly={isDemoMode} notificationIntent={notificationIntent} onNotificationIntentConsumed={onNotificationIntentConsumed} />
+        <PlanIssuesManager draftId={draft.draft_id} repository={repository} tasks={tasks} onRefresh={onRefetch} onIssuesChange={handleIssuesChange} onCountsChange={setIssueCounts} refreshKey={refreshKey} useEpic={useEpic} autoMerge={autoMerge} onUseEpicChange={handleUseEpicChange} onAutoMergeChange={handleAutoMergeChange} runUltrafix={runUltrafix} ultrafixGoal={ultrafixGoal} ultrafixMaxCycles={ultrafixMaxCycles} onRunUltrafixChange={handleRunUltrafixChange} onUltrafixGoalChange={handleUltrafixGoalChange} onUltrafixMaxCyclesChange={handleUltrafixMaxCyclesChange} draftStatus={draft.status} onCreationComplete={handleCreationComplete} onCreationProgressChange={setCreationProgress} isSavingExecutionSettings={isSavingExecutionSettings} isReadOnly={isDemoMode} notificationIntent={notificationIntent} onNotificationIntentConsumed={onNotificationIntentConsumed} onPauseStateChange={handlePauseStateChange} />
       </div>
       <PlanFooterStats stats={footerStats} creation={creationStats} onRefresh={handleRefresh} />
       <DeletePlanDialog isOpen={showDeleteDialog} onClose={() => setShowDeleteDialog(false)} onConfirm={handleDeletePlanConfirm} isLoading={isDeleting} />

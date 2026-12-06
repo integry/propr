@@ -22,6 +22,7 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'post', path: '/api/instance/extensions/v1/validate', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
   { method: 'post', path: '/api/instance/extensions/v1/skills/archive', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
   { method: 'post', path: '/api/instance/extensions/v1/skills/github', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
+  { method: 'post', path: '/api/instance/extensions/v1/skills/github/sync', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
   { method: 'post', path: '/api/instance/extensions/v1/skills/github-source', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
   { method: 'post', path: '/api/instance/extensions/v1/tools/discover', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
   { method: 'post', path: '/api/instance/extensions/v1/packages/resolve', auth: 'member', permission: 'instance.manage_settings', source: 'server.ts' },
@@ -39,6 +40,8 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   // the UI's runtime config script, generated at startup.
   { method: 'get', path: '/config.js', auth: 'public', source: 'staticUi.ts' },
   { method: 'post', path: '/webhook', auth: 'webhook', source: 'server.ts' },
+  // Plugin webhooks: the unguessable installation key, then the webhook's own verification scheme.
+  { method: 'post', path: '/api/plugins/:installationKey/hooks/:webhookName', auth: 'public', source: 'server.ts' },
   { method: 'get', path: '/api/compatibility', auth: 'public', source: 'server.ts' },
   // Agent run containers authenticate with a request signed by SYSTEM_TASK_SECRET.
   { method: 'post', path: '/api/internal/agent-runs/:runId/mcp-grants', auth: 'public', source: 'server.ts' },

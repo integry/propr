@@ -57,6 +57,24 @@ function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[]
   return { order: graph.order, dependsOn };
 }
 
+/**
+ * The preflight of an unattended start, given the issues the start would run. It throws to
+ * refuse the start; it is called before any queue row is created or anything is dispatched.
+ */
+export type StartPreflight = (selected: number[]) => Promise<void>;
+
+/**
+ * A plan whose epic execution is running keeps running as that epic: an individual-task request
+ * (useEpic false) would start an issue outside the epic branch, contradicting the running execution.
+ */
+export async function assertConsistentWithRunningEpic(draftId: string, useEpic: boolean): Promise<void> {
+  if (useEpic) return;
+  const running = await core.getEpicExecutionQueue(draftId);
+  if (running?.status === 'active' && running.useEpic) {
+    throw new EpicQueueRequestError('This plan is running as an epic. Add the remaining issues to the epic with Queue remaining, or wait for the epic to finish before starting individual tasks.');
+  }
+}
+
 /** UI/API epic requests claim the remaining published issues before dispatching the head. */
 export async function enqueueEpicImplementation(params: {
   draftId: string;
@@ -66,6 +84,7 @@ export async function enqueueEpicImplementation(params: {
   contextConfig: Record<string, unknown> | null;
   headSelection?: { agent_alias: string; model_name: string };
   scheduling?: EpicScheduling;
+  preflight?: StartPreflight;
   implement: () => Promise<unknown>;
 }): Promise<unknown> {
   const {
@@ -90,6 +109,7 @@ export async function enqueueEpicImplementation(params: {
   if (pending[0]?.issue_number !== issueNumber) {
     throw new EpicQueueRequestError('Implement the first pending issue to start the epic.');
   }
+  await params.preflight?.(pending.map(issue => issue.issue_number));
   let queue: core.EpicExecutionQueue;
   try {
     // Like the retired UI chain, a closed or failed issue does not hold the remaining sequential epic.
@@ -130,6 +150,7 @@ export async function enqueueAutoMergeImplementation(params: {
   repository: string;
   contextConfig: Record<string, unknown> | null;
   headSelection?: { agent_alias: string; model_name: string };
+  preflight?: StartPreflight;
   implement: () => Promise<unknown>;
 }): Promise<unknown> {
   const { createEpicExecutionQueue, getEpicExecutionQueue, getPlanIssuesByDraft, PlanIssueStatus } = core;
@@ -140,7 +161,10 @@ export async function enqueueAutoMergeImplementation(params: {
   const head = issues.find(issue => issue.issue_number === issueNumber);
   const successors = issues.filter(issue => issue.status === PlanIssueStatus.PENDING && issue.issue_number !== issueNumber)
     .sort((left, right) => left.id - right.id);
-  if (head?.status !== PlanIssueStatus.PENDING || !successors.length) return params.implement();
+  if (head?.status !== PlanIssueStatus.PENDING) return params.implement();
+  // A lone auto-merge start runs unattended too, so it gets the same preflight as a chain.
+  await params.preflight?.([issueNumber, ...successors.map(issue => issue.issue_number)]);
+  if (!successors.length) return params.implement();
   let queue: core.EpicExecutionQueue;
   try {
     queue = await createEpicExecutionQueue({ draftId, repository, issues: [issueNumber, ...successors.map(issue => issue.issue_number)],
@@ -217,6 +241,7 @@ export async function enqueueRemainingBehindRunning(params: {
   useEpic: boolean;
   autoMerge: boolean;
   contextConfig: Record<string, unknown> | null;
+  preflight?: StartPreflight;
 }): Promise<{ queued: number[]; alreadyQueued: boolean }> {
   const { createEpicExecutionQueue, getEpicExecutionQueue, getPlanIssuesByDraft, isInProgressStatus, PlanIssueStatus } = core;
   const { draftId, repository, useEpic, autoMerge, contextConfig } = params;
@@ -234,18 +259,11 @@ export async function enqueueRemainingBehindRunning(params: {
   if (!pending.length) throw new EpicQueueRequestError('There are no pending issues to queue.');
 
   const existing = await getEpicExecutionQueue(draftId);
-  if (existing?.status === 'active') {
-    if (existing.mode === 'graph') throw new EpicQueueRequestError('A dependency-graph execution already owns this plan\'s issues; it starts each one as its prerequisites merge.');
-    if (existing.parallel || !existing.ready) throw new EpicQueueRequestError('An execution is already being set up for this plan.');
-    const owned = new Set(existing.items.filter(item => item.state !== 'done' && item.state !== 'skipped').map(item => item.issueNumber));
-    const missing = pending.filter(issue => !owned.has(issue.issue_number));
-    if (!missing.length) return { queued: pending.map(issue => issue.issue_number), alreadyQueued: true };
-    await appendToActiveQueue({ queue: existing, issues: missing, epicLabel: existing.useEpic ? epicLabel : undefined, contextConfig });
-    return { queued: pending.map(issue => issue.issue_number), alreadyQueued: false };
-  }
+  if (existing?.status === 'active') return extendActiveQueue({ queue: existing, pending, epicLabel, contextConfig, preflight: params.preflight });
 
   const running = issues.filter(issue => isInProgressStatus(issue.status)).sort(byId);
   if (!running.length) throw new EpicQueueRequestError('Nothing is running; implement the first pending issue to start the queue.');
+  await params.preflight?.([...running, ...pending].map(issue => issue.issue_number));
   let queue: core.EpicExecutionQueue;
   try {
     // The in-flight head is never dispatched by the queue: it advances when that issue finishes.
@@ -265,6 +283,23 @@ export async function enqueueRemainingBehindRunning(params: {
   }
   // Starts nothing while the head runs; a head that finished meanwhile advances to the first pending issue.
   await core.readyEpicExecutionQueue(draftId, queue.executionId);
+  return { queued: pending.map(issue => issue.issue_number), alreadyQueued: false };
+}
+
+/** An active queue that does not yet own every pending issue is extended in place. */
+async function extendActiveQueue(params: {
+  queue: core.EpicExecutionQueue; pending: core.PlanIssue[]; epicLabel?: string; contextConfig: Record<string, unknown> | null;
+  preflight?: StartPreflight;
+}): Promise<{ queued: number[]; alreadyQueued: boolean }> {
+  const { queue, pending } = params;
+  if (queue.mode === 'graph') throw new EpicQueueRequestError('A dependency-graph execution already owns this plan\'s issues; it starts each one as its prerequisites merge.');
+  if (queue.parallel || !queue.ready) throw new EpicQueueRequestError('An execution is already being set up for this plan.');
+  const owned = new Set(queue.items.filter(item => item.state !== 'done' && item.state !== 'skipped').map(item => item.issueNumber));
+  const missing = pending.filter(issue => !owned.has(issue.issue_number));
+  if (!missing.length) return { queued: pending.map(issue => issue.issue_number), alreadyQueued: true };
+  // The queue's unfinished issues and the ones appended run as one unattended execution.
+  await params.preflight?.([...owned, ...missing.map(issue => issue.issue_number)]);
+  await appendToActiveQueue({ queue, issues: missing, epicLabel: queue.useEpic ? params.epicLabel : undefined, contextConfig: params.contextConfig });
   return { queued: pending.map(issue => issue.issue_number), alreadyQueued: false };
 }
 

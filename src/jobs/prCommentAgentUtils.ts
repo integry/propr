@@ -13,7 +13,7 @@ import { agentResultToClaudeResponse } from './prCommentJobUtils.js';
 import { isGenericPrTitleText, selectFallbackSummaryLine } from './prTaskTitleHelpers.js';
 import type { Redis } from 'ioredis';
 import type { GitHubToken } from './githubTypes.js';
-import { stripStatusSlot, type ReasoningLevel } from '@propr/shared';
+import { extractDeclinedFindings, stripStatusSlot, type ReasoningLevel } from '@propr/shared';
 
 const MAX_GENERATED_SUBTITLE_LENGTH = 140;
 const DEFAULT_TITLE_GENERATION_TIMEOUT_MS = 30_000;
@@ -365,10 +365,19 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
     }, execute) : runWithNetworkPolicy({ workflow: params.repositoryWorkflow, taskId, correlatedLogger }, execute));
     // One id for this execution, so the success path and a later failure handler record it once.
     agentResult.executionId ??= randomUUID();
+    // Decline lines are taken out of the final message before any summary is chosen from it.
+    const declined = extractDeclinedFindings(agentResult.summary);
+    if (declined.reports.length > 0) agentResult.summary = declined.prose;
     // Implementation follow-ups publish a summary and commit subject: one small call picks it.
     const published = params.applyRepositoryWorkflow
         ? await applyRunSummarySelection(agentResult, { taskId, issueRef: { number: pullRequestNumber, repoOwner, repoName }, prNumber: pullRequestNumber, commitSubject: {} })
         : agentResult;
 
-    return { claudeResult: { ...agentResultToClaudeResponse(published), agentAlias: agent.config.alias }, agentType: agent.config.type };
+    return {
+        claudeResult: {
+            ...agentResultToClaudeResponse(published), agentAlias: agent.config.alias,
+            ...(declined.reports.length > 0 && { declinedFindings: declined.reports }),
+        },
+        agentType: agent.config.type,
+    };
 }

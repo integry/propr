@@ -231,7 +231,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
 
   async function getSettings(_req: Request, res: Response): Promise<void> {
     try {
-      const [loadedSettings, autoFollowupThreshold, autoResolveMergeConflicts, modelReasoningLevel, prReviewModel, ultrafixRatingGoal, ultrafixMaxCycles, ultrafixPauseSeconds, defaultMaxCostUsd] = await Promise.all([
+      const [loadedSettings, autoFollowupThreshold, autoResolveMergeConflicts, modelReasoningLevel, prReviewModel, ultrafixRatingGoal, ultrafixMaxCycles, ultrafixPauseSeconds, defaultMaxCostUsd, planUnattendedMaxIssues, defaultMaxPlanCostUsd] = await Promise.all([
         configStore.loadSettings(),
         configStore.loadAutoFollowupScoreThreshold(),
         configStore.loadAutoResolveMergeConflicts(),
@@ -240,7 +240,9 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         configStore.loadUltrafixRatingGoal(),
         configStore.loadUltrafixMaxCycles(),
         configStore.loadUltrafixPauseSeconds(),
-        configStore.loadDefaultMaxCostUsd()
+        configStore.loadDefaultMaxCostUsd(),
+        configStore.loadPlanUnattendedMaxIssues(),
+        configStore.loadDefaultMaxPlanCostUsd()
       ]);
       const settings = loadedSettings as Record<string, unknown>;
       const defaults = { worker_concurrency: parseInt(process.env.WORKER_CONCURRENCY || '5', 10), github_user_whitelist: [], analysis_model_fast: '', planner_context_model: '', planner_generation_model: '' };
@@ -274,6 +276,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
           auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.'
         },
         auto_resolve_merge_conflicts: autoResolveMergeConflicts,
+        auto_resolve_merge_conflicts_max_attempts: await configManager.loadAutoResolveMergeConflictsMaxAttempts({ readConfig: (key, fallback) => configStore.getConfig(key, fallback) }),
         usage_tips_enabled: parseUsageTipsSettings({ usage_tips_enabled: await configStore.getConfig('usage_tips_enabled', true) }).enabled,
         // Experimental and opt-in: only an explicitly saved true turns it on.
         dashboard_summary_enabled: (await configStore.getConfig('dashboard_summary_enabled', false)) === true,
@@ -290,6 +293,8 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,
         default_max_cost_usd: defaultMaxCostUsd,
+        plan_unattended_max_issues: planUnattendedMaxIssues,
+        default_max_plan_cost_usd: defaultMaxPlanCostUsd,
         agent_run_usage_pause_percent: await configManager.loadUsagePauseThreshold({ readConfig: (key, fallback) => configStore.getConfig(key, fallback) }),
         automation_unproductive_run_threshold: await configManager.loadUnproductiveRunThreshold({ readConfig: (key, fallback) => configStore.getConfig(key, fallback) }),
         ultrafix_ci_wait_timeout_ms: ultrafixCiWait.value,

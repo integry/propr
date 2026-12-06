@@ -1,3 +1,4 @@
+import type { Knex } from 'knex';
 import { parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
 import {
   buildNormalizedUltrafixUpdate,
@@ -8,6 +9,7 @@ import {
   validateUltrafixPayload,
   validateUltrafixValue
 } from './planIssueRouteUtils.js';
+import { parseMaxPlanCostUsd, PlanSpendCeilingValidationError } from './planSpendCeilingGate.js';
 
 export class ExecutionSettingsValidationError extends Error {}
 export class ExecutionSettingsContextConfigError extends Error {}
@@ -18,6 +20,8 @@ export type DraftExecutionConfig = Partial<TaskDraftConfig> & {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /** The plan spend ceiling in USD; absent or null means none (the instance default applies). */
+  maxPlanCostUsd?: number | null;
 };
 
 function parseExecutionConfigRecord(contextConfig: unknown): Record<string, unknown> {
@@ -128,22 +132,60 @@ export function buildUpdatedExecutionConfig(
 
   return applyOptionalExecutionBooleans({
     ...existingConfig,
-    ...nextUltrafixConfig
+    ...nextUltrafixConfig,
+    ...resolveNextSpendCeiling(existingConfig, body)
   }, existingConfig, useEpic, autoMerge);
+}
+
+/** `maxPlanCostUsd`: absent keeps the stored ceiling; null or 0 clears it. */
+function resolveNextSpendCeiling(existingConfig: DraftExecutionConfig, body: Record<string, unknown>): Pick<DraftExecutionConfig, 'maxPlanCostUsd'> {
+  let next: number | null | undefined;
+  try {
+    next = parseMaxPlanCostUsd(body.maxPlanCostUsd);
+  } catch (error) {
+    if (error instanceof PlanSpendCeilingValidationError) throw new ExecutionSettingsValidationError(error.message);
+    throw error;
+  }
+  if (next === undefined) return existingConfig.maxPlanCostUsd !== undefined ? { maxPlanCostUsd: existingConfig.maxPlanCostUsd } : {};
+  return { maxPlanCostUsd: next };
 }
 
 export function mergeExecutionContextConfig(
   contextConfig: unknown,
   updatedConfig: DraftExecutionConfig
 ): DraftExecutionConfig {
-  return {
+  const merged: DraftExecutionConfig = {
     ...parseExecutionConfigRecord(contextConfig),
     ...updatedConfig,
   };
+  // A cleared ceiling is not stored, so the instance default applies again.
+  if (merged.maxPlanCostUsd === null) delete merged.maxPlanCostUsd;
+  return merged;
 }
 
 export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecutionConfig {
   const parsedConfig = parseExistingContextConfig(contextConfig as TaskDraftConfig | string | null | undefined);
   if (parsedConfig) return parsedConfig as DraftExecutionConfig;
   return parseExecutionConfigRecord(contextConfig) as DraftExecutionConfig;
+}
+
+/**
+ * Records the settings an implementation start actually runs with on the draft, through the same
+ * merge as the execution settings route, so Planner Studio shows the most recent start's settings.
+ * Only the keys present in `settings` change; pass `database` as a transaction to commit them with the start.
+ */
+export async function persistDraftExecutionSettings(
+  database: Knex | Knex.Transaction,
+  draftId: string,
+  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles'>
+): Promise<DraftExecutionConfig | null> {
+  const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
+  if (!Object.keys(body).length) return null;
+  const draft = await database('task_drafts').where({ draft_id: draftId }).first('context_config');
+  if (!draft) return null;
+  const updatedConfig = buildUpdatedExecutionConfig(parseExistingExecutionConfig(draft.context_config), body);
+  const persistedConfig = mergeExecutionContextConfig(draft.context_config, updatedConfig);
+  await database('task_drafts').where({ draft_id: draftId })
+    .update({ context_config: JSON.stringify(persistedConfig), updated_at: database.fn.now() });
+  return updatedConfig;
 }

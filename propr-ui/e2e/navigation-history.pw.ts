@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { fixture as taskFixture } from './task-list-desktop.fixture';
 import { fixture as dashboardFixture, user as dashboardUser } from './dashboard-sections.fixture';
@@ -12,10 +12,10 @@ import { fixture as dashboardFixture, user as dashboardUser } from './dashboard-
 
 const historyLength = (page: Page) => page.evaluate(() => window.history.length);
 
-async function capture(page: Page, name: string): Promise<void> {
+async function capture(target: Page | Locator, name: string): Promise<void> {
   if (!process.env.PROPR_CAPTURE_PREVIEWS) return;
   await mkdir('../.propr/previews', { recursive: true });
-  await page.screenshot({ animations: 'disabled', path: `../.propr/previews/${name}.png` });
+  await target.screenshot({ animations: 'disabled', path: `../.propr/previews/${name}.png` });
 }
 
 const adminUser = {
@@ -268,14 +268,16 @@ async function expectClickable(page: Page, name: string) {
 for (const viewport of [{ width: 1280, height: 720 }, { width: 1024, height: 768 }]) {
   test(`${viewport.width}x${viewport.height} every sidebar item is visible and clickable above Usage`, async ({ page }) => {
     await openAdminDashboard(page, viewport);
-    for (const name of ['Dashboard', 'Repositories', 'Coding agents', 'Analytics', 'Settings', 'Access']) await expectClickable(page, name);
+    for (const name of ['Dashboard', 'Repositories', 'Coding agents', 'Analytics', 'Settings', 'Plugins', 'Access']) {
+      await expectClickable(page, name);
+    }
     // Usage folded to one line to make the room, rather than covering the last items.
     await expect(page.getByTestId('usage-line')).toBeVisible();
     const usageTop = await page.getByTestId('usage-line').evaluate(element => element.getBoundingClientRect().top);
     const accessBottom = await page.locator('aside nav').getByRole('link', { name: 'Access', exact: true })
       .evaluate(element => element.getBoundingClientRect().bottom);
     expect(accessBottom).toBeLessThanOrEqual(usageTop);
-    await capture(page, `sidebar-${viewport.width}x${viewport.height}`);
+    await capture(page.locator('aside nav'), `sidebar-${viewport.width}x${viewport.height}`);
     await page.locator('aside nav').getByRole('link', { name: 'Access', exact: true }).click();
     await expect(page).toHaveURL(/\/admin\/members$/);
   });
@@ -287,8 +289,8 @@ test('1280x720 an opened Logs group scrolls the sidebar with a visible fade, and
   const nav = page.locator('aside nav');
   await expect(nav).toHaveAttribute('data-scrollable-below', 'true');
   await expect(page.getByTestId('sidebar-nav-fade')).toBeVisible();
-  const access = nav.getByRole('link', { name: 'Access', exact: true });
-  await access.scrollIntoViewIfNeeded();
+  // Scroll to the bottom, including the padding below the last link.
+  await nav.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await expectClickable(page, 'Access');
   await expect(nav).not.toHaveAttribute('data-scrollable-below', 'true');
 });

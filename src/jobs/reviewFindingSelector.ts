@@ -15,6 +15,9 @@ import {
 import { formatActionableFindings, gatherUnprocessedReviewComments } from './reviewCommentGatherer.js';
 import type { AIReviewComment, ActionableFinding, ReviewSuggestion } from './reviewCommentGatherer.js';
 import { formatRecordFields } from './reviewRecordFields.js';
+import {
+    declinePolicySection, explicitFindingCandidates, reselectedDeclinedIds, withRequiredFindings, withoutDeclinedFindings,
+} from './reviewFindingDeclines.js';
 
 /**
  * Everything a `/fix` command line carried: what was selected, what was typed,
@@ -235,7 +238,7 @@ export function resolveReviewFeedback(
     const findingOwner = new Map<string, number>();
     const suggestionOwner = new Map<string, number>();
     for (const comment of sortNewestFirst(comments)) {
-        for (const finding of comment.actionableFindings) {
+        for (const finding of explicitFindingCandidates(comment)) {
             const id = finding.id.toUpperCase();
             if (requestedFindings.has(id) && !findingOwner.has(id)) findingOwner.set(id, comment.id);
         }
@@ -267,14 +270,20 @@ export function resolveReviewFeedback(
     }
 
     const filtered = comments
-        .map(comment => {
-            const actionableFindings = comment.actionableFindings.filter(finding =>
+        .map(original => {
+            // A finding declined by an earlier run is selected again only by naming it, and may not be declined again.
+            const comment = withoutDeclinedFindings(original);
+            const actionableFindings = explicitFindingCandidates(original).filter(finding =>
                 findingOwner.get(finding.id.toUpperCase()) === comment.id,
             );
             const suggestions = comment.suggestions.filter(suggestion =>
                 suggestionOwner.get(suggestion.id.toUpperCase()) === comment.id,
             );
-            return { ...comment, body: formatActionableFindings(actionableFindings), actionableFindings, suggestions };
+            const mustImplementFindingIds = reselectedDeclinedIds(original, actionableFindings);
+            return {
+                ...comment, body: formatActionableFindings(actionableFindings), actionableFindings, suggestions,
+                ...(mustImplementFindingIds.length > 0 && { mustImplementFindingIds }),
+            };
         })
         // A review that contributes nothing to this selection is dropped entirely,
         // so its prose cannot widen the scope the user asked for.
@@ -366,7 +375,9 @@ export async function prepareFixReviewFeedback(params: {
     // `F20 S3 S5` at the head of the instructions would read to the model as
     // unexplained noise, and the structured section below already states scope.
     job.data.commandInstructions = fixSelection.instructions || undefined;
-    const resolution = resolveReviewFeedback(unprocessedReviewComments, fixSelection);
+    const resolved = resolveReviewFeedback(unprocessedReviewComments, fixSelection);
+    // An Ultrafix fix after a review raised a declined finding again must implement it.
+    const resolution = { ...resolved, comments: withRequiredFindings(resolved.comments, job.data.ultrafixMustImplementFindings) };
     return {
         isFixMode: true,
         fixSelection,
@@ -433,6 +444,7 @@ export function formatReviewCommentsSection(
             + 'pre-existing problems, or unrelated redesigns. Report independent discoveries separately. '
             + 'Distinguish avoidable stale-state windows from unavoidable races between external APIs; do not pursue impossible atomicity.',
             '', [...actionable, ...suggestions].join('\n\n'));
+        if (actionable.length > 0) lines.push('', declinePolicySection(selectedComments));
     } else {
         lines.push('No review findings or suggestions were selected.');
     }

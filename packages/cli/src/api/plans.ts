@@ -98,6 +98,32 @@ export interface Plan {
   generation_trace: Record<string, unknown>;
   chat_history: PlanChatMessage[];
   generated_context: string | null;
+  /** What the plan has cost so far; null when the server could not read it, absent from older servers. */
+  spend?: PlanSpend | null;
+}
+
+/** What one plan issue has cost so far, in USD. */
+export interface PlanIssueSpend {
+  issueNumber: number;
+  repository: string;
+  prNumber: number | null;
+  totalUsd: number;
+  implementationUsd: number;
+  pullRequestUsd: number;
+  taskCount: number;
+}
+
+/** What a plan has cost so far, in USD (the same object MCP `get_plan` returns). */
+export interface PlanSpend {
+  draftId: string;
+  totalUsd: number;
+  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+  issues: PlanIssueSpend[];
+  epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+  /** The total is a lower bound: a linked task is still running or has no recorded cost. */
+  lowerBound: boolean;
+  pendingTaskCount: number;
+  taskCount: number;
 }
 
 /**

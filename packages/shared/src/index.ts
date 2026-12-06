@@ -20,6 +20,8 @@ export {
   typeBadgeColors,
 } from './modelDefinitions.js';
 
+export { formatGeminiModelVariant, formatModelName, getModelDisplayName, humanizeModelId } from './modelDisplay.js';
+
 // Export event definitions for real-time updates
 export {
   TASK_UPDATE,
@@ -288,7 +290,7 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { DEFAULT_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
 
 export {
   REVIEW_CONTEXT_BUDGET_PERCENT_MIN,
@@ -317,6 +319,8 @@ export {
 // One identifier grammar for /fix selections, shared by the worker's comment
 // parser and the MCP tool's array validator so the two cannot drift.
 export * from './reviewFeedbackIds.js';
+export * from './agentMarkerLines.js';
+export * from './declinedFindings.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
@@ -650,6 +654,12 @@ export * from './extensionProfiles.js';
 export * from './extensionLibrary.js';
 export * from './extensionPackages.js';
 export * from './extensionOAuth.js';
+export * from './commands.js';
+export * from './plugins.js';
+export * from './pluginInstallations.js';
+export * from './pluginSdk.js';
+export * from './pluginDeliveries.js';
+export * from './pluginContract.js';
 
 export { sqliteTimestampMs } from './sqliteTimestamp.js';
 export { AGENT_FAILURE_LINE_MAX_CHARS, agentFailureLine } from './agentFailureLine.js';
@@ -683,3 +693,11 @@ export * from './flyLaunch.js';
 export * from './githubDeviceFlow.js';
 export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';
 export { resolveWorkerConcurrency } from './workerConcurrency.js';
+export {
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+  DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+  AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+  parseAutoResolveMergeConflictsMaxAttempts,
+  isAutoResolveMergeConflictsMaxAttempts,
+} from './mergeConflictSettings.js';

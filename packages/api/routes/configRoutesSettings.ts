@@ -274,6 +274,7 @@ async function saveNormalizedSettingsWithRollback({
   const {
     auto_followup_score_threshold,
     auto_resolve_merge_conflicts,
+    auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
     followup_requires_assignment,
     usage_tips_enabled,
@@ -287,6 +288,8 @@ async function saveNormalizedSettingsWithRollback({
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
     default_max_cost_usd,
+    default_max_plan_cost_usd,
+    plan_unattended_max_issues,
     agent_run_usage_pause_percent,
     automation_unproductive_run_threshold,
     ultrafix_ci_wait_timeout_ms,
@@ -305,6 +308,7 @@ async function saveNormalizedSettingsWithRollback({
   const extracted = await extractSettingSaves({
     auto_followup_score_threshold,
     auto_resolve_merge_conflicts,
+    auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
     followup_requires_assignment,
     usage_tips_enabled,
@@ -318,6 +322,8 @@ async function saveNormalizedSettingsWithRollback({
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
     default_max_cost_usd,
+    default_max_plan_cost_usd,
+    plan_unattended_max_issues,
     agent_run_usage_pause_percent,
     automation_unproductive_run_threshold,
     ultrafix_ci_wait_timeout_ms,

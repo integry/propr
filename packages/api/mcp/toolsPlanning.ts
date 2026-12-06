@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getEpicExecutionQueue, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
+import { getEpicExecutionQueue, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
 import { withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -10,6 +10,8 @@ import { planRelationLimit, summarizePlan } from './listSummaries.js';
 import { getCurrentPlanCause, getPlanRevision, listPlanRevisions, restorePlanRevision } from '../routes/plannerHelpers/planRevisions.js';
 import { classifyError, type McpErrorStage } from './errorEnvelope.js';
 import { planStorageUpdates } from '../routes/plannerHelpers/validation.js';
+import { readPlanSpendForResponse } from '../routes/planSpendRead.js';
+import { readPlanPauseAndCeiling } from '../routes/planSpendCeilingGate.js';
 import { linkPublishedDependencies, prepareMcpPlan, publicationPlanItems, recordPublishedDependencies, validatePublicationPlan } from './planItems.js';
 import { activePublication as parseActivePublication, findMarkedIssue, parseContextConfig, partialPublication, publicationLeaseLapsed, publicationLeaseLapsesAt, publicationSummary, publicationOwner, publicationOwnerStopped, withinPublicationLease, PUBLICATION_LEASE_EXPIRED, PUBLICATION_LEASE_MS, type ActivePublication, type PublishedIssue } from './planPublication.js';
 import { McpOperations } from './operations.js';
@@ -28,7 +30,7 @@ function planNotDeletable(status: string, currentRevision: number): McpError {
 }
 
 const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner: 'user_id' };
-const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'created_at', 'updated_at'];
+const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'created_at', 'updated_at'];
 
 type PublicationStep = 'authorize' | 'create_issue' | 'load_issues' | 'record_issue' | 'verify_claim' | 'complete';
 
@@ -74,10 +76,11 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       await markMergedPullRequests(db, args.repository, pullRequests, { number: 'number', state: 'state' });
       return ok({ plans, nextOffset: rows.length === args.limit ? args.offset + args.limit : null });
     } });
-  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles. mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
+  tools.push({ name: 'get_plan', description: 'Read your plan, revision and published issue/task handles, and spend: what the plan has cost so far in USD (planning, implementation attempts and pull request work, per issue; lowerBound while a linked task runs or has no recorded cost). spendCeiling is the ceiling that applies (maxPlanCostUsd on the plan, else the instance default_max_plan_cost_usd) with spentUsd, remainingUsd and reached, or null without one; pause_reason is spend_ceiling (with pause_details: spentUsd, ceilingUsd) when the ceiling paused the plan, null for a manual pause. For a published, unfinished plan, preflight lists the errors and warnings an epic or auto-merge start of its pending issues would report (assumes names the issues and mode). mcp_revision is an MCP-internal optimistic-concurrency token (not shown in the web UI); pass it as expectedRevision to guard later edits.', scope: 'read', readOnly: true, schema: z.object(planShape).strict(), target,
     run: async ({ args }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId }).first(columns);
       const attachments = JSON.parse(draft.attachments || '[]');
+      const spend = await readPlanSpendForResponse(args.planId, db);
       const context = parseContextConfig(draft.context_config);
       const revisions = await listPlanRevisions(db, args.planId);
       return ok({ ...draft, context_config: undefined, plan_cause: undefined, publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
@@ -96,7 +99,10 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           tools: ['list_plan_revisions', 'get_plan_revision', 'restore_plan_revision'],
         },
         epicQueue: summarizeEpicQueue(await getEpicExecutionQueue(args.planId, { database: db })),
-        issues: (await db('plan_issues').where({ draft_id: args.planId }).limit(100)).map(withPlanIssueDependencies) });
+        // What an unattended start of every pending issue would report (null once nothing is pending or the plan finished).
+        preflight: await readPlanPreflight(args.planId, draft.status, db),
+        issues: (await db('plan_issues').where({ draft_id: args.planId }).limit(100)).map(withPlanIssueDependencies),
+        spend, ...await readPlanPauseAndCeiling(draft, db, spend?.totalUsd) });
     } });
   // A plan created with items is ready to review: 'draft' means "no plan yet"
   // everywhere else (Studio shows only the prompt for it).
@@ -177,7 +183,11 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const response = await callWorkflow(planner.refine, principal, { body: { draftId: args.planId, expectedRevision: args.expectedRevision, plan: JSON.parse(draft.plan_json), instruction: args.instruction, generationModel: args.generationModel } });
       return { status: response.status, data: { ...response.data as Record<string, unknown>, planId: args.planId } };
     } });
-  for (const action of ['pause', 'resume'] as const) workflow(tools, { name: `${action}_plan`, description: `${action} implementation scheduling for your plan.`, scope: 'execute', target, schema: z.object({ ...mutationShape, ...planShape }).strict() }, action === 'pause' ? planner.pauseDraftExecution : planner.resumeDraftExecution, args => ({ params: { id: args.planId } }));
+  const pauseDescriptions = {
+    pause: 'Pause implementation scheduling for your plan: no new issue starts until resume_plan. Running tasks and open pull requests continue. Returns pauseReason (null for a manual pause).',
+    resume: 'Resume implementation scheduling for your plan. A plan paused by its spend ceiling (pauseReason spend_ceiling) is refused with PLAN_SPEND_CEILING_REACHED while its spend is still at or above the ceiling; raise or clear maxPlanCostUsd (update the plan execution settings) first.',
+  };
+  for (const action of ['pause', 'resume'] as const) workflow(tools, { name: `${action}_plan`, description: pauseDescriptions[action], scope: 'execute', target, schema: z.object({ ...mutationShape, ...planShape }).strict() }, action === 'pause' ? planner.pauseDraftExecution : planner.resumeDraftExecution, args => ({ params: { id: args.planId } }));
 
   tools.push({ name: 'publish_plan', description: 'Publish your approved plan as GitHub issues without starting implementation. Requires the exact revision.', scope: 'publish', target,
     // eslint-disable-next-line complexity -- publication recovery deliberately keeps claim, adoption and failure transitions in one auditable operation.

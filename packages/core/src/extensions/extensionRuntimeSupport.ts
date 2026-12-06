@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ExtensionLibraryServer, ExtensionSkippedItem, ResolvedExtensionSet } from '@propr/shared';
+import { runtimeLabel, type ExtensionLibraryServer, type ExtensionSkippedItem, type ResolvedExtensionSet } from '@propr/shared';
 import type { AgentConfig, AgentExtensionRequest } from '../agents/types.js';
 import {
   EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
@@ -7,6 +7,7 @@ import {
 import { DEFAULT_AGENT_RUNTIME, builtInDockerRuntimeSelected, selectedAgentRuntimeName } from '../agents/runtime/runtimeSelection.js';
 import type { AgentNetworkMode } from '../network/networkPolicy.js';
 import { tryExtensionGatewayBaseUrl } from './extensionGateway.js';
+import { ExtensionError } from './extensionErrors.js';
 
 /** What the run's runtime can do with library items, resolved before any item is prepared. */
 export interface ExtensionRuntimeSupport {
@@ -14,7 +15,7 @@ export interface ExtensionRuntimeSupport {
   capabilities: ResolvedExtensionCapabilities;
   /**
    * Skill bundles and package servers are bind-mounted from the worker (Docker).
-   * Without bind mounts, skill files are uploaded and package servers are
+   * Without bind mounts, skill files are uploaded and npm packages are
    * installed inside the sandbox from the worker's verified install.
    */
   bindMounts: boolean;
@@ -73,6 +74,21 @@ export interface ExtensionRuntimeDrop {
   message: string;
 }
 
+async function findUnsupportedServers(servers: readonly ExtensionLibraryServer[], support: ExtensionRuntimeSupport, allClassesSupported: boolean, classify: ServerClassifier) {
+  const unsupportedServers = new Map<string, AgentRuntimeExtensionClass | 'pypi'>();
+  for (const server of servers) {
+    if (!support.bindMounts && server.kind === 'package' && server.ecosystem === 'pypi') {
+      unsupportedServers.set(server.name, 'pypi');
+      continue;
+    }
+    if (allClassesSupported) continue;
+    const extensionClass = await classify(server);
+    // An unavailable server (a catalog entry that no longer resolves) is not a runtime gap: it fails at launch as on Docker.
+    if (extensionClass !== 'unavailable' && !support.capabilities[extensionClass]) unsupportedServers.set(server.name, extensionClass);
+  }
+  return unsupportedServers;
+}
+
 /**
  * The set without the items this runtime cannot apply. An explicitly added
  * item of such a class refuses the run with the capability error naming it;
@@ -81,20 +97,19 @@ export interface ExtensionRuntimeDrop {
  */
 export async function applyRuntimeSupport(set: ResolvedExtensionSet, request: AgentExtensionRequest, support: ExtensionRuntimeSupport, classify: ServerClassifier): Promise<{ set: ResolvedExtensionSet; dropped?: ExtensionRuntimeDrop }> {
   const { capabilities, kind } = support;
-  if (EXTENSION_CLASSES.every(extensionClass => capabilities[extensionClass])) return { set };
+  const allClassesSupported = EXTENSION_CLASSES.every(extensionClass => capabilities[extensionClass]);
+  if (support.bindMounts && allClassesSupported) return { set };
   const runtime = { kind, capabilities: { extensions: capabilities } };
-  const unsupportedServers = new Map<string, AgentRuntimeExtensionClass>();
-  for (const server of set.servers) {
-    const extensionClass = await classify(server);
-    // An unavailable server (a catalog entry that no longer resolves) is not a runtime gap: it fails at launch as on Docker.
-    if (extensionClass !== 'unavailable' && !capabilities[extensionClass]) unsupportedServers.set(server.name, extensionClass);
-  }
+  const unsupportedServers = await findUnsupportedServers(set.servers, support, allClassesSupported, classify);
   const unsupportedSkills = capabilities.skills ? [] : set.skills;
   // Explicit items keep their strict behaviour: refused, never silently dropped.
   for (const extensionClass of ['remoteMcp', 'packageMcp', 'catalogMcp'] as const) {
     const explicit = [...unsupportedServers].filter(([name, c]) => c === extensionClass && request.servers.includes(name)).map(([name]) => name);
     if (explicit.length) throw extensionClassRefusal(runtime, extensionClass, explicit);
   }
+  const explicitPypi = [...unsupportedServers].filter(([name, c]) => c === 'pypi' && request.servers.includes(name)).map(([name]) => `"${name}"`);
+  const pypiRequirement = 'PyPI MCP servers need Docker with bind mounts.';
+  if (explicitPypi.length) throw new ExtensionError(409, `Agent runtime "${runtimeLabel(kind)}" cannot run PyPI MCP servers (${explicitPypi.join(', ')}). ${pypiRequirement}`);
   const explicitSkills = unsupportedSkills.filter(skill => request.skills.includes(skill.bundleId)).map(skill => skill.bundle.name);
   if (explicitSkills.length) throw extensionClassRefusal(runtime, 'skills', explicitSkills);
   if (!unsupportedServers.size && !unsupportedSkills.length) return { set };
@@ -104,11 +119,14 @@ export async function applyRuntimeSupport(set: ResolvedExtensionSet, request: Ag
   ];
   const servers = [...unsupportedServers.keys()];
   const skills = unsupportedSkills.map(skill => skill.bundle.name);
-  const classes = [...new Set([...unsupportedServers.values(), ...(unsupportedSkills.length ? ['skills' as const] : [])])].map(c => EXTENSION_CLASS_INFO[c].label);
+  const unsupportedClasses = new Set([...unsupportedServers.values(), ...(unsupportedSkills.length ? ['skills' as const] : [])]);
+  const classes = [...unsupportedClasses].map(c => c === 'pypi' ? 'PyPI MCP servers' : EXTENSION_CLASS_INFO[c].label);
   const names = [...servers.map(name => `MCP server "${name}"`), ...skills.map(name => `skill bundle "${name}"`)].join(', ');
+  const hasPypi = unsupportedClasses.has('pypi');
+  const runtimeName = hasPypi ? runtimeLabel(kind) : kind;
   return {
     set: { ...set, servers: set.servers.filter(s => !unsupportedServers.has(s.name)), skills: capabilities.skills ? set.skills : [], skipped: [...set.skipped, ...skipped] },
-    dropped: { runtime: kind, servers, skills, message: `Agent runtime "${kind}" cannot run ${classes.join(' or ')}, so this run launched without these auto-applied Extension Library items: ${names}.` },
+    dropped: { runtime: kind, servers, skills, message: `Agent runtime "${runtimeName}" cannot run ${classes.join(' or ')}, so this run launched without these auto-applied Extension Library items: ${names}.${hasPypi ? ` ${pypiRequirement}` : ''}` },
   };
 }
 

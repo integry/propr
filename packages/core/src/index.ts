@@ -82,6 +82,9 @@ export {
     syncPlanRefinementForJob
 } from './services/taskPlanning/planRefinementSettlement.js';
 export type { RefinementActivitySources, QueuedJobSnapshot } from './services/taskPlanning/planRefinementSettlement.js';
+export { readPlanSpend, buildPlanSpend, linkPlanTasks, planNumbers, PLAN_ISSUE_PUBLICATION_GRACE_MS } from './services/taskPlanning/planSpend.js';
+export type { PlanSpend, PlanIssueSpend, PlanSpendInput } from './services/taskPlanning/planSpend.js';
+export { recordPlanEpicPullRequest, resolvePlanEpicPullRequest, planEpicBranch } from './services/taskPlanning/planSpendSources.js';
 export type {
     PlanIssue,
     CreatePlanIssueInput,
@@ -203,7 +206,8 @@ export type { CommentPayload, CommentEventConfig, CommentEventType, UltrafixDeps
 export * from './webhook/followupAssignmentGate.js';
 export { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels } from './webhook/commentEventHelpers.js';
 export { parseSlashCommand, buildCommandMeta } from './webhook/slashCommandParser.js';
-export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta } from './webhook/slashCommandParser.js';
+export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
+export { buildScopeAcknowledgement, scopeBodyDigest } from './webhook/scopeCommand.js';
 export { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } from './webhook/mergeConflictDetector.js';
 export type { ConflictDetectionOutcome, ConflictDetectionResult, ConflictSkipReason, HandleMergeCommandOptions } from './webhook/mergeConflictDetector.js';
 export {
@@ -221,11 +225,18 @@ export {
 export type { ConflictPullRequest, ConflictTrigger, Mergeability, MergeConflictRedis } from './webhook/mergeConflictAutoResolve.js';
 export {
     AUTO_RESOLVE_MERGE_CONFLICTS_CONFIG_KEY,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN,
+    AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_SETTING,
+    DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS,
+    loadAutoResolveMergeConflictsMaxAttempts,
     loadEffectiveAutoResolveMergeConflicts,
     loadInstanceAutoResolveMergeConflicts,
     normalizeAutoResolveMergeConflictsOverride,
+    parseAutoResolveMergeConflictsMaxAttempts,
     parseBooleanSetting,
     resolveAutoResolveMergeConflicts,
+    resolveAutoResolveMergeConflictsMaxAttempts,
     resolveRepositoryAutoResolveMergeConflictsOverride,
 } from './config/mergeConflictSettings.js';
 export type { AutoResolveMergeConflictsSource, EffectiveAutoResolveMergeConflicts } from './config/mergeConflictSettings.js';
@@ -548,7 +559,7 @@ export {
 export { RunUsageTally, type RunTokenTotals } from './budget/runUsageTally.js';
 export {
     storeIssueCostCapOverride, readIssueCostCapOverride, storeResolvedRunCostCap, readRecordedTaskSpend,
-    issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
+    storeIssuePlanBudget, readIssuePlanBudget, issuePlanBudgetKey, issueCostCapOverrideKey, runCostCapKey, type StoredRunCostCap, type CostCapRedisClient,
 } from './budget/runCostCapStore.js';
 export { ClaudeAgent } from './agents/impl/ClaudeAgent.js';
 export { CodexAgent } from './agents/impl/CodexAgent.js';
@@ -757,6 +768,10 @@ export { withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRep
 export * from './services/taskCancellation.js';
 export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
+export * from './services/taskPlanning/planPreflight.js';
+export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planSpendCeiling.js';
+export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';
 export * from './services/agents/agentRunReports.js';
@@ -777,10 +792,32 @@ export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
 export * from './services/reviewScoreStore.js';
+export * from './services/epicReviewContext.js';
 // The one pull request status computation, its PR body block and its sync.
 export * from './services/pullRequestStatus/index.js';
 // Durable repository change-event journal (pull requests, epic queues, plan issues).
 export * from './services/repositoryEventJournal.js';
+// Plugin event subscriptions: the journal dispatcher and its delivery records.
+export { PluginDispatcher, type PluginDispatcherOptions, type PluginDispatchPass } from './plugins/pluginDispatcher.js';
+export { prunePluginDeliveries } from './plugins/pluginDeliveries.js';
+export { PluginWebhookRunner, type PluginWebhookRunnerOptions } from './plugins/pluginWebhookRunner.js';
+export { PluginWebhookReceiver, type PluginWebhookReceiverOptions, type PluginWebhookReply } from './plugins/pluginWebhookReceiver.js';
+export { PLUGIN_WEBHOOK_ROUTE, pluginWebhookEndpoints, regeneratePluginWebhookKey, type PluginWebhookEndpoints } from './plugins/pluginWebhooks.js';
+export {
+    applicablePluginCommands, authorizeCommentPluginCommand, authorizePluginCommandWrite, candidatePluginCommandName, listPluginCommandHelp, matchPluginCommand, pluginCommandConflicts, pluginCommandExtensions, resolveCommentPluginCommand, resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer,
+    pluginCommandWriteServers, sharedCommandChoiceMessage,
+    type PluginCommandDelivery, type PluginCommandHelp, type PluginCommandRun, type PluginCommandResolution, type PluginCommandRequest, type PluginCommandResolver,
+    type PluginCommandWriteGrant, type RepositoryWritePermission, type MatchedPluginCommand, type PendingPluginCommandWrite, type PluginCommandWriteAuthorizer,
+} from './plugins/pluginCommands.js';
+export {
+    PLUGIN_COMMAND_WRITE_GRANT_TTL_MS, consumePluginCommandWriteGrant, createPluginCommandWriteGrant, readPluginCommandAccess, type PluginCommandAccess,
+} from './plugins/pluginCommandSettings.js';
+export {
+    PluginCommandRunner, enqueueCommentPluginCommand, enqueuePluginCommandDelivery, pluginCommandDeliveryId, setPluginCommandEnqueuer,
+    type PluginCommandContext, type PluginCommandEnqueuer, type PluginCommandRunnerOptions,
+} from './plugins/pluginCommandDeliveries.js';
+export { processIssueCommentCommand } from './webhook/issueCommentCommands.js';
+export { settleDispatchedIssueCommand, type IssueCommandSettlement } from './plugins/issueCommandIntent.js';
 
 // GitHub user profile cache: maps stored GitHub numeric user ids to the login
 // and avatar an assignee is rendered with.

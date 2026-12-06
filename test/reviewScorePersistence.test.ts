@@ -226,6 +226,42 @@ describe('review score persistence', () => {
         assert.equal(await finalScore(), 9);
     });
 
+    test('a partial epic review records its progress with goal_reached false even when the score meets the goal', async () => {
+        const { up: addEpicProgress } = await import('../packages/core/src/db/migrations/20261204000000_add_review_score_epic_progress.js');
+        await addEpicProgress(database);
+        const epic = { partial: true, mergedCount: 3, totalCount: 5, mergedIssues: [1, 2, 4] };
+        const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'review-epic', headSha: 'head-epic',
+            ultrafix: { ultrafixCycle: 1, ultrafixGoal: 8 } };
+        const [input] = buildReviewScoreInputs([result(reviewBody(9, 0, 0))], { ...context, epic }, CREATED_AT);
+        assert.equal(input.score, 9);
+        assert.equal(input.goalReached, false);
+        assert.deepEqual(input.epic, epic);
+        const [plain] = buildReviewScoreInputs([result(reviewBody(9, 0, 0))], { ...context, ultrafix: undefined, epic }, CREATED_AT);
+        assert.equal(plain.goalReached, false, 'a partial /review without a goal still never reaches one');
+
+        assert.equal(await persistReviewScores([result(reviewBody(9, 0, 0))], { ...context, epic }, logger, database), 1);
+        const row = await database('review_scores').where({ task_id: 'review-epic' }).first();
+        assert.equal(row.score, 9);
+        assert.equal(Boolean(row.goal_reached), false);
+        assert.equal(Boolean(row.epic_partial), true);
+        assert.deepEqual([row.epic_merged_count, row.epic_total_count, JSON.parse(row.epic_merged_issues)], [3, 5, [1, 2, 4]]);
+    });
+
+    test('a complete epic review is recorded as not partial and keeps its verdict; other pull requests carry no epic progress', async () => {
+        const { up: addEpicProgress } = await import('../packages/core/src/db/migrations/20261204000000_add_review_score_epic_progress.js');
+        await addEpicProgress(database);
+        const epic = { partial: false, mergedCount: 5, totalCount: 5, mergedIssues: [1, 2, 3, 4, 5] };
+        const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'review-complete', headSha: 'head-epic',
+            ultrafix: { ultrafixCycle: 1, ultrafixGoal: 8 } };
+        assert.equal(await persistReviewScores([result(reviewBody(9, 0, 0))], { ...context, epic }, logger, database), 1);
+        const row = await database('review_scores').where({ task_id: 'review-complete' }).first();
+        assert.equal(Boolean(row.goal_reached), true);
+        assert.equal(Boolean(row.epic_partial), false);
+        const [other] = buildReviewScoreInputs([result(reviewBody(9, 0, 0))], context, CREATED_AT);
+        assert.equal(other.goalReached, true);
+        assert.equal(other.epic, undefined);
+    });
+
     test('failed and unparseable reviews write nothing', async () => {
         const written = await persistReviewScores([
             result(reviewBody(8, 0, 0), false),

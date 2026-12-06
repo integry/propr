@@ -4,6 +4,7 @@ import { PLAN_QUEUE_ROUTE_DOCS } from './routeDocsPlanQueue.js';
 import { STATS_ROUTE_DOCS } from './routeDocsStats.js';
 import { SYSTEM_ROUTE_DOCS } from './routeDocsSystem.js';
 import { EXTENSION_OAUTH_ROUTE_DOCS } from './routeDocsExtensionOAuth.js';
+import { PLUGIN_ROUTE_DOCS } from './routeDocsPlugins.js';
 import { TASK_ROUTE_DOCS } from './routeDocsTasks.js';
 import { IDLE_SHUTDOWN_ROUTE_DOCS } from './routeDocsIdleShutdown.js';
 import { INSTANCE_SPRITES_ROUTE_DOCS } from './routeDocsInstanceSprites.js';
@@ -21,6 +22,7 @@ export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...STATS_ROUTE_DOCS,
   ...SYSTEM_ROUTE_DOCS,
   ...EXTENSION_OAUTH_ROUTE_DOCS,
+  ...PLUGIN_ROUTE_DOCS,
   ...TASK_ROUTE_DOCS,
   ...PLAN_QUEUE_ROUTE_DOCS,
   ...IDLE_SHUTDOWN_ROUTE_DOCS,

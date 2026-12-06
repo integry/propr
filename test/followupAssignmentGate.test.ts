@@ -692,6 +692,12 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         });
     }
 
+    test('a /scope comment never starts follow-up work from polling; the plain comment beside it still does', async () => {
+        const scopeDecision = { id: 1, body: '/scope The retry cap moves to a separate PR.', user: ALICE, created_at: '2026-10-09T10:00:00Z' };
+        const followUp = { id: 2, body: 'please also fix the lint errors', user: ALICE, created_at: '2026-10-09T10:01:00Z' };
+        assert.deepEqual(await poll(createMockRedis(), [scopeDecision, followUp]), [2]);
+    });
+
     test('a status comment with an ignore keyword is never queued; a genuine follow-up from the same account still is', async () => {
         ignoreKeywords = ['deployment closed**'];
         const status = { id: 1, body: `**PR ${PR} deployment closed**`, user: ALICE, created_at: '2026-10-09T10:00:00Z' };

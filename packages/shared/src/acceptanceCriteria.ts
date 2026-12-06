@@ -12,7 +12,7 @@ import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
 
 export interface AcceptanceCriterion {
-    /** Stable id by position: AC1, AC2, ... */
+    /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
     id: string;
     text: string;
 }
@@ -26,6 +26,8 @@ export interface AcceptanceCriterionResult extends AcceptanceCriterion {
 }
 
 export const MAX_ACCEPTANCE_CRITERIA = 20;
+/** The most criteria listed for a pull request linking several issues, across all of them. */
+export const MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA = 60;
 export const MAX_ACCEPTANCE_CRITERION_LENGTH = 300;
 export const MAX_ACCEPTANCE_EVIDENCE_LENGTH = 300;
 /**
@@ -64,8 +66,8 @@ export const ACCEPTANCE_CRITERION_STATUS_LABEL: Record<AcceptanceCriterionStatus
 /** Nodes that are never a source of criteria or statements. */
 const HIDDEN = new Set<string>(['code', 'html', 'blockquote']);
 
-/** A parsed document with its source, which node positions index into. */
-interface Document { source: string; tree: Root }
+/** A parsed document with its source, which node positions index into; `cut` when the parse bounds left text out. */
+interface Document { source: string; tree: Root; cut: boolean }
 
 /**
  * `line` with the containers it opens beyond MAX_LINE_CONTAINERS dropped, so its
@@ -90,25 +92,29 @@ function capContainers(line: string): string {
     return `${line.slice(0, indent)}${markers.slice(0, MAX_LINE_CONTAINERS - 1).join('')}${last}${line.slice(end)}`;
 }
 
-/** `markdown` up to the first line past the parse bounds, with each line nested too deep capped. */
-function parsedSource(markdown: string): string {
+/** `markdown` up to the first line past the parse bounds, with each line nested too deep capped, and whether the bounds left text out. */
+function parsedSource(markdown: string): { source: string; cut: boolean } {
     const source = markdown.slice(0, MAX_PARSED_LENGTH);
+    let cut = source.length < markdown.length;
     let parsed = '';
     let start = 0;
     for (let line = 0; start < source.length; line++) {
         const newline = source.indexOf('\n', start);
         const end = newline < 0 ? source.length : newline;
-        if (line >= MAX_PARSED_LINES) break;
+        if (line >= MAX_PARSED_LINES) {
+            cut = true;
+            break;
+        }
         parsed += capContainers(source.slice(start, end));
         parsed += newline < 0 ? '' : '\n';
         start = end + 1;
     }
-    return parsed;
+    return { source: parsed, cut };
 }
 
 function parse(markdown: string): Document {
-    const source = parsedSource(markdown);
-    return { source, tree: fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }) };
+    const { source, cut } = parsedSource(markdown);
+    return { source, cut, tree: fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }) };
 }
 
 function bound(text: string, max: number): string {
@@ -224,6 +230,33 @@ export function extractAcceptanceCriteria(body: string | null | undefined): Acce
         .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
 }
 
+export interface LinkedIssueAcceptanceCriteria {
+    criteria: AcceptanceCriterion[];
+    /** Issues, in link order, some or all of whose criteria the total cap left out. */
+    omittedIssueNumbers: number[];
+}
+
+/**
+ * The criteria of every linked issue, in link order. One issue keeps the plain
+ * `AC1`, `AC2`, … ids; with several, each id is prefixed with its issue number
+ * (`#12-AC2`), each issue keeps its own limit of MAX_ACCEPTANCE_CRITERIA, and at
+ * most MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA are listed in total.
+ */
+export function extractLinkedIssuesAcceptanceCriteria(
+    issues: ReadonlyArray<{ number: number; body: string | null | undefined }>,
+): LinkedIssueAcceptanceCriteria {
+    if (issues.length === 1) return { criteria: extractAcceptanceCriteria(issues[0].body), omittedIssueNumbers: [] };
+    const criteria: AcceptanceCriterion[] = [];
+    const omittedIssueNumbers: number[] = [];
+    for (const issue of issues) {
+        const own = extractAcceptanceCriteria(issue.body).map(criterion => ({ ...criterion, id: `#${issue.number}-${criterion.id}` }));
+        const room = MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA - criteria.length;
+        if (own.length > room) omittedIssueNumbers.push(issue.number);
+        criteria.push(...own.slice(0, Math.max(room, 0)));
+    }
+    return { criteria, omittedIssueNumbers };
+}
+
 /** `- AC1: text` lines for prompts; empty without criteria. */
 export function formatAcceptanceCriteriaList(criteria: readonly AcceptanceCriterion[]): string {
     return criteria.map(criterion => `- ${criterion.id}: ${criterion.text}`).join('\n');
@@ -246,10 +279,11 @@ function trimTrailing(text: string, characters: string): string {
  * `AC2 - not met: reason` or `| AC2 | met | test/a.test.ts |`.
  */
 function parseStatementLine(line: string): { id: string; status: AcceptanceCriterionStatus; evidence: string } | null {
-    const idMatch = /\bAC(\d{1,3})\b/.exec(line);
+    const idMatch = /(?:#(\d{1,9})-)?\bAC(\d{1,3})\b/.exec(line);
     if (!idMatch) return null;
     // Only list markers, emphasis, brackets, checkboxes and table pipes may precede the id.
     if (!/^[\s\-*+>|#_[\]x\d.)]*$/i.test(line.slice(0, idMatch.index))) return null;
+    const id = `${idMatch[1] ? `#${Number(idMatch[1])}-` : ''}AC${Number(idMatch[2])}`;
     let rest = line.slice(idMatch.index + idMatch[0].length).replace(/^[\s*_\]`)]*[:\-–—|.]?[\s*_`|]*/, '');
     let found: [AcceptanceCriterionStatus, string] | null = null;
     for (const [status, pattern] of STATUS_PATTERNS) {
@@ -262,7 +296,7 @@ function parseStatementLine(line: string): { id: string; status: AcceptanceCrite
     if (!found) return null;
     rest = trimTrailing(found[1].replace(/^[\s*_`]*(?:[:\-–—|,;.(]\s*)?/, ''), ' \t|*_').trim();
     // `line` is one line, so the evidence is kept as written, including the spaces within a literal.
-    return { id: `AC${Number(idMatch[1])}`, status: found[0], evidence: bound(rest, MAX_ACCEPTANCE_EVIDENCE_LENGTH) };
+    return { id, status: found[0], evidence: bound(rest, MAX_ACCEPTANCE_EVIDENCE_LENGTH) };
 }
 
 /**
@@ -304,5 +338,62 @@ export function evaluateAcceptanceCriteria(
         const statement = statements.get(criterion.id);
         if (!statement) return { ...criterion, status: 'not_addressed' };
         return { ...criterion, status: statement.status, ...(statement.evidence && { evidence: statement.evidence }) };
+    });
+}
+
+/** One top-level block of a Markdown text, as `[start, end)` offsets into that text. */
+export interface MarkdownBlock {
+    /** The mdast node type: `paragraph`, `heading`, `list`, `code`, `html`, `table`, … */
+    type: string;
+    start: number;
+    end: number;
+    /** The level of a heading; 0 for other blocks. */
+    depth: number;
+    /**
+     * Whether the block holds the "Acceptance criteria" heading
+     * `extractAcceptanceCriteria` reads: the heading itself at top level, or
+     * the block (such as a list) it is nested in.
+     */
+    acceptanceHeading: boolean;
+}
+
+/** Offset in `markdown` of a point of the parsed source, whose lines match it one to one (a capped line ends where the original ends). */
+function sourceOffset(markdown: string, parsedLines: readonly string[], starts: readonly number[], point: { line: number; column: number }): number {
+    const index = point.line - 1;
+    const end = markdown.indexOf('\n', starts[index]);
+    const lineEnd = end < 0 ? markdown.length : end;
+    if (point.column - 1 >= parsedLines[index].length) return lineEnd;
+    return Math.min(lineEnd, starts[index] + point.column - 1);
+}
+
+/**
+ * The top-level blocks of `markdown` as the GFM parser reads them, in order,
+ * with offsets into `markdown` itself, so slicing it gives the author's text
+ * unchanged. When the parse bounds leave text out, the last block parsed may
+ * be incomplete, so it is left out too, with the text past the bounds.
+ */
+export function markdownBlocks(markdown: string): MarkdownBlock[] {
+    const document = parse(markdown);
+    const parsedLines = document.source.split('\n');
+    const starts: number[] = [];
+    for (let offset = 0, line = 0; line < parsedLines.length; line++) {
+        starts.push(offset);
+        const newline = markdown.indexOf('\n', offset);
+        offset = newline < 0 ? markdown.length : newline + 1;
+    }
+    const found = findAcceptanceHeading(document.tree);
+    const criteriaOffset = found ? (found.parent.children[found.index] as Heading).position?.start.offset : undefined;
+    const nodes = document.cut ? document.tree.children.slice(0, -1) : document.tree.children;
+    return nodes.flatMap(node => {
+        if (!node.position) return [];
+        const { start, end } = node.position;
+        return [{
+            type: node.type,
+            start: sourceOffset(markdown, parsedLines, starts, start),
+            end: sourceOffset(markdown, parsedLines, starts, end),
+            depth: node.type === 'heading' ? node.depth : 0,
+            acceptanceHeading: criteriaOffset !== undefined && start.offset !== undefined && end.offset !== undefined
+                && start.offset <= criteriaOffset && criteriaOffset < end.offset,
+        }];
     });
 }

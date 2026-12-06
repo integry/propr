@@ -9,6 +9,10 @@ export const canManageInstanceStorage = (user: CurrentUser | null): user is Curr
 export const canManageHeldFollowups = (user: CurrentUser | null): user is CurrentUser =>
   user?.role === 'admin' && userHasPermission(user, 'instance.manage_runtime');
 
+/** Plugins: a durable administrator who may change instance settings, as the plugin API requires. */
+export const canManagePlugins = (user: CurrentUser | null): user is CurrentUser =>
+  user?.role === 'admin' && userHasPermission(user, 'instance.manage_settings');
+
 /** The instance's agent runtime resources (Sprites cleanup). */
 export const canManageAgentRuntime = (user: CurrentUser | null): user is CurrentUser =>
   user?.role === 'admin' && userHasPermission(user, 'instance.manage_runtime');

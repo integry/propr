@@ -89,10 +89,84 @@ After finalization, ProPR runs the planned work in a controlled way:
 
 - Implement one planned issue at a time, or let the plan run sequentially
 - Enable Epic mode with auto-merge so planned issues run one after another, each PR merging before the next issue starts
-- Pause and resume execution from the Execution view
+- Pause and resume execution from the Execution view, and bound what a run may spend with a [spend ceiling](#spend-ceiling)
 - Track each run as a task record
 - Link generated pull requests back to the source plan
 - Continue work later from the same planning context
+
+### Preflight Before An Unattended Run
+
+Starting a plan as an epic or with auto-merge runs it without someone watching each issue, so ProPR first runs a deterministic preflight on the selected issues (no model call). It runs for MCP `implement_plan` with `useEpic` or `autoMerge`, the REST implement route with either (set in the request or in the plan's execution settings), **Queue Remaining**, and Planner Studio's Start buttons. A single issue started by hand without either option has no preflight.
+
+| Check | Code | Level |
+| --- | --- | --- |
+| More issues selected than the instance setting `plan_unattended_max_issues` (default 25; 0 disables this check only) | `ISSUE_COUNT_EXCEEDED` | error |
+| A selected issue's plan item has no acceptance criteria section the review can parse (an `Acceptance criteria` heading followed by a list) | `MISSING_ACCEPTANCE_CRITERIA` | error |
+| A selected issue depends on an issue that is neither selected nor merged (or that was never published) | `UNMET_DEPENDENCY` | error |
+| A selected issue's body is under 200 characters | `SHORT_ISSUE_BODY` | warning |
+| Graph mode with more than 3 issues and no dependencies at all | `GRAPH_WITHOUT_DEPENDENCIES` | warning |
+| No spend ceiling is set on the plan and no instance default applies | `NO_SPEND_CEILING` | warning |
+
+Errors refuse the start: nothing is dispatched and no queue is created. The refusal lists every error and warning at once, each with its code, the issue number where it applies, and a message: MCP answers with error code `PREFLIGHT_FAILED` and `details.preflight`, REST with HTTP 409, `code: "PREFLIGHT_FAILED"` and `preflight: { errors, warnings }`. Warnings never refuse a start; a start that ran the preflight returns it as `preflight` (`errors`, `warnings`, `acknowledged`).
+
+To start anyway, repeat the request with `acknowledgePreflight: true`. ProPR records the acknowledgement in the plan's history as a `plan` / `preflight_acknowledged` event in the [repository event journal](../architecture/repository-event-journal.md), with the acknowledged error codes, the issues they named, who acknowledged them and whether through MCP or REST. In Planner Studio a refused start opens a dialog that lists the errors and warnings and offers **Start anyway**.
+
+To check a plan without starting it, read it: MCP `get_plan` and `GET /api/planner/drafts/{id}` include a `preflight` object for published plans that have not finished. It reports what a start of every pending issue would, in the plan's execution settings (an epic when it sets none); `assumes` names those issues and the mode. The graph-mode warning appears there only when the plan is set to graph mode.
+
+### Reviewing An Epic Pull Request
+
+Every issue's pull request is reviewed against the epic branch before it merges, so a review of the epic pull request itself (`/review`, or an [`/ultrafix`](./pr-commands.md#ultrafix) cycle) is an integration review rather than a second review of every issue. ProPR finds the epic's plan from its database and gives the reviewer the plan and progress: each plan issue with its state, pull request, dependencies and last review score. The objective becomes the plan name plus each merged issue's title and body summary. The reviewer looks for problems between issues: mismatched interfaces, duplicated helpers, inconsistent naming, earlier work a later issue broke or left dead, merged outcomes that no longer hold, and whole-epic concerns such as migration ordering, documentation and checks that fail only on the combined diff. It also sees the seam files that two or more issues changed and any commits on the epic branch that no issue review covered. Each integration problem it reports names the issues involved. If the plan cannot be found, the epic PR gets an ordinary review. See [Epic pull requests](./pr-commands.md#epic-pull-requests) for the prompt details.
+
+An epic pull request can be reviewed before every plan issue is done. Such a **partial epic review** judges only the progress so far: the reviewer is told which issues are merged and which are not yet implemented (pending or in progress), judges only the merged ones, and starts its Overall Evaluation with `Partial epic review: N of M issues merged`. Work a not-yet-implemented issue will add (a missing consumer, a stub it will fill, an interface nothing uses yet) is never a finding. A repeat review of the epic PR lists the issues merged since the previous review and concentrates on them and the seams they touch. A partial review's score is stored, but it never counts as reaching the goal: an `/ultrafix` loop whose partial review meets the goal stops with the outcome `epic_incomplete` instead of succeeding, and an epic PR whose plan still has issues that are neither merged nor skipped is not eligible for auto-merge (reason `epic_incomplete`), even with the `auto-merge` label. Run the final review once every plan issue is merged or skipped.
+
+### What A Plan Has Cost
+
+ProPR adds up what a plan has cost so far, in USD, and shows it in one place:
+
+- **Planner Studio**: the Execution view shows one line with the total (hover it for the breakdown), and each issue row shows what that issue has cost.
+- **REST API and MCP**: the plan read (`GET /api/planner/drafts/{id}`) and MCP `get_plan` return a `spend` object.
+- **CLI**: `propr plan get <draft-id>` (also `propr plan show`) prints a Spend section.
+
+All three show the same numbers. The total has three parts:
+
+- **Planning**: plan generation and refinement.
+- **Implementation**: every implementation attempt of every plan issue, including retries and provider replacements, not only the latest task of each issue.
+- **Pull requests**: follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the plan issues' pull requests, and the reviews and fixes of the epic pull request itself.
+
+`spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request), and `spend.epicPullRequest` the work on the epic pull request, so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least". Planner Studio reads the total again every minute while it is a lower bound or could not be read (keeping the last known total meanwhile), and every five minutes once it has settled, so new reviews or fixes on an existing pull request show up too.
+
+How work is linked to a plan:
+
+- Implementation tasks are matched by repository and issue number, and must have started after the plan published the issue, so an older task on a reused issue number is not counted. Replacement attempts are followed through their lineage.
+- Pull request work is matched by repository and pull request number. Tasks of another plan, or of an issue with the same number in another repository, are never counted.
+- The epic pull request is the one ProPR created or found for the plan's epic branch; its number is recorded on the plan. For older plans it is found from a follow-up or merge-conflict run on the epic branch, and work on an epic pull request that cannot be identified this way is not counted.
+- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
+
+### Spend Ceiling
+
+A plan can have a spend ceiling in USD that bounds what an unattended run may spend. Once the plan's spend (the total above) reaches the ceiling, the plan stops starting new issues and tells its owner instead of running to the end.
+
+**Setting it.** The ceiling is stored with the plan's other execution settings (`context_config.maxPlanCostUsd`):
+
+- Planner Studio: the **Spend ceiling (USD)** field under the spend line in the Execution view. Empty or `0` clears it.
+- REST: `PATCH /api/planner/drafts/{id}/execution-settings` with `maxPlanCostUsd` (`null` or `0` clears it), or `maxPlanCostUsd` on the implement route (`POST /api/planner/drafts/{id}/issues/{issueNumber}/implement`).
+- MCP: `maxPlanCostUsd` on `implement_plan`.
+
+A plan without its own ceiling uses the instance setting `default_max_plan_cost_usd` (Settings → Workflow & PR rules → Processing, `propr setting update default_max_plan_cost_usd <usd>`, or MCP `update_execution_settings`). It defaults to `0`, which means no ceiling. A plan without a ceiling and with the instance default off runs exactly as before; its spend is not even read when issues start.
+
+**What it stops.** Before the plan starts an issue (the first one, the next one of a sequential epic or auto-merge chain, a ready issue in graph mode, or a retried parallel child), ProPR compares the plan's spend with the ceiling. When spend has reached it:
+
+- the issue is not started and the plan is paused with the reason `spend_ceiling`, the spend and the ceiling;
+- the plan's owner gets one Inbox notification, "Plan paused: spend ceiling reached", with both amounts and a link to the plan (if delivering it fails, the recovery sweep delivers it later, still only once), and a `plan` / `paused` event is written to the [repository event journal](../architecture/repository-event-journal.md);
+- the Execution view shows **Paused: spend ceiling** and both amounts.
+
+However often the check runs (each webhook, the recovery sweep), one pause produces one notification and one journal event.
+
+**What it does not stop.** Tasks already running, and the review and fix cycles (`/review`, `/fix`, Ultrafix, follow-ups) of pull requests already open, are not cancelled or held: the ceiling only stops new issues from starting. The final spend can therefore exceed the ceiling by what that in-flight work costs. Starts that dispatch right away without a queue (a single issue, or the issues of a parallel start) are checked once before anything starts.
+
+**Remaining budget for each issue.** When an issue starts under a ceiling, its implementation run's [spend cap](./execution-safety.md#spend-caps) is lowered to what is left of the plan's ceiling, if that is lower than the cap it would otherwise get. With 3 USD left and a 10 USD instance run cap the run is capped at 3 USD; with 30 USD left it keeps its 10 USD cap. Once the ceiling is cleared, an issue started again runs without the plan budget it was given before.
+
+**Resuming.** Resuming a plan paused for `spend_ceiling` (**Resume** in Planner Studio, `POST /api/planner/drafts/{id}/resume`, MCP `resume_plan`) is refused while its spend is still at or above the ceiling that applies; the message names both amounts (MCP error code and REST `code`: `PLAN_SPEND_CEILING_REACHED`). Raise or clear the ceiling first, then resume: the plan continues with its next issue. Starting a plan whose spend already reached its ceiling is refused with the same message. A manual pause has no reason (`pause_reason: null`) and always resumes; `get_plan` and the REST plan read return `pause_reason`, `pause_details` and `spendCeiling` (`ceilingUsd`, `source`, `spentUsd`, `remainingUsd`, `reached`), so the two are told apart.
 
 For larger work, combine this with [Work Splitting](./work-splitting.md) so the final pull requests stay reviewable. For a step-by-step walkthrough, see the [Planner Studio tutorial](../tutorials/planner-studio.md).
 

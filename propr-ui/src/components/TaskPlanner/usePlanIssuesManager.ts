@@ -9,6 +9,7 @@ import { applyPlanIssueDefaults, resolvePlanIssueDefaultSelection } from './plan
 import { usePlanQueueActions } from './usePlanQueueActions';
 import { getRowQueueStatus } from './planQueueLabels';
 import { buildFooterStats } from './approvedPlanFooterStats';
+import { usePlanPreflightPrompt } from './usePlanPreflightPrompt';
 export type { IssueCreationProgress } from './planIssuesManagerUtils';
 
 interface UsePlanIssuesManagerProps {
@@ -117,6 +118,12 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     }
     return new Set(issues.filter(issue => issue.status === 'pending' && waiting.has(issue.issue_number)).map(issue => issue.issue_number));
   }, [executionQueue, issues]);
+
+  // An active execution runs with the settings it started with (an MCP start or an earlier session may differ
+  // from these toggles); actions on the plan send those, so they never contradict the running execution.
+  const actionSettings = useMemo(() => executionQueue?.status === 'active' && typeof executionQueue.useEpic === 'boolean'
+    ? { useEpic: executionQueue.useEpic, autoMerge: executionQueue.autoMerge ?? autoMerge }
+    : { useEpic, autoMerge }, [executionQueue, useEpic, autoMerge]);
 
   // A graph or parallel execution starts issues by readiness, not by position, so earlier unmerged issues are no ordering hazard.
   const chainExecution = useMemo(() => isChainExecution(executionQueue), [executionQueue]);
@@ -248,14 +255,13 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     return () => { unsubscribeFromDraft(draftId); unsubscribe(); };
   }, [draftId, isConnected, subscribeToDraft, unsubscribeFromDraft, onDraftUpdate, handleDraftUpdate]);
 
-  const handleImplementIssue = useCallback(async (issueNumber: number, models?: AgentModelPair[]) => {
+  const preflightPrompt = usePlanPreflightPrompt(), { offer: offerPreflight } = preflightPrompt;
+
+  const handleImplementIssue = useCallback(async function implement(issueNumber: number, models?: AgentModelPair[], acknowledgePreflight = false): Promise<void> {
     setImplementingIssue(issueNumber);
     try {
-      const options = models && models.length > 0
-        ? { models, useEpic, autoMerge }
-        : useEpic || autoMerge
-          ? { useEpic, autoMerge }
-          : undefined;
+      const settings = { ...actionSettings, ...(acknowledgePreflight ? { acknowledgePreflight } : {}) };
+      const options = models && models.length > 0 ? { models, ...settings } : settings.useEpic || settings.autoMerge ? settings : undefined;
       await implementIssue(draftId, issueNumber, options);
 
       // Preserve selected models for display during processing (if multi-agent)
@@ -267,27 +273,30 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
       await fetchIssues();
       onRefresh?.();
     } catch (err) {
+      // A refused unattended start lists its findings and offers "Start anyway" instead of failing.
+      if (offerPreflight(err, () => implement(issueNumber, models, true))) return;
       console.error('Failed to implement issue:', err);
       setError('Failed to start implementation');
     } finally {
       setImplementingIssue(null);
     }
-  }, [draftId, fetchIssues, onRefresh, useEpic, autoMerge]);
+  }, [draftId, fetchIssues, onRefresh, actionSettings, offerPreflight]);
 
-  const handleQueueRemaining = useCallback(async () => {
+  const handleQueueRemaining = useCallback(async function queueRemaining(acknowledgePreflight = false): Promise<void> {
     setQueueingRemaining(true);
     try {
-      const result = await queueRemainingIssues(draftId, { useEpic, autoMerge });
+      const result = await queueRemainingIssues(draftId, { ...actionSettings, ...(acknowledgePreflight ? { acknowledgePreflight } : {}) });
       setExecutionQueue(result.queue);
       await fetchIssues();
       onRefresh?.();
     } catch (err) {
+      if (offerPreflight(err, () => queueRemaining(true))) return;
       console.error('Failed to queue the remaining issues:', err);
       setError(err instanceof Error && err.message ? err.message : 'Failed to queue the remaining issues');
     } finally {
       setQueueingRemaining(false);
     }
-  }, [draftId, fetchIssues, onRefresh, useEpic, autoMerge]);
+  }, [draftId, fetchIssues, onRefresh, actionSettings, offerPreflight]);
 
   const getDefaultModelForAgent = useCallback((agentAlias: string | null): string | null => {
     if (!agentAlias) return null;
@@ -471,6 +480,6 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     handleAgentChange, handleModelChange,
     handleRunUltrafixChange, handleUltrafixGoalChange, handleUltrafixMaxCyclesChange,
     handleIssueMultiToggle, handleIssueMultiModelChange,
-    handleRefresh, getUnmergedIssuesBefore,
+    handleRefresh, getUnmergedIssuesBefore, preflightPrompt,
   };
 }

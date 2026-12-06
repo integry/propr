@@ -7,7 +7,7 @@ import { type ExtensionPackageCache, type InstalledPackage } from './packageCach
 import { PACKAGE_MOUNT_ROOT } from './packageLaunch.js';
 
 /**
- * Package (stdio) MCP servers on runtimes without bind mounts (Sprites, Fly
+ * npm (stdio) MCP servers on runtimes without bind mounts (Sprites, Fly
  * Machines). The worker installs and verifies each one exactly as for Docker;
  * the run then replays that verified install inside the sandbox: the same
  * package.json and package-lock.json, so every dependency is fetched from the
@@ -64,7 +64,8 @@ export async function remotePackageServer(server: ExtensionLibraryPackageServer,
 
 /**
  * The replayable install of each prepared package server, for a runtime
- * without bind mounts. A server whose lock files cannot travel follows the
+ * without bind mounts. Runtime filtering removes PyPI servers before this
+ * step. A server whose lock files cannot travel follows the
  * runtime rule: an auto-applied one leaves the set and is named in `dropped`,
  * an explicitly added one is returned in `refused` and refuses the run.
  */

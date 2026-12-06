@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, type TokenOutlierSettings } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, type TokenOutlierSettings } from '@propr/shared';
 /**
  * System Settings API
  *
@@ -30,6 +30,9 @@ const MAX_PR_REVIEW_PROMPT_LENGTH = 20000;
  */
 export const AGENT_RUN_USAGE_PAUSE_PERCENT_MIN = 50;
 export const AGENT_RUN_USAGE_PAUSE_PERCENT_MAX = 100;
+
+/** Upper bound of `plan_unattended_max_issues`. Mirrors MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
+export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
 
 /**
  * System settings configuration object.
@@ -86,6 +89,8 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    * contributor branches and ask an agent to resolve any conflicts.
    */
   auto_resolve_merge_conflicts: boolean;
+  /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
+  auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
   followup_requires_assignment: boolean;
 
@@ -145,6 +150,12 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    * Instance default per-run spend cap in USD (0 = no cap).
    */
   default_max_cost_usd?: number;
+
+  /** Instance default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none). */
+  default_max_plan_cost_usd?: number;
+
+  /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
+  plan_unattended_max_issues?: number;
 
   /**
    * Milliseconds an Ultrafix review may wait for blocking CI before the loop stops.
@@ -264,6 +275,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    * contributor branches and ask an agent to resolve any conflicts.
    */
   auto_resolve_merge_conflicts?: boolean;
+  auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
   followup_requires_assignment?: boolean;
 
@@ -320,6 +332,12 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    * Instance default per-run spend cap in USD (0 = no cap).
    */
   default_max_cost_usd?: number;
+
+  /** Instance default plan spend ceiling in USD for plans without their own maxPlanCostUsd (0 = none). */
+  default_max_plan_cost_usd?: number;
+
+  /** Largest plan an epic or auto-merge start accepts without acknowledging the preflight (0 = no limit, default 25). */
+  plan_unattended_max_issues?: number;
 
   /**
    * Milliseconds an Ultrafix review may wait for blocking CI before the loop stops.
@@ -385,6 +403,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "planner_context_model",
   "planner_generation_model",
   "auto_resolve_merge_conflicts",
+  "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
   "followup_requires_assignment",
   "model_reasoning_level",
@@ -402,6 +421,8 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
   "default_max_cost_usd",
+  "default_max_plan_cost_usd",
+  "plan_unattended_max_issues",
   "ultrafix_ci_wait_timeout_ms",
   "goal_question_max_wait_ms",
   "agent_run_usage_pause_percent",
@@ -415,6 +436,14 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "agent_network_ignore_repository_allow",
   ...TOKEN_OUTLIER_SETTING_NAMES,
 ];
+
+/** Inclusive ranges of the integer settings the config routes validate with validateStrictInt. */
+const INTEGER_SETTING_RANGES = {
+  agent_run_usage_pause_percent: [AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, AGENT_RUN_USAGE_PAUSE_PERCENT_MAX],
+  automation_unproductive_run_threshold: [AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX],
+  plan_unattended_max_issues: [0, MAX_PLAN_UNATTENDED_MAX_ISSUES],
+  auto_resolve_merge_conflicts_max_attempts: [AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX],
+} as const;
 
 /**
  * Validates if a string is a valid setting key.
@@ -506,11 +535,11 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       return Number(value);
     }
     case "agent_run_usage_pause_percent":
-    case "automation_unproductive_run_threshold": {
+    case "automation_unproductive_run_threshold":
+    case "plan_unattended_max_issues":
+    case "auto_resolve_merge_conflicts_max_attempts": {
       // Same rule as the config routes (validateStrictInt): an integer within the range.
-      const [min, max] = key === "agent_run_usage_pause_percent"
-        ? [AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, AGENT_RUN_USAGE_PAUSE_PERCENT_MAX]
-        : [AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX];
+      const [min, max] = INTEGER_SETTING_RANGES[key];
       const trimmed = value.trim();
       const parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
       if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
@@ -548,11 +577,12 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
-    case "default_max_cost_usd": {
+    case "default_max_cost_usd":
+    case "default_max_plan_cost_usd": {
       const trimmed = value.trim().replace(/^\$/, "");
       const parsed = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
       if (!Number.isFinite(parsed) || parsed > 100000) {
-        throw new Error(`Invalid value for ${key}: must be a USD amount from 0 (no cap) to 100000`);
+        throw new Error(`Invalid value for ${key}: must be a USD amount from 0 (${key === "default_max_cost_usd" ? "no cap" : "no ceiling"}) to 100000`);
       }
       return parsed;
     }

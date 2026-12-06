@@ -60,6 +60,8 @@ interface PlanIssueRowProps {
   /** The queue action in progress for this issue. */
   queueAction?: PlanQueueAction | null;
   onQueueAction?: (issueNumber: number, action: PlanQueueAction) => void;
+  /** What the issue has cost so far (implementation attempts and its pull request), when known. */
+  spendUsd?: number;
 }
 
 /** Renders the execution-queue notice only for rows that belong to an active queue; read-only rows explain blockers without actions. */
@@ -107,6 +109,7 @@ export const PlanIssueRow: React.FC<PlanIssueRowProps> = ({
   queueDependents,
   queueAction,
   onQueueAction,
+  spendUsd,
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
@@ -196,7 +199,7 @@ export const PlanIssueRow: React.FC<PlanIssueRowProps> = ({
               {getOutlineTitle(issueTitle)}
             </span>
           )}
-          <IssueMetadata issue={issue} dependsOn={dependsOn} waitingOn={waitingOn} className="order-2 ml-auto lg:order-3" />
+          <IssueMetadata issue={issue} dependsOn={dependsOn} waitingOn={waitingOn} spendUsd={spendUsd} className="order-2 ml-auto lg:order-3" />
           <div className="order-4 ml-auto flex min-w-0 items-center">
             <RowActions
               isPending={isPending}

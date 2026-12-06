@@ -3,22 +3,15 @@ import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
-    submissionTriggerEvents, claimIssueExecution, markIssueExecutionEnqueued,
+    submissionTriggerEvents, settleDispatchedIssueCommand, claimIssueExecution, markIssueExecutionEnqueued, generateCorrelationId, parentScopeFromIssueBody,
+    getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, UnknownAgentAliasError,
+    getDefaultModel, resolveLlmLabel, resolveCustomLabel, getAllCustomLabels,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
-    type RunReceiptFence, type TriggerLabelEvent, type DispatchQueue,
+    type RunReceiptFence, type TriggerLabelEvent, type DispatchQueue, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
-import { generateCorrelationId, parentScopeFromIssueBody } from '@propr/core';
 import { childOptions, claimChildren, hasOwnChildIds, isSupersededDispatch, type IssueExecutionStore } from './issueDispatchChildren.js';
 import { resolveDefaultAgentForDispatcher, resolveDispatchTargets, type CurrentIssueData, type DispatchTargetDeps } from './issueDispatchTargets.js';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { getAuthenticatedOctokit } from '@propr/core';
-import { withRetry, retryConfigs } from '@propr/core';
-import { validateRepositoryInfo } from '@propr/core';
-import type { RepoValidationResult } from '@propr/core';
-
-type RepoValidation = RepoValidationResult;
-import { issueQueue, type IssueJobData, type JobResult } from '@propr/core';
-import { getDefaultModel, resolveLlmLabel, resolveCustomLabel, getAllCustomLabels, UnknownAgentAliasError } from '@propr/core';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
 type IssueQueueAdd = typeof issueQueue.add;
@@ -71,6 +64,15 @@ export interface DispatcherDeps extends DispatchTargetDeps {
     registerRequest?: (issueRef: IssueJobData) => Promise<void>;
     /** The execution records of the issue's dispatches; a job without a dispatch record adds its children without them. */
     executions?: IssueExecutionStore;
+    /**
+     * Marks the issue's plugin command intent this job names (`pluginCommandIntent`)
+     * as carried, before any child is added: the intake's own settlement of it may
+     * have failed after queueing this job. Resolves `retired` when ProPR gave the
+     * command up (it was reported as not started) after this job was queued with
+     * it; the job then runs without the command. Rejects when the intent cannot be
+     * settled, failing this attempt so its retry settles it before starting work.
+     */
+    settleIssueCommand?: (issueRef: IssueJobData) => Promise<IssueCommandSettlement>;
 }
 
 export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult> {
@@ -94,6 +96,11 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
         getAllCustomLabels,
         resolveDefaultAgentForDispatcher,
         saveDispatchData: (dispatchJob, data) => dispatchJob.updateData(data),
+        // Loaded on use, like registerRequest: the worker's Redis connection holds the intake's records.
+        settleIssueCommand: async issue => {
+            const { redisClient } = await import('./issueJob/config.js');
+            return settleDispatchedIssueCommand(redisClient, issue);
+        },
         // Loaded on use: the obligation module opens the worker's Redis connection.
         registerRequest: async issue => {
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
@@ -269,11 +276,6 @@ function isLastAttempt(job: Job<IssueJobData>): boolean {
     return (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1);
 }
 
-/** A retried dispatch keeps its job ID, so children it re-adds stay siblings of the first ones. */
-function dispatchIdOf(job: Job<IssueJobData>, correlationId: string): string {
-    return job.id ?? correlationId;
-}
-
 /**
  * The issue's labels when this dispatch first ran, saved before any child is added. A retry
  * reuses them: a child it adds late is not made stale by a sibling that already labelled the issue done.
@@ -289,6 +291,22 @@ async function firstDispatchLabels(job: Job<IssueJobData>, storedData: IssueJobD
 function admissionParentLink(issue: CurrentIssueData, target: IssueJobData): Pick<IssueJobData, 'agentAdmissionParent'> {
     const scope = parentScopeFromIssueBody((issue.data as { body?: unknown }).body, target);
     return { agentAdmissionParent: scope };
+}
+
+/**
+ * No child carries a plugin command until the intent the job names is settled,
+ * so a later label event cannot attach the same command to other work. A
+ * command ProPR reported as not started is dropped from the job, and from the
+ * data it saves for its retries, before any child copies it.
+ */
+async function settleCarriedCommand(issueRef: IssueJobData, storedData: IssueJobData, deps: DispatcherDeps, log: Logger): Promise<void> {
+    if (!issueRef.pluginCommandIntent || !deps.settleIssueCommand) return;
+    if (await deps.settleIssueCommand(issueRef) !== 'retired') return;
+    log.info({ issue: issueRef.number, command: issueRef.pluginCommand?.command }, 'The plugin command this job carries was reported as not started; dispatching the issue without it');
+    for (const data of [issueRef, storedData]) {
+        delete data.pluginCommand;
+        delete data.pluginCommandIntent;
+    }
 }
 
 async function handleDispatchFailure(
@@ -337,9 +355,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
     let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
     let currentIssueData: CurrentIssueData;
-    let repoValidation: RepoValidation;
+    let repoValidation: RepoValidationResult;
 
     try {
+        await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
         octokit = await deps.withRetry(
             () => deps.getAuthenticatedOctokit(),
             { ...deps.retryConfigs.githubApi, correlationId },
@@ -383,7 +402,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     modelLabel: agentModel.label,
                     reasoningLevel,
                     isChildJob: true,
-                    dispatchId: dispatchIdOf(job, correlationId),
+                    // A retried dispatch keeps its job ID so re-added children remain siblings.
+                    dispatchId: jobId ?? correlationId,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

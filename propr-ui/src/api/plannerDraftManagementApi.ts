@@ -25,6 +25,8 @@ export const reviseDraft = async (draftId: string): Promise<ReviseDraftResponse>
 export interface PauseResumeResponse {
   paused: boolean;
   pausedAt: string | null;
+  /** `spend_ceiling` for a pause made by the plan spend ceiling; null for a manual pause. */
+  pauseReason?: string | null;
 }
 
 /**

@@ -80,6 +80,22 @@ test('a label-started issue task launches with matching read servers and skills;
   assert.deepEqual(none.event.servers, []);
 });
 
+test('a run created before a sync replaced its explicit skill launches the replacement as an explicit item', async t => {
+  const { store, save, run, bundle } = await fixture(t);
+  await save({ servers: [], skills: [{ bundleId: bundle.id, enabled: true, repositories: [], agents: [], autoApply: false }] });
+  const next = await store.importSkill('1', [...skillFiles(), { path: 'extra.md', content: 'djI=' }], { kind: 'archive', filename: 'skill.tar' });
+  const replaced = await store.replaceSkillBundle('1', bundle.id, next.id);
+  assert.deepEqual(replaced?.replacedSkills, { [bundle.id]: next.id });
+  const launched = await run({ autoApply: true, servers: [], skills: [bundle.id], repositories: ['team/repo'], allowWrite: false });
+  assert.equal(launched.launched.skills, true);
+  assert.deepEqual(launched.event.added.skills, ['release-notes']);
+  assert.deepEqual(launched.event.skipped, []);
+  // The record survives unrelated revisions and ends with the bundle it points at.
+  await store.setItemEnabled('1', { kind: 'skill', bundleId: next.id }, false);
+  assert.deepEqual((await store.readLibrary('1')).replacedSkills, { [bundle.id]: next.id });
+  assert.equal((await save({ servers: [], skills: [] })).replacedSkills, undefined);
+});
+
 test('a Vibe run registers its skill bundles natively and reaches gateway servers with a bearer token environment name', async t => {
   const { database, store, save, bundle, root } = await fixture(t);
   await save({ servers: [server()], skills: [{ bundleId: bundle.id, enabled: true, repositories: [], agents: [], autoApply: true }] });

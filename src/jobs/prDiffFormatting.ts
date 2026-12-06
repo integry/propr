@@ -45,6 +45,8 @@ export function formatPRDiffWithMetadata(files: PRFile[], maxChars: number = 100
 export interface PreparedPRDiffFile {
     filename: string;
     section: string;
+    /** Review-priority tier (lower is reviewed first); files are already sorted by it. */
+    tier?: number;
 }
 
 /**
@@ -67,6 +69,24 @@ export interface PreparedPRDiff {
     missingPatchFiles: string[];
     /** Files dropped by the in-memory diff size guard, not by token capacity. */
     ioGuardOmittedFiles: string[];
+    /**
+     * Files a reviewer's budget keeps ahead of the other files of their tier
+     * (an epic review's seam and unreviewed files). Changes only which files
+     * are kept, never the order of the diff text.
+     */
+    priorityFiles?: ReadonlySet<string>;
+}
+
+/**
+ * The order in which a reviewer's budget retains files: the prepared order,
+ * with priority files moved ahead of the other files of their tier.
+ */
+export function diffRetentionOrder(prepared: PreparedPRDiff): PreparedPRDiffFile[] {
+    const priority = prepared.priorityFiles;
+    if (!priority || priority.size === 0) return prepared.files;
+    const rank = (file: PreparedPRDiffFile): number => (priority.has(file.filename) ? 0 : 1);
+    // Stable: within a tier and priority, the size order of `preparePRDiff` holds.
+    return [...prepared.files].sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0) || rank(a) - rank(b));
 }
 
 export interface AssembledPRDiff {
@@ -80,7 +100,13 @@ export interface AssembledPRDiff {
     omittedFiles: string[];
 }
 
-export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): PreparedPRDiff {
+/**
+ * Prepare every patch that fits the in-memory I/O guard. Patches are selected
+ * for the guard in retention order (see `diffRetentionOrder`), so a priority
+ * file of an epic review is kept ahead of the other files of its tier; the
+ * diff text and the omission list keep the size order either way.
+ */
+export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number, priorityFiles?: ReadonlySet<string>): PreparedPRDiff {
     const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
     const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
     const prepared: PreparedPRDiff = {
@@ -89,9 +115,10 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): Prepare
         files: [],
         missingPatchFiles: [],
         ioGuardOmittedFiles: [],
+        ...(priorityFiles && priorityFiles.size > 0 && { priorityFiles }),
     };
-    let currentSize = 0;
 
+    const candidates: PreparedPRDiffFile[] = [];
     for (const file of [...files].sort(comparePRFilesForReview)) {
         // GitHub omits `patch` for text diffs that exceed its per-file limit.
         // A placeholder is not review coverage: fail closed by reporting the
@@ -100,14 +127,19 @@ export function preparePRDiff(files: PRFile[], ioGuardMaxChars: number): Prepare
             prepared.missingPatchFiles.push(file.filename);
             continue;
         }
+        candidates.push({ filename: file.filename, section: formatPRFileDiffSection(file), tier: reviewPriority(file) });
+    }
 
-        const section = formatPRFileDiffSection(file);
-        if (currentSize + section.length > ioGuardMaxChars) {
-            prepared.ioGuardOmittedFiles.push(file.filename);
-            continue;
-        }
-        prepared.files.push({ filename: file.filename, section });
-        currentSize += section.length;
+    const kept = new Set<PreparedPRDiffFile>();
+    let currentSize = 0;
+    for (const candidate of diffRetentionOrder({ ...prepared, files: candidates })) {
+        if (currentSize + candidate.section.length > ioGuardMaxChars) continue;
+        kept.add(candidate);
+        currentSize += candidate.section.length;
+    }
+    for (const candidate of candidates) {
+        if (kept.has(candidate)) prepared.files.push(candidate);
+        else prepared.ioGuardOmittedFiles.push(candidate.filename);
     }
 
     return prepared;

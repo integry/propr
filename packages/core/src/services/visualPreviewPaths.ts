@@ -1,7 +1,18 @@
 import { VISUAL_PREVIEW_DIRECTORY, VISUAL_PREVIEW_SOURCE_DIRECTORY } from '@propr/shared';
+import type { VisualPreviewSettings, VisualPreviewType } from '../config/configManager.js';
 
 export { VISUAL_PREVIEW_DIRECTORY, VISUAL_PREVIEW_SOURCE_DIRECTORY };
 export const VISUAL_PREVIEW_MANIFEST = `${VISUAL_PREVIEW_DIRECTORY}/manifest.json`;
+export const VISUAL_PREVIEW_TYPES = ['image', 'video'] as const;
+
+/**
+ * Types a run may publish: those captured on the agent's own initiative plus
+ * those a user may request explicitly.
+ */
+export function publishableVisualPreviewTypes(settings: VisualPreviewSettings): VisualPreviewType[] {
+  const requestable: readonly VisualPreviewType[] = settings.requestableTypes ?? VISUAL_PREVIEW_TYPES;
+  return VISUAL_PREVIEW_TYPES.filter(type => settings.types.includes(type) || requestable.includes(type));
+}
 
 /**
  * Worktree-local visual preview artifacts. These paths are runtime output and

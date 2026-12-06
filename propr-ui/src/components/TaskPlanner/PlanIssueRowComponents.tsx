@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { IssueSpendBadge } from './PlanSpendLine';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ExternalLink, GitPullRequest, MessageSquare, Gauge, Play, Loader2, Eye, ChevronDown, StickyNote } from 'lucide-react';
@@ -425,22 +426,22 @@ const IssueRefs: React.FC<{ prefix: string; issues: number[] }> = ({ prefix, iss
 
 /** Secondary row facts (prerequisites, PR link, follow-ups, review scores). Agent and action live in RowActions' fixed columns. */
 /** `dependsOn`: issues this one starts after; `waitingOn`: prerequisites not merged yet that a pending issue still waits for. Both lists are unbounded, so they wrap. */
-export interface IssueMetadataProps { issue: PlanIssue; dependsOn?: number[]; waitingOn?: number[]; className?: string }
-export const IssueMetadata: React.FC<IssueMetadataProps> = ({ issue, dependsOn = [], waitingOn = [], className = '' }) => {
+/** `spendUsd`: what the issue has cost so far, shown last once it is above zero. */
+export interface IssueMetadataProps { issue: PlanIssue; dependsOn?: number[]; waitingOn?: number[]; className?: string; spendUsd?: number }
+export const IssueMetadata: React.FC<IssueMetadataProps> = ({ issue, dependsOn = [], waitingOn = [], className = '', spendUsd = 0 }) => {
   const prUrl = issue.pr_number ? `https://github.com/${issue.repository}/pull/${issue.pr_number}` : null;
   const reviewScores = issue.review_scores ?? [];
   const after = prerequisitesLabel(dependsOn);
-  if (!prUrl && issue.followup_count <= 0 && reviewScores.length === 0 && !after) return null;
+  if (!prUrl && issue.followup_count <= 0 && reviewScores.length === 0 && !after && spendUsd <= 0) return null;
 
   return (
     <div className={`flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs sm:gap-x-3 ${className}`}>
       {after && <span data-testid="plan-issue-prerequisites" className="min-w-0 max-w-full text-right text-slate-500" title={`Starts after ${issueList(dependsOn)}`}>
-        <IssueRefs prefix="After" issues={dependsOn} />
-        {waitingOn.length > 0 && <span data-testid="plan-issue-waiting-on" className="text-amber-700"> · <IssueRefs prefix="waiting on" issues={waitingOn} /></span>}
-      </span>}
+        <IssueRefs prefix="After" issues={dependsOn} />{waitingOn.length > 0 && <span data-testid="plan-issue-waiting-on" className="text-amber-700"> · <IssueRefs prefix="waiting on" issues={waitingOn} /></span>}</span>}
       {prUrl && <PrLink prUrl={prUrl} prNumber={issue.pr_number!} />}
       {issue.followup_count > 0 && <span className="hidden whitespace-nowrap sm:block"><FollowupCount count={issue.followup_count} /></span>}
       {reviewScores.length > 0 && <span className="hidden whitespace-nowrap sm:block"><ReviewScoreTrace scores={reviewScores} /></span>}
+      <IssueSpendBadge usd={spendUsd} />
     </div>
   );
 };

@@ -48,6 +48,51 @@ async function runtimeFixture(page: Page, runtime: AgentExecutionRuntimeCapabili
   } }));
 }
 
+for (const runtime of [docker, sprites, fly]) {
+  test(`PyPI server compatibility is shown in the Extension Library on ${runtime.runtime}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await installSettingsFixture(page);
+    await runtimeFixture(page, runtime);
+    await page.route('**/api/instance/extensions/v1**', route => route.fulfill({ json: {
+      instanceId: 'fixture', bundles: [], catalog: [], library: {
+        version: 1, revision: 1, servers: [{
+          kind: 'package', ecosystem: 'pypi', name: 'world-clock', package: 'mcp-server-time', version: '2026.11.27',
+          enabled: true, autoApply: true, capability: 'read', tools: ['get_current_time'], args: [], env: [],
+          secretEnv: [], repositories: [], agents: [],
+        }], skills: [], skillBundles: [], secrets: {},
+      },
+    } }));
+    await page.goto('/settings?tab=agent-extensions');
+    const library = page.getByRole('region', { name: 'MCP servers', exact: true });
+    const row = library.getByTestId('extension-server');
+    await expect(row.getByText('world-clock')).toBeVisible();
+    const note = 'PyPI servers run only on the Docker runtime; on Sprites and Fly Machines they are skipped.';
+    await expect(row.getByText(note)).toHaveCount(runtime.bindMounts ? 0 : 1);
+    if (process.env.PROPR_CAPTURE_PREVIEWS && runtime === fly) {
+      await mkdir('../.propr/previews', { recursive: true });
+      await library.screenshot({ animations: 'disabled', path: '../.propr/previews/pypi-runtime-library.png' });
+    }
+
+    await library.getByRole('button', { name: 'Add server' }).click();
+    const form = library.getByTestId('extension-server-form');
+    const serverType = form.getByLabel('Server type');
+    await expect(form.getByText(note)).toHaveCount(runtime.bindMounts ? 0 : 1);
+    await serverType.selectOption({ label: 'Local package (PyPI)' });
+    await expect(serverType.locator('option:checked')).toHaveText('Local package (PyPI)');
+    await expect(form.getByText(note)).toHaveCount(runtime.bindMounts ? 0 : 1);
+    if (process.env.PROPR_CAPTURE_PREVIEWS && runtime === fly) {
+      await form.getByLabel(/^Server name/).fill('team-clock');
+      await form.getByLabel('Package', { exact: true }).fill('mcp-server-time');
+      await form.getByLabel('Exact version', { exact: true }).fill('2026.11.27');
+      await form.getByRole('heading', { name: 'Add server' }).scrollIntoViewIfNeeded();
+      const bounds = (await form.boundingBox())!;
+      await page.screenshot({
+        animations: 'disabled', clip: { ...bounds, height: 480 }, path: '../.propr/previews/pypi-runtime-form.png',
+      });
+    }
+  });
+}
+
 test('MCP settings on Fly with Sprites shows the public OAuth endpoint', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installSettingsFixture(page);
@@ -187,7 +232,10 @@ test('Fly Machines shows the workspace requirement in New Goal and effective res
   await page.route('**/api/goals/capabilities', route => route.fulfill({ json: { agents: [] } }));
   await page.route(url => url.pathname === '/api/task-submission-extensions', route => route.fulfill({ json: {
     qualified: true, revision: 1, servers: [], skills: [],
-    runtimeHints: { runtime: 'fly-machines', restrictedNetwork: 'refused', droppedExtensions: ['Repository metadata'], droppedCatalogStdio: ['Repository metadata'] },
+    runtimeHints: {
+      runtime: 'fly-machines', restrictedNetwork: 'refused', droppedExtensions: ['Repository metadata', 'world-clock'],
+      droppedCatalogStdio: ['Repository metadata'], droppedPypi: ['world-clock'],
+    },
   } }));
   await page.goto('/goals?new=1');
   const goal = page.getByRole('dialog', { name: 'New goal' });
@@ -200,6 +248,12 @@ test('Fly Machines shows the workspace requirement in New Goal and effective res
   await expect(page.getByText(/Fly Machines refuses runs in this repository/)).toBeVisible();
   await page.locator('summary', { hasText: 'Advanced Options' }).click();
   await expect(page.getByText(/Preinstalled stdio servers need Docker/)).toBeVisible();
+  const extensionsNote = page.getByRole('note').filter({ hasText: 'PyPI MCP servers need Docker with bind mounts.' });
+  await expect(extensionsNote).toContainText('Fly Machines cannot apply these extensions. This run will omit Repository metadata, world-clock.');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await extensionsNote.screenshot({ animations: 'disabled', path: '../.propr/previews/pypi-runtime-new-task.png' });
+  }
   await capture(page, 'fly-new-task', page.getByText(/Fly Machines refuses runs in this repository/));
 });
 

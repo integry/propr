@@ -6,7 +6,7 @@ import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
 import { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevaluatePRAutoMerge } from './checkRunHandler.js';
-import { clearUltrafixLoopState, getUltrafixStateRedis } from './checkRunHelpers.js';
+import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './checkRunHelpers.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
@@ -16,10 +16,8 @@ import { handlePullRequestConflictDetection, handlePushConflictDetection } from 
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
 import { classifyPullRequestStatusEdit, signalPullRequestStatusFromWebhook } from './pullRequestStatusWebhook.js';
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
-import {
-    getRepositoryFullName, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
-    isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent,
-} from './webhookPayloadGuards.js';
+import { getRepositoryFullName, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
+    isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent } from './webhookPayloadGuards.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
 import { ACCEPTED_NO_SEAT_DISPOSITION, ROUTING_HUB_PROTOCOL_VERSION, normalizeDisposition, type DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
@@ -212,8 +210,9 @@ async function clearStateForCurrentUltrafixLabelRemoval(
                 throw error;
             }
         },
-        () => clearUltrafixLoopState(owner, repo, prNumber),
+        () => clearUltrafixLoopStateForLabelRemoval(owner, repo, prNumber),
     );
+    if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
     if (result === 'label_present') {
         log.info(
             { owner, repo, prNumber },
@@ -249,13 +248,16 @@ async function handlePullRequestComment(
         return ACCEPTED_NO_SEAT_DISPOSITION;
     }
 
-    const reason = eventType === 'issue_comment' ? 'unsupported_comment_action' : 'unsupported_review_comment_action';
-    return { status: 'ignored', reason };
+    return { status: 'ignored', reason: eventType === 'issue_comment' ? 'unsupported_comment_action' : 'unsupported_review_comment_action' };
 }
 
 async function handleIssueComment(payload: IssueCommentEvent, correlationId: string, blocker?: AgentIntakeBlocker): Promise<DeliveryDisposition> {
-    if (!('pull_request' in payload.issue && payload.issue.pull_request)) return { status: 'ignored', reason: 'not_pull_request_comment' };
-    return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
+    if ('pull_request' in payload.issue && payload.issue.pull_request) return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
+    if (blocker || payload.action !== 'created') return { status: 'ignored', reason: 'not_pull_request_comment' };
+
+    // Load the plugin command dependencies only for new comments on issues.
+    const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
+    return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
 }
 
 /**

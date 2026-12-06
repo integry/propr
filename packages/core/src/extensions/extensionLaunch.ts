@@ -32,7 +32,8 @@ function launchContextFor(config: Pick<AgentConfig, 'alias' | 'type' | 'cliVersi
   const request = options.extensions!;
   return {
     agentAlias: config.alias, runtime: config.type, cliVersion: config.cliVersionResolved ?? null, repositories: request.repositories ?? [`${options.issueRef.repoOwner}/${options.issueRef.repoName}`],
-    allowWrite: request.allowWrite === true, autoApply: request.autoApply, additional: { servers: request.servers, skills: request.skills }, maxServers,
+    allowWrite: request.allowWrite === true, ...(request.allowWrite === true && request.writeServers ? { writeServers: [...request.writeServers] } : {}),
+    autoApply: request.autoApply, additional: { servers: request.servers, skills: request.skills }, maxServers,
   };
 }
 export interface ExtensionLaunchHooks {
@@ -94,14 +95,17 @@ async function executeWithoutExtensionRuntime(config: AgentConfig, options: Agen
   return execute({ ...options, extensions: null });
 }
 // eslint-disable-next-line complexity, max-params -- extension authority, staging and physical launch fencing share one cleanup boundary
-export async function executeWithExtensions(config: AgentConfig, options: AgentTaskOptions, execute: (options: AgentTaskOptions) => Promise<AgentExecutionResult>, store = new ExtensionLibraryStore(db), hooks: ExtensionLaunchHooks = {}): Promise<AgentExecutionResult> {
-  if (!options.extensions) return execute(options);
-  const explicit = options.extensions.servers.length + options.extensions.skills.length > 0;
-  if (options.executionMode === 'goal' || !options.taskId) {
+export async function executeWithExtensions(config: AgentConfig, requested: AgentTaskOptions, execute: (options: AgentTaskOptions) => Promise<AgentExecutionResult>, store = new ExtensionLibraryStore(db), hooks: ExtensionLaunchHooks = {}): Promise<AgentExecutionResult> {
+  if (!requested.extensions) return execute(requested);
+  const explicit = requested.extensions.servers.length + requested.extensions.skills.length > 0;
+  if (requested.executionMode === 'goal' || !requested.taskId) {
     if (explicit) throw new ExtensionError(400, 'Extensions require an isolated task run');
-    return execute({ ...options, extensions: null });
+    return execute({ ...requested, extensions: null });
   }
-  if (!agentRuntimeSupportsExtensions(config.type, config.cliVersionResolved)) return executeWithoutExtensionRuntime(config, options, execute, store, explicit);
+  if (!agentRuntimeSupportsExtensions(config.type, config.cliVersionResolved)) return executeWithoutExtensionRuntime(config, requested, execute, store, explicit);
+  // Later steps tell explicit items from automatic ones by id, so they need the ids a sync may have moved them to.
+  const { taskId, extensions } = requested;
+  const options = { ...requested, taskId, extensions: { ...extensions, skills: await store.currentSkills(extensions.skills) } };
   // The run's own MCP servers count against the per-run server limit first.
   const existing = options.toolPolicy?.mcpServers ?? [];
   let resolved: Awaited<ReturnType<typeof resolveRunExtensions>>;

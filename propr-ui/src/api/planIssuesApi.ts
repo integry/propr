@@ -73,6 +73,40 @@ export interface ImplementIssueOptions {
   epicExecution?: 'sequential' | 'graph';
   /** A graph epic's in-flight limit (1-20); omitted is unbounded. */
   maxParallel?: number;
+  /** Start an epic or auto-merge run despite preflight errors; the server records the acknowledgement. */
+  acknowledgePreflight?: boolean;
+}
+
+/** One finding of the plan start preflight. */
+export interface PlanPreflightFinding {
+  code: string;
+  level: 'error' | 'warning';
+  /** The issue the finding is about; null for plan-wide findings. */
+  issueNumber: number | null;
+  message: string;
+}
+
+export interface PlanPreflightFindings {
+  errors: PlanPreflightFinding[];
+  warnings: PlanPreflightFinding[];
+}
+
+/** An epic or auto-merge start the server refused before starting anything. */
+export class PlanPreflightRefusedError extends Error {
+  constructor(message: string, readonly preflight: PlanPreflightFindings) {
+    super(message);
+    this.name = 'PlanPreflightRefusedError';
+  }
+}
+
+/** Throws PlanPreflightRefusedError for a 409 `PREFLIGHT_FAILED`; other responses go to handleApiResponse. */
+async function throwIfPreflightRefused(response: Response): Promise<void> {
+  if (response.status !== 409 || typeof response.clone !== 'function') return;
+  const body = await response.clone().json().catch(() => null) as { code?: unknown; error?: unknown; preflight?: PlanPreflightFindings } | null;
+  if (body?.code !== 'PREFLIGHT_FAILED' || !body.preflight) return;
+  throw new PlanPreflightRefusedError(typeof body.error === 'string' ? body.error : 'The plan start preflight found errors.', {
+    errors: body.preflight.errors ?? [], warnings: body.preflight.warnings ?? [],
+  });
 }
 
 /**
@@ -113,6 +147,8 @@ export interface PaginatedPlanIssuesResponse {
 export interface ImplementIssueResponse {
   success: boolean;
   message: string;
+  /** Present when the start ran the preflight (epic or auto-merge). */
+  preflight?: PlanPreflightFindings & { acknowledged: boolean };
 }
 
 /**
@@ -165,6 +201,7 @@ export const implementIssue = async (
       credentials: 'include'
     }
   );
+  await throwIfPreflightRefused(response);
   await handleApiResponse(response);
   return response.json();
 };
@@ -190,6 +227,9 @@ export interface PlanExecutionQueue {
   executionMode?: PlanExecutionMode;
   /** Most issues in flight at once (1 for sequential, null when unbounded). */
   maxParallel?: number | null;
+  /** Whether the execution runs as an epic, and whether its PRs auto-merge. Older servers omit them. */
+  useEpic?: boolean;
+  autoMerge?: boolean;
   /** Per-issue state in queue order; blocked issues carry a structured reason kind. */
   issueStates?: Array<{
     issue: number;
@@ -226,7 +266,7 @@ export const getPlanExecutionQueue = async (draftId: string): Promise<PlanExecut
  */
 export const queueRemainingIssues = async (
   draftId: string,
-  options: Pick<ImplementIssueOptions, 'useEpic' | 'autoMerge'> = {}
+  options: Pick<ImplementIssueOptions, 'useEpic' | 'autoMerge' | 'acknowledgePreflight'> = {}
 ): Promise<{ queued: number[]; alreadyQueued: boolean; queue: PlanExecutionQueue | null }> => {
   const response = await apiFetch(`${API_BASE_URL}/api/planner/drafts/${draftId}/execution-queue`, {
     method: 'POST',
@@ -234,6 +274,7 @@ export const queueRemainingIssues = async (
     credentials: 'include',
     body: JSON.stringify(options),
   });
+  await throwIfPreflightRefused(response);
   await handleApiResponse(response);
   return response.json();
 };

@@ -110,6 +110,9 @@ describe('buildReviewComment', () => {
         assert.ok(comment.includes('`/fix F3 S5`'));
         assert.ok(comment.includes('implemented only when you name them'));
         assert.ok(comment.includes('never relax a merge blocker'));
+        // The hint also names /scope for settling scope without a fix run.
+        assert.ok(comment.includes('comment `/scope <decision>`'));
+        assert.ok(comment.includes('treat it as an authorized follow-up request'));
         assert.ok(!comment.includes('/fix include S'));
     });
 

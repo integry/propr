@@ -75,6 +75,17 @@ describe('agent bundle content files', () => {
         );
     });
 
+    test('Dockerfile.agent builds without BuildKit', () => {
+        // The worker image has docker-cli but no buildx, so its custom-bundle
+        // build runs on the legacy builder, which rejects these features.
+        const logical = fs.readFileSync(path.join(repoRoot, 'Dockerfile.agent'), 'utf8').replace(/^\s*#.*\n/gm, '').replace(/\\\n/g, ' ');
+        assert.deepEqual(logical.split('\n').filter(line =>
+            /^\s*(?:COPY|ADD)\s(?:\S+\s+)*?--(?:chmod|link|exclude|parents)\b/i.test(line)
+            || /^\s*RUN\s+(?:--\S+\s+)*--(?:mount|network|security)\b/i.test(line)
+            || /^\s*(?:COPY|ADD|RUN)\s.*<<-?["']?[A-Za-z_]/i.test(line)
+        ), []);
+    });
+
     test('build-context parser follows continuations and skips stage copies', () => {
         const dockerfile = [
             'FROM base AS final',

@@ -1,14 +1,15 @@
 /**
  * The durable repository change-event journal (`repository_events`).
  *
- * Each row records one persisted change to a pull request, an epic queue or a
- * plan issue. `seq` is the cursor: it only grows, and a reader that remembers
+ * Each row records one persisted change to a pull request, an epic queue, a
+ * plan issue or a task. `seq` is the cursor: it only grows, and a reader that remembers
  * the last `seq` it handled resumes from there. Payloads carry identifiers and
- * small scalars only, never PR bodies, comment text, diffs or log excerpts.
+ * small scalars only, never PR bodies, comment text, diffs, prompts, tool
+ * output or log excerpts.
  */
 
 /** Record kinds the journal covers. Additive: append, never reorder. */
-export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue'] as const;
+export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task'] as const;
 export type RepositoryEventDomain = (typeof REPOSITORY_EVENT_DOMAINS)[number];
 
 export const PULL_REQUEST_EVENT_TYPES = [
@@ -29,11 +30,20 @@ export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
 export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
 
+/** Plan-level events; the entity is the plan (draft) id. */
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused'] as const;
+export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
+
+export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
+export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
+
 /** The event types each domain accepts. */
 export const REPOSITORY_EVENT_TYPES: { readonly [D in RepositoryEventDomain]: readonly string[] } = {
   pull_request: PULL_REQUEST_EVENT_TYPES,
   epic_queue: EPIC_QUEUE_EVENT_TYPES,
   plan_issue: PLAN_ISSUE_EVENT_TYPES,
+  plan: PLAN_EVENT_TYPES,
+  task: TASK_EVENT_TYPES,
 };
 
 export function isRepositoryEventType(domain: unknown, type: unknown): boolean {
@@ -46,7 +56,15 @@ export function isRepositoryEventType(domain: unknown, type: unknown): boolean {
  * How an Ultrafix loop ended. Shared by the MCP command progress view, which
  * reconstructs it from task history, and the journal's `ultrafix_ended` event.
  */
-export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed'] as const;
+/**
+ * `epic_incomplete`: a partial epic review (the epic PR's plan still had issues
+ * neither merged nor skipped) met the goal. The run ended, but not as a success.
+ *
+ * `findings_disputed`: a finding a fix cycle declined was raised again, the next
+ * fix cycle did not resolve it, and a review raised it a third time. The
+ * implementer and the reviewer disagree and a person must decide; not a success.
+ */
+export const ULTRAFIX_OUTCOMES = ['goal_reached', 'cycles_exhausted', 'style_findings_only', 'stopped', 'failed', 'epic_incomplete', 'findings_disputed'] as const;
 export type UltrafixOutcome = (typeof ULTRAFIX_OUTCOMES)[number];
 
 export function isUltrafixOutcome(value: unknown): value is UltrafixOutcome {
@@ -61,6 +79,12 @@ export interface ReviewScoredEventPayload {
   source: 'review' | 'ultrafix';
   cycle: number | null;
   reviewerModel: string | null;
+  /** Present only for a review of an epic PR whose plan resolved: true when the epic was incomplete. */
+  epicPartial?: boolean;
+  /** Plan issues merged into the epic branch when reviewed; present with `epicPartial`. */
+  epicMergedCount?: number | null;
+  /** Plan issues of the epic; present with `epicPartial`. */
+  epicTotalCount?: number | null;
 }
 
 /** Payload of `pull_request` / `ultrafix_started`. */
@@ -98,13 +122,63 @@ export interface PlanIssueStatusChangedEventPayload {
   to: string;
 }
 
+/** What a journaled task does. Task types outside these kinds (goals, imports) are not journaled. */
+export const TASK_EVENT_KINDS = ['implementation', 'follow-up', 'review', 'merge-conflict', 'automation'] as const;
+export type TaskEventKind = (typeof TASK_EVENT_KINDS)[number];
+
+/** The journal kind of a stored task type (`tasks.task_type`, `issueRef.type`), or null when it is not journaled. */
+export function taskEventKind(taskType: unknown): TaskEventKind | null {
+  switch (taskType ?? 'issue') {
+    case 'issue': return 'implementation';
+    case 'pr-comment': return 'follow-up';
+    case 'review': return 'review';
+    case 'merge_conflict': return 'merge-conflict';
+    case 'agent-run': return 'automation';
+    default: return null;
+  }
+}
+
+/** Terminal `task` event types. */
+export const TASK_TERMINAL_EVENT_TYPES = ['completed', 'failed', 'cancelled'] as const satisfies readonly TaskEventType[];
+
+/** How a terminal task touched a pull request: `opened` a new one, `updated` an existing one, or neither (null). */
+export type TaskEventPullRequestOutcome = 'opened' | 'updated' | null;
+
+/**
+ * Payload of every `task` event. Identifiers and coded scalars only: never
+ * prompt text, agent or tool output, logs, comments or file contents.
+ */
+export interface TaskEventPayload {
+  taskId: string;
+  kind: TaskEventKind;
+  issueNumber: number | null;
+  prNumber: number | null;
+  agent: string | null;
+  model: string | null;
+  /** Retry attempts recorded on the task so far. */
+  attempts: number;
+}
+
+/** Payload of `task` / `completed`, `failed` and `cancelled`. */
+export interface TaskTerminalEventPayload extends TaskEventPayload {
+  /** The terminal state: `completed`, `failed` or `cancelled`. */
+  status: (typeof TASK_TERMINAL_EVENT_TYPES)[number];
+  /** The coded terminal reason (for example `timed_out`, `cancelled_by_user`), when one was recorded. */
+  terminalReason: string | null;
+  /** Milliseconds from the latest start to the terminal state; null when the task never started. */
+  durationMs: number | null;
+  pullRequest: TaskEventPullRequestOutcome;
+  /** Short coded failure category on `failed` (for example `claude_execution`, `timed_out`); null otherwise. */
+  failureCategory: string | null;
+}
+
 /** One journal row as a reader sees it. */
 export interface RepositoryEvent {
   seq: number;
   repository: string;
   domain: RepositoryEventDomain;
   type: string;
-  /** PR number, epic execution id, or plan issue id, as text. */
+  /** PR number, epic execution id, plan issue id, or task id, as text. */
   entityId: string;
   prNumber: number | null;
   issueNumber: number | null;
