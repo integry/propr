@@ -21,6 +21,7 @@ import { dispatchRetriedParallelChildren } from './epicQueueParallelRetry.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
+import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLanding.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';
@@ -34,6 +35,8 @@ export interface EpicQueueDependencies {
     onFailure?: (failure: EpicFinalizationFailure) => Promise<void>) => Promise<boolean>;
   now?: () => number;
   repairSetup?: (queue: EpicExecutionQueue) => Promise<boolean>;
+  /** Reads an epic PR's merge state for the landing sweep; defaults to GitHub. */
+  lookupPullRequest?: LookupLandingPullRequest;
 }
 const RETRY_PENDING_AFTER_MS = 15 * 60 * 1000;
 
@@ -376,6 +379,9 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
   // Spend-ceiling pause notifications whose delivery failed or a crash interrupted.
   await deliverPendingPlanSpendCeilingNotifications({ database, now: deps.now ?? Date.now })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to deliver pending plan spend-ceiling notifications'));
+  // Landings of finalized epic plans whose epic PR `closed` webhook was missed.
+  await reconcilePlanLandings({ database, ...(deps.now ? { now: deps.now } : {}), ...(deps.lookupPullRequest ? { lookupPullRequest: deps.lookupPullRequest } : {}) })
+    .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
   let reconciled = 0;
   for (const queue of queues) {
     try {

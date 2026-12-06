@@ -1,0 +1,228 @@
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { after, beforeEach, mock, test } from 'node:test';
+import knex from 'knex';
+import type { PullRequestEvent } from '@octokit/webhooks-types';
+
+/**
+ * A plan lands once: its epic PR merged (by anyone, any method, into any base branch), or, without
+ * an epic, its last issue merged. Recorded as `task_drafts.landed_at`, one `plan` / `landed` journal
+ * event, and one call of each landing subscriber.
+ */
+const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+const warnings: Array<{ fields: unknown; message: string }> = [];
+const log = {
+    info() {}, debug() {}, error() {}, fatal() {}, trace() {},
+    warn(fields: unknown, message: string) { warnings.push({ fields, message }); },
+    withCorrelation: () => log,
+};
+await mock.module('../src/db/connection.js', { namedExports: { db: database, closeConnection: async () => {} } });
+await mock.module('../src/utils/logger.js', { defaultExport: log, namedExports: { generateCorrelationId: () => 'test' } });
+await mock.module('../src/utils/eventPublisher.js', { namedExports: {
+    getEventPublisher: () => ({ publishActivity: async () => true }),
+} });
+
+const { recordPlanLandingOnEpicClose } = await import('../src/webhook/planLandingHandler.js');
+const { subscribePlanLanded, clearPlanLandedSubscribers, resetPlanLandingSweep } = await import('../src/services/taskPlanning/planLanding.js');
+const { settleEpicMergeHandoff, recordPendingEpicMergeHandoff } = await import('../src/services/taskPlanning/epicMergeHandoff.js');
+const { checkAndUpdateDraftStatus } = await import('../src/services/taskPlanning/draftStatus.js');
+const { reconcileEpicExecutionQueues } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
+
+await database.migrate.latest({ directory: fileURLToPath(new URL('../src/db/migrations/', import.meta.url)) });
+after(async () => database.destroy());
+
+const REPOSITORY = 'acme/repo';
+const EPIC_PLAN = '11111111-1111-4111-8111-111111111111';
+const FLAT_PLAN = '22222222-2222-4222-8222-222222222222';
+const EPIC_BRANCH = '101-epic-landing-plan-abc';
+const EPIC_PR = 500;
+
+let landings: Array<Record<string, unknown>> = [];
+beforeEach(async () => {
+    for (const table of ['repository_events', 'epic_execution_queues', 'plan_issues', 'task_drafts']) await database(table).delete();
+    clearPlanLandedSubscribers();
+    resetPlanLandingSweep();
+    landings = [];
+    warnings.length = 0;
+    subscribePlanLanded(landing => { landings.push({ ...landing }); });
+    await database('task_drafts').insert({
+        draft_id: EPIC_PLAN, user_id: '1', repository: REPOSITORY, name: 'Epic plan', status: 'merged',
+        context_config: JSON.stringify({ epicLabel: `base-${EPIC_BRANCH}`, epicPrNumber: EPIC_PR, baseBranch: 'release/2.0' }),
+    });
+    await database('task_drafts').insert({ draft_id: FLAT_PLAN, user_id: '1', repository: REPOSITORY, name: 'Flat plan', status: 'pr_created', context_config: JSON.stringify({}) });
+    for (const [draftId, issue, status] of [[EPIC_PLAN, 101, 'merged'], [EPIC_PLAN, 102, 'merged'], [FLAT_PLAN, 201, 'merged'], [FLAT_PLAN, 202, 'under_review']] as const) {
+        await database('plan_issues').insert({ draft_id: draftId, repository: REPOSITORY, issue_number: issue, status });
+    }
+});
+
+function epicClosed({ merged = true, base = 'main', sha = 'merge-sha-1' }: { merged?: boolean; base?: string; sha?: string | null } = {}): PullRequestEvent {
+    return {
+        action: 'closed',
+        number: EPIC_PR,
+        pull_request: {
+            number: EPIC_PR, merged, merge_commit_sha: merged ? sha : null, merged_at: merged ? '2026-12-06T12:00:00Z' : null,
+            head: { ref: EPIC_BRANCH }, base: { ref: base }, user: { login: 'someone' }, merged_by: merged ? { login: 'a-person' } : null,
+        },
+        repository: { full_name: REPOSITORY, default_branch: 'main' },
+    } as unknown as PullRequestEvent;
+}
+
+const landedEvents = async () => (await database('repository_events').where({ domain: 'plan', type: 'landed' }).orderBy('seq'))
+    .map(row => ({ planId: row.plan_id, entityId: row.entity_id, prNumber: row.pr_number, payload: JSON.parse(row.payload) }));
+const draft = (draftId: string) => database('task_drafts').where({ draft_id: draftId }).first('landed_at', 'landed_merge_sha');
+
+test('an epic PR merged by a person lands its plan: landed_at, one event, one subscriber call', async () => {
+    assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed(), log), [EPIC_PLAN]);
+    const row = await draft(EPIC_PLAN);
+    assert.equal(row.landed_at, '2026-12-06T12:00:00.000Z');
+    assert.equal(row.landed_merge_sha, 'merge-sha-1');
+    assert.deepEqual(await landedEvents(), [{
+        planId: EPIC_PLAN, entityId: EPIC_PLAN, prNumber: EPIC_PR,
+        payload: { baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: 'merge-sha-1' },
+    }]);
+    assert.equal(landings.length, 1);
+    assert.deepEqual(landings[0], {
+        draftId: EPIC_PLAN, repository: REPOSITORY, baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: 'merge-sha-1', landedAt: '2026-12-06T12:00:00.000Z',
+    });
+    // The plan without an epic is untouched.
+    assert.equal((await draft(FLAT_PLAN)).landed_at, null);
+});
+
+test('the same webhook delivered twice records one landing', async () => {
+    await recordPlanLandingOnEpicClose(epicClosed(), log);
+    assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed({ sha: 'other-sha' }), log), []);
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+    assert.equal((await draft(EPIC_PLAN)).landed_merge_sha, 'merge-sha-1');
+});
+
+test('an epic PR closed without merging records nothing', async () => {
+    assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed({ merged: false }), log), []);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    assert.deepEqual(await landedEvents(), []);
+    assert.equal(landings.length, 0);
+});
+
+test('an epic PR whose base is not the default branch lands its plan in that base', async () => {
+    await recordPlanLandingOnEpicClose(epicClosed({ base: 'release/2.0' }), log);
+    assert.deepEqual((await landedEvents()).map(event => event.payload.baseBranch), ['release/2.0']);
+    assert.equal(landings[0]?.baseBranch, 'release/2.0');
+});
+
+test('a failing subscriber is logged and leaves the landing recorded', async () => {
+    subscribePlanLanded(() => { throw new Error('subscriber broke'); });
+    assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed(), log), [EPIC_PLAN]);
+    assert.ok((await draft(EPIC_PLAN)).landed_at);
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+    assert.ok(warnings.some(warning => /landing subscriber failed/.test(warning.message)));
+});
+
+function fakeRedis() {
+    const store = new Map<string, string>();
+    return {
+        store,
+        async get(key: string) { return store.get(key) ?? null; },
+        async set(key: string, value: string) { store.set(key, value); return 'OK'; },
+        async eval(_script: string, _keys: number, key: string, value: string) {
+            if (store.get(key) === value) { store.delete(key); return 1; }
+            return 0;
+        },
+        async hset() { return 1; }, async hget() { return null; }, async hdel() { return 1; }, async hgetall() { return {}; },
+    };
+}
+
+test('an epic PR ProPR merged under epicOnComplete merge still records exactly one landing', async () => {
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: Date.now() });
+    const redis = fakeRedis();
+    const plan = { draftId: EPIC_PLAN, name: 'Epic plan', userId: '1', executionId: 'exec-1', contextConfig: { epicOnComplete: 'merge' } };
+    await recordPendingEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR, plan, outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 1 } as never,
+        { redis: redis as never });
+    // The webhook handler order: the landing handler, then the handoff settlement.
+    await recordPlanLandingOnEpicClose(epicClosed({ base: 'release/2.0' }), log);
+    const settled = await settleEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR },
+        { merged: true, landing: { baseBranch: 'release/2.0', mergeSha: 'merge-sha-1' } }, { redis: redis as never, database, log });
+    assert.equal(settled?.result, 'merged');
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+    // The handoff's own finalization event is still written alongside.
+    assert.equal((await database('repository_events').where({ domain: 'epic_queue', type: 'finalized' })).length, 1);
+});
+
+test('a handoff that settles the merge first records the landing, and the webhook adds none', async () => {
+    const redis = fakeRedis();
+    const plan = { draftId: EPIC_PLAN, name: 'Epic plan', userId: '1', executionId: null, contextConfig: { epicOnComplete: 'merge' } };
+    await recordPendingEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR, plan, outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 1 } as never,
+        { redis: redis as never });
+    await settleEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR },
+        { merged: true, landing: { baseBranch: 'main', mergeSha: 'merge-sha-1', mergedAt: '2026-12-06T12:00:00Z' } }, { redis: redis as never, database, log });
+    await recordPlanLandingOnEpicClose(epicClosed(), log);
+    assert.deepEqual((await landedEvents()).map(event => event.payload), [{ baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: 'merge-sha-1' }]);
+    assert.equal(landings.length, 1);
+});
+
+test('a plan without an epic lands when its last issue merges', async () => {
+    await checkAndUpdateDraftStatus(FLAT_PLAN);
+    assert.equal((await draft(FLAT_PLAN)).landed_at, null);
+    await database('plan_issues').where({ draft_id: FLAT_PLAN, issue_number: 202 }).update({ status: 'merged' });
+    await checkAndUpdateDraftStatus(FLAT_PLAN);
+    const row = await draft(FLAT_PLAN);
+    assert.ok(row.landed_at);
+    assert.equal(row.landed_merge_sha, null);
+    assert.deepEqual(await landedEvents(), [{ planId: FLAT_PLAN, entityId: FLAT_PLAN, prNumber: null, payload: { baseBranch: null, epicPrNumber: null, mergeSha: null } }]);
+    assert.deepEqual(landings.map(landing => landing.draftId), [FLAT_PLAN]);
+    // A status recheck records nothing more.
+    await database('task_drafts').where({ draft_id: FLAT_PLAN }).update({ status: 'pr_created' });
+    await checkAndUpdateDraftStatus(FLAT_PLAN);
+    assert.equal((await landedEvents()).length, 1);
+});
+
+test('an epic plan whose issues all merged into the epic branch has not landed', async () => {
+    await database('task_drafts').where({ draft_id: EPIC_PLAN }).update({ status: 'pr_created' });
+    await checkAndUpdateDraftStatus(EPIC_PLAN);
+    assert.equal((await database('task_drafts').where({ draft_id: EPIC_PLAN }).first('status')).status, 'merged');
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    assert.deepEqual(await landedEvents(), []);
+});
+
+test('the recovery sweep records a landing whose webhook was never delivered', async () => {
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: Date.now() });
+    const lookups: Array<[string, number]> = [];
+    let merged = false;
+    const lookupPullRequest = async (repository: string, prNumber: number) => {
+        lookups.push([repository, prNumber]);
+        return { merged, mergeSha: merged ? 'swept-sha' : null, mergedAt: merged ? '2026-12-06T13:00:00Z' : null, baseBranch: 'release/2.0' };
+    };
+    // Still open: nothing recorded.
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    assert.deepEqual(lookups, [[REPOSITORY, EPIC_PR]]);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    // Merged; the next check (after the per-plan recheck interval) records it.
+    merged = true;
+    resetPlanLandingSweep();
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    const row = await draft(EPIC_PLAN);
+    assert.equal(row.landed_at, '2026-12-06T13:00:00.000Z');
+    assert.equal(row.landed_merge_sha, 'swept-sha');
+    assert.deepEqual((await landedEvents()).map(event => event.payload), [{ baseBranch: 'release/2.0', epicPrNumber: EPIC_PR, mergeSha: 'swept-sha' }]);
+    assert.equal(landings.length, 1);
+    // A landed plan is no longer checked, and a late webhook records nothing more.
+    resetPlanLandingSweep();
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    assert.equal(lookups.length, 2);
+    await recordPlanLandingOnEpicClose(epicClosed(), log);
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('the sweep checks a plan at most once per recheck interval', async () => {
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: Date.now() });
+    let calls = 0;
+    const lookupPullRequest = async () => { calls++; return { merged: false, mergeSha: null, mergedAt: null, baseBranch: 'main' }; };
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    assert.equal(calls, 1);
+});

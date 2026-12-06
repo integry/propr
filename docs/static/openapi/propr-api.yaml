@@ -9371,7 +9371,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -9469,7 +9469,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -15789,6 +15789,11 @@ components:
             - $ref: "#/components/schemas/PlanPreflightReport"
             - type: "null"
           description: For a published plan that has not finished and still has pending issues; null otherwise.
+        landedAt:
+          description: When the plan's work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not.
+          type:
+            - string
+            - "null"
       required:
         - draft_id
         - repository
@@ -15799,6 +15804,7 @@ components:
         - pause_reason
         - pause_details
         - preflight
+        - landedAt
       additionalProperties: {}
       description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
     PluginAcknowledgementRequest:

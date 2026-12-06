@@ -11,6 +11,7 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
 import { handleEpicPRCreationOnMerge, handleEpicPRLabelCleanup, settleEpicMergeHandoffOnClose } from './epicPRHandler.js';
+import { recordPlanLandingOnEpicClose } from './planLandingHandler.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
@@ -485,6 +486,8 @@ export async function processWebhookEvent(
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
         await handleEpicPRCreationOnMerge(payload, correlationId, correlatedLogger);
+        // A merged epic PR lands its plan in the base branch, whoever merged it.
+        await recordPlanLandingOnEpicClose(payload, correlatedLogger);
         // A `merge` epic PR handed to auto-merge records its finalization once it merges or closes.
         await settleEpicMergeHandoffOnClose(payload, correlatedLogger);
         await handleEpicPRLabelCleanup(payload, correlationId, correlatedLogger);

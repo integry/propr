@@ -964,7 +964,7 @@ test('handles an epic PR merged into its plan base branch like a merge into the 
     assert.equal(progressRequests[0].epicPrNumber, 500);
     assert.equal(progressRequests[0].mergedChildPrNumber, null);
     // The pending merge handoff is settled and the epic's base- label removed.
-    assert.deepEqual(handoffSettlements, [{ target: { repository: 'integry/propr', prNumber: 500 }, settlement: { merged: true }, redis }]);
+    assert.deepEqual(handoffSettlements, [{ target: { repository: 'integry/propr', prNumber: 500 }, settlement: { merged: true, landing: { baseBranch: 'release-x', mergeSha: null, mergedAt: null } }, redis }]);
     assert.ok(githubRequests.includes('DELETE /repos/{owner}/{repo}/labels/{name}'));
 });
 
@@ -1127,7 +1127,7 @@ test('a closing epic PR settles its pending auto-merge handoff with the actual r
     await settleEpicMergeHandoffOnClose(closing(true), log);
     await settleEpicMergeHandoffOnClose(closing(false), log);
     assert.deepEqual(handoffSettlements, [
-        { target: { repository: 'acme/shop', prNumber: 900 }, settlement: { merged: true }, redis },
+        { target: { repository: 'acme/shop', prNumber: 900 }, settlement: { merged: true, landing: { baseBranch: 'main', mergeSha: null, mergedAt: null } }, redis },
         { target: { repository: 'acme/shop', prNumber: 900 }, settlement: { merged: false, detail: 'The epic pull request was closed without merging.' }, redis },
     ]);
     handoffSettlements.length = 0;

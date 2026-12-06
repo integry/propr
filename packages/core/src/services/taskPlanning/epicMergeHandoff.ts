@@ -20,6 +20,7 @@ import logger from '../../utils/logger.js';
 import type { EpicPullRequestPlan } from '../epicReviewContext.js';
 import { recordEpicPRFinalization } from './epicPRFinalization.js';
 import { scheduleEpicFinalizationRetry, type EpicFinalizationRetryRedis } from './epicFinalizationRetry.js';
+import { recordPlanLanding } from './planLanding.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn' | 'error'>;
 
@@ -88,16 +89,24 @@ export interface EpicMergeHandoffSettlement {
     retryScheduled: boolean;
 }
 
+/** What GitHub reported about the merged epic PR, for the plan's landing record. */
+export interface EpicMergeLanding {
+    baseBranch: string | null;
+    mergeSha: string | null;
+    mergedAt?: string | null;
+}
+
 /**
  * Records the actual result of a pending epic merge handoff: `merged` when GitHub reported the PR
- * merged, otherwise `needs_attention` with `detail`. The pending record is released only once the
+ * merged, otherwise `needs_attention` with `detail`. A merge also records the plan's landing
+ * (once per plan: the epic PR's `closed` webhook records the same landing and only one is kept). The pending record is released only once the
  * journal event and the notification are recorded, or once their retry obligation is stored.
  * Returns the settlement, or null when no handoff was pending for the PR or the store could not
  * be read. Never throws.
  */
 export async function settleEpicMergeHandoff(
     target: { repository: string; prNumber: number },
-    settlement: { merged: true } | { merged: false; detail: string },
+    settlement: { merged: true; landing?: EpicMergeLanding } | { merged: false; detail: string },
     { redis, database = db, log = logger }: { redis?: EpicMergeHandoffRedis; database?: Knex; log?: Log } = {},
 ): Promise<EpicMergeHandoffSettlement | null> {
     const key = epicMergeHandoffKey(target.repository, target.prNumber);
@@ -113,6 +122,12 @@ export async function settleEpicMergeHandoff(
         const result = settlement.merged ? 'merged' as const : 'needs_attention' as const;
         const finalization = { ...pending, result, ...(settlement.merged ? {} : { detail: settlement.detail }) };
         const record = await recordEpicPRFinalization(finalization, { database, log });
+        if (settlement.merged) {
+            await recordPlanLanding({
+                draftId: pending.plan.draftId, baseBranch: settlement.landing?.baseBranch ?? null, epicPrNumber: target.prNumber,
+                mergeSha: settlement.landing?.mergeSha ?? null, landedAt: settlement.landing?.mergedAt ?? null,
+            }, { database, log });
+        }
         if (!record.complete) {
             // The resolved finalization becomes a retry obligation the sweep records; only once it is
             // stored is the handoff released, so a failure before this point is settled again later.

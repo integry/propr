@@ -35,8 +35,12 @@ export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
 export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
 
-/** Plan-level events; the entity is the plan (draft) id. */
-export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused'] as const;
+/**
+ * Plan-level events; the entity is the plan (draft) id.
+ * `landed`: the plan's work reached its base branch (its epic pull request merged, or, without an
+ * epic, its last issue merged). Written once per plan.
+ */
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed'] as const;
 export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 
 export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
@@ -109,6 +113,16 @@ export interface UltrafixEndedEventPayload {
   /** The loop's own short completion reason, capped in length. */
   reason: string | null;
   workEpoch: number;
+}
+
+/** Payload of `plan` / `landed`. */
+export interface PlanLandedEventPayload {
+  /** The branch the work landed in; null means the repository default branch. */
+  baseBranch: string | null;
+  /** The epic pull request that landed the plan; null for a plan without an epic. */
+  epicPrNumber: number | null;
+  /** The epic pull request's merge commit, when known. */
+  mergeSha: string | null;
 }
 
 /** Payload of `epic_queue` / `advanced`. */
