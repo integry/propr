@@ -13,19 +13,33 @@ export type IssueUpdate = {
     kind: 'body' | 'comment'; actor: string; time: number; text: string;
     before?: string; commentId?: number; id: string;
 };
-type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del'>;
+type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall'>;
 type IssueEvent = IssueCommentEvent | IssuesEvent;
 const WEEK = 7 * 24 * 60 * 60;
 const key = (scope: IssueUpdateTarget) => `issue-updates:v1:${scope.repoOwner.toLowerCase()}/${scope.repoName.toLowerCase()}#${scope.number}`;
-// Atomically choose whether to record for the worker or route to the PR.
-// This closes the race between the worker's publication pointer and final drain.
-const RECORD = `local pr = redis.call('get', KEYS[2]); if pr then return pr end
-redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]); redis.call('expire', KEYS[1], ARGV[3]); return 0`;
+// Record for every unfinished execution and atomically report any published PR.
+// A sibling's PR must not hide the update from executions still running (a
+// matrix dispatch); a worker publishes its pointer before its final drain, so
+// each update is either drained by that worker or routed by intake.
+const RECORD = `redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]); redis.call('expire', KEYS[1], ARGV[3])
+local pr = redis.call('get', KEYS[2]); if pr then return pr end; return 0`;
 const CLEAR_PR = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end; return 0`;
 
-// Only ignore changes to spacing outside the text (e.g. line endings and blank
-// lines at either end); whitespace within Markdown code can change its meaning.
-function normalized(value: string) { return value.replace(/\r\n/g, '\n').trim(); }
+/** Redirections owed to an opened PR, retried by the sweep until routing settles. */
+export const ISSUE_UPDATE_REDIRECTS_KEY = 'issue-updates:v1:redirects';
+const SENT = 'sent';
+
+// Only ignore line-ending differences and blank lines at either end. Indentation
+// and trailing spaces on content lines are Markdown (code blocks, hard breaks).
+export function normalizeIssueText(value: string): string {
+    const lines = value.replace(/\r\n?/g, '\n').split('\n');
+    const blank = (line: string) => !line.trim();
+    let start = 0, end = lines.length;
+    while (start < end && blank(lines[start])) start++;
+    while (end > start && blank(lines[end - 1])) end--;
+    return lines.slice(start, end).join('\n');
+}
+const normalized = normalizeIssueText;
 
 export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
     const { issue, sender } = payload;
@@ -115,31 +129,81 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
         if (!result) await deps.redis.eval(CLEAR_PR, 1, `${key(target)}:pr`, String(number));
         return result;
     };
-    if (pr) {
-        const routed = await route(pr);
-        if (routed) return routed;
-        if (!await active()) return null;
-    }
     for (let attempt = 0; attempt < 3; attempt++) {
         const opened = Number(await deps.redis.eval(RECORD, 2, key(target), `${key(target)}:pr`, update.time, JSON.stringify(update), WEEK));
         if (!opened) return { status: 'accepted', billing: { seatConsumed: false } };
         const routed = await route(opened);
         if (routed) return routed;
+        // The PR is closed: only an unfinished execution can still use the update.
+        if (!await active()) return null;
     }
     throw new Error('Issue update PR changed during intake; retry delivery');
 }
 
+type RedirectObligation = { target: IssueUpdateTarget; pr: number; update: IssueUpdate; owedAt: number };
+const obligationField = (target: IssueUpdateTarget, update: IssueUpdate) => `${key(target)}|${update.id}`;
+
 export async function directIssueUpdateToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest'] }): Promise<DeliveryDisposition | null> {
+    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number }): Promise<DeliveryDisposition | null> {
     const { pr, update, route = routeToPullRequest } = notice;
     const claim = `${key(target)}:notice:${update.id}`;
-    if (await redis.set(claim, '1', 'EX', WEEK, 'NX') !== 'OK') return { status: 'ignored', reason: 'duplicate_delivery' };
+    const field = obligationField(target, update);
+    // Retain the obligation before routing; only a settled outcome releases it.
+    await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation));
+    if (await redis.set(claim, '1', 'EX', WEEK, 'NX') !== 'OK') {
+        // Another router holds the claim; it is settled only once that router has posted.
+        if (await redis.get(claim) === SENT) await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+        return { status: 'ignored', reason: 'duplicate_delivery' };
+    }
+    let routed: boolean;
     try {
-        if (await route(target, pr, update)) return { status: 'accepted', billing: { seatConsumed: false } };
+        routed = await route(target, pr, update);
     } catch (error) {
         await redis.del(claim);
         throw error;
     }
+    if (routed) {
+        await redis.set(claim, SENT, 'EX', WEEK);
+        await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+        return { status: 'accepted', billing: { seatConsumed: false } };
+    }
+    // The PR is no longer open: there is nothing to redirect the update to.
     await redis.del(claim);
+    await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
     return null;
+}
+
+/**
+ * Retries redirections a worker or intake could not complete (for example a
+ * GitHub error while posting the notice). Each obligation is released only
+ * after its notice is posted or its PR is found closed.
+ * @returns the number of obligations settled in this pass.
+ */
+export async function settleIssueUpdateRedirects(redis: UpdateStore,
+    options: { route?: IntakeDeps['routeToPullRequest']; now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
+    const { route, now = Date.now, onError } = options;
+    const owed = await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY);
+    let settled = 0;
+    for (const [field, raw] of Object.entries(owed ?? {})) {
+        let obligation: RedirectObligation;
+        try {
+            obligation = JSON.parse(raw) as RedirectObligation;
+        } catch {
+            await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+            continue;
+        }
+        // An update this old is beyond the update store's own retention.
+        if (now() - obligation.owedAt > WEEK * 1000) {
+            await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+            continue;
+        }
+        try {
+            const result = await directIssueUpdateToPullRequest(redis, obligation.target,
+                { pr: obligation.pr, update: obligation.update, route, owedAt: obligation.owedAt });
+            if (result?.status !== 'ignored') settled++;
+        } catch (error) {
+            onError?.(field, error as Error);
+        }
+    }
+    return settled;
 }

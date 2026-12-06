@@ -869,4 +869,4 @@ export {
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
 
-export { readIssueUpdates, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, type IssueUpdate } from './webhook/issueUpdates.js';
+export { readIssueUpdates, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';

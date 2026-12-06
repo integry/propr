@@ -26,13 +26,23 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
 async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number; since: number; applied: ReadonlySet<string> },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
   const { pr, since, applied } = opened;
+  let unhandled: Awaited<ReturnType<typeof readIssueUpdates>>;
   try {
     await recordIssueUpdatePullRequest(redisClient, issueRef, pr);
     // Capture arrivals between the final agent checkpoint and PR publication.
-    const unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
-    for (const update of unhandled) await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
+    unhandled = (await readIssueUpdates(redisClient, issueRef, since)).filter(update => !applied.has(update.id));
   } catch (error) {
     correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request');
+    return;
+  }
+  // Each redirection is retained before it is attempted; a failed one stays
+  // owed to the redirect sweep, and does not stop the rest of this drain.
+  for (const update of unhandled) {
+    try {
+      await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
+    } catch (error) {
+      correlatedLogger.warn({ error: (error as Error).message, issueUpdateId: update.id }, 'Could not redirect an issue update to the opened pull request; retrying later');
+    }
   }
 }
 
@@ -89,6 +99,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     return state && !terminalStates.includes(state.state) ? state : null;
   };
   const { result: claudeResult, applied } = await runIssueUpdateTurns({
+    authorizedBody: execution.currentIssueData.data.body,
     read: () => readIssueUpdates(redisClient, issueRef, since),
     canContinue: async () => Boolean(await activeState()),
     execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueUpdatePrompt }, context),
