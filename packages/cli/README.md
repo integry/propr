@@ -400,7 +400,7 @@ Manage AI agent configurations for code implementation.
 propr agent list                                         # List configured agents
 propr agent add my-claude -t claude -m model1,model2     # Add an agent
 propr agent add my-agent -t claude -m model -d model     # With default model
-propr agent add test -t antigravity -m antigravity-gemini-4-argon --disabled   # Add in disabled state
+propr agent add test -t antigravity -m antigravity-gemini-4-hydrogen --disabled   # Add in disabled state
 propr agent add opencode -t opencode -m opencode-big-pickle -d opencode-big-pickle --config-path /home/your-user/.config/opencode
 propr agent add --file agent-config.json                 # From JSON file
 cat config.json | propr agent add --file -               # From stdin

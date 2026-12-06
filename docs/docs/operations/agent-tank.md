@@ -21,7 +21,7 @@ It is **not** an API-spend tracker. For pay-as-you-go API key billing or per-req
 |---|---|---|
 | Claude (`claude`) | Runs the CLI's `/usage` command, or the Anthropic OAuth usage API in `--claude-api` mode | Current session, weekly (all models), and per-model weekly windows (Sonnet/Opus/Haiku) |
 | Codex (`codex`) | JSON-RPC `account/rateLimits/read`, falling back to `/status` | 5-hour session limit and weekly limit |
-| Antigravity (`agy`) | Runs the CLI's `/usage` command | Per-model and per-pool quota availability and reset windows, including the separately tracked **Gemini 4 Argon** weekly quota |
+| Antigravity (`agy`) | Runs the CLI's `/usage` command | Per-model and per-pool quota availability and reset windows |
 
 OpenCode and Vibe are not tracked: neither CLI exposes a subscription usage endpoint for Agent Tank to read.
 
