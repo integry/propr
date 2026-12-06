@@ -2,7 +2,8 @@ import { strict as assert } from 'node:assert';
 import { after, test } from 'node:test';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
-import { directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, identifyIssueUpdate, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_NOTICE_LEASE_SECONDS, ISSUE_UPDATE_REDIRECTS_KEY, normalizeIssueText, processIssueUpdate, readIssueUpdates, recordIssueUpdatePullRequest, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
+import RedisMock from 'ioredis-mock';
+import { directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, identifyIssueUpdate, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_NOTICE_LEASE_SECONDS, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_REDIRECTS_KEY, normalizeIssueText, processIssueUpdate, readIssueUpdates, recordIssueUpdatePullRequest, releaseIssueUpdateDrain, retainIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
 import { issueUpdatePrompt, newIssueUpdates, renderIssueBodyDiff, runIssueUpdateTurns } from '../src/jobs/issueJob/lateUpdates.js';
 
 after(closeConnection);
@@ -56,7 +57,7 @@ function fixture() {
             }
             return read(first) === second ? Number(strings.delete(first)) : 0;
         },
-        async hset(hash: string, field: string, value: string) { const map = hashes.get(hash) ?? new Map(); hashes.set(hash, map); map.set(field, value); return 1; },
+        async hset(hash: string, field: string, value: string) { fail('hset'); const map = hashes.get(hash) ?? new Map(); hashes.set(hash, map); map.set(field, value); return 1; },
         async hdel(hash: string, field: string) { return Number(hashes.get(hash)?.delete(field) ?? false); },
         async hgetall(hash: string) { return Object.fromEntries(hashes.get(hash) ?? []); },
         async zrangebyscore(_key: string, min: number) {
@@ -348,4 +349,88 @@ test('a final drain whose PR pointer write fails is retried without replacing a 
     await recordIssueUpdatePullRequest(redis, target, 80);
     await drainIssueUpdatesToPullRequest(redis, target, { pr: 65, since, applied: [applied.id] });
     assert.equal(pointer(), '80');
+});
+
+test('a line-ending change does not turn rejected text into an authorized addition', () => {
+    const authorizedBody = 'Intro\nSafe\nOutro';
+    // A rejected edit inserted an instruction with CRLF line endings.
+    const rejected = 'Intro\r\nSafe\r\nREJECTED INSTRUCTION\r\nOutro';
+    // A maintainer only revises the introduction; their editor normalizes line endings.
+    const revised = 'Intro revised\nSafe\nREJECTED INSTRUCTION\nOutro';
+    const accepted = identifyIssueUpdate({ ...edit(), issue: { ...edit().issue, body: revised }, changes: { body: { from: rejected } } } as IssuesEvent)!;
+    assert.equal(accepted.kind, 'body', 'intake accepts the substantive edit');
+    const prompt = issueUpdatePrompt([accepted], false, { authorizedBody });
+    assert.doesNotMatch(prompt, /REJECTED INSTRUCTION/);
+    assert.match(prompt, /-Intro\\n\+Intro revised/);
+    // The withheld line is not added to the authorized scope: a later edit restoring CRLF still withholds it.
+    const later = { ...accepted, id: 'later', time: accepted.time + 1000, before: revised, text: 'Intro revised\r\nSafe\r\nREJECTED INSTRUCTION\r\nOutro\r\nAdd logging' };
+    const continued = issueUpdatePrompt([later], true, { applied: [accepted], authorizedBody });
+    assert.doesNotMatch(continued, /REJECTED INSTRUCTION/);
+    assert.match(continued, /\+Add logging/);
+    // A CRLF snapshot authorizes the same lines as its LF form.
+    const crlfSnapshot = { ...accepted, id: 'crlf', before: 'Intro\r\nSafe\r\nOutro', text: 'Intro\nSafe\nOutro\nAdd tests' };
+    assert.equal(renderIssueBodyDiff(crlfSnapshot.before, crlfSnapshot.text, new Set(['Intro', 'Safe', 'Outro'])), '@@ -4,0 +4,1 @@\n+Add tests');
+});
+
+test('equal-timestamp body edits are presented in their before/after chain order, not Redis member order', async () => {
+    const redis = new RedisMock();
+    const time = Date.parse('2026-12-06T00:05:00Z');
+    // Field order matches intake's serialization, so members differ first at `before`.
+    const first: IssueUpdate = { kind: 'body', actor: 'maintainer', time, before: 'Original', text: 'Alpha', id: 'first' };
+    const second: IssueUpdate = { kind: 'body', actor: 'maintainer', time, before: 'Alpha', text: 'Beta', id: 'second' };
+    // Intake stores each update as its JSON with the timestamp as score.
+    const stored = `issue-updates:v1:example/propr#3920`;
+    await redis.zadd(stored, 'NX', time, JSON.stringify(first));
+    await redis.zadd(stored, 'NX', time, JSON.stringify(second));
+    const raw = (await redis.zrangebyscore(stored, since, '+inf')).map(row => (JSON.parse(row) as IssueUpdate).id);
+    assert.deepEqual(raw, ['second', 'first'], 'Redis returns equal scores lexicographically');
+    const updates = await readIssueUpdates(redis as unknown as Parameters<typeof readIssueUpdates>[0], target, since);
+    assert.deepEqual(updates.map(update => update.id), ['first', 'second']);
+    const prompt = issueUpdatePrompt([second, first], false, { authorizedBody: 'Original' });
+    assert.ok(prompt.indexOf('+Alpha') < prompt.indexOf('+Beta'), 'the final scope, Beta, is presented last');
+    // Sections restating earlier turns use the same resolved order.
+    const continued = issueUpdatePrompt([{ ...second, id: 'third', before: 'Beta', text: 'Gamma' }], true, { applied: [second, first], authorizedBody: 'Original' });
+    const earlier = continued.split('New updates to apply now:')[0];
+    assert.ok(earlier.indexOf('+Alpha') > 0 && earlier.indexOf('+Alpha') < earlier.indexOf('+Beta'));
+    // Equal-timestamp comments follow their increasing GitHub comment id.
+    const late: IssueUpdate = { kind: 'comment', actor: 'maintainer', time, text: 'A later comment', commentId: 41, id: 'a-late' };
+    const early: IssueUpdate = { kind: 'comment', actor: 'maintainer', time, text: 'An earlier comment', commentId: 40, id: 'z-early' };
+    await redis.zadd(stored, 'NX', time, JSON.stringify(late));
+    await redis.zadd(stored, 'NX', time, JSON.stringify(early));
+    const comments = (await readIssueUpdates(redis as unknown as Parameters<typeof readIssueUpdates>[0], target, since)).filter(update => update.kind === 'comment');
+    assert.deepEqual(comments.map(update => update.id), ['z-early', 'a-late']);
+    redis.disconnect();
+});
+
+test('a drain that cannot be recorded after the PR opens is recovered from the drain retained for its branch', async () => {
+    const { redis, deps, owed, drains, failures, pointer, clock } = fixture();
+    const branch = 'ai/issue-3920';
+    // The worker retains the drain before post-processing can open a PR.
+    await retainIssueUpdateDrain(redis, target, { branch, since, applied: [] });
+    await processIssueUpdate(comment(sender, 'Arrived after the last checkpoint'), 'late', deps);
+    const late = identifyIssueUpdate(comment(sender, 'Arrived after the last checkpoint'))!;
+    const posted: Array<[number, string]> = [];
+    const route = async (_t: unknown, pr: number, update: IssueUpdate) => { posted.push([pr, update.id]); return true; };
+    const now = () => clock.now;
+    // Before the PR is opened the sweep finds nothing to redirect to and keeps the drain.
+    assert.equal(await settleIssueUpdateRedirects(redis, { route, now, findPullRequest: async () => null }), 0);
+    assert.equal(drains().length, 1);
+    // The PR opens, but recording the drain fails before anything is written.
+    failures.add('hset');
+    await assert.rejects(drainIssueUpdatesToPullRequest(redis, target, { pr: 65, branch, since, applied: [] }));
+    assert.equal(pointer(), undefined);
+    assert.equal(drains().length, 1, 'the branch drain is still owed');
+    assert.equal(await settleIssueUpdateRedirects(redis, { route, now, findPullRequest: async (_target, owedBranch) => owedBranch === branch ? 65 : null }), 1);
+    assert.deepEqual(posted, [[65, late.id]]);
+    assert.equal(pointer(), '65');
+    assert.deepEqual(drains(), []);
+    assert.deepEqual(owed(), []);
+    // A drain retained for a run that never opens a PR is released by the worker, or lapses.
+    await retainIssueUpdateDrain(redis, target, { branch: 'ai/no-pr', since, applied: [], owedAt: clock.now });
+    await releaseIssueUpdateDrain(redis, target, 'ai/no-pr');
+    assert.deepEqual(drains(), []);
+    await retainIssueUpdateDrain(redis, target, { branch: 'ai/crashed', since, applied: [], owedAt: clock.now });
+    clock.now += ISSUE_UPDATE_PENDING_DRAIN_SECONDS * 1000 + 1;
+    await settleIssueUpdateRedirects(redis, { route, now, findPullRequest: async () => assert.fail('a lapsed drain is not looked up') });
+    assert.deepEqual(drains(), []);
 });

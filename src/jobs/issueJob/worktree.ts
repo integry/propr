@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -23,15 +23,22 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
   return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
 }
 
-async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number; since: number; applied: ReadonlySet<string> },
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string> },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
-  const { pr, since, applied } = opened;
+  const { pr, branch, since, applied } = opened;
+  if (!pr) {
+    // No PR was opened, so nothing is owed. A failed release is harmless: the
+    // sweep finds no PR on the branch and drops the drain when it lapses.
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch).catch((error: Error) =>
+      correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
+    return;
+  }
   let unhandled: Awaited<ReturnType<typeof drainIssueUpdatesToPullRequest>>;
   try {
-    // The drain is retained before the PR pointer is published and released
-    // only once every pending update is owed a redirection, so a failure here
-    // is retried by the redirect sweep rather than abandoning the updates.
-    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, since, applied });
+    // The drain was retained for this branch before the PR was opened and is
+    // released only once every pending update is owed a redirection, so a
+    // failure here is retried by the redirect sweep rather than abandoning the updates.
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied });
   } catch (error) {
     correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
     return;
@@ -125,11 +132,16 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     throw new Error('Execution aborted by user request');
   }
 
+  // Retain the final drain before a PR can be opened, so updates arriving after
+  // the last checkpoint stay owed to that PR even if recording the drain later
+  // fails. If this cannot be retained, no PR is opened that could lose them.
+  const drain = { branch: worktreeInfo.branchName, since, applied };
+  await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
     issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
-  if (postProcessingResult?.pr) await routeRemainingIssueUpdates(issueRef, { pr: postProcessingResult.pr.number, since, applied }, correlatedLogger);
+  await routeRemainingIssueUpdates(issueRef, { ...drain, pr: postProcessingResult?.pr?.number }, correlatedLogger);
 
   // Update file changes after post-processing to capture final state
   try {

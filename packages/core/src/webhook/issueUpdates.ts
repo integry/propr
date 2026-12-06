@@ -72,9 +72,43 @@ export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
     return { ...update, id };
 }
 
+/**
+ * Orders updates chronologically. Webhook timestamps have one-second
+ * resolution and Redis returns equal-score members lexicographically, so ties
+ * are resolved from the updates themselves: comments by their increasing
+ * GitHub id, and body edits by following each edit's `before` to the body the
+ * previous edit produced (starting from `startBody` when it is known).
+ */
+export function orderIssueUpdates(updates: readonly IssueUpdate[], startBody?: string | null): IssueUpdate[] {
+    const byTime = [...updates].sort((x, y) => x.time - y.time);
+    const ordered: IssueUpdate[] = [];
+    let current = startBody == null ? undefined : normalized(startBody);
+    for (let start = 0; start < byTime.length;) {
+        let end = start;
+        while (end < byTime.length && byTime[end].time === byTime[start].time) end++;
+        const group = byTime.slice(start, end);
+        const comments = group.filter(update => update.kind === 'comment')
+            .sort((x, y) => (x.commentId ?? Number.MAX_SAFE_INTEGER) - (y.commentId ?? Number.MAX_SAFE_INTEGER));
+        const pending = group.filter(update => update.kind === 'body');
+        const edits: IssueUpdate[] = [];
+        while (pending.length) {
+            let next = current === undefined ? -1 : pending.findIndex(update => normalized(update.before ?? '') === current);
+            // Otherwise start the chain at an edit no other tied edit produced the body for.
+            if (next < 0) next = pending.findIndex(update => !pending.some(other => other !== update && normalized(other.text) === normalized(update.before ?? '')));
+            const [edit] = pending.splice(Math.max(next, 0), 1);
+            edits.push(edit);
+            current = normalized(edit.text);
+        }
+        // Keep the comment and body-edit slots the timestamp sort produced; only their order within a kind is resolved.
+        ordered.push(...group.map(update => (update.kind === 'body' ? edits : comments).shift()!));
+        start = end;
+    }
+    return ordered;
+}
+
 export async function readIssueUpdates(redis: UpdateStore, target: IssueUpdateTarget, since: number): Promise<IssueUpdate[]> {
     const rows = await redis.zrangebyscore(key(target), since, '+inf');
-    return rows.map(row => JSON.parse(row) as IssueUpdate);
+    return orderIssueUpdates(rows.map(row => JSON.parse(row) as IssueUpdate));
 }
 
 export async function recordIssueUpdatePullRequest(redis: UpdateStore, target: IssueUpdateTarget, number: number): Promise<void> {
@@ -191,18 +225,42 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
     return null;
 }
 
-type DrainObligation = { target: IssueUpdateTarget; pr: number; since: number; applied: string[]; owedAt: number };
+type DrainObligation = { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
+const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;
+/**
+ * How long a drain retained before its PR was opened waits for a PR to appear
+ * on its branch. It outlasts post-processing; afterwards no PR is expected.
+ */
+export const ISSUE_UPDATE_PENDING_DRAIN_SECONDS = 24 * 60 * 60;
+
+/**
+ * Retains the final drain before post-processing can open a PR for `branch`,
+ * so updates arriving after the last agent checkpoint stay owed to whatever PR
+ * is opened even if the worker cannot record the drain afterwards. The worker
+ * must not proceed to open a PR when this fails.
+ */
+export async function retainIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget,
+    drain: { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
+    const obligation: DrainObligation = { target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
+    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, drain.branch), JSON.stringify(obligation));
+}
+
+/** Releases a drain retained for a branch on which no PR was opened. */
+export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget, branch: string): Promise<void> {
+    await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, branch));
+}
 
 /**
  * Publishes an opened PR's pointer and hands every update the worker did not
  * apply to the redirect sweep as its own obligation. The drain itself is
  * retained first and released only after the pointer is published and every
- * pending update is retained, so a failure at any step stays retryable.
+ * pending update is retained, so a failure at any step stays retryable. A
+ * drain retained earlier for the PR's branch is released with it.
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: { pr: number; since: number; applied: Iterable<string>; owedAt?: number }): Promise<IssueUpdate[]> {
+    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, JSON.stringify(obligation));
@@ -215,7 +273,36 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
             JSON.stringify({ target, pr: drain.pr, update, owedAt: obligation.owedAt } satisfies RedirectObligation));
     }
     await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
     return unhandled;
+}
+
+async function findOpenPullRequest(target: IssueUpdateTarget, branch: string): Promise<number | null> {
+    const octokit = await getAuthenticatedOctokit();
+    const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls', {
+        owner: target.repoOwner, repo: target.repoName, head: `${target.repoOwner}:${branch}`, state: 'open', per_page: 10 });
+    return data.reduce<number | null>((latest, pull) => Math.max(latest ?? 0, pull.number), null);
+}
+
+/** Retries one retained drain, or drops it once it can no longer be owed. */
+async function settleDrain(redis: UpdateStore, field: string, raw: string,
+    options: { findPullRequest: typeof findOpenPullRequest; now: () => number }): Promise<void> {
+    let drain: DrainObligation;
+    try {
+        drain = JSON.parse(raw) as DrainObligation;
+    } catch {
+        await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+        return;
+    }
+    const age = options.now() - drain.owedAt;
+    // A drain retained before its PR opened stops being owed once no PR appeared on its branch.
+    const lapsed = drain.pr === undefined ? !drain.branch || age > ISSUE_UPDATE_PENDING_DRAIN_SECONDS * 1000 : age > WEEK * 1000;
+    if (lapsed) {
+        await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+        return;
+    }
+    const pr = drain.pr ?? await options.findPullRequest(drain.target, drain.branch!);
+    if (pr) await drainIssueUpdatesToPullRequest(redis, drain.target, { ...drain, pr });
 }
 
 /**
@@ -226,24 +313,13 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
  * @returns the number of redirections settled in this pass.
  */
 export async function settleIssueUpdateRedirects(redis: UpdateStore,
-    options: { route?: IntakeDeps['routeToPullRequest']; now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
-    const { route, now = Date.now, onError } = options;
+    options: { route?: IntakeDeps['routeToPullRequest']; findPullRequest?: typeof findOpenPullRequest; now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
+    const { route, findPullRequest = findOpenPullRequest, now = Date.now, onError } = options;
     // An update this old is beyond the update store's own retention.
     const expired = (owedAt: number) => now() - owedAt > WEEK * 1000;
     for (const [field, raw] of Object.entries(await redis.hgetall(ISSUE_UPDATE_DRAINS_KEY) ?? {})) {
-        let drain: DrainObligation;
         try {
-            drain = JSON.parse(raw) as DrainObligation;
-        } catch {
-            await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
-            continue;
-        }
-        if (expired(drain.owedAt)) {
-            await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
-            continue;
-        }
-        try {
-            await drainIssueUpdatesToPullRequest(redis, drain.target, drain);
+            await settleDrain(redis, field, raw, { findPullRequest, now });
         } catch (error) {
             onError?.(field, error as Error);
         }
