@@ -106,5 +106,11 @@ export const ExecutionSettings = component('ExecutionSettings', z.object({
   maxPlanCostUsd: z.number().nullable().describe('The plan\'s own spend ceiling; null when it has none.'),
 }), 'The plan\'s execution settings after the update.');
 
-export const PlanImplementRefusal = component('PlanImplementRefusal', z.union([PlanStartRefusal, PlanSpendCeilingRefusal]),
-  'A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state.');
+export const PlanBaseBranchRefusal = component('PlanBaseBranchRefusal', z.object({
+  error: z.string().describe('Names the base branch, the repository and why it could not be created.'),
+  code: z.literal('PLAN_BASE_BRANCH_UNAVAILABLE'),
+  baseBranch: z.string().describe('The plan\'s base branch.'),
+}), 'A start refused because the plan\'s base branch does not exist and could not be created from the default branch; nothing was dispatched.');
+
+export const PlanImplementRefusal = component('PlanImplementRefusal', z.union([PlanStartRefusal, PlanSpendCeilingRefusal, PlanBaseBranchRefusal]),
+  'A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state.');

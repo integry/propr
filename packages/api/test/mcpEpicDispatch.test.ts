@@ -52,6 +52,9 @@ const githubRoutes: GithubRoute[] = [
     await afterEpicLookup?.();
     return { data };
   }],
+  // A plan start checks its base branch: the repository default is `main`, which exists.
+  [route => route === 'GET /repos/{owner}/{repo}', async () => ({ data: { default_branch: 'main' } })],
+  [route => route.startsWith('GET /repos/{owner}/{repo}/git/ref/'), async () => ({ data: { object: { sha: 'main-head' } } })],
 ];
 // Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
 const budgetStore = await import('../../core/src/budget/runCostCapStore.js');
