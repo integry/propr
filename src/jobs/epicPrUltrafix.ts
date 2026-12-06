@@ -8,7 +8,7 @@ import { loadState } from './ultrafixOrchestrationService.js';
 /** The line under the posted `/ultrafix` command. */
 export const EPIC_PR_ULTRAFIX_REASON = "Triggered automatically by the plan's finalization policy.";
 
-/** How long a start holds its claim; the posted marker is the durable record afterwards. */
+/** How long a start holds its claim; the dispatched record is the durable evidence afterwards. */
 const START_CLAIM_TTL_SECONDS = 10 * 60;
 
 /** Hidden marker in the posted command: one per plan and epic PR. */
@@ -17,8 +17,9 @@ export function epicPRUltrafixMarker(draftId: string, prNumber: number): string 
 }
 
 interface PullRequestComment {
+    id?: number;
     body?: string | null;
-    user?: { type?: string } | null;
+    user?: { type?: string; login?: string } | null;
 }
 
 interface EpicPRUltrafixDeps {
@@ -27,6 +28,10 @@ interface EpicPRUltrafixDeps {
     trigger: (options: {
         owner: string; repo: string; prNumber: number; goal: number | null; maxCycles: number | null;
         correlatedLogger: Logger; reason: string; marker: string;
+    }) => Promise<void>;
+    /** Starts the loop from the already posted command comment (body without the marker). */
+    dispatch: (options: {
+        owner: string; repo: string; prNumber: number; commentId: number; body: string; botLogin?: string | null;
     }) => Promise<void>;
     log: Logger;
 }
@@ -39,9 +44,25 @@ async function listPullRequestComments(owner: string, repo: string, prNumber: nu
 }
 
 /**
+ * Durable record that the posted command reached the comment handler, so a loop was started from
+ * it. The posted marker alone only proves the command was requested: a process that stopped
+ * between posting it and dispatching it left no loop behind.
+ */
+export function epicPRUltrafixDispatchedKey(owner: string, repo: string, prNumber: number, draftId: string): string {
+    return `epic-pr-ultrafix:dispatched:${owner}/${repo}#${prNumber}:${draftId}`;
+}
+
+/** The command as posted, without the hidden marker, so the marker never becomes loop instructions. */
+function commandBody(body: string, marker: string): string {
+    return body.replace(marker, '').trimEnd();
+}
+
+/**
  * Starts Ultrafix on a completed epic's PR with the same system `/ultrafix` command an
  * implementation PR gets. Runs at most once per plan and epic PR: an active loop, a command
- * already posted (found by its hidden marker), or a concurrent start leaves it alone.
+ * already posted and dispatched, or a concurrent start leaves it alone. A command that was
+ * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
+ * without posting a second one.
  */
 export async function startEpicPRUltrafix(
     request: EpicPRUltrafixRequest,
@@ -52,14 +73,25 @@ export async function startEpicPRUltrafix(
         ?? ((await import('@propr/core')).logger.withCorrelation(`epic-ultrafix-${draftId}`) as unknown as Logger);
     const redis = deps.redis ?? (await import('./issueJob/config.js')).redisClient;
     const listComments = deps.listComments ?? listPullRequestComments;
-    const trigger = deps.trigger
-        ?? (await import('./issueJobPostProcessingHelpers.js')).triggerSystemUltrafix;
+    const helpers = deps.trigger && deps.dispatch ? null : await import('./issueJobPostProcessingHelpers.js');
+    const trigger = deps.trigger ?? helpers!.triggerSystemUltrafix;
+    const dispatch = deps.dispatch ?? helpers!.dispatchSystemUltrafixComment;
 
     const state = await loadState(redis as Redis, owner, repo, prNumber);
     if (state?.active && state.completionStatus === null) {
         log.info({ owner, repo, prNumber, draftId }, 'An Ultrafix loop is already active on the epic PR; not starting another');
         return 'loop_active';
     }
+
+    const dispatchedKey = epicPRUltrafixDispatchedKey(owner, repo, prNumber, draftId);
+    if (await redis.get(dispatchedKey)) {
+        log.info({ owner, repo, prNumber, draftId }, 'Ultrafix was already started on the epic PR');
+        return 'already_requested';
+    }
+    const recordDispatched = async (commentId: number | null) => {
+        // No expiry: this is what keeps a finished loop from being started again.
+        await redis.set(dispatchedKey, String(commentId ?? Date.now()));
+    };
 
     const marker = epicPRUltrafixMarker(draftId, prNumber);
     const claimKey = `epic-pr-ultrafix:${owner}/${repo}#${prNumber}:${draftId}`;
@@ -69,15 +101,34 @@ export async function startEpicPRUltrafix(
     }
     try {
         const comments = await listComments(owner, repo, prNumber);
-        if (comments.some(comment => comment.user?.type === 'Bot' && comment.body?.includes(marker))) {
-            log.info({ owner, repo, prNumber, draftId }, 'Ultrafix was already requested on the epic PR');
-            return 'already_requested';
+        const requested = comments.find(comment => comment.user?.type === 'Bot' && comment.body?.includes(marker));
+        if (requested) {
+            if (typeof requested.id !== 'number') {
+                log.info({ owner, repo, prNumber, draftId }, 'Ultrafix was already requested on the epic PR');
+                return 'already_requested';
+            }
+            // The loop recorded the command it started from: the dispatch happened, only its record was lost.
+            if (state?.sourceCommentId === requested.id) {
+                await recordDispatched(requested.id);
+                log.info({ owner, repo, prNumber, draftId }, 'Ultrafix was already started on the epic PR');
+                return 'already_requested';
+            }
+            // Posted but never dispatched (the process stopped in between): start the loop from that
+            // comment. The comment handler ignores it if the comment was already processed.
+            log.warn({ owner, repo, prNumber, draftId, commentId: requested.id },
+                'Ultrafix was requested on the epic PR but not started; starting it from the posted command');
+            await dispatch({ owner, repo, prNumber, commentId: requested.id,
+                body: commandBody(requested.body ?? '', marker), botLogin: requested.user?.login });
+            await recordDispatched(requested.id);
+            return 'started';
         }
         await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
             reason: EPIC_PR_ULTRAFIX_REASON, marker });
+        await recordDispatched(null);
         return 'started';
     } catch (error) {
-        // Nothing durable was recorded: release the claim so a later finalization can retry.
+        // Nothing durable was recorded as started: release the claim so a later run can retry,
+        // dispatching from the posted command if it was posted.
         await redis.del(claimKey).catch(() => undefined);
         throw error;
     }

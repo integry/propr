@@ -14,6 +14,7 @@ const mutations: Array<Record<string, unknown> | undefined> = [];
 let epicPR: { number: number; node_id: string; draft: boolean; labels: Array<{ name: string }> } | null;
 let graphqlError: Error | null = null;
 let onLabelRequest: (() => void) | null = null;
+let onMarkReady: (() => Promise<void>) | null = null;
 
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
@@ -35,6 +36,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: {
     },
     graphql: async (_query: string, variables?: Record<string, unknown>) => {
       if (graphqlError) throw graphqlError;
+      await onMarkReady?.();
       mutations.push(variables);
       if (epicPR) epicPR.draft = false;
       return {};
@@ -57,7 +59,7 @@ async function planWith(epicOnComplete?: string) {
 }
 
 beforeEach(() => {
-  requests.length = 0; mutations.length = 0; graphqlError = null; onLabelRequest = null;
+  requests.length = 0; mutations.length = 0; graphqlError = null; onLabelRequest = null; onMarkReady = null;
   epicPR = { number: 7, node_id: 'PR_node7', draft: true, labels: [] };
 });
 
@@ -188,7 +190,8 @@ test('a finalizer that loses authority after marking the epic PR ready does not 
   let checks = 0;
   await withUltrafixTrigger(async calls => {
     // Authority holds through labeling and mark-ready, and is gone at the Ultrafix recheck.
-    await finalizeEpicPlanIfComplete('draft', async () => ++checks <= 3);
+    // The skipped start keeps finalization owed.
+    assert.equal(await finalizeEpicPlanIfComplete('draft', async () => ++checks <= 3), false);
     assert.deepEqual(calls, []);
     assert.deepEqual(mutations, [{ pullRequestId: 'PR_node7' }]);
   });
@@ -211,4 +214,24 @@ test('a failure to start Ultrafix is reported and finalization still completes',
       async failure => { failures.push(failure); }), true);
   }, async () => { throw new Error('comments unavailable'); });
   assert.deepEqual(failures, [{ step: 'start_ultrafix', prNumber: 7, error: 'comments unavailable' }]);
+});
+
+test('a plan paused while the epic PR is marked ready keeps the Ultrafix start owed until resumed', async () => {
+  await planWith('review');
+  // The user pauses the plan while the mark-ready request is pending.
+  onMarkReady = async () => { await database('task_drafts').update({ paused: true }); };
+  await withUltrafixTrigger(async calls => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), false);
+    assert.deepEqual(mutations, [{ pullRequestId: 'PR_node7' }]);
+    assert.deepEqual(calls, []);
+    // Paused: finalization stays owed and starts nothing.
+    onMarkReady = null;
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), false);
+    assert.deepEqual(calls, []);
+    // Resumed: the owed finalization finds the PR labeled and ready, and starts Ultrafix.
+    await database('task_drafts').update({ paused: false });
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+    assert.deepEqual(mutations, [{ pullRequestId: 'PR_node7' }]);
+    assert.deepEqual(calls, [{ owner: 'acme', repo: 'repo', prNumber: 7, draftId: 'draft', goal: null, maxCycles: null }]);
+  });
 });

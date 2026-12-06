@@ -7,9 +7,13 @@ import { beforeEach, mock, test } from 'node:test';
  * a command already posted (found by its hidden marker) or a concurrent start leave it alone.
  */
 const posted: Array<{ issue_number: number; body: string }> = [];
-let existingComments: Array<{ body: string; user: { type: string } }> = [];
+let existingComments: Array<{ id?: number; body: string; user: { type: string; login?: string } }> = [];
 let failPost = false;
-const processCommentEvent = mock.fn(async (_payload: { comment: { body: string } }) => undefined);
+let failProcessing = false;
+const processCommentEvent = mock.fn(async (_payload: { comment: { id: number; body: string } }) => {
+    if (failProcessing) throw new Error('process stopped');
+    return undefined;
+});
 
 await mock.module('@propr/core', {
     namedExports: {
@@ -24,7 +28,7 @@ await mock.module('@propr/core', {
             request: async (_route: string, body: { issue_number: number; body: string }) => {
                 if (failPost) throw new Error('GitHub unavailable');
                 posted.push({ issue_number: body.issue_number, body: body.body });
-                existingComments.push({ body: body.body, user: { type: 'Bot' } });
+                existingComments.push({ id: posted.length, body: body.body, user: { type: 'Bot', login: 'propr-dev[bot]' } });
                 return { data: { id: posted.length, user: { login: 'propr-dev[bot]' } } };
             },
             paginate: async () => [...existingComments],
@@ -43,7 +47,7 @@ await mock.module('@propr/core', {
 await mock.module('../src/github/autoMergeOperations.js', { namedExports: { enableAutoMerge: mock.fn(async () => ({ success: true })) } });
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 
-const { startEpicPRUltrafix, epicPRUltrafixMarker, EPIC_PR_ULTRAFIX_REASON } = await import('../src/jobs/epicPrUltrafix.js');
+const { startEpicPRUltrafix, epicPRUltrafixMarker, epicPRUltrafixDispatchedKey, EPIC_PR_ULTRAFIX_REASON } = await import('../src/jobs/epicPrUltrafix.js');
 const { getUltrafixStateKey } = await import('../src/jobs/ultrafixOrchestrationService.js');
 
 function fakeRedis() {
@@ -68,6 +72,7 @@ beforeEach(() => {
     posted.length = 0;
     existingComments = [];
     failPost = false;
+    failProcessing = false;
     processCommentEvent.mock.resetCalls();
     redis = fakeRedis();
 });
@@ -94,8 +99,8 @@ test('the command carries the plan goal and cycle limit when the plan has them',
 test('a repeated finalization posts the command once', async () => {
     assert.equal(await start(), 'started');
     assert.equal(await start(), 'already_requested');
-    // After the start claim expires (a restart, a redelivered webhook), the posted marker still holds.
-    redis.store.clear();
+    // After the start claim expires (a restart, a redelivered webhook), the dispatched record still holds.
+    redis.store.delete(`epic-pr-ultrafix:acme/repo#77:draft-1`);
     assert.equal(await start(), 'already_requested');
     assert.equal(posted.length, 1);
     assert.equal(processCommentEvent.mock.callCount(), 1);
@@ -129,4 +134,45 @@ test('a failed post releases the claim so a later finalization can retry', async
     failPost = false;
     assert.equal(await start(), 'started');
     assert.equal(posted.length, 1);
+});
+
+const marked = () => `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}\n\n${epicPRUltrafixMarker('draft-1', 77)}`;
+
+test('a command posted but never dispatched (the process stopped) is dispatched from that comment on recovery', async () => {
+    // GitHub accepted the comment; the process stopped before the loop was started from it.
+    existingComments = [{ id: 501, body: marked(), user: { type: 'Bot', login: 'propr-dev[bot]' } }];
+    assert.equal(await start(), 'started');
+    assert.deepEqual(posted, []);
+    assert.equal(processCommentEvent.mock.callCount(), 1);
+    const dispatched = processCommentEvent.mock.calls[0].arguments[0].comment;
+    assert.equal(dispatched.id, 501);
+    // The marker never becomes loop instructions.
+    assert.equal(dispatched.body, `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}`);
+    // Once dispatched, a later finalization (even after its claim expires) starts nothing more.
+    redis.store.delete(`epic-pr-ultrafix:acme/repo#77:draft-1`);
+    assert.equal(await start(), 'already_requested');
+    assert.equal(processCommentEvent.mock.callCount(), 1);
+    assert.deepEqual(posted, []);
+});
+
+test('a dispatch that fails after posting is retried from the posted comment, without a second post', async () => {
+    failProcessing = true;
+    await assert.rejects(start(), /process stopped/);
+    assert.equal(posted.length, 1);
+    assert.equal(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')), undefined);
+    failProcessing = false;
+    assert.equal(await start(), 'started');
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 2);
+    assert.equal(processCommentEvent.mock.calls[1].arguments[0].comment.id, 1);
+});
+
+test('a finished loop started from the posted command is not started again when only the dispatch record is missing', async () => {
+    existingComments = [{ id: 501, body: marked(), user: { type: 'Bot', login: 'propr-dev[bot]' } }];
+    redis.store.set(getUltrafixStateKey('acme', 'repo', 77),
+        JSON.stringify({ active: false, completionStatus: 'succeeded', sourceCommentId: 501 }));
+    assert.equal(await start(), 'already_requested');
+    assert.equal(processCommentEvent.mock.callCount(), 0);
+    assert.deepEqual(posted, []);
+    assert.ok(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')));
 });

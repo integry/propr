@@ -204,7 +204,26 @@ export async function triggerSystemUltrafix(options: {
         body: marker ? `${body}\n\n${marker}` : body,
     });
 
-    const botLogin = response.data.user?.login || getBotUsername() || 'propr-dev[bot]';
+    await dispatchSystemUltrafixComment({ owner, repo, prNumber, commentId: response.data.id, body,
+        botLogin: response.data.user?.login });
+    correlatedLogger.info({ prNumber, goal: sanitizedGoal, maxCycles: sanitizedMaxCycles }, 'Triggered system ultrafix for PR');
+}
+
+/**
+ * Starts the loop from a system `/ultrafix` comment already on the PR, as its webhook would.
+ * `body` is the command without any hidden marker, so the marker never becomes loop instructions.
+ * Repeating it for the same comment is a duplicate delivery the comment handler ignores.
+ */
+export async function dispatchSystemUltrafixComment(options: {
+    owner: string;
+    repo: string;
+    prNumber: number;
+    commentId: number;
+    body: string;
+    botLogin?: string | null;
+}): Promise<void> {
+    const { owner, repo, prNumber, commentId, body } = options;
+    const botLogin = options.botLogin || getBotUsername() || 'propr-dev[bot]';
     const syntheticPayload = {
         action: 'created',
         repository: {
@@ -217,7 +236,7 @@ export async function triggerSystemUltrafix(options: {
             pull_request: { url: `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}` },
         },
         comment: {
-            id: response.data.id,
+            id: commentId,
             body,
             user: {
                 login: botLogin,
@@ -232,7 +251,6 @@ export async function triggerSystemUltrafix(options: {
         `system-ultrafix-${owner}-${repo}-${prNumber}`,
         createCommentConfig(),
     );
-    correlatedLogger.info({ prNumber, goal: sanitizedGoal, maxCycles: sanitizedMaxCycles }, 'Triggered system ultrafix for PR');
 }
 
 export async function handleNoCodeChanges(options: {
