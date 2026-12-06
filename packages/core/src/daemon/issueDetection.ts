@@ -205,6 +205,24 @@ function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger)
     return false;
 }
 
+async function logIssueDetectedActivity(redisClient: Redis, issue: DetectedIssue, timestamp: number, log: Logger): Promise<void> {
+    try {
+        const activity = {
+            id: `activity-${timestamp}-${issue.id}`,
+            type: 'issue_created',
+            timestamp: new Date().toISOString(),
+            repository: `${issue.repoOwner}/${issue.repoName}`,
+            issueNumber: issue.number,
+            description: `New issue #${issue.number} detected for matrix processing`,
+            status: 'info'
+        };
+        await redisClient.lpush('system:activity:log', JSON.stringify(activity));
+        await redisClient.ltrim('system:activity:log', 0, 999);
+    } catch (activityError) {
+        log.warn({ error: (activityError as Error).message }, 'Failed to log activity');
+    }
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -352,22 +370,7 @@ export async function processDetectedIssue(
         }
         const jobId = dispatched?.jobId;
 
-        try {
-            const activity = {
-                id: `activity-${timestamp}-${issue.id}`,
-                type: 'issue_created',
-                timestamp: new Date().toISOString(),
-                repository: repoFullName,
-                issueNumber: issue.number,
-                description: `New issue #${issue.number} detected for matrix processing`,
-                status: 'info'
-            };
-            await redisClient.lpush('system:activity:log', JSON.stringify(activity));
-            await redisClient.ltrim('system:activity:log', 0, 999);
-        } catch (activityError) {
-            const err = activityError as Error;
-            correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
-        }
+        await logIssueDetectedActivity(redisClient, issue, timestamp, correlatedLogger);
 
         correlatedLogger.info({
             jobId,
