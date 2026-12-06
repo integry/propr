@@ -10,6 +10,8 @@ import { NO_CHANGES_SINCE_REVIEW_TEXT } from './reviewSinceLastReviewText.js';
 import type { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 
 export const PR_DIFF_TRUNCATION_MARKER = '\n\n[PR diff truncated to fit the PR review context budget. Files or diff ranges were omitted by the review budget, so this review is partial.]';
+/** Replaces the full diff when it cannot fit but every file it holds is shown in full by the changes since the previous review. */
+export const PR_DIFF_SHOWN_ELSEWHERE_MARKER = '\n\n[PR diff not repeated to fit the PR review context budget: the changes since the previous review above show the whole change of every file in it.]';
 
 // Slack per assembled section for tokenizer merges across section boundaries.
 export const SECTION_BOUNDARY_SLACK_TOKENS = 4;
@@ -26,7 +28,8 @@ interface SelectedDiff { diff: string; budgetOmittedFiles: string[]; includedFil
  * Whole diff files, in retention order (see `diffRetentionOrder`), whose
  * estimated cost fits `allowance`. Files in `shownElsewhere` (shown in full by
  * the changes since the previous review) are not repeated and do not count as
- * omitted; `emptyMarker` replaces the diff when not even its summary fits.
+ * omitted; `emptyMarker` replaces the diff when not even its summary fits,
+ * unless every file is shown elsewhere (then a marker saying so).
  */
 export function selectDiffFiles(
     preparedDiff: PreparedPRDiff,
@@ -38,7 +41,12 @@ export function selectDiffFiles(
     // Upper bound for the summary and omission note: every file omitted.
     let used = estimator.estimate(assemblePRDiff(preparedDiff, selected, shownElsewhere).diff, { cache: false });
     if (used > allowance) {
-        return { diff: emptyMarker, budgetOmittedFiles: preparedDiff.files.map(file => file.filename), includedFiles: [], shownElsewhereFiles: [] };
+        // Files shown in full elsewhere stay covered even when not even the summary fits.
+        const shownElsewhereFiles = preparedDiff.files.filter(file => shownElsewhere?.has(file.filename)).map(file => file.filename);
+        const budgetOmittedFiles = preparedDiff.files.filter(file => !shownElsewhere?.has(file.filename)).map(file => file.filename);
+        const fullyCovered = shownElsewhereFiles.length > 0 && budgetOmittedFiles.length === 0
+            && preparedDiff.missingPatchFiles.length === 0 && preparedDiff.ioGuardOmittedFiles.length === 0;
+        return { diff: fullyCovered ? PR_DIFF_SHOWN_ELSEWHERE_MARKER : emptyMarker, budgetOmittedFiles, includedFiles: [], shownElsewhereFiles };
     }
     for (const file of diffRetentionOrder(preparedDiff)) {
         if (shownElsewhere?.has(file.filename)) continue;
