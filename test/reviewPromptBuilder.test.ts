@@ -15,6 +15,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import { getEncoding } from 'js-tiktoken';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
+import { DEFAULT_REVIEW_GUIDANCE } from '../packages/shared/src/reviewPrompt.js';
 
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
 const { ReviewTokenEstimator } = await import('../src/jobs/reviewTokenEstimator.js');
@@ -172,7 +173,7 @@ describe('buildReviewPrompt — mandatory output contract', () => {
             assert.ok(prompt.includes('inspect sibling implementations and callers'));
             assert.ok(prompt.includes('without a finding-count limit or quota'));
             assert.ok(prompt.includes('Group occurrences that share a root cause and correction'));
-            assert.ok(prompt.includes('state that limitation rather than implying exhaustive coverage'));
+            assert.ok(prompt.includes('state that limitation in the Review limitations paragraph of the Overall Evaluation rather than implying exhaustive coverage'));
             assert.ok(prompt.includes('does not expand the original review boundary'));
             assert.ok(prompt.includes('Do not demand atomicity that independent external systems cannot provide'));
         }
@@ -181,9 +182,32 @@ describe('buildReviewPrompt — mandatory output contract', () => {
     test('makes blocker and merge-ready score bands mutually consistent', () => {
         const prompt = buildReviewPrompt(baseOptions());
         assert.ok(prompt.includes('**8–10:** no actionable findings and no known current-head check failure'));
-        assert.ok(prompt.includes('**7:** no verified code blocker, but a current-head check failure'));
+        assert.ok(prompt.includes('**7:** no verified code blocker, but a current-head check failure prevents calling the PR merge-ready.'));
+        assert.ok(!prompt.includes('material verification gap'));
         assert.ok(prompt.includes('**1–6:** one or more actionable findings remain'));
         assert.ok(prompt.includes('Pending checks alone do not impose a score cap'));
+    });
+
+    test('reports review limitations in the Overall Evaluation, never as a record or in the score', () => {
+        for (const options of [baseOptions(), baseOptions({ reviewPromptOverride: 'Custom operator guidance.' })]) {
+            const prompt = buildReviewPrompt(options);
+            const overall = prompt.lastIndexOf('## Overall Evaluation');
+            const findings = prompt.indexOf('## Actionable Findings', overall);
+            const suggestions = prompt.indexOf('## Suggestions and Follow-ups', findings);
+            const score = prompt.indexOf('## Score', suggestions);
+            const limits = prompt.indexOf('**Review limitations.**', overall);
+            assert.ok(limits > overall && limits < findings, 'the limitations paragraph is defined in the Overall Evaluation instructions');
+            const evaluation = prompt.slice(overall, findings);
+            assert.ok(evaluation.includes('one optional paragraph that starts with `Review limitations:`'));
+            assert.ok(evaluation.includes('A review limitation is never an F# or S# record: missing material, omitted files, and the inability to run tests are not findings'));
+            assert.ok(evaluation.includes('The score reflects the code that was reviewed and is not lowered for review limitations.'));
+            assert.ok(prompt.slice(suggestions, score).includes('Never record a review limitation'));
+            assert.ok(prompt.slice(score).includes('do not lower it for review limitations'));
+        }
+    });
+
+    test('the default guidance keeps review limitations out of findings and the score', () => {
+        assert.ok(DEFAULT_REVIEW_GUIDANCE.includes('never as a finding or suggestion, and do not lower the score for it'));
     });
 
     test('uses current-head checks without feeding untraced CI failures to fix', () => {
@@ -468,5 +492,203 @@ describe('buildReviewPrompt — acceptance criteria', () => {
         const result = buildReviewPromptWithinBudget(baseOptions({ acceptanceCriteria, prDiff: large, originalTaskSpec: large }), REVIEW_TOKEN_CEILING);
         assert.ok(result.estimatedTokens <= REVIEW_TOKEN_CEILING);
         assert.ok(result.prompt.includes('- AC2: Shows the checklist'));
+    });
+});
+
+describe('buildReviewPromptWithinBudget — changes since the previous review', async () => {
+    const { preparePRDiff, assemblePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+    const PREVIOUS = '0123456789abcdef0123456789abcdef01234567';
+    const HEADING = '**Changes since the previous review (head `0123456789ab`):**';
+    const file = (filename: string, lines: number, marker: string) => ({
+        filename, status: 'modified', additions: lines, deletions: 0,
+        patch: `@@ -0,0 +1,${lines} @@\n${`+const ${marker} = callChangedApi();\n`.repeat(lines)}`,
+    });
+    // A large pull request: the fix touched only src/fix.ts since the previous review.
+    const prFiles = [
+        file('src/fix.ts', 40, 'fixedValue'),
+        ...Array.from({ length: 12 }, (_, index) => file(`src/bulk${index}.ts`, 600, `bulk${index}`)),
+    ];
+    const sinceFiles = [file('src/fix.ts', 40, 'fixedValue')];
+    const budgetInputs = (fullyShown: string[]) => ({
+        preparedDiff: preparePRDiff(prFiles, Number.POSITIVE_INFINITY),
+        changesSinceReview: { preparedDiff: preparePRDiff(sinceFiles, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(fullyShown) },
+    });
+    const sectionOf = (prompt: string) => prompt.slice(prompt.indexOf(HEADING), prompt.indexOf('**PR Diff (Current Code Changes):**'));
+
+    test('shortens the full diff before the changes since the previous review', () => {
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', budgetInputs([]));
+        assert.ok(result.truncatedSections.includes('PR diff'));
+        assert.ok(!result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.prDiffTruncated);
+        assert.ok(sectionOf(result.prompt).includes('## src/fix.ts'));
+        assert.ok(!sectionOf(result.prompt).includes('omitted'));
+        assert.ok(result.estimatedTokens <= REVIEW_TOKEN_CEILING);
+    });
+
+    test('does not repeat a file the section shows in full once the full diff is trimmed', () => {
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', budgetInputs(['src/fix.ts']));
+        const fullDiff = result.prompt.slice(result.prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(!fullDiff.includes('## src/fix.ts'));
+        assert.ok(fullDiff.includes('Shown in full in the changes since the previous review (1):\n  - src/fix.ts'));
+        assert.ok(!result.budgetOmittedFiles.includes('src/fix.ts'), 'a file shown in full is not omitted from the review');
+        assert.ok(result.budgetOmittedFiles.length > 0);
+    });
+
+    test('keeps the full diff whole, with every file, when it fits', () => {
+        const small = [file('src/fix.ts', 3, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff(small, Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(small, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.deepEqual(result.truncatedSections, []);
+        const fullDiff = result.prompt.slice(result.prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(fullDiff.includes('## src/fix.ts'));
+    });
+
+    test('is not partial when trimming only drops a duplicate the section shows in full', () => {
+        const fix = [{ ...file('src/fix.ts', 400, 'fixedValue'), status: 'added' }];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff([...fix, file('src/small.ts', 3, 'smallValue')], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('PR diff'), 'the duplicate is removed from the full diff');
+        assert.ok(!result.truncatedSections.includes('changes since the previous review'));
+        assert.deepEqual(result.budgetOmittedFiles, []);
+        assert.equal(result.prDiffTruncated, false, 'every change is still shown in one of the two sections');
+        assert.ok(result.prompt.includes('## src/small.ts'));
+        assert.ok(!result.prompt.includes('this review is partial'));
+    });
+
+    test('counts a skipped full-diff file as omitted once the section is trimmed too', () => {
+        const hugeFix = [file('src/fix.ts', 4_000, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget(baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS }), REVIEW_TOKEN_CEILING, '', {
+            preparedDiff: preparePRDiff([...hugeFix, ...prFiles.slice(1)], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(hugeFix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.budgetOmittedFiles.includes('src/fix.ts'));
+        assert.equal(result.prDiffTruncated, true);
+        const section = sectionOf(result.prompt);
+        assert.ok(section.includes('Did not fit the review context budget (1):\n  - src/fix.ts'));
+        assert.ok(!section.includes('fixedValue'));
+        // The full diff no longer claims the dropped file is shown in full above: it lists it as omitted.
+        const fullDiff = result.prompt.slice(result.prompt.indexOf('**PR Diff (Current Code Changes):**'));
+        assert.ok(!fullDiff.includes('Shown in full in the changes since the previous review'));
+        assert.ok(!fullDiff.includes('not repeated here'));
+        assert.ok(/Did not fit the review context budget \(\d+\):\n(  - .*\n)*  - src\/fix\.ts/.test(fullDiff), 'the full diff lists the dropped file as omitted');
+        assert.ok(result.estimatedTokens <= REVIEW_TOKEN_CEILING);
+    });
+
+    test('rebuilds the full diff with the files the trimmed section still shows in full', async () => {
+        const { DiffSectionTrimmer } = await import('../src/jobs/reviewDiffSelection.js');
+        const estimator = new ReviewTokenEstimator('generic-calibrated');
+        const kept = file('src/kept.ts', 3, 'keptValue');
+        const big = file('src/big.ts', 2_000, 'bigValue');
+        const fullDiff = preparePRDiff([kept, big, file('src/other.ts', 3, 'otherValue')], Number.POSITIVE_INFINITY);
+        const sinceDiff = preparePRDiff([kept, big], Number.POSITIVE_INFINITY);
+        const trimmer = new DiffSectionTrimmer(estimator, fullDiff, { preparedDiff: sinceDiff, fullyShownFiles: new Set(['src/kept.ts', 'src/big.ts']) });
+        const listed = trimmer.trim('prDiff', 10_000)!;
+        assert.ok(listed.includes('Shown in full in the changes since the previous review (2):\n  - src/kept.ts\n  - src/big.ts'));
+        assert.equal(trimmer.prDiffStale, false);
+        // Room for src/kept.ts only: src/big.ts is dropped from the section.
+        trimmer.trim('changesSinceReview', estimator.estimate(assemblePRDiff(sinceDiff, new Set(['src/kept.ts']), new Set()).diff) + 20);
+        assert.equal(trimmer.prDiffStale, true);
+        assert.deepEqual(trimmer.budgetOmittedFiles, ['src/big.ts']);
+        const rebuilt = trimmer.trim('prDiff', 10_000)!;
+        assert.equal(trimmer.prDiffStale, false);
+        assert.ok(rebuilt.includes('Shown in full in the changes since the previous review (1):\n  - src/kept.ts\n'));
+        assert.ok(rebuilt.includes('Did not fit the review context budget (1):\n  - src/big.ts'));
+        assert.ok(estimator.estimate(rebuilt) <= 10_000);
+        assert.deepEqual(trimmer.budgetOmittedFiles, ['src/big.ts']);
+    });
+
+    test('replaces the shown-elsewhere marker with an omission marker once the section drops its files', () => {
+        const longName = (index: number) => `src/${'deeply/nested/module/'.repeat(8)}component${index}.ts`;
+        const fixes = Array.from({ length: 50 }, (_, index) => file(longName(index), 3, `fix${index}`));
+        const options = baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS });
+        const budget = {
+            preparedDiff: preparePRDiff(fixes, Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fixes, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(fixes.map(fix => fix.filename)) },
+        };
+        const estimator = new ReviewTokenEstimator('generic-calibrated');
+        const full = buildReviewPromptWithinBudget(options, 1_000_000, '', { ...budget, estimator });
+        // Too little room for the full diff and for the whole section: the section drops files too.
+        const ceiling = full.estimatedTokens - (full.sectionTokens.prDiff ?? 0) - Math.floor((full.sectionTokens.changesSinceReview ?? 0) / 2);
+        const result = buildReviewPromptWithinBudget(options, ceiling, '', { ...budget, estimator });
+        assert.ok(result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.budgetOmittedFiles.length > 0);
+        assert.equal(result.prDiffTruncated, true);
+        assert.ok(!result.prompt.includes('PR diff not repeated to fit the PR review context budget'), 'no claim that every file is shown above');
+        assert.ok(result.prompt.includes('this review is partial'));
+        assert.ok(result.estimatedTokens <= ceiling);
+    });
+
+    test('keeps files shown in full covered when not even the full-diff summary fits', async () => {
+        const { selectDiffFiles, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER } = await import('../src/jobs/reviewDiffSelection.js');
+        const estimator = new ReviewTokenEstimator('generic-calibrated');
+        const longName = (index: number) => `src/${'deeply/nested/module/'.repeat(8)}component${index}.ts`;
+        const fixes = Array.from({ length: 30 }, (_, index) => file(longName(index), 3, `fix${index}`));
+        const fullDiff = preparePRDiff(fixes, Number.POSITIVE_INFINITY);
+        const shownElsewhere = new Set(fixes.map(fix => fix.filename));
+        // Room for the marker, not for the summary and its "shown in full" list of long names.
+        const allowance = estimator.estimate(PR_DIFF_SHOWN_ELSEWHERE_MARKER) + 20;
+        assert.ok(estimator.estimate(assemblePRDiff(fullDiff, new Set(), shownElsewhere).diff) > allowance);
+
+        const selected = selectDiffFiles(fullDiff, allowance, estimator, { shownElsewhere });
+        assert.equal(selected.diff, PR_DIFF_SHOWN_ELSEWHERE_MARKER);
+        assert.deepEqual(selected.budgetOmittedFiles, []);
+        assert.deepEqual(selected.shownElsewhereFiles, fullDiff.files.map(prepared => prepared.filename));
+
+        // A file the section does not show in full is still omitted, and the marker says the review is partial.
+        const mixed = preparePRDiff([...fixes, file('src/other.ts', 3, 'otherValue')], Number.POSITIVE_INFINITY);
+        const partial = selectDiffFiles(mixed, allowance, estimator, { shownElsewhere });
+        assert.equal(partial.diff, PR_DIFF_TRUNCATION_MARKER);
+        assert.deepEqual(partial.budgetOmittedFiles, ['src/other.ts']);
+        assert.equal(partial.shownElsewhereFiles.length, fixes.length);
+
+        // The files stay tracked: trimming the section afterwards counts what it drops as omitted again.
+        const sinceDiff = preparePRDiff(fixes, Number.POSITIVE_INFINITY);
+        const retained = new DiffSectionTrimmer(estimator, fullDiff, { preparedDiff: sinceDiff, fullyShownFiles: shownElsewhere });
+        assert.equal(retained.trim('prDiff', allowance), PR_DIFF_SHOWN_ELSEWHERE_MARKER);
+        assert.deepEqual(retained.budgetOmittedFiles, []);
+        retained.trim('changesSinceReview', Number.POSITIVE_INFINITY);
+        assert.deepEqual(retained.budgetOmittedFiles, [], 'a retained section keeps every file covered');
+        const dropped = new DiffSectionTrimmer(estimator, fullDiff, { preparedDiff: sinceDiff, fullyShownFiles: shownElsewhere });
+        dropped.trim('prDiff', allowance);
+        dropped.trim('changesSinceReview', 0);
+        assert.deepEqual([...dropped.budgetOmittedFiles].sort(), [...shownElsewhere].sort());
+    });
+
+    test('is not partial when the retained section shows every file and the full diff summary cannot fit', () => {
+        const longName = (index: number) => `src/${'deeply/nested/module/'.repeat(8)}component${index}.ts`;
+        const fixes = Array.from({ length: 50 }, (_, index) => file(longName(index), 3, `fix${index}`));
+        const options = baseOptions({ prDiff: undefined, changesSinceReviewHead: PREVIOUS });
+        const budget = {
+            preparedDiff: preparePRDiff(fixes, Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fixes, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(fixes.map(fix => fix.filename)) },
+        };
+        const estimator = new ReviewTokenEstimator('generic-calibrated');
+        const full = buildReviewPromptWithinBudget(options, 1_000_000, '', { ...budget, estimator });
+        const summaryOnly = assemblePRDiff(budget.preparedDiff, new Set(), budget.changesSinceReview.fullyShownFiles).diff;
+        // Leave less room than the summary needs once the full diff is removed, but enough for the marker.
+        const ceiling = full.estimatedTokens - (full.sectionTokens.prDiff ?? 0) + Math.floor(estimator.estimate(summaryOnly) / 2);
+        const result = buildReviewPromptWithinBudget(options, ceiling, '', { ...budget, estimator });
+        assert.ok(result.truncatedSections.includes('PR diff'));
+        assert.ok(!result.truncatedSections.includes('changes since the previous review'));
+        assert.ok(result.prompt.includes('PR diff not repeated to fit the PR review context budget'));
+        assert.deepEqual(result.budgetOmittedFiles, []);
+        assert.equal(result.prDiffTruncated, false);
+        assert.ok(!result.prompt.includes('this review is partial'));
+        assert.ok(result.estimatedTokens <= ceiling);
+    });
+
+    test('an epic review gets the section and keeps its scope text unchanged', () => {
+        const epicScope = 'This is a repeat review: concentrate on the changes made since that review (head `0123456789ab`). Issues merged since the previous review: #1.';
+        const epic = { epicPlan: 'plan', epicScope, prDiff: 'diff' };
+        const without = buildReviewPrompt(baseOptions(epic));
+        const withSection = buildReviewPrompt(baseOptions({ ...epic, changesSinceReviewHead: PREVIOUS, changesSinceReview: '## src/fix.ts' }));
+        assert.ok(withSection.includes(HEADING));
+        assert.ok(withSection.includes(epicScope));
+        assert.equal(withSection.replace(/\n\*\*Changes since the previous review[\s\S]*?## src\/fix\.ts\n/, ''), without);
     });
 });

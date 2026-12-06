@@ -125,6 +125,35 @@ describe('runSingleReview budgeting', () => {
         for (const entry of logs) assert.ok(!JSON.stringify(entry).includes(MARKER), 'prompt text must stay out of logs');
     });
 
+    test('cuts test files before runtime source and keeps files changed since the previous review', async () => {
+        // A quarter of the files become tests of the same size: same patch, file names of the same length.
+        const files = largeDiffFiles().filter(file => file.patch).map((file, index) => (index % 4 === 0
+            ? { ...file, filename: file.filename.replace(/^src\/module(\d+)\.ts$/, 'src/m$1.test.ts') }
+            : file));
+        const sourceFiles = files.map(file => file.filename).filter(name => !name.endsWith('.test.ts'));
+        const testFiles = files.map(file => file.filename).filter(name => name.endsWith('.test.ts'));
+        // Same length as `src/moduleNN.ts`, and sorted before it by name, so only the tier ranks it later.
+        assert.ok(testFiles.every(name => name.length === sourceFiles[0].length));
+        const lastSource = sourceFiles.at(-1)!;
+        const run = async (recentFiles?: Set<string>) => {
+            renderCalls.length = 0;
+            const ctx = { ...createContext({ codex: { type: 'codex' } }, new Map(), []), preparedDiff: preparePRDiff(files, 4000000, undefined, recentFiles) };
+            await runSingleReview({ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }, ctx as never);
+            return renderCalls[0].budgetOmittedFiles as string[];
+        };
+
+        const omitted = await run();
+        assert.ok(omitted.length > 0, 'the diff is cut');
+        assert.ok(testFiles.every(name => omitted.includes(name)), 'every test file is cut first');
+        assert.ok(omitted.some(name => sourceFiles.includes(name)), 'the budget also cuts source files');
+        assert.ok(omitted.includes(lastSource), 'by size order the last source file is cut');
+
+        const withRecent = await run(new Set([lastSource]));
+        assert.ok(!withRecent.includes(lastSource), 'the source file changed since the previous review is kept');
+        assert.equal(withRecent.length, omitted.length);
+        assert.ok(testFiles.every(name => withRecent.includes(name)));
+    });
+
     test('posts file citations in the review at the reviewed head in its fork', async () => {
         const head = 'f'.repeat(40);
         let postedBody = '';

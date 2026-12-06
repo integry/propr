@@ -133,3 +133,34 @@ test('explains and explicitly removes a retained legacy token cap', async ({ pag
   await expect.poll(() => saved.at(-1)?.pr_review_max_context_tokens).toBe(0);
   await expect(page.getByRole('note')).toHaveCount(0);
 });
+
+test('chooses reviewer repository access next to the budget and saves it', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const saved = await installFixture(page, { pr_review_max_context_tokens: 0 });
+  await page.goto('/settings?tab=models');
+
+  const select = page.getByRole('combobox', { name: 'Reviewer repository access' });
+  await expect(select).toHaveValue('off');
+  await select.selectOption('partial');
+  await expect.poll(() => saved.at(-1)?.pr_review_repository_access).toBe('partial');
+
+  await page.reload();
+  await expect(page.getByRole('combobox', { name: 'Reviewer repository access' })).toHaveValue('partial');
+  await expect(page.getByText('Reviews with access take longer and cost more.', { exact: false })).toBeVisible();
+
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    const directory = path.resolve('../.propr/previews');
+    await mkdir(directory, { recursive: true });
+    const budget = await page.getByRole('slider', { name: 'Review context budget' }).boundingBox();
+    const access = page.getByRole('combobox', { name: 'Reviewer repository access' }).locator('xpath=ancestor::div[contains(@class, "max-w-2xl")][1]');
+    await access.scrollIntoViewIfNeeded();
+    const box = await access.boundingBox();
+    if (!budget || !box) throw new Error('Review context settings are not visible');
+    const top = Math.max(0, Math.min(budget.y, box.y) - 120);
+    await page.screenshot({
+      animations: 'disabled',
+      path: path.join(directory, 'review-repository-access-setting.png'),
+      clip: { x: Math.max(0, box.x - 24), y: top, width: box.width + 48, height: box.y - top + box.height + 24 },
+    });
+  }
+});

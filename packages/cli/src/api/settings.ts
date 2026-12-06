@@ -13,9 +13,12 @@ import {
   REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS,
   REVIEW_LEGACY_MAX_CONTEXT_TOKENS_MAX,
   REVIEW_LEGACY_MAX_CONTEXT_TOKENS_MIN,
+  REVIEW_REPOSITORY_ACCESS_MODES,
   isValidLegacyReviewMaxContextTokens,
   isValidReviewContextBudgetPercent,
+  isValidReviewRepositoryAccess,
   normalizeModelReasoningLevel,
+  type ReviewRepositoryAccessMode,
 } from "@propr/shared";
 
 /**
@@ -126,6 +129,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
 
   /** Review context budget: percentage (10-100, steps of 10) of each reviewer's safe input capacity. */
   pr_review_context_budget_percent: number;
+
+  /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  pr_review_repository_access: ReviewRepositoryAccessMode;
 
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
@@ -319,6 +325,9 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   /** Review context budget percentage (10-100, steps of 10). */
   pr_review_context_budget_percent?: number;
 
+  /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  pr_review_repository_access?: ReviewRepositoryAccessMode;
+
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
    */
@@ -433,6 +442,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_context_model",
   "pr_review_max_context_tokens",
   "pr_review_context_budget_percent",
+  "pr_review_repository_access",
   "ultrafix_escalation_enabled",
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
@@ -622,6 +632,13 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
         throw new Error(`Invalid value for ${key}: must be one of ${REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS.join(", ")}`);
       }
       return parsed;
+    }
+    case "pr_review_repository_access": {
+      const normalized = value.trim().toLowerCase();
+      if (!isValidReviewRepositoryAccess(normalized)) {
+        throw new Error(`Invalid value for ${key}: must be one of ${REVIEW_REPOSITORY_ACCESS_MODES.join(", ")}`);
+      }
+      return normalized;
     }
     case "ultrafix_escalation_models": {
       const parsed: unknown = JSON.parse(value);

@@ -14,6 +14,7 @@ import { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
 import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
+import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
@@ -35,6 +36,7 @@ import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
+import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
 import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
@@ -245,6 +247,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         fastAnalysisModel,
         configuredReviewMaxContextTokens,
         reviewContextBudgetPercent,
+        reviewRepositoryAccess,
     } = await loadReviewRuntimeSettings(correlatedLogger);
     // Route each available physical reviewer first; every routed reviewer is
     // later fitted to its own capacity from the shared, untrimmed inputs.
@@ -354,6 +357,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const followupRequests = collectLoggedFollowupRequests(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     // Read from ProPR's own fix summaries, so Ultrafix reviews (without comment history) honour declines too.
     const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
+    // Likewise read from ProPR's own comments: the findings fix runs addressed since the previous review.
+    const addressedFindings = collectLoggedAddressedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
@@ -399,6 +404,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
             declinedFindings,
+            addressedFindings,
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
@@ -410,6 +416,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
+            // Ultrafix reviews carry it too: their re-reviews are the main case.
+            changesSinceReview: reviewContext.changesSinceReview,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,
@@ -422,6 +430,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
                 legacyMaxContextTokens: configuredReviewMaxContextTokens,
             },
             reasoningLevel: job.data.reasoningLevel,
+            ...reviewRepositoryAccessContext(reviewRepositoryAccess, { state, githubToken: githubToken.token,
+                resolveTarget: () => resolvePullRequestGitTarget(prData!.data.head, { repoOwner, repoName }), headSha: prData!.data.head.sha, pullRequestNumber, correlatedLogger }),
             correlatedLogger,
         };
 

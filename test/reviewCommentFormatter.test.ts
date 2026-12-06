@@ -1,7 +1,7 @@
 import { after, test, describe } from 'node:test';
 import assert from 'node:assert';
 
-const { buildReviewComment, getNextAuthenticatedReviewRecordNumbers } = await import('../src/jobs/reviewCommentFormatter.js');
+const { buildReviewComment, effectiveReviewScore, getNextAuthenticatedReviewRecordNumbers } = await import('../src/jobs/reviewCommentFormatter.js');
 const {
     FIX_COMMAND_COPY_LABEL, parseStructuredReview, renderPublicReview, stripReviewBoilerplate,
 } = await import('../src/jobs/reviewOutputParser.js');
@@ -34,6 +34,21 @@ describe('buildReviewComment', () => {
     ].join('\n');
     const copyAssignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
     const copyResult = { response: copyReview, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
+
+    test('states repository access in the footer and keeps a review with omitted files partial', () => {
+        const omitted = { omittedDiffFiles: ['src/big.ts'], budgetOmittedFiles: ['src/big.ts'] };
+        const granted = buildReviewComment(copyAssignment, copyResult, undefined, { ...omitted, repositoryAccess: { status: 'granted' } });
+        assert.match(granted, /\* \*\*Repository access:\*\* Read-only checkout of the reviewed head; the reviewer could read files omitted from the supplied diff\n/);
+        assert.match(granted, /\* \*\*Review scope:\*\* Partial — /);
+        assert.match(granted, /<!-- propr:ai-review model="claude-sonnet" partial="true"/);
+
+        const unavailable = buildReviewComment(copyAssignment, copyResult, undefined, {
+            repositoryAccess: { status: 'unavailable', reason: 'this reviewer cannot run with a read-only workspace' },
+        });
+        assert.match(unavailable, /\* \*\*Repository access:\*\* Not available for this reviewer \(this reviewer cannot run with a read-only workspace\); reviewed from the supplied diff only\n/);
+
+        assert.ok(!buildReviewComment(copyAssignment, copyResult).includes('Repository access'), 'no line when access was not requested');
+    });
 
     test('appends exactly the rendered IDs between the tip and attribution, without changing parsing', () => {
         const options = { firstFindingNumber: 9, firstSuggestionNumber: 4 };
@@ -447,6 +462,41 @@ describe('buildReviewComment', () => {
         assert.equal(parseStructuredReview(formatted).status, 'valid_clean');
     });
 
+    test('parses, posts and scores a review with a Review limitations paragraph as before', () => {
+        const response = [
+            '## Overall Evaluation',
+            'The changed parser is correct and ready to merge.',
+            '',
+            'Review limitations: two files were omitted from the supplied diff, and the test suite could not be run.',
+            '## Actionable Findings',
+            'No actionable findings.',
+            '## Suggestions and Follow-ups',
+            '### S1: Cover the empty input',
+            'Optional coverage for the empty case.',
+            '## Score',
+            'The reviewed code is correct.',
+            'Score: 9/10',
+        ].join('\n');
+        const parsed = parseStructuredReview(response);
+        assert.equal(parsed.status, 'valid_clean');
+        assert.equal(parsed.score, 9);
+        assert.deepEqual(parsed.suggestions.map(suggestion => suggestion.id), ['S1']);
+        const stored = effectiveReviewScore(response);
+        assert.deepEqual([stored?.score, stored?.blockerCount, stored?.suggestionCount], [9, 0, 1]);
+
+        const formatted = buildReviewComment(
+            { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' },
+            { response, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true },
+        );
+        assert.ok(formatted.includes('Review limitations: two files were omitted from the supplied diff'));
+        assert.ok(formatted.includes('Score: 9/10'));
+        assert.ok(!formatted.includes('Score capped'));
+        const published = parseStructuredReview(formatted);
+        assert.equal(published.status, 'valid_clean');
+        assert.equal(published.score, 9);
+        assert.equal(published.suggestions.length, 1);
+    });
+
     test('publishes suggestion titles separately from their reasoning', () => {
         const response = [
             '## Overall Evaluation',
@@ -650,5 +700,38 @@ describe('buildReviewComment', () => {
         assert.strictEqual(reparsed.actionableFindings.length, 1);
         assert.strictEqual(reparsed.actionableFindings[0].evidence, scenarioEvidence);
         assert.strictEqual(reparsed.actionableFindings[0].minimumCorrection, scenarioCorrection);
+    });
+});
+
+describe('buildReviewComment — changes since the previous review', async () => {
+    const { buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
+    const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+    const file = (filename: string, lines: number, marker: string) => ({
+        filename, status: 'added', additions: lines, deletions: 0,
+        patch: `@@ -0,0 +1,${lines} @@\n${`+const ${marker} = callChangedApi();\n`.repeat(lines)}`,
+    });
+    const review = ['## Overall Evaluation', 'Fine.', '## Actionable Findings', 'None.', '## Suggestions and Follow-ups', 'None.', '## Score', 'Score: 9/10'].join('\n');
+    const assignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
+    const analysis = { response: review, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
+
+    test('a full diff that only skips a file the section shows in full is not published as partial', () => {
+        const fix = [file('src/fix.ts', 400, 'fixedValue')];
+        const result = buildReviewPromptWithinBudget({
+            pullRequestNumber: 42, combinedCommentBody: '/review', commentHistory: 'some history', originalTaskSpec: 'original spec',
+            repoOwner: 'integry', repoName: 'propr', changesSinceReviewHead: '0123456789abcdef0123456789abcdef01234567',
+        }, 16_000, '', {
+            preparedDiff: preparePRDiff([...fix, file('src/small.ts', 3, 'smallValue')], Number.POSITIVE_INFINITY),
+            changesSinceReview: { preparedDiff: preparePRDiff(fix, Number.POSITIVE_INFINITY), fullyShownFiles: new Set(['src/fix.ts']) },
+        });
+        assert.ok(result.truncatedSections.includes('PR diff'));
+        // The same options `runSingleReview` passes to the comment and its isPartial flag.
+        const omittedDiffFiles = [...result.missingPatchFiles, ...result.ioGuardOmittedFiles, ...result.budgetOmittedFiles];
+        const comment = buildReviewComment(assignment, analysis, undefined, {
+            omittedDiffFiles, budgetOmittedFiles: result.budgetOmittedFiles, prDiffTruncated: result.prDiffTruncated,
+        });
+        assert.strictEqual(omittedDiffFiles.length, 0);
+        assert.strictEqual(result.prDiffTruncated, false);
+        assert.ok(!comment.includes('Review scope:** Partial'));
+        assert.ok(!comment.includes('partial="true"'));
     });
 });

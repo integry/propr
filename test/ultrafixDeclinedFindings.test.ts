@@ -463,6 +463,82 @@ describe('Ultrafix loop with declined findings', () => {
         assert.equal(mockQueueAdd.mock.callCount(), queuedBefore, 'no unconstrained fix job is queued');
     });
 
+    test('a finding re-raised after unsuccessful fixes without any decline is never must-implement or disputed', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 20;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        await completeReview(redis, pr, 201, FIRST);
+        // Each fix reports every finding addressed; each review finds F2's defect still present.
+        await completeFix(redis, pr, 201, FIRST);
+
+        const second: Finding[] = [{ id: 'F1', title: 'The cache is still unbounded', reraises: 'F2' }];
+        assert.equal((await completeReview(redis, pr, 202, second)).nextAction, 'fix');
+        assert.equal('ultrafixMustImplementFindings' in lastQueued()!, false, 'nothing was declined, so nothing is must-implement');
+        let state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['202:F1'].reraisesKey, '201:F2', 'the re-raise is linked to the addressed finding');
+        assert.equal(state!.findingLifecycle!['201:F2'].status, 'resolved', 'the chain root was never declined');
+        assert.equal(Object.keys(state!.findingLifecycle!).some(key => key.startsWith('0:')), false, 'no synthetic declined root');
+        await completeFix(redis, pr, 202, second);
+
+        const third: Finding[] = [{ id: 'F4', title: 'The cache has no cap yet', reraises: 'F1' }];
+        const afterThird = await completeReview(redis, pr, 203, third);
+        assert.notEqual(afterThird.outcome, 'findings_disputed');
+        assert.equal(afterThird.nextAction, 'fix');
+        state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['203:F4'].reraisesKey, '201:F2');
+        assert.equal(state!.findingLifecycle!['203:F4'].reraiseCount, 2);
+        assert.equal('ultrafixMustImplementFindings' in lastQueued()!, false);
+        await completeFix(redis, pr, 203, third);
+
+        const fourth = await completeReview(redis, pr, 204, [{ id: 'F2', title: 'Still no cap', reraises: 'F4' }]);
+        assert.notEqual(fourth.outcome, 'findings_disputed');
+        assert.equal(fourth.nextAction, 'fix');
+        assert.equal(stopComment(), undefined);
+    });
+
+    test('a re-raise this loop never saw and no decline names starts a chain without decline provenance', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 21;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        // F7 was addressed by a manual `/fix` before the loop; no completion comment declined it.
+        const first: Finding[] = [{ id: 'F1', title: 'Cap the cache', reraises: 'F7' }];
+        await completeReview(redis, pr, 211, first);
+        assert.equal('ultrafixMustImplementFindings' in lastQueued()!, false);
+        const state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['211:F1'].reraisesKey, '0:F7');
+        assert.equal(state!.findingLifecycle!['0:F7'].status, 'resolved');
+        await completeFix(redis, pr, 211, first);
+
+        const result = await completeReview(redis, pr, 212, [{ id: 'F3', title: 'The cache is still unbounded', reraises: 'F7' }]);
+        assert.notEqual(result.outcome, 'findings_disputed');
+        assert.equal(result.nextAction, 'fix');
+    });
+
+    test('a finding declined after unsuccessful fixes starts its own decline chain', async () => {
+        const redis = createMockRedis();
+        const pr = PR + 22;
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr, goal: 8 }, false);
+        await completeReview(redis, pr, 221, FIRST);
+        await completeFix(redis, pr, 221, FIRST);
+        const second: Finding[] = [{ id: 'F1', title: 'The cache is still unbounded', reraises: 'F2' }];
+        await completeReview(redis, pr, 222, second);
+        await completeFix(redis, pr, 222, second, [{ findingId: 'F1', reason: 'immaterial', explanation: 'Callers bound the cache.' }]);
+        let state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['222:F1'].status, 'declined');
+        assert.equal(state!.findingLifecycle!['222:F1'].reraisesKey, undefined);
+
+        const third: Finding[] = [{ id: 'F3', title: 'Cap the cache', reraises: 'F1' }];
+        await completeReview(redis, pr, 223, third);
+        assert.deepEqual(lastQueued()?.ultrafixMustImplementFindings, [{ sourceCommentId: 223, id: 'F3' }]);
+        state = await loadState(redis as never, 'acme', 'web', pr);
+        assert.equal(state!.findingLifecycle!['223:F3'].reraisesKey, '222:F1');
+        await completeFix(redis, pr, 223, third);
+
+        const result = await completeReview(redis, pr, 224, [{ id: 'F2', title: 'The cache still has no cap', reraises: 'F3' }]);
+        assert.equal(result.outcome, 'findings_disputed');
+        assert.match(stopComment() ?? '', /Implementer: `immaterial`: Callers bound the cache\./);
+    });
+
     test('a finding declined without an explanation stays open through the fix and the next review, never resolved', async () => {
         const redis = createMockRedis();
         const pr = PR + 8;

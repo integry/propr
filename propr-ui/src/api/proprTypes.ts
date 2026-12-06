@@ -251,6 +251,8 @@ export interface SystemSettings {
   pr_review_max_context_tokens?: number;
   /** Review context budget: 10-100% of each reviewer's safe input capacity. */
   pr_review_context_budget_percent?: number;
+  /** Read-only checkout of the reviewed head for reviewers: off (default), partial or always. */
+  pr_review_repository_access?: string;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
