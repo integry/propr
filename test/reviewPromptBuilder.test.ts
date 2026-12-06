@@ -15,6 +15,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import { getEncoding } from 'js-tiktoken';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
+import { DEFAULT_REVIEW_GUIDANCE } from '../packages/shared/src/reviewPrompt.js';
 
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
 const { ReviewTokenEstimator } = await import('../src/jobs/reviewTokenEstimator.js');
@@ -172,7 +173,7 @@ describe('buildReviewPrompt — mandatory output contract', () => {
             assert.ok(prompt.includes('inspect sibling implementations and callers'));
             assert.ok(prompt.includes('without a finding-count limit or quota'));
             assert.ok(prompt.includes('Group occurrences that share a root cause and correction'));
-            assert.ok(prompt.includes('state that limitation rather than implying exhaustive coverage'));
+            assert.ok(prompt.includes('state that limitation in the Review limitations paragraph of the Overall Evaluation rather than implying exhaustive coverage'));
             assert.ok(prompt.includes('does not expand the original review boundary'));
             assert.ok(prompt.includes('Do not demand atomicity that independent external systems cannot provide'));
         }
@@ -181,9 +182,32 @@ describe('buildReviewPrompt — mandatory output contract', () => {
     test('makes blocker and merge-ready score bands mutually consistent', () => {
         const prompt = buildReviewPrompt(baseOptions());
         assert.ok(prompt.includes('**8–10:** no actionable findings and no known current-head check failure'));
-        assert.ok(prompt.includes('**7:** no verified code blocker, but a current-head check failure'));
+        assert.ok(prompt.includes('**7:** no verified code blocker, but a current-head check failure prevents calling the PR merge-ready.'));
+        assert.ok(!prompt.includes('material verification gap'));
         assert.ok(prompt.includes('**1–6:** one or more actionable findings remain'));
         assert.ok(prompt.includes('Pending checks alone do not impose a score cap'));
+    });
+
+    test('reports review limitations in the Overall Evaluation, never as a record or in the score', () => {
+        for (const options of [baseOptions(), baseOptions({ reviewPromptOverride: 'Custom operator guidance.' })]) {
+            const prompt = buildReviewPrompt(options);
+            const overall = prompt.lastIndexOf('## Overall Evaluation');
+            const findings = prompt.indexOf('## Actionable Findings', overall);
+            const suggestions = prompt.indexOf('## Suggestions and Follow-ups', findings);
+            const score = prompt.indexOf('## Score', suggestions);
+            const limits = prompt.indexOf('**Review limitations.**', overall);
+            assert.ok(limits > overall && limits < findings, 'the limitations paragraph is defined in the Overall Evaluation instructions');
+            const evaluation = prompt.slice(overall, findings);
+            assert.ok(evaluation.includes('one optional paragraph that starts with `Review limitations:`'));
+            assert.ok(evaluation.includes('A review limitation is never an F# or S# record: missing material, omitted files, and the inability to run tests are not findings'));
+            assert.ok(evaluation.includes('The score reflects the code that was reviewed and is not lowered for review limitations.'));
+            assert.ok(prompt.slice(suggestions, score).includes('Never record a review limitation'));
+            assert.ok(prompt.slice(score).includes('do not lower it for review limitations'));
+        }
+    });
+
+    test('the default guidance keeps review limitations out of findings and the score', () => {
+        assert.ok(DEFAULT_REVIEW_GUIDANCE.includes('never as a finding or suggestion, and do not lower the score for it'));
     });
 
     test('uses current-head checks without feeding untraced CI failures to fix', () => {
