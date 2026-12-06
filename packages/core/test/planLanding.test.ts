@@ -23,7 +23,7 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: {
 } });
 
 const { recordPlanLandingOnEpicClose } = await import('../src/webhook/planLandingHandler.js');
-const { subscribePlanLanded, clearPlanLandedSubscribers, resetPlanLandingSweep } = await import('../src/services/taskPlanning/planLanding.js');
+const { subscribePlanLanded, clearPlanLandedSubscribers, resetPlanLandingSweep, reconcilePlanLandings } = await import('../src/services/taskPlanning/planLanding.js');
 const { settleEpicMergeHandoff, recordPendingEpicMergeHandoff } = await import('../src/services/taskPlanning/epicMergeHandoff.js');
 const { checkAndUpdateDraftStatus } = await import('../src/services/taskPlanning/draftStatus.js');
 const { reconcileEpicExecutionQueues } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
@@ -225,4 +225,76 @@ test('the sweep checks a plan at most once per recheck interval', async () => {
     await reconcileEpicExecutionQueues({ database, lookupPullRequest });
     await reconcileEpicExecutionQueues({ database, lookupPullRequest });
     assert.equal(calls, 1);
+});
+
+test('a failed journal append leaves the landing unrecorded, and a retry records it with exactly one event', async () => {
+    let calledDuringFailure = 0;
+    subscribePlanLanded(() => { calledDuringFailure++; });
+    await database.raw(`CREATE TRIGGER fail_plan_landed BEFORE INSERT ON repository_events
+        WHEN NEW.domain = 'plan' AND NEW.type = 'landed' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END`);
+    try {
+        assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed(), log), []);
+    } finally {
+        await database.raw('DROP TRIGGER fail_plan_landed');
+    }
+    // The update rolled back with the failed append: the plan is still unlanded, no subscriber ran.
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    assert.deepEqual(await landedEvents(), []);
+    assert.equal(landings.length, 0);
+    assert.equal(calledDuringFailure, 0);
+    // A redelivered webhook now records both.
+    assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed(), log), [EPIC_PLAN]);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, '2026-12-06T12:00:00.000Z');
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('a failed journal append leaves the plan for the recovery sweep, which records one event', async () => {
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: Date.now() });
+    await database.raw(`CREATE TRIGGER fail_plan_landed BEFORE INSERT ON repository_events
+        WHEN NEW.domain = 'plan' AND NEW.type = 'landed' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END`);
+    try {
+        await recordPlanLandingOnEpicClose(epicClosed(), log);
+    } finally {
+        await database.raw('DROP TRIGGER fail_plan_landed');
+    }
+    const lookupPullRequest = async () => ({ merged: true, mergeSha: 'merge-sha-1', mergedAt: '2026-12-06T12:00:00Z', baseBranch: 'main' });
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest }), { checked: 1, landed: 1 });
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('the sweep reaches an older merged plan behind more open plans than one batch or one page holds', async () => {
+    const start = Date.now();
+    const plans: string[] = [];
+    // 250 newer plans whose epic PRs stay open (more than the 200-row page), then one older merged plan.
+    for (let index = 0; index <= 250; index++) {
+        const draftId = `plan-${String(index).padStart(4, '0')}`;
+        plans.push(draftId);
+        await database('task_drafts').insert({ draft_id: draftId, user_id: '1', repository: REPOSITORY, name: draftId, status: 'merged',
+            context_config: JSON.stringify({ epicLabel: `base-epic-${index}`, epicPrNumber: 1000 + index }) });
+        await database('epic_execution_queues').insert({ draft_id: draftId, execution_id: `exec-${index}`, repository: REPOSITORY,
+            issues: '[]', cursor: 0, status: 'completed', created_at: 1, updated_at: 1, finalized_at: start - index * 1000 });
+    }
+    const mergedPr = 1250;
+    const looked = new Map<number, number>();
+    const lookupPullRequest = async (_repository: string, prNumber: number) => {
+        looked.set(prNumber, (looked.get(prNumber) ?? 0) + 1);
+        const merged = prNumber === mergedPr;
+        return { merged, mergeSha: merged ? 'old-sha' : null, mergedAt: merged ? '2026-12-01T00:00:00Z' : null, baseBranch: 'main' };
+    };
+    let clock = start;
+    let sweeps = 0;
+    while (!(await database('task_drafts').where({ draft_id: plans[250] }).first('landed_at')).landed_at && sweeps < 40) {
+        const result = await reconcilePlanLandings({ database, log, lookupPullRequest, now: () => clock });
+        assert.ok(result.checked <= 10);
+        clock += 60_000;
+        sweeps++;
+    }
+    assert.equal(sweeps, 26, 'the 251st candidate is checked in the 26th one-minute sweep');
+    assert.equal(looked.get(mergedPr), 1);
+    // Every open plan was checked at most once per recheck interval along the way.
+    assert.ok([...looked.values()].every(count => count <= 6));
+    assert.deepEqual((await landedEvents()).map(event => event.planId), [plans[250]]);
 });
