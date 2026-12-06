@@ -635,6 +635,7 @@ Settings keys:
 | `pr_review_context_model` | Model for read-only PR review context scouting |
 | `pr_review_max_context_tokens` | Legacy absolute PR review input token cap (0 = none) |
 | `pr_review_context_budget_percent` | Review context budget as % of each reviewer's safe input capacity (10–100, steps of 10) |
+| `pr_review_repository_access` | Read-only checkout of the reviewed head for reviewers: `off` (default), `partial` (only when files were omitted from the diff) or `always`; reviews with access take longer and cost more |
 | `ultrafix_rating_goal` | Target quality rating for ultrafix cycles |
 | `ultrafix_max_cycles` | Maximum number of ultrafix cycles |
 | `ultrafix_pause_seconds` | Pause duration between ultrafix cycles |

@@ -44,6 +44,8 @@ type CodexUsageMetrics = Awaited<ReturnType<typeof executeWithUsageTracking>>['u
 export class CodexAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = true;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly maxTurns: number;
     private readonly timeoutMs: number;
 

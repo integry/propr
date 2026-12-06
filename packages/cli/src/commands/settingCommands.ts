@@ -86,6 +86,7 @@ function getSettingDescription(key: SettingKey): string {
     pr_review_context_model: "Model for read-only PR review context scouting",
     pr_review_max_context_tokens: "Legacy absolute PR review input token cap (0 = none; lower of cap and budget applies)",
     pr_review_context_budget_percent: "Review context budget: % of each reviewer's safe input capacity (10-100, steps of 10)",
+    pr_review_repository_access: "Read-only checkout of the reviewed head for reviewers: off, partial (only when files were omitted) or always",
     ultrafix_escalation_enabled: 'Enable automatic Ultrafix reasoning and model escalation (true/false)',
     ultrafix_escalation_models: 'Ordered escalation models as a JSON array of model IDs or agent:model pairs',
     ultrafix_escalation_patience: 'Stalled reviews before each escalation step (positive integer)',

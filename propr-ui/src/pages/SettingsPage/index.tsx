@@ -102,7 +102,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'model-selection',
       category: 'models',
-      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout',
+      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
       content: (
         <AIModelSelectionSection
           settings={{
@@ -116,7 +116,8 @@ const AdminSettingsPage: React.FC = () => {
             pr_review_context_enabled: settings.pr_review_context_enabled,
             pr_review_context_model: settings.pr_review_context_model,
             pr_review_max_context_tokens: settings.pr_review_max_context_tokens,
-            pr_review_context_budget_percent: settings.pr_review_context_budget_percent
+            pr_review_context_budget_percent: settings.pr_review_context_budget_percent,
+            pr_review_repository_access: settings.pr_review_repository_access
           }}
           summarizationSettings={summarizationSettings}
           agents={agents}

@@ -88,6 +88,8 @@ export class PiAgent implements Agent {
     readonly config: AgentConfig;
     /** Goals run as whole sessions: each boundary resumes the goal's saved Pi session with `--session`. */
     readonly goalCapable = true;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly timeoutMs: number;
 
     constructor(config: AgentConfig) {

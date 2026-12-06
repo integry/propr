@@ -143,7 +143,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding), then findings addressed since the previous review. The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 
@@ -154,6 +154,24 @@ When a review does not fit, sections are trimmed in this order: related unchange
 A review whose diff is incomplete is marked partial (`partial="true"`), and the comment separates the reasons. **No patch content from GitHub** means GitHub did not return a patch for the file, and a larger budget cannot recover it. The other reasons are **did not fit the review context budget** and **exceeded the diff size safety guard**. Worker logs record the routed model and runtime, capacity source, window, reserves, percentage, effective ceiling, estimated tokens, per-section token sizes and trim reasons. Prompt text is never logged.
 
 The same setting is available as `propr setting update pr_review_context_budget_percent 60` and through the MCP `update_execution_settings` tool.
+
+### Reviewer Repository Access
+
+By default a review is a single prompt: the reviewer gets the supplied diff and context and no repository, which is fast, cheap and records exactly what the reviewer saw. **Settings → AI models & reasoning → Reviewer repository access** (`pr_review_repository_access`) can give the reviewer a read-only checkout of the pull request head instead:
+
+| Value | Behaviour |
+|---|---|
+| `off` (default) | One prompt, no repository. Prompts and agent invocation are unchanged. |
+| `partial` | A read-only checkout only when the review would otherwise be partial, that is when at least one changed file was omitted from this reviewer's supplied diff (by its context budget, the diff size guard, or a missing GitHub patch). Reviews of complete diffs run as with `off`. |
+| `always` | A read-only checkout for every review. |
+
+With access, the reviewer runs in a worktree at the reviewed head commit under the same restrictions as the context scout: the checkout is mounted read-only and only the runtime's repository file read, glob and text search tools are available; there is no shell, no network, no write access and no credentials. The prompt states that the full repository is available, that files omitted from the supplied diff can be read from disk, and that nothing may be modified; `executed:` provenance is allowed only for read-only inspections the reviewer actually ran. The worktree is removed after the review, including when the review fails or times out (when the context scout already prepared a checkout of the same head in the job, the reviewer reads that one, and the job removes it as before).
+
+- **Partial status is unchanged.** A review with files omitted from the supplied diff is still marked partial (`partial="true"`), because ProPR cannot know which omitted files the reviewer read. The Review Details footer adds a **Repository access** line saying the reviewer had a read-only checkout.
+- **Fallback.** A reviewer whose runtime cannot run with a read-only workspace, or whose checkout cannot be prepared, reviews from the supplied diff as with `off`, and the footer says repository access was not available for that reviewer.
+- **Cost.** Reviews with access take longer and cost more: the reviewer makes tool calls, and each one adds input tokens. Pull request code is untrusted input; the checkout never grants more than the scout's sandbox.
+
+The same setting is available as `propr setting update pr_review_repository_access partial` and through the MCP `update_execution_settings` tool.
 
 ### Review Output Format
 
@@ -350,6 +368,29 @@ override does not replace them:
   or raised again.
 
 A pull request without declines gets exactly the prompt it got before.
+
+The next review also checks the findings a fix claimed to address. From ProPR's
+own fix summary comments posted after the previous review, it collects the
+finding ids each completed run lists on its `> Addressed findings …` line,
+leaving out any finding the declined findings section lists (whichever run
+declined it, before or after), and adds a
+**Findings addressed since the previous review** section to the prompt of every
+review, `/ultrafix` review cycles included. Each finding is listed with its
+title and required behavior from the review that raised it and the commit of
+the fix run. Partial, unfinished and blocked runs do not count. The section
+lists at most 30 findings, newest first, and is trimmed by the
+[review context budget](#review-context-budget) right after the declined
+findings. Its fixed rules, which a `pr_review_prompt` override does not
+replace, ask the reviewer to give one line per listed finding in the Overall
+Evaluation: `fixed`, `not fixed`, or `could not check` with the reason, the
+last only when the relevant code is not in the review's material. A finding
+judged `not fixed` is raised again as a new `F#` blocker with
+`reraises: <addressed id>`. In `/ultrafix` such a chain of unsuccessful fixes
+is followed like a declined finding's chain, but it never counts toward the
+must-implement or `findings_disputed` rules, which need a decline: the loop
+keeps cycling within its cycle limit. The verdict lines are requested, not enforced: a
+review that leaves some out is still posted and scored. Without a completed
+fix run since the previous review, the prompt is unchanged.
 
 Two separate time windows govern which comments `/fix` touches:
 
