@@ -515,6 +515,27 @@ async function rejectUltrafixCommand(opts: UltrafixCommandOptions, error: string
     return { state: 'refused', message: error };
 }
 
+/** Loads the instance's Ultrafix defaults and applies the command's overrides. */
+async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: UltrafixCommandMeta) {
+    const [dbGoal, dbMaxCycles, dbPauseSeconds, dbReviewModel, dbValidation] = await Promise.all([
+        deps.loadUltrafixRatingGoal(),
+        deps.loadUltrafixMaxCycles(),
+        deps.loadUltrafixPauseSeconds(),
+        deps.loadPrReviewModel(),
+        deps.loadUltrafixValidation ? deps.loadUltrafixValidation() : DEFAULT_ULTRAFIX_VALIDATION_MODE,
+    ]);
+
+    // Command args override DB defaults; undefined means "not provided by user".
+    return {
+        effectiveGoal: commandMeta.goal ?? dbGoal,
+        effectiveMaxCycles: commandMeta.maxCycles ?? dbMaxCycles,
+        effectivePauseSeconds: commandMeta.pauseSeconds ?? dbPauseSeconds,
+        effectiveReviewModel: commandMeta.reviewModel ?? dbReviewModel,
+        // A plan's setting reaches this point as the `validate=` key of its automatic command.
+        effectiveValidation: commandMeta.validation ?? dbValidation,
+    };
+}
+
 async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
     const { commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger } = opts;
     const { prNumber, owner, repo } = eventContext;
@@ -526,21 +547,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     const deps = loadUltrafixDeps();
     // A value the loop cannot run with (an unknown `validate=` mode) refuses the command before any state or label changes.
     if (commandMeta.error) return rejectUltrafixCommand(opts, commandMeta.error);
-    const [dbGoal, dbMaxCycles, dbPauseSeconds, dbReviewModel, dbValidation] = await Promise.all([
-        deps.loadUltrafixRatingGoal(),
-        deps.loadUltrafixMaxCycles(),
-        deps.loadUltrafixPauseSeconds(),
-        deps.loadPrReviewModel(),
-        deps.loadUltrafixValidation ? deps.loadUltrafixValidation() : DEFAULT_ULTRAFIX_VALIDATION_MODE,
-    ]);
-
-    // Command args override DB defaults; undefined means "not provided by user".
-    const effectiveGoal = commandMeta.goal ?? dbGoal;
-    const effectiveMaxCycles = commandMeta.maxCycles ?? dbMaxCycles;
-    const effectivePauseSeconds = commandMeta.pauseSeconds ?? dbPauseSeconds;
-    const effectiveReviewModel = commandMeta.reviewModel ?? dbReviewModel;
-    // A plan's setting reaches this point as the `validate=` key of its automatic command.
-    const effectiveValidation = commandMeta.validation ?? dbValidation;
+    const { effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation } =
+        await resolveUltrafixSettings(deps, commandMeta);
 
     // A fresh loop must not be reinterpreted as an ordinary follow-up by the
     // worker that owns older PR work. When work is already in flight, queue a
