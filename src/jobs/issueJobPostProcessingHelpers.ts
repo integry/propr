@@ -192,8 +192,13 @@ export async function triggerSystemUltrafix(options: {
     reason?: string;
     /** A hidden marker appended to the posted comment only, so a later run can find it. */
     marker?: string;
+    /**
+     * Rechecks the caller's authority once the awaited post returns, right before the loop is started
+     * from the comment. When it returns false the posted comment stays and nothing is dispatched.
+     */
+    canDispatch?: () => Promise<boolean>;
 }): Promise<SystemUltrafixDispatch> {
-    const { owner, repo, prNumber, goal, maxCycles, correlatedLogger, reason, marker } = options;
+    const { owner, repo, prNumber, goal, maxCycles, correlatedLogger, reason, marker, canDispatch } = options;
     const sanitizedGoal = sanitizeUltrafixGoal(goal);
     const sanitizedMaxCycles = sanitizeUltrafixMaxCycles(maxCycles);
     const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, reason);
@@ -206,21 +211,33 @@ export async function triggerSystemUltrafix(options: {
     });
 
     const commentId = response.data.id;
+    // The post was awaited: the caller may have lost authority (a paused plan, say) meanwhile.
+    if (canDispatch && !await canDispatch()) {
+        correlatedLogger.info({ prNumber, commentId }, 'Posted system ultrafix command but lost authority before starting the loop; not dispatched');
+        return { commentId, dispatched: false };
+    }
     const disposition = await dispatchSystemUltrafixComment({ owner, repo, prNumber, commentId, body,
         botLogin: response.data.user?.login });
     correlatedLogger.info({ prNumber, goal: sanitizedGoal, maxCycles: sanitizedMaxCycles, disposition }, 'Triggered system ultrafix for PR');
-    return { commentId, disposition };
+    return { commentId, dispatched: true, disposition };
 }
 
-/** The posted command and what the comment handler did with it. */
-export interface SystemUltrafixDispatch {
+/**
+ * The posted command and what the comment handler did with it. `dispatched: false` means the command
+ * was posted but the caller lost authority before the loop was started from it.
+ */
+export type SystemUltrafixDispatch = {
     commentId: number;
+    dispatched: true;
     /**
      * `ignored` / `duplicate_delivery` only means another delivery of the same comment (such as its
      * real webhook) holds or held the processing claim; it does not prove that delivery started a loop.
      */
     disposition: DeliveryDisposition;
-}
+} | {
+    commentId: number;
+    dispatched: false;
+};
 
 /**
  * Starts the loop from a system `/ultrafix` comment already on the PR, as its webhook would.

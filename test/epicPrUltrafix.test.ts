@@ -9,6 +9,8 @@ import { beforeEach, mock, test } from 'node:test';
 const posted: Array<{ issue_number: number; body: string }> = [];
 let existingComments: Array<{ id?: number; body: string; user: { type: string; login?: string } }> = [];
 let failPost = false;
+/** Runs while the comment POST is in flight, before GitHub answers (a user pausing the plan, say). */
+let duringPost: (() => void) | null = null;
 let failProcessing = false;
 /** Runs in place of the comment handler for one dispatch (a webhook delivery that got there first). */
 let processingOverride: ((payload: { comment: { id: number; body: string } }) => Promise<unknown>) | null = null;
@@ -30,6 +32,7 @@ await mock.module('@propr/core', {
         getAuthenticatedOctokit: mock.fn(async () => ({
             request: async (_route: string, body: { issue_number: number; body: string }) => {
                 if (failPost) throw new Error('GitHub unavailable');
+                duringPost?.();
                 posted.push({ issue_number: body.issue_number, body: body.body });
                 existingComments.push({ id: posted.length, body: body.body, user: { type: 'Bot', login: 'propr-dev[bot]' } });
                 return { data: { id: posted.length, user: { login: 'propr-dev[bot]' } } };
@@ -75,6 +78,7 @@ beforeEach(() => {
     posted.length = 0;
     existingComments = [];
     failPost = false;
+    duringPost = null;
     failProcessing = false;
     processingOverride = null;
     processCommentEvent.mock.resetCalls();
@@ -150,6 +154,30 @@ test('a finalizer that loses authority during the lookup does not dispatch an al
     assert.equal(await startEpicPRUltrafix({ ...request, canStart: async () => false }, { redis: redis as never, log }), 'deferred');
     assert.equal(processCommentEvent.mock.callCount(), 0);
     assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+});
+
+test('a plan paused while the command is being posted keeps the posted command undispatched and the start owed', async () => {
+    let authorized = true;
+    duringPost = () => { authorized = false; };
+    const run = () => startEpicPRUltrafix({ ...request, canStart: async () => authorized }, { redis: redis as never, log });
+    assert.equal(await run(), 'deferred');
+    // The command is posted, but the loop is not started from it while the plan is paused.
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 0);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    assert.equal(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')), undefined);
+    // Still paused: the owed finalization runs again and dispatches nothing.
+    duringPost = null;
+    assert.equal(await run(), 'deferred');
+    assert.equal(processCommentEvent.mock.callCount(), 0);
+    // Resumed: the owed finalization starts the loop from that same comment, without a second post.
+    authorized = true;
+    assert.equal(await run(), 'started');
+    assert.equal(posted.length, 1);
+    assert.equal(processCommentEvent.mock.callCount(), 1);
+    assert.equal(processCommentEvent.mock.calls[0].arguments[0].comment.id, 1);
+    assert.equal(processCommentEvent.mock.calls[0].arguments[0].comment.body, `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}`);
+    assert.equal(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')), '1');
 });
 
 test('an active Ultrafix loop on the epic PR is left alone', async () => {

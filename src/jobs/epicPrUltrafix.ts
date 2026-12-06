@@ -25,10 +25,12 @@ interface PullRequestComment {
 interface EpicPRUltrafixDeps {
     redis: Pick<Redis, 'set' | 'del' | 'get'>;
     listComments: (owner: string, repo: string, prNumber: number) => Promise<PullRequestComment[]>;
+    /** Posts the command, then starts the loop from it unless `canDispatch` reports lost authority. */
     trigger: (options: {
         owner: string; repo: string; prNumber: number; goal: number | null; maxCycles: number | null;
-        correlatedLogger: Logger; reason: string; marker: string;
-    }) => Promise<{ commentId: number; disposition: DeliveryDisposition }>;
+        correlatedLogger: Logger; reason: string; marker: string; canDispatch?: () => Promise<boolean>;
+    }) => Promise<{ commentId: number; dispatched: true; disposition: DeliveryDisposition }
+        | { commentId: number; dispatched: false }>;
     /** Starts the loop from the already posted command comment (body without the marker). */
     dispatch: (options: {
         owner: string; repo: string; prNumber: number; commentId: number; body: string; botLogin?: string | null;
@@ -95,8 +97,9 @@ async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): 
  * Starts Ultrafix on a completed epic's PR with the same system `/ultrafix` command an
  * implementation PR gets. Runs at most once per plan and epic PR: an active loop, a command
  * already posted and dispatched, or a concurrent start leaves it alone (the concurrent start
- * returns `pending`, keeping it owed). A finalizer that lost authority during the comment lookup
- * releases its claim and returns `deferred`. A command that was
+ * returns `pending`, keeping it owed). A finalizer that lost authority during the comment lookup, or
+ * while the command was being posted, releases its claim and returns `deferred`: a posted command
+ * stays on the PR and is dispatched from that comment once finalization runs again. A command that was
  * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
  * without posting a second one. A dispatch the comment handler ignored as a duplicate delivery is
  * confirmed only by loop state started from that comment; otherwise it returns `pending`, keeping
@@ -135,12 +138,16 @@ export async function startEpicPRUltrafix(
         log.info({ owner, repo, prNumber, draftId }, 'Ultrafix start on the epic PR is claimed by another attempt');
         return 'pending';
     }
+    // Releases the claim without recording a dispatch, so the start stays owed.
+    const defer = async (commentId?: number): Promise<EpicPRUltrafixOutcome> => {
+        await redis.del(claimKey).catch(() => undefined);
+        log.info({ owner, repo, prNumber, draftId, commentId }, 'Epic finalization lost authority; Ultrafix start on the epic PR deferred');
+        return 'deferred';
+    };
     // The lookup is awaited: the plan may have been paused, or the finalizer replaced, meanwhile.
     const deferred = async (): Promise<EpicPRUltrafixOutcome | null> => {
         if (!request.canStart || await request.canStart()) return null;
-        await redis.del(claimKey).catch(() => undefined);
-        log.info({ owner, repo, prNumber, draftId }, 'Epic finalization lost authority; Ultrafix start on the epic PR deferred');
-        return 'deferred';
+        return await defer();
     };
     // Records the dispatch only once it is confirmed to have started the loop: an accepted command
     // started it (the handler throws otherwise), and any other disposition only counts when loop
@@ -191,8 +198,11 @@ export async function startEpicPRUltrafix(
         }
         const lostAuthority = await deferred();
         if (lostAuthority) return lostAuthority;
+        // The post is awaited too, so authority is rechecked again before the loop is started from it.
         const posted = await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
-            reason: EPIC_PR_ULTRAFIX_REASON, marker });
+            reason: EPIC_PR_ULTRAFIX_REASON, marker, canDispatch: request.canStart });
+        // Lost meanwhile: the posted command (found by its marker) is dispatched on recovery.
+        if (!posted.dispatched) return await defer(posted.commentId);
         return await confirmDispatched(posted.commentId, posted.disposition);
     } catch (error) {
         // Nothing durable was recorded as started: release the claim so a later run can retry,

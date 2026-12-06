@@ -15,7 +15,8 @@ export interface EpicPRUltrafixRequest {
     maxCycles: number | null;
     /**
      * Rechecks the finalizer's authority (its lease, and that the plan is not paused). The trigger
-     * calls it after its awaited lookups, right before posting or dispatching the command.
+     * calls it after its awaited lookups, right before posting or dispatching the command, and again
+     * after the awaited post, right before starting the loop from the posted command.
      */
     canStart?: () => Promise<boolean>;
 }
@@ -25,7 +26,8 @@ export interface EpicPRUltrafixRequest {
  * loop already started for this epic PR. The start is still owed after `pending` (another start
  * holds the claim and has not confirmed a dispatch, or the comment handler ignored the command as a
  * duplicate delivery and no loop started from it yet) and `deferred` (authority was lost before
- * posting): finalization must run again.
+ * the command was posted or dispatched; a command already posted stays on the PR and is dispatched
+ * from that comment when finalization runs again): finalization must run again.
  */
 export type EpicPRUltrafixOutcome = 'started' | 'loop_active' | 'already_requested' | 'pending' | 'deferred';
 
