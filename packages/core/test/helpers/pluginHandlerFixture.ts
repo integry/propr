@@ -1,3 +1,4 @@
+import { issueDispatchSchema } from './issueDispatchSchema.js';
 import type { TestContext } from 'node:test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +82,7 @@ export function recordingBackend() {
  */
 export async function pluginHandlerFixture(t: TestContext, options: { secret?: string; repositories?: string[] | null; pluginId?: string; official?: boolean; connections?: Record<string, string>; settings?: Record<string, unknown>; hostLookup?: typeof lookup; enabled?: boolean } = {}) {
   const database = extensionTestResources(t).database();
+  await issueDispatchSchema(database);
   await database.schema.createTable('instance_members', c => { c.string('github_user_id').primary(); c.string('role'); });
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
   await database.schema.createTable('agent_definitions', c => { c.string('id').primary(); c.string('name'); });

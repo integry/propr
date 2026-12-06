@@ -169,7 +169,7 @@ export interface TaskReplacementStore {
 }
 
 /** Fields that describe one queue delivery rather than the task, or are re-read on every run. */
-const TRANSIENT_JOB_FIELDS = ['issuePayload', 'repoPayload', 'isRetryFromRateLimit', 'replacementBranch', 'costBudgetTaskIds'] as const;
+const TRANSIENT_JOB_FIELDS = ['dispatchGeneration', 'issuePayload', 'repoPayload', 'isRetryFromRateLimit', 'replacementBranch', 'costBudgetTaskIds'] as const;
 
 /** The queue payload a replacement re-runs: agent/model selection and per-task overrides. */
 export function replayJobData(data: ReplayJobData): ReplayJobData {

@@ -1,10 +1,11 @@
+import { publishIssueDispatch, observeIssueDispatch, reserveIssueDispatch } from '../queue/issueDispatch.js';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
-import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
+import { getIssueQueue } from '../queue/taskQueue.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -14,7 +15,7 @@ import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
 import { hasStaleTriggerLabels, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
-import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand, type ClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
+import { claimPendingIssueCommand, issueCommandIntentKey, issueCommandJobFields, carryClaimedIssueCommand, type ClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
 
 export type { DetectedIssue };
 
@@ -173,9 +174,6 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
     }
 }
 
-/** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
-const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
-
 // Trust the configured GitHub App bot as well as actors on the user whitelist.
 function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger): boolean {
     if (isAuthorizedIssueTriggerActor(issue.triggeredBy)) return true;
@@ -203,7 +201,6 @@ export async function processDetectedIssue(
 
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
 
-    // Check for processing labels BEFORE acquiring dedup lock
     // This ensures invalid events don't block subsequent valid events
     let triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger);
 
@@ -246,134 +243,94 @@ export async function processDetectedIssue(
     // producer verified an application of its own.
     triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger ?? cleanup.renewedTrigger) ?? triggeringLabel;
 
-    // Deduplicate rapid-fire webhook events (e.g., multiple labels added at once)
-    // Use Redis SET NX with TTL to ensure only one job is queued per issue within the window
-    // This runs AFTER label validation to prevent invalid events from blocking valid ones
-    const dedupeKey = `issue:dedup:${issue.repoOwner}:${issue.repoName}:${issue.number}`;
-    const dedupeTTL = 30; // seconds - enough time for label events to consolidate
-    const acquired = await redisClient.set(dedupeKey, correlationId, 'EX', dedupeTTL, 'NX');
-
-    if (!acquired) {
-        correlatedLogger.debug({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            dedupeKey
-        }, 'Issue processing already triggered recently, skipping duplicate');
-        return { status: 'ignored', reason: 'duplicate_delivery' };
-    }
-
-    correlatedLogger.info({
-        issueId: issue.id,
-        issueNumber: issue.number,
-        issueTitle: issue.title,
-        issueUrl: issue.url,
-        repository: repoFullName,
-        labels: issue.labels,
-        triggeringLabel
-    }, 'Detected eligible issue');
-
+    // Command and follow-up publishers hold this short window while authorizing
+    // and publishing their trigger. A delivery during publication must be retried.
     const queue = await getIssueQueue();
-    const activeJobs = await queue.getActive();
-    const waitingJobs = await queue.getWaiting();
-    const jobExists = [...activeJobs, ...waitingJobs].some(job => {
-        if (job.name !== 'processGitHubIssue') return false;
-        const { number, repoOwner, repoName, isChildJob } = job.data as IssueJobData;
-        return number === issue.number && repoOwner === issue.repoOwner && repoName === issue.repoName && !isChildJob;
-    });
-
-    if (jobExists) {
-        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'A parent job for this issue is already active or waiting, skipping duplicate');
-        return { status: 'ignored', reason: 'job_already_queued' };
+    const observed = await observeIssueDispatch(issue, queue);
+    const windowKey = `issue:dedup:${issue.repoOwner}:${issue.repoName}:${issue.number}`;
+    const publisher = await redisClient.get(windowKey);
+    if (publisher) {
+        if (observed && observed.state !== 'terminal') return { status: 'ignored', reason: 'duplicate_delivery' };
+        const previous = observed && JSON.parse(observed.payload);
+        if (publisher !== previous?.correlationId && publisher !== previous?.pluginCommandIntent) {
+            // No durable work covers this delivery yet. A crashed publisher must
+            // not consume the webhook simply by leaving a short-lived Redis key.
+            throw new Error('Issue trigger publication is still in progress');
+        }
     }
 
-    correlatedLogger.info({
-        issueId: issue.id,
-        issueNumber: issue.number,
-        repository: repoFullName,
-        triggeringLabel
-    }, 'Enqueueing parent job for matrix dispatch');
-
-    // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
-    const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
-    const storedJobData = async (): Promise<unknown> => (await (await getIssueQueue()).getJob(jobId))?.data;
-
-    // A plugin command that published this issue's label but failed to queue
-    // its job: the label starts the job carrying that command, not ordinary work.
-    // It is claimed before the add, so a refusal of the command either retires
-    // it first (this label then queues ordinary work) or finds it started. A
-    // claim another label path is still carrying into its job leaves this
-    // label nothing to queue: ordinary work would take the command's job ID.
-    // That claim is a reservation, not a job: its process may have stopped
-    // before the add, in which case nothing else wakes the command once the
-    // lease runs out. So this delivery is not acknowledged (the relay makes it
-    // again, and the poller comes back), and the dedupe window it took is
-    // released, so that redelivery reaches the claim again and either finds
-    // the job queued or reclaims the command.
-    const { status: claimStatus, claimed: pendingCommand } = await claimPendingIssueCommand(redisClient, issue, { storedJobData });
-    if (claimStatus === 'in_flight') {
-        correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'A plugin command claimed for this issue is still being queued; leaving the delivery for later');
-        await redisClient.eval(RELEASE_OWNED_DEDUPE_SCRIPT, 1, dedupeKey, correlationId).catch((releaseError: unknown) => {
-            correlatedLogger.warn({ issueNumber: issue.number, repository: repoFullName, error: (releaseError as Error).message }, 'Could not release the issue dedupe window; the redelivery waits for it to run out');
-        });
-        throw new Error(`A plugin command claimed for issue ${repoFullName}#${issue.number} is still being queued; the label delivery is settled by a later delivery`);
+    if (observed?.state === 'queued') return { status: 'ignored', reason: 'job_already_queued' };
+    const intentKey = issueCommandIntentKey(issue.repoOwner, issue.repoName, issue.number);
+    // A prompt command has a separate authorization handoff. Serialize that handoff
+    // with its comment publisher, and leave an interrupted delivery retryable.
+    const holding = await redisClient.exists(intentKey) > 0;
+    if (holding && !await redisClient.set(windowKey, correlationId, 'EX', 30, 'NX')) {
+        throw new Error('Issue command publication is still in progress');
     }
-
     try {
-        const timestamp = Date.now();
-        const issueJob = {
-            repoOwner: issue.repoOwner,
-            repoName: issue.repoName,
-            number: issue.number,
-            ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
-            triggeringLabel,
-            correlationId: generateCorrelationId(),
-            ...issueCommandJobFields(pendingCommand),
-        };
-
-        const addToQueueWithRetry = (): Promise<unknown> => withRetry(
-            async () => (await getIssueQueue()).add('processGitHubIssue', issueJob, {
-                jobId,
-                attempts: 3,
-                backoff: { type: 'exponential', delay: 2000 },
-                removeOnComplete: true, // Allow new job with same ID after completion
-                removeOnFail: true,     // Allow retry by re-adding label after failure
-            }),
-            { ...retryConfigs.redis, correlationId },
-            `add_issue_to_queue_${issue.number}`
-        );
-
-        // An add whose ID is taken keeps the existing job (e.g. one delayed for a
-        // retry), so the claim is kept only once the stored job carries the command.
-        const carried = await carryClaimedIssueCommand(redisClient, pendingCommand, { add: addToQueueWithRetry, queued: issueJob, storedJobData }, correlatedLogger);
-
-        try {
-            const activity = {
-                id: `activity-${timestamp}-${issue.id}`,
-                type: 'issue_created',
-                timestamp: new Date().toISOString(),
-                repository: repoFullName,
-                issueNumber: issue.number,
-                description: `New issue #${issue.number} detected for matrix processing`,
-                status: 'info'
-            };
-            await redisClient.lpush('system:activity:log', JSON.stringify(activity));
-            await redisClient.ltrim('system:activity:log', 0, 999);
-        } catch (activityError) {
-            const err = activityError as Error;
-            correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
+        let jobId = observed?.dispatch_id ?? `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
+        const storedJobData = async () => (await queue.getJob(jobId))?.data;
+        const { status: claimStatus, claimed: pendingCommand } = await claimPendingIssueCommand(redisClient, issue, { storedJobData });
+        if (claimStatus === 'in_flight') {
+            correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'A plugin command claimed for this issue is still being queued; leaving the delivery for later');
+            throw new Error(`A plugin command claimed for issue ${repoFullName}#${issue.number} is still being queued; the label delivery is settled by a later delivery`);
         }
 
-        correlatedLogger.info({
-            jobId,
-            issueNumber: issue.number,
-            repository: repoFullName,
-            issueCorrelationId: issueJob.correlationId
-        }, 'Successfully added parent job to processing queue');
-        return { status: 'accepted', billing: { seatConsumed: queuedSeatConsumed(issue, pendingCommand, carried) } };
+        try {
+            const timestamp = Date.now();
+            const issueJob = {
+                repoOwner: issue.repoOwner,
+                repoName: issue.repoName,
+                number: issue.number,
+                ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
+                triggeringLabel,
+                correlationId: generateCorrelationId(),
+                ...issueCommandJobFields(pendingCommand),
+            };
 
-    } catch (error) {
-        handleError(error, `Failed to add issue ${issue.number} to queue`, { correlationId });
-        throw error;
+            let published = false;
+            const add = async () => {
+                const result = await reserveIssueDispatch(issueJob, observed);
+                jobId = result.row.dispatch_id;
+                if (result.publishable) {
+                    published = await withRetry(() => publishIssueDispatch(result.row, queue), { ...retryConfigs.redis, correlationId }, `enqueue_issue_${issue.number}`);
+                }
+            };
+            const carried = await carryClaimedIssueCommand(redisClient, pendingCommand, { add, queued: issueJob, storedJobData }, correlatedLogger);
+            if (!published && !carried) return { status: 'ignored', reason: 'job_already_queued' };
+
+            try {
+                const activity = {
+                    id: `activity-${timestamp}-${issue.id}`,
+                    type: 'issue_created',
+                    timestamp: new Date().toISOString(),
+                    repository: repoFullName,
+                    issueNumber: issue.number,
+                    description: `New issue #${issue.number} detected for matrix processing`,
+                    status: 'info'
+                };
+                await redisClient.lpush('system:activity:log', JSON.stringify(activity));
+                await redisClient.ltrim('system:activity:log', 0, 999);
+            } catch (activityError) {
+                const err = activityError as Error;
+                correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
+            }
+
+            correlatedLogger.info({
+                jobId,
+                issueNumber: issue.number,
+                repository: repoFullName,
+                issueCorrelationId: issueJob.correlationId
+            }, 'Successfully added parent job to processing queue');
+            return { status: 'accepted', billing: { seatConsumed: queuedSeatConsumed(issue, pendingCommand, carried) } };
+
+        } catch (error) {
+            handleError(error, `Failed to add issue ${issue.number} to queue`, { correlationId });
+            throw error;
+        }
+    } finally {
+        if (holding) await redisClient.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+            1, windowKey, correlationId);
     }
 }
 

@@ -4,7 +4,7 @@ import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
-    getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
+    SupersededIssueDispatchError, commitDispatchPublication, publishDispatchChildren, getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
     getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
@@ -380,9 +380,16 @@ async function enqueueChildren(
 ): Promise<boolean> {
     // Ordered before any child exists; a request already ordered keeps its place.
     await deps.registerRequest?.(issueRef);
-    if (request && deps.retryRequests) return deps.retryRequests.enqueue(issueRef, request, children, receiptEventId ?? null);
-    for (const child of children) await deps.issueQueue.add(child.name, child.data, child.opts);
-    return true;
+    const publish = async () => {
+        if (request && deps.retryRequests) return deps.retryRequests.enqueue(issueRef, request, children, receiptEventId ?? null);
+        for (const child of children) {
+            const add = () => deps.issueQueue.add(child.name, child.data, child.opts);
+            if (issueRef.dispatchGeneration) await commitDispatchPublication(issueRef, add);
+            else await add();
+        }
+        return true;
+    };
+    return issueRef.dispatchGeneration ? publishDispatchChildren(issueRef, children.map(child => child.opts.jobId), publish) : publish();
 }
 
 /** An attempt BullMQ retries leaves the submission queued; only the last one fails it. */
@@ -512,21 +519,24 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     reasoningLevel,
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
-                    dispatchId: jobId ?? correlationId,
+                    dispatchId: issueRef.dispatchId ?? jobId ?? correlationId,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,
                 };
 
-                // Deterministic jobId for deduplication - prevents duplicate child jobs
-                // when multiple webhook events trigger the dispatcher for the same issue
-                const childJobId = `issue-${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}-${agentModel.agentAlias}-${agentModel.model}-${base.branch}${childRunSuffix(retryRequest, retry)}`;
+                // A retry request has its own durable per-child receipt, even across a
+                // partial matrix delivery. Ordinary runs use the unique parent ID.
+                const scope = childRunSuffix(retryRequest, retry);
+                const prefix = !scope && issueRef.dispatchGeneration ? issueRef.dispatchId
+                    : `issue-${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}`;
+                const childJobId = `${prefix}-${agentModel.agentAlias}-${agentModel.model}-${base.branch}${scope}`;
                 children.push({ name: jobName, data: newJobData, opts: {
                     jobId: childJobId,
                     // Retain the initial delivery until its durable dispatch receipt exists.
                     // Late webhook deliveries consult that receipt, even after queue cleanup.
-                    removeOnComplete: !submission,
-                    removeOnFail: !submission,
+                    removeOnComplete: !submission && !issueRef.dispatchGeneration,
+                    removeOnFail: !submission && !issueRef.dispatchGeneration,
                 } });
             }
         }
@@ -557,6 +567,9 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         return { status: 'dispatched', jobsEnqueued, issueNumber: issueRef.number };
 
     } catch (error) {
+        if (issueRef.dispatchGeneration && error instanceof SupersededIssueDispatchError) {
+            return { status: 'skipped', reason: 'dispatch_superseded', issueNumber: issueRef.number };
+        }
         return handleDispatchFailure(error, { job, issueRef, submission, octokit, log: correlatedLogger }, deps);
     }
 }

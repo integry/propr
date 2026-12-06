@@ -218,14 +218,12 @@ for (const [routing, backed] of routings) {
     await onIssue(backed, `person-label-during-comment-${backed}`, async () => {
       // The issue lacks its trigger when the route reads it.
       state.issueLabels = state.issueLabels.filter(name => name !== 'AI');
-      let suppressed: unknown;
       state.onCommentPost = async () => {
         state.onCommentPost = undefined;
         applyLabels(['AI'], HUMAN_ACTOR_ID);
-        suppressed = await relabelWebhook();
+        await assert.rejects(relabelWebhook(), /publication is still in progress/);
       };
       const result = await postFollowup({ body: 'Retry with my instructions' }, 'failed-issue-task');
-      assert.deepEqual(suppressed, duplicate, 'the person\'s delivery falls within the route\'s claim');
       assert.equal(result.json.state, 'queued');
       assert.equal(count(LABEL_REMOVE), 1, 'the trigger is removed as the issue has it when the write begins');
       const own = state.timeline.at(-1)!;

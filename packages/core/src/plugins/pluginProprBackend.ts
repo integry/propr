@@ -1,3 +1,4 @@
+import type { JobsOptions } from 'bullmq';
 import type { Knex } from 'knex';
 import { PLUGIN_PROPR_OPERATIONS, PluginSdkError, type PluginIssueSummary, type PluginProprOperation, type PluginPullRequestSummary, type PluginTaskSummary, type RepositoryEventDomain } from '@propr/shared';
 import { listRepositoryEvents } from '../services/repositoryEventJournal.js';
@@ -7,7 +8,8 @@ import type { PluginCommentTarget, PluginProprBackend, PluginProprCallScope } fr
 
 /** The part of the issue task queue the default enqueue uses. */
 export interface PluginIssueQueue {
-  add(name: string, data: IssueJobData, options: Record<string, unknown>): Promise<unknown>;
+  getJob(id: string): Promise<{ getState(): Promise<string> } | undefined>;
+  add(name: string, data: IssueJobData, options: JobsOptions): Promise<unknown>;
 }
 
 /** The part of an authenticated Octokit the backend uses. */
@@ -61,13 +63,17 @@ async function defaultIssueQueue(): Promise<PluginIssueQueue> {
   const { getIssueQueue } = await import('../queue/taskQueue.js');
   return await getIssueQueue() as unknown as PluginIssueQueue;
 }
-function queueEnqueue(issueQueue: () => Promise<PluginIssueQueue>, authorize: (scope: PluginProprCallScope) => Promise<void>) {
-  return async (data: IssueJobData, jobId: string, scope: PluginProprCallScope, signal?: AbortSignal): Promise<void> => {
+function queueEnqueue(database: Knex, issueQueue: () => Promise<PluginIssueQueue>, authorize: (scope: PluginProprCallScope) => Promise<void>) {
+  return async (data: IssueJobData, scope: PluginProprCallScope, signal?: AbortSignal): Promise<string> => {
     const queue = await issueQueue();
     // The run may have ended, or the plugin been uninstalled, disabled or restricted, while the queue was initialized: no job is added then.
     if (signal?.aborted) throw new PluginSdkError('unavailable', 'This handler run has ended');
     await authorize(scope);
-    await queue.add('processGitHubIssue', data, { jobId, attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: true });
+    const { enqueueIssueDispatch, observeIssueDispatch } = await import('../queue/issueDispatch.js');
+    const snapshot = { row: await observeIssueDispatch(data, queue, database) };
+    await authorize(scope);
+    const { row } = await enqueueIssueDispatch(data, queue, database, snapshot);
+    return row.dispatch_id;
   };
 }
 
@@ -95,8 +101,13 @@ export function githubPluginProprBackend(options: GitHubPluginBackendOptions): P
   };
   const custom = options.enqueueIssueTask;
   const enqueue = custom
-    ? async (data: IssueJobData, jobId: string, scope: PluginProprCallScope, runSignal?: AbortSignal) => { await authorized(scope); await custom(data, jobId, runSignal); }
-    : queueEnqueue(options.issueQueue ?? defaultIssueQueue, authorized);
+    ? async (data: IssueJobData, scope: PluginProprCallScope, runSignal?: AbortSignal) => {
+        await authorized(scope);
+        const jobId = `issue-${data.repoOwner}-${data.repoName}-${data.number}`;
+        await custom(data, jobId, runSignal);
+        return jobId;
+      }
+    : queueEnqueue(database, options.issueQueue ?? defaultIssueQueue, authorized);
   const request = async <T>(route: string, parameters: Record<string, unknown>, scope: PluginProprCallScope) => {
     live();
     const client = await github();
@@ -144,10 +155,9 @@ export function githubPluginProprBackend(options: GitHubPluginBackendOptions): P
     },
     async createTask(repository, issueNumber, attribution) {
       const { owner, repo } = split(repository);
-      const jobId = `issue-${owner}-${repo}-${issueNumber}`;
       live();
-      await enqueue({ repoOwner: owner, repoName: repo, number: issueNumber, requestedBy: attribution.requestedBy, correlationId: generateCorrelationId() }, jobId, scope('createTask', repository), signal);
-      return { repository, issueNumber, jobId };
+      const queuedId = await enqueue({ repoOwner: owner, repoName: repo, number: issueNumber, requestedBy: attribution.requestedBy, correlationId: generateCorrelationId() }, scope('createTask', repository), signal);
+      return { repository, issueNumber, jobId: queuedId };
     },
     async comment(repository, number, body, target) {
       const operation = target === 'pull_request' ? 'commentOnPullRequest' : 'commentOnIssue';

@@ -46,11 +46,10 @@ for (const [routing, backed] of routings) {
         await live.drained();
         assert.equal(live.runs.length, 1, 'the request\'s child ran once');
         assertChildRun(live.runs[0], { jobId: firstChild, requester: 'user-1', commentId: FIRST_COMMENT_ID, instructions: /First instructions/ });
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the completed dispatcher job is removed, freeing its ID');
-        if (backed) assert.equal(await (await live.queue.getJob(firstChild))?.getState(), 'completed', 'a submission\'s child is kept as its receipt');
-        else assert.equal(await live.queue.getJob(firstChild), undefined, 'an issue-only child is removed');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
+        assert.equal(await (await live.queue.getJob(firstChild))?.getState(), 'completed');
 
-        // The run failed again; once the claim expires another user retries, on the same dispatcher job ID.
+        // The run failed again; once the claim expires another user retries, with a new dispatcher job ID.
         await assertNextFollowupRunsOnce(live, 1);
         assert.notEqual(live.runs[1].jobId, firstChild, 'each request runs a child of its own');
         const counts = await live.queue.getJobCounts('waiting', 'active', 'delayed', 'failed');
@@ -77,9 +76,9 @@ for (const outcome of ['completes', 'fails'] as const) {
       assert.equal(await raw.pttl(record), -1, 'which has no expiry');
       assert.deepEqual(await ownedKeys('bull:*:de:*'), [], 'no expiring deduplication stands in for it');
 
-      // The child ends and is removed, freeing its ID, before BullMQ retries the dispatch after its backoff.
+      // The child finishes before BullMQ retries the dispatch after its backoff.
       assert.equal((await live.childSettled()).event, outcome === 'completes' ? 'completed' : 'failed');
-      assert.equal(await live.queue.getJob(childId), undefined, 'the ended child is removed, freeing its ID');
+      assert.equal(await (await live.queue.getJob(childId))?.getState(), outcome === 'completes' ? 'completed' : 'failed');
       assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'delayed', 'the dispatch has not retried yet');
       // The retry resumes after the outage, more than a day later by the application's clock.
       state.now += DAY_MS + 60 * 60_000;
@@ -94,7 +93,7 @@ for (const outcome of ['completes', 'fails'] as const) {
       assert.deepEqual(await runRecords(), [], 'and its record is retired');
 
       await assertNextFollowupRunsOnce(live, 1);
-      const counts = await live.queue.getJobCounts('waiting', 'active', 'delayed', 'failed', 'completed');
+      const counts = await live.queue.getJobCounts('waiting', 'active', 'delayed');
       assert.deepEqual(Object.entries(counts).filter(([, jobs]) => jobs > 0), [], 'no job is left behind');
     });
   });
@@ -113,12 +112,12 @@ for (const outcome of ['completes', 'fails'] as const) {
           const [, queuedJob] = [first, await live.queue.getJob(JOB_ID)];
           const original = queuedJob!.data;
           // The first attempt cannot record the request consumed, or the receipt; its retry finds the run's record,
-          // cannot settle it either, and adds nothing. The parent is then gone while the request stays open.
+          // cannot settle it either, and adds nothing. The parent has finished while the request stays open.
           assertFailedAttempt(await live.settled(), /database is locked/);
           assertCompleted(await live.settled(), alreadyDispatched(backed));
           assert.equal((await live.childSettled()).event, outcome === 'completes' ? 'completed' : 'failed');
           await live.drained();
-          assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the parent is gone');
+          assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
           const childId = await requestChildId();
           assert.deepEqual(live.children.map(child => child.jobId), [childId], 'its child was added once');
           assert.equal(live.runs.length, 1);
@@ -130,7 +129,7 @@ for (const outcome of ['completes', 'fails'] as const) {
           state.consumeFails = false;
           state.recordDispatchFails = false;
           await live.restartWorker();
-          await live.queue.add('processGitHubIssue', original, { jobId: JOB_ID, removeOnComplete: true, removeOnFail: true });
+          await live.queue.add('processGitHubIssue', original, { jobId: JOB_ID + '-redelivery', removeOnComplete: true, removeOnFail: true });
           assertCompleted(await live.settled(), alreadyDispatched(backed));
           await live.drained();
           assert.deepEqual(live.children.map(child => child.jobId), [childId], 'nothing is added again');
@@ -206,7 +205,11 @@ for (const [routing, backed] of routings) {
         state.now += 31_000;
         await owned.del(dedupKey);
         resume();
-        const secondResult = await second;
+        assert.equal((await second).status, 409, 'the active execution child still owns the dispatch');
+        release();
+        await live.childSettled();
+        await live.drained();
+        const secondResult = await postFollowup({ body: 'Second instructions' }, 'failed-issue-task', 'user-2');
         assert.equal(secondResult.json.state, 'queued', String(secondResult.json.message ?? secondResult.json.error));
         assert.equal(secondResult.json.commentId, FIRST_COMMENT_ID + 1);
         await assertDispatched(await live.settled(), live.children.at(-1), { requester: 'user-2', commentId: FIRST_COMMENT_ID + 1, instructions: /Second instructions/ });
@@ -215,8 +218,6 @@ for (const [routing, backed] of routings) {
         assert.deepEqual((await live.queue.getJob(secondChild))?.data.retryCommentId, FIRST_COMMENT_ID + 1, 'the queue holds its own payload');
         assert.deepEqual(await openRequests(), []);
 
-        release();
-        await live.childSettled();
         await live.childSettled();
         await live.drained();
         assert.equal(live.runs.length, 2, 'each request ran once');

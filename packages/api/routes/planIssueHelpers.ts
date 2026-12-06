@@ -6,8 +6,8 @@ import {
   safeUpdateLabels,
   logger,
   ensureEpicPR,
-  updatePlanIssue,
-  PlanIssueStatus,
+  updatePlanIssue, PlanIssueStatus, enqueueIssueDispatch, observeIssueDispatch, reserveIssueDispatch, publishIssueDispatch, abandonUnpublishedPlanDispatch,
+  type DispatchObservation,
   AgentRegistry,
   resolvePlanIssueDefaultSelection,
   NoDefaultModelConfiguredError,
@@ -67,11 +67,11 @@ export async function enqueueIssueImplementationJob(params: {
   retryRequesterId?: string;
   retryCommentId?: number;
   retryPublishedAt?: number;
-}): Promise<void> {
+  dispatchSnapshot?: DispatchObservation;
+}): Promise<string> {
   const { owner, repo, issueNumber, userId, triggeringLabel } = params;
   const queue = await getIssueQueue();
-  const jobId = `issue-${owner}-${repo}-${issueNumber}`;
-  await queue.add('processGitHubIssue', {
+  const { row } = await enqueueIssueDispatch({
     repoOwner: owner,
     repoName: repo,
     number: issueNumber,
@@ -81,13 +81,11 @@ export async function enqueueIssueImplementationJob(params: {
     ...(params.retryCommentId ? { retryCommentId: params.retryCommentId } : {}),
     ...(params.retryPublishedAt ? { retryPublishedAt: params.retryPublishedAt } : {}),
     correlationId: params.correlationId || generateCorrelationId()
-  }, {
-    jobId,
-    attempts: 3,
-    backoff: { type: 'exponential', delay: 2000 },
-    removeOnComplete: true,
-    removeOnFail: true
-  });
+  }, queue, undefined, params.dispatchSnapshot);
+  if (params.retryCommentId && JSON.parse(row.payload).retryCommentId !== params.retryCommentId) {
+    throw new Error(`Another dispatch already owns issue #${issueNumber}`);
+  }
+  return row.dispatch_id;
 }
 
 async function publishImplementationLabels(params: {
@@ -96,12 +94,24 @@ async function publishImplementationLabels(params: {
   repo: string;
   issueNumber: number;
   implementLabel: string;
+  userId: string;
+  plan: { draftId: string; selection: { agent_alias: string | null; model_name: string | null } };
   labelsToRemove: string[];
   labelsToAdd: string[];
   labelLogger: ImplementIssueContext['labelLogger'];
-}): Promise<void> {
+}): Promise<boolean> {
   const { octokit, owner, repo, issueNumber, implementLabel, labelsToRemove, labelsToAdd, labelLogger } = params;
   const context = { octokit, owner, repo, issueNumber, logger: labelLogger };
+
+  const data = { repoOwner: owner, repoName: repo, number: issueNumber, userId: params.userId,
+    triggeringLabel: implementLabel, correlationId: generateCorrelationId() };
+  const queue = await getIssueQueue();
+  const observed = await observeIssueDispatch(data, queue);
+  if (observed?.state === 'queued') return false;
+  if (observed?.state === 'pending' && observed.publication_ready) {
+    await publishIssueDispatch(observed, queue);
+    return false;
+  }
 
   if (!await safeRemoveLabel(context, implementLabel)) {
     throw new Error(`Failed to suspend '${implementLabel}' while updating implementation labels`);
@@ -116,9 +126,17 @@ async function publishImplementationLabels(params: {
     throw new Error(`Failed to update implementation labels: ${selectorUpdate.errors.join('; ')}`);
   }
 
+  const { row, publishable } = await reserveIssueDispatch(data, observed, undefined, params.plan.draftId);
+  if (!publishable) return false;
   if (!await safeAddLabel(context, implementLabel)) {
+    await abandonUnpublishedPlanDispatch(row);
     throw new Error(`Failed to publish '${implementLabel}' after updating implementation labels`);
   }
+  try { await publishIssueDispatch(row, queue); }
+  catch (error) { labelLogger.warn({ error }, 'Labeled issue has a pending dispatch for webhook or poll recovery'); }
+  await updatePlanIssue(params.plan.draftId, issueNumber,
+    { ...params.plan.selection, status: PlanIssueStatus.PROCESSING }, row.dispatch_id);
+  return true;
 }
 
 /**
@@ -217,21 +235,9 @@ export async function handleMultiAgentImplementation(params: MultiAgentParams): 
     labelsToAdd.push('auto-merge');
   }
 
-  await publishImplementationLabels({
-    octokit, owner, repo, issueNumber, implementLabel, labelsToRemove, labelsToAdd, labelLogger
-  });
-
-  try {
-    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel });
-  } catch (err) {
-    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; relies on webhook or polling being enabled to process the labeled issue');
-  }
-
-  const primaryModel = models[0];
-  await updatePlanIssue(draftId, issueNumber, {
-    status: PlanIssueStatus.PROCESSING,
-    agent_alias: primaryModel.agent_alias,
-    model_name: primaryModel.model_name
+  const published = await publishImplementationLabels({
+    octokit, owner, repo, issueNumber, implementLabel, labelsToRemove, labelsToAdd, labelLogger,
+    userId: params.userId, plan: { draftId, selection: { agent_alias: models[0].agent_alias, model_name: models[0].model_name } }
   });
 
   const labelList = Array.from(newLlmLabels).map(l => `'${l}'`).join(', ');
@@ -239,7 +245,7 @@ export async function handleMultiAgentImplementation(params: MultiAgentParams): 
 
   return {
     success: true,
-    message: `Added '${implementLabel}' and ${labelList} labels to issue #${issueNumber} (${models.length} agents assigned)${autoMergeNote}`,
+    message: !published ? `Issue #${issueNumber} is already queued.` : `Added '${implementLabel}' and ${labelList} labels to issue #${issueNumber} (${models.length} agents assigned)${autoMergeNote}`,
     autoMergeEnabled: autoMerge,
     epicLabel: epicLabelName
   };
@@ -264,7 +270,7 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
     labelsToAdd.push('auto-merge');
   }
 
-  await publishImplementationLabels({
+  const published = await publishImplementationLabels({
     octokit,
     owner,
     repo,
@@ -272,20 +278,9 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
     implementLabel,
     labelsToRemove: [`${implementLabel}-processing`, `${implementLabel}-done`],
     labelsToAdd,
-    labelLogger: logger.withCorrelation(`implement-single-${draftId}-${issueNumber}`)
+    plan: { draftId, selection: { agent_alias: planIssue.agent_alias, model_name: planIssue.model_name } }, userId: params.userId,
+    labelLogger
   });
-
-  try {
-    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel });
-  } catch (err) {
-    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; relies on webhook or polling being enabled to process the labeled issue');
-  }
-
-  // Update status and also persist agent_alias/model_name if provided
-  const updateData: Record<string, unknown> = { status: PlanIssueStatus.PROCESSING };
-  if (planIssue.agent_alias) updateData.agent_alias = planIssue.agent_alias;
-  if (planIssue.model_name) updateData.model_name = planIssue.model_name;
-  await updatePlanIssue(draftId, issueNumber, updateData);
 
   const autoMergeNote = autoMerge ? ' with auto-merge enabled' : '';
   const labelMessage = llmLabel
@@ -294,7 +289,7 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
 
   return {
     success: true,
-    message: labelMessage,
+    message: published ? labelMessage : `Issue #${issueNumber} is already queued.`,
     autoMergeEnabled: autoMerge,
     epicLabel: epicLabelName
   };

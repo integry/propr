@@ -1,3 +1,4 @@
+import { issueDispatchSchema } from '../packages/core/test/helpers/issueDispatchSchema.js';
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -34,7 +35,7 @@ const github = {
 const enqueue = mock.fn(async () => {});
 const queuedJobs = new Map<string, { name: string; id: string; data: object; remove: () => Promise<void> }>();
 const queue = {
-    add: enqueue, getActive: async () => [], getWaiting: async () => [],
+    add: enqueue, getJob: async () => undefined, getActive: async () => [], getWaiting: async () => [],
     getJobs: async () => [...queuedJobs.values()],
 };
 const restore = mock.fn(async () => [label.name]);
@@ -68,6 +69,7 @@ after(async () => {
     await closeConnection();
     await rm(testDir, { recursive: true, force: true });
 });
+await issueDispatchSchema(db);
 await setPersistedConfig(db, 'repos_to_monitor', [{ name: repository.full_name, enabled: true }]);
 await setPersistedConfig(db, 'primary_processing_labels', [label.name]);
 await setPersistedConfig(db, 'settings', { github_user_whitelist: [issue.user.login] });

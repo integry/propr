@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
+    commitDispatchPublication, publishDispatchChildren,
     isBookkeepingCancellation,
     safeRemoveLabel,
     safeAddLabel,
@@ -216,10 +217,11 @@ export async function handleUsageLimitError(
     const requeueJobId = issueUsageLimitRetryJobId(issueRef, attempt);
 
     if (await issueRetryWasStopped(stateManager, taskId)) return;
-    const retryJob = await issueQueue.add(job.name, requeuedJobData, {
-        jobId: requeueJobId,
-        delay: Math.max(0, delay)
-    });
+    const enqueueRetry = (jobId: string) => {
+        const add = () => issueQueue.add(job.name, requeuedJobData, { jobId, delay: Math.max(0, delay) });
+        return issueRef.dispatchGeneration ? publishDispatchChildren(issueRef, [jobId], () => commitDispatchPublication(issueRef, add)) : add();
+    };
+    const retryJob = await enqueueRetry(requeueJobId);
     let persistedRetry = await requireIssueRetry(String(retryJob.id ?? requeueJobId), requeuedJobData.correlationId!);
     for (let generation = 0; !persistedRetry && generation <= (job.attemptsMade ?? 0); generation++) {
         // Retain a live handoff across BullMQ attempts; only replace a terminal
@@ -227,7 +229,7 @@ export async function handleUsageLimitError(
         if (await issueRetryWasStopped(stateManager, taskId)) return;
         const retryAttempt = createHash('sha256').update(JSON.stringify({ attempt, generation })).digest('hex').slice(0, 16);
         const replacementId = `${requeueJobId}-${retryAttempt}`;
-        const replacement = await issueQueue.add(job.name, requeuedJobData, { jobId: replacementId, delay: Math.max(0, delay) });
+        const replacement = await enqueueRetry(replacementId);
         persistedRetry = await requireIssueRetry(String(replacement.id ?? replacementId), requeuedJobData.correlationId!);
     }
     if (!persistedRetry) throw new Error(`Unable to persist issue usage-limit retry ${requeueJobId}`);

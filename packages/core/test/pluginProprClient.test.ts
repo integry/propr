@@ -222,7 +222,7 @@ test('the GitHub backend sends nothing once the handler run has ended, even when
   assert.deepEqual(requests, []);
 });
 
-test('the default enqueue adds no job when the run ends while the issue queue is initialized', async () => {
+test('the default enqueue adds no job when the run ends while the issue queue is initialized', async t => {
   const controller = new AbortController();
   const added: string[] = [];
   let release!: () => void;
@@ -231,7 +231,7 @@ test('the default enqueue adds no job when the run ends while the issue queue is
   const started = new Promise<void>(resolve => { initializing = resolve; });
   const backend = githubPluginProprBackend({
     database: {} as never, signal: controller.signal,
-    issueQueue: async () => { initializing(); await initialized; return { add: async (_name: string, _data: IssueJobData, options: Record<string, unknown>) => { added.push(String(options.jobId)); } }; },
+    issueQueue: async () => { initializing(); await initialized; return { getJob: async () => undefined, add: async (_name: string, _data: IssueJobData, options: Record<string, unknown>) => { added.push(String(options.jobId)); } }; },
   });
   const pending = backend.createTask('owner/allowed', 5, { requestedBy: 'plugin:x' });
   await started;
@@ -241,9 +241,11 @@ test('the default enqueue adds no job when the run ends while the issue queue is
   assert.deepEqual(added, []);
 
   // A live run's task is added to the same queue.
-  const live = githubPluginProprBackend({ database: {} as never, signal: new AbortController().signal, issueQueue: async () => ({ add: async (_n: string, _d: IssueJobData, options: Record<string, unknown>) => { added.push(String(options.jobId)); } }) });
-  assert.equal((await live.createTask('owner/allowed', 5, { requestedBy: 'plugin:x' })).jobId, 'issue-owner-allowed-5');
-  assert.deepEqual(added, ['issue-owner-allowed-5']);
+  const f = await pluginHandlerFixture(t);
+  const live = githubPluginProprBackend({ database: f.database, signal: new AbortController().signal, issueQueue: async () => ({ getJob: async () => undefined, add: async (_n: string, _d: IssueJobData, options: Record<string, unknown>) => { added.push(String(options.jobId)); } }) });
+  const { jobId } = await live.createTask('owner/allowed', 5, { requestedBy: 'plugin:x' });
+  assert.match(jobId, /^issue-owner-allowed-5-[0-9a-f-]+$/);
+  assert.deepEqual(added, [jobId]);
 });
 
 /** Every ctx.propr mutation, with arguments inside the fixture's limit. */

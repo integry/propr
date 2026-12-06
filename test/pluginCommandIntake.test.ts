@@ -1,4 +1,6 @@
 import { test, mock, describe, beforeEach, afterEach, after } from 'node:test';
+import knex from 'knex';
+import { issueDispatchSchema } from '../packages/core/test/helpers/issueDispatchSchema.js';
 import assert from 'node:assert';
 import type { IssueCommentEvent } from '@octokit/webhooks-types';
 import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent } from './testHelpers.js';
@@ -57,7 +59,10 @@ await mock.module('bullmq', {
                 getActive: mock.fn(async () => mockActiveJobs),
                 getWaiting: mock.fn(async () => mockWaitingJobs),
                 getDelayed: mock.fn(async () => mockDelayedJobs),
-                getJob: mock.fn(async (id: string) => mockStoredJobs.get(id)),
+                getJob: mock.fn(async (id: string) => {
+                    const job = mockStoredJobs.get(id);
+                    return job && { ...job, getState: async () => 'waiting' };
+                }),
             };
         },
         QueueEvents: function QueueEvents() {
@@ -70,16 +75,10 @@ await mock.module('bullmq', {
     },
 });
 
-// Mock better-sqlite3
-await mock.module('better-sqlite3', {
-    defaultExport: function Database() {
-        return {
-            exec: mock.fn(),
-            prepare: mock.fn(() => ({ run: mock.fn(), get: mock.fn(), all: mock.fn(() => []) })),
-            close: mock.fn(),
-            pragma: mock.fn(),
-        };
-    },
+const dispatchDatabase = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await issueDispatchSchema(dispatchDatabase);
+await mock.module('../packages/core/src/db/connection.js', {
+    namedExports: { db: dispatchDatabase, closeConnection: () => dispatchDatabase.destroy() },
 });
 
 // Mock GitHub auth
@@ -282,7 +281,8 @@ function discardedGrants(): string[] {
     return discarded;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+    await dispatchDatabase('issue_dispatch').delete();
     installation = { enabled: true, repositories: ['testowner/testrepo'] };
     mockQueueAdd.mock.resetCalls();
     mockActiveJobs = []; mockWaitingJobs = []; mockDelayedJobs = [];
@@ -345,6 +345,7 @@ function createMockRedis() {
     const store = new Map<string, string>();
     return {
         get: mock.fn(async (key: string) => store.get(key) ?? null),
+        exists: async (key: string) => Number(store.has(key)),
         setex: mock.fn(async (key: string, _ttl: number, value: string) => { store.set(key, value); }),
         set: mock.fn(async (key: string, value: string, ...args: string[]) => {
             if (args.includes('NX') && store.has(key)) return null;
@@ -705,7 +706,10 @@ describe('plugin prompt command on an issue', () => {
         assert.strictEqual(f.enqueued.length, 0);
         assert.ok(!f.requests.some(r => /already starting or running/.test(String(r.parameters.body))), 'no false "already running" reply');
 
-        // A later label event is ordinary work again.
+        // The dispatcher settles its command before finishing.
+        await settleDispatchedIssueCommand(f.deps.redis, job.data as Parameters<typeof settleDispatchedIssueCommand>[1]);
+        // After the queued job finishes, a later label event is ordinary work again.
+        mockStoredJobs.clear();
         f.deps.redis._store.delete('issue:dedup:testowner:testrepo:7');
         await processDetectedIssue(labelEvent(), 'corr-label-2', f.deps.redis as never);
         assert.strictEqual(queued().length, 2);
@@ -734,7 +738,7 @@ describe('plugin prompt command on an issue', () => {
     });
     // ---- An ordinary parent that still owns the issue's job ID (F4) ----
 
-    const JOB_ID = 'issue-testowner-testrepo-7';
+    const currentJobId = () => [...mockStoredJobs.keys()].findLast(id => id.startsWith('issue-testowner-testrepo-7-')) ?? 'issue-testowner-testrepo-7';
     const DEDUPE_KEY = 'issue:dedup:testowner:testrepo:7';
     const ordinaryParent = { name: 'processGitHubIssue', data: { repoOwner: 'testowner', repoName: 'testrepo', number: 7, triggeringLabel: 'AI', correlationId: 'ordinary-correlation' } };
     // Another command's record, already carried by a job the label path queued.
@@ -747,7 +751,7 @@ describe('plugin prompt command on an issue', () => {
 
     test('a parent delayed for a retry makes the issue busy: the command is refused and an accepted intent is kept', async () => {
         mockDelayedJobs = [ordinaryParent];
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
         const f = deps();
         f.deps.redis._store.set(INTENT_KEY, acceptedIntent);
         const disposition = await processIssueCommentCommand(issueComment('/example-notes', ['AI']), 'corr-delayed', queueDeps(f) as never);
@@ -759,13 +763,13 @@ describe('plugin prompt command on an issue', () => {
 
     test('a job ID taken after the busy check by work without this command is refused, not reported started', async () => {
         // The existing-work check misses the parent (it moved state in between); the add keeps it.
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
         const f = deps();
         f.deps.redis._store.set(INTENT_KEY, acceptedIntent);
         const disposition = await processIssueCommentCommand(issueComment('/example-notes', ['AI']), 'corr-taken', { ...queueDeps(f), hasQueuedIssueJob: async () => false } as never);
         assert.strictEqual(disposition.reason, 'job_already_queued');
-        assert.strictEqual(mockQueueAdd.mock.callCount(), 1, 'the add was attempted');
-        assert.strictEqual(mockStoredJobs.get(JOB_ID), ordinaryParent, 'the stored job is still the ordinary one');
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 0, 'the active dispatch owns the issue');
+        assert.strictEqual(mockStoredJobs.get(currentJobId()), ordinaryParent, 'the stored job is still the ordinary one');
         assert.match(String(f.requests.at(-1)?.parameters.body), /already starting or running/);
         assert.strictEqual(f.deps.redis._store.get(INTENT_KEY), acceptedIntent, 'the replaced intent is put back');
         assert.ok(!f.deps.redis._store.has(DEDUPE_KEY), 'the dedupe window of the refused command is released');
@@ -779,7 +783,7 @@ describe('plugin prompt command on an issue', () => {
         const f = deps();
         const disposition = await processIssueCommentCommand(issueComment('/example-notes cover the CLI'), 'corr-free', queueDeps(f) as never);
         assert.strictEqual(disposition.status, 'accepted');
-        const stored = mockStoredJobs.get(JOB_ID)!.data as QueuedJob;
+        const stored = mockStoredJobs.get(currentJobId())!.data as QueuedJob;
         assert.match(stored.pluginCommand?.instruction ?? '', /"cover the CLI"/);
         assert.ok(!f.deps.redis._store.has(INTENT_KEY));
     });
@@ -788,9 +792,9 @@ describe('plugin prompt command on an issue', () => {
         const f = deps();
         await assert.rejects(processIssueCommentCommand(issueComment('/example-notes'), 'corr-first', { ...f.deps, enqueue: async () => { throw new Error('queue down'); } } as never), /queue down/);
         // The ordinary parent is in its retry backoff: not active or waiting, but it holds the ID.
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
-        assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never)).status, 'accepted');
-        assert.strictEqual(mockQueueAdd.mock.callCount(), 1);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
+        assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never)).reason, 'job_already_queued');
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 0);
         assert.strictEqual(JSON.parse(f.deps.redis._store.get(INTENT_KEY)!).state, 'pending', 'not marked queued: no job carries it');
         // So a redelivery of the command is told the issue is busy instead of being dropped as handled.
         mockDelayedJobs = [ordinaryParent];
@@ -813,7 +817,8 @@ describe('plugin prompt command on an issue', () => {
     };
     /** The task finished (its job is removed) and the user later reapplies the processing label. */
     const laterOrdinaryTrigger = async (redis: ReturnType<typeof createMockRedis>) => {
-        mockStoredJobs.delete(JOB_ID);
+        await dispatchDatabase('issue_dispatch').where({ issue: 'testowner/testrepo#7' }).update({ state: 'terminal' });
+        mockStoredJobs.delete(currentJobId());
         redis._store.delete(DEDUPE_KEY);
         mockQueueAdd.mock.resetCalls();
         assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-later', redis as never)).status, 'accepted');
@@ -829,7 +834,7 @@ describe('plugin prompt command on an issue', () => {
         const intent = JSON.parse(f.deps.redis._store.get(INTENT_KEY)!);
         assert.strictEqual(intent.state, 'pending', 'the intake could not release it');
         // The queued job is the durable evidence: it names the record it carries.
-        const stored = mockStoredJobs.get(JOB_ID)!.data as StoredIssueJob & { repoOwner: string; repoName: string; number: number };
+        const stored = mockStoredJobs.get(currentJobId())!.data as StoredIssueJob & { repoOwner: string; repoName: string; number: number };
         assert.strictEqual(stored.pluginCommandIntent, intent.token);
 
         // Its dispatcher settles the record before starting the work.
@@ -855,7 +860,7 @@ describe('plugin prompt command on an issue', () => {
         f.deps.redis._store.delete(DEDUPE_KEY);
         assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-label-2', f.deps.redis as never)).status, 'accepted');
         assert.strictEqual(JSON.parse(f.deps.redis._store.get(INTENT_KEY)!).state, 'queued', 'claimed before the add');
-        const stored = mockStoredJobs.get(JOB_ID)!.data as StoredIssueJob & { repoOwner: string; repoName: string; number: number };
+        const stored = mockStoredJobs.get(currentJobId())!.data as StoredIssueJob & { repoOwner: string; repoName: string; number: number };
         assert.strictEqual(stored.pluginCommand?.command, 'example-notes');
         assert.strictEqual(stored.pluginCommandIntent, token);
         assert.strictEqual(await settleDispatchedIssueCommand(f.deps.redis, stored), 'carried');
@@ -914,7 +919,7 @@ describe('plugin prompt command on an issue', () => {
         const f = deps();
         await failAfterPublishing(f);
         // The label webhook finds the ordinary parent in its retry backoff; its add keeps that job.
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
         await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never);
         assert.strictEqual(JSON.parse(f.deps.redis._store.get(INTENT_KEY)!).state, 'pending');
         // The redelivered command is told it was not started...
@@ -951,7 +956,7 @@ describe('plugin prompt command on an issue', () => {
         const f = deps();
         await failAfterPublishing(f);
         // The ordinary parent takes the ID after the redelivery's busy check.
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
         const redelivery = await processIssueCommentCommand(issueComment('/example-notes cover the CLI'), 'corr-retry', { ...queueDeps(f), hasQueuedIssueJob: async () => false } as never);
         assert.strictEqual(redelivery.reason, 'job_already_queued');
         assert.match(String(f.requests.at(-1)?.parameters.body), NOT_STARTED);
@@ -980,7 +985,7 @@ describe('plugin prompt command on an issue', () => {
         assert.deepStrictEqual(fates(f.deps.redis), [], 'the command is not retired');
         // The label path's add stores the job: the redelivery now finds the command started.
         const { token } = JSON.parse(f.deps.redis._store.get(INTENT_KEY)!);
-        mockStoredJobs.set(JOB_ID, { name: 'processGitHubIssue', data: { ...ordinaryParent.data, pluginCommandIntent: token } });
+        mockStoredJobs.set(currentJobId(), { name: 'processGitHubIssue', data: { ...ordinaryParent.data, pluginCommandIntent: token } });
         assert.strictEqual((await processIssueCommentCommand(issueComment('/example-notes cover the CLI'), 'corr-retry-2', { ...f.deps, hasQueuedIssueJob: async () => true } as never)).reason, 'duplicate_delivery');
         assert.ok(!f.requests.some(r => NOT_STARTED.test(String(r.parameters.body))), 'still no "not started" reply');
     });
@@ -1019,7 +1024,7 @@ describe('plugin prompt command on an issue', () => {
         assert.deepStrictEqual(fates(f.deps.redis), ['retired'], 'the withdrawn attempt\'s token is retired');
         assertOrdinary(await laterOrdinaryTrigger(f.deps.redis));
         // The redelivery is handled afresh and starts the command.
-        mockStoredJobs.delete(JOB_ID);
+        mockStoredJobs.delete(currentJobId());
         f.deps.redis._store.delete(DEDUPE_KEY);
         assert.strictEqual((await processIssueCommentCommand(issueComment('/example-notes cover the CLI', ['AI']), 'corr-retry', f.deps as never)).status, 'accepted');
         assert.strictEqual(f.enqueued.length, 1);
@@ -1028,7 +1033,7 @@ describe('plugin prompt command on an issue', () => {
     // ---- A refusal racing label-path recovery of the same command (F7) ----
 
     type DispatchableJob = StoredIssueJob & { repoOwner: string; repoName: string; number: number };
-    const storedIssueJob = () => mockStoredJobs.get(JOB_ID)?.data as DispatchableJob | undefined;
+    const storedIssueJob = () => mockStoredJobs.get(currentJobId())?.data as DispatchableJob | undefined;
     /** Whether dispatching the job runs its command: the dispatcher drops a command whose settlement is `retired`. */
     const runsCommand = async (redis: ReturnType<typeof createMockRedis>, job: DispatchableJob | undefined) =>
         !!job?.pluginCommand && await settleDispatchedIssueCommand(redis, job) !== 'retired';
@@ -1111,7 +1116,7 @@ describe('plugin prompt command on an issue', () => {
         const record = await dispatchedBeforeAddReportedFailure(g);
         // The parent dispatched its child work and was removed; the dedupe window ran out; GitHub retries the original delivery,
         // whose payload predates the label and whose parent-only queue check finds nothing.
-        mockStoredJobs.delete(JOB_ID);
+        mockStoredJobs.delete(currentJobId());
         g.deps.redis._store.delete(DEDUPE_KEY);
         const retried = await redeliver(g);
         assert.strictEqual(retried.reason, 'duplicate_delivery', 'the carried command is already started');
@@ -1258,7 +1263,7 @@ describe('plugin prompt command on an issue', () => {
         const f = deps();
         await interruptedClaim(f);
         leaseRunsOut(f);
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
         const refused = await redeliver(f, { hasQueuedIssueJob: async () => true });
         assert.strictEqual(refused.reason, 'job_already_queued');
         assert.strictEqual(notStartedReplies(f), 1, 'the user is told');
@@ -1387,10 +1392,10 @@ describe('plugin prompt command on an issue', () => {
         await failAfterPublishing(f);
         const { token } = JSON.parse(f.deps.redis._store.get(INTENT_KEY)!);
         const carrying = { name: 'processGitHubIssue', data: { ...ordinaryParent.data, userId: '9', pluginCommand: { pluginId: 'example-pack', command: 'example-notes', instruction: 'x', extensions: EXPECTED_EXTENSIONS }, pluginCommandIntent: token, correlationId: 'carrying' } };
-        mockStoredJobs.set(JOB_ID, carrying);
+        mockStoredJobs.set(currentJobId(), carrying);
         f.deps.redis._store.set(INTENT_KEY, JSON.stringify({ ...JSON.parse(f.deps.redis._store.get(INTENT_KEY)!), state: 'queued' }));
-        assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never)).status, 'accepted');
-        assert.strictEqual(mockStoredJobs.get(JOB_ID), carrying, 'the add kept the carrying job');
+        assert.strictEqual((await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never)).reason, 'job_already_queued');
+        assert.strictEqual(mockStoredJobs.get(currentJobId()), carrying, 'the add kept the carrying job');
         assert.strictEqual(JSON.parse(f.deps.redis._store.get(INTENT_KEY)!).claimedAt, undefined, 'not claimed again');
         assert.strictEqual((await redeliver(f, { hasQueuedIssueJob: async () => true })).reason, 'duplicate_delivery');
         assert.strictEqual(notStartedReplies(f), 0);
@@ -1572,9 +1577,9 @@ describe('plugin prompt command on an issue', () => {
         const dispatchesMeanwhile = { ...queueDeps(f), storedIssueJob: async () => {
             // The parent dispatches its children and completes while the redelivery looks for it: its job is removed under removeOnComplete.
             assert.strictEqual(await settleDispatchedIssueCommand(f.deps.redis, job), 'carried');
-            mockStoredJobs.delete(JOB_ID);
+            mockStoredJobs.delete(currentJobId());
             dispatched = true;
-            return mockStoredJobs.get(JOB_ID)?.data ?? null;
+            return mockStoredJobs.get(currentJobId())?.data ?? null;
         } };
         const redelivery = await redeliver(f, dispatchesMeanwhile);
         assert.ok(dispatched, 'the job finished while the redelivery looked for it');
@@ -1645,8 +1650,8 @@ describe('plugin prompt command on an issue', () => {
         assertOrdinary(await laterOrdinaryTrigger(g.deps.redis));
         const h = deps();
         await failAfterPublishing(h);
-        mockStoredJobs.set(JOB_ID, ordinaryParent);
-        assert.deepStrictEqual(await processDetectedIssue(labelEvent(), 'corr-label-held', h.deps.redis as never), { status: 'accepted', billing: { seatConsumed: false } });
+        mockStoredJobs.set(currentJobId(), ordinaryParent);
+        assert.deepStrictEqual(await processDetectedIssue(labelEvent(), 'corr-label-held', h.deps.redis as never), { status: 'ignored', reason: 'job_already_queued' });
         assert.strictEqual(JSON.parse(h.deps.redis._store.get(INTENT_KEY)!).state, 'pending');
     });
 
@@ -1658,6 +1663,8 @@ describe('plugin prompt command on an issue', () => {
         assert.strictEqual(JSON.parse(f.deps.redis._store.get(INTENT_KEY)!).seatConsumed, false);
         assert.deepStrictEqual(await processDetectedIssue({ ...labelEvent(), triggeredBy: 'octocat', triggeredById: '42' }, 'corr-label', f.deps.redis as never), { status: 'accepted', billing: { seatConsumed: false } });
 
+        await dispatchDatabase('issue_dispatch').update({ state: 'terminal' });
+        await settleDispatchedIssueCommand(f.deps.redis, storedIssueJob()!);
         const g = deps();
         await failAfterPublishing(g);
         const { seatConsumed: _recorded, ...legacy } = JSON.parse(g.deps.redis._store.get(INTENT_KEY)!);

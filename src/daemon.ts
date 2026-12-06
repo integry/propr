@@ -13,6 +13,7 @@ import {
     withRetry,
     retryConfigs,
     shutdownQueue,
+    recoverPendingIssueDispatches, getIssueQueue,
     getDefaultModel,
     initializeWebhookHandler,
     validateGithubIntakePrerequisites,
@@ -463,6 +464,17 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     if (EVENT_INTAKE_MODE !== 'polling') {
         producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
     }
+    producers.add('pending issue dispatches', () => {
+        let running: Promise<void> | undefined;
+        const recover = () => {
+            running ??= recoverPendingIssueDispatches(getIssueQueue)
+                .catch(error => logger.warn({ error }, 'Could not recover pending issue dispatches'))
+                .finally(() => { running = undefined; });
+        };
+        const timer = setInterval(recover, POLLING_INTERVAL_MS);
+        recover();
+        return async () => { clearInterval(timer); await running; };
+    });
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
 
     // In all-in-one the API is listening before the daemon starts. Finish direct

@@ -34,10 +34,11 @@ Object.assign(process.env, {
   PROPR_DEMO_MODE: 'true',
 });
 
-const { closeConnection, db } = await import('../src/db/connection.js');
+const { closeConnection, db, runMigrations } = await import('../src/db/connection.js');
 const { createWorker, getIssueQueue, shutdownQueue, GITHUB_ISSUE_QUEUE_NAME } = await import('../src/queue/taskQueue.js');
 const { default: logger } = await import('../src/utils/logger.js');
-const { clearFailedJobCommand, diskPressureRefusalCommentBody } = await import('../src/services/issueDiskPressureRefusal.js');
+const { diskPressureRefusalCommentBody } = await import('../src/services/issueDiskPressureRefusal.js');
+const { enqueueIssueDispatch } = await import('../src/queue/issueDispatch.js');
 
 /** What the worker's refusal report logged (its retention among it), by job ID. */
 const reports = new Map<string, Record<string, unknown>>();
@@ -78,6 +79,7 @@ before(async () => {
     return;
   }
   redis = client;
+  await runMigrations();
   worker = await createWorker(GITHUB_ISSUE_QUEUE_NAME, async job => {
     processed.push(String(job.id));
     if (refuseAfterFailure.delete(String(job.id))) {
@@ -154,75 +156,25 @@ test('an issue job whose wait for disk space ran out fails for good on that refu
   if (!requireRedis(t)) return;
   const since = Date.now() - 2 * 60 * 60_000;
   const queue = await getIssueQueue();
-  // Kept on failure, as under the queue's default options: the failed job stays as evidence.
-  await queue.add('processGitHubIssue', issueJob(42, { diskPressureDeferrals: 6, diskPressureSince: since }), { ...jobOptions(42), removeOnFail: false });
-  const failure = await until(async () => failures.find(entry => entry.id === jobId(42)), Boolean, 'the final failure');
+  const first = await enqueueIssueDispatch(issueJob(42, { diskPressureDeferrals: 6, diskPressureSince: since }), queue);
+  const id = first.row.dispatch_id;
+  const failure = await until(async () => failures.find(entry => entry.id === id), Boolean, 'the final failure');
   assert.ok(failure);
   assert.equal(typeof failure.finishedOn, 'number', 'no BullMQ retry follows');
   assert.equal(failure.attemptsMade, 1);
   // The final refusal carries its measurement: path, free space, reserve, other claims and this job's size.
   assert.match(failure.message, /^Worktree disk pressure: admission reserve unavailable after waiting 120 minutes \(7 refusals\); data retained \(filesystem \S+: free [\d.]+ \w?i?B < required [\d.]+ \w?i?B = reserve [\d.]+ \w?i?B \+ 0 other claims \+ this job [\d.]+ \w?i?B\)$/);
   assert.ok(failure.message.includes(`(filesystem ${path.join(root, 'worktrees')}:`), 'the measured filesystem path is reported');
-  // Let the failure handling (the report) finish: it removes nothing.
-  await new Promise(resolve => setTimeout(resolve, 500));
-  const kept = await jobState(jobId(42));
-  assert.equal(kept.state, 'failed', 'the refused job is kept as recoverable evidence');
+  const kept = await jobState(id);
+  assert.equal(kept.state, 'failed');
   assert.ok(kept.job?.failedReason.startsWith('Worktree disk pressure:'));
-  assert.equal(failures.filter(entry => entry.id === jobId(42)).length, 1);
+  await until(async () => reports.get(id), Boolean, 'the refusal report');
 
-  // While it is kept, a relabel under the same job ID is deduplicated against it and does not run.
   process.env.WORKTREE_ADMISSION_RESERVE_BYTES = '1';
-  await queue.add('processGitHubIssue', issueJob(42), { ...jobOptions(42), removeOnFail: false });
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal((await jobState(jobId(42))).state, 'failed');
-  assert.deepEqual(processed.filter(id => id === jobId(42)), []);
-
-  // The worker's report read that the job is retained, so the comment warns and gives the guarded command.
-  const report = await until(async () => reports.get(jobId(42)), Boolean, 'the refusal report');
-  assert.equal(report?.retention, 'retained');
-  const refused = { id: jobId(42), timestamp: kept.job!.timestamp, data: issueJob(42) };
-  const body = diskPressureRefusalCommentBody(refused, { inPlan: false, queueName: GITHUB_ISSUE_QUEUE_NAME, retention: 'retained' });
-  assert.match(body, /Relabeling will not retry this issue until the stale job/);
-  const commands = [...body.matchAll(/^redis-cli EVAL "([^"]+)" (.+)$/gm)];
-  assert.equal(commands.length, 1, body);
-  const [, script, args] = commands[0];
-  // Built for another instance under the same ID (a replacement's), the command changes nothing.
-  const otherInstance = clearFailedJobCommand({ ...refused, timestamp: refused.timestamp + 1 }, GITHUB_ISSUE_QUEUE_NAME)!.split('" ')[1];
-  assert.equal(await redis!.call('EVAL', script, ...otherInstance.split(' ')), 0);
-  assert.equal((await jobState(jobId(42))).state, 'failed');
-  // The command from the comment clears this failed job; the next relabel then runs.
-  assert.ok(Number(await redis!.call('EVAL', script, ...args.split(' '))) >= 1, 'the job hash (and its logs, if any) are deleted');
-  assert.equal((await jobState(jobId(42))).state, 'absent');
-  assert.equal(await redis!.zscore(`bull:${GITHUB_ISSUE_QUEUE_NAME}:failed`, jobId(42)), null);
-  await queue.add('processGitHubIssue', issueJob(42), { ...jobOptions(42), removeOnFail: false });
-  await until(async () => processed.filter(id => id === jobId(42)).length, count => count === 1, 'the relabelled job to run');
-});
-
-test('an issue job removed on failure, as the daemon and the plan route add it, is reported as retried by a relabel', async t => {
-  if (!requireRedis(t)) return;
-  const queue = await getIssueQueue();
-  // The producers' own options: removeOnFail: true.
-  await queue.add('processGitHubIssue', issueJob(44, { diskPressureDeferrals: 6, diskPressureSince: Date.now() - 2 * 60 * 60_000 }), jobOptions(44));
-  const failure = await until(async () => failures.find(entry => entry.id === jobId(44)), Boolean, 'the final failure');
-  const report = await until(async () => reports.get(jobId(44)), Boolean, 'the refusal report');
-  assert.equal(report?.retention, 'removed', 'BullMQ deleted the failed job, and the report read that');
-  assert.equal((await jobState(jobId(44))).state, 'absent');
-  const body = diskPressureRefusalCommentBody({ id: jobId(44), data: issueJob(44) }, { inPlan: false, queueName: GITHUB_ISSUE_QUEUE_NAME, retention: 'removed' });
-  assert.match(body, /The refused job was removed from the worker's queue\. To retry once space has been freed on the worker host, remove the `AI` label/);
-  assert.doesNotMatch(body, /will not retry|redis-cli/);
-
-  // A relabel enqueues a replacement under the same ID (refused again here, so it waits as a delayed job).
-  await queue.add('processGitHubIssue', issueJob(44), jobOptions(44));
-  const replacement = await until(() => jobState(jobId(44)), value => value.state === 'delayed', 'the replacement');
-  assert.notEqual(replacement.job?.timestamp, undefined);
-  // Even the guarded command an operator might hold for the removed instance leaves the replacement intact.
-  const removedInstance = clearFailedJobCommand({ id: jobId(44), timestamp: replacement.job!.timestamp - 1, data: {} }, GITHUB_ISSUE_QUEUE_NAME)!;
-  const [, script, args] = /^redis-cli EVAL "([^"]+)" (.+)$/.exec(removedInstance)!;
-  assert.equal(await redis!.call('EVAL', script, ...args.split(' ')), 0);
-  assert.equal((await jobState(jobId(44))).state, 'delayed', 'the replacement keeps its hash and queue membership');
-  assert.ok(await redis!.exists(`bull:${GITHUB_ISSUE_QUEUE_NAME}:${jobId(44)}`));
-  assert.ok(failure);
-  await replacement.job!.remove();
+  const next = await enqueueIssueDispatch(issueJob(42), queue);
+  assert.notEqual(next.row.dispatch_id, id);
+  await until(async () => processed.includes(next.row.dispatch_id), Boolean, 'the new dispatch');
+  assert.equal((await jobState(id)).state, 'failed');
 });
 
 test('an issue job that fails for another reason keeps its own retention', async t => {

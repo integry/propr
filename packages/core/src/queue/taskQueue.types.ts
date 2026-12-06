@@ -80,6 +80,7 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * of one request so a sibling's completion label does not skip the others.
      */
     dispatchId?: string;
+    dispatchGeneration?: number;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
     issuePayload?: Record<string, unknown>;

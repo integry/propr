@@ -80,7 +80,7 @@ test('an issue-only request consumed through a trigger whose label was configure
     assert.equal(later.dispatched.status, 'dispatched');
     assert.equal(later.children.length, 1, 'only the later trigger runs');
     const [{ jobId, data: child }] = later.children as Array<{ jobId: string; data: IssueJobData }>;
-    assert.equal(jobId, 'issue-integry-propr-14-claude-claude-opus-5-5-main', 'an ordinary run of the issue');
+    assert.equal(jobId, `${child.dispatchId}-claude-claude-opus-5-5-main`, 'an ordinary run of the issue');
     assert.deepEqual([child.retryCommentId, child.retryRequesterId], [undefined, undefined], 'no request is adopted');
     assert.notEqual(child.userId, 'user-1');
     assert.doesNotMatch(await promptFor(child), /Old instructions/);

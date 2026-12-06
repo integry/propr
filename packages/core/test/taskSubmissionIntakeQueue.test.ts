@@ -10,6 +10,7 @@
  * fails it instead of silently skipping it. Its queue, owner and job IDs are
  * namespaced by run, and every wait is bounded.
  */
+import { up as issueDispatch } from '../src/db/migrations/20261206020000_issue_dispatch.js';
 import assert from 'node:assert/strict';
 import { after, before, test, type TestContext } from 'node:test';
 import os from 'node:os';
@@ -68,6 +69,8 @@ before(async () => {
   redis = client;
   await up(db);
   await identityMigration(db);
+  await db.schema.createTable('plan_issues', t => t.increments('id'));
+  await issueDispatch(db);
   worker = await createWorker(GITHUB_ISSUE_QUEUE_NAME, async job => { processed.push(String(job.id)); return { status: 'dispatched' }; }, { concurrency: 1 });
   worker.on('failed', job => { if (job) failures.push({ attemptsMade: job.attemptsMade, finishedOn: job.finishedOn }); });
 });
@@ -132,7 +135,7 @@ test('an intake job refused by worktree admission stays queued through its retri
   assert.equal(failures.length, 3);
   assert.equal(typeof failures[2].finishedOn, 'number');
   assert.deepEqual(processed, [], 'admission fails before the processor is entered');
-  assert.match(failed.error!, new RegExp(`^Implementation did not start after 3 attempts: ${ADMISSION}${MEASUREMENT}\\. Once the cause is fixed, Retry agent starts this same issue again without creating another\\.$`));
+  assert.match(failed.error!, new RegExp(`^Implementation intake failed after 3 attempts: ${ADMISSION}${MEASUREMENT}\\. Once the cause is fixed, Retry agent starts this same issue again without creating another\\.$`));
   assert.ok(failed.error!.includes(root), 'the measured filesystem path is reported');
   assert.equal(failed.issue_number, 34);
   assert.equal(failed.task_id, null);
@@ -155,7 +158,7 @@ test('a legacy submission left queued by an exhausted intake is settled from the
   const settled = await reconcileSubmissionIntake(db, await read(id), evidence);
   assert.equal(settled.state, 'failed');
   // The failure log keeps the whole measurement, not a prefix cut inside it.
-  assert.match(settled.error!, new RegExp(`^Implementation did not start after 3 attempts: ${ADMISSION}${MEASUREMENT}\\. Once the cause`));
+  assert.match(settled.error!, new RegExp(`^Implementation intake failed after 3 attempts: ${ADMISSION}${MEASUREMENT}\\. Once the cause`));
   assert.deepEqual(processed, []);
 });
 
@@ -194,7 +197,7 @@ test('an intake that ended for good on its first attempt, its finalizer interrup
   // One recorded failure, marked as the job's last, settles it; three are not required.
   const settled = await reconcileSubmissionIntake(db, await read(id), evidence);
   assert.equal(settled.state, 'failed');
-  assert.match(settled.error!, /^Implementation did not start: Worktree disk pressure: admission reserve unavailable after waiting 120 minutes \(7 refusals\); data retained/);
+  assert.match(settled.error!, /^Implementation intake failed: Worktree disk pressure: admission reserve unavailable after waiting 120 minutes \(7 refusals\); data retained/);
   // A replacement delivery re-added under the job ID is the intake again: a reset submission is not settled from the old failure.
   await db('task_submissions').where({ id }).update({ state: 'queued', error: null });
   await addIntake(id, 'cli', 36, { delay: 60_000 });

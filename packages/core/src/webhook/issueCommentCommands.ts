@@ -1,3 +1,4 @@
+import { enqueueIssueDispatch, publishIssueDispatch, readIssueDispatch, observeIssueDispatch, type DispatchObservation } from '../queue/issueDispatch.js';
 import type { IssueCommentEvent } from '@octokit/webhooks-types';
 import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
@@ -9,7 +10,7 @@ import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type PluginCommandDelivery, type PluginCommandRun } from '../plugins/pluginCommands.js';
 import { enqueueCommentPluginCommand, type PluginCommandContext } from '../plugins/pluginCommandDeliveries.js';
 import {
-  issueCommandIntentKey, issueJobCarriesCommand, pendingIssueCommandIntent, readIssueCommandIntent, recordIssueCommandIntent,
+  issueCommandIntentKey, issueJobCarriesCommand, issueJobCarriesToken, pendingIssueCommandIntent, readIssueCommandIntent, recordIssueCommandIntent,
   reconcileIssueCommand, releaseIssueCommandIntent, retireIssueCommandIntent, withdrawIssueCommandIntent, type StoredIssueCommandIntent,
 } from '../plugins/issueCommandIntent.js';
 
@@ -110,23 +111,35 @@ async function defaultGitHub() {
   const { getAuthenticatedOctokit } = await import('../auth/githubAuth.js');
   return await getAuthenticatedOctokit() as unknown as { request(route: string, parameters: Record<string, unknown>): Promise<unknown> };
 }
-async function defaultEnqueue(data: IssueJobData, jobId: string): Promise<Partial<IssueJobData> | null> {
+async function defaultEnqueue(data: IssueJobData, snapshot?: DispatchObservation): Promise<Partial<IssueJobData> | null> {
   const { getIssueQueue } = await import('../queue/taskQueue.js');
   const queue = await getIssueQueue();
-  await queue.add('processGitHubIssue', data, { jobId, attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: true });
-  // The returned job holds the data passed in even when the ID was taken; the stored job is read back.
-  const job = await queue.getJob(jobId);
+  const { row } = await enqueueIssueDispatch(data, queue, undefined, snapshot);
+  const job = await queue.getJob(row.dispatch_id);
   return (job?.data as Partial<IssueJobData> | undefined) ?? null;
 }
-async function defaultStoredIssueJob(jobId: string): Promise<Partial<IssueJobData> | null> {
+async function defaultStoredIssueJob(repoOwner: string, repoName: string, number: number): Promise<Partial<IssueJobData> | null> {
   const { getIssueQueue } = await import('../queue/taskQueue.js');
-  const job = await (await getIssueQueue()).getJob(jobId);
+  const row = await readIssueDispatch({ repoOwner, repoName, number });
+  const job = await (await getIssueQueue()).getJob(row?.dispatch_id ?? `issue-${repoOwner}-${repoName}-${number}`);
   return (job?.data as Partial<IssueJobData> | undefined) ?? null;
+}
+/** Once a crashed command's claim lease expires, finish its original
+ * publication before assigning a new token to the same comment. */
+async function recoverCommandPublication(issue: Pick<IssueJobData, 'repoOwner' | 'repoName' | 'number'>, token: string) {
+  const row = await readIssueDispatch(issue);
+  if (row?.state !== 'pending' || !row.publication_ready || !issueJobCarriesToken(JSON.parse(row.payload), token)) return false;
+  const { getIssueQueue } = await import('../queue/taskQueue.js');
+  const queue = await getIssueQueue();
+  await publishIssueDispatch(row, queue);
+  return issueJobCarriesToken((await queue.getJob(row.dispatch_id))?.data, token);
 }
 async function defaultHasQueuedIssueJob(repoOwner: string, repoName: string, number: number): Promise<boolean> {
   const { getIssueQueue } = await import('../queue/taskQueue.js');
   const queue = await getIssueQueue();
-  // A parent waiting out a retry backoff still owns the issue's deterministic job ID.
+  const row = await observeIssueDispatch({ repoOwner, repoName, number }, queue);
+  if (row) return row.state !== 'terminal';
+  // Jobs queued before the migration may still be running without a dispatch record.
   const jobs = [...await queue.getActive(), ...await queue.getWaiting(), ...await queue.getDelayed()];
   return jobs.some(job => {
     const data = job.data as Partial<IssueJobData>;
@@ -207,7 +220,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const jobId = `issue-${owner}-${repo}-${issue.number}`;
   // Whether a job carries a record: a record alone is a reservation, left
   // behind when the attempt or claim that wrote it was interrupted.
-  const evidence = { storedJobData: () => (deps.storedIssueJob ?? defaultStoredIssueJob)(jobId) };
+  const evidence = { storedJobData: () => deps.storedIssueJob ? deps.storedIssueJob(jobId) : defaultStoredIssueJob(owner, repo, issue.number) };
   // The classification of pull request comment commands: a GitHub App, one of
   // ProPR's own logins or a `[bot]` login consumes no seat.
   const seatConsumed = commentSeatConsumed(author, comment.user.type ?? null);
@@ -295,6 +308,9 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
         // Nothing this attempt reserved yet needs releasing beyond its comment
         // claim, which the failure path releases.
         if (verdict === 'in_flight') throw claimInFlight();
+        if (!deps.enqueue && !busy && await recoverCommandPublication({ repoOwner: owner, repoName: repo, number: issue.number }, earlier.intent.token)) {
+          return await handled({ status: 'accepted', billing: { seatConsumed } });
+        }
         log.info({ repository, issueNumber: issue.number, commentId: comment.id, state: earlier.intent.state }, 'Plugin command recorded by an interrupted attempt and never queued; starting it afresh');
         if (earlier.intent.state === 'queued') replaced = null;
       }
@@ -323,6 +339,8 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
       if (attempt + 1 >= RECORD_ATTEMPTS) throw new Error(`The plugin command intent ${intentKey} kept changing while the command was recorded`);
       log.info({ repository, issueNumber: issue.number, commentId: comment.id }, 'The issue\'s plugin command record changed while the command was recorded; reconciling it again');
     }
+    const snapshot = deps.enqueue ? undefined : { row: await observeIssueDispatch(
+      { repoOwner: owner, repoName: repo, number: issue.number }, await (await import('../queue/taskQueue.js')).getIssueQueue()) };
     if (!labels.includes(triggeringLabel)) {
       labelMayBePublished = true;
       await github.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: issue.number, labels: [triggeringLabel] })
@@ -335,7 +353,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
       repoOwner: owner, repoName: repo, number: issue.number, userId, triggeringLabel,
       correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
     };
-    const stored = await (deps.enqueue ?? defaultEnqueue)(data, jobId);
+    const stored = deps.enqueue ? await deps.enqueue(data, jobId) : await defaultEnqueue(data, snapshot);
     if (!stored) throw new Error(`The issue job ${jobId} was not found after queueing it`);
     if (!issueJobCarriesCommand(stored, data)) {
       // The ID belongs to work queued since the busy check, which runs without
