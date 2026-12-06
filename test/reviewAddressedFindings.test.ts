@@ -61,13 +61,14 @@ type Decline = { findingId: string; commentId: number; reason: 'not_reproduced' 
 
 /** A fix summary exactly as `buildCompletionComment` writes it. */
 async function fixSummary(id: number, findingIds: string[], createdAt: string, options: {
-    commit?: string | null; declined?: Decline[]; result?: ClaudeCodeResponse; login?: string;
+    commit?: string | null; declined?: Decline[]; result?: ClaudeCodeResponse; login?: string; consumedReviewCommentIds?: number[];
 } = {}): Promise<Comment> {
     const commit = options.commit === null ? null : { commitHash: options.commit ?? 'abc1234def' };
     const body = await buildCompletionComment(commit, [{ id: id - 1, body: `/fix ${findingIds.join(' ')}`, author: 'integry', type: 'issue' }], {
         changesSummary: 'Scoped the cache key.', commitMessage: 'Scope the cache key', llm: 'claude-opus-5-5', authorsText: '@integry',
         addressedFeedback: { findingIds, suggestionIds: ['S1'] },
         ...(options.declined && { declinedFindings: options.declined }),
+        ...(options.consumedReviewCommentIds && { consumedReviewCommentIds: options.consumedReviewCommentIds }),
     }, options.result ?? RESULT);
     return { id, user: { login: options.login ?? BOT }, body, created_at: createdAt };
 }
@@ -97,6 +98,50 @@ describe('collecting addressed findings', () => {
         assert.ok(comments[1].body.includes('> Addressed finding F3 · declined F4'));
         assert.deepEqual(collectReviewAddressedFindings(comments, BOT).map(finding => finding.findingId), ['F3']);
         assert.deepEqual(collectReviewDeclinedFindings(comments, BOT).map(finding => finding.findingId), ['F4']);
+    });
+
+    test('a run that also consumed review comments lists its addressed findings, not the review-count line', async () => {
+        const summary = await fixSummary(700, ['F3', 'F5'], '2026-12-02T00:00:00Z', { consumedReviewCommentIds: [500] });
+        const lines = summary.body.split('\n');
+        const countLine = lines.findIndex(line => line.startsWith('> Addressed 1 AI review comment (IDs: 500)'));
+        assert.ok(countLine >= 0 && countLine < lines.findIndex(line => line.startsWith('> Addressed findings F3, F5')),
+            'the review-count line comes first');
+        const addressed = collectReviewAddressedFindings([REVIEW, summary], BOT);
+        assert.deepEqual(addressed.map(finding => [finding.findingId, finding.commit]), [['F3', 'abc1234'], ['F5', 'abc1234']]);
+    });
+
+    test('a run that consumed review comments and declined its only finding still records the decline', async () => {
+        const decline: Decline = { findingId: 'F3', commentId: 500, reason: 'immaterial', explanation: 'Never reached.' };
+        const comments = [
+            REVIEW,
+            await fixSummary(700, ['F3'], '2026-12-02T00:00:00Z', { consumedReviewCommentIds: [500, 501] }),
+            await fixSummary(710, ['F3'], '2026-12-02T01:00:00Z', { declined: [decline], consumedReviewCommentIds: [500, 501] }),
+        ];
+        assert.ok(comments[2].body.includes('> Addressed 2 AI review comments (IDs: 500, 501)'));
+        assert.ok(comments[2].body.includes('> Addressed declined F3 · suggestion S1'));
+        assert.deepEqual(collectReviewAddressedFindings(comments, BOT), []);
+    });
+
+    test('a finding declined earlier and addressed by a later run stays only in the declined section', async () => {
+        const decline: Decline = { findingId: 'F3', commentId: 500, reason: 'not_reproduced', explanation: 'The keys already differ.' };
+        const comments = [
+            REVIEW,
+            await fixSummary(700, ['F3'], '2026-12-02T00:00:00Z', { declined: [decline] }),
+            await fixSummary(710, ['F3', 'F5'], '2026-12-02T01:00:00Z'),
+        ];
+        assert.deepEqual(collectReviewDeclinedFindings(comments, BOT).map(finding => finding.findingId), ['F3'], 'the decline is still listed');
+        assert.deepEqual(collectReviewAddressedFindings(comments, BOT).map(finding => finding.findingId), ['F5']);
+    });
+
+    test('a finding a later partial run declined stays only in the declined section', async () => {
+        const decline: Decline = { findingId: 'F3', commentId: 500, reason: 'already_fixed', explanation: 'Fixed in abc1234.' };
+        const partial = await fixSummary(710, ['F3'], '2026-12-02T01:00:00Z', {
+            declined: [decline], result: { ...RESULT, success: false, terminationReason: 'timeout' } as ClaudeCodeResponse,
+        });
+        assert.ok(partial.body.startsWith('⚠️'), 'not a completed run');
+        const comments = [REVIEW, await fixSummary(700, ['F3', 'F5'], '2026-12-02T00:00:00Z'), partial];
+        assert.deepEqual(collectReviewDeclinedFindings(comments, BOT).map(finding => finding.findingId), ['F3']);
+        assert.deepEqual(collectReviewAddressedFindings(comments, BOT).map(finding => finding.findingId), ['F5']);
     });
 
     test('a finding a later run declined is left out', async () => {

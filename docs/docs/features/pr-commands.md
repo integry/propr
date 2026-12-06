@@ -353,7 +353,8 @@ A pull request without declines gets exactly the prompt it got before.
 The next review also checks the findings a fix claimed to address. From ProPR's
 own fix summary comments posted after the previous review, it collects the
 finding ids each completed run lists on its `> Addressed findings …` line,
-leaving out the ones the same run (or a later one) declined, and adds a
+leaving out any finding the declined findings section lists (whichever run
+declined it, before or after), and adds a
 **Findings addressed since the previous review** section to the prompt of every
 review, `/ultrafix` review cycles included. Each finding is listed with its
 title and required behavior from the review that raised it and the commit of
@@ -365,7 +366,10 @@ replace, ask the reviewer to give one line per listed finding in the Overall
 Evaluation: `fixed`, `not fixed`, or `could not check` with the reason, the
 last only when the relevant code is not in the review's material. A finding
 judged `not fixed` is raised again as a new `F#` blocker with
-`reraises: <addressed id>`. The verdict lines are requested, not enforced: a
+`reraises: <addressed id>`. In `/ultrafix` such a chain of unsuccessful fixes
+is followed like a declined finding's chain, but it never counts toward the
+must-implement or `findings_disputed` rules, which need a decline: the loop
+keeps cycling within its cycle limit. The verdict lines are requested, not enforced: a
 review that leaves some out is still posted and scored. Without a completed
 fix run since the previous review, the prompt is unchanged.
 

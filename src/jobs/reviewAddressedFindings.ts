@@ -15,13 +15,14 @@
  * count: a committed run with a clean headline, or a run that found nothing to
  * change; partial, unfinished and blocked runs are left out. A finding the same
  * run declined (in its outcome line or its footer markers) is left out, and so
- * is one a later run declined: the declined findings section covers it.
+ * is any finding the declined findings section lists (`collectReviewDeclinedFindings`),
+ * whichever comment declined it and whenever: that section covers it.
  */
 
 import type { Logger } from 'pino';
 import { footerMarkerLines } from './reviewFollowupRequests.js';
 import { parseStructuredReview } from './reviewOutputParser.js';
-import type { DeclineSourceComment } from './reviewDeclinedFindings.js';
+import { collectReviewDeclinedFindings, type DeclineSourceComment } from './reviewDeclinedFindings.js';
 
 export interface ReviewAddressedFinding {
     findingId: string;
@@ -43,7 +44,10 @@ const MAX_REQUIRED_BEHAVIOR_CHARS = 600;
 
 const COMMITTED_HEADLINE = /^✅ \*\*Applied the requested follow-up changes\*\* in commit ([0-9a-f]{7,40})\b/;
 const NO_CHANGE_HEADLINE = /^ℹ️ \*\*Analyzed the follow-up request\*\*/;
-const OUTCOME_LINE = /^> (?:Addressed|Declined) (.+)$/;
+// The outcome line of `describeReviewFeedbackOutcome`: `Addressed findings F1, F2 · declined F3 · suggestions S4`, or
+// `Declined F3`. The review-count line above it (`> Addressed 2 AI review comments (IDs: …)`) is not an outcome line.
+const ADDRESSED_OUTCOME_LINE = /^> Addressed ((?:findings?|declined|suggestions?) .+)$/;
+const DECLINED_OUTCOME_LINE = /^> Declined (F[1-9]\d*(?:, F[1-9]\d*)*)$/;
 const FINDING_ID = /\bF[1-9]\d*\b/g;
 const DECLINE_MARKER = /^<!-- propr:declined-finding finding-id=(F[1-9]\d*) /;
 
@@ -65,11 +69,13 @@ function parseFixRun(body: string): FixRunOutcome | undefined {
     if (!committed && !NO_CHANGE_HEADLINE.test(headline)) return undefined;
     // An unfinished run says so in a warning above its outcome line.
     if (lines.some(line => line.startsWith('> [!WARNING]'))) return undefined;
-    const outcome = lines.map(line => OUTCOME_LINE.exec(line.trim())).find(Boolean);
+    const outcome = lines
+        .map(line => line.trim())
+        .map(line => ADDRESSED_OUTCOME_LINE.exec(line) ?? DECLINED_OUTCOME_LINE.exec(line))
+        .find(Boolean);
     if (!outcome) return undefined;
     const addressed: string[] = [];
     const declined = new Set<string>();
-    // `Addressed findings F1, F2 · declined F3 · suggestions S4`, or `Declined F3`.
     const declinedOnly = outcome[0].startsWith('> Declined');
     for (const part of outcome[1].split(' · ')) {
         const ids = part.match(FINDING_ID) ?? [];
@@ -103,7 +109,8 @@ function raisingReview(reviews: ReadonlyArray<{ index: number; id: number; findi
  * The findings completed fix runs addressed since the previous review, newest
  * first. `botLogin` must be the authenticated ProPR identity; any other
  * author's comment is ignored. A finding addressed more than once keeps its
- * latest run; one declined by a later run is left out.
+ * latest run; one declined by a later run, or listed in the declined findings
+ * section, is left out.
  */
 export function collectReviewAddressedFindings(
     comments: readonly DeclineSourceComment[],
@@ -141,8 +148,11 @@ export function collectReviewAddressedFindings(
             });
         }
     }
+    // A finding the declined findings section lists is left out here, whichever comment declined it, so the
+    // review is never told to treat one finding both as declined and as addressed.
+    const inDeclinedSection = new Set(collectReviewDeclinedFindings(comments, botLogin).map(decline => decline.findingId));
     // Newest run first; one run's findings in finding order.
-    return [...addressed.values()].sort((a, b) => b.summaryCommentId - a.summaryCommentId || Number(a.findingId.slice(1)) - Number(b.findingId.slice(1)));
+    return [...addressed.values()].filter(finding => !inDeclinedSection.has(finding.findingId)).sort((a, b) => b.summaryCommentId - a.summaryCommentId || Number(a.findingId.slice(1)) - Number(b.findingId.slice(1)));
 }
 
 function bound(text: string, max: number): string {
