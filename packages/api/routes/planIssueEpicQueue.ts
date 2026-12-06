@@ -39,7 +39,8 @@ export function parseEpicScheduling(body: { epicExecution?: unknown; maxParallel
  * A graph epic starts with the first pending issue whose prerequisites are merged; the others
  * keep publication order and start as their prerequisites merge, within the limit.
  */
-function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[], issueNumber: number) {
+function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[], issueNumber: number,
+  externalBlockers?: ReadonlyMap<number, readonly core.EpicExternalBlocker[]>) {
   // A prerequisite whose publication failed can never merge, so its dependant is not independent.
   const unpublished = pending.flatMap(issue => {
     const ids = parseUnresolvedDependsOn((issue as core.PlanIssue & { depends_on_issues?: unknown }).depends_on_issues);
@@ -51,17 +52,17 @@ function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[]
   const dependsOn = new Map(issues.map(issue => [issue.issue_number,
     parseDependsOnIssues((issue as core.PlanIssue & { depends_on_issues?: unknown }).depends_on_issues)]));
   const merged = new Set(issues.filter(issue => issue.status === core.PlanIssueStatus.MERGED).map(issue => issue.issue_number));
-  const graph = core.orderGraphExecution({ issues: pending.map(issue => issue.issue_number), dependsOn, mergedOutside: merged });
-  if (graph.order === null) throw new EpicQueueRequestError('No pending issue is ready: every one waits for a prerequisite that is not merged.');
+  const graph = core.orderGraphExecution({ issues: pending.map(issue => issue.issue_number), dependsOn, mergedOutside: merged, externalBlockers });
+  if (graph.order === null) throw new EpicQueueRequestError('No pending issue is ready: every one waits for a prerequisite that is not merged or an open issue outside the plan.');
   if (graph.head !== issueNumber) throw new EpicQueueRequestError(`Implement issue #${graph.head}, the first pending issue whose prerequisites are merged, to start the epic.`);
-  return { order: graph.order, dependsOn };
+  return { order: graph.order, dependsOn, externalBlockers: externalBlockers ? new Map(externalBlockers) : undefined };
 }
 
 /**
  * The preflight of an unattended start, given the issues the start would run. It throws to
  * refuse the start; it is called before any queue row is created or anything is dispatched.
  */
-export type StartPreflight = (selected: number[]) => Promise<void>;
+export type StartPreflight = (selected: number[], options?: { dependencyCycle?: readonly number[] | null }) => Promise<void>;
 
 /**
  * A plan whose epic execution is running keeps running as that epic: an individual-task request
@@ -73,6 +74,18 @@ export async function assertConsistentWithRunningEpic(draftId: string, useEpic: 
   if (running?.status === 'active' && running.useEpic) {
     throw new EpicQueueRequestError('This plan is running as an epic. Add the remaining issues to the epic with Queue remaining, or wait for the epic to finish before starting individual tasks.');
   }
+}
+
+/**
+ * A graph epic reads the GitHub "blocked by" links of its pending issues first; they may rewire the stored
+ * prerequisites (the issues are read again then). Other starts read nothing.
+ */
+async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], scheduling: EpicScheduling | undefined):
+  Promise<{ issues: core.PlanIssue[]; readback: Partial<core.PlanDependencyReadbackResult> }> {
+  if (scheduling?.mode !== 'graph') return { issues, readback: {} };
+  const readback = await core.readBackPlanDependencyLinks(draftId,
+    { issues: issues.filter(issue => issue.status === core.PlanIssueStatus.PENDING).map(issue => issue.issue_number) });
+  return { issues: readback.changed?.length ? await core.getPlanIssuesByDraft(draftId) : issues, readback };
 }
 
 /** UI/API epic requests claim the remaining published issues before dispatching the head. */
@@ -99,24 +112,26 @@ export async function enqueueEpicImplementation(params: {
   const { draftId, issueNumber, repository, autoMerge } = params;
   const existing = await getEpicExecutionQueue(draftId);
   if (existing?.status === 'active') throw new EpicQueueRequestError('An active epic execution queue already exists for this plan.');
-  const issues = await getPlanIssuesByDraft(draftId);
-  if (issues.some(issue => isInProgressStatus(issue.status))) {
+  const loaded = await getPlanIssuesByDraft(draftId);
+  if (loaded.some(issue => isInProgressStatus(issue.status))) {
     throw new EpicQueueRequestError('Wait for the running plan issues to finish before implementing the remaining epic.');
   }
+  const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling);
   const published = issues.filter(issue => issue.status === PlanIssueStatus.PENDING).sort((left, right) => left.id - right.id);
-  const graph = params.scheduling?.mode === 'graph' ? graphExecutionOrder(issues, published, issueNumber) : null;
+  const graph = params.scheduling?.mode === 'graph' ? graphExecutionOrder(issues, published, issueNumber, readback.externalBlockers) : null;
   const pending = graph ? graph.order.map(number => published.find(issue => issue.issue_number === number)!) : published;
   if (pending[0]?.issue_number !== issueNumber) {
     throw new EpicQueueRequestError('Implement the first pending issue to start the epic.');
   }
-  await params.preflight?.(pending.map(issue => issue.issue_number));
+  await params.preflight?.(pending.map(issue => issue.issue_number), { dependencyCycle: readback.cycle });
   let queue: core.EpicExecutionQueue;
   try {
     // Like the retired UI chain, a closed or failed issue does not hold the remaining sequential epic.
     // A graph waits for merged prerequisites, so it advances on merge only.
     queue = await createEpicExecutionQueue({ draftId, repository, issues: pending.map(issue => issue.issue_number),
       advanceOn: graph ? 'merged' : 'terminal', autoMerge, headSelection: params.headSelection, ready: false, headStartedAt: Date.now(),
-      ...(graph ? { mode: 'graph' as const, maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: graph.dependsOn } : {}) });
+      ...(graph ? { mode: 'graph' as const, maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: graph.dependsOn,
+        externalBlockers: graph.externalBlockers } : {}) });
   } catch (error) {
     if ((error as Error).message.includes('active epic execution queue')) throw new EpicQueueRequestError((error as Error).message);
     throw error;

@@ -1270,7 +1270,7 @@ export interface PlanPauseState {
 
 /** One finding of the plan start preflight. */
 export interface PlanPreflightFinding {
-  code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
+  code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "DEPENDENCY_CYCLE" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
   /** Errors refuse an unattended start unless acknowledged; warnings never do. */
   level: "error" | "warning";
   /** The selected issue the finding is about; null for plan-wide findings. */

@@ -70,6 +70,23 @@ When the plan is finalized, each created issue records the issues it depends on,
 
 By default an epic still runs in task order. Start it in graph mode (MCP `implement_plan` or the REST implement route with `epicExecution: "graph"`, optionally with `maxParallel`) to schedule it by these dependencies instead: an issue starts once every prerequisite it records is merged into the epic branch, at most `maxParallel` issues run at once, and ready issues start in publication order. A prerequisite outside the execution counts only once it is merged. Because each issue branches from the epic branch, it already contains its prerequisites' merged work; no stacked pull requests are created. An issue whose prerequisite is blocked or closed without merge waits on it while the other branches keep running.
 
+### Dependencies Edited On GitHub
+
+A graph epic follows the **blocked by** links as they are on GitHub, not only as the plan recorded them. With the instance setting `plan_dependency_links_readback` on (the default; **Settings → Workflow & PR rules → Processing → Read dependency links back from GitHub**), ProPR reads the links of the epic's issues that have not started yet at two moments: when the plan starts, and when the plan is resumed or an issue is retried. Issues that already started keep their dependencies.
+
+- **A link to another issue of the plan** replaces that issue's stored prerequisites. Add a link and the issue waits for the new prerequisite to merge; remove one and it no longer waits for it. The plan's issues (`depends_on_issues`) and the running execution are updated together.
+- **A link to an issue outside the plan** (another repository, or an issue that is not part of the plan) is an external blocker. The issue does not start while that issue is open. The recovery sweep rechecks the external blockers of issues that are otherwise ready (one lookup per blocking issue per pass) and starts the issue once all of them are closed. A link to an issue that is already closed does not block.
+
+An issue held by an external blocker shows it as its blocked reason (`waitingOnExternal` with the blocking issues, and a `blockedReason` naming them) in MCP `get_plan`, the REST execution queue and issue list, and in the Planner issue list.
+
+Safeguards:
+
+- Only a plan whose links were all created at publish is read back. If any link failed then (recorded in the plan's `dependencyLinks`), or the plan records dependencies but no link sync, the stored dependencies stay authoritative; `get_plan` reports this in `dependencyLinksReadback` (`authoritative: "database"` with the reason).
+- Links that form a cycle change nothing, and the start's preflight reports a `DEPENDENCY_CYCLE` error naming the issues in the cycle.
+- If the links of any issue cannot be read (the API is unavailable, including on a free account with a private repository, or a rate limit), nothing changes for the whole plan in that pass, a warning is logged, and the plan runs on its stored dependencies.
+
+Sequential and parallel epics and starts without an epic read no links. Turn the setting off to schedule graph epics only by the dependencies the plan recorded.
+
 ## Review Before Running
 
 Plans stay in draft until you finalize them. Before running anything, you can:
@@ -130,6 +147,7 @@ Starting a plan as an epic or with auto-merge runs it without someone watching e
 | More issues selected than the instance setting `plan_unattended_max_issues` (default 25; 0 disables this check only) | `ISSUE_COUNT_EXCEEDED` | error |
 | A selected issue's plan item has no acceptance criteria section the review can parse (an `Acceptance criteria` heading followed by a list) | `MISSING_ACCEPTANCE_CRITERIA` | error |
 | A selected issue depends on an issue that is neither selected nor merged (or that was never published) | `UNMET_DEPENDENCY` | error |
+| Graph mode: the GitHub "blocked by" links read back at the start form a cycle (see [Dependencies Edited On GitHub](#dependencies-edited-on-github)) | `DEPENDENCY_CYCLE` | error |
 | A selected issue's body is under 200 characters | `SHORT_ISSUE_BODY` | warning |
 | Graph mode with more than 3 issues and no dependencies at all | `GRAPH_WITHOUT_DEPENDENCIES` | warning |
 | No spend ceiling is set on the plan and no instance default applies | `NO_SPEND_CEILING` | warning |

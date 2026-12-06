@@ -132,9 +132,16 @@ let dispatchFailureNumber: number | undefined;
 let prepareFailureNumber: number | undefined;
 /** Scopes the calling principal lacks. */
 const deniedScopes = new Set<string>();
+/** GitHub "blocked by" links by dependant issue, as the read-back sees them; null: the dependencies API is unavailable. */
+let blockedByLinks: Map<number, Array<{ id: number; number: number; repository: string; state?: string }>> | null = new Map();
 const principal = { user: { id: 'user' }, grant: { id: 'grant' }, github: {
   request: async (route: string, input: Record<string, unknown>) => {
     githubCalls.push(route);
+    if (route.endsWith('/dependencies/blocked_by')) {
+      if (!blockedByLinks) throw Object.assign(new Error('Not Found'), { status: 404 });
+      return { data: (blockedByLinks.get(Number(input.issue_number)) ?? []).map(blocker => ({ id: blocker.id, number: blocker.number,
+        repository_url: `https://api.github.com/repos/${blocker.repository}`, state: blocker.state ?? 'open' })) };
+    }
     if (route.startsWith('DELETE')) issueLabels.set(Number(input.issue_number), (issueLabels.get(Number(input.issue_number)) ?? []).filter(label => label !== input.name));
     return { data: {} };
   },
@@ -196,6 +203,7 @@ beforeEach(async () => {
   dispatchFailure = false; configFailure = false; dispatchFailureNumber = undefined; prepareFailureNumber = undefined;
   readyMutations.length = 0;
   deniedScopes.clear();
+  blockedByLinks = new Map();
   epicPR = null; epicLookups = 0; epicLabelFailure = false; queuedLabelFailure = false; afterEpicLookup = undefined;
 });
 
@@ -1189,6 +1197,82 @@ async function recordGraph() {
   await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).update({ depends_on_issues: JSON.stringify([40]) });
 }
 const startedByQueue = () => labelCalls.filter(call => call.labels.includes('AI')).map(call => call.number);
+
+/** The plan's links were all written at publish, so a graph start reads them back. */
+async function recordLinkSync() {
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ epicLabel: 'base-epic',
+    dependencyLinks: { syncedAt: 'then', links: [{ issue: 30, blockedBy: 10, status: 'created' }, { issue: 20, blockedBy: 40, status: 'created' }] } }) });
+}
+const inPlanLink = (number: number) => ({ id: 5000 + number, number, repository });
+const storedPrerequisites = async (issue: number) =>
+  JSON.parse((await database('plan_issues').where({ draft_id: planId, issue_number: issue }).first()).depends_on_issues ?? '[]');
+
+test('graph MCP start reads the GitHub links back: an added link delays the dependant, a removed one releases it', async () => {
+  epicPR = { number: 999, labels: [] };
+  await recordGraph();
+  await recordLinkSync();
+  // On GitHub: #30 no longer waits for #10; #40 now waits for #30; #20 still waits for #40.
+  blockedByLinks = new Map([[40, [inPlanLink(30)]], [20, [inPlanLink(40)]]]);
+  const result = await run({ issues: [10, 20, 30, 40], epicExecution: 'graph', maxParallel: 3 });
+  const data = result.data as Record<string, unknown>;
+  assert.deepEqual([data.started, data.queued], [[10, 30], [20, 40]]);
+  assert.deepEqual([await storedPrerequisites(30), await storedPrerequisites(40)], [[], [30]]);
+  const queue = await core.getEpicExecutionQueue(planId);
+  assert.deepEqual(queue!.items.map(item => [item.issueNumber, item.dependsOn]), [[10, []], [20, [40]], [30, []], [40, [30]]]);
+  await completePlanIssue(30);
+  assert.deepEqual(startedByQueue(), [30, 40]);
+});
+
+test('graph MCP start holds an issue blocked by an open issue outside the plan, and get_plan explains it', async () => {
+  await recordLinkSync();
+  blockedByLinks = new Map([[20, [{ id: 777, number: 7, repository: 'acme/infra' }]], [30, [inPlanLink(10)]], [40, [inPlanLink(30)]]]);
+  await run({ issues: [10, 20, 30, 40], epicExecution: 'graph' });
+  assert.deepEqual(startedByQueue(), []);
+  const plan = (await getPlan.run({ principal, args: { repository, planId } } as never)).data as {
+    epicQueue: ReturnType<typeof core.summarizeEpicQueue>; dependencyLinksReadback: Record<string, unknown> };
+  const twenty = plan.epicQueue!.issueStates.find(state => state.issue === 20)!;
+  assert.equal(twenty.schedule, 'waiting');
+  assert.deepEqual(twenty.waitingOnExternal, [{ repository: 'acme/infra', number: 7 }]);
+  assert.match(twenty.blockedReason!, /acme\/infra#7 outside this plan/);
+  assert.deepEqual(plan.dependencyLinksReadback, { enabled: true, authoritative: 'github', reason: null });
+});
+
+test('graph MCP start refuses links that form a cycle with a preflight error naming it, and keeps the stored dependencies', async () => {
+  await recordGraph();
+  await recordLinkSync();
+  blockedByLinks = new Map([[20, [inPlanLink(30)]], [30, [inPlanLink(20)]]]);
+  await assert.rejects(run({ issues: [10, 20, 30, 40], epicExecution: 'graph' }), error => {
+    const cycle = preflightRefusal(error).errors.find(entry => entry.code === 'DEPENDENCY_CYCLE');
+    assert.ok(cycle);
+    assert.match(cycle.message, /#20 -> #30 -> #20/);
+    return true;
+  });
+  assert.deepEqual([await storedPrerequisites(20), await storedPrerequisites(30)], [[40], [10]]);
+  assert.deepEqual(dispatches, []);
+});
+
+test('graph MCP start runs on the stored dependencies when the links cannot be read or were not all written', async () => {
+  await recordGraph();
+  await recordLinkSync();
+  blockedByLinks = null;
+  const result = await run({ issues: [10, 20, 30, 40], epicExecution: 'graph' });
+  assert.deepEqual((result.data as Record<string, unknown>).started, [10, 40]);
+  assert.deepEqual([await storedPrerequisites(20), await storedPrerequisites(30)], [[40], [10]]);
+  // A plan whose link sync failed at publish: get_plan says the stored copy is authoritative.
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ epicLabel: 'base-epic',
+    dependencyLinks: { syncedAt: 'then', links: [{ issue: 30, blockedBy: 10, status: 'failed', error: '403' }] } }) });
+  const plan = (await getPlan.run({ principal, args: { repository, planId } } as never)).data as { dependencyLinksReadback: Record<string, unknown> };
+  assert.equal(plan.dependencyLinksReadback.authoritative, 'database');
+});
+
+test('sequential and parallel epic starts and starts without an epic read no links', async () => {
+  await recordLinkSync();
+  blockedByLinks = new Map([[30, [inPlanLink(40)]]]);
+  await run();
+  await run({ issues: [20], useEpic: false, idempotencyKey: 'epic-request-2' });
+  assert.equal(githubCalls.some(route => route.endsWith('/dependencies/blocked_by')), false);
+  assert.deepEqual(await storedPrerequisites(30), []);
+});
 
 test('pure policy validates graph combinations and heads a graph with its first ready issue', () => {
   const input = { issues: [40, 10, 30], planOrder: [10, 20, 30, 40], useEpic: true, modelCount: 1, epicExecution: 'graph' as const };

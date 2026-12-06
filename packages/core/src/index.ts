@@ -48,6 +48,7 @@ export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AG
 
 export * from './config/configManager.js';
 export * from './config/configManagerReviewStatus.js';
+export * from './config/configManagerPlanDependencyLinks.js';
 export { enableConfigReadCache, invalidateConfigReadCache } from './config/configStore.js';
 // Note: loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel
 // are re-exported via configManager.ts (which re-exports from configManagerUltrafix.ts).
@@ -764,6 +765,7 @@ export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
 export * from './services/taskPlanning/planPreflight.js';
 export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planDependencyReadback.js';
 export * from './services/taskPlanning/planSpendCeiling.js';
 export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';

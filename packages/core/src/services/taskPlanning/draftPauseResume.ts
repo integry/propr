@@ -1,5 +1,8 @@
 async function resumeEpicQueue(draftId: string): Promise<void> {
   try {
+    // A graph epic reads the GitHub "blocked by" links of its unstarted issues first (never throws).
+    const { refreshGraphDependencyLinks } = await import('./planDependencyReadback.js');
+    await refreshGraphDependencyLinks(draftId);
     const { startEpicQueueHead } = await import('./epicExecutionQueue.js');
     await startEpicQueueHead(draftId);
   } catch (error) {
