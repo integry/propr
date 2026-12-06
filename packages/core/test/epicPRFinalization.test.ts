@@ -33,6 +33,8 @@ const { epicFinalizationResult, epicPlanOnComplete, recordEpicPRFinalization, ep
 const { resolveEpicPullRequestPlan } = await import('../src/services/epicReviewContext.js');
 const { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey } = await import('../src/services/taskPlanning/epicMergeHandoff.js');
 const { NotificationService } = await import('../src/services/notificationService.js');
+const { recordEpicPRFinalizationWithRecovery, sweepEpicFinalizationRetries, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS } =
+  await import('../src/services/taskPlanning/epicFinalizationRetry.js');
 
 await database.migrate.latest({ directory: fileURLToPath(new URL('../src/db/migrations/', import.meta.url)) });
 after(async () => database.destroy());
@@ -161,14 +163,41 @@ test('a repository that opted out of notifications still gets the event; every o
   }
 });
 
-/** An in-memory stand-in for the pending store; `eval` runs its delete-if-unchanged script. */
-function fakeRedis() {
+/**
+ * An in-memory stand-in for the pending store and the retry obligations; `eval` runs the
+ * delete-if-unchanged script of the pending store and the compare scripts of the obligations.
+ */
+function fakeRedis({ hashFails = false }: { hashFails?: boolean } = {}) {
   const values = new Map<string, string>();
+  const hashes = new Map<string, Map<string, string>>();
+  const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   return {
     values,
+    hashes,
+    obligations: () => [...hash(EPIC_FINALIZATION_RETRY_KEY).values()].map(value => JSON.parse(value)),
     get: async (key: string) => values.get(key) ?? null,
     set: async (key: string, value: string) => { values.set(key, value); return 'OK'; },
-    eval: async (_script: string, _keys: number, key: string, expected: string) => {
+    hget: async (key: string, field: string) => hash(key).get(field) ?? null,
+    hset: async (key: string, field: string, value: string) => {
+      if (hashFails) throw new Error('redis unavailable');
+      hash(key).set(field, value);
+      return 1;
+    },
+    hgetall: async (key: string) => Object.fromEntries(hash(key)),
+    eval: async (script: string, _keys: number, key: string, ...args: string[]) => {
+      if (script === EPIC_FINALIZATION_RETRY_SCRIPTS.compareAndDeleteField) {
+        const [field, expected] = args;
+        if (hash(key).get(field) !== expected) return 0;
+        hash(key).delete(field);
+        return 1;
+      }
+      if (script === EPIC_FINALIZATION_RETRY_SCRIPTS.compareAndSetField) {
+        const [field, expected, next] = args;
+        if (hash(key).get(field) !== expected) return 0;
+        hash(key).set(field, next);
+        return 1;
+      }
+      const [expected] = args;
       if (values.get(key) !== expected) return 0;
       values.delete(key);
       return 1;
@@ -183,7 +212,7 @@ test('a merge handed to auto-merge records merged only once GitHub reports the m
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 5 }, { redis });
   assert.deepEqual(await finalizedEvents(), [], 'nothing is recorded while the merge is pending');
 
-  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), { result: 'merged', recorded: true });
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), { result: 'merged', recorded: true, retryScheduled: false });
   const [event] = await finalizedEvents();
   assert.deepEqual(JSON.parse(event.payload), { prNumber: 900, result: 'merged', outcome: 'goal_reached', score: 9 });
   assert.deepEqual(await inbox(), []);
@@ -198,7 +227,7 @@ test('a pending handoff closed without merging, or refused, records needs attent
   const target = { repository: 'acme/repo', prNumber: 900 };
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 6 }, { redis });
   assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
-    { redis, database }), { result: 'needs_attention', recorded: true });
+    { redis, database }), { result: 'needs_attention', recorded: true, retryScheduled: false });
   const [event] = await finalizedEvents();
   assert.equal(JSON.parse(event.payload).result, 'needs_attention');
   const [card] = await inbox();
@@ -233,7 +262,7 @@ test('the recorder reports a journal failure the journal returns instead of thro
     { journal: 'skipped', notification: 'skipped', complete: true }, 'intentionally skipped writes settle');
 });
 
-test('a pending handoff whose journal event could not be stored is kept and settled by the redelivery', async () => {
+test('a settlement whose journal event could not be stored is recorded by the retry sweep, not by a redelivery', async () => {
   await seedPlan('merge');
   const redis = fakeRedis();
   const target = { repository: 'acme/repo', prNumber: 900 };
@@ -242,37 +271,125 @@ test('a pending handoff whose journal event could not be stored is kept and sett
   const restore = await failInserts('repository_events');
   try {
     assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
-      { redis, database }), { result: 'needs_attention', recorded: false });
-  } finally { await restore(); }
-  assert.equal(redis.values.has(key), true, 'the handoff is kept');
-  assert.deepEqual(await finalizedEvents(), []);
+      { redis, database }), { result: 'needs_attention', recorded: false, retryScheduled: true });
+    assert.equal(redis.values.has(key), false, 'the handoff is released once its obligation is stored');
+    const [obligation] = redis.obligations();
+    assert.equal(obligation.input.result, 'needs_attention', 'the resolved settlement is persisted');
+    assert.equal(obligation.input.detail, 'The epic pull request was closed without merging.');
+    assert.deepEqual(await finalizedEvents(), []);
 
-  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
-    { redis, database }), { result: 'needs_attention', recorded: true });
-  assert.equal(redis.values.has(key), false, 'released once recorded');
-  assert.equal((await finalizedEvents()).length, 1);
-  assert.equal((await inbox()).length, 1, 'the notification is not duplicated by the retry');
+    // A sweep while storage is still failing keeps the obligation and backs off.
+    assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER / 2 }), 0);
+    assert.equal(redis.obligations().length, 1);
+    assert.equal(redis.obligations()[0].attempts, 2);
+  } finally { await restore(); }
+
+  // No webhook is redelivered: the sweep alone completes the finalization once storage recovers.
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER / 2 }), 0, 'not due yet');
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER }), 1);
+  assert.deepEqual(redis.obligations(), [], 'released once every write is recorded');
+  const events = await finalizedEvents();
+  assert.equal(events.length, 1);
+  assert.equal(JSON.parse(events[0].payload).result, 'needs_attention');
+  assert.equal((await inbox()).length, 1, 'the notification recorded on the first attempt is not duplicated');
+  assert.equal(await settleEpicMergeHandoff(target, { merged: false, detail: 'x' }, { redis, database }), null,
+    'a later redelivery finds nothing left to settle');
 });
 
-test('a pending handoff whose needs-attention notification could not be stored is kept and retried', async () => {
+test('a settlement whose needs-attention notification could not be stored is delivered by the retry sweep', async () => {
   await seedPlan('merge');
   const redis = fakeRedis();
   const target = { repository: 'acme/repo', prNumber: 900 };
-  const key = epicMergeHandoffKey('acme/repo', 900);
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 13 }, { redis });
   const restore = await failInserts('notification_events');
   try {
     assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
-      { result: 'needs_attention', recorded: false });
+      { result: 'needs_attention', recorded: false, retryScheduled: true });
   } finally { await restore(); }
-  assert.equal(redis.values.has(key), true, 'the handoff is kept');
   assert.deepEqual(await inbox(), []);
 
-  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
-    { result: 'needs_attention', recorded: true });
-  assert.equal(redis.values.has(key), false);
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER }), 1);
+  assert.deepEqual(redis.obligations(), []);
   assert.equal((await finalizedEvents()).length, 1, 'the event is not duplicated by the retry');
-  assert.equal((await inbox()).length, 1);
+  const [card] = await inbox();
+  assert.match(card.body, /refused/);
+});
+
+test('a settlement whose obligation cannot be stored either keeps the handoff for a later settlement', async () => {
+  await seedPlan('merge');
+  const redis = fakeRedis({ hashFails: true });
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  const key = epicMergeHandoffKey('acme/repo', 900);
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 15 }, { redis });
+  const restore = await failInserts('repository_events');
+  try {
+    assert.deepEqual(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }),
+      { result: 'merged', recorded: false, retryScheduled: false });
+  } finally { await restore(); }
+  assert.equal(redis.values.has(key), true, 'the handoff is kept');
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }),
+    { result: 'merged', recorded: true, retryScheduled: false });
+  assert.equal(redis.values.has(key), false);
+  assert.equal((await finalizedEvents()).length, 1);
+});
+
+test('a direct review or needs-attention finalization whose writes failed is kept and recorded by the sweep', async () => {
+  await seedPlan('review');
+  const redis = fakeRedis();
+  const ready = { repository: 'acme/repo', prNumber: 900, plan: await plan(), result: 'ready_to_merge' as const,
+    outcome: 'goal_reached' as const, score: 9, goal: 8, workEpoch: 16 };
+  const attention = { ...ready, result: 'needs_attention' as const, outcome: 'cycles_exhausted' as const, score: 6, workEpoch: 17 };
+  const restoreEvents = await failInserts('repository_events');
+  const restoreCards = await failInserts('notification_events');
+  try {
+    assert.deepEqual(await recordEpicPRFinalizationWithRecovery(ready, { redis, database, now: () => 1_000 }),
+      { journal: 'failed', notification: 'failed', complete: false, retryScheduled: true });
+    assert.deepEqual(await recordEpicPRFinalizationWithRecovery(attention, { redis, database, now: () => 1_000 }),
+      { journal: 'failed', notification: 'failed', complete: false, retryScheduled: true });
+  } finally {
+    await restoreEvents();
+    await restoreCards();
+  }
+  assert.equal(redis.obligations().length, 2);
+
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => 1_000 + 61_000 }), 2);
+  assert.deepEqual(redis.obligations(), []);
+  const events = await finalizedEvents();
+  assert.deepEqual(events.map(event => JSON.parse(event.payload).result).sort(), ['needs_attention', 'ready_to_merge']);
+  for (const event of events) {
+    assert.equal(new Date(event.occurred_at).getTime(), 1_000, 'the journal keeps the time the finalization happened');
+  }
+  assert.deepEqual((await inbox()).map(card => card.title).sort(), ['Epic PR #900 is ready to merge', 'Epic PR #900 needs attention']);
+
+  assert.deepEqual(await recordEpicPRFinalizationWithRecovery({ ...ready, workEpoch: 18 }, { redis, database }),
+    { journal: 'recorded', notification: 'recorded', complete: true, retryScheduled: false }, 'a complete finalization keeps no obligation');
+  assert.deepEqual(redis.obligations(), []);
+});
+
+test('the sweep keeps an obligation rewritten while it ran and drops one it cannot read', async () => {
+  await seedPlan('review');
+  const redis = fakeRedis();
+  const input = { repository: 'acme/repo', prNumber: 900, plan: await plan(), result: 'ready_to_merge' as const,
+    outcome: 'goal_reached' as const, score: 9, goal: 8, workEpoch: 19 };
+  const restore = await failInserts('repository_events');
+  try {
+    await recordEpicPRFinalizationWithRecovery(input, { redis, database, now: () => 0 });
+  } finally { await restore(); }
+  const [field] = Object.keys(await redis.hgetall(EPIC_FINALIZATION_RETRY_KEY));
+  redis.hgetall = (async (key: string) => {
+    const snapshot = Object.fromEntries(redis.hashes.get(key)!);
+    // A later failure of the same finalization rewrites the obligation after the sweep read it.
+    redis.hashes.get(key)!.set(field, JSON.stringify({ ...JSON.parse(snapshot[field]), attempts: 5 }));
+    return snapshot;
+  }) as typeof redis.hgetall;
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER }), 1);
+  assert.equal(redis.obligations().length, 1, 'the rewritten obligation is kept for the next sweep');
+
+  redis.hashes.get(EPIC_FINALIZATION_RETRY_KEY)!.set('garbage', 'not json');
+  redis.hgetall = (async (key: string) => Object.fromEntries(redis.hashes.get(key)!)) as typeof redis.hgetall;
+  assert.equal(await sweepEpicFinalizationRetries({ redis, database, now: () => Number.MAX_SAFE_INTEGER }), 1,
+    'the kept obligation completes: its writes are already recorded and deduplicated');
+  assert.deepEqual(redis.obligations(), []);
 });
 
 test('a pending handoff settles when its notification is intentionally disabled', async () => {
@@ -282,6 +399,6 @@ test('a pending handoff settles when its notification is intentionally disabled'
   const target = { repository: 'acme/repo', prNumber: 900 };
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 14 }, { redis });
   assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
-    { result: 'needs_attention', recorded: true });
+    { result: 'needs_attention', recorded: true, retryScheduled: false });
   assert.equal(redis.values.has(epicMergeHandoffKey('acme/repo', 900)), false);
 });

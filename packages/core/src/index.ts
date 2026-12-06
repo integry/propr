@@ -786,6 +786,11 @@ export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
 export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis, type EpicMergeHandoffSettlement } from './services/taskPlanning/epicMergeHandoff.js';
+export {
+    recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
+    epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,
+    type EpicFinalizationRetry, type EpicFinalizationRetryRedis, type EpicFinalizationRecoveryRecord,
+} from './services/taskPlanning/epicFinalizationRetry.js';
 export { epicPlanOnComplete, epicFinalizationResult, epicFinalizationNotification, epicFinalizationNotificationKey, recordEpicPRFinalization, type EpicPRFinalizationInput, type EpicPRFinalizationRecord, type EpicFinalizationWrite } from './services/taskPlanning/epicPRFinalization.js';
 export * from './services/reviewScoreStore.js';
 export * from './services/epicReviewContext.js';

@@ -134,7 +134,8 @@ async function loadPlanDetails(
 /**
  * Records the finalization a `merge` epic PR's auto-merge handoff was waiting for, once GitHub
  * reports its result: `merged` when the epic PR merged, `needs_attention` when it was closed
- * without merging. Nothing happens unless a handoff is pending for the PR. Never throws.
+ * without merging. Nothing happens unless a handoff is pending for the PR. Writes that fail are
+ * kept as retry obligations the daemon's finalization retry sweep records. Never throws.
  */
 export async function settleEpicMergeHandoffOnClose(
     payload: PullRequestEvent,
@@ -149,6 +150,7 @@ export async function settleEpicMergeHandoffOnClose(
         : { merged: false as const, detail: 'The epic pull request was closed without merging.' };
     const settled = await settleEpicMergeHandoff(target, settlement, { redis: getUltrafixStateRedis(), log: correlatedLogger });
     if (settled?.recorded) correlatedLogger.info({ ...target, result: settled.result }, 'Epic merge handoff settled');
+    else if (settled?.retryScheduled) correlatedLogger.info({ ...target, result: settled.result }, 'Epic merge handoff settled; the retry sweep records the remaining writes');
 }
 
 /**

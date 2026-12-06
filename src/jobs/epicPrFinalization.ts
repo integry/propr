@@ -9,7 +9,7 @@ import {
     epicPlanOnComplete,
     getAuthenticatedOctokit,
     isEpicBranch,
-    recordEpicPRFinalization,
+    recordEpicPRFinalizationWithRecovery,
     recordPendingEpicMergeHandoff,
     resolveEpicPullRequestPlan,
     retryConfigs,
@@ -49,7 +49,8 @@ async function readMerged(octokit: Octokit, pr: { owner: string; repo: string; p
  * only once GitHub reports the PR merged; a gate refusal records `needs_attention`, and a merge
  * still pending stays held until the PR merges or closes (`settleEpicMergeHandoff`). Under
  * `review`, or for any other loop end, nothing is merged and a notification is sent. One
- * `epic_queue` / `finalized` event is recorded per loop end.
+ * `epic_queue` / `finalized` event is recorded per loop end; a write that fails is kept as a retry
+ * obligation the daemon's finalization retry sweep records.
  *
  * Returns the result (`merge_pending` while the handoff waits), or null when the PR is not an
  * epic PR whose plan has policy `review` or `merge`. Never throws.
@@ -79,7 +80,7 @@ export async function finalizeEpicPullRequest(
         if (result === 'merged') {
             return await handOffEpicMerge({ pr, octokit, repository, plan, log: correlatedLogger });
         }
-        await recordEpicPRFinalization({
+        await recordEpicPRFinalizationWithRecovery({
             repository, prNumber: pullRequestNumber, plan, result, outcome,
             score: pr.score, goal: pr.goal, workEpoch: pr.workEpoch,
         }, { log: correlatedLogger });
@@ -103,7 +104,7 @@ async function handOffEpicMerge(input: {
     const target = { repository, prNumber: pullRequestNumber };
     const finalization = { ...target, plan, outcome, score: pr.score, goal: pr.goal, workEpoch: pr.workEpoch };
     const needsAttention = async (detail: string): Promise<'needs_attention'> => {
-        await recordEpicPRFinalization({ ...finalization, result: 'needs_attention', detail }, { log });
+        await recordEpicPRFinalizationWithRecovery({ ...finalization, result: 'needs_attention', detail }, { log });
         return 'needs_attention';
     };
     // Held before the handoff, so a merge GitHub reports while it runs still finds it.
@@ -131,7 +132,7 @@ async function handOffEpicMerge(input: {
     if (await readMerged(octokit, pr, log)) {
         if (await settleEpicMergeHandoff(target, { merged: true }, { log })) return 'merged';
         // Already settled by the merge webhook, or the hold could not be read: recording again is deduplicated.
-        await recordEpicPRFinalization({ ...finalization, result: 'merged' }, { log });
+        await recordEpicPRFinalizationWithRecovery({ ...finalization, result: 'merged' }, { log });
         return 'merged';
     }
     log.info({ pullRequestNumber, handoff: handoff.kind }, 'Epic PR merge is pending; finalization waits for the merge');

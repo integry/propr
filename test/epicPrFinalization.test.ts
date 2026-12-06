@@ -53,7 +53,8 @@ await mock.module('@propr/core', {
         gateAutoMergeArming,
         getAuthenticatedOctokit: async () => octokit,
         isEpicBranch: (branch: string) => /^\d+-epic-/.test(branch),
-        recordEpicPRFinalization,
+        // Every direct finalization goes through the recorder that keeps a failed write for the retry sweep.
+        recordEpicPRFinalizationWithRecovery: recordEpicPRFinalization,
         recordPendingEpicMergeHandoff,
         reevaluatePRAutoMerge,
         resolveEpicPullRequestPlan: async () => plan(),
