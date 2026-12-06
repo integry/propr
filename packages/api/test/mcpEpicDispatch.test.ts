@@ -1274,6 +1274,123 @@ test('sequential and parallel epic starts and starts without an epic read no lin
   assert.deepEqual(await storedPrerequisites(30), []);
 });
 
+/** The plan's links were all written at publish; no epic branch exists yet. */
+async function recordLinkSyncWithoutEpic() {
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({
+    dependencyLinks: { syncedAt: 'then', links: [{ issue: 30, blockedBy: 10, status: 'created' }] } }) });
+}
+const outsideIssue = (number: number) => ({ id: 7000 + number, number, repository: 'acme/infra' });
+/** The sweep's lookups of outside issues: open unless listed as closed. */
+const closedOutside = new Set<string>();
+const sweepRequest = async (_route: string, input: Record<string, unknown>) =>
+  ({ data: { state: closedOutside.has(`${input.owner}/${input.repo}#${input.issue_number}`) ? 'closed' : 'open' } });
+const storedEpicLabel = async () => JSON.parse((await database('task_drafts').where({ draft_id: planId }).first()).context_config).epicLabel;
+/** REST read-back uses the installation credential: its "blocked by" reads come from `blockedByLinks` too. */
+async function withInstallationLinks<T>(work: () => Promise<T>): Promise<T> {
+  const route: GithubRoute = [candidate => candidate.endsWith('/dependencies/blocked_by'), async number => ({
+    data: (blockedByLinks?.get(number) ?? []).map(blocker => ({ id: blocker.id, number: blocker.number,
+      repository_url: `https://api.github.com/repos/${blocker.repository}`, state: blocker.state ?? 'open' })) })];
+  githubRoutes.unshift(route);
+  try { return await work(); } finally { githubRoutes.splice(githubRoutes.indexOf(route), 1); }
+}
+
+test('pure policy queues a graph whose every ready issue waits outside the plan without a head', () => {
+  const input = { issues: [10, 30], planOrder: [10, 20, 30, 40], useEpic: true, modelCount: 1, epicExecution: 'graph' as const };
+  const externalBlockers = new Map([[10, [outsideIssue(7)]]]);
+  const dispatch = planEpicDispatch({ ...input, dependencies: new Map([[30, [10]]]), externalBlockers });
+  assert.deepEqual([dispatch.dispatchNow, dispatch.queued], [[], [10, 30]]);
+  assert.deepEqual(dispatch.externalBlockers!.get(10), [outsideIssue(7)]);
+  // Waiting on a plan prerequisite that is not merged is still refused.
+  assert.throws(() => planEpicDispatch({ ...input, issues: [30], dependencies: new Map([[30, [10]]]), externalBlockers }),
+    error => error instanceof McpError && error.code === 'PRECONDITION_FAILED');
+});
+
+test('graph MCP start of a single issue blocked outside the plan queues it, and the sweep starts it once that issue closes', async () => {
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  blockedByLinks = new Map([[10, [outsideIssue(7)]]]);
+  const result = await run({ issues: [10], epicExecution: 'graph' });
+  const data = result.data as Record<string, unknown>;
+  assert.deepEqual([data.started, data.queued], [[], [10]]);
+  assert.deepEqual(dispatches, [], 'no head goes through the implementation handler');
+  assert.equal(await storedEpicLabel(), 'base-epic', 'the epic branch is established for the queued dispatches');
+  const queue = await core.getEpicExecutionQueue(planId);
+  assert.deepEqual([queue?.status, queue?.ready, queue?.items[0].dispatchedAt], ['active', true, null]);
+  assert.deepEqual(issueLabels.get(10), ['llm-model', 'base-epic'], 'configured as a queued issue, without the processing label');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), []);
+  closedOutside.add('acme/infra#7');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), [10]);
+  assert.deepEqual(labelCalls.find(call => call.number === 10 && call.labels.includes('AI'))?.labels, ['AI', 'base-epic']);
+});
+
+test('graph MCP start whose every ready root waits outside the plan queues them all and releases each as its blocker closes', async () => {
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  blockedByLinks = new Map([[10, [outsideIssue(7)]], [40, [outsideIssue(8)]], [30, [inPlanLink(10)]], [20, [inPlanLink(40)]]]);
+  const result = await run({ issues: [10, 20, 30, 40], epicExecution: 'graph' });
+  assert.deepEqual((result.data as Record<string, unknown>).started, []);
+  assert.deepEqual(dispatches, []);
+  closedOutside.add('acme/infra#8');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), [40]);
+  await completePlanIssue(40);
+  assert.deepEqual(startedByQueue(), [40, 20]);
+});
+
+test('a failed setup of a headless graph MCP start withdraws the unstarted execution so the start can be requested again', async () => {
+  await recordLinkSyncWithoutEpic();
+  blockedByLinks = new Map([[10, [outsideIssue(7)]]]);
+  initialEpicFailure = true;
+  await assert.rejects(run({ issues: [10], epicExecution: 'graph' }), /GitHub unavailable/);
+  initialEpicFailure = false;
+  const withdrawn = await core.getEpicExecutionQueue(planId);
+  assert.deepEqual([withdrawn?.status, withdrawn?.unstarted], ['cancelled', true]);
+  assert.deepEqual(dispatches, []);
+  const retried = await run({ issues: [10], epicExecution: 'graph', idempotencyKey: 'epic-request-2' });
+  assert.deepEqual((retried.data as Record<string, unknown>).queued, [10]);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.status, 'active');
+});
+
+test('graph REST start of a single issue blocked outside the plan queues it, and the sweep starts it once that issue closes', async () => {
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  await database('plan_issues').where({ draft_id: planId }).whereIn('issue_number', [20, 30, 40]).update({ status: 'merged' });
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  blockedByLinks = new Map([[10, [outsideIssue(7)]]]);
+  const response = await withInstallationLinks(() => startFromUI(10, false, true, { epicExecution: 'graph' }));
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal((response.body as Record<string, unknown>).waitingOnExternal, true);
+  assert.deepEqual(dispatches, []);
+  assert.equal(await storedEpicLabel(), 'base-epic');
+  const queue = await core.getEpicExecutionQueue(planId);
+  assert.deepEqual([queue?.mode, queue?.ready, queue?.issues, queue?.items[0].dispatchedAt], ['graph', true, [10], null]);
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), []);
+  closedOutside.add('acme/infra#7');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), [10]);
+});
+
+test('graph REST start whose every ready root waits outside the plan queues them all; only the first root may start it', async () => {
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  blockedByLinks = new Map([[10, [outsideIssue(7)]], [40, [outsideIssue(8)]], [30, [inPlanLink(10)]], [20, [inPlanLink(40)]]]);
+  const wrong = await withInstallationLinks(() => startFromUI(40, false, true, { epicExecution: 'graph' }));
+  assert.equal(wrong.status, 409);
+  assert.match(String((wrong.body as { error?: string }).error), /Implement issue #10/);
+  const response = await withInstallationLinks(() => startFromUI(10, false, true, { epicExecution: 'graph' }));
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.deepEqual(dispatches, []);
+  const queue = await core.getEpicExecutionQueue(planId);
+  assert.deepEqual(queue?.items.map(item => [item.issueNumber, item.dispatchedAt]), [[10, null], [20, null], [30, null], [40, null]]);
+  closedOutside.add('acme/infra#7');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  assert.deepEqual(startedByQueue(), [10]);
+});
+
 test('pure policy validates graph combinations and heads a graph with its first ready issue', () => {
   const input = { issues: [40, 10, 30], planOrder: [10, 20, 30, 40], useEpic: true, modelCount: 1, epicExecution: 'graph' as const };
   const invalid = (extra: Record<string, unknown>) => assert.throws(() => planEpicDispatch({ ...input, ...extra }),

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
+import { DEPENDENCY_LINKS_READBACK_KEY, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
 import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -427,6 +427,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         .map(({ number, url, title }) => ({ number, url, title }));
       const finalContext: Record<string, unknown> = { ...activeContext };
       delete finalContext.publication;
+      // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
+      delete finalContext[DEPENDENCY_LINKS_READBACK_KEY];
       if (dependencyLinks) finalContext.dependencyLinks = dependencyLinks; else delete finalContext.dependencyLinks;
       const linkedTasks = tasks.map((task, index) => ({ ...task,
         issue_number: created.get(index)!.number, issue_url: created.get(index)!.url }));

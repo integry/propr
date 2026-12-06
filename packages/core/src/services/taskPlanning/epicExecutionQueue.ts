@@ -153,6 +153,18 @@ export async function cancelUnstartedEpicExecutionQueue(queue: EpicExecutionQueu
     .update({ status: 'cancelled', blocked_reason: UNSTARTED_EPIC_REASON, updated_at: now() }));
 }
 
+/**
+ * Withdraws an execution whose setup failed before it was ready and before any issue was dispatched (a graph start
+ * whose issues all wait for outside blockers dispatches nothing itself): it is cancelled as unstarted, so a new
+ * start may claim its issues again. Fenced on the execution still being unready and holding no claimed issue.
+ */
+export async function withdrawUnstartedEpicExecutionQueue(draftId: string, executionId: string,
+  { database = db, now = Date.now }: EpicQueueDependencies = {}): Promise<boolean> {
+  return Boolean(await database('epic_execution_queues').where({ draft_id: draftId, execution_id: executionId, status: 'active', ready: false })
+    .whereNotExists(database(EPIC_QUEUE_ISSUES).select('issue_number').where({ draft_id: draftId, execution_id: executionId }).whereNotNull('dispatched_at'))
+    .update({ status: 'cancelled', blocked_reason: UNSTARTED_EPIC_REASON, updated_at: now() }));
+}
+
 /** Only the matching head may settle. Other observers reload the winning state. */
 export async function advanceEpicQueue({ draftId, issueNumber, status }: {
   draftId: string; issueNumber: number; status: PlanIssueStatus;

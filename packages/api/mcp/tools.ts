@@ -11,9 +11,10 @@ import {
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
 } from '@propr/shared';
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
-import { type EpicExternalBlocker, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue } from '@propr/core';
+import { type EpicExternalBlocker, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
+import { establishPlanEpic } from '../routes/planIssueEpicQueue.js';
 import { createGoalRoutes } from '../routes/goalRoutes.js';
 import type { createTaskSubmissionRoutes } from '../routes/taskSubmissionRoutes.js';
 import type { ReadinessEvaluator } from '../routes/pullRequestReadinessRoutes.js';
@@ -684,6 +685,23 @@ async function readBackGraphStartLinks(principal: McpPrincipal, args: Args): Pro
     request: (route, parameters) => principal.github.request(route, parameters) as Promise<{ data: unknown }> });
 }
 
+/**
+ * Configures the issues a chain or graph queues. A graph whose ready issues all wait for open issues outside the plan
+ * dispatches no head: the epic branch is established here instead (the queue's dispatches target it), and a failed
+ * setup withdraws the execution, which never dispatched, so the start can be requested again.
+ */
+async function configureQueuedIssues({ args, dispatch, executionId }: { args: Args; dispatch: EpicDispatch; executionId?: string },
+  configure: (number: number) => Promise<void>): Promise<void> {
+  const headless = !dispatch.dispatchNow.length;
+  try {
+    if (headless) await establishPlanEpic(args.planId, args.repository, dispatch.queued[0]);
+    for (const number of dispatch.queued) await configure(number);
+  } catch (error) {
+    if (headless && executionId) await withdrawUnstartedEpicExecutionQueue(args.planId, executionId).catch(() => false);
+    throw error;
+  }
+}
+
 /** The Ultrafix settings a start records on its issues; none without runUltrafix. */
 async function implementationUltrafix(args: Args): Promise<{ ultrafixGoal: number | null; ultrafixMaxCycles: number | null }> {
   if (!args.runUltrafix) return { ultrafixGoal: null, ultrafixMaxCycles: null };
@@ -705,7 +723,7 @@ async function implementationResponse({ planId, issues, dispatch, executionId, r
 
 function implementationMessage(mode: string): string {
   if (mode === 'sequential') return 'Epic implementation requested. Remaining selected issues are queued in publication order.';
-  if (mode === 'graph') return 'Epic implementation requested. Each remaining issue starts once its prerequisites are merged into the epic branch, within maxParallel, in publication order.';
+  if (mode === 'graph') return 'Epic implementation requested. Each remaining issue starts once its prerequisites are merged into the epic branch and any open issue outside the plan blocking it is closed, within maxParallel, in publication order.';
   return 'Implementation requested. Inspect plan issues and tasks for execution state.';
 }
 
@@ -775,7 +793,8 @@ export function addPlanImplementationTool(
         if (queuedMode) {
           const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
             issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,
-            autoMerge: args.autoMerge, headSelection: args.models[0], ready: false, headStartedAt: Date.now(),
+            autoMerge: args.autoMerge, headSelection: args.models[0], ready: false,
+            ...(dispatch.dispatchNow.length ? { headStartedAt: Date.now() } : {}),
             ...graphQueueOptions(dispatch) }, { database: tx });
           await tx('mcp_records').where({ kind: 'issue_execution' })
             .whereIn('id', args.issues.map((number: number) => `${args.planId}:${number}`))
@@ -835,11 +854,11 @@ export function addPlanImplementationTool(
         throw error;
       }
       if (queuedMode) {
-        for (const number of dispatch.queued) {
+        await configureQueuedIssues({ args, dispatch, executionId }, async number => {
           await prepareIssue(number);
           await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
             body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });
-        }
+        });
         await readyEpicExecutionQueue(args.planId, executionId);
       }
       return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results, preflight: preflight?.outcome });

@@ -5,7 +5,10 @@ export type EpicExecutionRequest = 'sequential' | 'parallel' | 'graph';
 export interface EpicDispatch {
   mode: EpicExecutionRequest;
   advanceOn: EpicAdvancePolicy;
-  /** Issues the request dispatches itself: every parallel child, or the head of a chain or graph. */
+  /**
+   * Issues the request dispatches itself: every parallel child, or the head of a chain or graph. Empty for a
+   * graph whose ready issues all wait for open issues outside the plan: the queue starts them once those close.
+   */
   dispatchNow: number[];
   /** Issues the queue starts later, in queue order. */
   queued: number[];
@@ -54,12 +57,23 @@ export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, ep
   if (unpublished.length) throw new McpError('PRECONDITION_FAILED', `A graph epic needs every prerequisite published, but ${unpublished.join('; ')}, which has no issue because its publication failed. Leave the dependant out of the selection or run the issues as a sequential epic.`, 409);
   const dependsOn = new Map(ordered.map(number => [number, [...(dependencies?.get(number) ?? [])]]));
   const external = new Map(ordered.map(number => [number, [...(externalBlockers?.get(number) ?? [])]]));
-  const graph = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside: mergedIssues ?? new Set(), externalBlockers: external });
-  if (graph.order === null) {
-    const waits = [...graph.waiting].map(([issue, prerequisites]) => `#${issue} waits for ${[...prerequisites.map(number => `#${number}`),
-      ...(graph.waitingExternal.get(issue) ?? []).map(blocker => `${externalBlockerLabel(blocker)} (outside the plan)`)].join(', ')}`);
-    throw new McpError('PRECONDITION_FAILED', `No selected issue is ready to start: ${waits.join('; ')}. A prerequisite outside the selection must already be merged.`, 409);
-  }
-  return { mode, advanceOn, dispatchNow: [graph.head], queued: graph.order.slice(1), maxParallel: maxParallel ?? null, dependsOn,
+  const { dispatchNow, queued } = orderGraphDispatch(ordered, dependsOn, mergedIssues ?? new Set(), external);
+  return { mode, advanceOn, dispatchNow, queued, maxParallel: maxParallel ?? null, dependsOn,
     ...([...external.values()].some(blockers => blockers.length) ? { externalBlockers: external } : {}) };
+}
+
+/**
+ * A graph's first dispatch: the first ready issue heads it. When every issue that could start waits only for open
+ * issues outside the plan there is no head: the execution is created without one, and the recovery sweep starts
+ * each issue once its outside blockers close. Refused when no issue can start even then.
+ */
+function orderGraphDispatch(ordered: number[], dependsOn: Map<number, number[]>, mergedOutside: ReadonlySet<number>,
+  external: Map<number, EpicExternalBlocker[]>): { dispatchNow: number[]; queued: number[] } {
+  const graph = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside, externalBlockers: external });
+  if (graph.order !== null) return { dispatchNow: [graph.head], queued: graph.order.slice(1) };
+  const internal = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside });
+  if (internal.order !== null) return { dispatchNow: [], queued: internal.order };
+  const waits = [...graph.waiting].map(([issue, prerequisites]) => `#${issue} waits for ${[...prerequisites.map(number => `#${number}`),
+    ...(graph.waitingExternal.get(issue) ?? []).map(blocker => `${externalBlockerLabel(blocker)} (outside the plan)`)].join(', ')}`);
+  throw new McpError('PRECONDITION_FAILED', `No selected issue is ready to start: ${waits.join('; ')}. A prerequisite outside the selection must already be merged.`, 409);
 }

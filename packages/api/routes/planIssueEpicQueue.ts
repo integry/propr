@@ -1,6 +1,6 @@
 import * as core from '@propr/core';
 import { parseDependsOnIssues, parseUnresolvedDependsOn } from '@propr/shared';
-import { getLlmLabel } from './planIssueHelpers.js';
+import { getLlmLabel, getOrCreateEpicLabel } from './planIssueHelpers.js';
 import { persistEffectiveUltrafixSettings } from './planIssueConfigSync.js';
 
 export class EpicQueueRequestError extends Error {
@@ -52,10 +52,15 @@ function graphExecutionOrder(issues: core.PlanIssue[], pending: core.PlanIssue[]
   const dependsOn = new Map(issues.map(issue => [issue.issue_number,
     parseDependsOnIssues((issue as core.PlanIssue & { depends_on_issues?: unknown }).depends_on_issues)]));
   const merged = new Set(issues.filter(issue => issue.status === core.PlanIssueStatus.MERGED).map(issue => issue.issue_number));
-  const graph = core.orderGraphExecution({ issues: pending.map(issue => issue.issue_number), dependsOn, mergedOutside: merged, externalBlockers });
-  if (graph.order === null) throw new EpicQueueRequestError('No pending issue is ready: every one waits for a prerequisite that is not merged or an open issue outside the plan.');
+  const issueNumbers = pending.map(issue => issue.issue_number);
+  const ordered = core.orderGraphExecution({ issues: issueNumbers, dependsOn, mergedOutside: merged, externalBlockers });
+  // Every issue that could start waits only for open issues outside the plan: the execution is created
+  // without dispatching anything, and the recovery sweep starts each issue once its outside blockers close.
+  const graph = ordered.order === null ? core.orderGraphExecution({ issues: issueNumbers, dependsOn, mergedOutside: merged }) : ordered;
+  if (graph.order === null) throw new EpicQueueRequestError('No pending issue is ready: every one waits for a prerequisite that is not merged.');
   if (graph.head !== issueNumber) throw new EpicQueueRequestError(`Implement issue #${graph.head}, the first pending issue whose prerequisites are merged, to start the epic.`);
-  return { order: graph.order, dependsOn, externalBlockers: externalBlockers ? new Map(externalBlockers) : undefined };
+  return { order: graph.order, dependsOn, externalBlockers: externalBlockers ? new Map(externalBlockers) : undefined,
+    waitsExternally: ordered.order === null };
 }
 
 /**
@@ -88,6 +93,16 @@ async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], sch
   return { issues: readback.changed?.length ? await core.getPlanIssuesByDraft(draftId) : issues, readback };
 }
 
+/** Creates a requested epic execution; a plan that already runs one is refused as a request error. */
+async function createRequestedEpicQueue(input: Parameters<typeof core.createEpicExecutionQueue>[0]): Promise<core.EpicExecutionQueue> {
+  try {
+    return await core.createEpicExecutionQueue(input);
+  } catch (error) {
+    if ((error as Error).message.includes('active epic execution queue')) throw new EpicQueueRequestError((error as Error).message);
+    throw error;
+  }
+}
+
 /** UI/API epic requests claim the remaining published issues before dispatching the head. */
 export async function enqueueEpicImplementation(params: {
   draftId: string;
@@ -101,7 +116,6 @@ export async function enqueueEpicImplementation(params: {
   implement: () => Promise<unknown>;
 }): Promise<unknown> {
   const {
-    createEpicExecutionQueue,
     db,
     getEpicExecutionQueue,
     getPlanIssuesByDraft,
@@ -124,18 +138,16 @@ export async function enqueueEpicImplementation(params: {
     throw new EpicQueueRequestError('Implement the first pending issue to start the epic.');
   }
   await params.preflight?.(pending.map(issue => issue.issue_number), { dependencyCycle: readback.cycle });
-  let queue: core.EpicExecutionQueue;
-  try {
-    // Like the retired UI chain, a closed or failed issue does not hold the remaining sequential epic.
-    // A graph waits for merged prerequisites, so it advances on merge only.
-    queue = await createEpicExecutionQueue({ draftId, repository, issues: pending.map(issue => issue.issue_number),
-      advanceOn: graph ? 'merged' : 'terminal', autoMerge, headSelection: params.headSelection, ready: false, headStartedAt: Date.now(),
-      ...(graph ? { mode: 'graph' as const, maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: graph.dependsOn,
-        externalBlockers: graph.externalBlockers } : {}) });
-  } catch (error) {
-    if ((error as Error).message.includes('active epic execution queue')) throw new EpicQueueRequestError((error as Error).message);
-    throw error;
+  if (graph?.waitsExternally) {
+    return startExternallyWaitingGraph({ draftId, repository, autoMerge, contextConfig: params.contextConfig, scheduling: params.scheduling,
+      headSelection: params.headSelection, pending, dependsOn: graph.dependsOn, externalBlockers: graph.externalBlockers });
   }
+  // Like the retired UI chain, a closed or failed issue does not hold the remaining sequential epic.
+  // A graph waits for merged prerequisites, so it advances on merge only.
+  const queue = await createRequestedEpicQueue({ draftId, repository, issues: pending.map(issue => issue.issue_number),
+    advanceOn: graph ? 'merged' : 'terminal', autoMerge, headSelection: params.headSelection, ready: false, headStartedAt: Date.now(),
+    ...(graph ? { mode: 'graph' as const, maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: graph.dependsOn,
+      externalBlockers: graph.externalBlockers } : {}) });
   // A rejected implementation can already have published labels or queued work.
   // Keep recovery and finalization owed when the external outcome is uncertain.
   let result: unknown;
@@ -153,6 +165,57 @@ export async function enqueueEpicImplementation(params: {
     autoMerge, contextConfig: params.contextConfig });
   await readyEpicExecutionQueue(draftId, queue.executionId);
   return result;
+}
+
+/**
+ * A graph epic none of whose issues can start yet because each ready one waits for an open issue outside the plan.
+ * Its execution is created without dispatching anything: the epic branch is established now (every later dispatch
+ * targets it), every issue is configured as a queued one, and the recovery sweep starts each issue once its outside
+ * blockers close. Setup that fails withdraws the execution, which never dispatched.
+ */
+async function startExternallyWaitingGraph(params: {
+  draftId: string; repository: string; autoMerge: boolean; contextConfig: Record<string, unknown> | null; scheduling?: EpicScheduling;
+  headSelection?: { agent_alias: string; model_name: string }; pending: core.PlanIssue[];
+  dependsOn: Map<number, number[]>; externalBlockers?: ReadonlyMap<number, readonly core.EpicExternalBlocker[]>;
+}): Promise<unknown> {
+  const { draftId, repository, autoMerge, pending } = params;
+  // No headStartedAt: nothing is dispatched by this request.
+  const queue = await createRequestedEpicQueue({ draftId, repository, issues: pending.map(issue => issue.issue_number),
+    advanceOn: 'merged', autoMerge, headSelection: params.headSelection, ready: false,
+    mode: 'graph', maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: params.dependsOn, externalBlockers: params.externalBlockers });
+  try {
+    const epicLabel = await establishPlanEpic(draftId, repository, pending[0].issue_number);
+    // The requested issue keeps the model the request selected, as a dispatched head would.
+    const issues = pending.map((issue, index) => index === 0 && params.headSelection ? { ...issue, ...params.headSelection } : issue);
+    await configureQueuedSuccessors({ draftId, executionId: queue.executionId, repository, issues, epicLabel, autoMerge, contextConfig: params.contextConfig });
+  } catch (error) {
+    await core.withdrawUnstartedEpicExecutionQueue(draftId, queue.executionId);
+    throw error;
+  }
+  await core.readyEpicExecutionQueue(draftId, queue.executionId);
+  return { success: true, executionId: queue.executionId, started: [], queued: pending.map(issue => issue.issue_number), waitingOnExternal: true,
+    message: 'Every issue that could start waits for an open issue outside the plan. The epic execution is queued; each issue starts once its outside blockers close.' };
+}
+
+/**
+ * Creates (or reuses) the plan's epic branch and label without starting an issue, and returns the label once it is
+ * stored on the plan: the queue's later dispatches read it from there, and without it they would target the default branch.
+ */
+export async function establishPlanEpic(draftId: string, repository: string, firstIssueNumber: number): Promise<string> {
+  const [owner, repo] = repository.split('/');
+  const read = async () => {
+    const draft = await core.db('task_drafts').where({ draft_id: draftId }).first('name', 'context_config');
+    const raw = draft?.context_config;
+    const context = (typeof raw === 'string' ? JSON.parse(raw || '{}') : raw ?? {}) as Record<string, unknown>;
+    return { name: typeof draft?.name === 'string' ? draft.name : '', context };
+  };
+  const { name, context } = await read();
+  const correlationId = `epic-establish-${draftId}`;
+  await getOrCreateEpicLabel({ draftId, owner, repo, planName: name || 'Unnamed Plan', firstIssueNumber, contextConfig: context,
+    correlationId, labelLogger: core.logger.withCorrelation(correlationId), db: core.db });
+  const stored = (await read()).context.epicLabel;
+  if (typeof stored !== 'string' || !stored) throw new Error('Epic branch selector could not be stored for the queued epic');
+  return stored;
 }
 
 /**

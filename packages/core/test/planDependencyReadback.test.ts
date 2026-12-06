@@ -41,7 +41,7 @@ await mock.module('../src/webhook/planIssueTrigger.js', { namedExports: {
   finalizeEpicPlanIfComplete: async () => true,
 } });
 const { createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, advanceEpicQueue, startEpicQueueHead, reconcileEpicExecutionQueues,
-  scheduleEpicIssues } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
+  scheduleEpicIssues, readyEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
 const { readBackPlanDependencyLinks, refreshGraphDependencyLinks, findIssueCycle, summarizePlanDependencyReadback } =
   await import('../src/services/taskPlanning/planDependencyReadback.js');
 const { runPlanPreflight } = await import('../src/services/taskPlanning/planPreflight.js');
@@ -279,4 +279,121 @@ test('sequential and parallel executions read no links and ignore external block
   assert.deepEqual(schedule.start, [1]);
   assert.deepEqual(schedule.waiting.get(2), []);
   assert.deepEqual(schedule.waitingExternal.get(2), [{ repository: 'acme/infra', number: 7, id: 77 }]);
+});
+
+test('a plan published without dependencies stays authoritative after its first read-back imports one', async () => {
+  // No link sync was recorded at publish: the plan had no dependency to link.
+  await database('task_drafts').delete();
+  await database('plan_issues').delete();
+  await seedPlan({}, {});
+  links.set(4, [inPlan(1)]);
+  const readback = await startGraph();
+  assert.equal(readback.status, 'applied');
+  assert.deepEqual((await storedDependsOn())[4], [1]);
+  const context = JSON.parse((await database('task_drafts').where({ draft_id: 'draft' }).first()).context_config);
+  assert.equal(context.dependencyLinksReadback.authoritative, true, 'the successful read-back is recorded');
+  assert.equal(context.epicLabel, 'base-epic', 'the rest of the context is kept');
+  assert.deepEqual(summarizePlanDependencyReadback(context, { hasStoredDependencies: true, enabled: true }),
+    { enabled: true, authoritative: 'github', reason: null });
+  assert.deepEqual(starts, [1, 2, 3]);
+
+  // The link is removed on GitHub; a refresh (resume or retry) reads it again and frees #4.
+  links.delete(4);
+  calls.length = 0;
+  const refreshed = await refreshGraphDependencyLinks('draft', { request });
+  assert.equal(refreshed!.status, 'applied');
+  assert.ok(calls.some(call => call.endsWith('#4')), '#4 is read again');
+  assert.deepEqual((await storedDependsOn())[4], []);
+  assert.deepEqual((await getEpicExecutionQueue('draft'))!.items.find(item => item.issueNumber === 4)!.dependsOn, []);
+  await startEpicQueueHead('draft', deps);
+  assert.deepEqual(starts, [1, 2, 3, 4]);
+});
+
+test('an issue the scheduler claims while its links are read keeps its plan and execution prerequisites', async () => {
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2, 3, 4], mode: 'graph', maxParallel: 1,
+    dependsOn: new Map([[4, [1]]]) }, deps);
+  await startEpicQueueHead('draft', deps);
+  assert.deepEqual(starts, [1]);
+  // GitHub now says #2 waits for #3 and #4 no longer waits for #1. While #2 is read, a pass claims it
+  // (its queue row is dispatched; the plan status is still pending until the downstream start lands).
+  links.set(2, [inPlan(3)]);
+  const claimDuringRead = async (route: string, parameters: Record<string, unknown>) => {
+    if (route.endsWith('/dependencies/blocked_by') && parameters.issue_number === 2) {
+      await database('epic_execution_queue_issues').where({ draft_id: 'draft', issue_number: 2 })
+        .update({ state: 'dispatched', dispatched_at: clock, updated_at: clock });
+    }
+    return request(route, parameters);
+  };
+  const result = await refreshGraphDependencyLinks('draft', { request: claimDuringRead });
+  assert.equal(result!.status, 'applied');
+  assert.deepEqual(result!.changed, [4], 'only the still unstarted issue is rewired');
+  assert.deepEqual((await storedDependsOn())[2], [], 'the claimed issue keeps its plan prerequisites');
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items.find(item => item.issueNumber === 2)!.dependsOn, [], '... and its execution prerequisites');
+  assert.deepEqual(items.find(item => item.issueNumber === 4)!.dependsOn, []);
+  assert.deepEqual((await storedDependsOn())[4], []);
+});
+
+test('an issue that starts in the plan while its links are read is not rewired in either copy', async () => {
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2, 3, 4], mode: 'graph', maxParallel: 1,
+    dependsOn: new Map([[4, [1]]]) }, deps);
+  await startEpicQueueHead('draft', deps);
+  links.set(3, [inPlan(2)]);
+  const startDuringRead = async (route: string, parameters: Record<string, unknown>) => {
+    if (route.endsWith('/dependencies/blocked_by') && parameters.issue_number === 3) {
+      await database('plan_issues').where({ draft_id: 'draft', issue_number: 3 }).update({ status: 'processing' });
+    }
+    return request(route, parameters);
+  };
+  const result = await refreshGraphDependencyLinks('draft', { request: startDuringRead });
+  assert.ok(!result!.changed!.includes(3));
+  assert.deepEqual((await storedDependsOn())[3], []);
+  assert.deepEqual((await getEpicExecutionQueue('draft'))!.items.find(item => item.issueNumber === 3)!.dependsOn, []);
+});
+
+test('a graph execution whose only issue waits for an outside issue starts nothing until the sweep sees it closed', async () => {
+  const infra = { id: 77, number: 7, repository: 'acme/infra' };
+  links.set(1, [infra]);
+  const readback = await readBackPlanDependencyLinks('draft', { issues: [1], request });
+  // Created without a head: nothing is dispatched by the start itself.
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1], mode: 'graph', ready: false,
+    dependsOn: new Map([[1, []]]), externalBlockers: readback.externalBlockers }, deps);
+  assert.equal((await getEpicExecutionQueue('draft'))!.items[0].dispatchedAt, null);
+  await readyEpicExecutionQueue('draft');
+  assert.deepEqual(starts, []);
+  await reconcileEpicExecutionQueues({ ...deps, githubRequest: request });
+  assert.deepEqual(starts, []);
+  githubStates.set('acme/infra#7', 'closed');
+  await reconcileEpicExecutionQueues({ ...deps, githubRequest: request });
+  assert.deepEqual(starts, [1]);
+});
+
+test('a graph execution whose every ready root waits outside the plan is released root by root', async () => {
+  links.set(1, [{ id: 77, number: 7, repository: 'acme/infra' }]);
+  links.set(2, [{ id: 88, number: 8, repository: 'acme/infra' }]);
+  links.set(3, [inPlan(1)]);
+  links.set(4, [inPlan(2)]);
+  const readback = await readBackPlanDependencyLinks('draft', { issues: [1, 2, 3, 4], request });
+  const dependsOn = new Map(Object.entries(await storedDependsOn()).map(([issue, list]) => [Number(issue), list as number[]]));
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2, 3, 4], mode: 'graph', ready: false,
+    dependsOn, externalBlockers: readback.externalBlockers }, deps);
+  await readyEpicExecutionQueue('draft');
+  assert.deepEqual(starts, []);
+  githubStates.set('acme/infra#8', 'closed');
+  await reconcileEpicExecutionQueues({ ...deps, githubRequest: request });
+  assert.deepEqual(starts, [2]);
+  await finish(2);
+  assert.deepEqual(starts, [2, 4]);
+});
+
+test('an unready execution that never dispatched can be withdrawn, and one with a claim cannot', async () => {
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph', ready: false,
+    dependsOn: new Map() }, deps);
+  assert.equal(await withdrawUnstartedEpicExecutionQueue('draft', queue.executionId), true);
+  const withdrawn = await getEpicExecutionQueue('draft');
+  assert.equal(withdrawn!.status, 'cancelled');
+  assert.equal(withdrawn!.unstarted, true);
+  const started = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph', ready: false,
+    headStartedAt: clock, dependsOn: new Map() }, deps);
+  assert.equal(await withdrawUnstartedEpicExecutionQueue('draft', started.executionId), false);
 });

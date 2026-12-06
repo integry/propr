@@ -73,11 +73,25 @@ function parseContext(value: unknown): Record<string, unknown> {
 }
 
 /**
- * Whether the plan's GitHub links can be trusted as its dependencies: every link was written at
- * publish. A plan with no recorded link sync qualifies only when it records no dependency (links
- * were never needed); one that records dependencies but no sync never wrote them.
+ * The context_config key recording that a plan's GitHub links were read back successfully. A plan published
+ * without dependencies has no link sync to show it is authoritative, and its first read-back may import
+ * dependencies; this record keeps it authoritative afterwards. A new publication drops it.
  */
-export function planDependencyLinksAuthority(dependencyLinks: unknown, hasStoredDependencies: boolean):
+export const DEPENDENCY_LINKS_READBACK_KEY = 'dependencyLinksReadback';
+
+/** Whether the plan's context records a successful read-back (see DEPENDENCY_LINKS_READBACK_KEY). */
+export function hasDependencyLinksReadback(context: Record<string, unknown>): boolean {
+  const record = context[DEPENDENCY_LINKS_READBACK_KEY];
+  return Boolean(record && typeof record === 'object' && (record as { authoritative?: unknown }).authoritative === true);
+}
+
+/**
+ * Whether the plan's GitHub links can be trusted as its dependencies: every link was written at
+ * publish. A plan with no recorded link sync qualifies when it records no dependency (links were
+ * never needed) or when an earlier read-back of it succeeded (the dependencies it records were read
+ * from GitHub); one that records dependencies but neither never wrote them.
+ */
+export function planDependencyLinksAuthority(dependencyLinks: unknown, hasStoredDependencies: boolean, readBackBefore = false):
   { authoritative: true } | { authoritative: false; reason: string } {
   const result = dependencyLinks as Partial<PlanDependencyLinksResult> | null | undefined;
   if (result && Array.isArray(result.links)) {
@@ -86,15 +100,15 @@ export function planDependencyLinksAuthority(dependencyLinks: unknown, hasStored
       ? { authoritative: false, reason: `${failed} GitHub "blocked by" link${failed === 1 ? ' was' : 's were'} not created at publish; the stored dependencies stay authoritative.` }
       : { authoritative: true };
   }
-  return hasStoredDependencies
+  return hasStoredDependencies && !readBackBefore
     ? { authoritative: false, reason: 'The plan\'s GitHub "blocked by" links were not recorded at publish; the stored dependencies stay authoritative.' }
     : { authoritative: true };
 }
 
 /** What get_plan reports about read-back: which copy of the dependencies is authoritative. */
-export function summarizePlanDependencyReadback(context: { dependencyLinks?: unknown }, stored: { hasStoredDependencies: boolean; enabled: boolean }) {
+export function summarizePlanDependencyReadback(context: Record<string, unknown>, stored: { hasStoredDependencies: boolean; enabled: boolean }) {
   if (!stored.enabled) return { enabled: false, authoritative: 'database', reason: 'plan_dependency_links_readback is off.' };
-  const authority = planDependencyLinksAuthority(context.dependencyLinks, stored.hasStoredDependencies);
+  const authority = planDependencyLinksAuthority(context.dependencyLinks, stored.hasStoredDependencies, hasDependencyLinksReadback(context));
   return authority.authoritative
     ? { enabled: true, authoritative: 'github', reason: null }
     : { enabled: true, authoritative: 'database', reason: authority.reason };
@@ -177,7 +191,9 @@ export async function readBackPlanDependencyLinks(draftId: string, options: Plan
   const rows: PlanIssueRow[] = await database('plan_issues').where({ draft_id: draftId })
     .select('issue_number', 'status', 'depends_on_issues').orderBy('id');
   const stored = new Map(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)]));
-  const authority = planDependencyLinksAuthority(parseContext(draft.context_config).dependencyLinks, [...stored.values()].some(list => list.length > 0));
+  const context = parseContext(draft.context_config);
+  const authority = planDependencyLinksAuthority(context.dependencyLinks, [...stored.values()].some(list => list.length > 0),
+    hasDependencyLinksReadback(context));
   if (!authority.authoritative) return { status: 'not_authoritative', reason: authority.reason };
 
   const pendingRows = new Set(rows.filter(row => row.status === PENDING).map(row => row.issue_number));
@@ -220,33 +236,99 @@ export async function readBackPlanDependencyLinks(draftId: string, options: Plan
   return { status: 'applied', changed, dependsOn, externalBlockers };
 }
 
+/** Thrown inside the store transaction to roll back an issue whose two representations could not both change. */
+class ReadBackConflict extends Error {}
+
+/**
+ * Stores what was read. Without an execution (a plan start) only the plan rows of still-pending issues change.
+ * With one, the execution row is locked as the scheduler's claim locks it, and the execution and plan rows are
+ * read again under that lock: an issue claimed, started or settled while the links were read keeps both its
+ * plan prerequisites and its execution prerequisites; an issue still unstarted gets both, or (on a conflict
+ * that the lock cannot rule out) the whole pass changes nothing.
+ */
 async function storeReadBack(database: Knex, input: { draftId: string; rows: readonly PlanIssueRow[]; queue: EpicExecutionQueue | null;
   dependsOn: ReadonlyMap<number, number[]>; externalBlockers: ReadonlyMap<number, EpicExternalBlocker[]> }): Promise<number[]> {
-  const { draftId, rows, queue } = input;
+  const { draftId, queue } = input;
   const changed = new Set<number>();
   const work = async (trx: Knex) => {
+    changed.clear();
+    const locked = queue ? await lockExecution(trx, draftId, queue) : null;
+    if (queue && !locked) return;
+    const scope: StoreScope = { trx, draftId, rows: locked?.rows ?? input.rows, current: locked?.current ?? null,
+      external: locked ? await hasExternalBlockersColumn(trx) : false };
     for (const [issue, prerequisites] of input.dependsOn) {
-      const row = rows.find(candidate => candidate.issue_number === issue);
-      if (!row || sameNumbers(parseDependsOnIssues(row.depends_on_issues), prerequisites)) continue;
-      // Only a still-unstarted issue is rewired; prerequisites that were never published are kept as recorded.
-      const updated = await trx('plan_issues').where({ draft_id: draftId, issue_number: issue, status: PENDING })
-        .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues)) });
-      if (updated) changed.add(issue);
+      if (locked && !locked.eligible.has(issue)) continue;
+      if (await storeIssue(scope, issue, prerequisites, input.externalBlockers.get(issue) ?? [])) changed.add(issue);
     }
-    if (!queue || queue.mode !== 'graph') return;
-    const external = await hasExternalBlockersColumn(trx);
-    for (const item of queue.items) {
-      const prerequisites = input.dependsOn.get(item.issueNumber);
-      const blockers = input.externalBlockers.get(item.issueNumber);
-      if (!prerequisites || !blockers) continue;
-      if (sameNumbers(item.dependsOn, prerequisites) && sameBlockers(item.externalBlockers, blockers)) continue;
-      const updated = await ownedIssue(trx, queue, item).whereNull('dispatched_at').where({ state: 'pending' })
-        .update({ depends_on: JSON.stringify(prerequisites), ...(external ? { external_blockers: JSON.stringify(blockers) } : {}), updated_at: Date.now() });
-      if (updated) changed.add(item.issueNumber);
-    }
+    await recordReadBack(trx, draftId);
   };
-  await ((database as Knex.Transaction).isTransaction ? work(database) : database.transaction(trx => work(trx)));
+  try {
+    await ((database as Knex.Transaction).isTransaction ? work(database) : database.transaction(trx => work(trx)));
+  } catch (error) {
+    if (!(error instanceof ReadBackConflict)) throw error;
+    logger.warn({ draftId, error: error.message }, 'A plan issue started while its GitHub "blocked by" links were stored; nothing changed');
+    return [];
+  }
   return [...changed].sort((left, right) => left - right);
+}
+
+type StoreScope = { trx: Knex; draftId: string; rows: readonly PlanIssueRow[]; current: EpicExecutionQueue | null; external: boolean };
+
+/**
+ * One read issue: its execution row (when there is an execution) and its plan row. The execution row changes first;
+ * when it cannot, the plan row is left alone, and a plan row that cannot follow a changed execution row undoes both.
+ * Returns whether anything changed.
+ */
+async function storeIssue({ trx, draftId, rows, current, external }: StoreScope, issue: number, prerequisites: number[],
+  blockers: EpicExternalBlocker[]): Promise<boolean> {
+  const item = current?.items.find(candidate => candidate.issueNumber === issue && candidate.dispatchedAt === null && !isSettled(candidate));
+  if (current && !item) return false;
+  let changed = false;
+  if (item && !(sameNumbers(item.dependsOn, prerequisites) && sameBlockers(item.externalBlockers, blockers))) {
+    const updated = await ownedIssue(trx, current!, item).whereNull('dispatched_at').where({ state: 'pending' })
+      .update({ depends_on: JSON.stringify(prerequisites), ...(external ? { external_blockers: JSON.stringify(blockers) } : {}), updated_at: Date.now() });
+    // Claimed although the lock is held: the plan row must not change alone.
+    if (!updated) return false;
+    changed = true;
+  }
+  const row = rows.find(candidate => candidate.issue_number === issue);
+  if (!row || sameNumbers(parseDependsOnIssues(row.depends_on_issues), prerequisites)) return changed;
+  // Only a still-unstarted issue is rewired; prerequisites that were never published are kept as recorded.
+  const updated = await trx('plan_issues').where({ draft_id: draftId, issue_number: issue, status: PENDING })
+    .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues)) });
+  // The execution row changed but the plan row did not: undo both.
+  if (!updated && item) throw new ReadBackConflict(`Issue #${issue} changed while its links were stored.`);
+  return changed || updated > 0;
+}
+
+/**
+ * Locks an active graph execution's row (as the scheduler's claim does) and reads it and the plan rows again
+ * under the lock; null when the execution is no longer the plan's active graph one.
+ */
+async function lockExecution(trx: Knex, draftId: string, queue: EpicExecutionQueue):
+  Promise<{ current: EpicExecutionQueue; rows: PlanIssueRow[]; eligible: Set<number> } | null> {
+  const locked = await trx('epic_execution_queues').where({ draft_id: draftId, execution_id: queue.executionId, status: 'active' })
+    .forUpdate().first('draft_id');
+  if (!locked) return null;
+  const current = await getEpicExecutionQueue(draftId, { database: trx });
+  if (current?.executionId !== queue.executionId || current.mode !== 'graph') return null;
+  const rows: PlanIssueRow[] = await trx('plan_issues').where({ draft_id: draftId }).forUpdate()
+    .select('issue_number', 'status', 'depends_on_issues').orderBy('id');
+  return { current, rows, eligible: new Set(unstartedQueueIssues(current, rows)) };
+}
+
+/**
+ * Records a successful read-back on a plan whose authority does not come from a link sync at publish
+ * (it was published without dependencies), so the dependencies it imports keep it authoritative.
+ */
+async function recordReadBack(trx: Knex, draftId: string): Promise<void> {
+  const draft = await trx('task_drafts').where({ draft_id: draftId }).forUpdate().first('context_config');
+  if (!draft) return;
+  const context = parseContext(draft.context_config);
+  const links = context.dependencyLinks as Partial<PlanDependencyLinksResult> | null | undefined;
+  if ((links && Array.isArray(links.links)) || hasDependencyLinksReadback(context)) return;
+  await trx('task_drafts').where({ draft_id: draftId })
+    .update({ context_config: JSON.stringify({ ...context, [DEPENDENCY_LINKS_READBACK_KEY]: { authoritative: true, at: Date.now() } }) });
 }
 
 /**
