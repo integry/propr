@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
 import { parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
+import { EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, isEpicOnComplete, type EpicOnComplete } from '@propr/shared';
 import {
   buildNormalizedUltrafixUpdate,
   ULTRAFIX_GOAL_MAX,
@@ -18,6 +19,8 @@ export class ExecutionSettingsContextConfigError extends Error {}
 export type DraftExecutionConfig = Partial<TaskDraftConfig> & {
   useEpic?: boolean;
   autoMerge?: boolean;
+  /** What happens to the epic PR when the epic completes: `none` (default), `review` or `merge`. */
+  epicOnComplete?: EpicOnComplete;
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
@@ -56,6 +59,24 @@ function parseOptionalBoolean(value: unknown, fieldName: string): boolean | unde
   if (value === undefined) return undefined;
   if (typeof value !== 'boolean') throw new ExecutionSettingsValidationError(`${fieldName} must be a boolean`);
   return value;
+}
+
+function parseOptionalEpicOnComplete(value: unknown): EpicOnComplete | undefined {
+  if (value === undefined) return undefined;
+  if (!isEpicOnComplete(value)) {
+    throw new ExecutionSettingsValidationError(`epicOnComplete must be one of: ${EPIC_ON_COMPLETE_VALUES.join(', ')}`);
+  }
+  return value;
+}
+
+/**
+ * Sets `epicOnComplete` when the request names it. A policy other than `none` is refused unless the
+ * plan (after this update) uses an epic; a stored policy on a plan whose epic is turned off has no effect.
+ */
+function applyEpicOnComplete(config: DraftExecutionConfig, epicOnComplete: EpicOnComplete | undefined): DraftExecutionConfig {
+  if (epicOnComplete === undefined) return config;
+  if (epicOnComplete !== 'none' && config.useEpic !== true) throw new ExecutionSettingsValidationError(EPIC_ON_COMPLETE_REQUIRES_EPIC);
+  return { ...config, epicOnComplete };
 }
 
 function validateUltrafixSettings(body: Record<string, unknown>): void {
@@ -126,6 +147,7 @@ export function buildUpdatedExecutionConfig(
 ): DraftExecutionConfig {
   const useEpic = parseOptionalBoolean(body.useEpic, 'useEpic');
   const autoMerge = parseOptionalBoolean(body.autoMerge, 'autoMerge');
+  const epicOnComplete = parseOptionalEpicOnComplete(body.epicOnComplete);
   validateUltrafixSettings(body);
 
   const nextUltrafixConfig = resolveNextUltrafixConfig(existingConfig, body);
@@ -136,12 +158,12 @@ export function buildUpdatedExecutionConfig(
     throw new ExecutionSettingsValidationError('runUltrafix must be true when ultrafixGoal or ultrafixMaxCycles is set');
   }
 
-  return applyOptionalExecutionBooleans({
+  return applyEpicOnComplete(applyOptionalExecutionBooleans({
     ...existingConfig,
     ...nextUltrafixConfig,
     ...resolveNextUltrafixValidation(existingConfig, body),
     ...resolveNextSpendCeiling(existingConfig, body)
-  }, existingConfig, useEpic, autoMerge);
+  }, existingConfig, useEpic, autoMerge), epicOnComplete);
 }
 
 /** `ultrafixValidation`: absent keeps the stored mode; null clears it so the instance value applies. */
@@ -197,7 +219,7 @@ export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecu
 export async function persistDraftExecutionSettings(
   database: Knex | Knex.Transaction,
   draftId: string,
-  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles' | 'ultrafixValidation'>
+  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'epicOnComplete' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles' | 'ultrafixValidation'>
 ): Promise<DraftExecutionConfig | null> {
   const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
   if (!Object.keys(body).length) return null;

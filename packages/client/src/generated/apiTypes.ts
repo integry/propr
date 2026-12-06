@@ -540,6 +540,8 @@ export interface ExecutionSettings {
   success: boolean;
   useEpic: boolean;
   autoMerge: boolean;
+  /** What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic. */
+  epicOnComplete: "none" | "review" | "merge";
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;
@@ -1033,6 +1035,8 @@ export interface ImplementPlanIssueRequest {
   model_name?: string;
   useEpic?: boolean;
   autoMerge?: boolean;
+  /** The plan's epic finalization policy, stored on the plan: `none` (default), `review` or `merge` (both mark the epic pull request ready for review when the epic completes). A value other than `none` without an epic is refused (400). */
+  epicOnComplete?: "none" | "review" | "merge";
   epicExecution?: "sequential" | "graph";
   maxParallel?: number;
   max_cost_usd?: number;
@@ -2398,6 +2402,8 @@ export interface TaskSummary {
 export interface UpdateExecutionSettingsRequest {
   useEpic?: boolean;
   autoMerge?: boolean;
+  /** What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic. */
+  epicOnComplete?: "none" | "review" | "merge";
   runUltrafix?: boolean | null;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
@@ -2489,7 +2495,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2532,7 +2538,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

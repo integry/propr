@@ -5,7 +5,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
-import { agentSupportsSavedModel, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
+import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
 import {
   DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES, GOAL_BASE_BRANCH_MAX_LENGTH, GOAL_LAUNCH_STRATEGIES, MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
@@ -13,7 +13,7 @@ import {
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
-import { persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
+import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { createGoalRoutes } from '../routes/goalRoutes.js';
 import type { createTaskSubmissionRoutes } from '../routes/taskSubmissionRoutes.js';
 import type { ReadinessEvaluator } from '../routes/pullRequestReadinessRoutes.js';
@@ -615,12 +615,34 @@ export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, han
 /** Dispatch, authorization and access recording for one call live beside the catalog. */
 export { executeTool } from './toolExecution.js';
 
+/**
+ * The finalization policy an epic start runs with: the requested one, else the policy already stored
+ * on the plan, which the start retains (`persistDraftExecutionSettings` keeps omitted keys).
+ */
+async function effectiveEpicOnComplete(db: ToolDeps['db'], args: Args): Promise<EpicOnComplete> {
+  if (args.epicOnComplete !== undefined) return resolveEpicOnComplete(args.epicOnComplete);
+  const draft = await db('task_drafts').where({ draft_id: args.planId }).first('context_config');
+  return resolveEpicOnComplete(draft ? parseExistingExecutionConfig(draft.context_config).epicOnComplete : undefined);
+}
+
+/**
+ * Epic finalization starts Ultrafix on the epic pull request (`review`, `merge`) and hands it to
+ * auto-merge (`merge`), so it needs the same scopes as `runUltrafix` and `autoMerge`.
+ */
+function requireEpicFinalizationScopes(principal: McpPrincipal, epicOnComplete: EpicOnComplete, policy: Pick<McpPolicy, 'requireScope'>): void {
+  if (epicOnComplete === 'none') return;
+  policy.requireScope(principal, 'review');
+  if (epicOnComplete === 'merge') policy.requireScope(principal, 'merge');
+}
+
 /** Validate the selection before claiming issues or making GitHub changes. */
 async function validatePlanImplementation(principal: McpPrincipal, args: Args,
   { db, policy }: Pick<ToolDeps, 'db' | 'policy'>,
 ) {
   if (args.autoMerge) policy.requireScope(principal, 'merge');
   if (args.runUltrafix) policy.requireScope(principal, 'review');
+  if (args.epicOnComplete && args.epicOnComplete !== 'none' && !args.useEpic) throw new McpError('INVALID_INPUT', EPIC_ON_COMPLETE_REQUIRES_EPIC);
+  if (args.useEpic) requireEpicFinalizationScopes(principal, await effectiveEpicOnComplete(db, args), policy);
   if (new Set(args.issues).size !== args.issues.length) throw new McpError('INVALID_INPUT', 'Select each issue only once.');
   // Reject comparisons before any claims or GitHub calls.
   planEpicDispatch({ issues: args.issues, planOrder: args.issues, useEpic: args.useEpic,
@@ -693,8 +715,8 @@ export function addPlanImplementationTool(
   tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>, target: McpTool['target'],
 ): void {
   const { db, policy } = deps;
-  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. Paused plans hold the next issue. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue.', scope: 'execute', target,
-    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), ultrafixValidation: ultrafixValidationSchema.describe('Plan setting: when the Ultrafix loops of this plan\'s pull requests validate findings before a fix (off, static, on_stall); passed to their automatic /ultrafix as validate=. Omitted: the stored plan setting, else the instance ultrafix_validation.'), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
+  tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. Paused plans hold the next issue. epicOnComplete (epics only) sets what happens to the epic pull request when the epic completes: none (default) leaves it a draft, review and merge mark it ready for review and start Ultrafix on it once; when Ultrafix reaches its goal, merge merges it through auto-merge and review notifies that it is ready to merge, and any other loop end notifies that it needs attention. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue.', scope: 'execute', target,
+    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('What happens to the epic pull request when the epic completes: none (default, it stays a draft), review (marked ready for review, Ultrafix runs, then a ready-to-merge notification) or merge (the same, but merged through auto-merge once Ultrafix reaches its goal). Epics only.'), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), ultrafixValidation: ultrafixValidationSchema.describe('Plan setting: when the Ultrafix loops of this plan\'s pull requests validate findings before a fix (off, static, on_stall); passed to their automatic /ultrafix as validate=. Omitted: the stored plan setting, else the instance ultrafix_validation.'), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
       const available = await validatePlanImplementation(principal, args, deps);
       const graphInput = await planGraphInput(db, args);
       const dispatch = planEpicDispatch({ issues: args.issues, planOrder: available.map(issue => issue.issue_number),
@@ -736,7 +758,7 @@ export function addPlanImplementationTool(
         if (queuedMode && previous?.status === 'active') throw activeEpicQueueRefusal(previous);
         // Planner Studio reads these from the draft; record what this start runs with, committed with the start itself.
         await persistDraftExecutionSettings(tx, args.planId, { useEpic: args.useEpic, autoMerge: args.autoMerge,
-          runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
+          epicOnComplete: args.epicOnComplete, runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
         if (queuedMode) {
           const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
             issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,

@@ -129,6 +129,7 @@ const DRAFT_CONTEXT_FIELD_VALIDATORS = {
   lastPreviewError: (value: unknown) => typeof value === 'string',
   useEpic: (value: unknown) => typeof value === 'boolean',
   autoMerge: (value: unknown) => typeof value === 'boolean',
+  epicOnComplete: (value: unknown) => value === 'none' || value === 'review' || value === 'merge',
   runUltrafix: (value: unknown) => typeof value === 'boolean',
   ultrafixGoal: (value: unknown) => value === null || isFiniteNumber(value),
   ultrafixMaxCycles: (value: unknown) => value === null || isFiniteNumber(value),

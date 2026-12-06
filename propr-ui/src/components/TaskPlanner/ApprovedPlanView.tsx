@@ -7,7 +7,7 @@ import RevisePlanDialog from './RevisePlanDialog';
 import PlanIssuesManager from './PlanIssuesManager';
 import { getDraftDisplayName } from './planDisplayName';
 import { ApprovedPlanHeader } from './ApprovedPlanHeader';
-import { PlanTask, reviseDraft, pauseDraft, resumeDraft, updateExecutionSettings, type UltrafixValidationSetting } from '../../api/plannerApi';
+import { PlanTask, reviseDraft, pauseDraft, resumeDraft, updateExecutionSettings, type EpicOnComplete, type UltrafixValidationSetting } from '../../api/plannerApi';
 import { PlanIssue } from '../../api/planIssuesApi';
 import { PlanFooterStats } from './ApprovedPlanFooter';
 import { buildFooterStats, buildCreationFooterStats, type FooterStats } from './approvedPlanFooterStats';
@@ -49,6 +49,9 @@ async function persistExecutionSetting(draftId: string, update: Parameters<typeo
   return updateExecutionSettings(draftId, update);
 }
 
+/** The plan's stored epic finalization policy; absent means `none`. */
+const storedEpicOnComplete = (draft: DraftWithPlan): EpicOnComplete => draft.context_config?.epicOnComplete ?? 'none';
+
 export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   draft,
   onRefetch,
@@ -71,6 +74,7 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   const [initialSettings] = useState(() => initialExecutionSettings(draft.context_config));
   const [useEpic, setUseEpic] = useState(initialSettings.useEpic);
   const [autoMerge, setAutoMerge] = useState(initialSettings.autoMerge);
+  const [epicOnComplete, setEpicOnComplete] = useState<EpicOnComplete>(() => storedEpicOnComplete(draft));
   const [runUltrafix, setRunUltrafix] = useState(initialSettings.runUltrafix);
   const [ultrafixGoal, setUltrafixGoal] = useState<number | null>(initialSettings.ultrafixGoal);
   const [ultrafixMaxCycles, setUltrafixMaxCycles] = useState<number | null>(initialSettings.ultrafixMaxCycles);
@@ -184,6 +188,18 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
     finally { setPendingExecutionSettingsSaves((count) => Math.max(0, count - 1)); }
   }, [addToast, autoMerge, draft.draft_id, isDemoMode]);
 
+  const handleEpicOnCompleteChange = useCallback(async (value: EpicOnComplete) => {
+    if (isDemoMode) return;
+    const previousValue = epicOnComplete;
+    setEpicOnComplete(value);
+    setPendingExecutionSettingsSaves((count) => count + 1);
+    try {
+      const saved = await persistExecutionSetting(draft.draft_id, { epicOnComplete: value });
+      setEpicOnComplete(saved.epicOnComplete ?? 'none');
+    } catch (err) { setEpicOnComplete(previousValue); addToast({ type: 'error', message: (err as Error).message || 'Failed to save epic completion setting', duration: 5000 }); }
+    finally { setPendingExecutionSettingsSaves((count) => Math.max(0, count - 1)); }
+  }, [addToast, draft.draft_id, epicOnComplete, isDemoMode]);
+
   const handleRunUltrafixChange = useCallback(async (value: boolean) => {
     if (isDemoMode) return;
     const previousValue = runUltrafix;
@@ -238,7 +254,7 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="h-full bg-white overflow-hidden flex flex-col">
       <ApprovedPlanHeader planName={planName} draftStatus={draft.status} isPaused={isPaused} pauseReason={pauseReason} repository={repository} baseBranch={baseBranch} initialPrompt={draft.initial_prompt} isPauseLoading={isPauseLoading} isRevising={isRevising} isDeleting={isDeleting} repoUrl={repoUrl} onPauseResume={handlePauseResume} onRevise={() => { if (!isDemoMode && !isCreatingIssues) setShowReviseDialog(true); }} onDelete={() => { if (!isDemoMode) setShowDeleteDialog(true); }} isReadOnly={isDemoMode} isCreatingIssues={isCreatingIssues} />
       <div className="flex-1 overflow-auto p-4">
-        <PlanIssuesManager draftId={draft.draft_id} repository={repository} tasks={tasks} onRefresh={onRefetch} onIssuesChange={handleIssuesChange} onCountsChange={setIssueCounts} refreshKey={refreshKey} useEpic={useEpic} autoMerge={autoMerge} onUseEpicChange={handleUseEpicChange} onAutoMergeChange={handleAutoMergeChange} runUltrafix={runUltrafix} ultrafixGoal={ultrafixGoal} ultrafixMaxCycles={ultrafixMaxCycles} onRunUltrafixChange={handleRunUltrafixChange} onUltrafixGoalChange={handleUltrafixGoalChange} onUltrafixMaxCyclesChange={handleUltrafixMaxCyclesChange} ultrafixValidation={ultrafixValidation} onUltrafixValidationChange={handleUltrafixValidationChange} draftStatus={draft.status} onCreationComplete={handleCreationComplete} onCreationProgressChange={setCreationProgress} isSavingExecutionSettings={isSavingExecutionSettings} isReadOnly={isDemoMode} notificationIntent={notificationIntent} onNotificationIntentConsumed={onNotificationIntentConsumed} onPauseStateChange={handlePauseStateChange} />
+        <PlanIssuesManager draftId={draft.draft_id} repository={repository} tasks={tasks} onRefresh={onRefetch} onIssuesChange={handleIssuesChange} onCountsChange={setIssueCounts} refreshKey={refreshKey} useEpic={useEpic} autoMerge={autoMerge} onUseEpicChange={handleUseEpicChange} onAutoMergeChange={handleAutoMergeChange} epicOnComplete={epicOnComplete} onEpicOnCompleteChange={handleEpicOnCompleteChange} runUltrafix={runUltrafix} ultrafixGoal={ultrafixGoal} ultrafixMaxCycles={ultrafixMaxCycles} onRunUltrafixChange={handleRunUltrafixChange} onUltrafixGoalChange={handleUltrafixGoalChange} onUltrafixMaxCyclesChange={handleUltrafixMaxCyclesChange} ultrafixValidation={ultrafixValidation} onUltrafixValidationChange={handleUltrafixValidationChange} draftStatus={draft.status} onCreationComplete={handleCreationComplete} onCreationProgressChange={setCreationProgress} isSavingExecutionSettings={isSavingExecutionSettings} isReadOnly={isDemoMode} notificationIntent={notificationIntent} onNotificationIntentConsumed={onNotificationIntentConsumed} onPauseStateChange={handlePauseStateChange} />
       </div>
       <PlanFooterStats stats={footerStats} creation={creationStats} onRefresh={handleRefresh} />
       <DeletePlanDialog isOpen={showDeleteDialog} onClose={() => setShowDeleteDialog(false)} onConfirm={handleDeletePlanConfirm} isLoading={isDeleting} />

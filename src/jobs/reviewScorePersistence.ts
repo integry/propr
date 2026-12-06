@@ -2,7 +2,8 @@ import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
 import { db, recordReviewScores, type ReviewScoreEpicProgress, type ReviewScoreInput } from '@propr/core';
-import { effectiveReviewScore, type EffectiveReviewScore } from './reviewCommentFormatter.js';
+import { effectiveReviewScore } from './reviewCommentFormatter.js';
+import { jobReachedGoal, positiveInteger } from './reviewGoalRule.js';
 
 interface ScoredReviewResult {
     assignment: { agentAlias: string; model: string; physicalAgentAlias?: string; physicalModel?: string };
@@ -23,30 +24,6 @@ export interface ReviewScoreContext {
     ultrafix?: { ultrafixCycle?: unknown; ultrafixGoal?: unknown };
     /** Epic progress when the reviewed pull request is an epic PR whose plan resolved. */
     epic?: ReviewScoreEpicProgress;
-}
-
-const positiveInteger = (value: unknown): number | null => {
-    const number = typeof value === 'string' && value.trim() ? Number(value) : value;
-    return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : null;
-};
-
-/**
- * Whether the review job reached the Ultrafix goal, by the rules the loop
- * applies to the job's combined result (`getPendingReviewState`,
- * `hasReviewReachedGoal`): every reviewer must post a complete, valid, scored
- * review, a blocker from any reviewer takes precedence, and the job's score is
- * its lowest reviewer's, as the PR status shows it (`latestReviewRound`). One
- * reviewer's clean or higher score cannot pass a cycle another reviewer
- * blocked or scored below the goal, whichever posted last.
- */
-function jobReachedGoal(
-    results: readonly ScoredReviewResult[], reviews: ReadonlyArray<EffectiveReviewScore | null>, goal: number,
-): boolean {
-    if (results.length === 0) return false;
-    const complete = results.every((result, index) =>
-        result.analysisResult.success && result.commentId !== undefined && !result.isPartial && reviews[index] !== null);
-    if (!complete || reviews.some(review => review!.blockerCount > 0)) return false;
-    return reviews.every(review => review!.score >= goal);
 }
 
 /**

@@ -39,6 +39,10 @@ const mockGateAutoMergeArming = mock.fn(async (_input: Record<string, unknown>) 
 let escalationEnabled = false;
 let stallLimit = 4;
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts); here only that every loop end reaches it.
+const mockFinalizeEpicPullRequest = mock.fn(async (..._args: unknown[]) => null);
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: mockFinalizeEpicPullRequest } });
+const lastEpicFinalization = () => mockFinalizeEpicPullRequest.mock.calls.at(-1)?.arguments[0] as Record<string, unknown> | undefined;
 await mock.module('@propr/core', {
     namedExports: {
         ...admissionNesting,
@@ -352,6 +356,8 @@ describe('Ultrafix continuation entry point', () => {
         assert.notEqual(state?.completionStatus, 'succeeded');
         assert.equal(state?.completionStatus, 'failed');
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls, 'a partial epic review never arms auto-merge');
+        assert.deepEqual({ pr: lastEpicFinalization()?.pullRequestNumber, outcome: lastEpicFinalization()?.outcome, score: lastEpicFinalization()?.score },
+            { pr: 47, outcome: 'epic_incomplete', score: 9 }, 'the epic finalization learns the loop did not succeed');
     });
 
     test('a continuation without the review\'s epic flag is held to the partial epic progress the loop retained', async () => {
@@ -391,6 +397,10 @@ describe('Ultrafix continuation entry point', () => {
             currentReviewCommentIds: [206], currentReviewResultCount: 1,
         });
         assert.equal(result.outcome, 'goal_reached');
+        // The epic's finalization policy decides the merge or the notification from here.
+        assert.deepEqual({ pr: lastEpicFinalization()?.pullRequestNumber, outcome: lastEpicFinalization()?.outcome, score: lastEpicFinalization()?.score,
+            goal: lastEpicFinalization()?.goal, currentJobId: lastEpicFinalization()?.currentJobId },
+        { pr: 48, outcome: 'goal_reached', score: 9, goal: 8, currentJobId: 'completed-epic-complete-review-job' });
     });
 
     test('a partial clean review cannot complete Ultrafix or re-enable auto-merge', async () => {

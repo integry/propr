@@ -1,4 +1,5 @@
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
+import { withoutProprReviewCheckRunListing, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -234,7 +235,7 @@ interface CheckRun extends ListedCheckRunDetails {
 }
 interface CheckRunPage { total_count?: number; check_runs?: CheckRun[] }
 
-/** The head's check runs, at most MAX_CHECK_PAGES pages (readCheckPages). */
+/** The head's check runs, at most MAX_CHECK_PAGES pages (readCheckPages), less ProPR's own review status, which is not CI (proprReviewCheck.ts). */
 async function loadCheckRuns(
     github: PullRequestStatusGitHub, owner: string, repo: string, ref: string,
 ): Promise<{ runs: CheckRun[]; complete: boolean; total: number }> {
@@ -243,7 +244,7 @@ async function loadCheckRuns(
         const runs = data.check_runs ?? [];
         return { items: runs, total: data.total_count ?? runs.length };
     });
-    return { runs: items, complete, total: Math.max(listed, items.length) };
+    return { ...withoutProprReviewCheckRunListing({ runs: items, total: Math.max(listed, items.length) }), complete };
 }
 
 interface LegacyStatusContext { context?: string; state?: string }
@@ -259,6 +260,7 @@ const LEGACY_PLACEHOLDER = 'commit status';
 /**
  * The head's legacy commit statuses, at most MAX_CHECK_PAGES pages
  * (readCheckPages). The combined state comes with every page; the first is kept.
+ * ProPR's own review status is dropped, as it is not CI (proprReviewCheck.ts).
  */
 async function loadLegacyStatuses(github: PullRequestStatusGitHub, owner: string, repo: string, ref: string): Promise<LegacyStatuses> {
     let state = 'pending';
@@ -268,7 +270,7 @@ async function loadLegacyStatuses(github: PullRequestStatusGitHub, owner: string
         const statuses = Array.isArray(data.statuses) ? data.statuses : [];
         return { items: statuses, total: data.total_count ?? statuses.length };
     });
-    return { state, statuses: items, complete, total: Math.max(total, items.length) };
+    return { ...withoutProprReviewStatuses({ state, statuses: items, total: Math.max(total, items.length) }), complete };
 }
 
 /**

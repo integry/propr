@@ -1,6 +1,7 @@
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { isAutoCiFollowupEnabledForRepository, getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
+import { isProprReviewCheckRun, isProprReviewStatusContext } from './proprReviewCheck.js';
 import { isFailingCheckRunConclusion, postCiFailureFollowup, type CiFailureEvidence } from './ciFailureFollowup.js';
 
 /** Reconcile failures observed while waiting for CI, including missed webhooks. */
@@ -17,7 +18,7 @@ export async function recoverCiFailureFollowups(
         owner, repo, ref: headSha, per_page: 100,
     });
     const failures: CiFailureEvidence[] = checks
-        .filter(check => check.status === 'completed' && isFailingCheckRunConclusion(check.conclusion))
+        .filter(check => check.status === 'completed' && isFailingCheckRunConclusion(check.conclusion) && !isProprReviewCheckRun(check))
         .map(check => ({
             kind: 'check_run', name: check.name, state: check.conclusion!, sha: headSha,
             source: `check-run:${check.name || check.id}`, checkRunId: check.id,
@@ -28,7 +29,7 @@ export async function recoverCiFailureFollowups(
     // Statuses are newest first; a superseded failure must never start work.
     const seen = new Set<string>();
     for (const status of statuses) {
-        if (seen.has(status.context)) continue;
+        if (seen.has(status.context) || isProprReviewStatusContext(status)) continue;
         seen.add(status.context);
         if (status.state !== 'failure' && status.state !== 'error') continue;
         failures.push({

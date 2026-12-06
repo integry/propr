@@ -67,6 +67,8 @@ export interface FailedStatusCheckRun {
 export interface ListedCheckRunDetails {
     id?: number;
     name?: string;
+    /** Set by the App that created the run; ProPR marks its own review status with it. */
+    external_id?: string | null;
     status: string;
     conclusion: string | null;
     details_url?: string | null;

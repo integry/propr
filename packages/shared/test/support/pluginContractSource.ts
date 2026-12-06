@@ -35,6 +35,8 @@ export const PLUGIN_EVENT_PAYLOAD_INTERFACES: Record<string, string> = {
   'pull_request.ultrafix_ended': 'UltrafixEndedEventPayload',
   'epic_queue.advanced': 'EpicQueueAdvancedEventPayload',
   'epic_queue.blocked': 'EpicQueueBlockedEventPayload',
+  'epic_queue.finalization_failed': 'EpicQueueFinalizationFailedEventPayload',
+  'epic_queue.finalized': 'EpicQueueFinalizedEventPayload',
   'plan_issue.status_changed': 'PlanIssueStatusChangedEventPayload',
   'task.queued': 'TaskEventPayload',
   'task.started': 'TaskEventPayload',

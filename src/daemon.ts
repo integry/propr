@@ -53,7 +53,7 @@ import { sweepPushRescues } from './daemon/rescueRefSweep.js';
 import { scheduleWorktreeSweep } from './daemon/worktreeSweep.js';
 import { scheduleAgentRunSweeps } from './agentRunScheduler.js';
 import { scheduleUltrafixResumeSweep } from './daemon/ultrafixResumeSweep.js';
-import { scheduleEpicMergeProgressRetrySweep } from './daemon/epicMergeProgressRetrySweep.js';
+import { addEpicRetrySweeps } from './daemon/epicFinalizationRetrySweep.js';
 import { scheduleNoChangeCompletionRecoverySweep } from './daemon/noChangeCompletionRecoverySweep.js';
 import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoMergeSweep.js';
 import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
@@ -234,7 +234,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     // without the API server and with polling off does not wait for a webhook.
     const canAdmitWork = async () => !await readAgentIntakeBlocker(redisClient);
     producers.add('Ultrafix resume sweep', () => scheduleUltrafixResumeSweep(redisClient, { canResume: canAdmitWork }));
-    producers.add('epic merge progress retry sweep', () => scheduleEpicMergeProgressRetrySweep());
+    addEpicRetrySweeps(producers);
     producers.add('no-change completion recovery sweep', () => scheduleNoChangeCompletionRecoverySweep(redisClient));
     producers.add('auto-merge sweep', () => scheduleAutoMergeSweep(undefined, async () => {
         if (await canAdmitWork()) await sweepAutoMergeCandidates();

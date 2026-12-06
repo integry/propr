@@ -3,7 +3,7 @@ import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronDown, ChevronUp, CheckCircle, AlertCircle } from 'lucide-react';
 import { AgentModelPair, PlanIssue } from '../../api/planIssuesApi';
-import { PlanTask, type UltrafixValidationSetting } from '../../api/plannerApi';
+import { PlanTask, type EpicOnComplete, type UltrafixValidationSetting } from '../../api/plannerApi';
 import PlanIssueRow from './PlanIssueRow';
 import { ListSkeleton } from '../ui/Skeleton';
 import SequentialWarningDialog from './SequentialWarningDialog';
@@ -39,7 +39,7 @@ interface PlanIssuesManagerProps {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
-  onUseEpicChange?: (value: boolean) => void;
+  onUseEpicChange?: (value: boolean) => void; epicOnComplete?: EpicOnComplete; onEpicOnCompleteChange?: (value: EpicOnComplete) => void;
   onAutoMergeChange?: (value: boolean) => void;
   onRunUltrafixChange?: (value: boolean) => void;
   onUltrafixGoalChange?: (value: number | null) => void;
@@ -124,7 +124,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
   draftId, repository, tasks, onRefresh, onViewPlanClick, onIssuesChange, onCountsChange,
   refreshKey,
   useEpic, autoMerge, runUltrafix, ultrafixGoal, ultrafixMaxCycles,
-  onUseEpicChange, onAutoMergeChange, onRunUltrafixChange, onUltrafixGoalChange, onUltrafixMaxCyclesChange,
+  onUseEpicChange, onAutoMergeChange, epicOnComplete, onEpicOnCompleteChange, onRunUltrafixChange, onUltrafixGoalChange, onUltrafixMaxCyclesChange,
   ultrafixValidation, onUltrafixValidationChange,
   draftStatus, onCreationComplete, onCreationProgressChange,
   isSavingExecutionSettings = false,
@@ -325,7 +325,7 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
           autoMerge={autoMerge}
           onAutoMergeChange={onAutoMergeChange}
           useEpic={useEpic}
-          onUseEpicChange={onUseEpicChange}
+          onUseEpicChange={onUseEpicChange} epicOnComplete={epicOnComplete} onEpicOnCompleteChange={onEpicOnCompleteChange}
           runUltrafix={runUltrafix}
           onRunUltrafixChange={onRunUltrafixChange}
           ultrafixGoal={ultrafixGoal}

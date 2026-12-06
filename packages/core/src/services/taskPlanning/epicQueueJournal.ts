@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import type { EpicQueueEventType } from '@propr/shared';
+import type { EpicFinalizationResult, EpicQueueEventType, UltrafixOutcome } from '@propr/shared';
 import { appendRepositoryEvent, capRepositoryEventReason, type RepositoryEventInput } from '../repositoryEventJournal.js';
 
 /** The execution fields an epic queue journal event is derived from. */
@@ -60,4 +60,28 @@ export async function journalEpicQueueBlocked(trx: Knex, occurrence: { draftId: 
     issueNumber: occurrence.issueNumber, occurredAt, dedupeKey: null,
     payload: { headIssue: occurrence.issueNumber, blockedReason: capRepositoryEventReason(reason) },
   }));
+}
+
+/**
+ * A step of finalizing the completed execution failed (marking the epic PR ready for review);
+ * the rest of finalization still completed. Recorded once per execution and step.
+ */
+export function epicQueueFinalizationFailedEvent(queue: EpicQueueJournalRef,
+  failure: { step: string; prNumber: number; error: string }, occurredAt: number): RepositoryEventInput {
+  return epicQueueEvent(queue, 'finalization_failed', { occurredAt,
+    payload: { step: failure.step, prNumber: failure.prNumber, error: capRepositoryEventReason(failure.error) },
+    dedupeKey: `epic:${queue.executionId}:finalization_failed:${failure.step}` });
+}
+
+/**
+ * The Ultrafix loop on the completed execution's epic PR ended and the plan's finalization policy
+ * was applied. One event per loop end: the key names the PR and the loop's work epoch, so a
+ * repeated finish of the same loop records nothing, while a loop a person restarts later records its own.
+ */
+export function epicQueueFinalizedEvent(queue: EpicQueueJournalRef,
+  finalization: { prNumber: number; result: EpicFinalizationResult; outcome: UltrafixOutcome; score: number | null; workEpoch: number },
+  occurredAt: number): RepositoryEventInput {
+  return epicQueueEvent(queue, 'finalized', { occurredAt,
+    payload: { prNumber: finalization.prNumber, result: finalization.result, outcome: finalization.outcome, score: finalization.score },
+    dedupeKey: `epic:${queue.executionId}:finalized:${finalization.prNumber}:${finalization.workEpoch}` });
 }

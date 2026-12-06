@@ -669,6 +669,19 @@ test('reviewing or following up on a pull request a person opened does not make 
     assert.equal(await sync(), 'updated', 'an implementation task that produced the pull request is creation evidence');
 });
 
+test('ProPR\'s own review status events refresh nothing', () => {
+    const signalled: Array<[string, string]> = [];
+    setPullRequestStatusCommitSyncRunner((repository, sha) => { signalled.push([repository, sha]); });
+    try {
+        signalPullRequestStatusFromWebhook({ repository: { full_name: REPOSITORY }, sha: 'abc1234', state: 'failure', context: 'ProPR review' }, 'status');
+        signalPullRequestStatusFromWebhook({ repository: { full_name: REPOSITORY },
+            check_run: { name: 'ProPR review', pull_requests: [{ number: PR }] } }, 'check_run');
+    } finally {
+        setPullRequestStatusCommitSyncRunner(null);
+    }
+    assert.deepEqual(signalled, []);
+});
+
 test('a commit status change refreshes the pull requests of its commit', async () => {
     await addTask('issue', 'completed');
     github.checkRuns = [];
