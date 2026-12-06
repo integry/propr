@@ -79,6 +79,7 @@ function getSettingDescription(key: SettingKey): string {
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
     review_status_check_enabled: "Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (on by default)",
+    plan_dependency_links_readback: "Graph epics read the GitHub \"blocked by\" links of unstarted issues at start, resume and retry, and schedule by them (on by default)",
     model_reasoning_level: "Reasoning level for GPT and Claude agents (empty = agent default)",
     pr_review_model: "Model for full PR reviews",
     pr_review_prompt: "Override for the PR review prompt guidance (empty = built-in default)",

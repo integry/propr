@@ -60,6 +60,8 @@ function preflightIssues(rows: readonly PlanIssueRow[]): PlanPreflightIssue[] {
  */
 export async function evaluatePlanPreflight(draftId: string, options: {
   selected?: readonly number[]; mode?: PlanPreflightMode; database?: Knex;
+  /** A cycle the start's read-back of the GitHub "blocked by" links found. */
+  dependencyCycle?: readonly number[] | null;
 } = {}): Promise<PlanPreflightReport | null> {
   const database = options.database ?? db;
   const draft = await database('task_drafts').where({ draft_id: draftId }).first('plan_json', 'context_config');
@@ -76,7 +78,7 @@ export async function evaluatePlanPreflight(draftId: string, options: {
     loadPlanUnattendedMaxIssues(), getConfig<unknown>('default_max_plan_cost_usd', 0),
   ]);
   const result = runPlanPreflight({
-    items: planPreflightItems(draft.plan_json, rows), selected, issues: preflightIssues(rows), mode,
+    items: planPreflightItems(draft.plan_json, rows), selected, issues: preflightIssues(rows), mode, dependencyCycle: options.dependencyCycle,
     settings: {
       maxIssues,
       planSpendCeilingUsd: parseCostCapUsd(context.maxPlanCostUsd, 'maxPlanCostUsd') ?? null,

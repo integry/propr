@@ -16,6 +16,7 @@ import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 
 // Re-export Epic PR functions from separate module
 export {
@@ -61,6 +62,8 @@ type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   executedAt?: string;
   /** GitHub "blocked by" links of the last publication; absent for a plan without dependencies. */
   dependencyLinks?: PlanDependencyLinksResult;
+  /** A successful read-back of a plan published without dependencies (see planDependencyReadback); a publication drops it. */
+  dependencyLinksReadback?: unknown;
 };
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -330,6 +333,8 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   }
 
   const updatedConfig = buildExecutionContextConfig(contextConfig, results, failures);
+  // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
+  delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
 
   // Prerequisites resolve to issue numbers only once every issue exists.
   await recordPlanIssueDependencies(draftId, planJson);

@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs. It is information only: ProPR never treats it as CI, waits on it or
   merges by it. New Apps request Checks write access; the
   `review_status_check_enabled` setting (on by default) turns it off. (#4047)
+- **Graph epics follow dependencies edited on GitHub.** When a graph epic
+  starts, resumes or retries an issue, ProPR reads the GitHub "blocked by"
+  links of its unstarted issues: links between plan issues replace their
+  stored prerequisites, and an open issue outside the plan holds its dependant
+  until the recovery sweep sees it closed (shown as the blocked reason in
+  `get_plan`, the execution queue and the Planner). Only plans whose links were
+  all written at publish are read back; a cycle is a `DEPENDENCY_CYCLE`
+  preflight error and a failed read changes nothing. The
+  `plan_dependency_links_readback` setting (on by default) turns it off. (#4074)
 
 ## [0.9.4] - 2026-12-01
 

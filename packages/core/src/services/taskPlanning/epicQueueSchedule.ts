@@ -13,6 +13,15 @@ export type EpicScheduleIssueState = 'pending' | 'dispatched' | 'done' | 'blocke
 /** How an issue stands in the schedule, as reported to callers. */
 export type EpicScheduleState = 'waiting' | 'ready' | 'in_flight' | 'done' | 'skipped' | 'blocked';
 
+/** An open issue outside the plan that blocks a plan issue (a GitHub "blocked by" link read back). */
+export interface EpicExternalBlocker {
+  /** `owner/repo` of the blocking issue. */
+  repository: string;
+  number: number;
+  /** The blocking issue's REST id. */
+  id: number;
+}
+
 export interface EpicScheduleIssue {
   issueNumber: number;
   position: number;
@@ -26,6 +35,8 @@ export interface EpicScheduleIssue {
    * otherwise its dependents keep waiting on it. Ignored for every other state.
    */
   satisfiesDependents?: boolean;
+  /** Open issues outside the plan that block this issue; it is not started while any is listed. */
+  externalBlockers?: readonly EpicExternalBlocker[];
 }
 
 export interface EpicScheduleInput {
@@ -48,8 +59,10 @@ export interface EpicSchedule {
   ready: number[];
   /** Issues that hold a slot. */
   inFlight: number[];
-  /** Unstarted issues and the prerequisites each still waits for. */
+  /** Unstarted issues and the prerequisites each still waits for (empty when it waits only on external blockers). */
   waiting: Map<number, number[]>;
+  /** Unstarted issues that wait on open external blockers, and those blockers. */
+  waitingExternal: Map<number, EpicExternalBlocker[]>;
   /** Slots left after `start` (Infinity when unbounded). */
   freeSlots: number;
 }
@@ -61,8 +74,14 @@ export function satisfiesPrerequisite(issue: Pick<EpicScheduleIssue, 'state' | '
   return issue.state === 'done' || (issue.state === 'skipped' && issue.satisfiesDependents !== false);
 }
 
+/** The open external blockers an issue still waits for. */
+export function unmetExternalBlockers(issue: Pick<EpicScheduleIssue, 'externalBlockers'>): EpicExternalBlocker[] {
+  return [...(issue.externalBlockers ?? [])];
+}
+
 /**
  * Prerequisites the issue still waits for: an unsatisfied one in the execution, or an unmerged one outside it.
+ * Open external blockers are unmet too; they are reported apart (`unmetExternalBlockers`), since they are no plan issue.
  * A prerequisite skipped as satisfied stands in for its own prerequisites (transitively), so a dependent never
  * overtakes an unfinished issue further up the chain: it waits on that unfinished ancestor instead.
  */
@@ -95,6 +114,7 @@ export function scheduleEpicIssues({ issues, mergedOutside = [], limit = null, i
   const ordered = [...issues].sort((left, right) => left.position - right.position);
   const inFlight = ordered.filter(issue => issue.inFlight && !settled(issue.state)).map(issue => issue.issueNumber);
   const waiting = new Map<number, number[]>();
+  const waitingExternal = new Map<number, EpicExternalBlocker[]>();
   const ready: number[] = [];
   let unfinishedBefore: number | null = null;
   for (const issue of ordered) {
@@ -103,12 +123,25 @@ export function scheduleEpicIssues({ issues, mergedOutside = [], limit = null, i
     if (issue.inFlight || issue.state !== 'pending') continue;
     const unmet = unmetPrerequisites(issue, ordered, merged);
     if (!unmet.length && inOrder && earlier !== null) unmet.push(earlier);
-    if (unmet.length) waiting.set(issue.issueNumber, unmet);
+    const external = unmetExternalBlockers(issue);
+    if (external.length) waitingExternal.set(issue.issueNumber, external);
+    if (unmet.length || external.length) waiting.set(issue.issueNumber, unmet);
     else ready.push(issue.issueNumber);
   }
   const slots = limit === null || limit === undefined ? Infinity : Math.max(0, limit - inFlight.length);
   const start = ready.slice(0, slots === Infinity ? ready.length : slots);
-  return { start, ready, inFlight, waiting, freeSlots: slots - start.length };
+  return { start, ready, inFlight, waiting, waitingExternal, freeSlots: slots - start.length };
+}
+
+/** How an external blocker is named to people: `owner/repo#12`. */
+export function externalBlockerLabel(blocker: Pick<EpicExternalBlocker, 'repository' | 'number'>): string {
+  return `${blocker.repository}#${blocker.number}`;
+}
+
+/** The blocked reason of an issue that waits on open issues outside the plan. */
+export function externalBlockerReason(blockers: readonly EpicExternalBlocker[]): string | null {
+  if (!blockers.length) return null;
+  return `Waiting on ${blockers.map(externalBlockerLabel).join(', ')} outside this plan (a GitHub "blocked by" link); it starts once ${blockers.length === 1 ? 'that issue is' : 'those issues are'} closed.`;
 }
 
 /** Each issue's prerequisites in an execution of the given mode; `recorded` holds the graph's own edges. */
@@ -138,13 +171,14 @@ export function epicScheduleState(issue: EpicScheduleIssue, schedule: Pick<EpicS
  * Returns null when no issue is ready, with the prerequisites every issue waits for.
  */
 export function orderGraphExecution(input: { issues: readonly number[]; dependsOn: ReadonlyMap<number, readonly number[]>;
-  mergedOutside: ReadonlySet<number> }): { order: number[]; head: number } | { order: null; waiting: Map<number, number[]> } {
+  mergedOutside: ReadonlySet<number>; externalBlockers?: ReadonlyMap<number, readonly EpicExternalBlocker[]> }):
+  { order: number[]; head: number } | { order: null; waiting: Map<number, number[]>; waitingExternal: Map<number, EpicExternalBlocker[]> } {
   const schedule = scheduleEpicIssues({
     issues: input.issues.map((issueNumber, position) => ({ issueNumber, position, state: 'pending', inFlight: false,
-      dependsOn: input.dependsOn.get(issueNumber) ?? [] })),
+      dependsOn: input.dependsOn.get(issueNumber) ?? [], externalBlockers: input.externalBlockers?.get(issueNumber) ?? [] })),
     mergedOutside: input.mergedOutside, limit: 1,
   });
   const [head] = schedule.start;
-  if (head === undefined) return { order: null, waiting: schedule.waiting };
+  if (head === undefined) return { order: null, waiting: schedule.waiting, waitingExternal: schedule.waitingExternal };
   return { order: [head, ...input.issues.filter(issue => issue !== head)], head };
 }

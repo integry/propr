@@ -39,8 +39,10 @@ export interface PlanPreflightGate {
  */
 export async function gatePlanStart(params: {
   draftId: string; repository: string; selected: readonly number[]; mode: PlanPreflightMode; acknowledge: boolean; source: 'mcp' | 'rest';
+  /** A cycle the start's read-back of the GitHub "blocked by" links found; reported as a DEPENDENCY_CYCLE error. */
+  dependencyCycle?: readonly number[] | null;
 }): Promise<PlanPreflightGate> {
-  const report = await evaluatePlanPreflight(params.draftId, { selected: params.selected, mode: params.mode });
+  const report = await evaluatePlanPreflight(params.draftId, { selected: params.selected, mode: params.mode, dependencyCycle: params.dependencyCycle });
   if (!report) return { outcome: { errors: [], warnings: [], acknowledged: false }, recordAcknowledgement: async () => undefined };
   if (!report.ok && !params.acknowledge) throw new PlanPreflightRefusedError(report);
   const acknowledged = !report.ok;
@@ -76,8 +78,9 @@ export function restStartPreflight(params: { draftId: string; repository: string
   if (typeof acknowledge === 'string') throw new PlanPreflightRequestError(acknowledge);
   let gate: PlanPreflightGate | null = null;
   return {
-    run: async (selected: number[]): Promise<void> => {
-      gate = await gatePlanStart({ draftId: params.draftId, repository: params.repository, selected, mode: params.mode, acknowledge, source: 'rest' });
+    run: async (selected: number[], options: { dependencyCycle?: readonly number[] | null } = {}): Promise<void> => {
+      gate = await gatePlanStart({ draftId: params.draftId, repository: params.repository, selected, mode: params.mode, acknowledge, source: 'rest',
+        dependencyCycle: options.dependencyCycle });
     },
     finish: async <T>(result: T, who: string): Promise<T | (T & { preflight: PlanPreflightOutcome })> => {
       const passed = gate as PlanPreflightGate | null;
