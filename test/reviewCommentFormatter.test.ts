@@ -1,7 +1,7 @@
 import { after, test, describe } from 'node:test';
 import assert from 'node:assert';
 
-const { buildReviewComment, getNextAuthenticatedReviewRecordNumbers } = await import('../src/jobs/reviewCommentFormatter.js');
+const { buildReviewComment, effectiveReviewScore, getNextAuthenticatedReviewRecordNumbers } = await import('../src/jobs/reviewCommentFormatter.js');
 const {
     FIX_COMMAND_COPY_LABEL, parseStructuredReview, renderPublicReview, stripReviewBoilerplate,
 } = await import('../src/jobs/reviewOutputParser.js');
@@ -445,6 +445,41 @@ describe('buildReviewComment', () => {
         assert.ok(formatted.includes('Score: 7/10'));
         assert.ok(formatted.includes('Score capped at 7 because a current-head check is failing.'));
         assert.equal(parseStructuredReview(formatted).status, 'valid_clean');
+    });
+
+    test('parses, posts and scores a review with a Review limitations paragraph as before', () => {
+        const response = [
+            '## Overall Evaluation',
+            'The changed parser is correct and ready to merge.',
+            '',
+            'Review limitations: two files were omitted from the supplied diff, and the test suite could not be run.',
+            '## Actionable Findings',
+            'No actionable findings.',
+            '## Suggestions and Follow-ups',
+            '### S1: Cover the empty input',
+            'Optional coverage for the empty case.',
+            '## Score',
+            'The reviewed code is correct.',
+            'Score: 9/10',
+        ].join('\n');
+        const parsed = parseStructuredReview(response);
+        assert.equal(parsed.status, 'valid_clean');
+        assert.equal(parsed.score, 9);
+        assert.deepEqual(parsed.suggestions.map(suggestion => suggestion.id), ['S1']);
+        const stored = effectiveReviewScore(response);
+        assert.deepEqual([stored?.score, stored?.blockerCount, stored?.suggestionCount], [9, 0, 1]);
+
+        const formatted = buildReviewComment(
+            { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' },
+            { response, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true },
+        );
+        assert.ok(formatted.includes('Review limitations: two files were omitted from the supplied diff'));
+        assert.ok(formatted.includes('Score: 9/10'));
+        assert.ok(!formatted.includes('Score capped'));
+        const published = parseStructuredReview(formatted);
+        assert.equal(published.status, 'valid_clean');
+        assert.equal(published.score, 9);
+        assert.equal(published.suggestions.length, 1);
     });
 
     test('publishes suggestion titles separately from their reasoning', () => {
