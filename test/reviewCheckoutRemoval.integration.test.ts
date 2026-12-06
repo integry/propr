@@ -2,7 +2,8 @@
  * A reviewer's disposable checkout is actually removed from disk, through the
  * real cleanupWorktree, even when the instance turns automatic worktree removal
  * off with WORKTREE_RETENTION_STRATEGY=always_keep: after the review, and when
- * the prepared branch fails the reviewed-head check.
+ * the prepared branch fails the reviewed-head check. A context scout checkout a
+ * reviewer reused is likewise removed by the job's cleanup.
  */
 import { test, beforeEach, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
@@ -55,7 +56,7 @@ await mock.module('@propr/core', {
 });
 
 const { createReviewRepositoryWorkspaceAcquirer } = await import('../src/jobs/reviewRepositoryWorkspace.js');
-const { createPullRequestHeadWorktree } = await import('../src/jobs/prGitOperations.js');
+const { createPullRequestHeadWorktree, DISPOSABLE_CHECKOUT_CLEANUP } = await import('../src/jobs/prGitOperations.js');
 
 const logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 const target = { repoOwner: 'owner', repoName: 'repo', branchName: 'feature', isFork: false };
@@ -121,4 +122,25 @@ test('a disposable checkout that fails the reviewed-head check is removed despit
     const worktreePath = path.join(root, 'worktrees', 'owner', path.basename(repo), worktreeDirName);
     assert.equal(await fs.pathExists(worktreePath), false);
     assert.equal(await registered(worktreePath), false);
+});
+
+test('a scout checkout a reviewer reused is removed by the job cleanup despite always_keep', async () => {
+    // The scout's checkout follows the ordinary retention strategy on its own.
+    const scout = await createPullRequestHeadWorktree({ target, authToken: 'token', worktreeDirName: 'pr-7-review-context', requiredHeadSha: head });
+    await simpleGit(scout.worktreeInfo.worktreePath).raw(['commit', '--allow-empty', '-m', 'moved on']);
+    const state: { localRepoPath: string | undefined; worktreeInfo: typeof scout.worktreeInfo | undefined; disposableWorktree?: boolean } =
+        { localRepoPath: scout.localRepoPath, worktreeInfo: scout.worktreeInfo };
+    const workspace = await createReviewRepositoryWorkspaceAcquirer({
+        state, resolveTarget: () => target, githubToken: 'token', headSha: head, pullRequestNumber: 7, correlatedLogger: logger as never,
+    })();
+    assert.equal(workspace.path, scout.worktreeInfo.worktreePath);
+    assert.equal((await simpleGit(workspace.path).revparse(['HEAD'])).trim(), head, 'pinned to the reviewed head');
+    await workspace.release();
+    assert.equal(await fs.pathExists(workspace.path), true, 'the job still holds it until its cleanup');
+    assert.equal(state.disposableWorktree, true);
+
+    // cleanupJob's options for a worktree marked disposable.
+    await cleanupWorktree(state.localRepoPath!, state.worktreeInfo!.worktreePath, state.worktreeInfo!.branchName, { ...DISPOSABLE_CHECKOUT_CLEANUP });
+    assert.equal(await fs.pathExists(workspace.path), false);
+    assert.equal(await registered(workspace.path), false);
 });

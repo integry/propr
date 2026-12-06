@@ -19,9 +19,11 @@ export interface ReviewRepositoryWorkspaceOptions {
     /**
      * The job's worktree, set by the context scout when it ran. Git checks a
      * branch out only once, so while it exists reviewers read it instead of
-     * creating a second checkout of the same branch; the job's cleanup removes it.
+     * creating a second checkout of the same branch. Reusing it marks it
+     * `disposableWorktree`, so the job's cleanup removes it whatever the job
+     * outcome or retention strategy, as it would the reviewer's own checkout.
      */
-    state: { localRepoPath: string | undefined; worktreeInfo: WorktreeInfo | undefined };
+    state: { localRepoPath: string | undefined; worktreeInfo: WorktreeInfo | undefined; disposableWorktree?: boolean };
     /**
      * Repository and branch that own the reviewed head (the contributor's fork
      * for a fork PR). Resolved only when a checkout is created, so a deleted or
@@ -55,6 +57,8 @@ export function createReviewRepositoryWorkspaceAcquirer(options: ReviewRepositor
     return async () => {
         const { state, headSha, correlatedLogger } = options;
         if (state.localRepoPath && state.worktreeInfo) {
+            // Marked before pinning, which may already have moved the checkout.
+            state.disposableWorktree = true;
             await pinToReviewedHead(state.worktreeInfo.worktreePath, headSha);
             return { path: state.worktreeInfo.worktreePath, release: async () => undefined };
         }

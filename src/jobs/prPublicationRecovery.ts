@@ -38,6 +38,8 @@ export interface ProcessingState {
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | null;
     localRepoPath: string | undefined;
     worktreeInfo: WorktreeInfo | undefined;
+    /** Set when a reviewer read the worktree: the job's cleanup always removes it. */
+    disposableWorktree?: boolean;
     claudeResult: ClaudeCodeResponse | null;
     authorsText: string;
     unprocessedComments: UnprocessedComment[];

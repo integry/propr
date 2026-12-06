@@ -1,7 +1,8 @@
 /**
  * The reviewer's read-only checkout: prepared with the context scout's
  * pull-request-head helper, detached at the reviewed head, removed on release,
- * and the scout's checkout reused (never removed here) when the job has one.
+ * and the scout's checkout reused (removed by the job's cleanup, marked
+ * disposable so a retention strategy cannot keep it) when the job has one.
  */
 import { describe, test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -45,7 +46,7 @@ const target = { repoOwner: 'fork-owner', repoName: 'repo', branchName: 'feature
 let resolveCalls = 0;
 const resolveTarget = () => { resolveCalls += 1; return target; };
 
-function acquirer(state: { localRepoPath: string | undefined; worktreeInfo: { worktreePath: string; branchName: string } | undefined }) {
+function acquirer(state: { localRepoPath: string | undefined; worktreeInfo: { worktreePath: string; branchName: string } | undefined; disposableWorktree?: boolean }) {
     return createReviewRepositoryWorkspaceAcquirer({
         state: state as never, resolveTarget, githubToken: 'token', headSha: 'ABC123', pullRequestNumber: 7, correlatedLogger: logger as never,
     });
@@ -91,15 +92,37 @@ describe('review repository workspace', () => {
         assert.equal(cleanupCalls.length, 1);
     });
 
-    test('reuses the scout\'s checkout of the same branch and leaves its removal to the job', async () => {
+    test('reuses the scout\'s checkout of the same branch and marks it disposable for the job\'s cleanup', async () => {
         const scout = { worktreePath: '/tmp/git-processor/worktrees/acme/repo/pr-7-review-context', branchName: 'feature' };
-        const workspace = await acquirer({ localRepoPath: '/tmp/git-processor/clones/acme/repo', worktreeInfo: scout })();
+        const state: Parameters<typeof acquirer>[0] = { localRepoPath: '/tmp/git-processor/clones/acme/repo', worktreeInfo: scout };
+        const workspace = await acquirer(state)();
 
         assert.equal(workspace.path, scout.worktreePath);
         assert.equal(createCalls.length, 0, 'git checks a branch out only once');
         assert.equal(resolveCalls, 0, 'no checkout target is needed to reuse the scout checkout');
+        assert.equal(state.disposableWorktree, true, 'the job\'s cleanup removes it whatever the retention strategy');
         await workspace.release();
-        assert.equal(cleanupCalls.length, 0);
+        assert.equal(cleanupCalls.length, 0, 'removed by the job\'s cleanup, not while the job may still hold it');
+    });
+
+    test('marks a reused scout checkout disposable even when pinning it to the reviewed head fails', async () => {
+        currentHead = 'def456';
+        checkoutFails = true;
+        const state: Parameters<typeof acquirer>[0] = {
+            localRepoPath: '/tmp/git-processor/clones/acme/repo',
+            worktreeInfo: { worktreePath: '/tmp/git-processor/worktrees/acme/repo/pr-7-review-context', branchName: 'feature' },
+        };
+        await assert.rejects(acquirer(state)(), /checkout failed/);
+        assert.equal(state.disposableWorktree, true);
+    });
+
+    test('a scout checkout no reviewer reused keeps the job\'s ordinary cleanup', () => {
+        const state: Parameters<typeof acquirer>[0] = {
+            localRepoPath: '/tmp/git-processor/clones/acme/repo',
+            worktreeInfo: { worktreePath: '/tmp/git-processor/worktrees/acme/repo/pr-7-review-context', branchName: 'feature' },
+        };
+        acquirer(state);
+        assert.equal(state.disposableWorktree, undefined, 'only acquisition marks it');
     });
 
     test('prepares no acquirer with access off or without a reviewed head', () => {
