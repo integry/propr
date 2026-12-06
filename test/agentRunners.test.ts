@@ -125,3 +125,33 @@ test('runner definitions are validated: built-in ids reserved, duplicates and ba
     assert.deepEqual(parseAgentRunnerDefinitions(undefined), { runners: [], errors: [] });
     assert.deepEqual(parseAgentRunnerDefinitions({}).errors, ['Runner definitions must be a list']);
 });
+
+test('remote readiness checks the selected runner with its own settings, per runner of one kind', async () => {
+    const { checkAgentRunnerReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    setAgentRunnerDefinitions([
+        runner('sprites-a', 'sprites', { PROPR_SPRITES_TOKEN: 'token-a' }),
+        runner('sprites-b', 'sprites', { PROPR_SPRITES_TOKEN: 'token-b' }),
+        runner('fly-team', 'fly-machines', { PROPR_FLY_API_TOKEN: 'fly-token', PROPR_FLY_APP: 'team-app', PROPR_FLY_IMAGE: 'registry.fly.io/team:1' }),
+    ]);
+    const tokens: string[] = [];
+    const apps: string[] = [];
+    const deps = {
+        listSprites: async (token: string) => { tokens.push(token); return []; },
+        machines: (fly: { app: string }) => ({ list: async () => { apps.push(fly.app); return []; } }) as never,
+        resolveFlyImage: async () => undefined,
+    };
+    const agent = (runtime: string) => ({ id: runtime, type: 'claude', runtime, cliVersionType: 'default' }) as never;
+    const check = (runtime: string) => checkAgentRunnerReadiness(agent(runtime), {}, deps, { published: async () => undefined });
+    // The environment has no Sprites or Fly configuration: only the runners' settings do.
+    assert.equal((await check('sprites-a'))?.ready, true);
+    assert.equal((await check('sprites-b'))?.ready, true);
+    assert.deepEqual(tokens, ['token-a', 'token-b']);
+    const fly = await check('fly-team');
+    assert.equal(fly?.ready, true, fly?.error);
+    assert.deepEqual(apps, ['team-app']);
+    // The built-in runner still reads the environment, and reports its absence.
+    assert.match((await check('sprites'))?.error ?? '', /PROPR_SPRITES_TOKEN/);
+    // Docker runners have no remote readiness.
+    assert.equal(await check('docker'), undefined);
+    setAgentRunnerDefinitions([]);
+});

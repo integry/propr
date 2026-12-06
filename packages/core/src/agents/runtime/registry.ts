@@ -16,9 +16,9 @@ import type { AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec,
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
 import {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME,
-    agentRunnerKind, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeName,
+    agentRunnerEnvironment, agentRunnerKind, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeName,
 } from './runtimeSelection.js';
-export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME };
+export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment };
 
 /** Every runtime accepts the same launch options and settles with the executor result shape. */
 export type ProviderAgentRuntime = AgentRuntime<AgentRunOptions, ExecutionResult>;
@@ -27,18 +27,6 @@ export type AgentRuntimeFactory = (runner: AgentRunnerDefinition) => ProviderAge
 
 type RegisteredCapabilities = Pick<AgentRuntimeCapabilities, 'extensions' | 'supportsRuntimePackages'>;
 type RuntimePackagesRuntime = { kind: string; capabilities: Pick<AgentRuntimeCapabilities, 'supportsRuntimePackages'> };
-
-/**
- * The environment a runner's runtime reads its configuration from. Built-in
- * runners (and runners without settings) read the process environment, as
- * before runners existed; an operator runner's settings override it key by
- * key, e.g. `{ "PROPR_SPRITES_TOKEN": "..." }` for a second Sprites account.
- */
-export function agentRunnerEnvironment(runner: Pick<AgentRunnerDefinition, 'settings'>, environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-    const entries = Object.entries(runner.settings ?? {});
-    if (entries.length === 0) return environment;
-    return { ...environment, ...Object.fromEntries(entries.map(([key, value]) => [key, String(value)])) };
-}
 
 const registrations = new Map<string, { factory: AgentRuntimeFactory; capabilities?: RegisteredCapabilities }>([
     [DEFAULT_AGENT_RUNTIME, { factory: () => new DockerRuntime(), capabilities: DOCKER_RUNTIME_CAPABILITIES }],

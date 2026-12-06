@@ -5,6 +5,7 @@ import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { flyConfig, type FlyConfig } from './fly/config.js';
 import { resolveFlyImage } from './fly/imageResolution.js';
 import { FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
+import { effectiveAgentRunner, type RemoteAgentRuntimeOptions } from './agentRuntimePackageProfile.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersion } from './sprites/spritesCliVersions.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 
@@ -99,4 +100,16 @@ export async function checkRemoteRuntimeReadiness(
     if (runtime === SPRITES_AGENT_RUNTIME) return spritesReadiness(config, environment, deps);
     if (runtime === FLY_MACHINES_AGENT_RUNTIME) return flyReadiness(config, environment, deps);
     return undefined;
+}
+
+/**
+ * Readiness of the runner the agent selects, configured from that runner's
+ * own settings over `environment` (e.g. a named Sprites runner's token), as
+ * its runs are; undefined for runners of a non-remote kind.
+ */
+export async function checkAgentRunnerReadiness(
+    config: AgentConfig, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {}, options: RemoteAgentRuntimeOptions = {},
+): Promise<RemoteRuntimeReadiness | undefined> {
+    const runner = await effectiveAgentRunner(config, environment, options);
+    return checkRemoteRuntimeReadiness(config, runner.kind, runner.environment, deps);
 }

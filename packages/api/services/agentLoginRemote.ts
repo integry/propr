@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import {
-  effectiveAgentRuntimeKind,
+  effectiveAgentRunner,
   redactSecrets,
   RemoteLoginCapacityError,
   FLY_MACHINES_AGENT_RUNTIME,
@@ -36,35 +36,65 @@ export function localDockerAvailable(environment: NodeJS.ProcessEnv = process.en
   return exists('/var/run/docker.sock');
 }
 
-interface RemoteLoginRuntimes {
-  sprites?: SpritesRuntime;
-  fly?: FlyMachinesRuntime;
+type RemoteLoginRuntime = SpritesRuntime | FlyMachinesRuntime;
+
+export interface RemoteLoginResolverOptions {
+  /** Builds a runner's login runtime from the runner's own environment (tests substitute fakes). */
+  createRuntime?: (kind: RemoteLoginBackend['runtime'], environment: NodeJS.ProcessEnv) => RemoteLoginRuntime;
 }
+
+const createRemoteLoginRuntime = (kind: RemoteLoginBackend['runtime'], environment: NodeJS.ProcessEnv): RemoteLoginRuntime =>
+  kind === SPRITES_AGENT_RUNTIME ? new SpritesRuntime(undefined, environment) : new FlyMachinesRuntime(undefined, environment);
+
+const closeRemoteLoginRuntime = (runtime: RemoteLoginRuntime): Promise<void> =>
+  Promise.resolve((runtime as { close?: () => Promise<void> }).close?.()).catch(() => undefined);
 
 /**
  * Picks the agent's remote runtime when there is no usable local Docker. With
  * Docker available the login keeps running in a local container, which writes
  * the same credential store.
+ *
+ * The login runs on the runner the agent selects, configured from that
+ * runner's settings over `environment`: one runtime per runner id, rebuilt
+ * (for later logins) when the runner's definition changes, so two runners of one kind (e.g. two
+ * Sprites accounts) never share a login runtime.
  */
 export function createDefaultRemoteLoginResolver(
   environment: NodeJS.ProcessEnv = process.env,
   dockerAvailable: () => boolean = () => localDockerAvailable(environment),
+  { createRuntime = createRemoteLoginRuntime }: RemoteLoginResolverOptions = {},
 ): { resolve: RemoteLoginResolver; close(): Promise<void> } {
-  const runtimes: RemoteLoginRuntimes = {};
+  const runtimes = new Map<string, { definitionKey: string; runtime: RemoteLoginRuntime }>();
+  // Superseded runtimes may still carry a login in progress; they close with the resolver.
+  const superseded: RemoteLoginRuntime[] = [];
+  const runtimeFor = (runner: Awaited<ReturnType<typeof effectiveAgentRunner>>, kind: RemoteLoginBackend['runtime']): RemoteLoginRuntime => {
+    const cached = runtimes.get(runner.id);
+    if (cached?.definitionKey === runner.definitionKey) return cached.runtime;
+    if (cached) superseded.push(cached.runtime);
+    const runtime = createRuntime(kind, runner.environment);
+    runtimes.set(runner.id, { definitionKey: runner.definitionKey, runtime });
+    return runtime;
+  };
   return {
     async resolve(agent) {
       if (dockerAvailable()) return undefined;
-      const runtime = await effectiveAgentRuntimeKind(agent, environment);
-      if (runtime === SPRITES_AGENT_RUNTIME) {
-        return { runtime, start: request => (runtimes.sprites ??= new SpritesRuntime(undefined, environment)).startLogin(request) };
-      }
-      if (runtime === FLY_MACHINES_AGENT_RUNTIME) {
-        return { runtime, start: request => (runtimes.fly ??= new FlyMachinesRuntime(undefined, environment)).startLogin(request) };
-      }
-      return undefined;
+      const runner = await effectiveAgentRunner(agent, environment);
+      const runtime = runner.kind;
+      if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) return undefined;
+      // Resolved when the login starts, so a definition changed since `resolve` is not used stale.
+      return {
+        runtime,
+        start: async request => {
+          const current = await effectiveAgentRunner(agent, environment);
+          if (current.kind !== runtime) throw new Error(`Agent runner "${current.id}" no longer runs on ${runtime}`);
+          return runtimeFor(current, runtime).startLogin(request);
+        },
+      };
     },
     async close() {
-      await runtimes.sprites?.close();
+      const all = [...runtimes.values()].map(entry => entry.runtime).concat(superseded.splice(0));
+      runtimes.clear();
+      await Promise.all(all.map(closeRemoteLoginRuntime));
     },
   };
 }

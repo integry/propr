@@ -387,7 +387,7 @@ export type {
 } from './agents/runtime/agentRuntimePackages.js';
 export * from './agents/runtime/agentRuntimePackageVerification.js';
 export { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from './agents/runtime/agentExecutionCapabilities.js';
-export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRuntimeKind, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
+export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRunner, effectiveAgentRuntimeKind, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
     remoteAgentRuntimePackageInstall, type AgentRuntimeUsage } from './agents/runtime/agentRuntimePackageProfile.js';
 export { acceptRemoteAgentRuntimePackages, describeAgentRuntimePackageRuntimes, loadAcceptedRemoteAgentRuntimePackages, remoteAgentRuntimePackageTargets,
     warmRemoteAgentRuntimePackageIndexes, type AgentRuntimePackageRuntimeState, type RemoteRuntimePackageRecord,
@@ -421,9 +421,10 @@ export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
-export { checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export {
-    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, operatorAgentRunners, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';

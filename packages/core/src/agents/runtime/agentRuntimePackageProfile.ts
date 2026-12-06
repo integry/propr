@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import type { AgentConfig } from '../types.js';
-import { AGENT_RUNTIME_ENV, agentRunnerKind, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
+import { AGENT_RUNTIME_ENV, agentRunnerKind, selectedAgentRunner, type SelectedAgentRunner, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
 
 /**
  * The configured instance runtime package list, without the Docker image
@@ -116,6 +116,18 @@ export async function effectiveAgentRuntimeKind(
     options: RemoteAgentRuntimeOptions = {},
 ): Promise<string> {
     return agentRunnerKind(await effectiveAgentRuntimeName(config, environment, options));
+}
+
+/**
+ * The runner one agent's runs select (as `effectiveAgentRuntimeName`), with
+ * its kind and the environment its runtime is configured from, so login and
+ * readiness target the runner's own settings rather than only `environment`.
+ */
+export async function effectiveAgentRunner(
+    config: Pick<AgentConfig, 'runtime'> | null, environment: NodeJS.ProcessEnv = process.env,
+    options: RemoteAgentRuntimeOptions = {},
+): Promise<SelectedAgentRunner> {
+    return selectedAgentRunner(await effectiveAgentRuntimeName(config, environment, options), environment);
 }
 
 /**

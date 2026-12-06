@@ -2,7 +2,7 @@ import type { Redis } from 'ioredis';
 import { DelayedError, type Job } from 'bullmq';
 import {
     AgentRegistry, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
-    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRuntimeKind,
+    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRunner, selectedAgentRunner,
     type AgentConfig, type AgentIntakeReadiness, type JobResult,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
@@ -96,7 +96,8 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
     let docker: Promise<boolean> | undefined;
     const runtimeReady = async (agent?: AgentConfig): Promise<boolean> => {
         try {
-            const runtime = resolveAgentRuntimeKind(agent);
+            // The runner's own settings (e.g. its token) configure the check, as they configure its runs.
+            const { kind: runtime, environment } = selectedAgentRunner(resolveAgentRunner(agent).id);
             if (runtime === 'docker') {
                 docker ??= probeDockerApi().then(() => true, () => false);
                 return docker;
@@ -104,7 +105,7 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
             // With no agent, use the built-in Claude runtime requirements to
             // distinguish a missing runtime from a configured one awaiting login.
             const probe = agent ?? { type: 'claude', cliVersionType: 'default' } as AgentConfig;
-            const readiness = await checkRemoteRuntimeReadiness(probe, runtime);
+            const readiness = await checkRemoteRuntimeReadiness(probe, runtime, environment);
             return readiness?.ready ?? true;
         } catch {
             return false;

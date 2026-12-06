@@ -56,6 +56,37 @@ export function agentRunnerKind(id: string): string {
 }
 
 /**
+ * The environment a runner's runtime reads its configuration from. Built-in
+ * runners (and runners without settings) read the process environment, as
+ * before runners existed; an operator runner's settings override it key by
+ * key, e.g. `{ "PROPR_SPRITES_TOKEN": "..." }` for a second Sprites account.
+ */
+export function agentRunnerEnvironment(runner: Pick<AgentRunnerDefinition, 'settings'>, environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    const entries = Object.entries(runner.settings ?? {});
+    if (entries.length === 0) return environment;
+    return { ...environment, ...Object.fromEntries(entries.map(([key, value]) => [key, String(value)])) };
+}
+
+/**
+ * The selected runner `id` as API callers outside the registry need it: its
+ * kind, the environment its runtime is configured from (the runner's settings
+ * over `environment`), and a key that changes whenever its definition does.
+ * Built-in and registered runners have no stored definition: their kind is
+ * their id and they read `environment` unchanged.
+ */
+export interface SelectedAgentRunner { id: string; kind: string; environment: NodeJS.ProcessEnv; definitionKey: string }
+
+export function selectedAgentRunner(id: string, environment: NodeJS.ProcessEnv = process.env): SelectedAgentRunner {
+    const runner = operatorRunners.get(id);
+    return {
+        id,
+        kind: runner?.kind ?? id,
+        environment: runner ? agentRunnerEnvironment(runner, environment) : environment,
+        definitionKey: runner ? JSON.stringify(runner) : id,
+    };
+}
+
+/**
  * Which runner agents select (a runner id), without loading any runtime (image
  * preparation and Docker sweeps import this). Unknown names count as Docker
  * here, so Docker preparation continues until the launch itself refuses them.
