@@ -686,6 +686,24 @@ async function readBackGraphStartLinks(principal: McpPrincipal, args: Args): Pro
 }
 
 /**
+ * Validates a graph dispatch. Its ordering judges the stored prerequisites, which a read-back that found a cycle in the
+ * GitHub links left unchanged: when that ordering refuses the start, the start's preflight runs first so the refusal names
+ * the cycle (DEPENDENCY_CYCLE) rather than the stale prerequisites. An acknowledged preflight still meets the dispatch refusal.
+ */
+async function reportCycleBeforeDispatchRefusal(args: Args, cycle: readonly number[] | null | undefined,
+  dispatch: () => EpicDispatch): Promise<EpicDispatch> {
+  try {
+    return dispatch();
+  } catch (error) {
+    if (!cycle?.length || !(error instanceof McpError) || error.code !== 'PRECONDITION_FAILED') throw error;
+    // The same order as an accepted dispatch: the spend ceiling is stored, then the preflight reads it.
+    await implementPlanSpendCeiling(args);
+    await implementPlanPreflight(args, { mode: 'graph' }, { dependencyCycle: cycle });
+    throw error;
+  }
+}
+
+/**
  * Configures the issues a chain or graph queues. A graph whose ready issues all wait for open issues outside the plan
  * dispatches no head: the epic branch is established here instead (the queue's dispatches target it), and a failed
  * setup withdraws the execution, which never dispatched, so the start can be requested again.
@@ -750,9 +768,10 @@ export function addPlanImplementationTool(
       const available = await validatePlanImplementation(principal, args, deps);
       const readback = await readBackGraphStartLinks(principal, args);
       const graphInput = await planGraphInput(db, args);
-      const dispatch = planEpicDispatch({ issues: args.issues, planOrder: available.map(issue => issue.issue_number),
-        useEpic: args.useEpic, epicExecution: args.epicExecution, epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length,
-        maxParallel: args.maxParallel, ...graphInput, externalBlockers: readback.externalBlockers });
+      const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
+        planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,
+        epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel, ...graphInput,
+        externalBlockers: readback.externalBlockers }));
       // Stores maxPlanCostUsd and refuses a plan whose spend reached its ceiling; the preflight then reads the stored ceiling.
       await implementPlanSpendCeiling(args);
       // Refuses before any claim, queue row or dispatch.

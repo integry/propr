@@ -103,6 +103,29 @@ async function createRequestedEpicQueue(input: Parameters<typeof core.createEpic
   }
 }
 
+/**
+ * The order an epic start runs its pending issues in; the requested issue must head it. A graph's ordering judges the
+ * stored prerequisites, which a read-back that found a cycle in the GitHub links left unchanged: when that ordering
+ * refuses the start, the preflight runs first so the refusal names the cycle. An acknowledged one still meets the refusal.
+ */
+async function orderEpicStart(params: { issues: core.PlanIssue[]; published: core.PlanIssue[]; issueNumber: number;
+  scheduling?: EpicScheduling; readback: Partial<core.PlanDependencyReadbackResult>; preflight?: StartPreflight }) {
+  const { issues, published, issueNumber, readback } = params;
+  try {
+    const graph = params.scheduling?.mode === 'graph' ? graphExecutionOrder(issues, published, issueNumber, readback.externalBlockers) : null;
+    const pending = graph ? graph.order.map(number => published.find(issue => issue.issue_number === number)!) : published;
+    if (pending[0]?.issue_number !== issueNumber) {
+      throw new EpicQueueRequestError('Implement the first pending issue to start the epic.');
+    }
+    return { graph, pending };
+  } catch (error) {
+    if (readback.cycle?.length && error instanceof EpicQueueRequestError) {
+      await params.preflight?.(published.map(issue => issue.issue_number), { dependencyCycle: readback.cycle });
+    }
+    throw error;
+  }
+}
+
 /** UI/API epic requests claim the remaining published issues before dispatching the head. */
 export async function enqueueEpicImplementation(params: {
   draftId: string;
@@ -132,11 +155,8 @@ export async function enqueueEpicImplementation(params: {
   }
   const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling);
   const published = issues.filter(issue => issue.status === PlanIssueStatus.PENDING).sort((left, right) => left.id - right.id);
-  const graph = params.scheduling?.mode === 'graph' ? graphExecutionOrder(issues, published, issueNumber, readback.externalBlockers) : null;
-  const pending = graph ? graph.order.map(number => published.find(issue => issue.issue_number === number)!) : published;
-  if (pending[0]?.issue_number !== issueNumber) {
-    throw new EpicQueueRequestError('Implement the first pending issue to start the epic.');
-  }
+  const { graph, pending } = await orderEpicStart({ issues, published, issueNumber, scheduling: params.scheduling, readback,
+    preflight: params.preflight });
   await params.preflight?.(pending.map(issue => issue.issue_number), { dependencyCycle: readback.cycle });
   if (graph?.waitsExternally) {
     return startExternallyWaitingGraph({ draftId, repository, autoMerge, contextConfig: params.contextConfig, scheduling: params.scheduling,

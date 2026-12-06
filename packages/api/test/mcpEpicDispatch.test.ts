@@ -1251,6 +1251,45 @@ test('graph MCP start refuses links that form a cycle with a preflight error nam
   assert.deepEqual(dispatches, []);
 });
 
+test('graph MCP start reports a links cycle even when no selected issue is ready under the stored dependencies', async () => {
+  await recordGraph();
+  await recordLinkSync();
+  blockedByLinks = new Map([[20, [inPlanLink(30)]], [30, [inPlanLink(20)]]]);
+  // #20 waits for #40 and #30 for #10, both unmerged and unselected: the dispatch ordering alone would refuse with PRECONDITION_FAILED.
+  await assert.rejects(run({ issues: [20, 30], epicExecution: 'graph' }), error => {
+    const preflight = preflightRefusal(error);
+    assert.match(preflight.errors.find(entry => entry.code === 'DEPENDENCY_CYCLE')?.message ?? '', /#20 -> #30 -> #20/);
+    return true;
+  });
+  assert.deepEqual([await storedPrerequisites(20), await storedPrerequisites(30)], [[40], [10]]);
+  // Acknowledging the preflight does not start issues the stored dependencies hold: the dispatch refusal follows.
+  await assert.rejects(run({ issues: [20, 30], epicExecution: 'graph', acknowledgePreflight: true, idempotencyKey: 'epic-request-2' }),
+    error => error instanceof McpError && error.code === 'PRECONDITION_FAILED');
+  assert.deepEqual(dispatches, []);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+});
+
+test('graph REST start reports a links cycle even when no pending issue is ready under the stored dependencies', async () => {
+  await recordGraph();
+  await recordLinkSync();
+  // #10 and #40 closed without merging: under the stored dependencies neither pending issue can ever start.
+  await database('plan_issues').where({ draft_id: planId }).whereIn('issue_number', [10, 40]).update({ status: 'failed' });
+  await database('plan_issues').where({ draft_id: planId }).update(models[0]);
+  blockedByLinks = new Map([[20, [inPlanLink(30)]], [30, [inPlanLink(20)]]]);
+  const response = await withInstallationLinks(() => startFromUI(20, false, true, { epicExecution: 'graph' }));
+  assert.equal(response.status, 409, JSON.stringify(response.body));
+  const body = response.body as { code?: string; preflight?: { errors: Array<{ code: string; message: string }> } };
+  assert.equal(body.code, 'PREFLIGHT_FAILED');
+  assert.match(body.preflight?.errors.find(entry => entry.code === 'DEPENDENCY_CYCLE')?.message ?? '', /#20 -> #30 -> #20/);
+  assert.deepEqual([await storedPrerequisites(20), await storedPrerequisites(30)], [[40], [10]]);
+  const acknowledged = await withInstallationLinks(() => startFromUI(20, false, true, { epicExecution: 'graph', acknowledgePreflight: true }));
+  assert.equal(acknowledged.status, 409);
+  assert.match(String((acknowledged.body as { error?: string }).error), /No pending issue is ready/);
+  assert.deepEqual(dispatches, []);
+  assert.equal(await core.getEpicExecutionQueue(planId), null);
+});
+
 test('graph MCP start runs on the stored dependencies when the links cannot be read or were not all written', async () => {
   await recordGraph();
   await recordLinkSync();
