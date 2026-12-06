@@ -33,6 +33,7 @@ export async function installSettingsFixture(page: Page): Promise<void> {
         ultrafix_max_cycles: 5,
         ultrafix_pause_seconds: 60,
         ultrafix_stall_limit: 4,
+        ultrafix_validation: 'on_stall',
         default_agent_alias: 'claude',
         model_reasoning_level: 'high',
         planner_context_model: 'claude:claude-sonnet-5-5',

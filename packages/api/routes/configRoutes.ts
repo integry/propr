@@ -1,5 +1,5 @@
-import { getIntegerSettingOrDefault } from './configSettings.js';
-import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings } from '@propr/shared';
+import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
+import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
 import { assertConfigRevision, configRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
@@ -292,6 +292,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,
         ultrafix_stall_limit: ultrafixStall.value,
+        ultrafix_validation: storedUltrafixValidation(await configStore.getConfig('ultrafix_validation', DEFAULT_ULTRAFIX_VALIDATION_MODE)),
         default_max_cost_usd: defaultMaxCostUsd,
         plan_unattended_max_issues: planUnattendedMaxIssues,
         default_max_plan_cost_usd: defaultMaxPlanCostUsd,

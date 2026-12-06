@@ -15,6 +15,7 @@ await mock.module('@propr/core', {
         loadUltrafixRatingGoal: async () => 8,
         loadUltrafixMaxCycles: async () => 5,
         loadUltrafixPauseSeconds: async () => 30,
+        loadUltrafixValidation: async () => 'on_stall',
         loadPrReviewModel: async () => '',
     },
 });

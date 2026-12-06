@@ -404,6 +404,7 @@ export {
     loadUltrafixMaxCycles, saveUltrafixMaxCycles,
     loadUltrafixPauseSeconds, saveUltrafixPauseSeconds,
     loadUltrafixStallLimit, saveUltrafixStallLimit, DEFAULT_ULTRAFIX_STALL_LIMIT,
+    loadUltrafixValidation, saveUltrafixValidation,
     loadDefaultMaxCostUsd, saveDefaultMaxCostUsd,
     loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
     loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,

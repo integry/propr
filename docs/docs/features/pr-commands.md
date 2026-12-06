@@ -507,7 +507,7 @@ Post:
 Or configure the loop:
 
 ```text
-/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5
+/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5 validate=static
 ```
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
@@ -530,8 +530,28 @@ On an [epic PR](#epic-pull-requests) whose plan still has issues that are neithe
 | `max` | Maximum fix cycles before giving up | Positive integer | 5 |
 | `pause` | Seconds to wait between cycles | Non-negative integer | 60 |
 | `model` | Model for the review cycles | Configured model ID (`llm-` prefix optional) | PR review model from Settings |
+| `validate` | When findings are [validated before a fix](#validation-before-fixes) | `off`, `static` or `on_stall` | The plan's setting, else `ultrafix_validation` from Settings (`on_stall`) |
 
-A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning. Lines below the command become extra instructions for the cycles.
+A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning, except an unknown `validate` value: the command is rejected with the list of valid values and no loop starts. Lines below the command become extra instructions for the cycles.
+
+#### Validation Before Fixes
+
+A loop can run a [`/validate`](#validate) run between a review and the fix it calls for, so findings that cannot be reproduced are declined instead of fixed. A validation costs about as much as a fix, so it is optional:
+
+| Mode | When a validation runs before a fix |
+| --- | --- |
+| `off` | Never; the loop behaves as without validation. |
+| `static` | Every cycle, for the selected findings whose evidence carries no `executed:` provenance label (the reviewer only traced or proposed them). When every selected finding was executed, no validation runs. |
+| `on_stall` | Only once the loop's [stall count](#stall-stop) is 2 or more, for all selected findings. |
+
+- Findings judged `not_reproduced` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
+- If the validation declines every selected finding, the loop skips the fix and goes straight to the next review. Otherwise the fix runs on the remaining findings.
+- A loop that starts on reviews already pending when `/ultrafix` is posted applies the same rule to its first fix: under `static`, the first step is a validation when a pending finding has no `executed:` evidence, and the fix otherwise. A new loop has no stall count, so `on_stall` starts with the fix.
+- If the validation run fails, the loop continues with the fix on all selected findings.
+- A validation run is not a cycle: it does not change the cycle count and does not count toward `max`.
+- Where it is set: the command key `validate=`, then the plan's execution setting (passed on as `validate=` in the automatic `/ultrafix` of the plan's pull requests), then the instance setting `ultrafix_validation` (Settings → Ultrafix & escalation → Ultrafix, default `on_stall`).
+- The **Ultrafix loop started** comment names the mode unless it is `off`.
+- A manual `/fix` never validates; post `/validate` when you want it.
 
 #### Stall Stop
 

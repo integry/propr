@@ -94,6 +94,11 @@ await mock.module('../src/jobs/prCommentAgentUtils.js', { namedExports: {
     },
 } });
 
+const ultrafixContinuations: Array<{ action: string; params: any }> = [];
+await mock.module('../src/jobs/ultrafixJobHelpers.js', { namedExports: {
+    handleUltrafixContinuation: async (action: string, params: unknown) => { ultrafixContinuations.push({ action, params }); },
+} });
+
 const { executeValidationProcessing } = await import('../src/jobs/prCommentValidateJob.js');
 after(core.closeConnection);
 
@@ -201,4 +206,89 @@ test('/validate with no open merge blockers replies that there is nothing to val
     assert.match(requests[0].body!, /Nothing to validate/);
     assert.match(requests[0].body!, /<!-- propr:work-evidence phase=completed trigger-comment-ids=800 -->$/);
     assert.equal(updates.at(-1)!.state, 'completed');
+});
+
+// --- Ultrafix validation step (issue #4050) ---
+
+function findingWithEvidence(number: number, evidence: string): string[] {
+    return finding(number).map(line => line.startsWith('- **evidence:**') ? `- **evidence:** ${evidence}` : line);
+}
+const MIXED_REVIEW = ['## Overall Evaluation', 'Blockers.', '', '## Actionable Findings',
+    ...findingWithEvidence(1, 'src/worker.ts:101 static trace: the guard is skipped'),
+    ...findingWithEvidence(2, 'src/worker.ts:102 executed: `npm test` fails with TypeError'),
+    '## Suggestions and Follow-ups', '### S1: Optional', 'Optional follow-up.', '', '## Score', 'Score: 5/10'].join('\n');
+const MIXED_REVIEW_COMMENT = {
+    ...REVIEW_COMMENT,
+    body: `${renderPublicReview(MIXED_REVIEW, undefined, { firstFindingNumber: 3, firstSuggestionNumber: 1 })}\n<!-- propr:ai-review model="test" -->`,
+};
+
+async function ultrafixValidate(validation: 'static' | 'on_stall', options: { cancelled?: boolean } = {}) {
+    const state: any = {};
+    const continued: Array<{ action: string; params: any }> = [];
+    const result = await executeValidationProcessing({
+        job: { id: 'job', data: {
+            commandMode: 'validate',
+            ultrafixMeta: { mode: 'ultrafix', instructions: '', workEpoch: 3, validation },
+            // Set on the automatic step by the loop; read here through the real helpers.
+        } },
+        context: { pullRequestNumber: 42, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
+        llm: null, taskId: 'validate-task', redisClient, lockKey: 'lock', lockToken: 'token', state,
+        stateManager: {
+            updateTaskState: async (_taskId: string, stateName: string, data: unknown) => { updates.push({ state: stateName, data }); },
+            updateHistoryMetadata: async () => undefined,
+            getTaskState: async () => (options.cancelled ? { state: 'cancelled' } : null),
+        },
+        validatePRAndComments: async () => ({
+            skip: false, prData, llm: null,
+            unprocessedComments: [{ id: 0, body: '/validate\nTriggered automatically by the ultrafix loop.', author: 'propr-ultrafix', type: 'issue' }],
+        }),
+    } as never);
+    return { result, state, continued: ultrafixContinuations.splice(0) };
+}
+
+test('Ultrafix static: the run receives exactly the selected findings without executed evidence, and the loop continues', async () => {
+    allComments = [MIXED_REVIEW_COMMENT];
+    agentMessage = 'PROPR_VALIDATED: F3 | not_reproduced | Ran node repro.js; the guard ran.';
+    const { result, continued } = await ultrafixValidate('static');
+    assert.equal(result.status, 'complete');
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /### F3: Preserve invariant 1/);
+    assert.doesNotMatch(prompts[0], /### F4:/, 'an executed finding is not validated in static mode');
+    assert.equal(continued.length, 1);
+    assert.equal(continued[0].action, 'validate');
+    assert.deepEqual(continued[0].params.validationResult, { remaining: 1, declined: 1 });
+    assert.deepEqual(continued[0].params.declinedFindings.map((decline: { findingId: string }) => decline.findingId), ['F3']);
+});
+
+test('Ultrafix on_stall: the run receives every selected finding', async () => {
+    allComments = [MIXED_REVIEW_COMMENT];
+    agentMessage = 'PROPR_VALIDATED: F3 | confirmed | Ran it; fails.\nPROPR_VALIDATED: F4 | confirmed | Ran it; fails.';
+    const { continued } = await ultrafixValidate('on_stall');
+    assert.match(prompts[0], /### F3:[\s\S]*### F4:/);
+    assert.deepEqual(continued[0].params.validationResult, { remaining: 2, declined: 0 });
+});
+
+test('Ultrafix static with only executed findings starts no run and the fix takes every selected finding', async () => {
+    const executedOnly = ['## Overall Evaluation', 'Blockers.', '', '## Actionable Findings',
+        ...findingWithEvidence(1, 'executed: `npm test` fails'), '## Suggestions and Follow-ups', '### S1: Optional', 'Optional.', '', '## Score', 'Score: 5/10'].join('\n');
+    allComments = [{ ...REVIEW_COMMENT, body: `${renderPublicReview(executedOnly, undefined, { firstFindingNumber: 3, firstSuggestionNumber: 1 })}\n<!-- propr:ai-review model="test" -->` }];
+    const { result, continued } = await ultrafixValidate('static');
+    assert.equal(result.status, 'skipped');
+    assert.equal(prompts.length, 0, 'no validation run started');
+    assert.equal(requests.length, 0, 'no comment is posted for a skipped step');
+    assert.deepEqual(continued[0].params.validationResult, { remaining: 1, declined: 0 });
+});
+
+test('a failed Ultrafix validation run fails its task and the loop continues with the fix on all selected findings', async () => {
+    allComments = [MIXED_REVIEW_COMMENT];
+    agentMessage = 'PROPR_VALIDATED: F3 | not_reproduced | Ran it.';
+    agentSucceeds = false;
+    const { result, continued } = await ultrafixValidate('static');
+    assert.equal(result.status, 'failed');
+    assert.equal(sets.size, 0, 'nothing was declined');
+    assert.equal(updates.at(-1)!.state, 'failed');
+    assert.match(requests.at(-1)!.body!, /Finding validation failed[\s\S]*continues with the fix on all selected findings/);
+    assert.equal(continued.length, 1);
+    assert.equal(continued[0].action, 'validate');
+    assert.equal(continued[0].params.validationResult, undefined, 'no result: the loop records a failed validation');
 });

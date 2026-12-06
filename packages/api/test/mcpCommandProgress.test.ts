@@ -37,7 +37,7 @@ async function fixture(t: TestContext): Promise<Knex> {
   return db;
 }
 
-function job(commentId: number, workEpoch: number, commandMode: 'review' | 'fix') {
+function job(commentId: number, workEpoch: number, commandMode: 'review' | 'fix' | 'validate') {
   return JSON.stringify({ commandCommentId: commentId, commandCommentType: 'issue', commandMode,
     ultrafixMeta: { mode: 'ultrafix', workEpoch, goal: 9, maxCycles: 3 } });
 }
@@ -80,6 +80,27 @@ test('ultrafixProgress reports cycle two in review without borrowing another epo
     { cycle: 1, reviewTaskId: 'review-1', fixTaskId: 'fix-1', score: 5 },
     { cycle: 2, reviewTaskId: 'review-2', score: 7 },
   ]);
+});
+
+test('ultrafixProgress reports a running validation, and a failed one does not pause the loop', async t => {
+  const db = await fixture(t);
+  await db('tasks').insert([
+    { task_id: 'review-1', repository: 'acme/repo', issue_number: 42, task_type: 'pr-comment', initial_job_data: job(101, 7, 'review'), created_at: '2026-09-29T01:00:00Z' },
+    { task_id: 'validate-1', repository: 'acme/repo', issue_number: 42, task_type: 'pr-comment', initial_job_data: job(0, 7, 'validate'), created_at: '2026-09-29T01:01:00Z' },
+  ]);
+  await db('task_history').insert([
+    { task_id: 'review-1', state: 'completed', metadata: JSON.stringify({ ultrafixCycle: 1, ultrafixScore: 5 }) },
+    { task_id: 'validate-1', state: 'processing', metadata: '{}' },
+  ]);
+  const input = { repository: 'acme/repo', pullRequest: 42, sinceMs: 0, goal: 9, maxCycles: 3, workEpoch: 7 };
+  const running = await ultrafixProgress(db, input);
+  assert.equal(running.phase, 'validate');
+  // A validation is not a cycle.
+  assert.deepEqual(running.cycles, [{ cycle: 1, reviewTaskId: 'review-1', score: 5 }]);
+  assert.match(summarizeLifecycle('run_ultrafix', { state: 'running', progress: running }), /cycle 1 of 3 is validating findings before the fix/);
+
+  await db('task_history').where({ task_id: 'validate-1' }).update({ state: 'failed' });
+  assert.equal((await ultrafixProgress(db, input)).phase, 'fix');
 });
 
 test('ultrafixProgress keeps a fix-first running review in the same cycle', async t => {

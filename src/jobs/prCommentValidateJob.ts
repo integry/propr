@@ -32,6 +32,9 @@ import {
 } from './reviewFindingValidation.js';
 import { buildNothingToValidateBody, buildValidatedFindingMarkers, buildValidationCommentBody } from './reviewFindingValidationComment.js';
 import type { GitHubToken } from './githubTypes.js';
+import {
+    continueAfterUltrafixValidation, planUltrafixValidation, settleFailedUltrafixValidation, skipUltrafixValidation, type UltrafixValidationPlan,
+} from './ultrafixValidationJob.js';
 
 export interface ExecuteValidationParams extends ExecuteProcessingParams {
     redisClient: Redis;
@@ -118,6 +121,41 @@ async function postStartingComment(params: ExecuteValidationParams, octokit: Oct
     });
 }
 
+type UltrafixStepContext = Parameters<typeof settleFailedUltrafixValidation>[0];
+
+/**
+ * Runs the validation agent. A failed run of an Ultrafix step is settled here
+ * (the loop goes on to the fix); any other failure is thrown to the job.
+ */
+async function runOrSettleValidation(
+    params: ExecuteValidationParams, octokit: Octokit,
+    run: { prData: PRData; selection: ValidationSelection; ultrafix: Omit<UltrafixStepContext, 'error' | 'updateStartingComment'> | null },
+): Promise<{ claudeResult: Awaited<ReturnType<typeof runValidationAgent>> } | { settled: JobResult }> {
+    const { taskId, stateManager, state, context: { repoOwner, repoName } } = params;
+    const { prData, selection, ultrafix } = run;
+    try {
+        const claudeResult = await runValidationAgent(params, octokit, prData, selection);
+        const current = await stateManager.getTaskState(taskId);
+        if (current?.state === TaskStates.CANCELLED) throw new Error('Execution aborted by user request');
+        // A failed run records no verdict: every finding stays open and unchanged.
+        if (!claudeResult.success) throw new Error(claudeResult.error || 'The validation run did not complete');
+        return { claudeResult };
+    } catch (error) {
+        // An Ultrafix loop does not stop on a failed validation: it fixes every selected finding instead.
+        const settled = ultrafix && await settleFailedUltrafixValidation({
+            ...ultrafix, error,
+            updateStartingComment: async body => {
+                await octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
+                    owner: repoOwner, repo: repoName, comment_id: state.startingWorkComment!.data.id,
+                    body: `${body}\n\n[View Task Progress](${taskPageUrl(taskId)})\n\n---\n${Object.values(completedEvidence(params)).filter(Boolean).join('\n')}`,
+                });
+            },
+        });
+        if (settled) return { settled };
+        throw error;
+    }
+}
+
 export async function executeValidationProcessing(params: ExecuteValidationParams): Promise<JobResult> {
     const { job, context, taskId, stateManager, state, redisClient, lockKey, lockToken } = params;
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger } = context;
@@ -135,7 +173,12 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(octokit, prData, context);
 
     const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
-    const selection = await prepareValidationFindings({ commandMeta: job.data.commandMeta, allComments, repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger });
+    const prepared = await prepareValidationFindings({ commandMeta: job.data.commandMeta, allComments, repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger });
+    // An Ultrafix validation step validates what the loop's mode calls for, and the loop goes on afterwards.
+    const ultrafix = job.data.ultrafixMeta ? { ...context, job, taskId, stateManager, redisClient } : null;
+    const plan: UltrafixValidationPlan | null = ultrafix ? await planUltrafixValidation(ultrafix, prepared) : null;
+    const selection = plan?.selection ?? prepared;
+    if (ultrafix && plan && selection.comments.length === 0) return skipUltrafixValidation(ultrafix, plan);
     if (selection.comments.length === 0) return replyNothingToValidate(params, octokit, selection);
 
     job.data.title = buildPrTaskTitle({ workflow: 'validate', pullRequestNumber, prTitle: prData.data.title });
@@ -144,11 +187,9 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     await postStartingComment(params, octokit, selection);
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Validating review findings', historyMetadata: { commandMode: 'validate' } });
 
-    const claudeResult = await runValidationAgent(params, octokit, prData, selection);
-    const current = await stateManager.getTaskState(taskId);
-    if (current?.state === TaskStates.CANCELLED) throw new Error('Execution aborted by user request');
-    // A failed run records no verdict: every finding stays open and unchanged.
-    if (!claudeResult.success) throw new Error(claudeResult.error || 'The validation run did not complete');
+    const run = await runOrSettleValidation(params, octokit, { prData, selection, ultrafix });
+    if ('settled' in run) return run.settled;
+    const { claudeResult } = run;
 
     const { verdicts, declined } = resolveValidationReports(claudeResult.validatedFindings, selection, correlatedLogger);
     const body = buildValidationCommentBody({
@@ -180,5 +221,6 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
         },
     });
     correlatedLogger.info({ pullRequestNumber, verdicts: counts, declined: declined.map(decline => decline.findingId) }, 'Finding validation completed');
+    if (ultrafix && plan) await continueAfterUltrafixValidation(ultrafix, plan, declined);
     return { status: 'complete', pullRequestNumber, verdicts: verdicts.length };
 }

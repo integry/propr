@@ -260,7 +260,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'ultrafix',
       category: 'ultrafix',
-      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving automatic escalation chain models fallback order patience reasoning levels',
+      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving validation validate before fixes not reproduced automatic escalation chain models fallback order patience reasoning levels',
       content: (
         <UltrafixSettingsSection
           modelAgents={catalogAgents?.length ? catalogAgents : agents}
@@ -273,7 +273,8 @@ const AdminSettingsPage: React.FC = () => {
             ultrafix_rating_goal: settings.ultrafix_rating_goal,
             ultrafix_max_cycles: settings.ultrafix_max_cycles,
             ultrafix_pause_seconds: settings.ultrafix_pause_seconds,
-            ultrafix_stall_limit: settings.ultrafix_stall_limit
+            ultrafix_stall_limit: settings.ultrafix_stall_limit,
+            ultrafix_validation: settings.ultrafix_validation
           }}
           onSettingChange={handleGeneralSettingChange}
           onBlur={triggerSettingsSave}

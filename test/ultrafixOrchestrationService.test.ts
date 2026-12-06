@@ -108,6 +108,39 @@ describe('determineInitialAction', () => {
     test('returns review when there are no pending reviews', () => {
         assert.strictEqual(determineInitialAction(false), 'review');
     });
+
+    // Pending review findings; only F2 was demonstrated by running something.
+    const pending = [{ id: 11, actionableFindings: [
+        { id: 'F1', evidence: 'static trace: the guard is skipped' },
+        { id: 'F2', evidence: 'executed: `npm test` fails' },
+    ] }];
+    const executedOnly = [{ id: 12, actionableFindings: [{ id: 'F1', evidence: 'executed: `node repro.js` throws' }] }];
+
+    test('static: pending findings without executed evidence are validated before the first fix', () => {
+        assert.strictEqual(determineInitialAction(true, 'static', pending), 'validate');
+    });
+
+    test('static: pending findings that were all executed go straight to the first fix', () => {
+        assert.strictEqual(determineInitialAction(true, 'static', executedOnly), 'fix');
+        assert.strictEqual(determineInitialAction(true, 'static', []), 'fix');
+    });
+
+    test('off and on_stall (no stall yet) start with the fix; nothing pending still starts with a review', () => {
+        assert.strictEqual(determineInitialAction(true, 'off', pending), 'fix');
+        assert.strictEqual(determineInitialAction(true, undefined, pending), 'fix');
+        assert.strictEqual(determineInitialAction(true, 'on_stall', pending), 'fix');
+        assert.strictEqual(determineInitialAction(false, 'static', pending), 'review');
+    });
+
+    test('startLoop records a static loop\'s initial validation as its first step, counting no cycle', async () => {
+        const redis = createMockRedis();
+        const { state, initialAction } = await startLoop(redis as any, { owner: 'o', repo: 'r', pr: 77, validation: 'static' }, true, pending);
+        assert.strictEqual(initialAction, 'validate');
+        assert.strictEqual(state.lastAction, 'validate');
+        assert.deepStrictEqual([state.reviewCount, state.fixCount, state.cycleCount], [0, 0, 0]);
+        const executed = await startLoop(redis as any, { owner: 'o', repo: 'r', pr: 78, validation: 'static' }, true, executedOnly);
+        assert.strictEqual(executed.initialAction, 'fix');
+    });
 });
 
 // --- determineNextAction ---
@@ -849,5 +882,52 @@ describe('declined findings in the finding lifecycle', () => {
         assert.deepEqual(state!.scoreHistory, [{ cycle: 2, score: 5, blockers: 2 }]);
         assert.equal(state!.stalledReviews, 0);
         assert.equal(state!.stallBestScore, 5);
+    });
+});
+
+describe('Ultrafix validation step', () => {
+    const base = (overrides: Partial<UltrafixLoopState> = {}): UltrafixLoopState => ({
+        ...createDefaultState({ owner: 'o', repo: 'r', pr: 1, maxCycles: 3, validation: 'static' }),
+        reviewCount: 1, fixCount: 0, cycleCount: 0, lastAction: 'validate', ...overrides,
+    });
+
+    test('a loop keeps its validation mode; off and an absent mode are not stored', () => {
+        assert.equal(createDefaultState({ owner: 'o', repo: 'r', pr: 1, validation: 'on_stall' }).validationMode, 'on_stall');
+        assert.equal('validationMode' in createDefaultState({ owner: 'o', repo: 'r', pr: 1, validation: 'off' }), false);
+        assert.equal('validationMode' in createDefaultState({ owner: 'o', repo: 'r', pr: 1 }), false);
+    });
+
+    test('after a validation that declined every selected finding the next step is a review', () => {
+        const decision = determineNextAction(base({ lastValidation: { remaining: 0, declined: 2 } }), null);
+        assert.equal(decision.action, 'review');
+    });
+
+    test('after a validation that left findings, or failed, the next step is the fix', () => {
+        assert.equal(determineNextAction(base({ lastValidation: { remaining: 1, declined: 1 } }), null).action, 'fix');
+        const failed = determineNextAction(base({ lastValidation: { remaining: null, declined: 0, failed: true } }), null);
+        assert.equal(failed.action, 'fix');
+        assert.match(failed.reason, /Validation failed/);
+    });
+
+    test('the cycle limit after a validation counts reviews and fixes only', () => {
+        assert.equal(determineNextAction(base({ fixCount: 3, lastValidation: { remaining: 1, declined: 0 } }), null).action, null);
+        assert.equal(determineNextAction(base({ reviewCount: 3, lastValidation: { remaining: 0, declined: 1 } }), null).action, null);
+        assert.equal(determineNextAction(base({ reviewCount: 3, fixCount: 2, lastValidation: { remaining: 1, declined: 0 } }), null).action, 'fix');
+    });
+
+    test('recording a validation leaves the step counts alone, and the next step clears its result', async () => {
+        const store = new Map<string, string>();
+        const redis = { async get(key: string) { return store.get(key) ?? null; }, async set(key: string, value: string) { store.set(key, value); return 'OK'; } };
+        await saveState(redis as never, base({ lastAction: 'review' }));
+
+        const validated = await recordAction(redis as never, { owner: 'o', repo: 'r', pr: 1, action: 'validate', validation: { remaining: 0, declined: 1 },
+            declinedFindings: [{ findingId: 'F2', commentId: 9, reason: 'not_reproduced', explanation: 'ran it; no failure' }] });
+        assert.deepEqual([validated?.reviewCount, validated?.fixCount, validated?.cycleCount, validated?.lastAction], [1, 0, 0, 'validate']);
+        assert.deepEqual(validated?.lastValidation, { remaining: 0, declined: 1 });
+        assert.equal(validated?.findingLifecycle?.['9:F2']?.status, 'declined');
+
+        const reviewed = await recordAction(redis as never, { owner: 'o', repo: 'r', pr: 1, action: 'review' });
+        assert.equal(reviewed?.reviewCount, 2);
+        assert.equal('lastValidation' in (reviewed ?? {}), false);
     });
 });

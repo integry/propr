@@ -173,7 +173,7 @@ export function diskPressureRetryDelayMs(wait: UltrafixDiskPressureWait | null, 
 }
 
 function commandName(action: UltrafixAction): string {
-    return action === 'review' ? '`/review`' : '`/fix`';
+    return `\`/${action}\``;
 }
 
 function formatMinutes(ms: number): string {
