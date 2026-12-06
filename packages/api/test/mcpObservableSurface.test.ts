@@ -315,6 +315,8 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'not_in_review', 'consumed', 'expired',
     // Instance settings the omitted ultrafix bounds resolve from.
     'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_stall_limit', 'goal', 'maxCycles',
+    // Ultrafix validation modes, the inputs that choose one and the instance setting they fall back to.
+    'off', 'static', 'on_stall', 'ultrafixValidation', 'ultrafix_validation',
     // Input fields and categories accepted by generate_repository_improvements.
     'branch', 'categories', 'architecture', 'documentation', 'performance', 'scalability', 'security', 'testing',
     // Agent run receipt fields, run states, autonomy modes and capabilities of the agent run tools.
