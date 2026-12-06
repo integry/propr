@@ -57,6 +57,18 @@ function commandBody(body: string, marker: string): string {
     return body.replace(marker, '').trimEnd();
 }
 
+/** Fills in the production dependencies a caller (or test) did not supply. */
+async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): Promise<EpicPRUltrafixDeps> {
+    const log = deps.log
+        ?? ((await import('@propr/core')).logger.withCorrelation(`epic-ultrafix-${draftId}`) as unknown as Logger);
+    const redis = deps.redis ?? (await import('./issueJob/config.js')).redisClient;
+    const listComments = deps.listComments ?? listPullRequestComments;
+    const helpers = deps.trigger && deps.dispatch ? null : await import('./issueJobPostProcessingHelpers.js');
+    const trigger = deps.trigger ?? helpers!.triggerSystemUltrafix;
+    const dispatch = deps.dispatch ?? helpers!.dispatchSystemUltrafixComment;
+    return { log, redis, listComments, trigger, dispatch };
+}
+
 /**
  * Starts Ultrafix on a completed epic's PR with the same system `/ultrafix` command an
  * implementation PR gets. Runs at most once per plan and epic PR: an active loop, a command
@@ -69,13 +81,7 @@ export async function startEpicPRUltrafix(
     deps: Partial<EpicPRUltrafixDeps> = {},
 ): Promise<EpicPRUltrafixOutcome> {
     const { owner, repo, prNumber, draftId, goal, maxCycles } = request;
-    const log = deps.log
-        ?? ((await import('@propr/core')).logger.withCorrelation(`epic-ultrafix-${draftId}`) as unknown as Logger);
-    const redis = deps.redis ?? (await import('./issueJob/config.js')).redisClient;
-    const listComments = deps.listComments ?? listPullRequestComments;
-    const helpers = deps.trigger && deps.dispatch ? null : await import('./issueJobPostProcessingHelpers.js');
-    const trigger = deps.trigger ?? helpers!.triggerSystemUltrafix;
-    const dispatch = deps.dispatch ?? helpers!.dispatchSystemUltrafixComment;
+    const { log, redis, listComments, trigger, dispatch } = await resolveDeps(draftId, deps);
 
     const state = await loadState(redis as Redis, owner, repo, prNumber);
     if (state?.active && state.completionStatus === null) {
