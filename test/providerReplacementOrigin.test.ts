@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
+import { commitDispatchPublication, publishDispatchChildren } from '../packages/core/src/queue/issueDispatch.js';
 import { isDefaultRetryableError } from '../packages/core/src/utils/retryHandler.js';
 
 const calls: Array<{ method: string; request: Record<string, unknown> }> = [];
@@ -18,6 +19,7 @@ const service = {
 const log = { info() {}, warn() {}, error() {} };
 
 await mock.module('@propr/core', { namedExports: {
+    commitDispatchPublication, publishDispatchChildren,
     isDefaultRetryableError,
     isBookkeepingCancellation: () => false,
     issueQueue: { add: async () => ({}) }, safeRemoveLabel: async () => {}, safeAddLabel: async () => {},
