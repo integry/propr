@@ -1236,6 +1236,12 @@ function buildPendingCommandFields(commandMeta: CommandMeta): Pick<UnprocessedCo
     };
 }
 
+/** Manual commands get a stable job ID derived from the comment so redeliveries dedupe. */
+const MANUAL_COMMAND_MODES = new Set(['fix', 'review', 'validate']);
+function isManualCommand(commandMeta: CommandMeta | undefined): boolean {
+    return commandMeta !== undefined && MANUAL_COMMAND_MODES.has(commandMeta.mode);
+}
+
 async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, commentRevisionIdentity, pluginCommand } = options;
@@ -1258,7 +1264,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         ...(pluginCommand ? { pluginCommand } : {}),
     };
     jobData.agentAdmissionParent = parentScopeFromCommentJob(jobData, jobData.comments);
-    const manualCommand = commandMeta?.mode === 'fix' || commandMeta?.mode === 'review' || commandMeta?.mode === 'validate';
+    const manualCommand = isManualCommand(commandMeta);
     const commentRevisionSlug = (commentRevisionIdentity ?? getCommentRevisionIdentity(comment, eventType)).replace(/[^a-zA-Z0-9_-]/g, '-');
     const jobId = options.jobId ?? (pluginCommand
         ? pluginCommandCommentJobId({ owner, repo, prNumber }, comment, eventType, commentRevisionIdentity)
