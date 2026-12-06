@@ -10,7 +10,7 @@ import {
   triggerReindexAll,
   AgentConfig, SummarizationSettings
 } from '../../api/proprApi';
-import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, type InstanceCatalogAgent } from '@propr/shared';
+import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, type InstanceCatalogAgent } from '@propr/shared';
 import { getAgentTankSettings } from '../../api/revertApi';
 import { Settings, type AgentNetworkSettingName, type AgentNetworkValues, type AgentWatchdogSettingName } from './types';
 import { parseLoadedData, runLimitSettingsToSave } from './parseLoadedData';
@@ -54,6 +54,7 @@ export function useSettingsState() {
     pr_review_context_model: '',
     pr_review_max_context_tokens: 0,
     pr_review_context_budget_percent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
+    pr_review_repository_access: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     ultrafix_escalation_enabled: false,
     ultrafix_escalation_models: [],
     ultrafix_escalation_patience: 3,
@@ -159,6 +160,7 @@ export function useSettingsState() {
         pr_review_context_model: settingsToSave.pr_review_context_model,
         pr_review_max_context_tokens: settingsToSave.pr_review_max_context_tokens,
         pr_review_context_budget_percent: settingsToSave.pr_review_context_budget_percent,
+        pr_review_repository_access: settingsToSave.pr_review_repository_access,
         ultrafix_escalation_enabled: settingsToSave.ultrafix_escalation_enabled,
         ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
         ultrafix_escalation_patience: settingsToSave.ultrafix_escalation_patience,

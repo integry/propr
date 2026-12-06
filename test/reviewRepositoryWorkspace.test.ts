@@ -1,0 +1,108 @@
+/**
+ * The reviewer's read-only checkout: prepared with the context scout's
+ * pull-request-head helper, detached at the reviewed head, removed on release,
+ * and the scout's checkout reused (never removed here) when the job has one.
+ */
+import { describe, test, mock, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+const gitCalls: Array<{ cwd: string; args: string[] }> = [];
+let currentHead = 'abc123';
+let checkoutFails = false;
+const cleanupCalls: Array<{ localRepoPath: string; worktreePath: string; branchName: string; options: Record<string, unknown> }> = [];
+const createCalls: Array<Record<string, unknown>> = [];
+
+await mock.module('@propr/core', {
+    namedExports: {
+        createHooklessGit: (cwd: string) => ({
+            raw: async (args: string[]) => {
+                gitCalls.push({ cwd, args });
+                if (args[0] === 'rev-parse') return `${currentHead}\n`;
+                if (args[0] === 'checkout' && checkoutFails) throw new Error('checkout failed');
+                return '';
+            },
+        }),
+        cleanupWorktree: async (localRepoPath: string, worktreePath: string, branchName: string, options: Record<string, unknown>) => {
+            cleanupCalls.push({ localRepoPath, worktreePath, branchName, options });
+        },
+        ensureGitRepository: async () => undefined,
+    },
+});
+await mock.module('../src/jobs/prGitOperations.js', {
+    namedExports: {
+        createPullRequestHeadWorktree: async (options: Record<string, unknown>) => {
+            createCalls.push(options);
+            return { localRepoPath: '/tmp/git-processor/clones/acme/repo', worktreeInfo: { worktreePath: `/tmp/git-processor/worktrees/acme/repo/${options.worktreeDirName}`, branchName: 'feature' } };
+        },
+    },
+});
+
+const { createReviewRepositoryWorkspaceAcquirer, reviewRepositoryAccessContext } = await import('../src/jobs/reviewRepositoryWorkspace.js');
+
+const logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+const target = { repoOwner: 'fork-owner', repoName: 'repo', branchName: 'feature' };
+
+function acquirer(state: { localRepoPath: string | undefined; worktreeInfo: { worktreePath: string; branchName: string } | undefined }) {
+    return createReviewRepositoryWorkspaceAcquirer({
+        state: state as never, target, githubToken: 'token', headSha: 'ABC123', pullRequestNumber: 7, correlatedLogger: logger as never,
+    });
+}
+
+describe('review repository workspace', () => {
+    beforeEach(() => {
+        gitCalls.length = 0; cleanupCalls.length = 0; createCalls.length = 0;
+        currentHead = 'abc123'; checkoutFails = false;
+    });
+
+    test('creates a checkout of the reviewed head with the scout helper and removes it on release', async () => {
+        const workspace = await acquirer({ localRepoPath: undefined, worktreeInfo: undefined })();
+
+        assert.equal(createCalls.length, 1);
+        assert.equal(createCalls[0].target, target, 'the repository that owns the head (a fork PR\'s fork)');
+        assert.equal(createCalls[0].requiredHeadSha, 'ABC123');
+        assert.match(String(createCalls[0].worktreeDirName), /^pr-7-review-repository-/);
+        assert.ok(workspace.path.endsWith(String(createCalls[0].worktreeDirName)));
+        assert.ok(!gitCalls.some(call => call.args[0] === 'checkout'), 'already at the reviewed head');
+
+        await workspace.release();
+        await workspace.release();
+        assert.equal(cleanupCalls.length, 1, 'removed exactly once');
+        assert.equal(cleanupCalls[0].worktreePath, workspace.path);
+        assert.equal(cleanupCalls[0].options.success, true, 'never kept by a keep-on-failure retention strategy');
+        assert.equal(cleanupCalls[0].options.deleteBranch, false);
+    });
+
+    test('detaches at the reviewed head when the branch has moved past it', async () => {
+        currentHead = 'def456';
+        const workspace = await acquirer({ localRepoPath: undefined, worktreeInfo: undefined })();
+        assert.deepEqual(gitCalls.find(call => call.args[0] === 'checkout')?.args, ['checkout', '--detach', 'ABC123']);
+        await workspace.release();
+    });
+
+    test('removes a checkout it could not pin to the reviewed head', async () => {
+        currentHead = 'def456';
+        checkoutFails = true;
+        await assert.rejects(acquirer({ localRepoPath: undefined, worktreeInfo: undefined })(), /checkout failed/);
+        assert.equal(cleanupCalls.length, 1);
+    });
+
+    test('reuses the scout\'s checkout of the same branch and leaves its removal to the job', async () => {
+        const scout = { worktreePath: '/tmp/git-processor/worktrees/acme/repo/pr-7-review-context', branchName: 'feature' };
+        const workspace = await acquirer({ localRepoPath: '/tmp/git-processor/clones/acme/repo', worktreeInfo: scout })();
+
+        assert.equal(workspace.path, scout.worktreePath);
+        assert.equal(createCalls.length, 0, 'git checks a branch out only once');
+        await workspace.release();
+        assert.equal(cleanupCalls.length, 0);
+    });
+
+    test('prepares no acquirer with access off or without a reviewed head', () => {
+        const base = { state: { localRepoPath: undefined, worktreeInfo: undefined }, target, githubToken: 'token', pullRequestNumber: 7, correlatedLogger: logger as never };
+        assert.deepEqual(reviewRepositoryAccessContext('off', { ...base, headSha: 'abc123' }), { reviewRepositoryAccess: 'off' });
+        assert.deepEqual(reviewRepositoryAccessContext('always', { ...base, headSha: undefined }), { reviewRepositoryAccess: 'always' });
+        const partial = reviewRepositoryAccessContext('partial', { ...base, headSha: 'abc123' });
+        assert.equal(partial.reviewRepositoryAccess, 'partial');
+        assert.equal(typeof partial.acquireRepositoryWorkspace, 'function');
+        assert.equal(createCalls.length, 0, 'nothing is checked out until a reviewer needs it');
+    });
+});

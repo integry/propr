@@ -1231,6 +1231,7 @@ describe('config route follow-up helpers', () => {
             pr_review_context_model: '',
             pr_review_max_context_tokens: 0,
             pr_review_context_budget_percent: 100,
+            pr_review_repository_access: 'off',
             auto_followup_score_threshold: 7,
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
@@ -1330,6 +1331,7 @@ describe('config route follow-up helpers', () => {
             pr_review_context_model: 'codex:gpt-5.4-mini',
             pr_review_max_context_tokens: 120000,
             pr_review_context_budget_percent: 40,
+            pr_review_repository_access: 'off',
             auto_followup_score_threshold: 4,
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
@@ -1422,6 +1424,7 @@ describe('config route follow-up helpers', () => {
             pr_review_context_model: '',
             pr_review_max_context_tokens: 0,
             pr_review_context_budget_percent: 100,
+            pr_review_repository_access: 'off',
             auto_followup_score_threshold: 4,
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
@@ -3143,6 +3146,7 @@ describe('config route follow-up helpers', () => {
                 pr_review_context_model: '',
                 pr_review_max_context_tokens: 0,
                 pr_review_context_budget_percent: 100,
+                pr_review_repository_access: 'off',
                 auto_followup_score_threshold: 4,
                 deprecated_settings: {
                     auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',

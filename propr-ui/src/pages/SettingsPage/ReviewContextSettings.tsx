@@ -23,6 +23,7 @@ interface ReviewContextSettingsProps {
     pr_review_context_model: string;
     pr_review_max_context_tokens: number;
     pr_review_context_budget_percent: number;
+    pr_review_repository_access: string;
   };
   agents: ModelSelectionAgent[];
   /** Direct agent configurations; their runtime type determines each reviewer's capacity. */
@@ -165,6 +166,30 @@ const ReviewContextSettings: React.FC<ReviewContextSettingsProps> = ({
             </ul>
           </details>
         )}
+      </SettingsField>
+
+      <SettingsField
+        label="Reviewer repository access"
+        htmlFor="pr_review_repository_access"
+        helperText={(
+          <span id="pr_review_repository_access_help">
+            Gives the reviewer a read-only checkout of the reviewed head, so it can read files left out of the diff.
+            Reviews with access take longer and cost more. A review with omitted files is still marked partial.
+          </span>
+        )}
+      >
+        <select
+          id="pr_review_repository_access"
+          name="pr_review_repository_access"
+          value={settings.pr_review_repository_access}
+          onChange={onSettingChange}
+          aria-describedby="pr_review_repository_access_help"
+          className={SETTINGS_CONTROL}
+        >
+          <option value="off">Off — one prompt, no repository (default)</option>
+          <option value="partial">Partial — only when files were omitted from the diff</option>
+          <option value="always">Always — every review</option>
+        </select>
       </SettingsField>
     </>
   );

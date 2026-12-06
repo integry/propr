@@ -14,6 +14,7 @@ import { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
 import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
+import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
@@ -245,6 +246,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         fastAnalysisModel,
         configuredReviewMaxContextTokens,
         reviewContextBudgetPercent,
+        reviewRepositoryAccess,
     } = await loadReviewRuntimeSettings(correlatedLogger);
     // Route each available physical reviewer first; every routed reviewer is
     // later fitted to its own capacity from the shared, untrimmed inputs.
@@ -424,6 +426,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
                 legacyMaxContextTokens: configuredReviewMaxContextTokens,
             },
             reasoningLevel: job.data.reasoningLevel,
+            ...reviewRepositoryAccessContext(reviewRepositoryAccess, { state, githubToken: githubToken.token,
+                target: resolvePullRequestGitTarget(prData!.data.head, { repoOwner, repoName }), headSha: prData!.data.head.sha, pullRequestNumber, correlatedLogger }),
             correlatedLogger,
         };
 

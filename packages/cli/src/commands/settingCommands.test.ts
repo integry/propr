@@ -28,6 +28,7 @@ const SETTINGS: SystemSettings = {
   pr_review_context_model: "",
   pr_review_max_context_tokens: 0,
   pr_review_context_budget_percent: 100,
+  pr_review_repository_access: "off",
   ultrafix_rating_goal: 8,
   ultrafix_max_cycles: 3,
   ultrafix_pause_seconds: 5,

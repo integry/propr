@@ -79,6 +79,8 @@ type AntigravityRunParams = { toolPolicy?: AgentTaskOptions['toolPolicy']; gitMo
 export class AntigravityAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = true;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly timeoutMs: number;
 
     constructor(config: AgentConfig) {
