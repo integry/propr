@@ -3,7 +3,7 @@ import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronDown, ChevronUp, CheckCircle, AlertCircle } from 'lucide-react';
 import { AgentModelPair, PlanIssue } from '../../api/planIssuesApi';
-import { PlanTask } from '../../api/plannerApi';
+import { PlanTask, type UltrafixValidationSetting } from '../../api/plannerApi';
 import PlanIssueRow from './PlanIssueRow';
 import { ListSkeleton } from '../ui/Skeleton';
 import SequentialWarningDialog from './SequentialWarningDialog';
@@ -44,6 +44,9 @@ interface PlanIssuesManagerProps {
   onRunUltrafixChange?: (value: boolean) => void;
   onUltrafixGoalChange?: (value: number | null) => void;
   onUltrafixMaxCyclesChange?: (value: number | null) => void;
+  /** The plan's Ultrafix validation mode; null: the instance setting. */
+  ultrafixValidation?: UltrafixValidationSetting | null;
+  onUltrafixValidationChange?: (value: UltrafixValidationSetting | null) => void;
   draftStatus?: string;
   onCreationComplete?: (createdCount: number, failedCount: number) => void;
   /** Reports live issue-creation progress so the surrounding view can summarise and guard it. */
@@ -118,18 +121,12 @@ function findBatchHeadIssue(issues: PlanIssue[]): PlanIssue | null {
 }
 
 export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
-  draftId,
-  repository,
-  tasks,
-  onRefresh,
-  onViewPlanClick,
-  onIssuesChange, onCountsChange,
+  draftId, repository, tasks, onRefresh, onViewPlanClick, onIssuesChange, onCountsChange,
   refreshKey,
   useEpic, autoMerge, runUltrafix, ultrafixGoal, ultrafixMaxCycles,
   onUseEpicChange, onAutoMergeChange, onRunUltrafixChange, onUltrafixGoalChange, onUltrafixMaxCyclesChange,
-  draftStatus,
-  onCreationComplete,
-  onCreationProgressChange,
+  ultrafixValidation, onUltrafixValidationChange,
+  draftStatus, onCreationComplete, onCreationProgressChange,
   isSavingExecutionSettings = false,
   isReadOnly = false,
   notificationIntent = null,
@@ -335,6 +332,8 @@ export const PlanIssuesManager: React.FC<PlanIssuesManagerProps> = ({
           onUltrafixGoalChange={onUltrafixGoalChange}
           ultrafixMaxCycles={ultrafixMaxCycles}
           onUltrafixMaxCyclesChange={onUltrafixMaxCyclesChange}
+          ultrafixValidation={ultrafixValidation}
+          onUltrafixValidationChange={onUltrafixValidationChange}
           tasks={tasks}
           disableImplementation={isSavingExecutionSettings || isReadOnly}
         />

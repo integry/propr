@@ -21,12 +21,13 @@ export interface UltrafixCycleCounts {
  * explicit per-action counts derives them from its cycle count and last action.
  */
 export function getActionCounts(state: {
-    reviewCount?: number; fixCount?: number; cycleCount: number; lastAction: 'review' | 'fix' | null;
+    reviewCount?: number; fixCount?: number; cycleCount: number; lastAction: 'review' | 'fix' | 'validate' | null;
 }): { reviewCount: number; fixCount: number } {
     if (typeof state.reviewCount === 'number' && typeof state.fixCount === 'number') {
         return { reviewCount: state.reviewCount, fixCount: state.fixCount };
     }
-    if (state.lastAction === 'review') return { reviewCount: state.cycleCount + 1, fixCount: state.cycleCount };
+    // A validation only follows a review and is not counted itself.
+    if (state.lastAction === 'review' || state.lastAction === 'validate') return { reviewCount: state.cycleCount + 1, fixCount: state.cycleCount };
     if (state.lastAction === 'fix') return { reviewCount: state.cycleCount, fixCount: state.cycleCount };
     return { reviewCount: 0, fixCount: 0 };
 }

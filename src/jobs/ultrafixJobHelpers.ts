@@ -19,6 +19,7 @@ import {
     type UltrafixAction,
 } from './ultrafixOrchestrationService.js';
 import { restorePendingComments } from './prPendingComments.js';
+import type { UltrafixValidationResult } from './ultrafixValidationStep.js';
 import type { UltrafixDeclinedFinding, UltrafixUnresolvedFinding } from './ultrafixFindingDisputes.js';
 
 interface SelectedReviewComment {
@@ -126,7 +127,9 @@ export async function handleUltrafixContinuation(
         /** Findings the fix step declined; the loop records them as declined and reviews next. */
         declinedFindings?: UltrafixDeclinedFinding[];
         /** Selected findings whose decline was refused; the loop keeps them open instead of addressed. */
-        unresolvedFindings?: UltrafixUnresolvedFinding[] }
+        unresolvedFindings?: UltrafixUnresolvedFinding[];
+        /** What a validation step left for the fix; absent after a failed validation. */
+        validationResult?: UltrafixValidationResult }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if ((await params.stateManager.getTaskState(params.taskId))?.state === 'cancelled') return;
@@ -140,6 +143,7 @@ export async function handleUltrafixContinuation(
             blockedStep: params.blocked,
             ...(params.declinedFindings?.length && { declinedFindings: params.declinedFindings }),
             ...(params.unresolvedFindings?.length && { unresolvedFindings: params.unresolvedFindings }),
+            ...(params.validationResult && { validationResult: params.validationResult }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
         await patchUltrafixContinuationMeta(stateManager, taskId, buildContinuationMeta(continuationResult, job.data.ultrafixMeta), correlatedLogger);

@@ -123,7 +123,7 @@ test('a shared command name may be offered by several plugins when each marks it
 
 test('a command named like a built-in command is refused with the built-in list', async () => {
   const root = await fixtureRoot((_, plugin) => editManifest(plugin, m => { m.contributes.commands[0].name = 'review'; }));
-  expectError(root, /^fixture-pack\/manifest\.json: contributes\.commands\.0\.name: \/review is a built-in ProPR command; built-in commands are \/review, \/fix, \/merge, \/switch, \/use, \/ultrafix, \/scope$/);
+  expectError(root, /^fixture-pack\/manifest\.json: contributes\.commands\.0\.name: \/review is a built-in ProPR command; built-in commands are \/review, \/fix, \/validate, \/merge, \/switch, \/use, \/ultrafix, \/scope$/);
 });
 
 test('a command must name its own plugin\'s skills and servers', async () => {

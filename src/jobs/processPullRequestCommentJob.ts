@@ -195,7 +195,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
     const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({
-        job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient,
+        job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient, proprLogin: getBotUsername(),
     });
 
     if (isFixMode && !hasAuthorizedFixFeedback(selectedReviewComments)) {
@@ -534,6 +534,14 @@ async function processLockedPRCommentJob(
             // Branch early for review mode — read-only analysis, no commits or pushes
             if (job.data.commandMode === 'review') {
                 return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
+            }
+            // Validation is read-only as well: it has no commit or push step.
+            // Loaded on demand so its import graph stays out of every other comment run.
+            if (job.data.commandMode === 'validate') {
+                const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
+                return await runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({
+                    job, context, llm, taskId, stateManager, state, lockKey, lockToken, redisClient, validatePRAndComments,
+                }), hashTaskAttemptToken(lockToken));
             }
             return await runWithExecutionAbortSignal(executionSignal, () => executeProcessing({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }), hashTaskAttemptToken(lockToken));
         } catch (error) {

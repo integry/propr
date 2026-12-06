@@ -23,6 +23,7 @@ To **take over an existing PR** for ongoing work (so that natural follow-up comm
 |---|---|---|---|
 | `/review` | You want AI review comments on the PR | No | [`/review`](#review) |
 | `/fix` | You want to apply a `/review`'s findings, or named suggestions | Yes | [`/fix`](#fix) |
+| `/validate` | You want review findings demonstrated before they are fixed | No — nothing is committed or pushed | [`/validate`](#validate) |
 | `/merge` | You want the base branch merged into the PR branch | Maybe, if conflicts need resolution | [`/merge`](#merge) |
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
@@ -396,6 +397,47 @@ Two separate time windows govern which comments `/fix` touches:
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.
 - **30-day processed-state retention**: once a review comment is applied, its processed state is kept for 30 days, so each suggestion is applied at most once and a later `/fix` skips it.
 
+### `/validate`
+
+```text
+/validate
+/validate F3 F5
+```
+
+A review finding is written from reading the code; nothing was run. `/validate`
+starts a run whose only job is to check findings before any code changes: for
+each selected merge blocker it tries to demonstrate the failure the finding
+describes in a checkout of the pull request head, by running an existing test,
+writing a throwaway test or script, or executing the described steps.
+
+- `/validate` alone selects every open merge blocker of the current reviews
+  (the findings a bare `/fix` would select). `/validate F3 F5` selects the named
+  ones; lines below the command are passed to the run as instructions.
+- Suggestions are not validated, and a finding that was already declined is
+  not open. When nothing open is selected, ProPR replies that there is nothing
+  to validate and starts no run. A named identifier no current review offers as
+  an open merge blocker selects nothing, as with `/fix`.
+- The run never commits or pushes. Whatever the agent writes stays in its
+  workspace, which is discarded when the run ends; the pull request branch is
+  unchanged.
+
+The agent reports one verdict per finding on its own line of its final
+message: `PROPR_VALIDATED: <id> | <verdict> | <what was run and what happened>`.
+
+| Verdict | Meaning | Effect |
+| --- | --- | --- |
+| `confirmed` | The failure was demonstrated | The finding stays open. A later `/fix` that selects it receives the reproduction in its prompt. |
+| `not_reproduced` | A genuine attempt did not show the failure | The finding is declined with reason `not_reproduced` and the evidence as its explanation (see [Declining a finding](#declining-a-finding)): a bare `/fix` leaves it out, and the next review sees it in its declined findings. |
+| `not_testable` | The finding is about requirements, scope or code structure | The finding stays open, unchanged. |
+
+ProPR posts a **Finding validation** comment listing each finding with its
+verdict and evidence. A `not_reproduced` finding also appears under
+**Declined Findings** with its hidden decline marker, so every rule for declined
+findings applies: a reviewer may raise it again only with new evidence (a
+concrete reproduction), and `/fix F3` selects it again explicitly. A finding
+without a valid verdict line, or every finding of a run that fails, stays open
+and unchanged.
+
 ### `/scope`
 
 Use `/scope` to record a decision about the pull request's scope that reviews must accept, without starting a run:
@@ -506,7 +548,7 @@ Post:
 Or configure the loop:
 
 ```text
-/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5
+/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5 validate=static
 ```
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
@@ -529,8 +571,36 @@ On an [epic PR](#epic-pull-requests) whose plan still has issues that are neithe
 | `max` | Maximum fix cycles before giving up | Positive integer | 5 |
 | `pause` | Seconds to wait between cycles | Non-negative integer | 60 |
 | `model` | Model for the review cycles | Configured model ID (`llm-` prefix optional) | PR review model from Settings |
+| `validate` | When findings are [validated before a fix](#validation-before-fixes) | `off`, `static` or `on_stall` | The plan's setting, else `ultrafix_validation` from Settings (`on_stall`) |
 
-A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning. Lines below the command become extra instructions for the cycles.
+A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning, except an unknown `validate` value: the command is rejected with the list of valid values and no loop starts. Lines below the command become extra instructions for the cycles.
+
+#### Validation Before Fixes
+
+A loop can run a [`/validate`](#validate) run between a review and the fix it calls for, so findings that cannot be reproduced are declined instead of fixed. A validation costs about as much as a fix, so it is optional:
+
+| Mode | When a validation runs before a fix |
+| --- | --- |
+| `off` | Never; the loop behaves as without validation. |
+| `static` | Every cycle, for the selected findings whose evidence carries no `executed:` provenance label (the reviewer only traced or proposed them). When every selected finding was executed, no validation runs. |
+| `on_stall` | Only once the loop's [stall count](#stall-stop) is 2 or more, for all selected findings. |
+
+- Findings judged `not_reproduced` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
+- If the validation declines every selected finding, the loop skips the fix and goes straight to the next review. Otherwise the fix runs on the remaining findings.
+- A loop that starts on reviews already pending when `/ultrafix` is posted applies the same rule to its first fix: under `static`, the first step is a validation when a pending finding has no `executed:` evidence, and the fix otherwise. A new loop has no stall count, so `on_stall` starts with the fix.
+- If the validation run fails, the loop continues with the fix on all selected findings.
+- A validation run is not a cycle: it does not change the cycle count and does not count toward `max`.
+- Where it is set: the command key `validate=`, then the plan's execution setting (passed on as `validate=` in the automatic `/ultrafix` of the plan's pull requests), then the instance setting `ultrafix_validation` (Settings → Ultrafix & escalation → Ultrafix, default `on_stall`).
+- The **Ultrafix loop started** comment names the mode unless it is `off`.
+- A manual `/fix` never validates; post `/validate` when you want it.
+
+#### Stall Stop
+
+The loop keeps a history of its reviews: the cycle, the score and the number of merge blockers each review raised. It also counts the reviews in a row since the best score last improved. A review that beats the best score resets the count to zero; a partial review, or one that reported no score, leaves it unchanged. [Automatic escalation](#automatic-escalation) does not reset it.
+
+When the count reaches the instance setting `ultrafix_stall_limit` (Settings → Ultrafix & escalation → Ultrafix, default `4`), the loop ends with the outcome `stalled` before starting another fix. For example, with the default limit a loop whose reviews score 4, 5, 6, 5, 6, 6, 6 stops after the seventh review. The stop comment shows a table of cycle, score and blocker count, states how many reviews the score has not improved for, and asks a person to look at whether the findings are converging or the approach needs to change: record a decision with [`/scope`](#scope), then run `/ultrafix` to resume. Its completion status is not `succeeded`, so the PR does not become eligible for auto-merge through Ultrafix.
+
+Set `ultrafix_stall_limit` to `0` to turn the stall stop off; the loop then runs until its goal or its maximum cycles as before.
 
 #### Automatic Escalation
 
@@ -601,7 +671,7 @@ The loop is controlled by the visible `ultrafix` PR label, which acts as a circu
 #### Completion
 
 - **Goal reached**: the `ultrafix` label is removed. If the PR belongs to a planned issue labeled `auto-merge`, ProPR re-enables GitHub auto-merge on the PR.
-- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
+- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), a review score that stopped improving (`stalled`, see [Stall stop](#stall-stop)), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
 - **Style-only findings**: when every merge blocker in the latest review has category `style`, Ultrafix schedules no further fix and stops with the "stopped before reaching its goal" comment, which says only stylistic findings remain. The goal is not counted as reached, because the review still has blockers. Review the remaining findings yourself, or run [`/fix`](#fix) for the ones worth applying. A review that mixes `style` blockers with any other category continues the loop as usual.
 
 Reserve `/ultrafix` for stronger cleanup passes. For small edits and direct changes, a normal PR comment is usually better.
@@ -649,7 +719,7 @@ Several plugins can offer the same command name when each marks it **shared**, f
 - When several do, `/deploy` runs the plugin an administrator chose on the Plugins page (**Commands** → **Plugin that /deploy runs when several plugins offer it**).
 - When several do and none was chosen, ProPR replies naming the specific commands, for example "/deploy is offered by more than one plugin here: use /vercel-deploy (Vercel) or /netlify-deploy (Netlify) instead", and starts nothing.
 
-Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
+Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
 
 ## Completion Comments
 

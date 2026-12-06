@@ -329,6 +329,7 @@ export {
 export * from './reviewFeedbackIds.js';
 export * from './agentMarkerLines.js';
 export * from './declinedFindings.js';
+export * from './validatedFindings.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
@@ -692,6 +693,7 @@ export * from './prTitleStatusSlot.js';
 // The durable repository change-event journal: domains, event types and payloads.
 export * from './repositoryEvents.js';
 export * from './ultrafixCycle.js';
+export * from './ultrafixValidation.js';
 // Reading and waiting on the repository change-event journal: cursor codec, limits and errors.
 export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.

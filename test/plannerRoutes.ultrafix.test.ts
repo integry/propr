@@ -122,6 +122,21 @@ describe('plannerRoutes ultrafix execution config updates', () => {
     });
   });
 
+  test('the plan Ultrafix validation mode is stored, kept, cleared and validated', () => {
+    const set = buildUpdatedExecutionConfig({ runUltrafix: true }, { ultrafixValidation: 'static' });
+    assert.strictEqual(set.ultrafixValidation, 'static');
+    // Absent keeps the stored mode; it needs no Ultrafix opt-in of its own.
+    assert.strictEqual(buildUpdatedExecutionConfig({ ultrafixValidation: 'off' }, { autoMerge: true }).ultrafixValidation, 'off');
+    const cleared = buildUpdatedExecutionConfig({ ultrafixValidation: 'static' }, { ultrafixValidation: null });
+    assert.strictEqual(cleared.ultrafixValidation, null);
+    assert.strictEqual('ultrafixValidation' in mergeExecutionContextConfig(JSON.stringify({ ultrafixValidation: 'static' }), cleared), false,
+      'a cleared mode is not stored, so the instance value applies');
+    assert.throws(
+      () => buildUpdatedExecutionConfig({}, { ultrafixValidation: 'always' }),
+      /ultrafixValidation must be one of off, static, on_stall, got 'always'/
+    );
+  });
+
   test('execution settings persistence preserves unrelated context_config keys', () => {
     const merged = mergeExecutionContextConfig(
       JSON.stringify({
