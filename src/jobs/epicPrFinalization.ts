@@ -116,7 +116,7 @@ async function handOffEpicMerge(input: {
     const labeled = await safeAddLabel({ octokit, owner, repo, issueNumber: pullRequestNumber, logger: log }, AUTO_MERGE_LABEL);
     if (!labeled) {
         const detail = `ProPR could not add the \`${AUTO_MERGE_LABEL}\` label; add it to merge the epic pull request.`;
-        return await settleEpicMergeHandoff(target, { merged: false, detail }, { log }) ?? needsAttention(detail);
+        return (await settleEpicMergeHandoff(target, { merged: false, detail }, { log }))?.result ?? needsAttention(detail);
     }
     log.info({ pullRequestNumber, draftId: plan.draftId }, 'Epic PR reached its Ultrafix goal; handed to auto-merge');
     // The label stays: a failed evaluation now is retried by the next check event on the PR.
@@ -126,7 +126,7 @@ async function handOffEpicMerge(input: {
     });
     if (handoff.kind === 'refused') {
         const detail = refusalDetail(handoff.reason);
-        return await settleEpicMergeHandoff(target, { merged: false, detail }, { log }) ?? needsAttention(detail);
+        return (await settleEpicMergeHandoff(target, { merged: false, detail }, { log }))?.result ?? needsAttention(detail);
     }
     if (await readMerged(octokit, pr, log)) {
         if (await settleEpicMergeHandoff(target, { merged: true }, { log })) return 'merged';

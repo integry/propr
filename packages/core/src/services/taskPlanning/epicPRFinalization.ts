@@ -101,12 +101,26 @@ export function epicFinalizationNotification(input: EpicPRFinalizationInput): {
     return null;
 }
 
-async function notifyFinalization(database: Knex, input: EpicPRFinalizationInput): Promise<void> {
+/**
+ * What happened to one required write of a finalization: `recorded` (written now or already
+ * present under its deduplication key), `skipped` (intentionally not written: no epic queue to
+ * journal on, a `merged` result, notifications disabled, no recipient), or `failed`.
+ */
+export type EpicFinalizationWrite = 'recorded' | 'skipped' | 'failed';
+
+export interface EpicPRFinalizationRecord {
+    journal: EpicFinalizationWrite;
+    notification: EpicFinalizationWrite;
+    /** True when no required write failed, so the finalization's obligation may be released. */
+    complete: boolean;
+}
+
+async function notifyFinalization(database: Knex, input: EpicPRFinalizationInput): Promise<'recorded' | 'skipped'> {
     const content = epicFinalizationNotification(input);
-    if (!content) return;
-    if (!await repositoryNotificationsEnabled(input.repository)) return;
+    if (!content) return 'skipped';
+    if (!await repositoryNotificationsEnabled(input.repository)) return 'skipped';
     const recipients = await recipientsFor(database, { user_id: input.plan.userId });
-    if (!recipients.length) return;
+    if (!recipients.length) return 'skipped';
     const { NotificationService } = await import('../notificationService.js');
     await new NotificationService({ database }).createNotificationEvent({
         deduplicationKey: epicFinalizationNotificationKey(input),
@@ -124,35 +138,50 @@ async function notifyFinalization(database: Knex, input: EpicPRFinalizationInput
         },
         occurredAt: new Date(),
     }, recipients);
+    return 'recorded';
 }
 
 /**
  * Records the end of an epic's finalization: one `finalized` journal event (when the plan ran
  * with an epic queue) and, unless the PR was handed to auto-merge, one Inbox notification.
- * Never throws: each half is attempted and a failure is only logged.
+ * Never throws: each half is attempted, a failure is logged, and the returned record says which
+ * writes failed so a caller holding the finalization keeps it and retries. Both writes are
+ * deduplicated per loop end, so a retry completes only what is missing.
  */
 export async function recordEpicPRFinalization(
     input: EpicPRFinalizationInput,
     { database = db, now = Date.now, log = logger }: { database?: Knex; now?: () => number; log?: Log } = {},
-): Promise<void> {
+): Promise<EpicPRFinalizationRecord> {
     const context = { repository: input.repository, prNumber: input.prNumber, draftId: input.plan.draftId, result: input.result, outcome: input.outcome };
+    let journal: EpicFinalizationWrite = 'skipped';
     if (input.plan.executionId) {
         try {
-            await appendRepositoryEvent(database, epicQueueFinalizedEvent(
+            const appended = await appendRepositoryEvent(database, epicQueueFinalizedEvent(
                 { draftId: input.plan.draftId, executionId: input.plan.executionId, repository: input.repository },
                 { prNumber: input.prNumber, result: input.result, outcome: input.outcome, score: input.score, workEpoch: input.workEpoch },
                 now(),
             ));
+            if (appended.status === 'failed') {
+                journal = 'failed';
+                log.warn({ ...context, error: appended.error }, 'Could not journal the epic finalization');
+            } else {
+                journal = 'recorded';
+            }
         } catch (error) {
+            journal = 'failed';
             log.warn({ ...context, error: (error as Error).message }, 'Could not journal the epic finalization');
         }
     } else {
         log.info(context, 'Epic plan has no epic execution; finalization is not journaled');
     }
+    let notification: EpicFinalizationWrite;
     try {
-        await notifyFinalization(database, input);
+        notification = await notifyFinalization(database, input);
     } catch (error) {
+        notification = 'failed';
         log.warn({ ...context, error: (error as Error).message }, 'Could not record the epic finalization notification');
     }
-    log.info(context, 'Epic finalization ended');
+    const complete = journal !== 'failed' && notification !== 'failed';
+    log.info({ ...context, journal, notification }, complete ? 'Epic finalization ended' : 'Epic finalization was not fully recorded');
+    return { journal, notification, complete };
 }

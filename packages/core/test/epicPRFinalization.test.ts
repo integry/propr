@@ -183,7 +183,7 @@ test('a merge handed to auto-merge records merged only once GitHub reports the m
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 5 }, { redis });
   assert.deepEqual(await finalizedEvents(), [], 'nothing is recorded while the merge is pending');
 
-  assert.equal(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), 'merged');
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: true }, { redis, database }), { result: 'merged', recorded: true });
   const [event] = await finalizedEvents();
   assert.deepEqual(JSON.parse(event.payload), { prNumber: 900, result: 'merged', outcome: 'goal_reached', score: 9 });
   assert.deepEqual(await inbox(), []);
@@ -197,12 +197,91 @@ test('a pending handoff closed without merging, or refused, records needs attent
   const redis = fakeRedis();
   const target = { repository: 'acme/repo', prNumber: 900 };
   await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 6 }, { redis });
-  assert.equal(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
-    { redis, database }), 'needs_attention');
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
+    { redis, database }), { result: 'needs_attention', recorded: true });
   const [event] = await finalizedEvents();
   assert.equal(JSON.parse(event.payload).result, 'needs_attention');
   const [card] = await inbox();
   assert.equal(card.title, 'Epic PR #900 needs attention');
   assert.match(card.body, /closed without merging/);
   assert.equal(await settleEpicMergeHandoff(target, { merged: false, detail: 'x' }, { redis, database }), null, 'no handoff, nothing settled');
+});
+
+/** Makes every insert into `table` fail, as a transient storage failure would, until the returned undo runs. */
+async function failInserts(table: string): Promise<() => Promise<void>> {
+  const trigger = `fail_${table}_insert`;
+  await database.raw(`CREATE TRIGGER ${trigger} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
+  return async () => { await database.raw(`DROP TRIGGER ${trigger}`); };
+}
+
+test('the recorder reports a journal failure the journal returns instead of throwing', async () => {
+  await seedPlan('review');
+  const input = { repository: 'acme/repo', prNumber: 900, plan: await plan(), result: 'ready_to_merge' as const,
+    outcome: 'goal_reached' as const, score: 9, goal: 8, workEpoch: 11 };
+  const restore = await failInserts('repository_events');
+  try {
+    assert.deepEqual(await recordEpicPRFinalization(input, { database }), { journal: 'failed', notification: 'recorded', complete: false });
+  } finally { await restore(); }
+  assert.deepEqual(await recordEpicPRFinalization(input, { database }), { journal: 'recorded', notification: 'recorded', complete: true },
+    'a retry records the missing event; the existing notification counts as recorded');
+  assert.equal((await finalizedEvents()).length, 1);
+  assert.equal((await inbox()).length, 1);
+
+  await seedPlan('review', { queue: false });
+  repositories = [{ name: 'acme/repo', notificationsEnabled: false }];
+  assert.deepEqual(await recordEpicPRFinalization({ ...input, plan: await plan() }, { database }),
+    { journal: 'skipped', notification: 'skipped', complete: true }, 'intentionally skipped writes settle');
+});
+
+test('a pending handoff whose journal event could not be stored is kept and settled by the redelivery', async () => {
+  await seedPlan('merge');
+  const redis = fakeRedis();
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  const key = epicMergeHandoffKey('acme/repo', 900);
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 12 }, { redis });
+  const restore = await failInserts('repository_events');
+  try {
+    assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
+      { redis, database }), { result: 'needs_attention', recorded: false });
+  } finally { await restore(); }
+  assert.equal(redis.values.has(key), true, 'the handoff is kept');
+  assert.deepEqual(await finalizedEvents(), []);
+
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'The epic pull request was closed without merging.' },
+    { redis, database }), { result: 'needs_attention', recorded: true });
+  assert.equal(redis.values.has(key), false, 'released once recorded');
+  assert.equal((await finalizedEvents()).length, 1);
+  assert.equal((await inbox()).length, 1, 'the notification is not duplicated by the retry');
+});
+
+test('a pending handoff whose needs-attention notification could not be stored is kept and retried', async () => {
+  await seedPlan('merge');
+  const redis = fakeRedis();
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  const key = epicMergeHandoffKey('acme/repo', 900);
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 13 }, { redis });
+  const restore = await failInserts('notification_events');
+  try {
+    assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
+      { result: 'needs_attention', recorded: false });
+  } finally { await restore(); }
+  assert.equal(redis.values.has(key), true, 'the handoff is kept');
+  assert.deepEqual(await inbox(), []);
+
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
+    { result: 'needs_attention', recorded: true });
+  assert.equal(redis.values.has(key), false);
+  assert.equal((await finalizedEvents()).length, 1, 'the event is not duplicated by the retry');
+  assert.equal((await inbox()).length, 1);
+});
+
+test('a pending handoff settles when its notification is intentionally disabled', async () => {
+  await seedPlan('merge');
+  repositories = [{ name: 'acme/repo', notificationsEnabled: false }];
+  const redis = fakeRedis();
+  const target = { repository: 'acme/repo', prNumber: 900 };
+  await recordPendingEpicMergeHandoff({ ...target, plan: await plan(), outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 14 }, { redis });
+  assert.deepEqual(await settleEpicMergeHandoff(target, { merged: false, detail: 'refused' }, { redis, database }),
+    { result: 'needs_attention', recorded: true });
+  assert.equal(redis.values.has(epicMergeHandoffKey('acme/repo', 900)), false);
 });

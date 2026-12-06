@@ -41,7 +41,7 @@ const settleEpicMergeHandoff = mock.fn(async (_target: unknown, settlement: { me
     const result = settlement.merged ? 'merged' : 'needs_attention';
     await recordEpicPRFinalization({ ...pending, result, ...(settlement.detail ? { detail: settlement.detail } : {}) });
     pending = null;
-    return result;
+    return { result, recorded: true };
 });
 
 await mock.module('@propr/core', {

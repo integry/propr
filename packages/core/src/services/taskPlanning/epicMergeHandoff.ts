@@ -7,7 +7,9 @@
  * definitive refusal or a PR closed without merging.
  *
  * Settling is safe to repeat: the journal event and the notification are deduplicated per loop
- * end, and the pending record is removed only when it is still the one that was settled.
+ * end, and the pending record is removed only once both are recorded and only when it is still
+ * the one that was settled. A settlement whose writes failed keeps the record, so the next
+ * settlement (a redelivered webhook, a retried handoff) completes what is missing.
  */
 import type { Knex } from 'knex';
 import type { UltrafixOutcome } from '@propr/shared';
@@ -73,15 +75,25 @@ function parsePending(raw: string): PendingEpicMergeHandoff | null {
 }
 
 /**
+ * The settlement of a pending handoff: its result, and whether every required write was recorded.
+ * When `recorded` is false the pending record was kept, so a later settlement retries it.
+ */
+export interface EpicMergeHandoffSettlement {
+    result: 'merged' | 'needs_attention';
+    recorded: boolean;
+}
+
+/**
  * Records the actual result of a pending epic merge handoff: `merged` when GitHub reported the PR
- * merged, otherwise `needs_attention` with `detail`. Returns the recorded result, or null when no
- * handoff was pending for the PR. Never throws.
+ * merged, otherwise `needs_attention` with `detail`. The pending record is released only once the
+ * journal event and the notification are recorded. Returns the settlement, or null when no
+ * handoff was pending for the PR or the store could not be read. Never throws.
  */
 export async function settleEpicMergeHandoff(
     target: { repository: string; prNumber: number },
     settlement: { merged: true } | { merged: false; detail: string },
     { redis, database = db, log = logger }: { redis?: EpicMergeHandoffRedis; database?: Knex; log?: Log } = {},
-): Promise<'merged' | 'needs_attention' | null> {
+): Promise<EpicMergeHandoffSettlement | null> {
     const key = epicMergeHandoffKey(target.repository, target.prNumber);
     try {
         const client = redis ?? await defaultRedis();
@@ -93,12 +105,17 @@ export async function settleEpicMergeHandoff(
             return null;
         }
         const result = settlement.merged ? 'merged' as const : 'needs_attention' as const;
-        await recordEpicPRFinalization({
+        const record = await recordEpicPRFinalization({
             ...pending, result, ...(settlement.merged ? {} : { detail: settlement.detail }),
         }, { database, log });
+        if (!record.complete) {
+            log.warn({ ...target, result, journal: record.journal, notification: record.notification },
+                'Epic merge handoff settlement was not fully recorded; keeping the handoff for a retry');
+            return { result, recorded: false };
+        }
         // Removed only after the result is recorded, so a failure before this point is settled again later.
         await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
-        return result;
+        return { result, recorded: true };
     } catch (error) {
         log.warn({ ...target, error: (error as Error).message }, 'Could not settle the epic merge handoff');
         return null;

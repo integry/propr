@@ -147,8 +147,8 @@ export async function settleEpicMergeHandoffOnClose(
     const settlement = payload.pull_request.merged
         ? { merged: true as const }
         : { merged: false as const, detail: 'The epic pull request was closed without merging.' };
-    const result = await settleEpicMergeHandoff(target, settlement, { redis: getUltrafixStateRedis(), log: correlatedLogger });
-    if (result) correlatedLogger.info({ ...target, result }, 'Epic merge handoff settled');
+    const settled = await settleEpicMergeHandoff(target, settlement, { redis: getUltrafixStateRedis(), log: correlatedLogger });
+    if (settled?.recorded) correlatedLogger.info({ ...target, result: settled.result }, 'Epic merge handoff settled');
 }
 
 /**
