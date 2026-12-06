@@ -5,7 +5,8 @@ import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { PlanIssueStatus, type PlanIssue } from '../../config/planIssueManager.js';
 import { isTerminalStatus, isInProgressStatus } from '../../webhook/statusMachine.js';
-import { labelPlanIssueForProcessing, finalizeEpicPlanIfComplete, reconcileTerminalInProgressIssues } from '../../webhook/planIssueTrigger.js';
+import { labelPlanIssueForProcessing, finalizeEpicPlanIfComplete, reconcileTerminalInProgressIssues,
+  type EpicFinalizationFailure } from '../../webhook/planIssueTrigger.js';
 import { releaseEpicIssueLabels } from './epicIssueLabelHandoff.js';
 import {
   EPIC_QUEUE_ISSUES, SETTLED_STATES, UNSTARTED_EPIC_REASON, blockQueueIssue, clearQueueIssueBlock, clearedBlock, completeSettledExecution, epicQueueHead,
@@ -18,7 +19,7 @@ import { repairQueueSetup } from './epicQueueSetupRepair.js';
 import { deliverPendingEpicQueueBlockedEvents, withBlockedEvents } from './epicQueueBlockedEvents.js';
 import { dispatchRetriedParallelChildren } from './epicQueueParallelRetry.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
-import { epicQueueAdvancedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
+import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
 
 export * from './epicQueueState.js';
@@ -29,7 +30,8 @@ type StartIssue = (input: Parameters<typeof labelPlanIssueForProcessing>[0]) => 
 export interface EpicQueueDependencies {
   database?: Knex;
   startIssue?: StartIssue;
-  finalize?: (draftId: string, canFinalize: () => Promise<boolean>) => Promise<boolean>;
+  finalize?: (draftId: string, canFinalize: () => Promise<boolean>,
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>) => Promise<boolean>;
   now?: () => number;
   repairSetup?: (queue: EpicExecutionQueue) => Promise<boolean>;
 }
@@ -234,11 +236,15 @@ export async function finalizeCompletedEpicQueue(draftId: string, deps: EpicQueu
     .first('draft_id'));
   // Recheck authority and eligibility together after awaited GitHub reads, before labeling.
   // A crash between GitHub accepting the label and persisting success can still require a retry.
-  const finalize = deps.finalize ?? ((id, guard) => finalizeEpicPlanIfComplete(id, guard,
-    () => recoverOwedEpicLabel(queue, database)));
+  const finalize = deps.finalize ?? ((id, guard, onFailure) => finalizeEpicPlanIfComplete(id, guard,
+    () => recoverOwedEpicLabel(queue, database), onFailure));
+  // A failed policy step (marking the epic PR ready) is journaled; finalization still completes.
+  const recordFailure = async (failure: EpicFinalizationFailure) => {
+    await appendRepositoryEvent(database, epicQueueFinalizationFailedEvent(queue, failure, (deps.now ?? Date.now)()));
+  };
   try {
     // Branch selection is independent of an explicitly inherited finalization obligation.
-    const finalized = queue.owesEpicFinalization ? await finalize(draftId, canFinalize) : true;
+    const finalized = queue.owesEpicFinalization ? await finalize(draftId, canFinalize, recordFailure) : true;
     await owned().update({ finalized_at: finalized ? (deps.now ?? Date.now)() : null,
       finalization_started_at: null, updated_at: (deps.now ?? Date.now)() });
   } catch (error) {

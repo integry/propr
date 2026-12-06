@@ -8,12 +8,14 @@ import { up } from '../src/db/migrations/20261003000000_add_epic_execution_queue
 import { up as epicQueueFinalization } from '../src/db/migrations/20261003010000_add_epic_queue_finalization.js';
 import { up as epicQueueUseEpic } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
 import { up as epicQueueParallel, down as removeEpicQueueParallel } from '../src/db/migrations/20261003030000_add_epic_queue_parallel.js';
+import { up as createJournal } from '../src/db/migrations/20261112160000_create_repository_events.js';
 
 /** Which executions owe epic PR finalization, and how parallel epics resolve it. */
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 const starts: number[] = [];
 const finalizations: string[] = [];
 const reconciled: number[][] = [];
+let markReadyFails = false;
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
@@ -30,9 +32,12 @@ await mock.module('../src/webhook/planIssueTrigger.js', { namedExports: {
     reconciled.push(issues.map(issue => issue.issue_number).sort());
     return issues;
   },
-  finalizeEpicPlanIfComplete: async (draftId: string, canFinalize: () => Promise<boolean>) => {
+  finalizeEpicPlanIfComplete: async (draftId: string, canFinalize: () => Promise<boolean>, _recover: unknown,
+    onFailure?: (failure: { step: string; prNumber: number; error: string }) => Promise<void>) => {
     if (!await canFinalize()) return false;
     finalizations.push(draftId);
+    // The epic PR policy step failed: it is reported, and finalization still completes.
+    if (markReadyFails) await onFailure?.({ step: 'mark_ready', prNumber: 77, error: 'GraphQL refused' });
     return true;
   },
 } });
@@ -56,6 +61,7 @@ await epicQueueParallel(database);
 await epicQueueRecovery(database);
 await epicQueueIssueStates(database);
 await blockedEvents(database);
+await createJournal(database);
 after(async () => database.destroy());
 beforeEach(async () => {
   await database('epic_execution_queues').delete();
@@ -63,7 +69,8 @@ beforeEach(async () => {
   await database('plan_issues').delete();
   await database('task_drafts').insert({ draft_id: 'draft', context_config: JSON.stringify({ epicLabel: 'base-old-epic' }) });
   await database('plan_issues').insert([10, 20, 30].map(issue_number => ({ draft_id: 'draft', issue_number, status: 'processing' })));
-  starts.length = 0; finalizations.length = 0; reconciled.length = 0;
+  await database('repository_events').delete();
+  starts.length = 0; finalizations.length = 0; reconciled.length = 0; markReadyFails = false;
 });
 const parallel = { draftId: 'draft', repository: 'acme/repo', issues: [10, 20, 30], parallel: true };
 async function finish(issueNumber: number, status: 'merged' | 'closed') {
@@ -88,6 +95,24 @@ test('parallel epics finalize once after their last child finishes in any order,
   assert.ok(queue?.finalizedAt);
   assert.deepEqual(finalizations, ['draft']);
   assert.deepEqual(starts, []);
+});
+
+test('a failed mark-ready step is journaled once and finalization still completes', async () => {
+  markReadyFails = true;
+  const created = await createEpicExecutionQueue(parallel);
+  await finish(10, 'merged');
+  await finish(20, 'merged');
+  await finish(30, 'merged');
+  await reconcileEpicExecutionQueues();
+  const queue = await getEpicExecutionQueue('draft');
+  assert.equal(queue?.status, 'completed');
+  assert.ok(queue?.finalizedAt);
+  assert.deepEqual(finalizations, ['draft']);
+  const events = await database('repository_events').where({ domain: 'epic_queue', type: 'finalization_failed' });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].entity_id, created.executionId);
+  assert.equal(events[0].plan_id, 'draft');
+  assert.deepEqual(JSON.parse(events[0].payload), { step: 'mark_ready', prNumber: 77, error: 'GraphQL refused' });
 });
 
 test('a paused parallel epic keeps its finalization owed until resumed', async () => {

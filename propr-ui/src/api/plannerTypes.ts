@@ -233,6 +233,8 @@ export interface DraftContextConfig {
   maxPlanCostUsd?: number | null;
   /** Whether to auto-merge individual PRs into the Epic PR */
   autoMerge?: boolean;
+  /** What happens to the epic PR when the epic completes; absent means `none` */
+  epicOnComplete?: EpicOnComplete;
   /** Whether to start ultrafix automatically after PR creation */
   runUltrafix?: boolean;
   /** Optional default ultrafix score goal */
@@ -328,3 +330,6 @@ export interface RepositoryInfo {
   defaultBranch: string;
   branches: string[];
 }
+
+/** The plan's epic finalization policy: `none` leaves the epic PR a draft; `review` and `merge` mark it ready for review. */
+export type EpicOnComplete = 'none' | 'review' | 'merge';

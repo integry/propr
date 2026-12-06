@@ -1019,6 +1019,11 @@
         "fromIssue?": "number",
         "cursor": "number"
       },
+      "epic_queue.finalization_failed": {
+        "step": "string",
+        "prNumber": "number",
+        "error": "string | null"
+      },
       "plan_issue.status_changed": {
         "from": "string | null",
         "to": "string"

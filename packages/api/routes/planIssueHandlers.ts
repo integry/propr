@@ -13,7 +13,7 @@ import {
   type PlanIssue
 } from '@propr/core';
 import { PlanIssueStatus } from '@propr/core';
-import { parseProjectSlug } from '@propr/shared';
+import { EPIC_ON_COMPLETE_REQUIRES_EPIC, epicOnCompleteRequiresEpic, parseProjectSlug } from '@propr/shared';
 import {
   handleMultiAgentImplementation,
   handleSingleAgentImplementation,
@@ -37,6 +37,7 @@ import {
   type UpdateIssueRequestBody,
   validateUpdateIssueRequest
 } from './planIssueRouteUtils.js';
+import type { ImplementationSettingsOverrides } from './planIssueRouteUtils.js';
 import { assertConsistentWithRunningEpic, enqueueAutoMergeImplementation, enqueueEpicImplementation, EpicQueueRequestError, syncQueuedEpicIssueSelectors, parseEpicScheduling } from './planIssueEpicQueue.js';
 import type { OwnershipResult } from './plannerHelpers/index.js';
 import { restStartPreflight, sendPlanPreflightError } from './planPreflightGate.js';
@@ -318,17 +319,14 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
 }
 
 /**
- * Per-request useEpic/autoMerge overrides describe how this start runs; store them on the draft so
+ * Per-request useEpic/autoMerge/epicOnComplete overrides describe how this start runs; store them on the draft so
  * Planner Studio shows the most recent start's settings. The start already happened, so a failure only logs.
  */
-async function recordStartedImplementationSettings(
-  draftId: string,
-  overrides: ReturnType<typeof parseImplementationSettingsOverrides>['settings']
-): Promise<void> {
-  if (overrides.useEpic === undefined && overrides.autoMerge === undefined) return;
+async function recordStartedImplementationSettings(draftId: string, overrides: ImplementationSettingsOverrides): Promise<void> {
+  if (overrides.useEpic === undefined && overrides.autoMerge === undefined && overrides.epicOnComplete === undefined) return;
   try {
     const { persistDraftExecutionSettings } = await import('./plannerExecutionSettings.js');
-    await persistDraftExecutionSettings(db, draftId, { useEpic: overrides.useEpic, autoMerge: overrides.autoMerge });
+    await persistDraftExecutionSettings(db, draftId, overrides);
   } catch (error) {
     logger.warn({ draftId, err: error instanceof Error ? error.message : String(error) }, 'Failed to record execution settings for the started plan');
   }
@@ -342,6 +340,8 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
+      // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
+      if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
       // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
       const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
       const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber, planBudgetUsd: ceiling?.remainingUsd ?? null });

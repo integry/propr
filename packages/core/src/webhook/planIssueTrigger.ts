@@ -11,6 +11,8 @@ import {
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getPrimaryProcessingLabels } from '../daemon/configLoader.js';
 import { db } from '../db/connection.js';
+import { epicOnCompleteMarksReady } from '@propr/shared';
+import { markPullRequestReadyForReview, type ReadyForReviewPullRequest } from '../services/epicPRReady.js';
 
 interface LatestTaskHistoryRow {
     state: string;
@@ -79,6 +81,51 @@ export async function reconcileTerminalInProgressIssues(
     return reconciledIssues;
 }
 
+/** A finalization step that failed without stopping the rest of finalization. */
+export interface EpicFinalizationFailure {
+    step: 'mark_ready';
+    prNumber: number;
+    error: string;
+}
+
+interface EpicCompletionOptions {
+    /** The plan's `epicOnComplete` policy; `review` and `merge` mark the epic PR ready for review. */
+    epicOnComplete?: unknown;
+    /** Records a failed step (the epic queue journals it); finalization still completes. */
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>;
+}
+
+/**
+ * Applies the plan's finalization policy to the completed epic's PR. Safe to repeat: a PR that is
+ * already not a draft is left alone. A failure is logged and reported, never thrown.
+ */
+async function applyEpicOnComplete(
+    { octokit, epicPR, repository, log }: {
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        epicPR: ReadyForReviewPullRequest;
+        repository: string;
+        log: ReturnType<typeof logger.withCorrelation>;
+    },
+    { epicOnComplete, onFailure }: EpicCompletionOptions
+): Promise<void> {
+    if (!epicOnCompleteMarksReady(epicOnComplete)) return;
+    try {
+        const outcome = await markPullRequestReadyForReview(octokit, epicPR);
+        log.info({ repository, prNumber: epicPR.number, epicOnComplete, outcome },
+            outcome === 'marked_ready' ? 'Marked Epic PR ready for review' : 'Epic PR is already ready for review');
+    } catch (error) {
+        const message = (error as Error).message;
+        log.warn({ repository, prNumber: epicPR.number, epicOnComplete, error: message },
+            'Failed to mark Epic PR ready for review; finalization continues');
+        try {
+            await onFailure?.({ step: 'mark_ready', prNumber: epicPR.number, error: message });
+        } catch (recordError) {
+            log.warn({ repository, prNumber: epicPR.number, error: (recordError as Error).message },
+                'Failed to record the Epic PR mark-ready failure');
+        }
+    }
+}
+
 /**
  * Adds the processing label to the Epic PR when all child issues are done.
  * This allows the Epic PR to react to CI checks and followup comments.
@@ -87,7 +134,7 @@ async function addProcessingLabelToEpicPR(
     repository: string,
     epicLabel: string,
     log: ReturnType<typeof logger.withCorrelation>,
-    canFinalize: () => Promise<boolean>
+    { canFinalize, ...completion }: EpicCompletionOptions & { canFinalize: () => Promise<boolean> }
 ): Promise<boolean> {
     try {
         // Extract the Epic branch name from the label (format: base-{branchName})
@@ -123,6 +170,7 @@ async function addProcessingLabelToEpicPR(
         const existingLabels = epicPR.labels?.map(l => typeof l === 'string' ? l : l.name) || [];
         if (existingLabels.includes(primaryLabel)) {
             log.debug({ repository, prNumber: epicPR.number, primaryLabel }, 'Epic PR already has processing label');
+            await applyEpicOnComplete({ octokit, epicPR, repository, log }, completion);
             return true;
         }
 
@@ -139,6 +187,14 @@ async function addProcessingLabelToEpicPR(
             prNumber: epicPR.number,
             label: primaryLabel
         }, 'Added processing label to Epic PR - all child issues are done');
+        // The label request was awaited: a replacement execution may have taken over meanwhile.
+        // Recheck authority before the completion policy mutates the epic PR.
+        if (epicOnCompleteMarksReady(completion.epicOnComplete) && !await canFinalize()) {
+            log.info({ repository, prNumber: epicPR.number },
+                'Epic finalization lost authority after labeling; not applying epicOnComplete');
+            return false;
+        }
+        await applyEpicOnComplete({ octokit, epicPR, repository, log }, completion);
         return true;
 
     } catch (error) {
@@ -219,13 +275,15 @@ export async function labelPlanIssueForProcessing({
 }
 
 /**
- * Labels the epic PR only after all children in the draft are done.
+ * Labels the epic PR only after all children in the draft are done, then applies the plan's
+ * `epicOnComplete` policy (marking the PR ready for review for `review` and `merge`).
  * A missing saved selector never counts as success: it is recovered or finalization stays owed.
  */
 export async function finalizeEpicPlanIfComplete(
     draftId: string,
     canFinalize: () => Promise<boolean> = async () => true,
-    recoverEpicLabel?: () => Promise<string | undefined>
+    recoverEpicLabel?: () => Promise<string | undefined>,
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>
 ): Promise<boolean> {
     const isReady = async () => {
         const issues = await getPlanIssuesByDraft(draftId);
@@ -242,6 +300,7 @@ export async function finalizeEpicPlanIfComplete(
             'Epic branch selector is missing; epic PR finalization deferred');
         return false;
     }
+    // After labeling, the plan's finalization policy (`epicOnComplete`) may mark the epic PR ready for review.
     return addProcessingLabelToEpicPR(draft.repository, epicLabel,
-        logger.withCorrelation(`epic-complete-${draftId}`), isReady);
+        logger.withCorrelation(`epic-complete-${draftId}`), { canFinalize: isReady, epicOnComplete: context.epicOnComplete, onFailure });
 }

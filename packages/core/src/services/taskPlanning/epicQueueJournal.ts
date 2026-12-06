@@ -61,3 +61,14 @@ export async function journalEpicQueueBlocked(trx: Knex, occurrence: { draftId: 
     payload: { headIssue: occurrence.issueNumber, blockedReason: capRepositoryEventReason(reason) },
   }));
 }
+
+/**
+ * A step of finalizing the completed execution failed (marking the epic PR ready for review);
+ * the rest of finalization still completed. Recorded once per execution and step.
+ */
+export function epicQueueFinalizationFailedEvent(queue: EpicQueueJournalRef,
+  failure: { step: string; prNumber: number; error: string }, occurredAt: number): RepositoryEventInput {
+  return epicQueueEvent(queue, 'finalization_failed', { occurredAt,
+    payload: { step: failure.step, prNumber: failure.prNumber, error: capRepositoryEventReason(failure.error) },
+    dedupeKey: `epic:${queue.executionId}:finalization_failed:${failure.step}` });
+}

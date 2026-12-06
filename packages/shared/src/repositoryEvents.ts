@@ -24,7 +24,8 @@ export const PULL_REQUEST_EVENT_TYPES = [
 ] as const;
 export type PullRequestEventType = (typeof PULL_REQUEST_EVENT_TYPES)[number];
 
-export const EPIC_QUEUE_EVENT_TYPES = ['started', 'advanced', 'blocked', 'completed'] as const;
+/** `finalization_failed`: a step of finalizing a completed epic (marking its pull request ready) failed. */
+export const EPIC_QUEUE_EVENT_TYPES = ['started', 'advanced', 'blocked', 'completed', 'finalization_failed'] as const;
 export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
@@ -114,6 +115,13 @@ export interface EpicQueueAdvancedEventPayload {
 export interface EpicQueueBlockedEventPayload {
   headIssue: number | null;
   blockedReason: string;
+}
+
+/** Payload of `epic_queue` / `finalization_failed`: the failed step (`mark_ready`), the epic PR and the capped error. */
+export interface EpicQueueFinalizationFailedEventPayload {
+  step: string;
+  prNumber: number;
+  error: string | null;
 }
 
 /** Payload of `plan_issue` / `status_changed`. */

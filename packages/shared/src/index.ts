@@ -683,6 +683,7 @@ export * from './prTitleStatusSlot.js';
 
 // The durable repository change-event journal: domains, event types and payloads.
 export * from './repositoryEvents.js';
+export * from './epicOnComplete.js';
 export * from './ultrafixCycle.js';
 // Reading and waiting on the repository change-event journal: cursor codec, limits and errors.
 export * from './repositoryEventWait.js';
