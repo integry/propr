@@ -431,7 +431,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             },
             reasoningLevel: job.data.reasoningLevel,
             ...reviewRepositoryAccessContext(reviewRepositoryAccess, { state, githubToken: githubToken.token,
-                target: resolvePullRequestGitTarget(prData!.data.head, { repoOwner, repoName }), headSha: prData!.data.head.sha, pullRequestNumber, correlatedLogger }),
+                resolveTarget: () => resolvePullRequestGitTarget(prData!.data.head, { repoOwner, repoName }), headSha: prData!.data.head.sha, pullRequestNumber, correlatedLogger }),
             correlatedLogger,
         };
 

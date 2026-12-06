@@ -19,6 +19,12 @@ interface CreatePullRequestHeadWorktreeOptions {
     /** Commit the live PR head advertises. Requiring it proves the checked-out branch
      * is the PR's own branch rather than a same-named branch in another repository. */
     requiredHeadSha?: string;
+    /**
+     * The checkout is disposable (a reviewer's read-only checkout): a failed
+     * validation removes it regardless of the worktree retention strategy.
+     * Implementation callers leave this unset and keep the retention behavior.
+     */
+    removeOnFailure?: boolean;
 }
 
 async function containsCommit(worktreePath: string, commit: string): Promise<boolean> {
@@ -47,7 +53,9 @@ export async function createPullRequestHeadWorktree(
         repoName: target.repoName,
     });
     const discardAndFail = async (message: string) => {
-        await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, { success: false });
+        // `success: true` bypasses keep-on-failure retention, so a disposable checkout never lingers.
+        await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName,
+            options.removeOnFailure ? { deleteBranch: false, success: true } : { success: false });
         throw new Error(message);
     };
     if (options.requiredHeadSha && !await containsCommit(worktreeInfo.worktreePath, options.requiredHeadSha)) {

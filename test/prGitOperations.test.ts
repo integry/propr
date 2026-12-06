@@ -76,6 +76,25 @@ describe('fork PR git operations', () => {
         assert.deepEqual(calls.find(call => call.operation === 'cleanupWorktree')?.arguments[3], { success: false });
     });
 
+    test('removes a disposable checkout whose branch no longer contains the live PR head', async () => {
+        // e.g. the branch was force-pushed after the reviewed head was captured.
+        mergeBaseResult = () => 'unrelated-sha';
+
+        await assert.rejects(
+            createPullRequestHeadWorktree({
+                target: forkTarget,
+                authToken: 'installation-token',
+                worktreeDirName: 'pr-42-review-repository',
+                requiredHeadSha: 'abc123',
+                removeOnFailure: true,
+            }),
+            /does not contain the pull request head abc123/,
+        );
+
+        // `success: true` is never retained by keep_on_failure / keep_for_hours.
+        assert.deepEqual(calls.find(call => call.operation === 'cleanupWorktree')?.arguments[3], { deleteBranch: false, success: true });
+    });
+
     test('clones and creates the worktree from the PR head repository', async () => {
         const result = await createPullRequestHeadWorktree({
             target: forkTarget,

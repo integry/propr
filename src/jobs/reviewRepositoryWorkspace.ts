@@ -22,8 +22,13 @@ export interface ReviewRepositoryWorkspaceOptions {
      * creating a second checkout of the same branch; the job's cleanup removes it.
      */
     state: { localRepoPath: string | undefined; worktreeInfo: WorktreeInfo | undefined };
-    /** Repository and branch that own the reviewed head (the contributor's fork for a fork PR). */
-    target: PullRequestGitTarget;
+    /**
+     * Repository and branch that own the reviewed head (the contributor's fork
+     * for a fork PR). Resolved only when a checkout is created, so a deleted or
+     * unavailable head repository fails acquisition (and the reviewer falls back
+     * to the diff) rather than review context construction.
+     */
+    resolveTarget: () => PullRequestGitTarget;
     githubToken: string;
     /** The reviewed head; the checkout is detached at exactly this commit. */
     headSha: string;
@@ -54,14 +59,17 @@ export function createReviewRepositoryWorkspaceAcquirer(options: ReviewRepositor
             return { path: state.worktreeInfo.worktreePath, release: async () => undefined };
         }
 
+        const target = options.resolveTarget();
         await ensureGitRepository(correlatedLogger);
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
         const prepared = await createPullRequestHeadWorktree({
-            target: options.target,
+            target,
             authToken: options.githubToken,
             // Reviewers of one job run in turn; the suffix keeps their checkouts apart anyway.
             worktreeDirName: `pr-${options.pullRequestNumber}-review-repository-${timestamp}-${randomUUID().slice(0, 8)}`,
             requiredHeadSha: headSha,
+            // Nothing in a reviewer's checkout is worth keeping, even when its head check fails.
+            removeOnFailure: true,
         });
         const { localRepoPath, worktreeInfo } = prepared;
         let released = false;

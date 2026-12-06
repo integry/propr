@@ -40,18 +40,20 @@ await mock.module('../src/jobs/prGitOperations.js', {
 const { createReviewRepositoryWorkspaceAcquirer, reviewRepositoryAccessContext } = await import('../src/jobs/reviewRepositoryWorkspace.js');
 
 const logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
-const target = { repoOwner: 'fork-owner', repoName: 'repo', branchName: 'feature' };
+const target = { repoOwner: 'fork-owner', repoName: 'repo', branchName: 'feature', isFork: true };
+let resolveCalls = 0;
+const resolveTarget = () => { resolveCalls += 1; return target; };
 
 function acquirer(state: { localRepoPath: string | undefined; worktreeInfo: { worktreePath: string; branchName: string } | undefined }) {
     return createReviewRepositoryWorkspaceAcquirer({
-        state: state as never, target, githubToken: 'token', headSha: 'ABC123', pullRequestNumber: 7, correlatedLogger: logger as never,
+        state: state as never, resolveTarget, githubToken: 'token', headSha: 'ABC123', pullRequestNumber: 7, correlatedLogger: logger as never,
     });
 }
 
 describe('review repository workspace', () => {
     beforeEach(() => {
         gitCalls.length = 0; cleanupCalls.length = 0; createCalls.length = 0;
-        currentHead = 'abc123'; checkoutFails = false;
+        currentHead = 'abc123'; checkoutFails = false; resolveCalls = 0;
     });
 
     test('creates a checkout of the reviewed head with the scout helper and removes it on release', async () => {
@@ -60,6 +62,7 @@ describe('review repository workspace', () => {
         assert.equal(createCalls.length, 1);
         assert.equal(createCalls[0].target, target, 'the repository that owns the head (a fork PR\'s fork)');
         assert.equal(createCalls[0].requiredHeadSha, 'ABC123');
+        assert.equal(createCalls[0].removeOnFailure, true, 'a failed head check removes the checkout whatever the retention strategy');
         assert.match(String(createCalls[0].worktreeDirName), /^pr-7-review-repository-/);
         assert.ok(workspace.path.endsWith(String(createCalls[0].worktreeDirName)));
         assert.ok(!gitCalls.some(call => call.args[0] === 'checkout'), 'already at the reviewed head');
@@ -92,17 +95,32 @@ describe('review repository workspace', () => {
 
         assert.equal(workspace.path, scout.worktreePath);
         assert.equal(createCalls.length, 0, 'git checks a branch out only once');
+        assert.equal(resolveCalls, 0, 'no checkout target is needed to reuse the scout checkout');
         await workspace.release();
         assert.equal(cleanupCalls.length, 0);
     });
 
     test('prepares no acquirer with access off or without a reviewed head', () => {
-        const base = { state: { localRepoPath: undefined, worktreeInfo: undefined }, target, githubToken: 'token', pullRequestNumber: 7, correlatedLogger: logger as never };
+        const base = { state: { localRepoPath: undefined, worktreeInfo: undefined }, resolveTarget, githubToken: 'token', pullRequestNumber: 7, correlatedLogger: logger as never };
         assert.deepEqual(reviewRepositoryAccessContext('off', { ...base, headSha: 'abc123' }), { reviewRepositoryAccess: 'off' });
         assert.deepEqual(reviewRepositoryAccessContext('always', { ...base, headSha: undefined }), { reviewRepositoryAccess: 'always' });
         const partial = reviewRepositoryAccessContext('partial', { ...base, headSha: 'abc123' });
         assert.equal(partial.reviewRepositoryAccess, 'partial');
         assert.equal(typeof partial.acquireRepositoryWorkspace, 'function');
         assert.equal(createCalls.length, 0, 'nothing is checked out until a reviewer needs it');
+        assert.equal(resolveCalls, 0, 'the checkout target is resolved only when a reviewer acquires a checkout');
+    });
+
+    test('an unavailable head repository fails acquisition, not review context construction', async () => {
+        const unavailable = () => { throw new Error('Cannot process pull request: the head repository is unavailable or has been deleted'); };
+        const base = { state: { localRepoPath: undefined, worktreeInfo: undefined }, resolveTarget: unavailable, githubToken: 'token', pullRequestNumber: 7, correlatedLogger: logger as never };
+
+        assert.deepEqual(reviewRepositoryAccessContext('off', { ...base, headSha: 'abc123' }), { reviewRepositoryAccess: 'off' });
+        const always = reviewRepositoryAccessContext('always', { ...base, headSha: 'abc123' });
+        assert.equal(typeof always.acquireRepositoryWorkspace, 'function');
+        // The reviewer catches this rejection and reviews the diff without repository access.
+        await assert.rejects(always.acquireRepositoryWorkspace!(), /head repository is unavailable/);
+        assert.equal(createCalls.length, 0);
+        assert.equal(cleanupCalls.length, 0);
     });
 });
