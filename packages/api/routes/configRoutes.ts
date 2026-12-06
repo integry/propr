@@ -1,10 +1,10 @@
-import { getIntegerSettingOrDefault } from './configSettings.js';
-import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings } from '@propr/shared';
+import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
+import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
 import { assertConfigRevision, configRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
-import { DEFAULT_INSTRUCTIONS, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
+import { DEFAULT_INSTRUCTIONS, DEFAULT_ULTRAFIX_STALL_LIMIT, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
 import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
@@ -251,12 +251,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       const ultrafixGoal = getIntegerSettingOrDefault({ name: 'ultrafix_rating_goal', value: ultrafixRatingGoal, defaultValue: DEFAULT_ULTRAFIX_RATING_GOAL, minimum: 1, maximum: 10 });
       const ultrafixCycles = getIntegerSettingOrDefault({ name: 'ultrafix_max_cycles', value: ultrafixMaxCycles, defaultValue: DEFAULT_ULTRAFIX_MAX_CYCLES, minimum: 1 });
       const ultrafixPause = getIntegerSettingOrDefault({ name: 'ultrafix_pause_seconds', value: ultrafixPauseSeconds, defaultValue: DEFAULT_ULTRAFIX_PAUSE_SECONDS, minimum: 0 });
+      const ultrafixStall = getIntegerSettingOrDefault({ name: 'ultrafix_stall_limit', value: await configStore.getConfig('ultrafix_stall_limit', DEFAULT_ULTRAFIX_STALL_LIMIT), defaultValue: DEFAULT_ULTRAFIX_STALL_LIMIT, minimum: 0 });
       const ultrafixCiWait = getIntegerSettingOrDefault({ name: 'ultrafix_ci_wait_timeout_ms', value: await configStore.getConfig('ultrafix_ci_wait_timeout_ms', DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS), defaultValue: DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS, minimum: 1 });
       const goalQuestionWait = getIntegerSettingOrDefault({ name: GOAL_QUESTION_MAX_WAIT_SETTING, value: await configStore.getConfig(GOAL_QUESTION_MAX_WAIT_SETTING, DEFAULT_GOAL_QUESTION_MAX_WAIT_MS), defaultValue: DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, minimum: MIN_GOAL_QUESTION_MAX_WAIT_MS });
-      for (const entry of [autoFollowup, ultrafixGoal, ultrafixCycles, ultrafixPause, ultrafixCiWait, goalQuestionWait]) {
-        if (entry.invalid) {
-          invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
-        }
+      for (const entry of [autoFollowup, ultrafixGoal, ultrafixCycles, ultrafixPause, ultrafixStall, ultrafixCiWait, goalQuestionWait]) {
+        if (entry.invalid) invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
       }
       res.json({
         default_agent_alias: settings.default_agent_alias as string | undefined,
@@ -294,6 +293,8 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         ultrafix_rating_goal: ultrafixGoal.value,
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,
+        ultrafix_stall_limit: ultrafixStall.value,
+        ultrafix_validation: storedUltrafixValidation(await configStore.getConfig('ultrafix_validation', DEFAULT_ULTRAFIX_VALIDATION_MODE)),
         default_max_cost_usd: defaultMaxCostUsd,
         plan_unattended_max_issues: planUnattendedMaxIssues,
         default_max_plan_cost_usd: defaultMaxPlanCostUsd,

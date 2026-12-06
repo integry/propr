@@ -23,7 +23,7 @@ import type { PostProcessingResult } from './issueJobHelpers.js';
 import { redisClient } from './issueJob/config.js';
 import { resolveImplementationPrUltrafixTrigger } from './implementationPrUltrafix.js';
 import { completeNoChangeIssue } from './noChangeCompletion.js';
-import { isUnfinishedRun, UNFINISHED_NO_CHANGE_HEADLINE } from '@propr/shared';
+import { isUltrafixValidationMode, isUnfinishedRun, UNFINISHED_NO_CHANGE_HEADLINE, type UltrafixValidationMode } from '@propr/shared';
 
 type Octokit = {
     request: <T = unknown>(endpoint: string, options: Record<string, unknown>) => Promise<T>;
@@ -68,29 +68,34 @@ async function resolveEffectiveUltrafixSettings(planIssue: {
     run_ultrafix: number | boolean | null;
     ultrafix_goal: number | null;
     ultrafix_max_cycles: number | null;
-}): Promise<{ runUltrafix: boolean; goal: number | null; maxCycles: number | null }> {
+}): Promise<{ runUltrafix: boolean; goal: number | null; maxCycles: number | null; validation: UltrafixValidationMode | null }> {
     const issueRunUltrafix = planIssue.run_ultrafix === true || planIssue.run_ultrafix === 1
         ? true
         : planIssue.run_ultrafix === false || planIssue.run_ultrafix === 0
             ? false
             : null;
 
-    if (issueRunUltrafix !== null) {
-        return {
-            runUltrafix: issueRunUltrafix,
-            goal: issueRunUltrafix ? sanitizeUltrafixGoal(planIssue.ultrafix_goal) : null,
-            maxCycles: issueRunUltrafix ? sanitizeUltrafixMaxCycles(planIssue.ultrafix_max_cycles) : null,
-        };
-    }
-
     const draft = await db('task_drafts')
         .where({ draft_id: planIssue.draft_id })
         .select('context_config')
         .first();
     const contextConfig = parseDraftContextConfig(draft?.context_config);
+    // The validation mode is a plan execution setting with no per-issue override.
+    const validation = isUltrafixValidationMode(contextConfig?.ultrafixValidation) ? contextConfig.ultrafixValidation : null;
+
+    if (issueRunUltrafix !== null) {
+        return {
+            runUltrafix: issueRunUltrafix,
+            goal: issueRunUltrafix ? sanitizeUltrafixGoal(planIssue.ultrafix_goal) : null,
+            maxCycles: issueRunUltrafix ? sanitizeUltrafixMaxCycles(planIssue.ultrafix_max_cycles) : null,
+            validation,
+        };
+    }
+
     const plannerRunUltrafix = contextConfig?.runUltrafix === true;
 
     return {
+        validation,
         runUltrafix: plannerRunUltrafix,
         goal: plannerRunUltrafix ? sanitizeUltrafixGoal((contextConfig?.ultrafixGoal as number | null | undefined) ?? null) : null,
         maxCycles: plannerRunUltrafix ? sanitizeUltrafixMaxCycles((contextConfig?.ultrafixMaxCycles as number | null | undefined) ?? null) : null,
@@ -166,10 +171,12 @@ async function resolveSubmissionUltrafixSettings(
 const DEFAULT_SYSTEM_ULTRAFIX_REASON = 'Triggered automatically by the requested execution settings.';
 
 export function buildSystemUltrafixComment(goal: number | null, maxCycles: number | null,
-    reason: string = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {
+    validation: UltrafixValidationMode | null = null, reason: string = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {
     const parts = ['/ultrafix'];
     if (goal != null) parts.push(`goal=${goal}`);
     if (maxCycles != null) parts.push(`max=${maxCycles}`);
+    // The plan's setting becomes a command key, so the loop starts with it and an explicit command still wins.
+    if (validation != null) parts.push(`validate=${validation}`);
     return `${parts.join(' ')}\n${reason}`;
 }
 
@@ -187,6 +194,8 @@ export async function triggerSystemUltrafix(options: {
     prNumber: number;
     goal: number | null;
     maxCycles: number | null;
+    /** The plan's validation mode; null: the instance value. */
+    validation?: UltrafixValidationMode | null;
     correlatedLogger: Logger;
     /** The line under the command saying why it was posted. */
     reason?: string;
@@ -201,7 +210,8 @@ export async function triggerSystemUltrafix(options: {
     const { owner, repo, prNumber, goal, maxCycles, correlatedLogger, reason, marker, canDispatch } = options;
     const sanitizedGoal = sanitizeUltrafixGoal(goal);
     const sanitizedMaxCycles = sanitizeUltrafixMaxCycles(maxCycles);
-    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, reason);
+    const validation = isUltrafixValidationMode(options.validation) ? options.validation : null;
+    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, validation, reason);
     const octokit = await getAuthenticatedOctokit();
     const response = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner,
@@ -360,6 +370,7 @@ export async function handleCreatedPlanIssuePR(options: {
                 prNumber,
                 goal: ultrafixTrigger.goal,
                 maxCycles: ultrafixTrigger.maxCycles,
+                validation: ultrafixTrigger.validation,
                 correlatedLogger,
             });
         } catch (error) {

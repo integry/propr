@@ -85,7 +85,10 @@ the review/fix loop on the resulting pull request as soon as it opens, bounded b
 `ultrafixMaxCycles` (1-10, default 3); both bounds apply only when `runUltrafix`
 is true. An omitted `ultrafixGoal` is resolved from the instance setting when
 the call is made, so it always matches what the Settings page shows; the same
-holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `autoMerge` (merge scope) merges
+holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
+`start_ultrafix` (`ultrafixValidation`) and `implement_plan` (`ultrafixValidation`, stored as the plan's
+setting) accept `off`, `static` or `on_stall` to choose when the loop validates findings before a fix;
+omitted, the plan's setting and then the instance `ultrafix_validation` apply. `autoMerge` (merge scope) merges
 the pull request once it is ready. Both opt-ins are applied as the shared
 `ultrafix` and `auto-merge` issue labels, so removing a label stops the
 automation exactly as it does for planned work.
@@ -817,11 +820,14 @@ plus stable `artifacts` such as submission, task, comment and pull-request
 identities. Its `progress` is tool-specific. For `run_ultrafix` and `start_ultrafix`, progress names
 the goal, maximum cycles, current `cycle`, phase, last score, per-cycle review
 and fix task IDs, and terminal outcome (`goal_reached`, `cycles_exhausted`,
-`style_findings_only`, `epic_incomplete`, `findings_disputed`, `stopped` or `failed`). `epic_incomplete`
+`style_findings_only`, `epic_incomplete`, `findings_disputed`, `stalled`, `stopped` or `failed`). `epic_incomplete`
 means a partial review of an epic PR whose plan issues were not all merged met
 the goal; it is not a success. `findings_disputed` means a finding a fix cycle
 declined was raised a third time by a review, so the loop stopped for a person
-to decide (fix it, or record the decision with `/scope`); it is not a success. `style_findings_only` means the
+to decide (fix it, or record the decision with `/scope`); it is not a success. `stalled` means the review
+score did not improve for `ultrafix_stall_limit` reviews in a row, so the loop
+stopped before another fix for a person to check whether the findings converge;
+it is not a success. `style_findings_only` means the
 latest review's remaining blockers were all stylistic, so no further fix
 was scheduled. The lifecycle summary distinguishes reaching the goal from merely
 exhausting the allowed cycles.

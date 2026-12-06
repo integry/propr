@@ -11,6 +11,7 @@ import {
   validateUltrafixValue
 } from './planIssueRouteUtils.js';
 import { parseMaxPlanCostUsd, PlanSpendCeilingValidationError } from './planSpendCeilingGate.js';
+import { isUltrafixValidationMode, ultrafixValidationModeError, type UltrafixValidationMode } from '@propr/shared';
 
 export class ExecutionSettingsValidationError extends Error {}
 export class ExecutionSettingsContextConfigError extends Error {}
@@ -23,6 +24,11 @@ export type DraftExecutionConfig = Partial<TaskDraftConfig> & {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /**
+   * When the plan's Ultrafix loops validate findings before a fix; passed on as the
+   * `validate=` key of each pull request's automatic `/ultrafix`. Absent or null: the instance value.
+   */
+  ultrafixValidation?: UltrafixValidationMode | null;
   /** The plan spend ceiling in USD; absent or null means none (the instance default applies). */
   maxPlanCostUsd?: number | null;
 };
@@ -155,8 +161,20 @@ export function buildUpdatedExecutionConfig(
   return applyEpicOnComplete(applyOptionalExecutionBooleans({
     ...existingConfig,
     ...nextUltrafixConfig,
+    ...resolveNextUltrafixValidation(existingConfig, body),
     ...resolveNextSpendCeiling(existingConfig, body)
   }, existingConfig, useEpic, autoMerge), epicOnComplete);
+}
+
+/** `ultrafixValidation`: absent keeps the stored mode; null clears it so the instance value applies. */
+function resolveNextUltrafixValidation(existingConfig: DraftExecutionConfig, body: Record<string, unknown>): Pick<DraftExecutionConfig, 'ultrafixValidation'> {
+  if (!Object.prototype.hasOwnProperty.call(body, 'ultrafixValidation')) {
+    return existingConfig.ultrafixValidation !== undefined ? { ultrafixValidation: existingConfig.ultrafixValidation } : {};
+  }
+  const value = body.ultrafixValidation;
+  if (value === null) return { ultrafixValidation: null };
+  if (!isUltrafixValidationMode(value)) throw new ExecutionSettingsValidationError(ultrafixValidationModeError('ultrafixValidation', value));
+  return { ultrafixValidation: value };
 }
 
 /** `maxPlanCostUsd`: absent keeps the stored ceiling; null or 0 clears it. */
@@ -182,6 +200,8 @@ export function mergeExecutionContextConfig(
   };
   // A cleared ceiling is not stored, so the instance default applies again.
   if (merged.maxPlanCostUsd === null) delete merged.maxPlanCostUsd;
+  // A cleared validation mode is not stored either: the instance value applies again.
+  if (merged.ultrafixValidation === null) delete merged.ultrafixValidation;
   return merged;
 }
 
@@ -199,7 +219,7 @@ export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecu
 export async function persistDraftExecutionSettings(
   database: Knex | Knex.Transaction,
   draftId: string,
-  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'epicOnComplete' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles'>
+  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'epicOnComplete' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles' | 'ultrafixValidation'>
 ): Promise<DraftExecutionConfig | null> {
   const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
   if (!Object.keys(body).length) return null;

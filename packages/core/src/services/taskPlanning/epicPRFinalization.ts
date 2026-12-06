@@ -66,6 +66,7 @@ const OUTCOME_WORDS: Record<UltrafixOutcome, string> = {
     style_findings_only: 'stopped with only style findings left (style_findings_only)',
     stopped: 'stopped on a reported blocker (stopped)',
     failed: 'failed (failed)',
+    stalled: 'stopped improving (stalled)',
     epic_incomplete: 'met its goal on an incomplete epic (epic_incomplete)',
 };
 

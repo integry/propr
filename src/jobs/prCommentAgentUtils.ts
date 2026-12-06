@@ -13,7 +13,7 @@ import { agentResultToClaudeResponse } from './prCommentJobUtils.js';
 import { isGenericPrTitleText, selectFallbackSummaryLine } from './prTaskTitleHelpers.js';
 import type { Redis } from 'ioredis';
 import type { GitHubToken } from './githubTypes.js';
-import { extractDeclinedFindings, stripStatusSlot, type ReasoningLevel } from '@propr/shared';
+import { extractDeclinedFindings, extractValidatedFindings, stripStatusSlot, type ReasoningLevel } from '@propr/shared';
 
 const MAX_GENERATED_SUBTITLE_LENGTH = 140;
 const DEFAULT_TITLE_GENERATION_TIMEOUT_MS = 30_000;
@@ -368,6 +368,9 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
     // Decline lines are taken out of the final message before any summary is chosen from it.
     const declined = extractDeclinedFindings(agentResult.summary);
     if (declined.reports.length > 0) agentResult.summary = declined.prose;
+    // A `/validate` run's verdict lines are taken out the same way.
+    const validated = extractValidatedFindings(agentResult.summary);
+    if (validated.reports.length > 0) agentResult.summary = validated.prose;
     // Implementation follow-ups publish a summary and commit subject: one small call picks it.
     const published = params.applyRepositoryWorkflow
         ? await applyRunSummarySelection(agentResult, { taskId, issueRef: { number: pullRequestNumber, repoOwner, repoName }, prNumber: pullRequestNumber, commitSubject: {} })
@@ -377,6 +380,7 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
         claudeResult: {
             ...agentResultToClaudeResponse(published), agentAlias: agent.config.alias,
             ...(declined.reports.length > 0 && { declinedFindings: declined.reports }),
+            ...(validated.reports.length > 0 && { validatedFindings: validated.reports }),
         },
         agentType: agent.config.type,
     };

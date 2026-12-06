@@ -22,6 +22,7 @@ export type {
   PlanTask,
   ChatMessage,
   DraftContextConfig,
+  UltrafixValidationSetting,
   RefinementResult,
   DraftWithPlan,
   RefineResponse,
@@ -48,6 +49,7 @@ import type {
   PlanTask,
   ChatMessage,
   DraftContextConfig,
+  UltrafixValidationSetting,
   RefineResponse,
   FinalizeResponse,
   GetDraftsOptions,
@@ -191,6 +193,8 @@ export interface UpdateExecutionSettingsOptions {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /** The plan's Ultrafix validation mode; null clears it so the instance setting applies. */
+  ultrafixValidation?: UltrafixValidationSetting | null;
   /** The plan spend ceiling in USD; null or 0 clears it. */
   maxPlanCostUsd?: number | null;
 }
@@ -203,6 +207,7 @@ export interface UpdateExecutionSettingsResponse {
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;
+  ultrafixValidation?: UltrafixValidationSetting | null;
   maxPlanCostUsd?: number | null;
 }
 

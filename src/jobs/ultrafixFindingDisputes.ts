@@ -17,6 +17,7 @@
  */
 import type { UltrafixFindingLifecycle } from './ultrafixOrchestrationService.js';
 import type { DeclineSourceComment } from './reviewDeclinedFindings.js';
+import type { Logger } from 'pino';
 
 /** A review blocker as the loop records it. */
 export interface UltrafixReviewFinding {
@@ -109,6 +110,25 @@ export function settleSelectedFindings(
         finding.status = decline ? 'declined' : open.has(key) ? 'open' : 'addressed';
         if (decline) finding.decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
     }
+}
+
+/**
+ * Findings a validation run did not reproduce become `declined`, as a fix
+ * decline does: the next review sees them, raising one again makes it
+ * must-implement, and raising it a third time ends the loop as disputed.
+ * Returns the same lifecycle object.
+ */
+export function recordValidationDeclines(
+    lifecycle: Record<string, UltrafixFindingLifecycle>,
+    declined: readonly UltrafixDeclinedFinding[],
+    cycle: number,
+): Record<string, UltrafixFindingLifecycle> {
+    for (const decline of declined) {
+        const key = ensureLifecycleEntry(lifecycle, { id: decline.findingId, sourceCommentId: decline.commentId, title: decline.findingId }, cycle);
+        lifecycle[key].status = 'declined';
+        lifecycle[key].decline = { reason: decline.reason, explanation: oneLine(decline.explanation) };
+    }
+    return lifecycle;
 }
 
 /** The chain root a `reraises` id refers to: the newest declined (or already raised again) record with that id. */
@@ -268,4 +288,20 @@ export function disputedFindingsNotice(disputed: readonly UltrafixDisputedFindin
         '',
         `A person must decide: fix ${disputed.length === 1 ? 'it' : 'them'} (for example with \`/fix ${ids.replace(/, /g, ' ')}\`), or record the decision with \`/scope\` so later reviews and fixes follow it.`,
     ].join('\n');
+}
+
+/** Reads the PR's own declines only when a finding raises one again; an unreadable reader leaves them unknown. */
+export async function priorDeclineReader(
+    params: { pullRequestNumber: number; correlatedLogger: Pick<Logger, 'warn'> },
+    comments: Parameters<typeof loadPriorDeclineLookup>[0],
+    reviews: ReadonlyArray<{ actionableFindings: ReadonlyArray<{ reraises?: string }> }>,
+): Promise<(botLogin: string, findingId: string) => { reason: string; explanation: string } | undefined> {
+    if (!reviews.some(review => review.actionableFindings.some(finding => finding.reraises))) return () => undefined;
+    try {
+        return await loadPriorDeclineLookup(comments);
+    } catch (err) {
+        params.correlatedLogger.warn({ error: (err as Error).message, pullRequestNumber: params.pullRequestNumber },
+            'Ultrafix loop: could not read declines made before the loop');
+        return () => undefined;
+    }
 }

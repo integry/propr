@@ -980,7 +980,7 @@
         "workEpoch": "number"
       },
       "pull_request.ultrafix_ended": {
-        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stopped\" | \"style_findings_only\"",
+        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stalled\" | \"stopped\" | \"style_findings_only\"",
         "finalScore": "number | null",
         "reason": "string | null",
         "workEpoch": "number"

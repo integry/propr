@@ -9,7 +9,7 @@ describe('implementation PR Ultrafix trigger', () => {
             { runUltrafix: false, goal: null, maxCycles: null },
         );
 
-        assert.deepStrictEqual(trigger, { goal: null, maxCycles: null });
+        assert.deepStrictEqual(trigger, { goal: null, maxCycles: null, validation: null });
     });
 
     test('uses Planner overrides for a Planner-only opt-in', () => {
@@ -18,7 +18,7 @@ describe('implementation PR Ultrafix trigger', () => {
             { runUltrafix: true, goal: 9, maxCycles: 3 },
         );
 
-        assert.deepStrictEqual(trigger, { goal: 9, maxCycles: 3 });
+        assert.deepStrictEqual(trigger, { goal: 9, maxCycles: 3, validation: null });
     });
 
     test('combines both opt-ins into one trigger with Planner overrides', () => {
@@ -27,7 +27,20 @@ describe('implementation PR Ultrafix trigger', () => {
             { runUltrafix: true, goal: 8, maxCycles: 4 },
         );
 
-        assert.deepStrictEqual(trigger, { goal: 8, maxCycles: 4 });
+        assert.deepStrictEqual(trigger, { goal: 8, maxCycles: 4, validation: null });
+    });
+
+    test('passes the plan validation mode on, however the loop was requested', () => {
+        const labelOnly = resolveImplementationPrUltrafixTrigger(
+            [{ name: 'ultrafix' }],
+            { runUltrafix: false, goal: null, maxCycles: null, validation: 'static' },
+        );
+        assert.deepStrictEqual(labelOnly, { goal: null, maxCycles: null, validation: 'static' });
+        const planned = resolveImplementationPrUltrafixTrigger(
+            [{ name: 'AI' }],
+            { runUltrafix: true, goal: 8, maxCycles: 4, validation: 'off' },
+        );
+        assert.deepStrictEqual(planned, { goal: 8, maxCycles: 4, validation: 'off' });
     });
 
     test('does not trigger when neither input opts in', () => {
