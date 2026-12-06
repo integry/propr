@@ -3340,3 +3340,101 @@ describe('auto_merge.require_up_to_date sweep retries', () => {
         assert.equal(mergeCalls().length, 0, 'still never merges');
     });
 });
+
+// ============= ProPR's own `ProPR review` status is never CI =============
+
+describe('ProPR review status self-ignore', () => {
+    const own = { name: 'ProPR review', status: 'completed', conclusion: 'failure' };
+
+    /** Like mockGreenAutoMergePR, with the given head check runs, statuses and mergeable state. */
+    function mockAutoMergePR(headSha: string, checkRuns: unknown[], options: { mergeableState?: string; statuses?: unknown[] } = {}): void {
+        const statuses = options.statuses ?? [];
+        mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
+            if (endpoint.includes('/commits/{commit_sha}/pulls')) return { data: [{ number: 77, state: 'open' }] };
+            if (endpoint.includes('merge')) return { data: { merged: true, sha: 'merge123' } };
+            if (endpoint.includes('check-runs')) return { data: { check_runs: checkRuns } };
+            if (endpoint.endsWith('/status')) {
+                const failing = statuses.some(status => (status as { state: string }).state === 'failure');
+                return { data: { state: statuses.length ? (failing ? 'failure' : 'success') : 'pending', total_count: statuses.length, statuses } };
+            }
+            if (endpoint.includes('pulls')) {
+                return {
+                    data: {
+                        labels: [{ name: 'auto-merge' }], draft: false, mergeable: true,
+                        mergeable_state: options.mergeableState ?? 'clean', base: { ref: 'main' },
+                        head: { ref: 'feature', sha: headSha, repo: { owner: { login: 'test-owner' } } }, body: '',
+                    },
+                };
+            }
+            return { data: {} };
+        });
+    }
+
+    test('a failing ProPR review check run starts no follow-up, wake-up or merge', async () => {
+        resetMocks();
+        const hookCalls = installHookRecorder();
+        try {
+            await handleCheckRunEvent(createMockCheckRunPayload({ conclusion: 'failure', checkRunName: 'ProPR review' }), 'cid');
+            await handleCheckRunEvent(createMockCheckRunPayload({ conclusion: 'success', checkRunName: 'ProPR review' }), 'cid');
+        } finally {
+            clearHook();
+        }
+        assert.strictEqual(mockOctokit.request.mock.calls.length, 0);
+        assert.deepStrictEqual(hookCalls, []);
+    });
+
+    test('a ProPR review commit status starts no follow-up and no wake-up', async () => {
+        resetMocks();
+        const hookCalls = installHookRecorder();
+        try {
+            for (const state of ['failure', 'success']) {
+                await handleStatusEvent({ sha: 'abc', state, context: 'ProPR review', repository: { full_name: 'test-owner/test-repo' } }, 'cid');
+            }
+        } finally {
+            clearHook();
+        }
+        assert.strictEqual(mockOctokit.request.mock.calls.length, 0);
+        assert.deepStrictEqual(hookCalls, []);
+    });
+
+    test('CI readiness and Ultrafix readiness ignore a failing or pending ProPR review status', async () => {
+        resetMocks();
+        mockCheckSignals([{ name: 'build', status: 'completed', conclusion: 'success' }, own], [{ context: 'ProPR review', state: 'failure' }]);
+        const readiness = await getCiMergeReadiness('owner', 'repo', 'sha', { prNumber: 7, loadNonBlockingChecks: async () => [], observations: { get: async () => null, set: async () => 'OK', del: async () => 0 } as never });
+        assert.deepStrictEqual(readiness, { ready: true, reason: 'checks_passing', proprReviewNotPassing: true });
+
+        const status = await getCheckRunsStatus('owner', 'repo', 'sha');
+        assert.strictEqual(status.allPassing, true);
+        assert.deepStrictEqual(status.blockingFailed, []);
+        assert.strictEqual(await areAllChecksPassing('owner', 'repo', 'sha', async () => []), true);
+
+        mockCheckSignals([{ name: 'build', status: 'completed', conclusion: 'success' }, { name: 'ProPR review', status: 'in_progress', conclusion: null }]);
+        assert.strictEqual((await getCheckRunsStatus('owner', 'repo', 'sha')).anyPending, false);
+
+        // A real failure next to it still holds the merge.
+        mockCheckSignals([{ name: 'build', status: 'completed', conclusion: 'failure' }, own]);
+        assert.strictEqual((await getCheckRunsStatus('owner', 'repo', 'sha')).anyFailed, true);
+    });
+
+    test('a head whose only signal is the ProPR review status counts as having no CI', async () => {
+        resetMocks();
+        mockCheckSignals([own]);
+        assert.strictEqual(await areAllChecksPassing('owner', 'repo', 'sha', async () => []), false, 'no CI signal is not passing CI');
+        const readiness = await getCiMergeReadiness('owner', 'repo', 'sha', { prNumber: 7, loadNonBlockingChecks: async () => [], observations: { get: async () => null, set: async () => 'OK', del: async () => 0 } as never });
+        assert.strictEqual(readiness.reason, 'waiting_for_ci');
+    });
+
+    test('auto-merge merges an unstable PR when only the ProPR review status is failing', async () => {
+        resetMocks();
+        mockAutoMergePR('abc123sha', [{ name: 'CI', status: 'completed', conclusion: 'success' }, own], { mergeableState: 'unstable' });
+        await handleCheckRunEvent(createMockCheckRunPayload({ pullRequests: [{ number: 77 }] }), 'cid');
+        assert.strictEqual(mergeCalls().length, 1);
+    });
+
+    test('auto-merge still refuses an unstable PR without a failing ProPR review status', async () => {
+        resetMocks();
+        mockAutoMergePR('abc123sha', [{ name: 'CI', status: 'completed', conclusion: 'success' }], { mergeableState: 'unstable' });
+        await handleCheckRunEvent(createMockCheckRunPayload({ pullRequests: [{ number: 77 }] }), 'cid');
+        assert.strictEqual(mergeCalls().length, 0);
+    });
+});

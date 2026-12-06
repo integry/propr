@@ -28,6 +28,7 @@ interface SettingsApiData {
   usage_tips_enabled?: boolean;
   auto_resolve_merge_conflicts?: boolean;
   followup_requires_assignment?: boolean;
+  review_status_check_enabled?: boolean;
   dashboard_summary_enabled?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
@@ -144,6 +145,8 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
     auto_resolve_merge_conflicts: settingsData.auto_resolve_merge_conflicts ?? false,
     followup_requires_assignment: settingsData.followup_requires_assignment === true,
+    // On unless explicitly turned off.
+    review_status_check_enabled: settingsData.review_status_check_enabled !== false,
     usage_tips_enabled: parseUsageTipsSettings({ ...settingsData }).enabled,
     dashboard_summary_enabled: settingsData.dashboard_summary_enabled === true,
     model_reasoning_level: settingsData.model_reasoning_level || '',

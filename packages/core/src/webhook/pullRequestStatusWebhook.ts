@@ -7,16 +7,18 @@ import {
     pullRequestStatusRedis, requestEpicPullRequestStatusSync, requestPullRequestStatusSync, requestPullRequestStatusSyncForBase, requestPullRequestStatusSyncForCommit,
 } from '../services/pullRequestStatus/pullRequestStatusSignal.js';
 import { isBranchUpdatePush, PUSH_BRANCH_REF_PREFIX } from './webhookEventGates.js';
+import { isProprReviewCheckRun, isProprReviewStatusContext } from './proprReviewCheck.js';
 
 type Payload = Record<string, unknown> & {
     action?: string;
     repository?: { full_name?: string };
     pull_request?: { number?: number; body?: string | null; title?: string | null; base?: { ref?: string } };
     changes?: Record<string, unknown> & { body?: { from?: string | null }; title?: { from?: string | null }; base?: { ref?: { from?: string } } };
-    check_run?: { pull_requests?: Array<{ number?: number }> };
+    check_run?: { name?: string; external_id?: string | null; pull_requests?: Array<{ number?: number }> };
     check_suite?: { pull_requests?: Array<{ number?: number }> };
     /** `status` events name the commit; its pull requests are resolved later. */
     sha?: string;
+    context?: string;
     /** `push` events name the branch and its new tip. */
     ref?: string;
     after?: string;
@@ -104,6 +106,9 @@ export function signalPullRequestStatusFromWebhook(payload: unknown, eventType: 
         signalEpicOfPullRequest(event, repository);
         return;
     }
+    // ProPR's own review status is not CI, so publishing it changes no status fact.
+    if (eventType === 'status' && isProprReviewStatusContext(event)) return;
+    if (eventType === 'check_run' && isProprReviewCheckRun(event?.check_run)) return;
     if (eventType === 'status') {
         requestPullRequestStatusSyncForCommit(repository, event?.sha);
         return;

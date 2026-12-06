@@ -40,6 +40,14 @@ test('dashboard_summary_enabled accepts booleans only', async () => {
   assert.throws(() => parseSettingValue('dashboard_summary_enabled', 'yes'), /true.*false/);
 });
 
+test('review_status_check_enabled accepts booleans only', async () => {
+  const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
+  assert.ok(VALID_SETTING_KEYS.includes('review_status_check_enabled'));
+  assert.equal(parseSettingValue('review_status_check_enabled', 'false'), false);
+  assert.equal(parseSettingValue('review_status_check_enabled', 'TRUE'), true);
+  assert.throws(() => parseSettingValue('review_status_check_enabled', 'off'), /review_status_check_enabled: must be "true" or "false"/);
+});
+
 test('followup_requires_assignment accepts booleans only', async () => {
   const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
   assert.ok(VALID_SETTING_KEYS.includes('followup_requires_assignment'));

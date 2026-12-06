@@ -78,6 +78,7 @@ function getSettingDescription(key: SettingKey): string {
     auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
+    review_status_check_enabled: "Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (on by default)",
     model_reasoning_level: "Reasoning level for GPT and Claude agents (empty = agent default)",
     pr_review_model: "Model for full PR reviews",
     pr_review_prompt: "Override for the PR review prompt guidance (empty = built-in default)",

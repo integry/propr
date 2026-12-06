@@ -1,4 +1,5 @@
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
+import { withoutProprReviewCheckRuns, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import logger from '../../utils/logger.js';
@@ -228,6 +229,7 @@ async function readCheckPages<T>(read: (page: number) => Promise<{ items: T[]; t
 }
 
 interface CheckRun extends ListedCheckRunDetails {
+    external_id?: string | null;
     started_at?: string | null;
     /** The suite the run belongs to: for GitHub Actions, one workflow run (all its attempts). */
     check_suite?: { id?: number } | null;
@@ -243,7 +245,9 @@ async function loadCheckRuns(
         const runs = data.check_runs ?? [];
         return { items: runs, total: data.total_count ?? runs.length };
     });
-    return { runs: items, complete, total: Math.max(listed, items.length) };
+    // ProPR's own review status is not CI (proprReviewCheck.ts): it neither fails nor holds the status.
+    const runs = withoutProprReviewCheckRuns(items);
+    return { runs, complete, total: Math.max(0, Math.max(listed, items.length) - (items.length - runs.length)) };
 }
 
 interface LegacyStatusContext { context?: string; state?: string }
@@ -268,7 +272,8 @@ async function loadLegacyStatuses(github: PullRequestStatusGitHub, owner: string
         const statuses = Array.isArray(data.statuses) ? data.statuses : [];
         return { items: statuses, total: data.total_count ?? statuses.length };
     });
-    return { state, statuses: items, complete, total: Math.max(total, items.length) };
+    const own = withoutProprReviewStatuses({ state, statuses: items, total: Math.max(total, items.length) });
+    return { state: own.state, statuses: own.statuses, complete, total: own.total };
 }
 
 /**

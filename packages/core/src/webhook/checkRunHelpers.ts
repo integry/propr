@@ -7,6 +7,7 @@ import { db } from '../db/connection.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
+import { isProprReviewCheckRun, isProprReviewStatusContext, withoutProprReviewCheckRuns, withoutProprReviewStatuses } from './proprReviewCheck.js';
 
 export interface MergePROptions {
     owner: string;
@@ -215,6 +216,7 @@ interface CommitStatusInfo {
 
 interface CheckRunRecord {
     name?: string;
+    external_id?: string | null;
     status: string;
     conclusion: string | null;
 }
@@ -253,6 +255,12 @@ export interface CheckSignals {
     checkRuns: CheckRunRecord[];
     commitStatus: CommitStatusInfo;
     complete: boolean;
+    /**
+     * ProPR's own `ProPR review` status was on the commit and not passing. It
+     * is left out of `checkRuns` and `commitStatus`, but GitHub still counts it
+     * (a non-required failing status makes the PR `unstable`).
+     */
+    proprReviewNotPassing?: boolean;
 }
 
 /** The read-only part of Octokit the CI readers use; defaults to the App identity. */
@@ -280,12 +288,22 @@ async function fetchCheckSignals(
         throw checkRunsResult.reason;
     }
 
-    const checkRuns: CheckRunRecord[] = checkRunsResult.status === 'fulfilled'
+    // ProPR's own `ProPR review` status is never CI for ProPR (proprReviewCheck.ts).
+    const listedRuns: CheckRunRecord[] = checkRunsResult.status === 'fulfilled'
         ? (checkRunsResult.value.data.check_runs ?? [])
         : [];
-    const commitStatus = commitStatusResult.status === 'fulfilled'
+    const checkRuns = withoutProprReviewCheckRuns(listedRuns);
+    const listedStatus = commitStatusResult.status === 'fulfilled'
         ? commitStatusResult.value
         : { state: 'pending', totalCount: 0, statuses: [] };
+    const ownStatus = withoutProprReviewStatuses({ state: listedStatus.state, statuses: listedStatus.statuses, total: listedStatus.totalCount });
+    const commitStatus: CommitStatusInfo = ownStatus.removed > 0
+        ? { state: ownStatus.state, totalCount: ownStatus.total, statuses: ownStatus.statuses }
+        : listedStatus;
+    const ownEntries = [
+        ...listedRuns.filter(run => isProprReviewCheckRun(run)).map(run => run.status === 'completed' && run.conclusion === 'success'),
+        ...listedStatus.statuses.filter(status => isProprReviewStatusContext(status)).map(status => status.state === 'success'),
+    ];
 
     if (checkRunsResult.status === 'rejected') {
         logger.warn({ owner, repoName, ref, error: (checkRunsResult.reason as Error).message }, 'Failed to get check runs data');
@@ -304,6 +322,7 @@ async function fetchCheckSignals(
         checkRuns,
         commitStatus,
         complete: checkRunsResult.status === 'fulfilled' && commitStatusResult.status === 'fulfilled',
+        ...(ownEntries.some(passed => !passed) ? { proprReviewNotPassing: true } : {}),
     };
 }
 
@@ -515,6 +534,11 @@ export async function clearPRHeadObservation(
 export interface CiMergeReadiness {
     ready: boolean;
     reason: 'checks_passing' | 'checks_not_passing' | 'no_ci' | 'waiting_for_ci' | 'unavailable';
+    /**
+     * ProPR's own `ProPR review` status is on the head and not passing. It never
+     * affects `ready`; it only explains why GitHub may report the PR `unstable`.
+     */
+    proprReviewNotPassing?: boolean;
 }
 
 /** A CI readiness verdict with the blocking/non-blocking summary it was derived from (null without CI signal). */
@@ -597,16 +621,17 @@ export async function getCiMergeReadiness(
     try {
         const signals = await fetchCheckSignals(owner, repoName, ref);
         if (!signals.complete) return { ready: false, reason: 'unavailable' };
+        const ownReviewStatus = signals.proprReviewNotPassing ? { proprReviewNotPassing: true } : {};
         if (hasCheckSignal(signals)) {
             // The PR's head now has CI, so any earlier no-CI observation is over:
             // a later return to that earlier head must wait out a fresh grace period.
             await clearPRHeadObservation(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber });
             const { ready, reason } = classifyCiMergeReadiness(signals, { now, nonBlockingPatterns: await loadNonBlockingChecks(owner, repoName) });
-            return { ready, reason };
+            return { ready, reason, ...ownReviewStatus };
         }
         const observedAt = await observePRHead(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber, headSha: ref }, now);
         const { ready, reason } = classifyCiMergeReadiness(signals, { now, observedAt });
-        return { ready, reason };
+        return { ready, reason, ...ownReviewStatus };
     } catch (error) {
         logger.warn({ owner, repoName, ref, error: (error as Error).message }, 'Failed to check CI merge readiness');
         return { ready: false, reason: 'unavailable' };

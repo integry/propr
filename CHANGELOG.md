@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ProPR review` status on pull requests.** After every review ProPR
+  publishes its result on the reviewed commit as a `ProPR review` check run,
+  or a commit status when the GitHub App may not create check runs: success
+  when the review reached the goal and was complete, failure with the score,
+  goal and blocker count otherwise, and in progress while an Ultrafix loop
+  runs. It is information only: ProPR never treats it as CI, waits on it or
+  merges by it. New Apps request Checks write access; the
+  `review_status_check_enabled` setting (on by default) turns it off. (#4047)
+
 ## [0.9.4] - 2026-12-01
 
 ### Added

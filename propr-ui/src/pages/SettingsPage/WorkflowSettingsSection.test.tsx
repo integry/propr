@@ -10,6 +10,7 @@ const SETTINGS = {
   max_provider_replacements: 2,
   auto_resolve_merge_conflicts: false,
   followup_requires_assignment: false,
+  review_status_check_enabled: true,
   default_max_cost_usd: '',
   default_max_plan_cost_usd: '',
   plan_unattended_max_issues: '',
@@ -41,6 +42,19 @@ it('loads the follow-up assignment setting and defaults it to off', () => {
   const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
   expect(load({}).followup_requires_assignment).toBe(false);
   expect(load({ followup_requires_assignment: true }).followup_requires_assignment).toBe(true);
+});
+
+it('shows the ProPR review status toggle, on by default, and loads it as on unless turned off', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const toggle = screen.getByLabelText('Publish the ProPR review status');
+  expect(toggle).toBeChecked();
+  expect(screen.getByRole('region', { name: 'Repository defaults' })).toContainElement(toggle);
+  fireEvent.click(toggle);
+  expect(onSettingChange.mock.calls[0][0].target.name).toBe('review_status_check_enabled');
+  const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
+  expect(load({}).review_status_check_enabled).toBe(true);
+  expect(load({ review_status_check_enabled: false }).review_status_check_enabled).toBe(false);
 });
 
 it('groups follow-up and merge defaults apart from processing limits', () => {

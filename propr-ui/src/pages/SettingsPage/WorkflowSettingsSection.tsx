@@ -9,6 +9,7 @@ interface WorkflowSettings {
   max_provider_replacements: number;
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
+  review_status_check_enabled: boolean;
   default_max_cost_usd: string;
   default_max_plan_cost_usd: string;
   plan_unattended_max_issues: string;
@@ -143,6 +144,16 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
         label="Follow-ups only from assigned users"
         helperText="Only the people assigned to a task can start follow-ups by commenting. Unassigned tasks are not affected."
         checked={settings.followup_requires_assignment}
+        onChange={onSettingChange}
+        onBlur={onBlur}
+      />
+
+      <SettingsCheckboxField
+        id="review_status_check_enabled"
+        name="review_status_check_enabled"
+        label="Publish the ProPR review status"
+        helperText="Show each review result as a “ProPR review” check on the reviewed commit, so branch protection and rulesets can use it. ProPR never waits on it or merges by it."
+        checked={settings.review_status_check_enabled}
         onChange={onSettingChange}
         onBlur={onBlur}
       />

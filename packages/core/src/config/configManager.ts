@@ -521,6 +521,13 @@ export {
 } from './configManagerAgentNetwork.js';
 
 export {
+    DEFAULT_REVIEW_STATUS_CHECK_ENABLED,
+    REVIEW_STATUS_CHECK_ENABLED_CONFIG_KEY,
+    loadReviewStatusCheckEnabled,
+    saveReviewStatusCheckEnabled,
+} from './configManagerReviewStatus.js';
+
+export {
     FOLLOWUP_REQUIRES_ASSIGNMENT_CONFIG_KEY,
     loadFollowupRequiresAssignment,
     saveFollowupRequiresAssignment,

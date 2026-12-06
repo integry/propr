@@ -26,6 +26,7 @@ import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConc
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { readCheckSuiteFailures } from './checkSuiteFailure.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
+import { isProprApp, isProprReviewCheckRun, isProprReviewStatusContext } from './proprReviewCheck.js';
 import {
     evaluatePullRequestAutoMerge, resolveDirectMergeMethod, withdrawNativeAutoMergeForUpToDate, withdrawNativeAutoMergeIfUpToDateRequired,
 } from '../services/autoMergeGate.js';
@@ -156,6 +157,17 @@ async function performMergeAndPostActions(ctx: PRMergeContext, mergeMethod: Auto
 }
 
 /**
+ * GitHub reports a PR `unstable` when a status that is not required failed or
+ * is pending. ProPR's own `ProPR review` status is such a status and never
+ * gates ProPR's merge, so with every check ProPR counts passing (the CI
+ * readiness read before this gate) `unstable` merges like `clean` when ProPR's
+ * status is on the head and not passing.
+ */
+function isMergeableDespiteOwnReviewStatus(mergeableState: string, ownReviewNotPassing: boolean): boolean {
+    return ownReviewNotPassing && mergeableState === 'unstable';
+}
+
+/**
  * GitHub's PR mergeability result accounts for required checks that may not
  * have registered a check run yet, branch protection, and merge conflicts.
  * Requiring the authoritative clean state prevents an unrelated fast check
@@ -163,9 +175,10 @@ async function performMergeAndPostActions(ctx: PRMergeContext, mergeMethod: Auto
  * `behind` (branch protection requires an up-to-date branch) passes this gate
  * only so `require_up_to_date` can update the branch; it never merges.
  */
-function passesMergeabilityGate(ctx: PRContext, prInfo: PRAutoMergeInfo): boolean {
+function passesMergeabilityGate(ctx: PRContext, prInfo: PRAutoMergeInfo, ownReviewNotPassing = false): boolean {
     const { mergeable, mergeableState } = prInfo;
     if (mergeable === true && (mergeableState === 'clean' || mergeableState === 'behind')) return true;
+    if (mergeable === true && isMergeableDespiteOwnReviewStatus(mergeableState, ownReviewNotPassing)) return true;
     ctx.log.debug({ owner: ctx.owner, repoName: ctx.repoName, prNumber: ctx.prNumber, mergeable, mergeableState },
         'GitHub does not report the PR as cleanly mergeable yet, skipping merge');
     return false;
@@ -180,11 +193,14 @@ function passesMergeabilityGate(ctx: PRContext, prInfo: PRAutoMergeInfo): boolea
  * request. A head GitHub still reports as behind never merges. Only a merge
  * resolves the evaluation: an updated, waiting, refused or failed merge leaves it inconclusive.
  */
-async function mergeEvaluatedHead(ctx: PRMergeContext, decision: AutoMergeDecision, baseRef: string, ciReason: string): Promise<AutoMergeEvaluationOutcome> {
+async function mergeEvaluatedHead(
+    ctx: PRMergeContext, decision: AutoMergeDecision, baseRef: string, ci: { reason: string; proprReviewNotPassing?: boolean },
+): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, headSha, prInfo, log } = ctx;
+    const ciReason = ci.reason;
     let merged = false;
     const merge = async (stillOwned?: MergeOwnershipCheck): Promise<void> => {
-        if (prInfo.mergeableState !== 'clean') {
+        if (prInfo.mergeableState !== 'clean' && !isMergeableDespiteOwnReviewStatus(prInfo.mergeableState, ci.proprReviewNotPassing === true)) {
             log.debug({ owner, repoName, prNumber, mergeableState: prInfo.mergeableState }, 'GitHub reports the PR as behind its base, skipping merge');
             return;
         }
@@ -252,7 +268,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
     }
 
     // Unknown, conflicting or blocked: what changes it (a recomputation, a new head, a review) may re-drive no merge.
-    if (!passesMergeabilityGate(ctx, prInfo)) return 'inconclusive';
+    if (!passesMergeabilityGate(ctx, prInfo, ci.proprReviewNotPassing === true)) return 'inconclusive';
 
     // Check for active tasks (e.g., followup processing) before merging
     const repository = `${owner}/${repoName}`;
@@ -290,7 +306,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
         await withdrawNativeAutoMergeForUpToDate({ owner, repo: repoName, prNumber, pullRequest, opportunity: 'check_merge', log });
     }
 
-    return mergeEvaluatedHead(mergeCtx, decision, pullRequest.baseRef || prInfo.baseBranch, ci.reason);
+    return mergeEvaluatedHead(mergeCtx, decision, pullRequest.baseRef || prInfo.baseBranch, ci);
 }
 
 export interface AutoMergeReevaluationOptions {
@@ -367,6 +383,11 @@ export async function handleCheckRunEvent(
     }, 'check_run event received');
 
     if (!isActedCheckRunAction(payload.action)) return;
+    // ProPR's own review status is not CI: no follow-up, no auto-merge or Ultrafix wake-up.
+    if (isProprReviewCheckRun(payload.check_run)) {
+        log.debug({ owner, repoName, checkRunName: payload.check_run.name }, 'check_run skipped: ProPR review status');
+        return;
+    }
 
     // Check runs dispatched on branch pushes often arrive with an empty
     // pull_requests array even though the branch backs an open PR.
@@ -461,6 +482,11 @@ export async function handleCheckSuiteEvent(
     }, 'check_suite event received');
 
     if (!isActedCheckSuiteAction(payload.action)) return;
+    // The suite of ProPR's own App holds only its review status, which is not CI.
+    if (isProprApp((suite as { app?: { id?: number | null } | null }).app)) {
+        log.debug({ owner, repoName, appId: (suite as { app?: { id?: number } }).app?.id }, 'check_suite skipped: created by ProPR');
+        return;
+    }
 
     let failures: CiFailureEvidence[] = [];
     if (isFailingCheckSuiteConclusion(suite.conclusion)) {
@@ -507,6 +533,11 @@ export async function handleStatusEvent(
     const [owner, repoName] = payload.repository.full_name.split('/');
 
     log.debug({ owner, repoName, state: payload.state, sha: payload.sha, context: payload.context }, 'status event received');
+    // ProPR's own review status is not CI: no follow-up and no Ultrafix wake-up.
+    if (isProprReviewStatusContext(payload)) {
+        log.debug({ owner, repoName, context: payload.context }, 'status event skipped: ProPR review status');
+        return;
+    }
 
     const failure = await unlessNonBlocking(extractStatusFailure(payload), owner, repoName);
     if (!failure && payload.state !== STATUS_SUCCESS_STATE) return;
