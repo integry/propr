@@ -606,7 +606,7 @@ describe('buildCommandMeta', () => {
 
 describe('built-in command list shared with plugin commands', () => {
     test('the parser recognizes exactly the shared built-in commands, unchanged', () => {
-        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
+        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'validate', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
         for (const name of BUILT_IN_COMMAND_NAMES) {
             assert.deepStrictEqual(parseSlashCommand(`/${name} a b\nmore`), { command: name, args: ['a', 'b'], instructions: 'more' });
         }
@@ -659,5 +659,23 @@ describe('/scope', () => {
         assert.strictEqual(parseSlashCommand('please /scope this'), null);
         assert.strictEqual(parseSlashCommand('\n/scope Remove it.'), null);
         assert.strictEqual(parseSlashCommand('/scoped Remove it.'), null);
+    });
+});
+
+describe('/validate', () => {
+    test('bare /validate selects nothing by name', () => {
+        const parsed = parseSlashCommand('/validate');
+        assert.deepStrictEqual(parsed, { command: 'validate', args: [], instructions: '' });
+        assert.deepStrictEqual(buildCommandMeta(parsed!), { mode: 'validate', commandLine: '', instructions: '' });
+    });
+
+    test('finding identifiers stay on the command line, apart from the lines below it', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/validate F3 F5\nUse the integration database.')!);
+        assert.deepStrictEqual(meta, { mode: 'validate', commandLine: 'F3 F5', instructions: 'Use the integration database.' });
+    });
+
+    test('/validate is a built-in command and is not taken for a longer name', () => {
+        assert.ok(BUILT_IN_COMMAND_NAMES.includes('validate'));
+        assert.strictEqual(parseSlashCommand('/validated F3'), null);
     });
 });

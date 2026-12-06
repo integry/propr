@@ -61,7 +61,7 @@ export interface FollowupRequestEvidence {
     unverified: UnverifiedFollowupRequest[];
 }
 
-const FOOTER_MARKER_LINE = /^<!-- propr:(?:work-evidence|accepted-request|declined-finding) [^>]*-->$/;
+const FOOTER_MARKER_LINE = /^<!-- propr:(?:work-evidence|accepted-request|declined-finding|validated-finding) [^>]*-->$/;
 const COMPLETED_EVIDENCE = /^<!-- propr:work-evidence phase=completed trigger-comment-ids=(\d+(?:,\d+)*) -->$/;
 const ACCEPTED_REQUEST = /^<!-- propr:accepted-request comment-id=(\d+) body-sha256=([a-f0-9]{64}) -->$/;
 // Mirrors `prepareApiFollowup`: the API registers and posts the request as the bot.

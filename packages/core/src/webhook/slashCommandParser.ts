@@ -1,7 +1,7 @@
 /**
  * Slash command parser for PR comment intake.
  *
- * Recognizes `/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix` and `/scope` commands from PR comments.
+ * Recognizes `/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix` and `/scope` commands from PR comments.
  * Splits the comment into command name, arguments, and trailing multiline instructions.
  */
 
@@ -44,6 +44,18 @@ export interface FixCommandMeta {
     /** Lines below the command line, verbatim. Instruction prose by construction. */
     bodyInstructions?: string;
     /** Extra fix instructions from the command line and body */
+    instructions: string;
+}
+
+/**
+ * `/validate [F#…]` runs an agent that tries to demonstrate open merge-blocker
+ * findings in a checkout of the pull request head. It never commits or pushes.
+ */
+export interface ValidateCommandMeta {
+    mode: 'validate';
+    /** Verbatim command-line arguments; the only place `F#` selectors are read from. */
+    commandLine: string;
+    /** Lines below the command line, passed to the run as extra instructions. */
     instructions: string;
 }
 
@@ -102,7 +114,7 @@ export interface ScopeCommandMeta {
     text: string;
 }
 
-export type CommandMeta = ScopeCommandMeta | ReviewCommandMeta | FixCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
+export type CommandMeta = ScopeCommandMeta | ReviewCommandMeta | FixCommandMeta | ValidateCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
 
 const SLASH_COMMANDS = new Set<SlashCommandName>(BUILT_IN_COMMAND_NAMES);
 
@@ -148,6 +160,7 @@ function normalizeModelLabel(label: string): string {
  *
  * For `/review`: normalizes model labels and captures instructions.
  * For `/fix`: captures everything after `/fix` as instructions.
+ * For `/validate`: keeps the command line (finding selectors) apart from the lines below it.
  * For `/merge`: returns a simple merge marker.
  * For `/switch`: extracts single model target and optional instructions.
  * For `/use`: extracts single model for one-time override and optional instructions.
@@ -176,6 +189,8 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
                 instructions: parts.join('\n').trim(),
             };
         }
+        case 'validate':
+            return { mode: 'validate', commandLine: parsed.args.join(' '), instructions: parsed.instructions };
         case 'merge':
             return { mode: 'merge' };
         case 'switch': {

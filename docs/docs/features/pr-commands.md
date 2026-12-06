@@ -23,6 +23,7 @@ To **take over an existing PR** for ongoing work (so that natural follow-up comm
 |---|---|---|---|
 | `/review` | You want AI review comments on the PR | No | [`/review`](#review) |
 | `/fix` | You want to apply a `/review`'s findings, or named suggestions | Yes | [`/fix`](#fix) |
+| `/validate` | You want review findings demonstrated before they are fixed | No — nothing is committed or pushed | [`/validate`](#validate) |
 | `/merge` | You want the base branch merged into the PR branch | Maybe, if conflicts need resolution | [`/merge`](#merge) |
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
@@ -355,6 +356,47 @@ Two separate time windows govern which comments `/fix` touches:
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.
 - **30-day processed-state retention**: once a review comment is applied, its processed state is kept for 30 days, so each suggestion is applied at most once and a later `/fix` skips it.
 
+### `/validate`
+
+```text
+/validate
+/validate F3 F5
+```
+
+A review finding is written from reading the code; nothing was run. `/validate`
+starts a run whose only job is to check findings before any code changes: for
+each selected merge blocker it tries to demonstrate the failure the finding
+describes in a checkout of the pull request head, by running an existing test,
+writing a throwaway test or script, or executing the described steps.
+
+- `/validate` alone selects every open merge blocker of the current reviews
+  (the findings a bare `/fix` would select). `/validate F3 F5` selects the named
+  ones; lines below the command are passed to the run as instructions.
+- Suggestions are not validated, and a finding that was already declined is
+  not open. When nothing open is selected, ProPR replies that there is nothing
+  to validate and starts no run. A named identifier no current review offers as
+  an open merge blocker selects nothing, as with `/fix`.
+- The run never commits or pushes. Whatever the agent writes stays in its
+  workspace, which is discarded when the run ends; the pull request branch is
+  unchanged.
+
+The agent reports one verdict per finding on its own line of its final
+message: `PROPR_VALIDATED: <id> | <verdict> | <what was run and what happened>`.
+
+| Verdict | Meaning | Effect |
+| --- | --- | --- |
+| `confirmed` | The failure was demonstrated | The finding stays open. A later `/fix` that selects it receives the reproduction in its prompt. |
+| `not_reproduced` | A genuine attempt did not show the failure | The finding is declined with reason `not_reproduced` and the evidence as its explanation (see [Declining a finding](#declining-a-finding)): a bare `/fix` leaves it out, and the next review sees it in its declined findings. |
+| `not_testable` | The finding is about requirements, scope or code structure | The finding stays open, unchanged. |
+
+ProPR posts a **Finding validation** comment listing each finding with its
+verdict and evidence. A `not_reproduced` finding also appears under
+**Declined Findings** with its hidden decline marker, so every rule for declined
+findings applies: a reviewer may raise it again only with new evidence (a
+concrete reproduction), and `/fix F3` selects it again explicitly. A finding
+without a valid verdict line, or every finding of a run that fails, stays open
+and unchanged.
+
 ### `/scope`
 
 Use `/scope` to record a decision about the pull request's scope that reviews must accept, without starting a run:
@@ -608,7 +650,7 @@ Several plugins can offer the same command name when each marks it **shared**, f
 - When several do, `/deploy` runs the plugin an administrator chose on the Plugins page (**Commands** → **Plugin that /deploy runs when several plugins offer it**).
 - When several do and none was chosen, ProPR replies naming the specific commands, for example "/deploy is offered by more than one plugin here: use /vercel-deploy (Vercel) or /netlify-deploy (Netlify) instead", and starts nothing.
 
-Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
+Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
 
 ## Completion Comments
 

@@ -1,7 +1,7 @@
 import type { CommentJobData, UnprocessedComment } from '@propr/core';
 
 /** Commands that intake accepts on a pull request without a processing label. */
-const EXPLICIT_COMMANDS = new Set(['review', 'fix', 'ultrafix']);
+const EXPLICIT_COMMANDS = new Set(['review', 'fix', 'validate', 'ultrafix']);
 
 /**
  * Whether a pull request comment job may run on this pull request. A

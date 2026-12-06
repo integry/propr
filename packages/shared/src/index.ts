@@ -321,6 +321,7 @@ export {
 export * from './reviewFeedbackIds.js';
 export * from './agentMarkerLines.js';
 export * from './declinedFindings.js';
+export * from './validatedFindings.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
