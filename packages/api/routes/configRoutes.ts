@@ -255,9 +255,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       const ultrafixCiWait = getIntegerSettingOrDefault({ name: 'ultrafix_ci_wait_timeout_ms', value: await configStore.getConfig('ultrafix_ci_wait_timeout_ms', DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS), defaultValue: DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS, minimum: 1 });
       const goalQuestionWait = getIntegerSettingOrDefault({ name: GOAL_QUESTION_MAX_WAIT_SETTING, value: await configStore.getConfig(GOAL_QUESTION_MAX_WAIT_SETTING, DEFAULT_GOAL_QUESTION_MAX_WAIT_MS), defaultValue: DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, minimum: MIN_GOAL_QUESTION_MAX_WAIT_MS });
       for (const entry of [autoFollowup, ultrafixGoal, ultrafixCycles, ultrafixPause, ultrafixStall, ultrafixCiWait, goalQuestionWait]) {
-        if (entry.invalid) {
-          invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
-        }
+        if (entry.invalid) invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
       }
       res.json({
         default_agent_alias: settings.default_agent_alias as string | undefined,
