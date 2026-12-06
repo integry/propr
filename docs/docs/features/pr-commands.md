@@ -142,7 +142,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding), then findings addressed since the previous review. The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 
@@ -349,6 +349,25 @@ override does not replace them:
   or raised again.
 
 A pull request without declines gets exactly the prompt it got before.
+
+The next review also checks the findings a fix claimed to address. From ProPR's
+own fix summary comments posted after the previous review, it collects the
+finding ids each completed run lists on its `> Addressed findings …` line,
+leaving out the ones the same run (or a later one) declined, and adds a
+**Findings addressed since the previous review** section to the prompt of every
+review, `/ultrafix` review cycles included. Each finding is listed with its
+title and required behavior from the review that raised it and the commit of
+the fix run. Partial, unfinished and blocked runs do not count. The section
+lists at most 30 findings, newest first, and is trimmed by the
+[review context budget](#review-context-budget) right after the declined
+findings. Its fixed rules, which a `pr_review_prompt` override does not
+replace, ask the reviewer to give one line per listed finding in the Overall
+Evaluation: `fixed`, `not fixed`, or `could not check` with the reason, the
+last only when the relevant code is not in the review's material. A finding
+judged `not fixed` is raised again as a new `F#` blocker with
+`reraises: <addressed id>`. The verdict lines are requested, not enforced: a
+review that leaves some out is still posted and scored. Without a completed
+fix run since the previous review, the prompt is unchanged.
 
 Two separate time windows govern which comments `/fix` touches:
 

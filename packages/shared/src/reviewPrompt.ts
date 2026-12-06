@@ -43,3 +43,12 @@ export const DECLINED_FINDINGS_REVIEW_GUIDANCE = `The declined findings section 
 - \`contradicts_decision\`: why the cited decision does not cover it;
 - \`immaterial\`: a reachable trigger and a consequence that matters.
 Restating the original finding is not new evidence. A finding raised again is a new F# record that meets every requirement below and adds the field \`- **reraises:** <declined id>\` (for example \`- **reraises:** F3\`) as its last field. In the Overall Evaluation, list each declined finding on one line as accepted or raised again (naming the new F# id).`;
+
+/**
+ * Fixed guidance for findings that completed `/fix` runs reported as addressed
+ * since the previous review. It is appended after the task guidance only when
+ * the review prompt carries an addressed findings section, and is never itself
+ * overridable. The verdict lines are requested, not enforced: a review that
+ * omits some of them is still accepted.
+ */
+export const ADDRESSED_FINDINGS_REVIEW_GUIDANCE = `The findings addressed since the previous review section above lists findings of earlier reviews that a completed fix run reported as addressed, each with its title, its required behavior and the commit of the fix run. Check each one against the current code. In the Overall Evaluation, give one line per listed finding with its id and exactly one verdict: \`fixed\`, \`not fixed\`, or \`could not check\` followed by the reason. Use \`could not check\` only when the code the finding concerns is not in the material supplied to this review. A finding judged \`not fixed\` is raised again as a new F# record that meets every requirement below and adds the field \`- **reraises:** <addressed id>\` (for example \`- **reraises:** F3\`) as its last field; a finding judged \`fixed\` is not reported again.`;

@@ -68,6 +68,8 @@ export interface RunReviewsContext {
     epicCarriedFindings?: string;
     /** Findings declined by fix runs on this PR (see `formatReviewDeclinedFindings`); absent without declines. */
     declinedFindings?: string;
+    /** Findings fixed since the previous review (see `formatReviewAddressedFindings`); absent without any. */
+    addressedFindings?: string;
     /** The linked issue's acceptance criteria; each reviewer verifies every id. */
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     /** Linked issues some or all of whose criteria the total cap left out. */
@@ -139,6 +141,7 @@ export async function runSingleReview(
             epicPartialLine: ctx.epicPartialLine,
             epicCarriedFindings: ctx.epicCarriedFindings,
             declinedFindings: ctx.declinedFindings,
+            addressedFindings: ctx.addressedFindings,
             ...sinceReview.options,
         }, ceiling.ceiling, REVIEW_ANALYSIS_SAFETY_SUFFIX, {
             preparedDiff: ctx.preparedDiff,
