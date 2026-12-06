@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import logger from '../utils/logger.js';
+import { resolvePlanBaseBranch } from './planBaseBranch.js';
 import { initialPullRequestStatusBlock } from './pullRequestStatus/pullRequestStatusInitialBlock.js';
 import { initialPullRequestTitle } from './pullRequestStatus/pullRequestStatusTitle.js';
 
@@ -181,14 +182,8 @@ export async function resolveEpicBaseBranch({
   explicitBase,
   correlatedLogger
 }: ResolveEpicBaseBranchOptions): Promise<string> {
-  if (explicitBase) return explicitBase;
-  try {
-    const repoResponse = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
-    return (repoResponse.data as { default_branch?: string }).default_branch || 'main';
-  } catch (repoError) {
-    correlatedLogger.warn({ owner, repo, error: (repoError as Error).message }, 'Failed to resolve repository default branch for epic base; falling back to main');
-    return 'main';
-  }
+  // The plan's base branch decides, else the repository default branch.
+  return resolvePlanBaseBranch({ planBaseBranch: explicitBase, octokit, owner, repo, log: correlatedLogger });
 }
 
 /**

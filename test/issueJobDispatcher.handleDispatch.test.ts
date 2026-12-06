@@ -112,6 +112,36 @@ describe('issueJobDispatcher handleDispatch', () => {
     assert.deepEqual(order, ['register:test-correlation', 'enqueue:test-correlation']);
   });
 
+  test('an issue of a non-epic plan targets the plan base branch; an epic child keeps its base- label', async () => {
+    const withoutBaseLabel = { request: mock.fn(async () => ({ data: { labels: [{ name: 'AI' }, { name: 'llm-codex-gpt55' }] } })) };
+    const lookups: Array<[string, number]> = [];
+    const planBaseBranch = async (repository: string, issueNumber: number) => { lookups.push([repository, issueNumber]); return 'release-x'; };
+
+    const planIssue = dispatcherFixture();
+    planIssue.deps.getAuthenticatedOctokit = (async () => withoutBaseLabel) as never;
+    planIssue.deps.planBaseBranch = planBaseBranch;
+    assert.equal((await handleDispatchWithDeps(parentJob(), planIssue.deps)).status, 'dispatched');
+    assert.deepEqual(lookups, [['integry/propr', 1701]]);
+    assert.equal(planIssue.queuedJobs[0].jobData.baseBranch, 'release-x');
+    assert.equal(planIssue.queuedJobs[0].jobData.baseLabel, null);
+    assert.equal(planIssue.queuedJobs[0].options.jobId, 'issue-integry-propr-1701-codex-codex:gpt-5.5-release-x');
+
+    // Not a plan issue, or a plan without a base branch: the repository default branch, as before.
+    const ordinary = dispatcherFixture();
+    ordinary.deps.getAuthenticatedOctokit = (async () => withoutBaseLabel) as never;
+    ordinary.deps.planBaseBranch = async () => null;
+    await handleDispatchWithDeps(parentJob(), ordinary.deps);
+    assert.equal(ordinary.queuedJobs[0].jobData.baseBranch, 'main');
+
+    // An epic child's base- label decides; the plan is not consulted.
+    lookups.length = 0;
+    const epicChild = dispatcherFixture();
+    epicChild.deps.planBaseBranch = planBaseBranch;
+    await handleDispatchWithDeps(parentJob(), epicChild.deps);
+    assert.equal(epicChild.queuedJobs[0].jobData.baseBranch, 'develop');
+    assert.deepEqual(lookups, []);
+  });
+
   const pluginCommand = { pluginId: 'example-pack', command: 'example-notes', instruction: 'Write notes', extensions: { servers: [], skills: [] } };
 
   test('settles the plugin command intent the job names before any child carries the command', async () => {

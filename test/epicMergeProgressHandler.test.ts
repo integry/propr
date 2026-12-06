@@ -18,6 +18,8 @@ const initialPlanIssueRows = (): PlanIssueRow[] => [
     { issue_number: 102, draft_id: 'draft-1', pr_number: null, status: 'pending' },
 ];
 let planIssueRows = initialPlanIssueRows();
+// The plan's stored context_config (its base branch); null for a plan without one.
+let planContextConfig: string | null = null;
 // Number of plan-issue list reads that fail before the database recovers.
 let failingPlanListReads = 0;
 // Number of epic PR lookups that fail before GitHub recovers.
@@ -61,7 +63,7 @@ function fakeQuery(table: string) {
         where(conditions: Record<string, unknown>) { filter = conditions; return query; },
         select() { return query; },
         async first() {
-            if (table === 'task_drafts') return { name: 'Big Plan', draft_id: 'draft-1' };
+            if (table === 'task_drafts') return { name: 'Big Plan', draft_id: 'draft-1', context_config: planContextConfig };
             return planIssueRows.find(row => row.issue_number === filter.issue_number);
         },
         async orderBy() {
@@ -262,7 +264,7 @@ await mock.module('../packages/core/src/services/taskPlanning/epicMergeHandoff.j
     },
 } });
 
-const { handleEpicPRCreationOnMerge, retryPendingEpicMergeProgress, settleEpicMergeHandoffOnClose } = await import('../packages/core/src/webhook/epicPRHandler.js');
+const { handleEpicPRCreationOnMerge, handleEpicPRLabelCleanup, retryPendingEpicMergeProgress, settleEpicMergeHandoffOnClose } = await import('../packages/core/src/webhook/epicPRHandler.js');
 const logger = (await import('../packages/core/src/utils/logger.js')).default;
 
 beforeEach(() => {
@@ -273,6 +275,7 @@ beforeEach(() => {
     closedHistoryCount = 0;
     epicPrMerged = false;
     epicBase = 'main';
+    planContextConfig = null;
     childMergedAt = '2026-10-10T19:00:00Z';
     childMergeCommitSha = null;
     epicHeadSha = null;
@@ -931,6 +934,39 @@ for (const base of ['release/next', '200-epic-other-plan-abc']) {
         else assert.equal(progressRequests.length, 0);
     });
 }
+
+test('opens a late epic PR against the plan base branch', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    epicPrExists = false;
+    await handleEpicPRCreationOnMerge(payload, 'test', logger.withCorrelation('test'));
+    assert.equal(createdEpicPRs, 1);
+    assert.equal(epicPRCreations[0].head, EPIC_BRANCH);
+    assert.equal(epicPRCreations[0].base, 'release-x');
+});
+
+test('handles an epic PR merged into its plan base branch like a merge into the default branch', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    handoffSettlements.length = 0;
+    const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-x' } } } as PullRequestEvent;
+    const log = logger.withCorrelation('test');
+    await handleEpicPRCreationOnMerge(event, 'test', log);
+    await settleEpicMergeHandoffOnClose(event, log);
+    await handleEpicPRLabelCleanup(event, 'test', log);
+    // Final progress is reported for the aggregate merge.
+    assert.equal(progressRequests.length, 1);
+    assert.equal(progressRequests[0].epicPrNumber, 500);
+    assert.equal(progressRequests[0].mergedChildPrNumber, null);
+    // The pending merge handoff is settled and the epic's base- label removed.
+    assert.deepEqual(handoffSettlements, [{ target: { repository: 'integry/propr', prNumber: 500 }, settlement: { merged: true }, redis }]);
+    assert.ok(githubRequests.includes('DELETE /repos/{owner}/{repo}/labels/{name}'));
+});
+
+test('does not report an aggregate merge into a branch that is neither the default nor the plan base', async () => {
+    planContextConfig = JSON.stringify({ baseBranch: 'release-x' });
+    const event = { ...finalPayload, pull_request: { ...finalPayload.pull_request, base: { ref: 'release-y' } } } as PullRequestEvent;
+    await handleEpicPRCreationOnMerge(event, 'test', logger.withCorrelation('test'));
+    assert.equal(progressRequests.length, 0);
+});
 
 test('reports aggregate merges into a non-main default branch', async () => {
     const event = {
