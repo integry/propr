@@ -38,7 +38,6 @@ import {
 } from './ultrafixJobHelpers.js';
 import { shouldDeferUltrafixReview, ultrafixReviewDeferralUpdate } from './ultrafixReviewExecutionGate.js';
 import { handleNoAuthorizedFindings } from './prCommentNoAuthorizedFindings.js';
-import { executeValidationProcessing } from './prCommentValidateJob.js';
 import { handlePostExecution } from './prCommentPostExecution.js';
 import { noChangeAnalysisSummary } from './prCompletionComment.js';
 import {
@@ -537,7 +536,9 @@ async function processLockedPRCommentJob(
                 return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
             }
             // Validation is read-only as well: it has no commit or push step.
+            // Loaded on demand so its import graph stays out of every other comment run.
             if (job.data.commandMode === 'validate') {
+                const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
                 return await runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({
                     job, context, llm, taskId, stateManager, state, lockKey, lockToken, redisClient, validatePRAndComments,
                 }), hashTaskAttemptToken(lockToken));
