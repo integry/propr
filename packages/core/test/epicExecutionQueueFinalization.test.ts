@@ -42,7 +42,8 @@ await mock.module('../src/webhook/planIssueTrigger.js', { namedExports: {
     const trigger = (await import('../src/services/epicPRUltrafix.js')).getEpicPRUltrafixTrigger();
     if (trigger) {
       try {
-        await trigger({ owner: 'acme', repo: 'repo', prNumber: 77, draftId, goal: null, maxCycles: null });
+        const outcome = await trigger({ owner: 'acme', repo: 'repo', prNumber: 77, draftId, goal: null, maxCycles: null, canStart: canFinalize });
+        if (outcome === 'pending' || outcome === 'deferred') return false;
       } catch (error) {
         await onFailure?.({ step: 'start_ultrafix', prNumber: 77, error: (error as Error).message });
       }
@@ -95,6 +96,24 @@ test('running finalization again for a finalized epic does not start Ultrafix on
     await finalizeCompletedEpicQueue('draft');
     assert.ok((await getEpicExecutionQueue('draft'))?.finalizedAt);
     assert.deepEqual(ultrafixStarts, [{ draftId: 'draft', prNumber: 77 }]);
+  } finally {
+    setEpicPRUltrafixTrigger(null);
+  }
+});
+
+test('an Ultrafix start claimed by another attempt keeps finalization owed until a later run starts it', async () => {
+  const outcomes = ['pending', 'started'] as const;
+  let calls = 0;
+  setEpicPRUltrafixTrigger(async () => outcomes[Math.min(calls++, 1)]);
+  try {
+    await createEpicExecutionQueue(parallel);
+    await database('plan_issues').where({ draft_id: 'draft' }).update({ status: 'merged' });
+    await reconcileEpicExecutionQueues();
+    // The claim holder had not dispatched: finalization is not recorded, so reconciliation retries it.
+    assert.equal((await getEpicExecutionQueue('draft'))?.finalizedAt, null);
+    await reconcileEpicExecutionQueues();
+    assert.ok((await getEpicExecutionQueue('draft'))?.finalizedAt);
+    assert.equal(calls, 2);
   } finally {
     setEpicPRUltrafixTrigger(null);
   }

@@ -13,7 +13,7 @@ import { getPrimaryProcessingLabels } from '../daemon/configLoader.js';
 import { db } from '../db/connection.js';
 import { epicOnCompleteMarksReady } from '@propr/shared';
 import { markPullRequestReadyForReview, type ReadyForReviewPullRequest } from '../services/epicPRReady.js';
-import { getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings } from '../services/epicPRUltrafix.js';
+import { epicPRUltrafixStillOwed, getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings } from '../services/epicPRUltrafix.js';
 
 interface LatestTaskHistoryRow {
     state: string;
@@ -116,9 +116,10 @@ async function reportFailure(
 /**
  * Starts Ultrafix on the epic PR once it is ready for review. The registered trigger posts the
  * system `/ultrafix` command at most once per epic PR and does nothing while a loop is active.
- * Authority is rechecked first, so a finalizer that lost its lease (or a plan paused meanwhile,
- * including by its spend ceiling) starts nothing and returns false: the start stays owed, and a
- * later finalization (after resuming) starts it. A failure is logged and reported, never thrown.
+ * Authority is rechecked first, and again by the trigger after its comment lookup, so a finalizer
+ * that lost its lease (or a plan paused meanwhile, including by its spend ceiling) starts nothing
+ * and returns false: the start stays owed, and a later finalization (after resuming) starts it.
+ * A start claimed by another attempt that has not confirmed a dispatch also returns false. A failure is logged and reported, never thrown.
  */
 async function startEpicPRUltrafix(
     { epicPR, repository, log, canFinalize }: {
@@ -138,8 +139,16 @@ async function startEpicPRUltrafix(
             return false;
         }
         const [owner, repo] = repository.split('/');
+        // The trigger rechecks authority after its comment lookup, before posting or dispatching.
         const outcome = await trigger({ owner, repo, prNumber: epicPR.number, draftId,
-            ...resolveEpicPRUltrafixSettings(contextConfig) });
+            ...resolveEpicPRUltrafixSettings(contextConfig), canStart: canFinalize });
+        if (epicPRUltrafixStillOwed(outcome)) {
+            // Another start holds the claim without a confirmed dispatch, or authority was lost
+            // during the lookup: nothing started yet, so finalization stays owed.
+            log.info({ repository, prNumber: epicPR.number, outcome },
+                'Ultrafix start on the Epic PR is not confirmed; finalization stays owed');
+            return false;
+        }
         log.info({ repository, prNumber: epicPR.number, outcome }, outcome === 'started'
             ? 'Started Ultrafix on the Epic PR' : 'Ultrafix was already started on the Epic PR');
     } catch (error) {

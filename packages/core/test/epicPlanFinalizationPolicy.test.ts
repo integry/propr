@@ -46,6 +46,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: {
 
 const { finalizeEpicPlanIfComplete } = await import('../src/webhook/planIssueTrigger.js');
 const { setEpicPRUltrafixTrigger } = await import('../src/services/epicPRUltrafix.js');
+type EpicPRUltrafixOutcome = import('../src/services/epicPRUltrafix.js').EpicPRUltrafixOutcome;
 
 await database.schema.createTable('task_drafts', table => {
   table.string('draft_id').primary(); table.string('repository'); table.boolean('paused').defaultTo(false); table.text('context_config');
@@ -132,11 +133,12 @@ test('a finalizer that loses authority while labeling does not mark the epic PR 
 type UltrafixRequest = Parameters<Parameters<typeof setEpicPRUltrafixTrigger>[0] & object>[0];
 
 async function withUltrafixTrigger(run: (calls: UltrafixRequest[]) => Promise<void>,
-  trigger?: (request: UltrafixRequest) => Promise<'started' | 'loop_active' | 'already_requested'>) {
+  trigger?: (request: UltrafixRequest) => Promise<EpicPRUltrafixOutcome>) {
   const calls: UltrafixRequest[] = [];
   // Mirrors the application trigger: one start per plan and epic PR.
   const started = new Set<string>();
-  setEpicPRUltrafixTrigger(trigger ?? (async request => {
+  setEpicPRUltrafixTrigger(trigger ?? (async ({ canStart, ...request }) => {
+    assert.equal(typeof canStart, 'function');
     calls.push(request);
     const key = `${request.draftId}:${request.prNumber}`;
     if (started.has(key)) return 'already_requested';
@@ -233,5 +235,30 @@ test('a plan paused while the epic PR is marked ready keeps the Ultrafix start o
     assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
     assert.deepEqual(mutations, [{ pullRequestId: 'PR_node7' }]);
     assert.deepEqual(calls, [{ owner: 'acme', repo: 'repo', prNumber: 7, draftId: 'draft', goal: null, maxCycles: null }]);
+  });
+});
+
+test('a start claimed by another attempt keeps finalization owed until a start is confirmed', async () => {
+  await planWith('review');
+  const outcomes: EpicPRUltrafixOutcome[] = ['pending', 'started'];
+  const seen: EpicPRUltrafixOutcome[] = [];
+  await withUltrafixTrigger(async () => {
+    // Another attempt holds the claim without having dispatched: nothing is started yet.
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), false);
+    // A later finalization (the claim was released or expired) starts it.
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), true);
+  }, async () => { const outcome = outcomes.shift()!; seen.push(outcome); return outcome; });
+  assert.deepEqual(seen, ['pending', 'started']);
+});
+
+test('a plan paused during the trigger comment lookup keeps the Ultrafix start owed', async () => {
+  await planWith('review');
+  await withUltrafixTrigger(async () => {
+    assert.equal(await finalizeEpicPlanIfComplete('draft'), false);
+  }, async ({ canStart }) => {
+    // The trigger holds its claim and awaits the comment lookup; the user pauses the plan meanwhile.
+    await database('task_drafts').update({ paused: true });
+    assert.equal(await canStart?.(), false);
+    return 'deferred';
   });
 });

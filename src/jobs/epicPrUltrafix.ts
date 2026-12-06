@@ -72,7 +72,9 @@ async function resolveDeps(draftId: string, deps: Partial<EpicPRUltrafixDeps>): 
 /**
  * Starts Ultrafix on a completed epic's PR with the same system `/ultrafix` command an
  * implementation PR gets. Runs at most once per plan and epic PR: an active loop, a command
- * already posted and dispatched, or a concurrent start leaves it alone. A command that was
+ * already posted and dispatched, or a concurrent start leaves it alone (the concurrent start
+ * returns `pending`, keeping it owed). A finalizer that lost authority during the comment lookup
+ * releases its claim and returns `deferred`. A command that was
  * posted (found by its hidden marker) but never dispatched is dispatched from that comment,
  * without posting a second one.
  */
@@ -102,9 +104,18 @@ export async function startEpicPRUltrafix(
     const marker = epicPRUltrafixMarker(draftId, prNumber);
     const claimKey = `epic-pr-ultrafix:${owner}/${repo}#${prNumber}:${draftId}`;
     if (await redis.set(claimKey, String(Date.now()), 'EX', START_CLAIM_TTL_SECONDS, 'NX') !== 'OK') {
-        log.info({ owner, repo, prNumber, draftId }, 'Ultrafix start on the epic PR is already claimed');
-        return 'already_requested';
+        // Another attempt holds the claim but has not confirmed a dispatch (it may still stop before
+        // posting): the start stays owed until a dispatch is recorded or the claim expires.
+        log.info({ owner, repo, prNumber, draftId }, 'Ultrafix start on the epic PR is claimed by another attempt');
+        return 'pending';
     }
+    // The lookup is awaited: the plan may have been paused, or the finalizer replaced, meanwhile.
+    const deferred = async (): Promise<EpicPRUltrafixOutcome | null> => {
+        if (!request.canStart || await request.canStart()) return null;
+        await redis.del(claimKey).catch(() => undefined);
+        log.info({ owner, repo, prNumber, draftId }, 'Epic finalization lost authority; Ultrafix start on the epic PR deferred');
+        return 'deferred';
+    };
     try {
         const comments = await listComments(owner, repo, prNumber);
         const requested = comments.find(comment => comment.user?.type === 'Bot' && comment.body?.includes(marker));
@@ -121,6 +132,8 @@ export async function startEpicPRUltrafix(
             }
             // Posted but never dispatched (the process stopped in between): start the loop from that
             // comment. The comment handler ignores it if the comment was already processed.
+            const lostAuthority = await deferred();
+            if (lostAuthority) return lostAuthority;
             log.warn({ owner, repo, prNumber, draftId, commentId: requested.id },
                 'Ultrafix was requested on the epic PR but not started; starting it from the posted command');
             await dispatch({ owner, repo, prNumber, commentId: requested.id,
@@ -128,6 +141,8 @@ export async function startEpicPRUltrafix(
             await recordDispatched(requested.id);
             return 'started';
         }
+        const lostAuthority = await deferred();
+        if (lostAuthority) return lostAuthority;
         await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
             reason: EPIC_PR_ULTRAFIX_REASON, marker });
         await recordDispatched(null);

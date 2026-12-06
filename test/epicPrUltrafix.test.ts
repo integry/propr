@@ -108,8 +108,44 @@ test('a repeated finalization posts the command once', async () => {
 
 test('concurrent finalizations post the command once', async () => {
     const outcomes = await Promise.all([start(), start(), start()]);
-    assert.deepEqual(outcomes.sort(), ['already_requested', 'already_requested', 'started']);
+    // The losers cannot tell a claim holder that will dispatch from one that stops: they stay owed.
+    assert.deepEqual(outcomes.sort(), ['pending', 'pending', 'started']);
     assert.equal(posted.length, 1);
+    // Once the holder recorded its dispatch, a later finalization confirms it.
+    assert.equal(await start(), 'already_requested');
+});
+
+test('a claim held by an attempt that stopped before posting keeps the start owed, and it starts after the claim expires', async () => {
+    redis.store.set('epic-pr-ultrafix:acme/repo#77:draft-1', String(Date.now()));
+    assert.equal(await start(), 'pending');
+    assert.deepEqual(posted, []);
+    // The claim expires: the owed finalization starts the loop.
+    redis.store.delete('epic-pr-ultrafix:acme/repo#77:draft-1');
+    assert.equal(await start(), 'started');
+    assert.equal(posted.length, 1);
+});
+
+test('a finalizer that loses authority during the comment lookup posts nothing and releases its claim', async () => {
+    let authorized = true;
+    const listComments = async () => { authorized = false; return [...existingComments]; };
+    const run = () => startEpicPRUltrafix({ ...request, canStart: async () => authorized },
+        { redis: redis as never, log, listComments });
+    assert.equal(await run(), 'deferred');
+    assert.deepEqual(posted, []);
+    assert.equal(processCommentEvent.mock.callCount(), 0);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
+    assert.equal(redis.store.get(epicPRUltrafixDispatchedKey('acme', 'repo', 77, 'draft-1')), undefined);
+    // Resumed: the owed finalization starts it.
+    assert.equal(await startEpicPRUltrafix({ ...request, canStart: async () => true }, { redis: redis as never, log }), 'started');
+    assert.equal(posted.length, 1);
+});
+
+test('a finalizer that loses authority during the lookup does not dispatch an already posted command', async () => {
+    existingComments = [{ id: 501, body: `/ultrafix\n${EPIC_PR_ULTRAFIX_REASON}\n\n${epicPRUltrafixMarker('draft-1', 77)}`,
+        user: { type: 'Bot', login: 'propr-dev[bot]' } }];
+    assert.equal(await startEpicPRUltrafix({ ...request, canStart: async () => false }, { redis: redis as never, log }), 'deferred');
+    assert.equal(processCommentEvent.mock.callCount(), 0);
+    assert.equal(redis.store.has('epic-pr-ultrafix:acme/repo#77:draft-1'), false);
 });
 
 test('an active Ultrafix loop on the epic PR is left alone', async () => {

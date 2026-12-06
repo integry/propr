@@ -13,10 +13,25 @@ export interface EpicPRUltrafixRequest {
     goal: number | null;
     /** The plan's `ultrafixMaxCycles`, or null for the instance default. */
     maxCycles: number | null;
+    /**
+     * Rechecks the finalizer's authority (its lease, and that the plan is not paused). The trigger
+     * calls it after its awaited lookups, right before posting or dispatching the command.
+     */
+    canStart?: () => Promise<boolean>;
 }
 
-/** `started` posted the command; the others found the loop already started for this epic PR. */
-export type EpicPRUltrafixOutcome = 'started' | 'loop_active' | 'already_requested';
+/**
+ * `started` posted (or dispatched) the command; `loop_active` and `already_requested` found the
+ * loop already started for this epic PR. The start is still owed after `pending` (another start
+ * holds the claim and has not confirmed a dispatch) and `deferred` (authority was lost before
+ * posting): finalization must run again.
+ */
+export type EpicPRUltrafixOutcome = 'started' | 'loop_active' | 'already_requested' | 'pending' | 'deferred';
+
+/** Whether the outcome leaves the epic PR's Ultrafix start owed. */
+export function epicPRUltrafixStillOwed(outcome: EpicPRUltrafixOutcome): boolean {
+    return outcome === 'pending' || outcome === 'deferred';
+}
 
 export type EpicPRUltrafixTrigger = (request: EpicPRUltrafixRequest) => Promise<EpicPRUltrafixOutcome>;
 
