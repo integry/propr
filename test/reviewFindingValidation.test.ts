@@ -16,8 +16,9 @@ const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js')
 const { collectReviewDeclinedFindings, formatReviewDeclinedFindings } = await import('../src/jobs/reviewDeclinedFindings.js');
 const { buildWorkEvidenceMarker, buildDeclinedFindingMarkers } = await import('../src/shared/workEvidenceMarker.js');
 const {
-    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports,
+    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, validationCompletionHistory,
 } = await import('../src/jobs/reviewFindingValidation.js');
+const { formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests } = await import('../src/jobs/reviewFollowupRequests.js');
 const {
     buildValidatedFindingMarkers, buildValidationCommentBody, collectConfirmedReproductions,
 } = await import('../src/jobs/reviewFindingValidationComment.js');
@@ -377,5 +378,41 @@ describe('out_of_scope verdict (issue #4109)', () => {
             declinedFindings: '- **F2** — declined as `immaterial` (review comment 501; fix summary comment 6)',
         });
         assert.doesNotMatch(other, /never raised again as an F# blocker/);
+    });
+
+    test('validation keeps a newer completed follow-up that restores work an older /scope decision excluded', () => {
+        const requests = [
+            { commentId: 5, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'EARLY-FOLLOWUP predates every decision.' },
+            { commentId: 9, createdAt: '2026-12-01T00:00:00Z', requester: 'owner', text: 'Exclude the uploader retries.', kind: 'scope' as const },
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+        ];
+        const scoped = scopeDecisionsWithNewerRequests(requests);
+        assert.deepEqual(scoped.map(request => request.commentId), [12, 9]);
+        assert.deepEqual(scopeDecisionsWithNewerRequests(requests.filter(request => !request.kind)), []);
+
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeDecisions: formatAuthorizedFollowupRequests(scoped),
+        });
+        assert.ok(prompt.indexOf('RESTORE: the uploader retries are in scope again.') < prompt.indexOf('Exclude the uploader retries.'));
+        assert.match(prompt, /\*\*Follow-up request\*\* \(comment 12,/);
+        assert.match(prompt, /work that a newer follow-up request or scope decision puts back in scope is not excluded by an older decision or by an exclusion above/);
+        assert.doesNotMatch(prompt, /EARLY-FOLLOWUP/);
+    });
+
+    test('the stored result carries out_of_scope like the other verdicts, through the REST task history schema (AC8)', async () => {
+        const history = validationCompletionHistory(['F1', 'F2', 'F3'], [
+            { findingId: 'F1', commentId: 501, verdict: 'out_of_scope', evidence: 'Out of scope (issue #7)' },
+            { findingId: 'F2', commentId: 501, verdict: 'confirmed', evidence: 'Ran it.' },
+            { findingId: 'F3', commentId: 501, verdict: 'out_of_scope', evidence: 'Non-goals (issue #7)' },
+        ] as never);
+        assert.deepEqual(history.validation.verdicts.map(verdict => verdict.verdict), ['out_of_scope', 'confirmed', 'out_of_scope']);
+        assert.equal(history.notificationRecap, 'Validated 3 findings: 2 out_of_scope, 1 confirmed');
+
+        // REST (`GET /api/task/{taskId}/history`), its generated client type and MCP `get_task_events` return the stored metadata as is.
+        const { TaskEvent } = await import('../packages/api/openapi/schemasTaskHistory.js');
+        const event = { state: 'completed', timestamp: '2026-12-07T00:00:00Z', metadata: { commandMode: 'validate', validation: history.validation, notificationRecap: history.notificationRecap } };
+        assert.deepEqual(TaskEvent.parse(event).metadata, event.metadata);
     });
 });

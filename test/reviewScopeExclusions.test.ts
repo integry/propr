@@ -12,7 +12,7 @@ import { extractIssueScopeExclusions, extractPlanScopeConstraints, SCOPE_EXCLUSI
 import { NO_EXCLUSION_CASES } from './fixtures/reviewPromptNoExclusionsOptions.js';
 
 const { buildReviewPrompt, buildReviewPromptWithinBudget } = await import('../src/jobs/reviewPromptBuilder.js');
-const { epicScopeExclusionSources, formatScopeExclusionsForFix, resolveScopeExclusions } = await import('../src/jobs/reviewScopeExclusions.js');
+const { epicScopeExclusionSources, formatScopeExclusionsForFix, githubIssueBodyReader, resolveScopeExclusions } = await import('../src/jobs/reviewScopeExclusions.js');
 const { buildPrompt } = await import('../src/jobs/prCommentJobUtils.js');
 
 test.after(async () => {
@@ -195,6 +195,66 @@ describe('epic pull requests (AC4)', () => {
         assert.match(prompt, /\*\*Out of scope\*\* \(issue #55\)\n- Theming\./);
         assert.equal(prompt.match(/Crash recovery/g)?.length, 1);
         assert.doesNotMatch(prompt, /SECRET-ROLLOUT-DETAIL/);
+    });
+});
+
+describe('epic exclusions read the plan issues\' current bodies (AC4)', () => {
+    const context = {
+        plan: { draftId: 'd1', name: 'Billing', brief: BRIEF },
+        issues: [
+            { issueNumber: 100, body: '## Out of scope\n\n- SNAPSHOT-100 crash recovery.\n' },
+            { issueNumber: 101, body: '## Requirements\n\nRender.\n' },
+            { issueNumber: 102, body: '## Out of scope\n\n- SNAPSHOT-102 theming.\n' },
+        ],
+    } as never;
+
+    test('a published issue edited after the plan was written applies its current section, not the plan snapshot', async () => {
+        const reads: number[] = [];
+        const current: Record<number, string | null> = {
+            100: '## Out of scope\n\n- CURRENT-100 races between workers.\n',
+            101: '## Requirements\n\nRender.\n\n## Non-goals\n\n- CURRENT-101 localisation.\n',
+            102: null,
+        };
+        const scopeExclusions = await resolveScopeExclusions({
+            repository: 'integry/propr', epic: epicScopeExclusionSources(context), linkedIssues: [],
+            readIssueBody: async number => { reads.push(number); return { body: current[number] }; },
+        });
+        assert.deepEqual(reads.sort(), [100, 101, 102]);
+        assert.match(scopeExclusions!, /\*\*Out of scope\*\* \(plan issue #100\)\n- CURRENT-100 races between workers\./);
+        assert.match(scopeExclusions!, /\*\*Non-goals\*\* \(plan issue #101\)\n- CURRENT-101 localisation\./);
+        // The section removed from issue #102 (its body is now empty) no longer applies.
+        assert.doesNotMatch(scopeExclusions!, /SNAPSHOT/);
+        assert.match(scopeExclusions!, /\*\*Constraints\*\* \(plan "Billing" brief\)\n- SQLite only\./);
+    });
+
+    test('a linked plan issue\'s body fetched for this prompt is used without reading it again', async () => {
+        const reads: number[] = [];
+        const scopeExclusions = await resolveScopeExclusions({
+            repository: 'integry/propr', epic: epicScopeExclusionSources(context),
+            linkedIssues: [{ number: 100, body: '## Out of scope\n\n- LINKED-100 retries.\n' }],
+            readIssueBody: async number => { reads.push(number); return { body: '' }; },
+        });
+        assert.deepEqual(reads.sort(), [101, 102]);
+        assert.match(scopeExclusions!, /\*\*Out of scope\*\* \(plan issue #100\)\n- LINKED-100 retries\./);
+        assert.equal(scopeExclusions!.match(/LINKED-100/g)?.length, 1);
+        assert.doesNotMatch(scopeExclusions!, /SNAPSHOT/);
+    });
+
+    test('over GitHub, a failed read falls back to the plan item body and is logged', async () => {
+        const warnings: string[] = [];
+        const github = {
+            request: async (_route: string, params: { owner: string; repo: string; issue_number: number }) => {
+                assert.deepEqual([params.owner, params.repo], ['integry', 'propr']);
+                if (params.issue_number === 102) throw new Error('Not Found');
+                return { data: { body: params.issue_number === 100 ? '## Out of scope\n\n- GITHUB-100 leases.\n' : null } };
+            },
+        };
+        const readIssueBody = githubIssueBodyReader(github, { repoOwner: 'integry', repoName: 'propr', pullRequestNumber: 300 }, { warn: (_o: unknown, message: string) => { warnings.push(message); } } as never);
+        const scopeExclusions = await resolveScopeExclusions({ repository: 'integry/propr', epic: epicScopeExclusionSources(context), linkedIssues: [], readIssueBody });
+        assert.match(scopeExclusions!, /\(plan issue #100\)\n- GITHUB-100 leases\./);
+        assert.doesNotMatch(scopeExclusions!, /SNAPSHOT-100/);
+        assert.match(scopeExclusions!, /\(plan issue #102\)\n- SNAPSHOT-102 theming\./);
+        assert.equal(warnings.length, 1);
     });
 });
 

@@ -16,8 +16,8 @@ import {
 import type { JobResult } from '@propr/core';
 import { buildCombinedComment, fetchAllComments, toClaudeResult } from './prCommentJobUtils.js';
 import { fetchLinkedIssueContext, updateTaskTitleForPR } from './prCommentJobHelpers.js';
-import { collectAuthorizedFollowupRequests, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
-import { loadPullRequestScopeExclusions } from './reviewScopeExclusions.js';
+import { collectAuthorizedFollowupRequests, formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests } from './reviewFollowupRequests.js';
+import { loadPullRequestScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 import { prepareReviewRepositoryWorkflow, type ExecuteReviewParams } from './prCommentReviewJob.js';
 import type { ExecuteProcessingParams } from './prPublicationRecovery.js';
 import type { PRData } from './reviewContextHelpers.js';
@@ -30,7 +30,7 @@ import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
 import { buildWorkEvidenceMarker, buildDeclinedFindingMarkers, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { buildAttributionLine, buildSlashCommandsBlock } from '../shared/slashCommandsBlock.js';
 import {
-    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, type ValidationSelection,
+    buildValidationPrompt, declinedComments, validationCompletionHistory, prepareValidationFindings, resolveValidationReports, type ValidationSelection,
 } from './reviewFindingValidation.js';
 import { buildNothingToValidateBody, buildValidatedFindingMarkers, buildValidationCommentBody } from './reviewFindingValidationComment.js';
 import type { GitHubToken } from './githubTypes.js';
@@ -88,7 +88,9 @@ interface ValidationScope { scopeExclusions?: string; scopeDecisions?: string }
 /**
  * The validation's exclusions, read like a review's: the linked issues' "Out of
  * scope" / "Non-goals" sections and the plan's constraints, then the `/scope`
- * decisions ProPR's own identity acknowledged (newest first). A failed read of
+ * decisions ProPR's own identity acknowledged, with every authorized follow-up
+ * request completed after the oldest of them (newest first), since a newer
+ * request supersedes a conflicting older decision. A failed read of
  * the linked issues leaves the run without their exclusions.
  */
 async function readValidationScope(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, allComments: Parameters<typeof collectAuthorizedFollowupRequests>[0]): Promise<ValidationScope> {
@@ -101,9 +103,11 @@ async function readValidationScope(params: ExecuteValidationParams, octokit: Oct
         correlatedLogger.warn({ pullRequestNumber, error: (error as Error).message }, 'Could not read the linked issues for scope exclusions; validating without them');
     }
     const scopeExclusions = await loadPullRequestScopeExclusions({
-        repoOwner, repoName, pullRequestNumber, head: { ref: prData.data.head.ref, sha: prData.data.head.sha }, linkedIssues, logger: correlatedLogger,
+        repoOwner, repoName, pullRequestNumber, head: { ref: prData.data.head.ref, sha: prData.data.head.sha }, linkedIssues,
+        github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
     });
-    const decisions = collectAuthorizedFollowupRequests(allComments, getBotUsername()).filter(request => request.kind === 'scope');
+    // As in a fix: the decisions, with every authorized request newer than the oldest, which may supersede it.
+    const decisions = scopeDecisionsWithNewerRequests(collectAuthorizedFollowupRequests(allComments, getBotUsername()));
     const scopeDecisions = formatAuthorizedFollowupRequests(decisions) || undefined;
     return { ...(scopeExclusions && { scopeExclusions }), ...(scopeDecisions && { scopeDecisions }) };
 }
@@ -239,16 +243,10 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
             repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, declined,
         });
     }
-    const counts = verdicts.reduce<Record<string, number>>((acc, verdict) => ({ ...acc, [verdict.verdict]: (acc[verdict.verdict] ?? 0) + 1 }), {});
+    const { counts, ...history } = validationCompletionHistory(selection.findingIds, verdicts);
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Finding validation completed',
-        historyMetadata: {
-            commandMode: 'validate',
-            validation: { findingIds: selection.findingIds, verdicts: verdicts.map(({ findingId, commentId, verdict }) => ({ findingId, commentId, verdict })) },
-            notificationRecap: `Validated ${selection.findingIds.length} finding${selection.findingIds.length === 1 ? '' : 's'}: `
-                + (Object.entries(counts).map(([verdict, count]) => `${count} ${verdict}`).join(', ') || 'no verdicts'),
-            githubComment: { url: result.data.html_url, body },
-        },
+        historyMetadata: { commandMode: 'validate', ...history, githubComment: { url: result.data.html_url, body } },
     });
     correlatedLogger.info({ pullRequestNumber, verdicts: counts, declined: declined.map(decline => decline.findingId) }, 'Finding validation completed');
     if (ultrafix && plan) await continueAfterUltrafixValidation(ultrafix, plan, declined);

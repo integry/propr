@@ -112,7 +112,7 @@ An issue can state what it leaves out. When a linked issue's body has a section 
 - Races between concurrent processes and crashes at one exact point. Do not add locks, leases or recovery paths for them.
 ```
 
-When the linked issue belongs to a [plan](./planning.md#scope-exclusions-and-plan-constraints), the sections of the plan brief headed **Constraints**, **Out of scope** or **Non-goals** are added too, as plan-wide exclusions; the rest of the brief is not. An [epic pull request](#epic-pull-requests) gets the plan brief's sections and the exclusions of every plan issue in the epic. ProPR reads the sections by heading from the issue body and the plan brief each time it builds a prompt; nothing is stored and no model summarises them. A section is cut after 4,000 characters.
+When the linked issue belongs to a [plan](./planning.md#scope-exclusions-and-plan-constraints), the sections of the plan brief headed **Constraints**, **Out of scope** or **Non-goals** are added too, as plan-wide exclusions; the rest of the brief is not. An [epic pull request](#epic-pull-requests) gets the plan brief's sections and the exclusions of every plan issue in the epic, read from each issue's current body on GitHub (the plan item's text is used only when that read fails). ProPR reads the sections by heading from the issue body and the plan brief each time it builds a prompt; nothing is stored and no model summarises them. A section is cut after 4,000 characters.
 
 Fixed rules for the reviewer go with the section, and a `pr_review_prompt` override does not replace them:
 
@@ -456,7 +456,10 @@ The run receives the same scope exclusions as the review (each linked issue's
 **Out of scope** / **Non-goals** sections and the plan brief's constraints, see
 [Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints))
 and the `/scope` decisions recorded on the pull request, which are newer and
-override a conflicting exclusion. A finding can be both reproducible and out of
+override a conflicting exclusion. The decisions come with every authorized
+follow-up request completed after the oldest of them, since a newer request
+supersedes a conflicting older decision: work a later follow-up puts back in
+scope is never `out_of_scope`. A finding can be both reproducible and out of
 scope: `out_of_scope` wins. The exceptions are the same as in reviews: an
 acceptance-criterion failure, a security or authorization defect, data loss or
 corruption on the normal, single-process path, or a regression is never

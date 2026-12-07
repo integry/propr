@@ -185,6 +185,18 @@ function newestFirst(a: AuthorizedFollowupRequest, b: AuthorizedFollowupRequest)
 }
 
 /**
+ * The `/scope` decisions and every authorized request newer than the oldest of
+ * them, newest first: what a run that must respect the decisions needs to tell
+ * which are still in effect, since a newer request (a newer decision or a newer
+ * follow-up request) supersedes a conflicting older decision. Empty when there
+ * is no decision.
+ */
+export function scopeDecisionsWithNewerRequests(requests: readonly AuthorizedFollowupRequest[]): AuthorizedFollowupRequest[] {
+    const ordered = [...requests].sort(newestFirst);
+    return ordered.slice(0, ordered.findLastIndex(request => request.kind === 'scope') + 1);
+}
+
+/**
  * Bound `/scope` decisions for a fix prompt: a fix must respect the ones still
  * in effect, but they are not work to implement. A decision follows the
  * review's effective-objective precedence, so any newer conflicting authorized
@@ -194,10 +206,9 @@ function newestFirst(a: AuthorizedFollowupRequest, b: AuthorizedFollowupRequest)
  * supersession only, never as work for this run. Empty when there is no decision.
  */
 export function formatScopeDecisionsForFix(requests: readonly AuthorizedFollowupRequest[]): string {
-    const ordered = [...requests].sort(newestFirst);
-    const oldestDecision = ordered.findLastIndex(request => request.kind === 'scope');
-    if (oldestDecision < 0) return '';
-    const entries = ordered.slice(0, oldestDecision + 1).map(request => {
+    const scoped = scopeDecisionsWithNewerRequests(requests);
+    if (scoped.length === 0) return '';
+    const entries = scoped.map(request => {
         const source = request.requester ? `by ${formatGitHubActor(request.requester)}` : 'through ProPR by an authorized user';
         const label = request.kind === 'scope' ? 'Scope decision' : 'Follow-up request';
         return `- ${label}, comment ${request.commentId} (${request.createdAt}, ${source}):\n${request.text.replace(/^/gm, '  > ')}`;

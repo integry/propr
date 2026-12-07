@@ -40,7 +40,7 @@ import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
 import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
 import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
-import { resolveReviewScopeExclusions } from './reviewScopeExclusions.js';
+import { resolveReviewScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -398,7 +398,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             originalTaskSpec,
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
-            scopeExclusions: await resolveReviewScopeExclusions({ repoOwner, repoName, pullRequestNumber, linkedIssues: linkedIssueResult.issueBodies, epic: reviewScope.epicScopeExclusions, logger: correlatedLogger }),
+            scopeExclusions: await resolveReviewScopeExclusions({ repoOwner, repoName, pullRequestNumber, linkedIssues: linkedIssueResult.issueBodies, epic: reviewScope.epicScopeExclusions, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger }),
             declinedFindings,
             addressedFindings,
             epicPlan,

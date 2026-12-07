@@ -82,7 +82,10 @@ function validationScopeSection(scopeExclusions: string | undefined, scopeDecisi
     ];
     if (scopeExclusions) lines.push('', 'From the linked issues\' "Out of scope" / "Non-goals" sections and the plan\'s constraints:', '', scopeExclusions.trimEnd());
     if (scopeDecisions) {
-        lines.push('', 'Scope decisions the owner recorded with `/scope` (newest first). They are newer than the issue and the plan: where one conflicts with an exclusion above, the decision wins.', '', scopeDecisions.trimEnd());
+        lines.push('', 'Scope decisions the owner recorded with `/scope`, listed newest first together with every authorized follow-up request completed on this PR after the oldest decision. '
+            + 'They are newer than the issue and the plan: where one conflicts with an exclusion above, the decision wins. '
+            + 'A newer entry supersedes a conflicting older one: work that a newer follow-up request or scope decision puts back in scope is not excluded by an older decision or by an exclusion above, '
+            + 'so a finding about it is never `out_of_scope`. The follow-up requests listed here only settle what is in scope; they add no work to this run.', '', scopeDecisions.trimEnd());
     }
     if (!scopeExclusions && !scopeDecisions) lines.push('', 'No exclusion was recorded for this pull request, so no finding is `out_of_scope`.');
     return lines;
@@ -97,7 +100,10 @@ export function buildValidationPrompt(input: {
     selection: ValidationSelection;
     /** Formatted issue and plan exclusions (`formatScopeExclusionSources`); absent or empty without any. */
     scopeExclusions?: string;
-    /** Formatted `/scope` decisions (`formatAuthorizedFollowupRequests`); absent or empty without any. */
+    /**
+     * Formatted `/scope` decisions with the authorized requests newer than the oldest
+     * (`scopeDecisionsWithNewerRequests`, then `formatAuthorizedFollowupRequests`); absent or empty without a decision.
+     */
     scopeDecisions?: string;
 }): string {
     const { pullRequestNumber, repoOwner, repoName, headSha, selection } = input;
@@ -132,6 +138,26 @@ export function buildValidationPrompt(input: {
         lines.push('', '**Additional instructions from the person who requested this validation:**', selection.instructions);
     }
     return lines.join('\n');
+}
+
+/**
+ * The stored result of a completed validation, as the task history (and so
+ * the REST task history, MCP task reads and the UI) carries it: every verdict
+ * of {@link VALIDATION_VERDICTS}, `out_of_scope` included, by finding, and a
+ * recap counting them. `counts` is for the log only.
+ */
+export function validationCompletionHistory(findingIds: readonly string[], verdicts: readonly FindingVerdict[]): {
+    validation: { findingIds: string[]; verdicts: Array<Pick<FindingVerdict, 'findingId' | 'commentId' | 'verdict'>> };
+    notificationRecap: string;
+    counts: Record<string, number>;
+} {
+    const counts = verdicts.reduce<Record<string, number>>((acc, verdict) => ({ ...acc, [verdict.verdict]: (acc[verdict.verdict] ?? 0) + 1 }), {});
+    return {
+        validation: { findingIds: [...findingIds], verdicts: verdicts.map(({ findingId, commentId, verdict }) => ({ findingId, commentId, verdict })) },
+        notificationRecap: `Validated ${findingIds.length} finding${findingIds.length === 1 ? '' : 's'}: `
+            + (Object.entries(counts).map(([verdict, count]) => `${count} ${verdict}`).join(', ') || 'no verdicts'),
+        counts,
+    };
 }
 
 export interface ValidationResolution {
