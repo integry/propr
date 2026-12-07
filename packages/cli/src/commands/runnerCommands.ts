@@ -15,7 +15,7 @@ import {
 } from "@propr/shared";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
 import { DockerRunnerBackend } from "../runner/dockerBackend.js";
-import { ProprRunner, RunnerRefusedError } from "../runner/runner.js";
+import { ProprRunner, RunnerRefusedError, runnerIdentityKey } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { parsePositiveInteger } from "../utils/positiveInteger.js";
 
@@ -53,9 +53,13 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
     ...(options.sampleIntervalMs !== undefined ? { sampleIntervalMs: options.sampleIntervalMs } : {}),
     ...(options.leaseCheckMs !== undefined ? { leaseCheckMs: options.leaseCheckMs } : {}),
   });
+  // Subscribed before startup awaits anything: a channel closing meanwhile notifies only the listeners it has.
+  const closed = new Promise<void>((resolve) => {
+    options.channel.onClose(() => resolve());
+    if (options.channel.closed) resolve();
+  });
   await runner.start();
   options.onRunner?.(runner);
-  const closed = new Promise<void>((resolve) => options.channel.onClose(() => resolve()));
   let connectError: unknown;
   try {
     await runner.connect(options.channel);
@@ -66,10 +70,12 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
     // their leases are still enforced below before the process gives up.
     connectError = error;
   }
-  if (runner.activeRunIds.length > 0) {
-    options.log(`${connectError ? "Connection failed" : "Channel closed"}; enforcing leases until ${runner.activeRunIds.length} run(s) end`);
+  if (runner.hasOutstandingWork) {
+    options.log(`${connectError ? "Connection failed" : "Channel closed"}; enforcing leases until ${runner.activeRunIds.length} run(s) end`
+      + ` and ${runner.pendingCleanups.length} owed removal(s) succeed`);
   }
-  while (runner.activeRunIds.length > 0) await new Promise(resolve => setTimeout(resolve, IDLE_CHECK_MS));
+  // Runs, starts still settling and owed container removals all keep the runner supervising.
+  while (runner.hasOutstandingWork) await new Promise(resolve => setTimeout(resolve, IDLE_CHECK_MS));
   await runner.shutdown();
   if (connectError !== undefined) throw connectError;
 }
@@ -81,6 +87,15 @@ export interface RunnerCommandDependencies {
   log?: (line: string) => void;
   sampleIntervalMs?: number;
   leaseCheckMs?: number;
+}
+
+/**
+ * The default state directory of a runner identity: one per runner id and
+ * instance, since a runner deletes run state it finds no container for and
+ * never sees another instance's containers.
+ */
+export function defaultRunnerStateDir(runnerId: string, instanceHash?: string): string {
+  return join(homedir(), ".propr", "runner", runnerId, runnerIdentityKey({ runnerId, ...(instanceHash ? { instanceHash } : {}) }));
 }
 
 function defaultRunnerId(): string {
@@ -96,7 +111,7 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .description("Start the runner process (manages Docker here; speaks the runner protocol over the transport)")
     .option("--runner-id <id>", "Runner id (labels this runner's containers)", defaultRunnerId())
     .option("--instance <hash>", "Hash of the instance this runner serves")
-    .option("--state-dir <dir>", "Directory for spools and leases (default: ~/.propr/runner/<runner-id>)")
+    .option("--state-dir <dir>", "Directory for spools and leases, one per runner id and instance (default: ~/.propr/runner/<runner-id>/<identity-key>)")
     .option("--spool-cap-mib <n>", "Per-run spool cap in MiB", String(DEFAULT_RUNNER_SPOOL_CAP_BYTES / (1024 * 1024)))
     .option("--grace-seconds <n>", "How long runs survive a dropped connection", String(DEFAULT_RUNNER_GRACE_MS / 1000))
     .option("--transport <transport>", "Channel transport: stdio", "stdio")
@@ -117,7 +132,7 @@ Docker Desktop or another Linux-container engine on macOS).
         await runRunnerProcess({
           runnerId: options.runnerId,
           ...(options.instance ? { instanceHash: options.instance } : {}),
-          stateDir: options.stateDir ?? join(homedir(), ".propr", "runner", options.runnerId),
+          stateDir: options.stateDir ?? defaultRunnerStateDir(options.runnerId, options.instance),
           spoolCapBytes: parsePositiveInteger(options.spoolCapMib, "--spool-cap-mib") * 1024 * 1024,
           graceMs: parsePositiveInteger(options.graceSeconds, "--grace-seconds") * 1000,
           backend: dependencies.createBackend?.() ?? new DockerRunnerBackend(),

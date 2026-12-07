@@ -10,7 +10,7 @@ import { ProprRunner } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { DockerSimulator } from "../runner/testing/dockerSimulator.js";
 import { TestInstance } from "../runner/testing/testInstance.js";
-import { createRunnerCommand, runRunnerProcess } from "./runnerCommands.js";
+import { createRunnerCommand, defaultRunnerStateDir, runRunnerProcess } from "./runnerCommands.js";
 
 const IMAGE = `ghcr.io/integry/propr-agent@sha256:${"e".repeat(64)}`;
 
@@ -162,4 +162,50 @@ test("a failed handshake after a restart still enforces the leases of adopted ru
   assert.equal(simulator.containers.has(container), false, "the adopted run was reaped when its lease lapsed");
   assert.ok(logs.some(line => line.includes("Connection failed; enforcing leases")));
   assert.deepEqual(readdirSync(join(stateDir, "runs")), []);
+});
+
+test("a channel that closes while the runner starts up fails the handshake and lets the process finish", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  const pair = createInProcessRunnerChannelPair();
+  // Container discovery is still pending when the instance goes away.
+  simulator.beforeList = async () => { pair.instance.close("instance went away"); };
+  const running = runRunnerProcess({
+    runnerId: "laptop", stateDir, spoolCapBytes: 1024 * 1024, graceMs: 50, backend: simulator, channel: pair.runner,
+    log: () => undefined, sampleIntervalMs: 0, leaseCheckMs: 10,
+  });
+  await assert.rejects(running, /Channel closed before the runner connected/);
+});
+
+test("the runner process keeps retrying an owed container removal after the channel closes", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  simulator.startError = "engine refused";
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  const logs: string[] = [];
+  let runner: ProprRunner | undefined;
+  const running = runRunnerProcess({
+    runnerId: "laptop", stateDir, spoolCapBytes: 1024 * 1024, graceMs: 50, backend: simulator, channel: pair.runner,
+    log: line => logs.push(line), onRunner: started => { runner = started; }, sampleIntervalMs: 0, leaseCheckMs: 10,
+  });
+  await instance.hello;
+  // The failed start's removal fails a few times: the container is owed a removal.
+  simulator.failRemovals = 5;
+  await assert.rejects(instance.request<"start">({ op: "start", runId: "doomed", spec, files: [] }), /engine refused/);
+  assert.ok(runner && runner.pendingCleanups.length === 1);
+  pair.instance.close("instance done");
+  await running;
+  assert.equal(simulator.containers.size, 0, "the process exited only after the owed removal succeeded");
+  assert.equal(simulator.failRemovals, 0);
+  assert.ok(logs.some(line => line.includes("owed removal")));
+});
+
+test("runners serving different instances get separate default state directories", () => {
+  assert.notEqual(defaultRunnerStateDir("laptop", "instance-a"), defaultRunnerStateDir("laptop", "instance-b"));
+  assert.notEqual(defaultRunnerStateDir("laptop"), defaultRunnerStateDir("laptop", "instance-a"));
+  assert.equal(defaultRunnerStateDir("laptop", "instance-a"), defaultRunnerStateDir("laptop", "instance-a"));
 });

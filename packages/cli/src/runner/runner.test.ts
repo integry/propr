@@ -622,3 +622,122 @@ test("a container Docker could not start is reported as a failed start and remov
   assert.equal(h.simulator.containers.has(containerOf("broken")), false);
   assert.deepEqual(h.runner.activeRunIds, []);
 });
+
+test("a start cancelled mid-startup keeps its run id reserved until its cleanup settles, so it never removes a replacement", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  let release!: () => void;
+  h.simulator.beforeStart = () => new Promise(resolve => { release = resolve; });
+  const first = h.instance.request<"start">({ op: "start", runId: "reused", spec: cloneSpec(), files: [] });
+  await eventually(() => release !== undefined, 2000, "start pending");
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "reused" }), { removed: true });
+  // The first start's cleanup is still outstanding: a replacement under the same id must wait.
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "reused", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+  h.simulator.beforeStart = undefined;
+  release();
+  await assert.rejects(first, /removed while it was starting/);
+  // Once settled, the replacement starts and nothing of the first start touches it.
+  const removalsBefore = h.simulator.operations.filter(op => op === `rm ${containerOf("reused")}`).length;
+  await h.instance.request<"start">({ op: "start", runId: "reused", spec: cloneSpec(), files: [] });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(h.simulator.containers.get(containerOf("reused"))?.state, "running");
+  assert.equal(h.simulator.operations.filter(op => op === `rm ${containerOf("reused")}`).length, removalsBefore);
+  assert.deepEqual(h.runner.activeRunIds, ["reused"]);
+});
+
+test("a container whose removal is still owed reserves its run id until the retried removal succeeds", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  h.simulator.startError = "engine refused";
+  h.simulator.failRemovals = 1;
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] }), /engine refused/);
+  assert.deepEqual(h.runner.pendingCleanups, [containerOf("owed")]);
+  assert.ok(h.runner.hasOutstandingWork, "an owed removal is outstanding work");
+  h.simulator.startError = undefined;
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+  assert.equal(h.simulator.containers.get(containerOf("owed"))?.state, "created", "the owed container is untouched by the refused start");
+});
+
+test("a restarted runner removes containers whose removal was owed, without reporting them as reaped", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  const h = await harness(t, { stateDir, backend: simulator, leaseCheckMs: 60_000 });
+  simulator.startError = "engine refused";
+  simulator.failRemovals = 1;
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] }), /engine refused/);
+  assert.ok(simulator.containers.has(containerOf("owed")));
+  await h.runner.shutdown();
+
+  const restarted = new ProprRunner({ ...h.options });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.has(containerOf("owed")), false);
+  assert.deepEqual(restarted.pendingCleanups, []);
+  assert.deepEqual(restarted.pendingReapedRuns, [], "an owed removal is not a lease reap");
+});
+
+test("a state directory claimed by another runner identity is refused", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  simulator.program = () => undefined;
+  const a = new ProprRunner({ runnerId: "laptop", instanceHash: "instance-a", stateDir, backend: simulator, sampleIntervalMs: 0, leaseCheckMs: 10 });
+  t.after(() => a.shutdown());
+  await a.start();
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await a.connect(pair.runner);
+  await instance.request<"start">({ op: "start", runId: "run-a", spec: cloneSpec(), files: [] });
+
+  assert.throws(() => new ProprRunner({ runnerId: "laptop", instanceHash: "instance-b", stateDir, backend: simulator }), /belongs to runner laptop serving instance instance-a/);
+  assert.throws(() => new ProprRunner({ runnerId: "laptop", stateDir, backend: simulator }), /belongs to runner laptop/);
+  assert.throws(() => new ProprRunner({ runnerId: "desktop", instanceHash: "instance-a", stateDir, backend: simulator }), /belongs to runner laptop/);
+  assert.ok(existsSync(join(stateDir, "runs", "run-a", "run.json")), "runner A's lease and spool survive");
+  // The same identity may use its own directory again.
+  const again = new ProprRunner({ runnerId: "laptop", instanceHash: "instance-a", stateDir, backend: simulator });
+  await again.shutdown();
+});
+
+test("a closed channel is refused at once instead of leaving the handshake pending", async (t) => {
+  const h = await harness(t);
+  const pair = createInProcessRunnerChannelPair();
+  pair.runner.close("gone");
+  await assert.rejects(h.runner.connect(pair.runner), /Channel closed before the runner connected/);
+});
+
+test("an engine that cannot be inspected after the attachment ends is not taken for an exit; the run is reattached once it answers", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "flaky-engine", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  const container = containerOf("flaky-engine");
+  h.simulator.inspectError = "Cannot connect to the Docker daemon";
+  h.simulator.dropAttachments(container);
+  await h.instance.waitFor(() => h.instance.runEvents("flaky-engine").some(event => event.kind === "startup" && event.step === "reattach" && event.status === "progress"));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const exited = () => h.instance.runEvents("flaky-engine").some(event => event.kind === "lifecycle" && event.state === "exited");
+  assert.equal(exited(), false, "no exit is reported without the engine's word");
+  assert.equal((await h.instance.request<"capabilities">({ op: "capabilities" })).runningCount, 1);
+
+  // Inspection works again, but attaching does not yet.
+  h.simulator.inspectError = undefined;
+  h.simulator.attachError = "connection reset";
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(exited(), false, "a failed reattachment is not an exit either");
+
+  h.simulator.attachError = undefined;
+  await h.instance.waitFor(() => h.instance.runEvents("flaky-engine").some(event => event.kind === "startup" && event.step === "reattach" && event.status === "completed"));
+  h.simulator.emit(container, "stdout", "after the outage\n");
+  await h.instance.waitFor(() => h.instance.output("flaky-engine").includes("after the outage"));
+  h.simulator.exit(container, 3);
+  await h.instance.waitFor(() => h.instance.runEvents("flaky-engine").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 3));
+  assert.deepEqual(h.instance.violations, []);
+});
+
+test("a run whose container is gone when its attachment ends is recorded as exited", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "vanished", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  h.simulator.containers.delete(containerOf("vanished"));
+  h.simulator.dropAttachments(containerOf("vanished"));
+  await h.instance.waitFor(() => h.instance.runEvents("vanished").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === null));
+});

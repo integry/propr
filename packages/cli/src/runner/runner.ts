@@ -56,6 +56,8 @@ const REAP_STOP_TIMEOUT_SECONDS = 10;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const RUN_FILE = "run.json";
 const REAPED_FILE = "reaped.json";
+const ORPHANS_FILE = "orphans.json";
+const IDENTITY_FILE = "identity.json";
 
 export interface ProprRunnerOptions {
   runnerId: string;
@@ -105,8 +107,15 @@ interface ActiveRun extends PersistedRun {
   doomed?: { leaseExpiredAt?: number };
   /** Set once the runner dropped the run's state; it is never active again. */
   discarded: boolean;
-  /** The attachment ended while the run was being torn down, so nobody recorded the exit. */
+  /**
+   * The attachment ended and nobody established why yet: it ended while the run was being torn
+   * down, or the engine could not be inspected or reattached. The lease check looks again.
+   */
   endedUnobserved?: boolean;
+  /** An inspection of the run's ended attachment is in flight. */
+  observing?: boolean;
+  /** The engine could not be inspected or reattached since the attachment ended: reported once, until it recovers. */
+  attachmentLost?: boolean;
   exited: Promise<void>;
   markExited: () => void;
 }
@@ -139,14 +148,37 @@ export interface RunnerIdentity {
   instanceHash?: string;
 }
 
+/** A short key naming a runner identity (runner id and instance), safe in a file or container name. */
+export function runnerIdentityKey(identity: RunnerIdentity): string {
+  return createHash("sha256").update(`${identity.runnerId}\0${identity.instanceHash ?? ""}`).digest("hex").slice(0, 12);
+}
+
 /**
  * The container name of a run: fixed by the runner, never by the instance's
  * spec, and namespaced by the runner's identity (runner id and instance), so
  * two runners sharing a Docker engine never contend for the same name.
  */
 export function runnerContainerName(identity: RunnerIdentity, runId: string): string {
-  const namespace = createHash("sha256").update(`${identity.runnerId}\0${identity.instanceHash ?? ""}`).digest("hex").slice(0, 12);
-  return `propr-runner-${namespace}-${runId}`;
+  return `propr-runner-${runnerIdentityKey(identity)}-${runId}`;
+}
+
+/**
+ * Claims a state directory for a runner identity: a directory another
+ * identity (another runner id, or the same id serving another instance)
+ * claimed is refused, since a runner deletes run state it has no container for.
+ */
+function claimStateDir(stateDir: string, identity: RunnerIdentity): void {
+  const path = join(stateDir, IDENTITY_FILE);
+  const wanted = { runnerId: identity.runnerId, instanceHash: identity.instanceHash ?? null };
+  if (existsSync(path)) {
+    const claimed = readJson<{ runnerId?: unknown; instanceHash?: unknown }>(path);
+    if (!claimed || claimed.runnerId !== wanted.runnerId || (claimed.instanceHash ?? null) !== wanted.instanceHash) {
+      const owner = claimed ? `runner ${String(claimed.runnerId)}${claimed.instanceHash ? ` serving instance ${String(claimed.instanceHash)}` : ""}` : "an unreadable identity";
+      throw new Error(`State directory ${stateDir} belongs to ${owner}; use a separate --state-dir for each runner and instance`);
+    }
+    return;
+  }
+  writeJsonAtomic(path, wanted);
 }
 
 /** A variable whose value an env file cannot carry (Docker env files hold one variable per line). */
@@ -243,21 +275,38 @@ export class ProprRunner {
   private pendingReaped: RunnerReapedRun[] = [];
   private leaseTimer?: NodeJS.Timeout;
   private stopped = false;
-  /** Containers this runner created and dropped, whose removal failed: the lease check retries them. */
+  /**
+   * Containers this runner created and dropped, whose removal has not succeeded yet: the lease
+   * check retries them, they are persisted so a restarted runner removes them, and their run id
+   * stays reserved until they are gone.
+   */
   private readonly orphans = new Set<string>();
+  /**
+   * Run ids whose start is still settling (including the cleanup of a cancelled start). The id
+   * stays reserved until then, even once its run was removed, so a late cleanup can never reach a
+   * replacement run's container, which carries the same name.
+   */
+  private readonly settling = new Set<string>();
 
   constructor(private readonly options: ProprRunnerOptions) {
     if (!RUN_ID_PATTERN.test(options.runnerId)) throw new Error(`Invalid runner id: ${options.runnerId}`);
     this.backend = options.backend;
     this.now = options.now ?? Date.now;
     this.runsDir = join(options.stateDir, "runs");
+    mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+    claimStateDir(options.stateDir, { runnerId: options.runnerId, ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}) });
     mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
     this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
+    for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
   }
 
   get runnerId(): string { return this.options.runnerId; }
   get runningCount(): number { return [...this.runs.values()].filter(run => run.state === "running").length; }
   get activeRunIds(): string[] { return [...this.runs.keys()]; }
+  /** Containers dropped by the runner whose removal it still owes (retried by the lease check). */
+  get pendingCleanups(): string[] { return [...this.orphans]; }
+  /** Whether the runner still has runs, starts settling or removals owed: its process must not exit yet. */
+  get hasOutstandingWork(): boolean { return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0; }
   /** Reports of runs removed on their own that the instance has not been told about yet. */
   get pendingReapedRuns(): readonly RunnerReapedRun[] { return this.pendingReaped; }
 
@@ -305,6 +354,11 @@ export class ProprRunner {
       const runId = container.labels[RUNNER_CONTAINER_LABELS.run];
       // Another runner's container (say, one serving another instance under the same runner id) is never touched.
       if (!runId || !RUN_ID_PATTERN.test(runId) || !this.owns(container, runId)) continue;
+      if (this.orphans.has(container.name)) {
+        // A container an earlier process dropped and still owed a removal: removed, never reported as a reap.
+        await this.removeOrRetry(container.name);
+        continue;
+      }
       seen.add(runId);
       const dir = join(this.runsDir, runId);
       const persisted = readJson<PersistedRun>(join(dir, RUN_FILE));
@@ -320,6 +374,10 @@ export class ProprRunner {
     for (const entry of existsSync(this.runsDir) ? readdirSync(this.runsDir) : []) {
       if (!seen.has(entry)) rmSync(join(this.runsDir, entry), { recursive: true, force: true });
     }
+    // An owed removal whose container is gone is settled.
+    const present = new Set(containers.map(container => container.name));
+    for (const orphan of [...this.orphans]) if (!present.has(orphan)) this.orphans.delete(orphan);
+    this.saveOrphans();
     const interval = this.options.leaseCheckMs ?? DEFAULT_LEASE_CHECK_MS;
     this.leaseTimer = setInterval(() => {
       this.checkLeases().catch((error: unknown) => this.log(`Lease check failed: ${errorMessage(error)}`));
@@ -333,6 +391,8 @@ export class ProprRunner {
    * {@link RunnerRefusedError} when the instance refuses the runner.
    */
   connect(channel: RunnerSideChannel): Promise<void> {
+    // A closed channel never delivers a close notification again: the handshake would never settle.
+    if (channel.closed) return Promise.reject(new Error("Channel closed before the runner connected"));
     if (this.channel && !this.channel.closed) this.channel.close("replaced by a new connection");
     this.channel = channel;
     this.welcomed = false;
@@ -521,6 +581,9 @@ export class ProprRunner {
     const { runId, spec } = request;
     if (!RUN_ID_PATTERN.test(runId)) throw new Error(`Invalid run id: ${runId}`);
     if (this.runs.has(runId)) throw new Error(`Run ${runId} already exists on this runner`);
+    if (this.settling.has(runId) || this.orphans.has(this.containerName(runId))) {
+      throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
+    }
     const unsupported = unsupportedRunnerSpec(spec);
     if (unsupported) throw new Error(`Run ${runId} refused: ${unsupported}`);
     const files = request.files.map(file => ({ file, path: validateUploadPath(file) }));
@@ -530,6 +593,18 @@ export class ProprRunner {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const container = this.containerName(runId);
+    this.settling.add(runId);
+    try {
+      return await this.startRegistered(request, files, dir, container);
+    } finally {
+      this.settling.delete(runId);
+    }
+  }
+
+  private async startRegistered(
+    request: RunnerRequestMap["start"]["request"], files: Array<{ file: RunnerUploadFile; path: string }>, dir: string, container: string,
+  ): Promise<RunnerRequestMap["start"]["result"]> {
+    const { runId, spec } = request;
     const leaseMs = request.leaseMs ?? DEFAULT_RUNNER_LEASE_MS;
     const run = this.newRun({
       runId, container, leaseExpiresAt: this.now() + leaseMs, state: "created", exitCode: null,
@@ -565,6 +640,8 @@ export class ProprRunner {
       try {
         await this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
         created = true;
+        // From here until it is removed the container is owed a removal, even across a crash.
+        this.addOrphan(container);
       } finally {
         rmSync(envFile, { force: true });
       }
@@ -587,6 +664,9 @@ export class ProprRunner {
       this.persist(run);
       this.emit(run, { kind: "lifecycle", state: "started" });
       this.watch(run);
+      // The run is tracked now: its own state carries the container.
+      this.orphans.delete(container);
+      this.saveOrphans();
     } catch (error) {
       run.attachment?.detach();
       const cancelled = !this.live(run);
@@ -597,6 +677,7 @@ export class ProprRunner {
       }
       // Only a container this start created is removed (a failed create may mean the name is someone
       // else's). Whoever cancelled the start may have removed the name before this container existed.
+      // The run id stays reserved until this settles, so the name cannot belong to a replacement yet.
       if (created) await this.removeOrRetry(container);
       throw cancelled ? new RunCancelledError(`Run ${runId} was removed while it was starting`) : error;
     }
@@ -627,13 +708,64 @@ export class ProprRunner {
       run.endedUnobserved = true;
       return;
     }
-    const container = await this.backend.inspect(run.container).catch(() => null);
-    if (container?.running) {
-      // The attachment ended but the run did not (the Docker client died): attach again.
-      run.attachment = await this.backend.attach(run.container, this.outputHandlers(run)).catch(() => undefined);
-      if (run.attachment) { this.watchAgain(run); return; }
+    await this.observeEnd(run);
+  }
+
+  /**
+   * Establishes why a run's attachment ended. Only the engine's word that
+   * the container stopped, or that it is gone, records an exit: when the
+   * engine cannot be inspected or reattached the run stays running and
+   * unobserved, and the lease check looks again (a lapsed lease reaps it).
+   */
+  private async observeEnd(run: ActiveRun): Promise<void> {
+    if (run.observing) return;
+    run.observing = true;
+    run.endedUnobserved = false;
+    const unobserved = (what: string, error: unknown) => {
+      this.log(`Run ${run.runId}: ${what} failed: ${errorMessage(error)}; retrying`);
+      if (!run.attachmentLost) {
+        run.attachmentLost = true;
+        this.emit(run, { kind: "startup", step: "reattach", status: "progress", detail: `lost the engine attachment (${errorMessage(error)}); retrying` });
+      }
+      run.endedUnobserved = true;
+    };
+    // Whether the run is no longer this observation's to settle; a teardown in progress looks again if it fails.
+    const superseded = () => {
+      if (this.stopped || !this.active(run) || run.state === "exited") return true;
+      if (run.ending) { run.endedUnobserved = true; return true; }
+      return false;
+    };
+    try {
+      let container: BackendContainer | null;
+      try {
+        container = await this.backend.inspect(run.container);
+      } catch (error) {
+        unobserved("inspection", error);
+        return;
+      }
+      if (superseded()) return;
+      if (container?.running) {
+        // The attachment ended but the run did not (the Docker client died): attach again.
+        let attachment: BackendAttachment;
+        try {
+          attachment = await this.backend.attach(run.container, this.outputHandlers(run));
+        } catch (error) {
+          unobserved("reattaching", error);
+          return;
+        }
+        if (superseded()) { attachment.detach(); return; }
+        run.attachment = attachment;
+        if (run.attachmentLost) {
+          run.attachmentLost = false;
+          this.emit(run, { kind: "startup", step: "reattach", status: "completed", detail: "output produced while detached is not in this stream" });
+        }
+        this.watchAgain(run);
+        return;
+      }
+      this.recordExit(run, container?.exitCode ?? null);
+    } finally {
+      run.observing = false;
     }
-    this.recordExit(run, container?.exitCode ?? null);
   }
 
   /** A teardown failed: the run is the runner's to watch again. */
@@ -846,7 +978,11 @@ export class ProprRunner {
   private async checkLeases(): Promise<void> {
     const now = this.now();
     for (const run of [...this.runs.values()]) {
-      if (run.ending || (!run.doomed && run.leaseExpiresAt > now)) continue;
+      if (run.ending) continue;
+      if (!run.doomed && run.leaseExpiresAt > now) {
+        if (run.endedUnobserved && !this.stopped) void this.observeEnd(run);
+        continue;
+      }
       if (!run.doomed) this.log(`Run ${run.runId}: lease lapsed; stopping and removing it`);
       run.doomed ??= { leaseExpiredAt: run.leaseExpiresAt };
       run.ending = true;
@@ -874,13 +1010,26 @@ export class ProprRunner {
 
   /** Removes a container this runner created and no longer tracks; a failed removal is retried by the lease check. */
   private async removeOrRetry(container: string): Promise<void> {
+    this.addOrphan(container);
     try {
       await this.backend.remove(container);
-      this.orphans.delete(container);
     } catch (error) {
       this.log(`Removing ${container} failed: ${errorMessage(error)}; retrying from the lease check`);
-      this.orphans.add(container);
+      return;
     }
+    this.orphans.delete(container);
+    this.saveOrphans();
+  }
+
+  /** Records durably that the runner owes a container's removal. */
+  private addOrphan(container: string): void {
+    if (this.orphans.has(container)) return;
+    this.orphans.add(container);
+    this.saveOrphans();
+  }
+
+  private saveOrphans(): void {
+    writeJsonAtomic(join(this.options.stateDir, ORPHANS_FILE), [...this.orphans]);
   }
 
   private async reapContainer(container: string): Promise<void> {

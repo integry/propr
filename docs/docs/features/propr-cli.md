@@ -255,7 +255,7 @@ Run `propr runtime packages verify` after replacing or pulling an agent base ima
 
 ## Runner Process
 
-`propr runner run` starts a runner that executes agent runs for an instance on this machine's Docker (Docker Engine on Linux, Docker Desktop on macOS). It speaks the runner protocol over the selected transport (`--transport stdio`: JSON lines on stdin/stdout, logs on stderr). Options: `--runner-id`, `--instance <hash>`, `--state-dir` (default `~/.propr/runner/<runner-id>`), `--spool-cap-mib` (default 64) and `--grace-seconds` (default 180). After the channel closes, or when the handshake fails, it keeps enforcing the leases of its runs until none remain, then exits. See [Agent Runtime](../architecture/agent-runtime.md#runner-process-propr-runner).
+`propr runner run` starts a runner that executes agent runs for an instance on this machine's Docker (Docker Engine on Linux, Docker Desktop on macOS). It speaks the runner protocol over the selected transport (`--transport stdio`: JSON lines on stdin/stdout, logs on stderr). Options: `--runner-id`, `--instance <hash>`, `--state-dir` (default `~/.propr/runner/<runner-id>/<identity-key>`, one per runner id and instance; a directory another runner id or instance claimed is refused), `--spool-cap-mib` (default 64) and `--grace-seconds` (default 180). After the channel closes, or when the handshake fails, it keeps enforcing the leases of its runs and retrying container removals it still owes until none remain, then exits. See [Agent Runtime](../architecture/agent-runtime.md#runner-process-propr-runner).
 
 ## Plans
 

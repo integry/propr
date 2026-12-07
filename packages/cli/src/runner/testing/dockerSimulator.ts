@@ -69,6 +69,14 @@ export class DockerSimulator implements RunnerExecutionBackend {
   beforeCreate?: () => Promise<void>;
   /** Awaited before an `inspect` answers. */
   beforeInspect?: () => Promise<void>;
+  /** Awaited before a `start` takes effect. */
+  beforeStart?: () => Promise<void>;
+  /** Awaited before a `list` answers. */
+  beforeList?: () => Promise<void>;
+  /** When set, `inspect` fails with this error (an unreachable engine). */
+  inspectError?: string;
+  /** When set, `attach` fails with this error. */
+  attachError?: string;
   /** The next this-many removals fail as an unreachable engine would. */
   failRemovals = 0;
   /** When set, `start` fails with this engine error and the container stays `created`. */
@@ -128,6 +136,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
+    await this.beforeStart?.();
     const target = this.require(container);
     if (target.state !== "created") throw new Error(`docker start failed: ${container} already started`);
     if (this.startError) throw new Error(`docker start failed: ${this.startError}`);
@@ -139,6 +148,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment> {
+    if (this.attachError) throw new Error(`docker attach failed: ${this.attachError}`);
     const target = this.require(container);
     if (target.state !== "running") throw new Error(`docker attach failed: ${container} is not running`);
     return this.attachTo(container, handlers);
@@ -151,6 +161,11 @@ export class DockerSimulator implements RunnerExecutionBackend {
       if (stream === "stdout") attachment.handlers.onStdout(chunk);
       else attachment.handlers.onStderr(chunk);
     }
+  }
+
+  /** Every client attachment to a container ends while the container keeps running (the Docker client died). */
+  dropAttachments(container: string): void {
+    this.endAttachments(container);
   }
 
   /** The simulated process exits. */
@@ -175,6 +190,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
 
   async inspect(container: string): Promise<BackendContainer | null> {
     await this.beforeInspect?.();
+    if (this.inspectError) throw new Error(`docker inspect failed: ${this.inspectError}`);
     const target = this.containers.get(container);
     if (!target) return null;
     return {
@@ -222,6 +238,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async list(labels: Record<string, string>): Promise<BackendContainer[]> {
+    await this.beforeList?.();
     return [...this.containers.values()]
       .filter(container => Object.entries(labels).every(([key, value]) => container.labels[key] === value))
       .map(container => ({ name: container.name, labels: { ...container.labels }, running: container.state === "running", exitCode: container.exitCode }));
