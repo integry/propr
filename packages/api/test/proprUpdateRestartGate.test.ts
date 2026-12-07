@@ -125,14 +125,14 @@ describe('restart gate', () => {
   test('the process that boots after the restart resumes the held queues', async () => {
     const g = gateHarness({ queues: { tasks: true } });
     g.setStored(JSON.stringify({ holder: 'm-123', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
-    assert.deepEqual(await createRestartGate(g.deps).releaseLeftoverHold(), ['tasks']);
+    assert.deepEqual(await createRestartGate(g.deps).releaseLeftoverHold(), { resumed: ['tasks'], pending: [] });
     assert.equal(g.paused.get('tasks'), false);
     assert.equal(g.stored(), null);
 
     // Another live API process's hold is left to it.
     const other = gateHarness({ queues: { tasks: true } });
     other.setStored(JSON.stringify({ holder: 'other-host', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
-    assert.deepEqual(await createRestartGate(other.deps).releaseLeftoverHold(), []);
+    assert.deepEqual(await createRestartGate(other.deps).releaseLeftoverHold(), { resumed: [], pending: [] });
     assert.equal(other.paused.get('tasks'), true);
   });
 });

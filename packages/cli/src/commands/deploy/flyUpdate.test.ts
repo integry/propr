@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_UPDATE_TOKEN_ENV, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
-import { runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 function controlPlane(image = "docker.io/propr/app:0.9.4", metadata: Record<string, string> = {}): FlyMachineSnapshot {
   return {
@@ -130,6 +130,48 @@ test("the control plane is found by role, or as the only ProPR Machine", () => {
   assert.throws(() => selectControlPlaneMachine([]), /No Machine/);
 });
 
+/** A dashboard launch's only Machine (no control-plane tag) after a UI update, and the rollback guard it started. */
+function dashboardWithGuard() {
+  const dashboard: FlyMachineSnapshot = {
+    id: "m-dash",
+    region: "iad",
+    config: {
+      image: "docker.io/propr/app:0.10.0",
+      services: [{ internal_port: 3000 }],
+      metadata: { fly_process_group: "app", [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" },
+    },
+  };
+  // As buildRollbackGuardMachine creates it: the previous app image, tagged as the guard.
+  const guard: FlyMachineSnapshot = {
+    id: "m-guard",
+    region: "iad",
+    config: {
+      image: "docker.io/propr/app:0.9.4",
+      services: [{ internal_port: 3000 }],
+      metadata: { [FLY_ROLE_METADATA_KEY]: FLY_UPDATE_GUARD_ROLE, "propr-update-guard-for": "m-dash" },
+    },
+  };
+  return { dashboard, guard };
+}
+
+test("an update's live rollback guard is never taken for the control plane", () => {
+  const { dashboard, guard } = dashboardWithGuard();
+  assert.equal(selectControlPlaneMachine([dashboard, guard]).id, "m-dash");
+  assert.equal(selectControlPlaneMachine([guard, dashboard]).id, "m-dash");
+  assert.throws(() => selectControlPlaneMachine([guard]), /No Machine/);
+  // A tagged control plane is found the same way while a guard is up.
+  assert.equal(selectControlPlaneMachine([controlPlane(), guard]).id, "m-cp");
+});
+
+test("--rollback reaches the dashboard Machine while the update's guard is still up", async () => {
+  const { dashboard, guard } = dashboardWithGuard();
+  const d = deps({ listMachines: async () => [dashboard, guard], healthVersion: async () => "0.9.4" }, dashboard);
+  const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
+  assert.equal(result.machineId, "m-dash");
+  assert.equal(result.toImage, "docker.io/propr/app:0.9.4");
+  assert.equal(d.updates.length, 1);
+});
+
 test("--dry-run prints the update and rollback plans without creating a secret or updating the Machine", async () => {
   let secretCalls = 0;
   const d = deps({ ensureUpdateTokenSecret: async () => { secretCalls += 1; return "created"; } });
@@ -153,4 +195,10 @@ test("--dry-run reports running work instead of refusing", async () => {
   await runFlyUpdate({ app: "my-propr", dryRun: true }, busy.value);
   assert.equal(busy.updates.length, 0);
   assert.ok(busy.log.some((line) => line.includes("1 agent run in progress") && line.includes("--yes")));
+});
+
+test("another update's hold refuses the switch, even with --yes", async () => {
+  const d = deps({ holdRestart: async () => { throw new RestartInProgressError("Another update or rollback is restarting the instance."); } });
+  await assert.rejects(runFlyUpdate({ app: "my-propr", yes: true }, d.value), RestartInProgressError);
+  assert.deepEqual(d.updates, []);
 });

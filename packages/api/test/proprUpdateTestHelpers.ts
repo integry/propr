@@ -80,10 +80,10 @@ export function harness(options: {
     gate: {
       hold: async () => {
         events.push('hold');
-        return { work: work(), held: true, expiresAt: Date.now() + 60_000, release: async () => { events.push('release'); } };
+        return { id: 'hold-1', work: work(), held: true, expiresAt: Date.now() + 60_000, release: async () => { events.push('release'); } };
       },
       release: async () => { events.push('release'); },
-      releaseLeftoverHold: async () => [],
+      releaseLeftoverHold: async () => ({ resumed: [], pending: [] }),
     } as FlySelfUpdateDeps['gate'] & RestartGate,
     launchGuard: async input => {
       events.push('guard');

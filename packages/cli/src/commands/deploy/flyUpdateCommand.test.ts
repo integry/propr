@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { RestartInProgressError } from "./flyUpdate.js";
 import { holdRestart, readRunningWork } from "./flyUpdateCommand.js";
 
 const NOW = Date.parse("2026-12-07T12:00:00.000Z");
@@ -35,13 +36,13 @@ test("the restart hold is taken with a POST, reports current work, and is releas
   const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
     calls.push(`${init?.method} ${String(input)}`);
     if (init?.method === "DELETE") return new Response(JSON.stringify({ held: false }), { status: 200 });
-    return new Response(JSON.stringify({ held: true, expiresAt: null, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], unreadable: [] }), { status: 200 });
+    return new Response(JSON.stringify({ holdId: "hold-1", held: true, expiresAt: null, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], unreadable: [] }), { status: 200 });
   }) as typeof fetch;
   const hold = await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl });
   assert.equal(hold?.held, true);
   assert.deepEqual(hold?.blockers, [{ signal: "agent_runs", detail: "1 active agent run" }]);
   await hold?.release();
-  assert.deepEqual(calls, ["POST https://my-propr.fly.dev/api/admin/updates/restart-hold", "DELETE https://my-propr.fly.dev/api/admin/updates/restart-hold"]);
+  assert.deepEqual(calls, ["POST https://my-propr.fly.dev/api/admin/updates/restart-hold", "DELETE https://my-propr.fly.dev/api/admin/updates/restart-hold?holdId=hold-1"]);
 });
 
 test("an unread work source, an instance without the hold, or no sign-in leaves the work unknown", async () => {
@@ -50,4 +51,9 @@ test("an unread work source, an instance without the hold, or no sign-in leaves 
   const older = (async () => new Response("Not found", { status: 404 })) as typeof fetch;
   assert.equal(await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: older }), null);
   assert.equal(await holdRestart("https://my-propr.fly.dev", undefined), null);
+});
+
+test("a hold another update owns is reported, not taken for an instance without the hold", async () => {
+  const busy = (async () => new Response(JSON.stringify({ error: "Another update or rollback is restarting the instance.", code: "RESTART_IN_PROGRESS" }), { status: 409 })) as typeof fetch;
+  await assert.rejects(holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: busy }), RestartInProgressError);
 });

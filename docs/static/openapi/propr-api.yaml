@@ -1015,7 +1015,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: Running work needs confirming (`RUNNING_WORK`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).
+          description: Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).
           content:
             application/json:
               schema:
@@ -1084,7 +1084,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: Running work needs confirming (`RUNNING_WORK`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
+          description: Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
           content:
             application/json:
               schema:
@@ -1193,7 +1193,7 @@ paths:
       operationId: holdProprRestart
       summary: Hold new work back and report what runs, before a restart
       description: |-
-        Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE`.
+        Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE` with its `holdId`. Only one hold is in place at a time.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -1212,6 +1212,12 @@ paths:
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
           $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Another update or rollback holds the restart; code `RESTART_IN_PROGRESS`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -1226,19 +1232,33 @@ paths:
       security:
         - sessionCookie: []
         - bearerAuth: []
+      parameters:
+        - name: holdId
+          in: query
+          required: true
+          description: The `holdId` the hold request returned.
+          schema:
+            type: string
       responses:
         "200":
-          description: New work may start again.
+          description: New work may start again (unless a later hold, which this does not release, is in place).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RestartHoldReleased"
+        "400":
+          description: No `holdId`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
           $ref: "#/components/responses/LegacyForbidden"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-query-type: RestartHoldReleaseQuery
       x-propr-auth: member
       x-propr-permission: instance.manage_runtime
       x-legacy-error: true
@@ -18856,6 +18876,11 @@ components:
     RestartHoldStatus:
       type: object
       properties:
+        holdId:
+          description: This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held.
+          type:
+            - string
+            - "null"
         held:
           type: boolean
           description: Whether new work is held back (every work queue paused); false when the hold could not be taken.
@@ -18896,6 +18921,7 @@ components:
             additionalProperties: false
           description: Work sources that could not be read.
       required:
+        - holdId
         - held
         - expiresAt
         - blockers

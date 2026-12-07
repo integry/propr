@@ -547,7 +547,10 @@ export function setupRoutes(): void {
     }
     // An update's restart held new work back; this process is the restart (or outlived the hold's lease).
     void restartGate.releaseLeftoverHold()
-      .then(queues => { if (queues.length > 0) console.log(`[update] Resumed the queues held for the restart: ${queues.join(', ')}`); })
+      .then(({ resumed, pending }) => {
+        if (resumed.length > 0) console.log(`[update] Resumed the queues held for the restart: ${resumed.join(', ')}`);
+        if (pending.length > 0) console.warn(`[update] Could not resume the queues held for the restart (retrying): ${pending.join(', ')}`);
+      })
       .catch(error => console.warn('[update] Could not release the restart hold:', (error as Error).message));
     releaseChecker.status();
   }

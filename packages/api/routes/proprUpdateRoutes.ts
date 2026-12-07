@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import type { ReleaseChecker, ReleaseCheckStatus } from '../services/proprUpdate/releaseChecker.js';
 import { FLY_UPDATE_PIN_NOTE } from '@propr/shared';
 import { FlyUpdateError, type FlySelfUpdate, type FlyUpdateStatus } from '../services/proprUpdate/flySelfUpdate.js';
-import type { RestartGate } from '../services/proprUpdate/restartGate.js';
+import { RestartHoldActiveError, type RestartGate } from '../services/proprUpdate/restartGate.js';
 
 /**
  * Settings → About & updates (#4118): the running and latest ProPR version
@@ -24,6 +24,10 @@ export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
 function sendError(res: Response, error: unknown, fallback: string): void {
   if (error instanceof FlyUpdateError) {
     res.status(error.httpStatus).json({ error: error.message, code: error.code, ...error.details });
+    return;
+  }
+  if (error instanceof RestartHoldActiveError) {
+    res.status(409).json({ error: error.message, code: 'RESTART_IN_PROGRESS' });
     return;
   }
   res.status(500).json({ error: fallback, code: 'UPDATE_FAILED' });
@@ -106,7 +110,8 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
   /**
    * For `propr deploy fly --update`: hold new work back and report what runs
    * now. The CLI switches the Machine right after; the restarted process
-   * releases the hold, and so does the lease or `DELETE` when it does not.
+   * releases the hold, and so does the lease or `DELETE` (with the returned
+   * `holdId`) when it does not. Refused while another hold is in place.
    */
   async function holdRestart(req: Request, res: Response): Promise<void> {
     if (Object.keys((req.body ?? {}) as Record<string, unknown>).length > 0) {
@@ -116,6 +121,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     try {
       const hold = await deps.gate.hold();
       res.json({
+        holdId: hold.id,
         held: hold.held,
         expiresAt: hold.expiresAt === null ? null : new Date(hold.expiresAt).toISOString(),
         blockers: hold.work.blockers,
@@ -126,9 +132,15 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  async function releaseRestartHold(_req: Request, res: Response): Promise<void> {
+  /** Releases the hold `holdId` names; a later hold someone else took is left in place. */
+  async function releaseRestartHold(req: Request, res: Response): Promise<void> {
+    const holdId = req.query?.holdId;
+    if (typeof holdId !== 'string' || !holdId) {
+      res.status(400).json({ error: 'Query must name the hold: ?holdId=<id from POST>', code: 'INVALID_INPUT' });
+      return;
+    }
     try {
-      await deps.gate.release();
+      await deps.gate.release(holdId);
       res.json({ held: false });
     } catch (error) {
       sendError(res, error, 'The restart hold could not be released');

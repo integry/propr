@@ -2300,6 +2300,8 @@ export interface RestartHoldReleased {
 
 /** The restart hold `propr deploy fly --update` takes before it switches the Machine. */
 export interface RestartHoldStatus {
+  /** This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held. */
+  holdId: string | null;
   /** Whether new work is held back (every work queue paused); false when the hold could not be taken. */
   held: boolean;
   /** When the hold lapses on its own unless the restart (or `DELETE`) releases it first. */
@@ -2773,6 +2775,12 @@ export interface ListTasksQuery {
   assignee?: string;
   /** With `task`: refresh that run's assignees from GitHub first. */
   syncAssignees?: "true" | "false";
+}
+
+/** Query parameters of `releaseProprRestartHold`. */
+export interface RestartHoldReleaseQuery {
+  /** The `holdId` the hold request returned. */
+  holdId: string;
 }
 
 /** Query parameters of `waitRepositoryEvents`. */

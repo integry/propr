@@ -27,6 +27,10 @@ export const PROPR_AIR_GAPPED_ENV = 'PROPR_AIR_GAPPED';
 export const FLY_UPDATE_TOKEN_ENV = 'PROPR_FLY_UPDATE_TOKEN';
 /** Machine metadata key that records the image the Machine ran before a self-update. */
 export const FLY_PREVIOUS_IMAGE_METADATA_KEY = 'propr-previous-image';
+/** Machine metadata key naming a Machine's role in a ProPR app (shared with `propr deploy fly`'s control-plane tag). */
+export const FLY_ROLE_METADATA_KEY = 'propr-role';
+/** The role of the short-lived rollback guard an update starts from the previous ProPR app image. */
+export const FLY_UPDATE_GUARD_ROLE = 'update-guard';
 /** The sentence the update page and the CLI show about the repository's fly.toml pin. */
 export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
 
@@ -246,6 +250,15 @@ export function flyMachineAppImage(config: JsonRecord | undefined): string | nul
   const app = containers.find(container => container.name === 'app' && typeof container.image === 'string' && isProprAppImage(container.image))
     ?? containers.find(container => typeof container.image === 'string' && isProprAppImage(container.image));
   return app ? app.image as string : null;
+}
+
+/**
+ * Whether a Machine is an update's rollback guard: it runs the ProPR app
+ * image too, but is never the instance an update or a rollback switches.
+ */
+export function isFlyUpdateGuardMachine(config: JsonRecord | undefined): boolean {
+  const metadata = isRecord(config?.metadata) ? config.metadata : {};
+  return metadata[FLY_ROLE_METADATA_KEY] === FLY_UPDATE_GUARD_ROLE;
 }
 
 /** The image recorded before the last self-update, if any. */

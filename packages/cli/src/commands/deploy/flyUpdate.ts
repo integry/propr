@@ -23,6 +23,7 @@ import {
   buildFlyMachineRollback,
   flyMachineAppImage,
   flyPublicUrl,
+  isFlyUpdateGuardMachine,
   normalizeStableVersion,
   proprAppImage,
   proprImageVersion,
@@ -81,6 +82,17 @@ export interface RestartHoldResult {
   release(): Promise<void>;
 }
 
+/**
+ * The instance refused the hold because another update or rollback holds the
+ * restart. Not overridden by --yes: that one may be switching the Machine now.
+ */
+export class RestartInProgressError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RestartInProgressError";
+  }
+}
+
 export interface FlyUpdateCliResult {
   machineId: string;
   fromImage: string;
@@ -88,7 +100,12 @@ export interface FlyUpdateCliResult {
   confirmed: boolean;
 }
 
-/** The control-plane Machine: the role metadata, else the only Machine running the ProPR app image. */
+/**
+ * The control-plane Machine: the role metadata, else the only Machine running
+ * the ProPR app image. An update's rollback guard runs that image too (the
+ * previous one) and stays up exactly when a rollback is needed, so it never
+ * counts; only `--machine` names it.
+ */
 export function selectControlPlaneMachine(machines: FlyMachineSnapshot[], machineId?: string): FlyMachineSnapshot {
   if (machineId) {
     const found = machines.find((machine) => machine.id === machineId);
@@ -97,7 +114,7 @@ export function selectControlPlaneMachine(machines: FlyMachineSnapshot[], machin
   }
   const tagged = machines.filter((machine) => (machine.config?.metadata as Record<string, unknown> | undefined)?.[FLY_CONTROL_PLANE_ROLE_KEY] === FLY_CONTROL_PLANE_ROLE);
   if (tagged.length === 1) return tagged[0];
-  const running = machines.filter((machine) => flyMachineAppImage(machine.config));
+  const running = machines.filter((machine) => flyMachineAppImage(machine.config) && !isFlyUpdateGuardMachine(machine.config));
   if (running.length === 1) return running[0];
   if (running.length === 0) throw new Error("No Machine in this app runs the ProPR app image (docker.io/propr/app)");
   throw new Error(`Several Machines run the ProPR app image (${running.map((machine) => machine.id).join(", ")}); pick one with --machine <id>`);
@@ -187,7 +204,10 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
 
   // Last step before the switch: the instance stops new work from starting, then reports what runs now.
   // An earlier status is no authorization: work may have started since it was published.
-  const hold = await deps.holdRestart(url).catch(() => null);
+  const hold = await deps.holdRestart(url).catch((error: unknown) => {
+    if (error instanceof RestartInProgressError) throw error;
+    return null;
+  });
   if (!options.yes) {
     const refusal = !hold || !hold.held
       ? `New work on ${url} could not be held back for the restart (sign in with \`propr login\` as an instance administrator; an instance older than this CLI cannot), so the restart could interrupt work. Pass --yes to restart anyway.`

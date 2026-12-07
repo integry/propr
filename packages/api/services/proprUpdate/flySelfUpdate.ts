@@ -19,7 +19,7 @@ import {
   type FlyMachineUpdateClient,
 } from '@propr/shared';
 import type { ReleaseChecker } from './releaseChecker.js';
-import type { RestartGate, RestartHold, RunningWorkCheck } from './restartGate.js';
+import { RestartHoldActiveError, type RestartGate, type RestartHold, type RunningWorkCheck } from './restartGate.js';
 import {
   createFlyAppMachinesClient,
   launchRollbackGuard,
@@ -100,6 +100,7 @@ export type FlyUpdateErrorCode =
   | 'NO_RELEASE'
   | 'INVALID_TARGET'
   | 'RUNNING_WORK'
+  | 'RESTART_IN_PROGRESS'
   | 'TOKEN_REQUIRED'
   | 'TOKEN_INSUFFICIENT'
   | 'NOT_PROPR_IMAGE'
@@ -354,9 +355,17 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   /**
    * Holds new work back, then checks what runs now (after every other await of
    * the operation, right before the switch). A refusal releases the hold.
+   * Refused while another update or rollback holds the restart: that one may
+   * be switching the Machine right now.
    */
   const holdForRestart = async (confirmed: boolean, action: 'update' | 'rollback'): Promise<RestartHold> => {
-    const hold = await deps.gate.hold();
+    let hold: RestartHold;
+    try {
+      hold = await deps.gate.hold();
+    } catch (error) {
+      if (error instanceof RestartHoldActiveError) throw new FlyUpdateError('RESTART_IN_PROGRESS', 409, error.message);
+      throw error;
+    }
     try {
       requireRunningWorkConfirmed(hold.work, confirmed, action);
     } catch (error) {

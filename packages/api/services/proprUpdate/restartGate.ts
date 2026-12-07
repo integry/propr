@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { Queue } from 'bullmq';
 import type { Redis } from 'ioredis';
@@ -37,6 +38,12 @@ import {
  *
  * The hold has a lease: when neither a restart nor a release follows (the CLI
  * stopped between its check and the switch), the queues resume by themselves.
+ *
+ * One hold at a time: while a hold is in place another is refused (it would
+ * resume the first one's queues while its owner switches the Machine), and
+ * only the acquisition that took a hold releases it. A queue whose resume
+ * fails stays owed: it remains in the stored record and is retried, and a
+ * later hold takes it over, so a paused queue is never forgotten.
  */
 
 export interface RunningWorkCheck {
@@ -47,23 +54,44 @@ export interface RunningWorkCheck {
 }
 
 export interface RestartHold {
+  /** This acquisition's identity: only it releases the hold. Null when nothing is held. */
+  id: string | null;
   /** Running work, read after new work was held back. */
   work: RunningWorkCheck;
   /** Whether new work is held back; false when the hold could not be taken (Redis unavailable). */
   held: boolean;
   /** When the hold lapses on its own (epoch ms); null when nothing is held. */
   expiresAt: number | null;
-  /** Let held work start again (the restart is not happening). Idempotent. */
+  /** Let held work start again (the restart is not happening). Releases this hold only; idempotent. */
   release(): Promise<void>;
 }
 
+/** What resuming held queues did: the queues resumed, and those still owed a resume (retried later). */
+export interface ResumeOutcome {
+  resumed: string[];
+  pending: string[];
+}
+
 export interface RestartGate {
-  /** Hold new work back, then read what runs now. A hold already in place is replaced. */
+  /**
+   * Hold new work back, then read what runs now. Rejects with
+   * {@link RestartHoldActiveError} while another hold is in place: that hold
+   * protects a restart until its owner releases it, the restart happens, or
+   * its lease lapses.
+   */
   hold(): Promise<RestartHold>;
-  /** Release the current hold, if any. */
-  release(): Promise<void>;
+  /** Release the hold with this id, if it is still the one in place; retries resumes still owed. */
+  release(holdId: string): Promise<void>;
   /** At boot: resume what a hold taken before this process's restart still holds. */
-  releaseLeftoverHold(): Promise<string[]>;
+  releaseLeftoverHold(): Promise<ResumeOutcome>;
+}
+
+/** Another restart hold is in place (another update or rollback is about to restart the instance). */
+export class RestartHoldActiveError extends Error {
+  constructor(readonly expiresAt: number | null) {
+    super('Another update or rollback is restarting the instance and holds new work back. Wait for it to finish, or for its hold to lapse.');
+    this.name = 'RestartHoldActiveError';
+  }
 }
 
 /** Pausing and resuming the work queues (BullMQ in production, stubbed in tests). */
@@ -91,11 +119,15 @@ export interface RestartGateDeps {
   now?: () => number;
   leaseMs?: number;
   holder?: string;
+  /** How long to wait before retrying a resume that failed. */
+  retryMs?: number;
 }
 
 export const RESTART_HOLD_REDIS_KEY = 'propr:update:restart-hold';
 /** Long enough for the CLI to switch the Machine and Fly to stop this process. */
 export const RESTART_HOLD_LEASE_MS = 5 * 60_000;
+/** How often a queue whose resume failed is tried again. */
+export const RESTART_HOLD_RESUME_RETRY_MS = 30_000;
 /** The idle detector publishes every 30 s; an older status no longer says what the daemon sees. */
 const DAEMON_STATUS_MAX_AGE_MS = 2 * 60_000;
 /** Signals only the daemon can see (in memory or in its own process); every other running-work signal is read live. */
@@ -120,27 +152,97 @@ function parseHold(raw: string | null): HoldRecord | null {
   }
 }
 
+interface HoldEntry {
+  id: string;
+  record: HoldRecord;
+  timer: NodeJS.Timeout | null;
+  /** False while the queues are still being paused: nobody holds the id yet. */
+  acquired: boolean;
+}
+
 export function createRestartGate(deps: RestartGateDeps): RestartGate {
   const now = deps.now ?? Date.now;
   const leaseMs = deps.leaseMs ?? RESTART_HOLD_LEASE_MS;
+  const retryMs = deps.retryMs ?? RESTART_HOLD_RESUME_RETRY_MS;
   const holder = deps.holder ?? hostname();
-  let current: { record: HoldRecord; timer: NodeJS.Timeout | null; released: Promise<void> | null } | null = null;
+  /** The hold in place. Set before the first await of an acquisition, so a competing one is refused. */
+  let current: HoldEntry | null = null;
+  /** Queues paused by a released hold whose resume failed: still owed a resume, and recorded in the store. */
+  const owed = new Set<string>();
+  let retryTimer: NodeJS.Timeout | null = null;
 
-  const resumeAll = async (names: readonly string[]): Promise<void> => {
-    for (const name of names) await deps.queues.resume(name).catch(() => undefined);
+  // Everything that pauses, resumes or rewrites the stored record runs one at a time.
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(run: () => Promise<T>): Promise<T> => {
+    const result = tail.then(run, run);
+    tail = result.catch(() => undefined);
+    return result;
   };
 
-  const releaseCurrent = (): Promise<void> => {
+  const isLiveForeignHold = (record: HoldRecord | null): boolean =>
+    !!record && record.holder !== holder && Date.parse(record.expiresAt) > now();
+
+  /** The stored record: what this gate owes, as a lapsed record any process that boots also resumes. */
+  const persistOwed = async (): Promise<void> => {
+    try {
+      // Another process's live hold is its own; this gate keeps its debt in memory and retries.
+      if (isLiveForeignHold(parseHold(await deps.store.read()))) return;
+      if (owed.size === 0) {
+        await deps.store.clear();
+        return;
+      }
+      const at = new Date(now()).toISOString();
+      await deps.store.write(JSON.stringify({ holder, heldAt: at, expiresAt: at, queues: [...owed] } satisfies HoldRecord));
+    } catch {
+      // The retry below still runs; the next successful write records what is owed.
+    }
+  };
+
+  const scheduleRetry = (): void => {
+    if (owed.size === 0 || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void exclusive(async () => {
+        // A hold in place took the debt over: its release resumes those queues.
+        if (!current) await settle([]);
+      }).catch(() => undefined);
+    }, retryMs);
+    retryTimer.unref?.();
+  };
+
+  /**
+   * Resumes the given queues and those still owed. A queue whose resume fails
+   * stays owed: recorded in the store and retried, never dropped.
+   */
+  const settle = async (names: readonly string[]): Promise<ResumeOutcome> => {
+    const resumed: string[] = [];
+    const pending: string[] = [];
+    for (const name of new Set([...names, ...owed])) {
+      try {
+        await deps.queues.resume(name);
+        owed.delete(name);
+        resumed.push(name);
+      } catch {
+        owed.add(name);
+        pending.push(name);
+      }
+    }
+    await persistOwed();
+    scheduleRetry();
+    return { resumed, pending };
+  };
+
+  const releaseHold = (id: string): Promise<void> => exclusive(async () => {
     const hold = current;
-    if (!hold) return Promise.resolve();
-    hold.released ??= (async () => {
-      if (hold.timer) clearTimeout(hold.timer);
-      await resumeAll(hold.record.queues);
-      await deps.store.clear().catch(() => undefined);
-      if (current === hold) current = null;
-    })();
-    return hold.released;
-  };
+    if (!hold || hold.id !== id || !hold.acquired) {
+      // Not this caller's hold (a later one, or none): leave it, but retry what earlier holds still owe.
+      if (!hold && owed.size > 0) await settle([]);
+      return;
+    }
+    if (hold.timer) clearTimeout(hold.timer);
+    current = null;
+    await settle(hold.record.queues);
+  });
 
   const evaluate = async (): Promise<RunningWorkCheck> => {
     const at = now();
@@ -155,49 +257,70 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
     };
   };
 
-  const hold = async (): Promise<RestartHold> => {
-    await releaseCurrent();
-    const heldAt = now();
-    const record: HoldRecord = { holder, heldAt: new Date(heldAt).toISOString(), expiresAt: new Date(heldAt + leaseMs).toISOString(), queues: [] };
-    let held = true;
+  /** Pauses every queue for a new hold; false when it could not (what it paused is resumed). */
+  const acquire = (entry: HoldEntry): Promise<boolean> => exclusive(async () => {
+    const { record } = entry;
     try {
+      const stored = parseHold(await deps.store.read());
+      if (stored && isLiveForeignHold(stored)) throw new RestartHoldActiveError(Date.parse(stored.expiresAt));
+      // Queues an earlier hold left paused (a failed resume, or a restart that has not resumed them yet) are
+      // paused already, so the loop below would skip them: this hold takes them over and resumes them on release.
+      for (const name of new Set([...(stored?.queues ?? []), ...owed])) record.queues.push(name);
+      owed.clear();
+      if (record.queues.length > 0) await deps.store.write(JSON.stringify(record));
       for (const name of await deps.queues.names()) {
+        // Paused already: by an earlier hold (owned above) or by someone else (left as it is).
         if (await deps.queues.isPaused(name)) continue;
-        // Recorded before the pause: a crash in between leaves a queue to resume, never a paused one forgotten.
-        record.queues.push(name);
-        await deps.store.write(JSON.stringify(record));
+        if (!record.queues.includes(name)) {
+          // Recorded before the pause: a crash in between leaves a queue to resume, never a paused one forgotten.
+          record.queues.push(name);
+          await deps.store.write(JSON.stringify(record));
+        }
         await deps.queues.pause(name);
       }
       await deps.store.write(JSON.stringify(record));
-    } catch {
-      // Without a hold new work can start at any time: the check below cannot vouch for the restart.
-      held = false;
-      await resumeAll(record.queues);
-      await deps.store.clear().catch(() => undefined);
-    }
-    if (held) {
-      const entry: NonNullable<typeof current> = { record, timer: null, released: null };
-      entry.timer = setTimeout(() => { if (current === entry) void releaseCurrent(); }, leaseMs);
+      entry.acquired = true;
+      entry.timer = setTimeout(() => { void releaseHold(entry.id).catch(() => undefined); }, leaseMs);
       entry.timer.unref?.();
-      current = entry;
+      return true;
+    } catch (error) {
+      if (current === entry) current = null;
+      // Without a hold new work can start at any time: the check cannot vouch for the restart.
+      await settle(record.queues);
+      if (error instanceof RestartHoldActiveError) throw error;
+      return false;
     }
-    const work: RunningWorkCheck = held
-      ? await evaluate().catch(() => ({ blockers: null, unreadable: [] }))
-      : { blockers: null, unreadable: [] };
-    return { work, held, expiresAt: held ? heldAt + leaseMs : null, release: held ? releaseCurrent : async () => undefined };
+  });
+
+  const hold = async (): Promise<RestartHold> => {
+    // Refused while another hold is in place, before anything is paused or resumed: that hold's
+    // check already ran and its owner may be switching the Machine now.
+    if (current) throw new RestartHoldActiveError(current.acquired ? Date.parse(current.record.expiresAt) : null);
+    const heldAt = now();
+    const entry: HoldEntry = {
+      id: randomUUID(),
+      record: { holder, heldAt: new Date(heldAt).toISOString(), expiresAt: new Date(heldAt + leaseMs).toISOString(), queues: [] },
+      timer: null,
+      acquired: false,
+    };
+    current = entry;
+    const held = await acquire(entry);
+    if (!held) return { id: null, work: { blockers: null, unreadable: [] }, held, expiresAt: null, release: async () => undefined };
+    const work = await evaluate().catch((): RunningWorkCheck => ({ blockers: null, unreadable: [] }));
+    return { id: entry.id, work, held, expiresAt: heldAt + leaseMs, release: () => releaseHold(entry.id) };
   };
 
-  const releaseLeftoverHold = async (): Promise<string[]> => {
+  const releaseLeftoverHold = (): Promise<ResumeOutcome> => exclusive(async () => {
+    // A hold this process took since it started owns the stored record.
+    if (current) return { resumed: [], pending: [] };
     const record = parseHold(await deps.store.read().catch(() => null));
-    if (!record) return [];
     // Another API process's live hold (not a Fly all-in-one) is left to it and to its lease.
-    if (record.holder !== holder && Date.parse(record.expiresAt) > now()) return [];
-    await resumeAll(record.queues);
-    await deps.store.clear().catch(() => undefined);
-    return record.queues;
-  };
+    if (isLiveForeignHold(record)) return { resumed: [], pending: [] };
+    if (!record && owed.size === 0) return { resumed: [], pending: [] };
+    return settle(record?.queues ?? []);
+  });
 
-  return { hold, release: releaseCurrent, releaseLeftoverHold };
+  return { hold, release: releaseHold, releaseLeftoverHold };
 }
 
 /** BullMQ queues on the API's Redis connection (shared, so closing a queue handle leaves it open). */

@@ -2,6 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
+  FLY_ROLE_METADATA_KEY,
+  FLY_UPDATE_GUARD_ROLE,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   buildFlyMachineRollback,
@@ -42,7 +44,7 @@ export const ROLLBACK_GUARD_ENV = 'PROPR_UPDATE_GUARD';
 /** The compiled entry in the app image (see docker/Dockerfile.app.prod: dist/ under /usr/src/app). */
 export const ROLLBACK_GUARD_ENTRY = '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackGuardMain.js';
 export const ROLLBACK_GUARD_TOKEN_PATH = '/run/propr-update-guard/fly-token';
-export const ROLLBACK_GUARD_ROLE = 'update-guard';
+export const ROLLBACK_GUARD_ROLE = FLY_UPDATE_GUARD_ROLE;
 /** How long the guard offers a rollback after the switch. The page gives up waiting after five minutes. */
 export const ROLLBACK_GUARD_LIFETIME_MS = 30 * 60_000;
 
@@ -126,7 +128,7 @@ export function buildRollbackGuardMachine(input: {
         guest: { cpu_kind: 'shared', cpus: 1, memory_mb: 256 },
         restart: { policy: 'no' },
         auto_destroy: true,
-        metadata: { 'propr-role': ROLLBACK_GUARD_ROLE, 'propr-update-guard-for': input.machine.id },
+        metadata: { [FLY_ROLE_METADATA_KEY]: ROLLBACK_GUARD_ROLE, 'propr-update-guard-for': input.machine.id },
       },
     },
   };

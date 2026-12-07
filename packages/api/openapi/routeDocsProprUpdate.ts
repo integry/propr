@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { component } from './schemas.js';
+import { component, querySet } from './schemas.js';
 import type { RouteDoc } from './types.js';
 
 const isoDateTime = z.string().meta({ format: 'date-time' });
@@ -82,11 +82,16 @@ export const FlyUpdateStarted = component('FlyUpdateStarted', z.object({
 const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
 
 export const RestartHoldStatus = component('RestartHoldStatus', z.object({
+  holdId: z.string().nullable().describe('This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held.'),
   held: z.boolean().describe('Whether new work is held back (every work queue paused); false when the hold could not be taken.'),
   expiresAt: isoDateTime.nullable().describe('When the hold lapses on its own unless the restart (or `DELETE`) releases it first.'),
   blockers: z.array(IdleBlockerSchema).nullable().describe('Work running now, read after the hold; null when it could not be read.'),
   unreadable: z.array(IdleBlockerSchema).describe('Work sources that could not be read.'),
 }), 'The restart hold `propr deploy fly --update` takes before it switches the Machine.');
+
+export const RestartHoldReleaseQuery = querySet('RestartHoldReleaseQuery', z.object({
+  holdId: z.string().describe('The `holdId` the hold request returned.'),
+}));
 
 export const RestartHoldReleased = component('RestartHoldReleased', z.object({
   held: z.boolean(),
@@ -141,7 +146,7 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
       202: { description: 'Fly accepted the update and restarts the Machine.', schema: FlyUpdateStarted },
       400: { description: 'Not a newer stable release (`INVALID_TARGET`) or an invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).' },
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: { description: 'The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).' },
       503: { description: 'The latest release could not be read; code `NO_RELEASE`.' },
@@ -157,7 +162,7 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
       202: { description: 'Fly accepted the rollback and restarts the Machine.', schema: FlyUpdateAccepted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },
@@ -165,14 +170,21 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/restart-hold': {
     operationId: 'holdProprRestart',
     summary: 'Hold new work back and report what runs, before a restart',
-    description: 'Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE`.',
+    description: 'Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE` with its `holdId`. Only one hold is in place at a time.',
     tags: ['Administration'],
-    responses: { 200: { description: 'The hold and the work running now.', schema: RestartHoldStatus } },
+    responses: {
+      200: { description: 'The hold and the work running now.', schema: RestartHoldStatus },
+      409: { description: 'Another update or rollback holds the restart; code `RESTART_IN_PROGRESS`.' },
+    },
   },
   'DELETE /api/admin/updates/restart-hold': {
     operationId: 'releaseProprRestartHold',
     summary: 'Release the restart hold (the restart is not happening)',
     tags: ['Administration'],
-    responses: { 200: { description: 'New work may start again.', schema: RestartHoldReleased } },
+    query: RestartHoldReleaseQuery,
+    responses: {
+      200: { description: 'New work may start again (unless a later hold, which this does not release, is in place).', schema: RestartHoldReleased },
+      400: { description: 'No `holdId`.' },
+    },
   },
 };

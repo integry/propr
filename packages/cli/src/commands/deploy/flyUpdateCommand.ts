@@ -17,7 +17,7 @@ import {
 import { createConfigManager } from "../../config/index.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./flyctlBackend.js";
 import { FLY_MACHINES_API_URL, FlyMachinesApi } from "./flyMachinesApi.js";
-import { runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions, type RestartHoldResult } from "./flyUpdate.js";
+import { RestartInProgressError, runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions, type RestartHoldResult } from "./flyUpdate.js";
 
 const MACHINES_API_ORIGIN = FLY_MACHINES_API_URL.replace(/\/v1$/, "");
 
@@ -55,7 +55,8 @@ export async function readRunningWork(
 /**
  * The instance's restart hold (`POST /api/admin/updates/restart-hold`): new
  * work is held back, then what runs now is read. Null when the instance
- * cannot (not signed in, or a release without the endpoint).
+ * cannot (not signed in, or a release without the endpoint). Throws
+ * {@link RestartInProgressError} when another update or rollback holds the restart.
  */
 export async function holdRestart(
   url: string,
@@ -73,16 +74,21 @@ export async function holdRestart(
     signal: AbortSignal.timeout(60_000),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    const refusal = await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null;
+    if (response.status === 409 && refusal?.code === "RESTART_IN_PROGRESS") {
+      throw new RestartInProgressError(typeof refusal.error === "string" ? refusal.error : `Another update or rollback is restarting ${url}.`);
+    }
     return null;
   }
-  const body = await response.json() as { held?: unknown; blockers?: unknown; unreadable?: unknown };
+  const body = await response.json() as { holdId?: unknown; held?: unknown; blockers?: unknown; unreadable?: unknown };
   const unreadable = Array.isArray(body.unreadable) ? body.unreadable : [];
   return {
     held: body.held === true,
     blockers: unreadable.length > 0 || !Array.isArray(body.blockers) ? null : body.blockers as IdleBlocker[],
     async release() {
-      const released = await fetchImpl(endpoint, { method: "DELETE", headers, signal: AbortSignal.timeout(30_000) });
+      // Only this hold: a later one another update took is not this CLI's to release.
+      if (typeof body.holdId !== "string" || !body.holdId) return;
+      const released = await fetchImpl(`${endpoint}?holdId=${encodeURIComponent(body.holdId)}`, { method: "DELETE", headers, signal: AbortSignal.timeout(30_000) });
       await released.body?.cancel();
     },
   };
