@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { DOCKER_RUNTIME_CAPABILITIES } from '../packages/core/src/agents/runtime/dockerRuntime.ts';
 import type { ProviderAgentRuntime } from '../packages/core/src/agents/runtime/registry.ts';
 import { inspectPRCommentContainerCollision } from '../src/jobs/prCommentCollisionRecovery.ts';
@@ -8,6 +8,13 @@ import knex from 'knex';
 import { recordTaskAgentRunner, taskAgentRunner } from '../packages/core/src/agents/runtime/agentRunnerRecord.ts';
 import { notePlacement } from '../packages/core/src/agents/runtime/agentRunPlacementLaunch.ts';
 import { up as addAgentRunnerColumns } from '../packages/core/src/db/migrations/20261207100000_add_agent_runner_columns.js';
+
+// Importing the API validation and job modules loads `@propr/core`, which opens
+// the shared database connection; close it so the test process can exit.
+after(async () => {
+    const { closeConnection } = await import('@propr/core');
+    await closeConnection();
+});
 
 function fake(kind: string, extra: Partial<ProviderAgentRuntime> = {}): ProviderAgentRuntime {
     return { kind, capabilities: { ...DOCKER_RUNTIME_CAPABILITIES }, start: () => { throw new Error('not launched'); }, ...extra } as ProviderAgentRuntime;
