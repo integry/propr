@@ -352,6 +352,26 @@ test('a direct start interrupted after its first dispatch starts only the issues
     assert.equal(await waiting.getPlanStartClaim(B), null);
 });
 
+test('F13: a start the runner defers is neither started nor refused: its claim is put back as it was and tried again', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, directStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-deferred', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    const before = (await database('task_drafts').where({ draft_id: B }).first('pending_start')).pending_start;
+    const notifiedBefore = await notificationCount();
+    refuseWith = waiting.planStartDeferral('The receipts the interrupted start left cannot be released yet.');
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'deferred');
+    assert.equal((await database('task_drafts').where({ draft_id: B }).first('pending_start')).pending_start, before, 'the claim is kept as it was, lease lapsed');
+    assert.equal((await planEvents('start_refused')).length, 0);
+    assert.equal(await notificationCount(), notifiedBefore);
+    refuseWith = null;
+    await reconcileEpicExecutionQueues({ database });
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-deferred', recovered: true, remainingIssues: [12] }]);
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+});
+
 test('a parallel epic execution holding the selected issues is no evidence that each was dispatched', async () => {
     await prerequisites.setPlanPrerequisites(B, [A], { canRead });
     await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
@@ -399,6 +419,62 @@ test('an unrelated issue of the plan starting does not discharge an interrupted 
     await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'pending' });
     assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
     assert.deepEqual(started.map(start => start.execution.claimId), ['claim-legacy']);
+});
+
+/** An active sequential execution queue that became active after the claim, holding `issues`. */
+async function activeSequentialQueue(executionId: string, issues: number[]) {
+    await database('epic_execution_queues').insert({ draft_id: B, execution_id: executionId, repository: 'acme/app', issues: JSON.stringify(issues), status: 'active',
+        created_at: Date.now(), updated_at: Date.now() });
+    await database('epic_execution_queue_issues').insert(issues.map((issue_number, position) => ({ draft_id: B, execution_id: executionId, issue_number, position,
+        created_at: Date.now(), updated_at: Date.now() })));
+}
+
+test('F12: a sequential start of only some of an interrupted claim\'s issues does not discharge the others, which are still started', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-f12', claimedAt: new Date().toISOString(), pendingIssues: [11, 12], executionId: null });
+    // While the claim is held, the owner starts only issue 11 as a sequential epic.
+    assert.equal((await waiting.gateWaitingPlanStart(B, mcpStart([11]))).waiting, false);
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    await activeSequentialQueue('exec-11', [11]);
+    await leaveInterruptedClaim({ id: 'claim-f12', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-f12', recovered: true, remainingIssues: [12] }],
+        'issue 12, which the other execution does not hold, is still started');
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+    // Refused, the remainder is reported, not silently discharged.
+    started = [];
+    await storeInterruptedClaim(mcpStart([11, 12]), { id: 'claim-f12-refused', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    refuseWith = Object.assign(new Error('A sequential execution is running.'), { code: 'PRECONDITION_FAILED' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'refused');
+    assert.equal((await planEvents('start_refused')).length, 1);
+    // A queue holding every issue still owed (the rest were dispatched) completes it.
+    refuseWith = null;
+    started = [];
+    await database('epic_execution_queues').where({ draft_id: B }).delete();
+    await database('epic_execution_queue_issues').where({ draft_id: B }).delete();
+    await storeInterruptedClaim(mcpStart([11, 12]), { id: 'claim-f12-covered', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await activeSequentialQueue('exec-12', [12]);
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.equal(started.length, 0, 'issue 11 was dispatched and the queue holds issue 12: nothing is owed');
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+});
+
+test('F12: an execution-queue claim is not discharged by a queue holding only some of the issues it would queue', async () => {
+    const queueStart = { source: 'rest' as const, args: { useEpic: true }, requestedBy: { userId: OWNER, login: 'octo' } };
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, queueStart);
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-queue-partial', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    // Another start queued issue 11 alone; issue 12 is still pending and no queue holds it.
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    await activeSequentialQueue('exec-11', [11]);
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-queue-partial', recovered: true }],
+        'the queue start runs again, queueing issue 12 behind the running execution');
 });
 
 test('an execution-queue claim is discharged only by an execution holding the issues it queued, not by an issue started by hand', async () => {

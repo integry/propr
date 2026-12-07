@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { PlanStartExecution, PlanStartRequest } from '@propr/core';
+import type { Knex } from 'knex';
+import { db, planStartDeferral, type PlanStartExecution, type PlanStartRequest } from '@propr/core';
 import type { McpPrincipal } from './policy.js';
 import { McpError } from './config.js';
 import type { McpGrant } from './oauth.js';
@@ -38,14 +39,25 @@ export function setMcpStartContext(resolver: (() => Promise<McpStartContext | nu
  * did not, whose receipts stay released so they can be started again. The receipts are released
  * before the start is authorized again, so a start refused because MCP is off or the grant that asked
  * was revoked still leaves those issues free to start; the refused start itself dispatches nothing.
+ * Releasing them needs the MCP store, which a process where MCP was never initialized (it is off) does
+ * not have: while such receipts exist the start is deferred (`PLAN_START_DEFERRED`) instead of refused,
+ * so its claim, and with it the release it owes, stays stored until a process that has the store
+ * recovers it. A release that fails defers it the same way.
  */
 export async function runStoredMcpStart(draftId: string, request: PlanStartRequest, execution: PlanStartExecution): Promise<void> {
   const context = resolveContext ? await resolveContext() : null;
   const grantId = request.requestedBy.grantId;
   const remaining = execution.remainingIssues?.length ? execution.remainingIssues : null;
   // Claim-owned cleanup matched on the stored owner, grant and claim: it needs no authorization, and runs before any refusal.
-  if (remaining && grantId && context) {
-    await releaseInterruptedIssueReceipts(context.deps, { ownerId: request.requestedBy.userId, grantId, draftId, claimId: execution.claimId, issues: remaining });
+  if (remaining && grantId) {
+    const owner = { ownerId: request.requestedBy.userId, grantId, draftId, claimId: execution.claimId, issues: remaining };
+    if (!context) {
+      if (await mayHoldInterruptedReceipts(owner)) throw planStartDeferral('MCP is not initialized in this process, so the receipts the interrupted start left cannot be released yet.');
+    } else {
+      await releaseInterruptedIssueReceipts(context.deps, owner).catch(error => {
+        throw planStartDeferral(`The receipts the interrupted start left could not be released: ${(error as Error)?.message ?? String(error)}`);
+      });
+    }
   }
   try {
     await replayStoredStart(context, draftId, request, { ...execution, remainingIssues: remaining ?? undefined });
@@ -101,24 +113,42 @@ function startedBefore(request: PlanStartRequest, remaining: number[]): string {
   return `The start was interrupted after starting ${list(started) || 'some issues'}; ${list(remaining)} did not start and can be started again: `;
 }
 
+interface InterruptedReceipts { ownerId: string; grantId: string; draftId: string; claimId: string; issues: number[] }
+
+/** The ids of the calls made for this claim under the stored owner and grant. */
+async function claimOperations(database: Knex, { ownerId, grantId, claimId }: InterruptedReceipts): Promise<Set<string>> {
+  const prefix = `plan-start-${claimId}`;
+  const operations = await database('mcp_operations').where({ owner_id: ownerId, grant_id: grantId })
+    .where('idempotency_key', 'like', `${prefix}%`).select('id', 'idempotency_key') as Array<{ id: string; idempotency_key: string }>;
+  return new Set(operations.filter(operation => operation.idempotency_key === prefix || operation.idempotency_key.startsWith(`${prefix}.`))
+    .map(operation => operation.id));
+}
+
+/** The execution receipts (`mcp_records` issue_execution) of the given issues. */
+async function issueReceipts(database: Knex, { draftId, issues }: InterruptedReceipts): Promise<Array<{ id: string; value: string }>> {
+  return database('mcp_records').where({ kind: 'issue_execution' })
+    .whereIn('id', issues.map(issue => `${draftId}:${issue}`)).select('id', 'value') as Promise<Array<{ id: string; value: string }>>;
+}
+
+/**
+ * Whether a call made for this claim may hold a receipt of an issue it left, read without the MCP
+ * store (the receipts are sealed): a call under the claim's key exists and one of the issues has a receipt.
+ */
+async function mayHoldInterruptedReceipts(owner: InterruptedReceipts): Promise<boolean> {
+  return (await claimOperations(db, owner)).size > 0 && (await issueReceipts(db, owner)).length > 0;
+}
+
 /**
  * Releases the execution receipts (`mcp_records` issue_execution) of issues the interrupted start
  * never dispatched, when a call made for this claim (under the stored owner and grant) holds them.
- * A receipt of any other call is kept.
+ * A receipt of any other call, or one this store cannot read, is kept.
  */
-async function releaseInterruptedIssueReceipts(deps: ToolDeps, { ownerId, grantId, draftId, claimId, issues }: {
-  ownerId: string; grantId: string; draftId: string; claimId: string; issues: number[];
-}): Promise<void> {
-  const prefix = `plan-start-${claimId}`;
-  const operations = await deps.db('mcp_operations').where({ owner_id: ownerId, grant_id: grantId })
-    .where('idempotency_key', 'like', `${prefix}%`).select('id', 'idempotency_key') as Array<{ id: string; idempotency_key: string }>;
-  const owned = new Set(operations.filter(operation => operation.idempotency_key === prefix || operation.idempotency_key.startsWith(`${prefix}.`))
-    .map(operation => operation.id));
+async function releaseInterruptedIssueReceipts(deps: ToolDeps, owner: InterruptedReceipts): Promise<void> {
+  const owned = await claimOperations(deps.db, owner);
   if (!owned.size) return;
-  const records = await deps.db('mcp_records').where({ kind: 'issue_execution' })
-    .whereIn('id', issues.map(issue => `${draftId}:${issue}`)).select('id', 'value') as Array<{ id: string; value: string }>;
-  for (const record of records) {
-    const receipt = deps.policy.oauth.store.unseal<{ operationId?: string }>(record.value);
+  for (const record of await issueReceipts(deps.db, owner)) {
+    let receipt: { operationId?: string };
+    try { receipt = deps.policy.oauth.store.unseal<{ operationId?: string }>(record.value); } catch { continue; }
     if (receipt.operationId && owned.has(receipt.operationId)) {
       await deps.db('mcp_records').where({ kind: 'issue_execution', id: record.id, value: record.value }).delete();
     }

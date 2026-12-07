@@ -505,7 +505,13 @@ stop: the request stays stored until the start's outcome is recorded, and the
 recovery reuses the same idempotency key, so a call that already ran is
 replayed, not repeated. A start interrupted after dispatching some of its
 issues and not others starts only the rest: their execution receipts from the
-interrupted call are released and `implement_plan` runs for them alone. `cancel_plan_start` does not cancel a start that is
+interrupted call are released and `implement_plan` runs for them alone. An
+issue counts as started once it was dispatched, or once a sequential or graph
+execution that began meanwhile holds it; another start of only some of the
+requested issues leaves the others to this start. While MCP has not been
+turned on since the API process started, those receipts cannot be released, so
+the interrupted start is held (neither run nor refused) until MCP is
+available. `cancel_plan_start` does not cancel a start that is
 already running. When every prerequisite has already landed,
 `implement_plan` behaves exactly as without prerequisites.
 

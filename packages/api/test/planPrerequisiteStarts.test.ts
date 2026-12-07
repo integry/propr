@@ -515,6 +515,47 @@ test('an interrupted direct MCP start recovered while MCP is turned off releases
   await recoverRefusedThenRestart('MCP_UNAVAILABLE');
 });
 
+/** Recovers the interrupted start in a process where MCP was never initialized: it is deferred, its claim and receipts kept. */
+async function deferWhileMcpUninitialized(): Promise<void> {
+  const lapse = await interruptAfterFirstDispatch();
+  await lapse();
+  // What the server's resolver returns while MCP was never initialized in this process (turned off since it started).
+  setMcpStartContext(async () => null);
+  assert.equal(await core.startWaitingPlan(planB), 'deferred');
+  assert.deepEqual(dispatches, [10]);
+  assert.equal((await core.getPlanStartClaim(planB))?.id, 'claim-partial', 'the claim, and the release it owes, stays stored');
+  assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first());
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  // The sweep tries it again, and defers it again while no store is available.
+  await core.startReadyWaitingPlans();
+  assert.equal((await core.getPlanStartClaim(planB))?.id, 'claim-partial');
+}
+
+test('F13: an interrupted direct MCP start recovered where MCP was never initialized is deferred; once MCP is on it starts the issue it left', async () => {
+  await deferWhileMcpUninitialized();
+  setMcpStartContext(async () => ({ deps, catalog: tools }));
+  assert.equal(await core.startWaitingPlan(planB), 'started');
+  assert.deepEqual(dispatches, [10, 20]);
+  assert.equal(await core.getPlanStartClaim(planB), null);
+});
+
+test('F13: an interrupted start deferred where MCP was never initialized releases its receipts once a store exists, even while MCP stays off', async () => {
+  await deferWhileMcpUninitialized();
+  setMcpStartContext(async () => ({ deps, catalog: tools, active: false }));
+  await recoverRefusedThenRestart('MCP_UNAVAILABLE');
+});
+
+test('F13: without receipts left to release, a start recovered where MCP was never initialized is refused, not deferred', async () => {
+  const lapse = await interruptAfterFirstDispatch();
+  await lapse();
+  await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).delete();
+  setMcpStartContext(async () => null);
+  assert.equal(await core.startWaitingPlan(planB), 'refused');
+  assert.equal(await core.getPlanStartClaim(planB), null);
+  const refusals = await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload');
+  assert.equal(JSON.parse(refusals[0].payload).code, 'MCP_UNAVAILABLE');
+});
+
 test('a start refused after the waiting branch admitted it lets the plan\'s prerequisites change again', async () => {
   await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
   await land(planA);

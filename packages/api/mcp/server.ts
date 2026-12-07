@@ -288,7 +288,8 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
   }
 
   // A plan start stored while the plan waited for its prerequisites runs through the same tool later. While MCP
-  // is turned off the start is refused, but an initialized store still releases the receipts it left undispatched.
+  // is turned off the start is refused, but an initialized store still releases the receipts it left undispatched;
+  // without one (MCP never initialized here) a start that owes such a release is deferred until a store is available.
   setMcpStartContext(async () => {
     const active = await mcpActive();
     return initialized ? { deps, catalog, active } : null;

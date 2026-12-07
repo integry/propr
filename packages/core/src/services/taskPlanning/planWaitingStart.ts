@@ -98,7 +98,10 @@ export interface PlanStartExecution {
 
 /**
  * Runs a stored start. Registered by the process that owns the start path (the API server);
- * throwing refuses the start, and the error's `code` and message are recorded as the reason.
+ * throwing refuses the start, and the error's `code` and message are recorded as the reason. An
+ * error whose `code` is `PLAN_START_DEFERRED` neither starts nor refuses it: the claim is put back
+ * as it was before this attempt, so the obligation it carries stays stored and the next landing,
+ * resume or sweep tries it again.
  */
 export type PlanStartRunner = (draftId: string, request: PlanStartRequest, execution: PlanStartExecution) => Promise<void>;
 
@@ -107,6 +110,17 @@ export type PlanStartRunner = (draftId: string, request: PlanStartRequest, execu
  * not run it any more (it stopped) is recovered by the next landing, resume or sweep.
  */
 export const PLAN_START_CLAIM_LEASE_MS = 10 * 60_000;
+
+/**
+ * The `code` a runner throws when the start can neither run nor be refused yet: something its claim
+ * owes (releasing what an interrupted run left) cannot be done in this process now.
+ */
+export const PLAN_START_DEFERRED = 'PLAN_START_DEFERRED' as const;
+
+/** The error a runner throws to defer a start (see `PLAN_START_DEFERRED`). */
+export function planStartDeferral(message: string): Error & { code: typeof PLAN_START_DEFERRED } {
+    return Object.assign(new Error(message), { code: PLAN_START_DEFERRED });
+}
 
 /** Claims this process is running now; never recovered here, however long they take. */
 const runningClaims = new Set<string>();
@@ -242,8 +256,11 @@ export async function cancelPendingPlanStart(draftId: string, { database = db }:
     return clearUnclaimedStart(draftId, database);
 }
 
-/** What one attempt to start a waiting plan did. `claimed`: another attempt holds the start now. */
-export type WaitingStartOutcome = 'started' | 'refused' | 'not_waiting' | 'not_ready' | 'paused' | 'no_runner' | 'claimed';
+/**
+ * What one attempt to start a waiting plan did. `claimed`: another attempt holds the start now.
+ * `deferred`: the runner could not run or refuse it yet; it is kept and tried again.
+ */
+export type WaitingStartOutcome = 'started' | 'refused' | 'not_waiting' | 'not_ready' | 'paused' | 'no_runner' | 'claimed' | 'deferred';
 
 export interface StartWaitingPlanOptions extends DatabaseOption {
     log?: Log;
@@ -284,32 +301,44 @@ type StartProgress = { kind: 'none' } | { kind: 'complete' } | { kind: 'partial'
 
 /**
  * How far the claimed start has run since the claim recorded the plan's state. Only evidence of the
- * stored request counts, never another start of the plan's other issues. A sequential or graph
- * execution queue that was not active then and holds an issue the request selected starts the rest
- * itself, so it completes the start. Otherwise (a start that dispatches its selected issues itself,
- * or a parallel queue, which only tracks the issues its start dispatched) each selected issue pending
- * then is judged on its own: dispatched since (a closed one is no evidence, and needs no start), or
- * still pending. A start interrupted between two dispatches is `partial`: its remaining issues must
- * still be started, not discharged with the ones that were.
+ * stored request counts, never another start of the plan's other issues, and the start is complete
+ * only once every selected issue pending then is accounted for: dispatched since (a closed one needs
+ * no start), or held by a sequential or graph execution queue that was not active then (it starts
+ * the issues it holds itself, whichever start created it). A parallel queue only tracks the issues
+ * its start dispatched, so it holds nothing here. A queue that holds only some of them (another
+ * start of a subset of the request, or one interrupted between dispatches) does not discharge the
+ * rest: they are still owed. A start that dispatches its selected issues itself is then `partial`
+ * with the issues left; an execution-queue start (which queues every pending issue behind what runs)
+ * is run again. With no evidence at all it is `none`.
  */
 async function startProgressSince(draftId: string, request: PlanStartRequest, claim: PlanStartClaim, database: Knex): Promise<StartProgress> {
     const selected = selectedIssues(request);
     // A claim recorded every pending issue before claims were scoped to their request: only the request's own count.
     const issues = selected ? claim.pendingIssues.filter(issue => selected.includes(issue)) : claim.pendingIssues;
     if (!issues.length) return { kind: 'none' };
-    const current = await readStartEvidence(draftId, request, database);
-    if (current.executionId && current.executionId !== claim.executionId) {
-        const queue = await database('epic_execution_queues').where({ draft_id: draftId, execution_id: current.executionId }).first('parallel') as { parallel?: unknown } | undefined;
-        const held = await database('epic_execution_queue_issues').where({ draft_id: draftId, execution_id: current.executionId })
-            .whereIn('issue_number', issues).first('issue_number');
-        if (held && !queue?.parallel) return { kind: 'complete' };
-    }
-    if (!selected) return { kind: 'none' };
+    const held = await heldByNewQueue(draftId, claim, issues, database);
     const rows = await database('plan_issues').where({ draft_id: draftId }).whereIn('issue_number', issues)
         .select('issue_number', 'status') as Array<{ issue_number: number; status: string }>;
-    if (!rows.some(row => row.status !== 'pending' && row.status !== 'closed')) return { kind: 'none' };
-    const remaining = rows.filter(row => row.status === 'pending').map(row => Number(row.issue_number)).sort((left, right) => left - right);
-    return remaining.length ? { kind: 'partial', remaining } : { kind: 'complete' };
+    const dispatched = rows.some(row => row.status !== 'pending' && row.status !== 'closed');
+    // An execution-queue start is only evidenced by a queue; a start of selected issues also by their dispatch.
+    if (!held.size && (!selected || !dispatched)) return { kind: 'none' };
+    const owed = rows.filter(row => row.status === 'pending' && !held.has(Number(row.issue_number)))
+        .map(row => Number(row.issue_number)).sort((left, right) => left - right);
+    if (!owed.length) return { kind: 'complete' };
+    return selected ? { kind: 'partial', remaining: owed } : { kind: 'none' };
+}
+
+/**
+ * The issues (of `issues`) a sequential or graph execution queue that became active after the claim
+ * recorded the plan's state holds; empty when there is none, or it is a parallel queue.
+ */
+async function heldByNewQueue(draftId: string, claim: PlanStartClaim, issues: number[], database: Knex): Promise<Set<number>> {
+    const current = await database('epic_execution_queues').where({ draft_id: draftId, status: 'active' })
+        .first('execution_id', 'parallel') as { execution_id?: string; parallel?: unknown } | undefined;
+    if (!current?.execution_id || current.execution_id === claim.executionId || current.parallel) return new Set();
+    const rows = await database('epic_execution_queue_issues').where({ draft_id: draftId, execution_id: current.execution_id })
+        .whereIn('issue_number', issues).select('issue_number') as Array<{ issue_number: number }>;
+    return new Set(rows.map(row => Number(row.issue_number)));
 }
 
 /**
@@ -364,7 +393,7 @@ export async function startWaitingPlan(draftId: string, { database = db, log = l
     if (taken === 'not_ready' || taken === 'claimed') return taken;
     const { claim: next, claimedRaw } = taken;
     // A start interrupted between its dispatches finishes the issues it had not started; the claim is kept until it does.
-    return runClaimedStart({ draftId, draft, request: withoutClaim(stored), claim: next, claimedRaw, recovered: Boolean(claim),
+    return runClaimedStart({ draftId, draft, request: withoutClaim(stored), claim: next, readRaw: draft.pending_start!, claimedRaw, recovered: Boolean(claim),
         remainingIssues: progress.kind === 'partial' ? progress.remaining : undefined, start, database, log });
 }
 
@@ -388,8 +417,8 @@ async function takeClaim(draftId: string, readRaw: string, stored: StoredPlanSta
     });
 }
 
-async function runClaimedStart({ draftId, draft, request, claim, claimedRaw, recovered, remainingIssues, start, database, log }: {
-    draftId: string; draft: DraftRow; request: PlanStartRequest; claim: PlanStartClaim; claimedRaw: string; recovered: boolean;
+async function runClaimedStart({ draftId, draft, request, claim, readRaw, claimedRaw, recovered, remainingIssues, start, database, log }: {
+    draftId: string; draft: DraftRow; request: PlanStartRequest; claim: PlanStartClaim; readRaw: string; claimedRaw: string; recovered: boolean;
     remainingIssues?: number[]; start: PlanStartRunner; database: Knex; log: Log;
 }): Promise<WaitingStartOutcome> {
     runningClaims.add(claim.id);
@@ -397,6 +426,12 @@ async function runClaimedStart({ draftId, draft, request, claim, claimedRaw, rec
     try {
         await start(draftId, request, { claimId: claim.id, recovered, ...(remainingIssues ? { remainingIssues } : {}) });
     } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === PLAN_START_DEFERRED) {
+            // Put back as read (compare-and-swap): a recovered claim keeps its lapsed lease, so the next attempt retries it.
+            await database('task_drafts').where({ draft_id: draftId, pending_start: claimedRaw }).update({ pending_start: readRaw });
+            log.info({ draftId, claimId: claim.id, reason: (error as Error).message }, 'The automatic start of a waiting plan was deferred; it is tried again');
+            return 'deferred';
+        }
         await recordStartRefusal({ draftId, draft, request, claimedRaw, error, database, log });
         return 'refused';
     } finally {
