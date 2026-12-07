@@ -198,16 +198,11 @@ async function prerequisitesLanded(database: Knex, draftId: string): Promise<boo
 
 class GenerationStartNotStored extends Error {}
 
-/** Claims and runs the generation: `draft` → `generating` → `review`, or `failed` with one notification. */
-async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLanded, options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<DeferredGenerationOutcome> {
-    const { database, log } = options;
+/** Claims a ready draft for a deferred generation (`draft` → `generating`, one `generation_started` event), under the plan row's lock. */
+async function claimDeferredGeneration(draft: DraftRow, setting: OnPrerequisitesLanded,
+    { runId, startedAt, config, importing }: { runId: string; startedAt: string; config: Record<string, unknown>; importing: boolean },
+    { database, log }: { database: Knex; log: Log }): Promise<'claimed' | 'in_progress' | 'not_ready'> {
     const draftId = draft.draft_id;
-    if (!String(draft.initial_prompt ?? '').trim() || hasPlanItems(draft.plan_json)) return 'not_ready';
-    if (!(await prerequisitesLanded(database, draftId))) return 'not_ready';
-    const runId = randomUUID();
-    const startedAt = new Date((options.now ?? Date.now)()).toISOString();
-    const config = parseConfig(draft.context_config);
-    const importing = config.mode === 'import';
     const claim = database.transaction(async (trx): Promise<'claimed' | 'in_progress' | 'not_ready'> => {
         const row = await lockPlanRow<{ status?: string | null; context_config?: unknown }>(trx, draftId, ['status', 'context_config']);
         if (!row || (row.status ?? 'draft') !== 'draft' || row.context_config !== draft.context_config) return 'in_progress';
@@ -232,14 +227,26 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
         if (appended.status === 'failed') throw new GenerationStartNotStored(appended.error);
         return 'claimed';
     });
-    let claimed: Awaited<typeof claim>;
     try {
-        claimed = await claim;
+        return await claim;
     } catch (error) {
         if (!(error instanceof GenerationStartNotStored)) throw error;
         log.warn({ draftId, error: error.message }, 'Could not record the start of a deferred generation; the plan stays at draft for a later sweep');
         return 'not_ready';
     }
+}
+
+/** Claims and runs the generation: `draft` → `generating` → `review`, or `failed` with one notification. */
+async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLanded, options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<DeferredGenerationOutcome> {
+    const { database, log } = options;
+    const draftId = draft.draft_id;
+    if (!String(draft.initial_prompt ?? '').trim() || hasPlanItems(draft.plan_json)) return 'not_ready';
+    if (!(await prerequisitesLanded(database, draftId))) return 'not_ready';
+    const runId = randomUUID();
+    const startedAt = new Date((options.now ?? Date.now)()).toISOString();
+    const config = parseConfig(draft.context_config);
+    const importing = config.mode === 'import';
+    const claimed = await claimDeferredGeneration(draft, setting, { runId, startedAt, config, importing }, { database, log });
     if (claimed !== 'claimed') return claimed;
     log.info({ draftId, runId, setting }, 'Generating a deferred plan: its prerequisites have landed');
     const generate = options.generate ?? generatorOverride ?? defaultGenerator;
