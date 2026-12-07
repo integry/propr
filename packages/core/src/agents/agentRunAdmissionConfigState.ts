@@ -5,12 +5,19 @@
  *
  * - `nested-v1` (`propr-agent-admission/nested-v1/<Docker daemon ID>`): one
  *   Docker daemon per ledger, holders carry container IDs.
- * - `runners-v1` (this one): the field is exactly this prefix plus `ledger`;
+ * - `runners-v1`: the field is exactly `propr-agent-admission/runners-v1/ledger`;
  *   each runner's own identity (a Docker daemon ID, ...) is fenced separately
  *   in the runners hash, and holders carry their runner id and execution handle.
- *   Every value of the old protocol differs from it, so workers of either
+ *   Its acquire counts only holders against a runner's limit; Fly Machines
+ *   outside a holder are limited per worker process.
+ * - `runners-v2` (this one): the same layout, but the acquire also counts the
+ *   runner's usage set (Fly build Machines, Machines kept past their run), and
+ *   those Machines are recorded there instead of in process memory. A
+ *   `runners-v1` worker would ignore that set and over-admit, so the protocol
+ *   changes with it.
+ *   Every value of an older protocol differs from it, so workers of either
  *   protocol refuse a ledger initialized by the other. */
-export const ADMISSION_PROTOCOL = 'runners-v1';
+export const ADMISSION_PROTOCOL = 'runners-v2';
 export const ADMISSION_DAEMON_PREFIX = `propr-agent-admission/${ADMISSION_PROTOCOL}/`;
 const ADMISSION_LEDGER_DAEMON = `${ADMISSION_DAEMON_PREFIX}ledger`;
 

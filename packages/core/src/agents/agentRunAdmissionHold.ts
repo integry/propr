@@ -6,6 +6,12 @@ export interface AgentExecutionHold {
     readonly signal: AbortSignal;
     /** The execution handle once attached. */
     readonly handle: string | undefined;
+    /**
+     * Admitted as a nested execution charged under its parent's slot on the same runner: the runner
+     * limit was not applied to it, so provider resources it creates (a Fly Machine) must take their
+     * own capacity rather than count as covered by this holder.
+     */
+    readonly runnerShared: boolean;
     /** Records the execution handle; must resolve before the execution can start. Rejects when the holder was lost. */
     attach(handle: string): Promise<void>;
     /**

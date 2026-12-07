@@ -11,7 +11,9 @@ import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { AgentRuntimeCapabilityError, extensionLaunchRefusal, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
-import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, WorkspaceTransportMode } from './types.js';
+import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
+import { effectiveAgentRunnerLimit } from './agentRunnerLimits.js';
+import { flyMachinesMax } from './fly/capacity.js';
 import type { AdmissionRunnerHooks, AdmissionRunnerRef, AgentExecutionHold } from '../agentRunAdmission.js';
 import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
 import logger from '../../utils/logger.js';
@@ -32,8 +34,9 @@ type RegisteredCapabilities = Pick<AgentRuntimeCapabilities, 'extensions' | 'sup
 type RuntimePackagesRuntime = { kind: string; capabilities: Pick<AgentRuntimeCapabilities, 'supportsRuntimePackages'> };
 
 const registrations = new Map<string, { factory: AgentRuntimeFactory; capabilities?: RegisteredCapabilities }>([
-    [DEFAULT_AGENT_RUNTIME, { factory: runner => new DockerRuntime(admissionRunnerRef(runner)), capabilities: DOCKER_RUNTIME_CAPABILITIES }],
-    [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: FlyMachinesRuntime.capabilities }],
+    [DEFAULT_AGENT_RUNTIME, { factory: runner => new DockerRuntime(runtime => effectiveAdmissionRunnerRef(runner, runtime)), capabilities: DOCKER_RUNTIME_CAPABILITIES }],
+    [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), undefined,
+        { runner: { id: runner.id, operatorLimit: () => currentOperatorLimit(runner) } }), capabilities: FlyMachinesRuntime.capabilities }],
     [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: SpritesRuntime.capabilities }],
 ]);
 /** One runtime instance per runner id, with the definition it was built from. */
@@ -91,8 +94,51 @@ export function registeredAgentRuntimes(): string[] {
  */
 export function agentRunners(): AgentRunnerDefinition[] {
     const implicit = registeredAgentRuntimes().filter(kind => !operatorAgentRunner(kind))
-        .map(kind => ({ id: kind, kind, settings: {}, enabled: true, ...(isBuiltInAgentRunnerId(kind) && { builtIn: true }) }));
+        .map(kind => {
+            const limit = seededRunnerLimit(kind);
+            return { id: kind, kind, settings: {}, enabled: true, ...(isBuiltInAgentRunnerId(kind) && { builtIn: true }), ...(limit !== undefined && { limit }) };
+        });
     return [...implicit, ...operatorAgentRunners()];
+}
+
+/**
+ * The operator limit the environment seeds on an implicit built-in runner:
+ * `PROPR_FLY_MACHINES_MAX` for Fly Machines. Sprites and Docker seed none:
+ * the Sprites task pool size can be raised in Settings, and Docker's limit is
+ * inferred from its daemon. A malformed value seeds nothing (the runtime
+ * itself refuses it).
+ */
+function seededRunnerLimit(kind: string): number | undefined {
+    if (kind !== FLY_MACHINES_AGENT_RUNTIME) return undefined;
+    try { return flyMachinesMax(process.env); } catch { return undefined; }
+}
+
+/** The operator limit of runner `runner.id` now: definitions reload without a restart, so waiters see a change. */
+function currentOperatorLimit(runner: Pick<AgentRunnerDefinition, 'id' | 'limit'>): number | undefined {
+    const current = agentRunners().find(candidate => candidate.id === runner.id);
+    return current ? current.limit : runner.limit;
+}
+
+/** What a runner infers it can hold; a runtime without `capacity()` infers no limit. */
+export async function agentRunnerCapacity(runtime: Pick<AgentRuntime, 'capacity'>): Promise<AgentRuntimeCapacity> {
+    return runtime.capacity ? runtime.capacity() : { limit: null, source: 'the runtime infers no limit' };
+}
+
+/**
+ * The limit admission enforces on runner `runner`: the lower of the limit
+ * its runtime infers and the operator limit on its definition, read again
+ * before every acquire (so a change applies to waiters, and lowering it below
+ * the running count stops nothing: nothing more is admitted until the count
+ * is under it). Undefined when neither bounds it.
+ */
+export async function effectiveAgentRunnerLimitOf(runner: Pick<AgentRunnerDefinition, 'id' | 'limit'>, runtime?: Pick<AgentRuntime, 'capacity'>): Promise<number | undefined> {
+    const inferred = runtime ? (await agentRunnerCapacity(runtime)).limit : null;
+    return effectiveAgentRunnerLimit(inferred, currentOperatorLimit(runner));
+}
+
+/** The runner reference every acquire on it is charged with: its id and its effective limit (see `effectiveAgentRunnerLimitOf`). */
+export function effectiveAdmissionRunnerRef(runner: Pick<AgentRunnerDefinition, 'id' | 'limit'>, runtime?: Pick<AgentRuntime, 'capacity'>): AdmissionRunnerRef {
+    return { ...admissionRunnerRef(runner), refreshLimit: () => effectiveAgentRunnerLimitOf(runner, runtime) };
 }
 
 /**
@@ -409,7 +455,7 @@ async function admitDispatchedRun(runtime: ProviderAgentRuntime, runner: AgentRu
     const signals = [options.signal, getExecutionOwnershipContext()?.signal, deadline.signal].filter((signal): signal is AbortSignal => !!signal);
     try {
         return await admitAgentExecution({
-            config, runner: admissionRunnerRef(runner), ownRemoval: 'caller', timeoutReason,
+            config, runner: effectiveAdmissionRunnerRef(runner, runtime), ownRemoval: 'caller', timeoutReason,
             hooks: { identity: () => admission.identity(), assertEmpty: (instance, target) => admission.assertEmpty(instance, target), remove: handle => admission.removeExecution(handle) },
             signal: AbortSignal.any(signals), taskId: options.taskId, agentAlias: options.agentAlias ?? spec.profile.alias, exemption: options.agentAdmissionExemption,
         });
@@ -419,7 +465,7 @@ async function admitDispatchedRun(runtime: ProviderAgentRuntime, runner: AgentRu
 }
 
 function executionAdmissionOf(hold: AgentExecutionHold): AgentExecutionAdmission {
-    return { runner: hold.runner, signal: hold.signal, attach: handle => hold.attach(handle), confirmHeld: () => hold.confirmHeld() };
+    return { runner: hold.runner, runnerShared: hold.runnerShared, signal: hold.signal, attach: handle => hold.attach(handle), confirmHeld: () => hold.confirmHeld() };
 }
 
 /**
@@ -482,7 +528,8 @@ export function assertNativeGoalRuntime(
     environment: NodeJS.ProcessEnv = process.env,
 ): AdmissionRunnerRef {
     const runner = resolveAgentRunner(config, environment);
-    const refusal = nativeGoalRuntimeRefusal(runner.kind, environment, runner.kind === DEFAULT_AGENT_RUNTIME ? getAgentRuntime(config, environment) : undefined);
+    const runtime = runner.kind === DEFAULT_AGENT_RUNTIME ? getAgentRuntime(config, environment) : undefined;
+    const refusal = nativeGoalRuntimeRefusal(runner.kind, environment, runtime);
     if (refusal) throw new Error(refusal);
-    return admissionRunnerRef(runner);
+    return effectiveAdmissionRunnerRef(runner, runtime);
 }

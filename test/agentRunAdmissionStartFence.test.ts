@@ -8,6 +8,7 @@ import { RUN } from '../packages/core/src/agents/runtime/fly/wrapper.ts';
 import { removeSpriteExecution } from '../packages/core/src/agents/runtime/sprites/spritesAdmission.ts';
 import { spriteInbox } from '../packages/core/src/agents/runtime/sprites/spritesRun.ts';
 import type { AgentExecutionAdmission } from '../packages/core/src/agents/runtime/types.ts';
+import { AgentRunnerAtLimitError, AgentRunnerUsageLostError } from '../packages/core/src/agents/agentRunnerUsage.ts';
 import { WORKSPACE_TRANSPORT_RESULT_DIR as RESULT, WORKSPACE_TRANSPORT_SCRIPT } from '../packages/core/src/git/workspaceTransportScript.ts';
 import { closeConnection } from '../packages/core/src/db/connection.ts';
 import { FakeSprites } from './helpers/fakeSprites.ts';
@@ -85,6 +86,62 @@ test('a Fly run with a live holder opens its start gate only after confirming it
     assert.equal((await run.wait()).exitCode, 0);
     await run.release?.();
     assert.deepEqual(events.slice(1, 4), ['create', 'confirm', 'open start gate']);
+});
+
+test('a nested Fly run charged under its parent\'s runner slot takes its own usage entry and is refused, not created, when the runner is full', async () => {
+    const taken: Array<{ name: string; force?: boolean; refuse?: boolean }> = [];
+    let full = true;
+    const usage = {
+        async take(name: string, { force, refuse }: { force?: boolean; refuse?: boolean }) {
+            taken.push({ name, force, refuse });
+            if (full && refuse) throw new AgentRunnerAtLimitError('fly-machines', 1);
+            return () => {};
+        },
+    };
+    // A top-level admitted run: its holder is its slot, no usage entry.
+    let events: string[] = [];
+    let api = new InertMachines(events);
+    let runtime = new FlyMachinesRuntime(api, flyEnv, async () => [], { usage });
+    let run = runtime.start(flySpec(), { executionAdmission: admission(events, () => true) });
+    assert.equal((await run.wait()).exitCode, 0);
+    await run.release?.();
+    assert.deepEqual(taken, []);
+    // A nested run under the parent's slot on this runner, with the runner full: refused before any Machine exists.
+    events = [];
+    api = new InertMachines(events);
+    runtime = new FlyMachinesRuntime(api, flyEnv, async () => [], { usage });
+    run = runtime.start(flySpec(), { executionAdmission: { ...admission(events, () => true), runnerShared: true } });
+    await assert.rejects(run.wait(), AgentRunnerAtLimitError);
+    await run.release?.();
+    assert.equal(taken.length, 1);
+    assert.equal(taken[0].refuse, true);
+    assert.equal(taken[0].force, false);
+    assert.ok(!events.includes('create'), 'no Machine is created over the cap');
+    // With room, it takes its own entry and runs.
+    full = false;
+    events = [];
+    api = new InertMachines(events);
+    runtime = new FlyMachinesRuntime(api, flyEnv, async () => [], { usage });
+    run = runtime.start(flySpec(), { executionAdmission: { ...admission(events, () => true), runnerShared: true } });
+    assert.equal((await run.wait()).exitCode, 0);
+    await run.release?.();
+    assert.equal(taken.length, 2);
+    assert.ok(events.includes('create'));
+});
+
+test('a nested Fly run whose usage entry was taken over while it stalled creates no Machine', async () => {
+    const usage = {
+        async take(name: string) {
+            return Object.assign(() => {}, { confirm: async () => { throw new AgentRunnerUsageLostError('fly-machines', name); } });
+        },
+    };
+    const events: string[] = [];
+    const api = new InertMachines(events);
+    const runtime = new FlyMachinesRuntime(api, flyEnv, async () => [], { usage });
+    const run = runtime.start(flySpec(), { executionAdmission: { ...admission(events, () => true), runnerShared: true } });
+    await assert.rejects(run.wait(), AgentRunnerUsageLostError);
+    await run.release?.();
+    assert.ok(!events.includes('create'), 'no create request under a lost entry');
 });
 
 function spriteSpec() {

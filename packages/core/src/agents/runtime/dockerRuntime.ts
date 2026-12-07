@@ -7,7 +7,8 @@ import { readDockerContainerFile } from './dockerContainerFiles.js';
 import { DockerComputeUsageSampler } from './dockerComputeUsage.js';
 import { admissionDocker, dockerAdmissionHooks } from '../agentRunAdmissionDocker.js';
 import type { AdmissionRunnerRef } from '../agentRunAdmission.js';
-import type { AgentRunHandle, AgentRunInspection, AgentRunSpec, AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities } from './types.js';
+import { DockerCapacityProbe } from './dockerCapacity.js';
+import type { AgentRunHandle, AgentRunInspection, AgentRunSpec, AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities, AgentRuntimeCapacity } from './types.js';
 
 export { renderDockerRunArgs } from './dockerRunArgs.js';
 
@@ -327,10 +328,28 @@ export class DockerRuntime implements AgentRuntime<AgentRunOptions, ExecutionRes
      */
     readonly admission: AgentRuntimeAdmission;
 
-    /** `runner`: the runner this instance serves (recorded on its holders); the built-in `docker` runner when absent. */
-    constructor(private readonly runner?: AdmissionRunnerRef, environment: NodeJS.ProcessEnv = process.env) {
+    private readonly runner?: AdmissionRunnerRef;
+    private readonly probe: DockerCapacityProbe;
+
+    /**
+     * `runner`: the runner this instance serves (recorded on its holders, with
+     * the limit admission enforces); the built-in `docker` runner when absent.
+     * A function receives this runtime, so the limit can read its `capacity()`.
+     */
+    constructor(runner?: AdmissionRunnerRef | ((runtime: DockerRuntime) => AdmissionRunnerRef), environment: NodeJS.ProcessEnv = process.env, probe?: DockerCapacityProbe) {
         const hooks = dockerAdmissionHooks(admissionDocker(environment));
         this.admission = { boundary: 'launch', identity: hooks.identity, assertEmpty: hooks.assertEmpty, removeExecution: hooks.remove };
+        this.probe = probe ?? new DockerCapacityProbe(environment);
+        this.runner = typeof runner === 'function' ? runner(this) : runner;
+    }
+
+    /** Inferred from the CPUs and memory `docker info` reports, divided by the per-run limits; read once and refreshed on a timer. */
+    capacity(): Promise<AgentRuntimeCapacity> {
+        return this.probe.capacity();
+    }
+
+    async close(): Promise<void> {
+        this.probe.close();
     }
 
     start(spec: AgentRunSpec, options: AgentRunOptions = {}): AgentRunHandle<ExecutionResult> {

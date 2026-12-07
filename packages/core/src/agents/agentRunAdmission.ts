@@ -11,9 +11,10 @@ import { aliasCapacityWait, isAgentCapacityError, wakeAgentCapacityWaiters } fro
 import { ADMISSION_SCRIPT as SCRIPT } from './agentRunAdmissionScript.js';
 import { admissionConfigurationIdentity } from './agentRunAdmissionConfigState.js';
 import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
-import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
+import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnerUsageKey, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
 import { admissionDetailWriter, admissionWaitTracker, type AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
 import type { AgentExecutionHold } from './agentRunAdmissionHold.js';
+import { admissionRunnerLimit, type AdmissionRunnerRef } from './agentRunAdmissionRunnerLimit.js';
 import {
     AGENT_ADMISSION_MAX_NESTING_DEPTH, AgentAdmissionNestingError, DEFAULT_AGENT_RUN_NESTED_LIMIT,
     currentAgentAdmissionNesting, type AgentAdmissionNesting,
@@ -46,8 +47,7 @@ export interface AdmissionRunnerHooks {
     remove(handle: string): Promise<void>;
 }
 
-/** The runner a holder is charged to: its id (recorded on the holder) and its operator limit. */
-export interface AdmissionRunnerRef { id: string; limit?: number }
+export type { AdmissionRunnerRef } from './agentRunAdmissionRunnerLimit.js';
 /** The runner every launch that names none is charged to. */
 export const DEFAULT_ADMISSION_RUNNER: AdmissionRunnerRef = Object.freeze({ id: 'docker' });
 
@@ -64,7 +64,7 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 export { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
 export {
     agentAdmissionAliasHolders, agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionNestedHolders,
-    agentAdmissionRunnerHolders, agentAdmissionRunnersKey, type AgentAdmissionNestedHolder, type AgentAdmissionRunnerCounts,
+    agentAdmissionRunnerHolders, agentAdmissionRunnerUsageKey, agentAdmissionRunnersKey, type AgentAdmissionNestedHolder, type AgentAdmissionRunnerCounts,
 } from './agentRunAdmissionLedger.js';
 
 /** Launches that have no registered direct agent and are deliberately
@@ -179,13 +179,13 @@ function admissionNesting(options: Pick<AdmissionOptions, 'nesting'>, config: Ad
     return { args: [nesting.parent ?? '', nesting.register ?? '', String(AGENT_ADMISSION_MAX_NESTING_DEPTH), String(nestedLimit)], log, nestedLimit };
 }
 
-/** 'top' or 'nested' for an admitting acquire reply; throws beyond the nesting bounds (refused at once, never waited for). */
-function admittedReply(result: unknown, nestedLimit: number): 'top' | 'nested' | null {
+/** 'top', 'nested' or 'runner-shared' (nested under its parent's slot on the same runner) for an admitting reply; throws beyond the nesting bounds. */
+function admittedReply(result: unknown, nestedLimit: number): 'top' | 'nested' | 'runner-shared' | null {
     if (result === 5) throw new AgentAdmissionNestingError('depth', AGENT_ADMISSION_MAX_NESTING_DEPTH);
     if (result === 7) throw new AgentAdmissionNestingError('alias');
     if (result === 9) throw new AgentAdmissionNestingError('runner');
     if (result === 6) throw new AgentAdmissionNestingError('count', nestedLimit);
-    return result === 1 ? 'top' : result === 4 ? 'nested' : null;
+    return result === 1 ? 'top' : result === 4 ? 'nested' : result === 10 ? 'runner-shared' : null;
 }
 const ADMITTED_MESSAGES: Record<string, string> = { true: 'Physical agent admitted as nested under its parent', false: 'Physical agent admitted' };
 
@@ -209,7 +209,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     if (!config) return null;
     const { alias, ceiling, log: aliasLog } = resolveAdmissionAlias(config, options);
     const runnerRef = options.runner;
-    const runnerLimit = runnerRef.limit === undefined ? '' : String(runnerRef.limit);
+    const runnerLimit = admissionRunnerLimit(runnerRef);
     const log = { ...aliasLog, runner: runnerRef.id, ...(runnerRef.limit === undefined ? {} : { runnerLimit: runnerRef.limit }) };
     const hooks = options.hooks;
     const callerRemoves = options.ownRemoval === 'caller';
@@ -225,13 +225,13 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     let runnerIdentity = '';
     let id: string | undefined;
     let acquired = false;
-    let nested = false;
+    let nested = false, runnerShared = false;
     let timer: NodeJS.Timeout | undefined;
     let renewal: Promise<void> = Promise.resolve();
     let closed = false;
     const call = (op: string, owner = token, extra = '', limit = '') =>
-        client.eval(SCRIPT, 4, holders, configKey, parents, runnersKey, op, owner, String(leaseMs), extra, limit, alias, ceiling,
-            ...nestingArgs, runnerRef.id, runnerLimit, runnerIdentity);
+        client.eval(SCRIPT, 5, holders, configKey, parents, runnersKey, agentAdmissionRunnerUsageKey(config.instance, runnerRef.id), op, owner, String(leaseMs), extra, limit, alias, ceiling,
+            ...nestingArgs, runnerRef.id, runnerLimit.arg, runnerIdentity);
     // Report-only detail of a token (see agentAdmissionDetailsKey); a failed write never affects admission.
     const writeDetail = admissionDetailWriter(client, agentAdmissionDetailsKey(config.instance));
     const wake = (target: string) => {
@@ -391,7 +391,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     const wait = admissionWaitTracker({ token, alias, runner: runnerRef.id, taskId: options.taskId, fields: { instance: config.instance, limit: config.limit, ...log }, write: writeDetail, onWaiting: options.onWaiting });
     const hold: AgentExecutionHold = {
         token, runner: runnerRef.id, signal,
-        get handle() { return id; },
+        get handle() { return id; }, get runnerShared() { return runnerShared; },
         async attach(handle: string) {
             if (id !== undefined) throw new Error('Agent admission holder already has an execution handle');
             id = handle;
@@ -430,10 +430,11 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
                 await recover(identity);
+                await runnerLimit.refresh();
                 await checkCancelled();
                 const result = await call('acquire', token, identity, String(config.limit));
                 const admitted = admittedReply(result, nestedLimit);
-                if (admitted) { acquired = true; nested = admitted === 'nested'; break; }
+                if (admitted) { acquired = true; nested = admitted !== 'top'; runnerShared = admitted === 'runner-shared'; break; }
                 if (result === -1) { await initialize(identity); continue; }
                 if (result === -2) { await registerRunner(); continue; }
                 await wait.observe(result);

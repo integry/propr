@@ -121,7 +121,7 @@ async function waitForFreeMachine(api: MachinesApi, config: FlyConfig, { signal,
 export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request: RemoteLoginRequest,
     { pollMs = 1000, slotWaitMs = REMOTE_LOGIN_SLOT_WAIT_MS, capacityPollMs = 2000, maxPollFailures = 10 }: FlyLoginOptions = {}): Promise<RemoteLoginProcess> {
     const name = FLY_LOGIN_PREFIX + randomUUID();
-    const slot = new FlyMachineSlot(api, config, name, 'agent-login');
+    const slot = new FlyMachineSlot(api, config, name, { run: 'agent-login' });
     const waitSignal = AbortSignal.any([request.signal, AbortSignal.timeout(slotWaitMs)]);
     try { await slot.acquire(waitSignal); }
     catch (error) {
@@ -141,7 +141,8 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/bin/sh', '-c'], cmd: [flyLoginRelayScript(request)] }], files: [],
         } };
         request.onProgress?.(`Starting a Fly Machine from ${config.image} for the login…`);
-        try { id = await slot.create(() => api.create(launch)); }
+        // A slot this worker lost while stalled (its entry taken over) creates nothing.
+        try { id = await slot.create(async () => { await slot.confirm(); return api.create(launch); }); }
         catch (error) {
             if (machineLimitRefusal(error)) {
                 throw new RemoteLoginCapacityError('Fly refused the login Machine: the organization is at its machine limit (the Free Plan allows 3 Machines). '
@@ -150,7 +151,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             throw error;
         }
     } catch (error) {
-        slot.releaseUndeleted(id);
+        void slot.releaseUndeleted(id);
         throw error;
     }
     const machine = id;
@@ -161,7 +162,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         try { await slot.destroy(machine); }
         catch (error) {
             logger.warn({ app: config.app, machine, err: error }, 'Could not destroy the Fly Machine used for an agent login');
-            slot.releaseUndeleted(machine);
+            void slot.releaseUndeleted(machine);
         }
     })();
     const listeners: Array<(chunk: string) => void> = [];

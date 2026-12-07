@@ -24,6 +24,11 @@ interface LimitedCreate {
     onBootStart?: (timestamp: number) => void;
     /** Called immediately before each create request, the first included. */
     onAttempt?: () => void;
+    /**
+     * Awaited before each create request, the first included: throws to give the create up without sending it
+     * (the capacity slot's `FlyMachineSlot.confirm`, once the slot is no longer this worker's).
+     */
+    beforeCreate?: () => Promise<void>;
     /** False stops the waiting (the run is stopping): the refusal is thrown as is. */
     mayRetry?: () => boolean;
 }
@@ -35,10 +40,11 @@ interface LimitedCreate {
  * counted. A create that was refused logs its outcome once: `… create accepted after retries` or `… create given up`,
  * each with the number of create requests (`attempts`) and the time since the first refusal (`waitedMs`).
  */
-export async function createWithinMachineLimit(api: MachinesApi, launch: MachineLaunch, { signal, context, onBootStart, onAttempt, mayRetry }: LimitedCreate) {
+export async function createWithinMachineLimit(api: MachinesApi, launch: MachineLaunch, { signal, context, onBootStart, onAttempt, beforeCreate, mayRetry }: LimitedCreate) {
     let firstRefusal: number | undefined;
     let wait = machineLimitRetry.firstDelayMs;
     for (let attempt = 1; ; attempt++) {
+        await beforeCreate?.();
         onAttempt?.();
         let machine: string;
         try { machine = await api.create(launch, onBootStart); }

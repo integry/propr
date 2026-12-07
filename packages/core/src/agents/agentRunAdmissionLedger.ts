@@ -21,6 +21,26 @@ export function agentAdmissionRunnersKey(instance: string): string {
     return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:runners`;
 }
 
+/** Sorted set beside the admission keys (same hash tag) of a runner's
+ * provider resources that occupy its capacity without an admission holder:
+ * Fly build Machines and Machines kept past their run. Members are resource
+ * names scored by their lease deadline (Redis time, ms); the owning process
+ * renews them. Every entry counts, expired or not: an expired entry (its owner
+ * stopped) is adopted by another worker, which renews it and removes it only
+ * once the provider confirms the resource gone (`AgentRunnerUsage.reconcile`).
+ * The admission acquire counts the entries against the runner limit, so every
+ * worker sees them. */
+export function agentAdmissionRunnerUsageKey(instance: string, runner: string): string {
+    return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:${runner}`;
+}
+
+/** Hash beside a runner's usage set (same hash tag) of `member -> JSON { scope, token }`: the provider scope the
+ * entry's resource lives in (the Fly app), which is the only place its absence can be confirmed, and the fencing
+ * token of the entry's current owner, which renewal, removal and the pre-create confirmation require. */
+export function agentAdmissionRunnerUsageOwnersKey(instance: string, runner: string): string {
+    return `${agentAdmissionRunnerUsageKey(instance, runner)}:owners`;
+}
+
 /** Hash of `token -> JSON detail` beside the admission keys (same hash tag): the
  * alias, runner, task and wait reason of each waiting or admitted token, which
  * the bare waiting-set members and the holder records do not carry. Read by
