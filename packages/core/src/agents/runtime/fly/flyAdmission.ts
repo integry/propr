@@ -6,7 +6,7 @@
  */
 import type { AgentRuntimeAdmission } from '../types.js';
 import type { MachinesApi } from './api.js';
-import { deleteFlyMachine } from './capacity.js';
+import { confirmFlyMachineHandoff, deleteFlyMachine } from './capacity.js';
 
 const AGENT_MACHINE = /^propr-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const GONE_STATES = new Set(['destroyed', 'stopped', 'failed', 'launch_failed', 'archived']);
@@ -48,7 +48,9 @@ export async function assertNoFlyExecutions(api: MachinesApi): Promise<void> {
  * `PROPR_FLY_MACHINES_MAX` slots stay underneath (they protect the provider
  * quota). Recovery destroys the Machine and waits until Fly confirms it gone.
  * The owner's own run settles only once the Machine's agent exited, so its
- * settlement confirms the execution gone.
+ * settlement confirms the execution gone, unless a Machine kept past the run
+ * could not take its own usage entry: then the holder is all that counts it,
+ * and settlement keeps it charged (`confirmFlyMachineHandoff`).
  */
 export function flyRuntimeAdmission(api: () => MachinesApi, app: () => string): AgentRuntimeAdmission {
     return {
@@ -56,5 +58,6 @@ export function flyRuntimeAdmission(api: () => MachinesApi, app: () => string): 
         identity: async () => flyAdmissionIdentity(app()),
         assertEmpty: async () => assertNoFlyExecutions(api()),
         removeExecution: async handle => removeFlyExecution(api(), app(), handle),
+        confirmExecutionGone: handle => confirmFlyMachineHandoff(handle),
     };
 }

@@ -187,6 +187,27 @@ export function releaseUndeletedFlyMachineSlot(release: () => void, api: Machine
     else release();
 }
 
+/**
+ * Admitted runs (by launch name) whose Machine may outlive the run but could not take its own usage entry yet:
+ * the run's admission holder is all that still counts it. Kept per worker process, beside the run that owns it.
+ */
+const pendingFlyMachineHandoffs = new Map<string, () => Promise<void>>();
+
+/**
+ * Called as an admitted run settles, before its admission holder is released (`confirmExecutionGone`). Retries a
+ * failed handoff of the run's Machine to the usage set; throws if it fails again, so the holder is kept charged
+ * (abandoned to recovery, which deletes the Machine and confirms it gone) instead of releasing an uncounted Machine.
+ */
+export async function confirmFlyMachineHandoff(launchName: string): Promise<void> {
+    const handoff = pendingFlyMachineHandoffs.get(launchName);
+    if (!handoff) return;
+    // Either way the obligation leaves this map: it is counted by its entry now, or by the abandoned holder.
+    try { await handoff(); }
+    catch (error) {
+        throw new Error(`Fly Machine of ${launchName} could not be counted past its run; its admission holder stays charged`, { cause: error });
+    } finally { pendingFlyMachineHandoffs.delete(launchName); }
+}
+
 /** How a slot is charged when the shared ledger counts Machines (`FlyConfig.usage`). */
 export interface FlyMachineSlotCharge {
     /** An admitted agent run: its admission holder is the slot until the run settles. */
@@ -238,7 +259,10 @@ export class FlyMachineSlot {
     /** Under a holder: the Machine has taken its own usage entry, which outlives the holder. */
     private counted = false;
 
-    /** Under a holder, gives a Machine that may outlive the run its own usage entry (forced: it exists already). */
+    /**
+     * Under a holder, gives a Machine that may outlive the run its own usage entry (forced: it exists already).
+     * Throws when the entry could not be recorded: the Machine then still counts only through the holder.
+     */
     private async countPastHolder(machine: string | undefined) {
         const usage = this.config.usage!;
         // Counted whatever the limit now: a limit set while the Machine remains must still count it.
@@ -247,8 +271,17 @@ export class FlyMachineSlot {
             this.release = await usage.take(this.launchName, { force: true, scope: this.config.app });
             this.counted = true;
         } catch (err) {
-            logger.warn({ app: this.config.app, run: this.run, machine, err }, 'Could not count a Fly Machine kept past its run against the runner limit');
+            logger.warn({ app: this.config.app, run: this.run, machine, err }, 'Could not count a Fly Machine kept past its run against the runner limit; its admission holder must stay charged');
+            throw err;
         }
+    }
+
+    /**
+     * Records a handoff that failed, so the run's settlement retries it (`confirmFlyMachineHandoff`) before its
+     * admission holder is released, and keeps the holder charged if it fails again.
+     */
+    private deferHandoff(handoff: () => Promise<void>) {
+        pendingFlyMachineHandoffs.set(this.launchName, handoff);
     }
 
     /** Waits while the runner is at its limit; rejects if `signal` aborts first. A no-op while the slot is held. */
@@ -278,6 +311,7 @@ export class FlyMachineSlot {
         const release = this.release;
         this.release = undefined;
         this.counted = false;
+        pendingFlyMachineHandoffs.delete(this.launchName);
         release?.();
     }
 
@@ -293,8 +327,13 @@ export class FlyMachineSlot {
     async destroy(machine: string) {
         try { await deleteFlyMachine(this.api, machine, { app: this.config.app, run: this.run }); }
         catch (error) {
-            // A deletion retried after the run settled must keep counting once the holder is released.
-            if (this.underHolder && this.release) await this.countPastHolder(machine);
+            // A deletion retried after the run settled must keep counting once the holder is released. Without its
+            // entry, the run's settlement retries the handoff and keeps the holder charged if it fails again.
+            if (this.underHolder && this.release && !this.counted) {
+                const handoff = async () => { if (this.release && !this.counted) await this.countPastHolder(machine); };
+                try { await handoff(); }
+                catch { this.deferHandoff(handoff); }
+            }
             throw error;
         }
         this.releaseUnused();
@@ -306,7 +345,7 @@ export class FlyMachineSlot {
      * forced entry of the runner's usage set, so it still counts once the holder is released.
      */
     async releaseUndeleted(machine: string | undefined) {
-        let release = this.release;
+        const release = this.release;
         this.release = undefined;
         if (!release) return;
         const undeleted = { config: this.config, machine, createUnconfirmed: this.createUnconfirmed, launchName: this.launchName, run: this.run };
@@ -315,11 +354,19 @@ export class FlyMachineSlot {
         // Counted whatever the limit now: a limit set while the Machine remains must still count it.
         if (this.underHolder && !this.counted) {
             if (!machine && !this.createUnconfirmed) return;
+            // The holder stays this slot's until the Machine has its own entry: a failed registration is retried
+            // when the run settles (`confirmFlyMachineHandoff`), and failing again keeps the holder charged.
             this.release = release;
-            await this.countPastHolder(machine);
-            if (!this.counted) { this.release = undefined; return; }
-            release = this.release;
-            this.release = undefined;
+            const handoff = async () => {
+                if (!this.release) return; // deleted meanwhile (`releaseUnused`)
+                await this.countPastHolder(machine);
+                const counted = this.release;
+                this.release = undefined;
+                if (counted) releaseUndeletedFlyMachineSlot(counted, this.api, { ...undeleted, counted: true });
+            };
+            try { await handoff(); }
+            catch { this.deferHandoff(handoff); }
+            return;
         }
         releaseUndeletedFlyMachineSlot(release, this.api, { ...undeleted, counted: true });
     }

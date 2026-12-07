@@ -16,12 +16,13 @@ import { DockerRuntime } from '../packages/core/src/agents/runtime/dockerRuntime
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.js';
-import { FlyMachineSlot, flyMachineNameGone, retainedMachineChecks, type FlyMachineUsage } from '../packages/core/src/agents/runtime/fly/capacity.js';
+import { FlyMachineSlot, confirmFlyMachineHandoff, flyMachineNameGone, retainedMachineChecks, type FlyMachineUsage } from '../packages/core/src/agents/runtime/fly/capacity.js';
 import type { MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
 import { agentRunners, effectiveAdmissionRunnerRef, effectiveAgentRunnerLimitOf } from '../packages/core/src/agents/runtime/registry.js';
 import { setAgentRunnerDefinitions } from '../packages/core/src/agents/runtime/runtimeSelection.js';
 import { admitAgentExecution, agentAdmissionKeys, type AdmissionRunnerHooks, type AgentExecutionHold } from '../packages/core/src/agents/agentRunAdmission.js';
 import { AgentRunnerAtLimitError, AgentRunnerUsage, AgentRunnerUsageLostError, type AgentRunnerUsageGone } from '../packages/core/src/agents/agentRunnerUsage.js';
+import { flyRuntimeAdmission } from '../packages/core/src/agents/runtime/fly/flyAdmission.js';
 import { FlyRunnerCapacity } from '../packages/core/src/agents/runtime/fly/flyRunnerCapacity.js';
 import { startFlyLogin } from '../packages/core/src/agents/runtime/fly/flyLogin.js';
 import { buildLayer, DEFAULT_FLY_PACKAGE_IMAGE_TIMINGS } from '../packages/core/src/agents/runtime/fly/imageBuilder.js';
@@ -212,6 +213,73 @@ test('an admitted Fly run\'s Machine is charged to its holder; a Machine kept pa
     const login = new FlyMachineSlot(api, config, 'propr-login-1', { run: 'agent-login' });
     await login.acquire(AbortSignal.timeout(1000));
     assert.deepEqual(taken.slice(1), [{ name: 'propr-build-1', force: true }, { name: 'propr-login-1', force: false }]);
+});
+
+test('a kept Fly Machine whose usage entry could not be recorded keeps its holder charged until the entry is recorded', async () => {
+    let outage = true;
+    const taken: string[] = [];
+    const released: string[] = [];
+    const usage: FlyMachineUsage = {
+        async take(name) {
+            if (outage) throw new Error('Redis connection lost');
+            taken.push(name);
+            return () => { released.push(name); };
+        },
+    };
+    let gone = false;
+    let destroyFails = true;
+    const api = {
+        gone: async () => gone, find: async () => undefined,
+        destroy: async () => { if (destroyFails) throw new Error('Fly API unavailable'); },
+    } as unknown as MachinesApi;
+    const config = { app: 'agents', maxMachines: 1, credentialRetention: 0, usage };
+    const admission = flyRuntimeAdmission(() => api, () => 'agents');
+
+    // Kept for recovery, its registration fails: cleanup still settles, but the handoff stays pending.
+    const kept = new FlyMachineSlot(api, config, 'propr-kept-run', { run: 'kept', holder: true });
+    await kept.acquire(AbortSignal.timeout(1000));
+    await kept.releaseUndeleted('machine-1');
+    assert.deepEqual(taken, []);
+    // Redis is back by settlement: the handoff is retried before the holder is released.
+    outage = false;
+    await admission.confirmExecutionGone!('propr-kept-run');
+    assert.deepEqual(taken, ['propr-kept-run'], 'counted by its own entry before the holder goes');
+    await confirmFlyMachineHandoff('propr-kept-run');
+    assert.deepEqual(taken, ['propr-kept-run'], 'retried once');
+    gone = true;
+    const end = Date.now() + 5000;
+    while (!released.length) { assert.ok(Date.now() < end); await delay(10); }
+    assert.deepEqual(released, ['propr-kept-run'], 'freed once Fly confirms the Machine gone');
+
+    // Still unreachable at settlement: the holder must not be released (settlement abandons it to recovery).
+    outage = true;
+    const stranded = new FlyMachineSlot(api, config, 'propr-stranded-run', { run: 'stranded', holder: true });
+    await stranded.acquire(AbortSignal.timeout(1000));
+    await stranded.releaseUndeleted('machine-2');
+    await assert.rejects(admission.confirmExecutionGone!('propr-stranded-run'), /stays charged/);
+
+    // A failed deletion whose registration fails is retried the same way at settlement.
+    gone = false;
+    const deleting = new FlyMachineSlot(api, config, 'propr-deleting-run', { run: 'deleting', holder: true });
+    await deleting.acquire(AbortSignal.timeout(1000));
+    await assert.rejects(deleting.destroy('machine-3'), /Fly API unavailable/);
+    outage = false;
+    await admission.confirmExecutionGone!('propr-deleting-run');
+    assert.deepEqual(taken, ['propr-kept-run', 'propr-deleting-run']);
+    // The background deletion that then succeeds frees the entry.
+    destroyFails = false;
+    await deleting.destroy('machine-3');
+    assert.deepEqual(released, ['propr-kept-run', 'propr-deleting-run']);
+
+    // A Machine deleted before settlement leaves no pending handoff.
+    outage = true;
+    destroyFails = true;
+    const recovered = new FlyMachineSlot(api, config, 'propr-recovered-run', { run: 'recovered', holder: true });
+    await recovered.acquire(AbortSignal.timeout(1000));
+    await assert.rejects(recovered.destroy('machine-4'));
+    destroyFails = false;
+    await recovered.destroy('machine-4');
+    await admission.confirmExecutionGone!('propr-recovered-run');
 });
 
 /** A runner whose executions are removed at once. */
