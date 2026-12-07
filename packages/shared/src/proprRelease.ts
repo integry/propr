@@ -312,7 +312,9 @@ export function createFlyMachineUpdateClient(options: {
 }): FlyMachineUpdateClient {
   const fetchImpl = options.fetchImpl ?? fetch;
   const authorization = flyTokenAuthorization(options.token);
-  const url = `${options.baseUrl.replace(/\/+$/, '')}/v1/apps/${encodeURIComponent(options.app)}/machines/${encodeURIComponent(options.machineId)}`;
+  let baseUrl = options.baseUrl;
+  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
+  const url = `${baseUrl}/v1/apps/${encodeURIComponent(options.app)}/machines/${encodeURIComponent(options.machineId)}`;
   const call = async (method: 'GET' | 'POST', body?: unknown): Promise<FlyMachineSnapshot> => {
     const response = await fetchImpl(url, {
       method,
