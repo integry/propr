@@ -62,7 +62,7 @@ Fly bills Sprites for actual CPU and memory usage. Agents spend much of their ti
 You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **Launch an App → From GitHub**, without installing `flyctl` or the ProPR CLI. Fly pulls the released image from Docker Hub, then ProPR's first-visit setup wizard runs in the browser. The dashboard deploys the version pinned in `fly.toml` on the branch or tag you select. An up-to-date `main` gets the latest release once its image is published.
 
 1. In the Fly dashboard, choose **Launch an App → From GitHub**. Pick `integry/propr`, or paste its URL, `https://github.com/integry/propr`. Select the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. You don't need a fork; see [When to fork](#when-to-fork). The repository's root `fly.toml` pins the `docker.io/propr/app:<version>` image and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The instance generates its secrets on first boot.
-2. **Find the setup code in the logs.** ProPR prints a one-time setup code once per boot. It stores only the code's hash, so it never prints the same code again.
+2. **Find the setup code in the logs.** ProPR issues a one-time setup code once per boot and reprints it every minute until it's claimed, so it stays near the end of the logs even if you open them late. It stores only the code's hash, so a restart issues a new code.
    1. **Where to look.** Open the app's page in the Fly dashboard, then **Live Logs** (`https://fly.io/apps/<app>/monitoring`). Wait until the deploy shows the Machine as started.
    2. **What to look for.** The code sits between two banner lines:
 
@@ -75,7 +75,7 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
 
       If the log view has a search or filter box, type `setup code` to find the line.
    3. **From the CLI.** Run `fly logs -a <app> --no-tail | grep -A1 "setup code"`.
-   4. **If the code isn't there**, for example because the line scrolled away before you opened the logs or the Machine restarted, restart the Machine: the app's **Machines** page → **Restart**, or `fly machine restart -a <app>`. Watch Live Logs for a fresh code. Each restart before the claim issues a new code and invalidates the earlier ones, so always use the **most recent** code.
+   4. **If the code isn't there** after a minute, for example because the Machine restarted or the log view lost its place, restart the Machine: the app's **Machines** page → **Restart**, or `fly machine restart -a <app>`. Watch Live Logs for a fresh code. Each restart before the claim issues a new code and invalidates the earlier ones, so always use the **most recent** code.
    5. **If the log says** `setup at https://<app>.fly.dev/setup was already claimed by a browser; continue there`, setup has been claimed. Continue in the browser that claimed it. If you lost that browser session, see [What the instance keeps on the volume](#what-the-instance-keeps-on-the-volume).
 
    The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
