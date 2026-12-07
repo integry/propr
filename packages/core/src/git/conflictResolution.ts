@@ -113,8 +113,14 @@ async function revParse(worktreePath: string, ref: string): Promise<string | nul
     }
 }
 
-/** Leaves the worktree at the pre-merge head with no merge in progress. */
-async function abortLocalMerge(worktreePath: string, previousHeadSha: string): Promise<void> {
+/**
+ * Leaves the worktree at the pre-merge head with no merge in progress.
+ * `restoreTrackedTree` forces a hard reset even when HEAD and MERGE_HEAD already
+ * look pre-merge: once the temporary-commit flow has started, a failure after
+ * {@link commitResolvedMerge}'s soft reset leaves HEAD at the previous head with
+ * merge changes staged and resolver edits in the worktree.
+ */
+async function abortLocalMerge(worktreePath: string, previousHeadSha: string, options: { restoreTrackedTree?: boolean } = {}): Promise<void> {
     const git = createHooklessGit(worktreePath);
     try {
         if (await revParse(worktreePath, 'MERGE_HEAD')) await git.raw(['merge', '--abort']);
@@ -122,7 +128,7 @@ async function abortLocalMerge(worktreePath: string, previousHeadSha: string): P
         logger.warn({ worktreePath, error: (error as Error).message }, 'git merge --abort failed; resetting instead');
     }
     try {
-        if (await revParse(worktreePath, 'HEAD') !== previousHeadSha || await revParse(worktreePath, 'MERGE_HEAD')) {
+        if (options.restoreTrackedTree || await revParse(worktreePath, 'HEAD') !== previousHeadSha || await revParse(worktreePath, 'MERGE_HEAD')) {
             await git.raw(['reset', '--hard', previousHeadSha]);
         }
     } catch (error) {
@@ -299,7 +305,7 @@ async function commitResolvedMerge(worktreePath: string, context: ConflictResolv
 async function resolveAndCommit<R>(
     options: ConflictResolutionOptions<R>,
     context: ConflictResolverContext,
-    relocation: { output: RelocatedLocalFiles | null },
+    relocation: { output: RelocatedLocalFiles | null; enteredTemporaryCommitFlow: boolean },
     preMergeLocalWork: PreMergeLocalWork
 ): Promise<{ status: 'up_to_date'; resolverResult?: R } | { status: 'unresolved'; remainingMarkers: string[]; resolverResult?: R } | { status: 'committed'; resolverResult?: R }> {
     const { worktreePath, conflictedFiles, baseCommit, previousHeadSha } = context;
@@ -319,6 +325,10 @@ async function resolveAndCommit<R>(
                 throw new Error(`Cannot resolve conflicts: the worktree has uncommitted changes to tracked files (${preMergeLocalWork.trackedChanges.slice(0, 5).join(', ')}${preMergeLocalWork.trackedChanges.length > 5 ? ', ...' : ''}); commit or discard them first`);
             }
             relocation.output = await relocateLocalFiles(worktreePath, preMergeLocalWork.untracked);
+            // From here on, rollback must restore the previous head's tree and index outright:
+            // no pre-existing tracked edits remain to lose (refused above), and HEAD alone
+            // does not show whether merge changes are still staged.
+            relocation.enteredTemporaryCommitFlow = true;
             await commitConflictedTree(worktreePath, context, author);
         }
         resolverResult = await options.resolveConflicts(context);
@@ -369,15 +379,15 @@ export async function performConflictResolution<R = unknown>(options: ConflictRe
     const context: ConflictResolverContext = { worktreePath, conflictedFiles, baseCommit, previousHeadSha };
 
     let local: Awaited<ReturnType<typeof resolveAndCommit<R>>>;
-    const relocation: { output: RelocatedLocalFiles | null } = { output: null };
+    const relocation: { output: RelocatedLocalFiles | null; enteredTemporaryCommitFlow: boolean } = { output: null, enteredTemporaryCommitFlow: false };
     try {
         try {
             local = await resolveAndCommit(options, context, relocation, preMergeLocalWork);
         } catch (error) {
-            await abortLocalMerge(worktreePath, previousHeadSha);
+            await abortLocalMerge(worktreePath, previousHeadSha, { restoreTrackedTree: relocation.enteredTemporaryCommitFlow });
             throw error;
         }
-        if (local.status === 'unresolved') await abortLocalMerge(worktreePath, previousHeadSha);
+        if (local.status === 'unresolved') await abortLocalMerge(worktreePath, previousHeadSha, { restoreTrackedTree: relocation.enteredTemporaryCommitFlow });
     } finally {
         // After any abort's hard reset, so restored local files are not overwritten or deleted.
         if (relocation.output) await restoreLocalFiles(worktreePath, relocation.output);

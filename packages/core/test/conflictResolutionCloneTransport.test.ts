@@ -333,3 +333,26 @@ test('clone transport: uncommitted changes to tracked files are refused on confl
     assert.throws(() => git(f.worktree, 'rev-parse', '--verify', '-q', 'MERGE_HEAD'));
     assert.equal(fs.readFileSync(path.join(f.worktree, 'local.ts'), 'utf8'), 'uncommitted edit\n');
 });
+
+test('clone transport: a staging failure after the temporary commit is dropped restores the PR head tree and index', async () => {
+    const f = fixture();
+    writeLocalNotes(f);
+    const prConfig = fs.readFileSync(path.join(f.worktree, 'config.ts'), 'utf8');
+    const pushes: string[] = [];
+    const resolveConflicts = async (context: ConflictResolverContext) => {
+        fs.writeFileSync(path.join(context.worktreePath, 'config.ts'), RESOLVED);
+        // A nested repository without a commit (e.g. left by a scaffolding command): `git add -A` refuses it.
+        git(context.worktreePath, 'init', '-q', 'scaffold');
+        return '';
+    };
+
+    await assert.rejects(performConflictResolution(options(f, resolveConflicts, pushes)), /does not have a commit checked out/);
+
+    assert.deepEqual(pushes, []);
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.prHead);
+    assert.throws(() => git(f.worktree, 'rev-parse', '--verify', '-q', 'MERGE_HEAD'));
+    assert.equal(git(f.worktree, 'diff', '--cached', '--name-only'), '', 'no merge changes stay staged');
+    assert.equal(git(f.worktree, 'status', '--porcelain', '--untracked-files=no'), '', 'tracked files match the PR head');
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'config.ts'), 'utf8'), prConfig);
+    assert.equal(fs.readFileSync(path.join(f.worktree, NOTES), 'utf8'), 'my local notes\n', 'the relocated local file is restored');
+});
