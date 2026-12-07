@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { DEPENDENCY_LINKS_READBACK_KEY, assertPlanDeletable, cancelPendingPlanStart, listPlanPrerequisites, PlanPrerequisiteError, readPlanWaitingState, setPlanPrerequisites, type PrerequisiteCandidate, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
+import { DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, summarizePlanDependencyLinks } from '@propr/core';
 import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
-import type { McpPrincipal } from './policy.js';
 import { callWorkflow } from './adapter.js';
-import { type McpTool, type ToolDeps, addPlanImplementationTool, TERMINAL_PLAN_STATUSES, DELETABLE_PLAN_STATUSES, planScopeShape, planShape, mutationShape, pageShape, repositorySchema, textSchema, idSchema, ok, workflow, markMergedPullRequests } from './tools.js';
+import { type McpTool, type ToolDeps, addPlanImplementationTool, TERMINAL_PLAN_STATUSES, planScopeShape, planShape, mutationShape, pageShape, repositorySchema, textSchema, idSchema, ok, workflow, markMergedPullRequests } from './tools.js';
 import { planRelationLimit, summarizePlan } from './listSummaries.js';
 import { getCurrentPlanCause, getPlanRevision, listPlanRevisions, restorePlanRevision } from '../routes/plannerHelpers/planRevisions.js';
 import { classifyError, type McpErrorStage } from './errorEnvelope.js';
@@ -17,33 +16,10 @@ import { linkPublishedDependencies, prepareMcpPlan, publicationPlanItems, record
 import { activePublication as parseActivePublication, findMarkedIssue, parseContextConfig, partialPublication, publicationLeaseLapsed, publicationLeaseLapsesAt, publicationSummary, publicationOwner, publicationOwnerStopped, withinPublicationLease, PUBLICATION_LEASE_EXPIRED, PUBLICATION_LEASE_MS, type ActivePublication, type PublishedIssue } from './planPublication.js';
 import { McpOperations } from './operations.js';
 import { addPlanQueueTools } from './toolsPlanQueue.js';
+import { addCancelPlanStartTool, applyPlanPrerequisites, dependsOnPlansSchema } from './toolsPlanPrerequisites.js';
+import { addDeletePlanTool } from './toolsPlanDelete.js';
 
 export { planEpicDispatch } from './epicDispatchPolicy.js';
-
-function staleDeleteRevision(currentRevision: number): McpError {
-  return new McpError('STALE_REVISION', 'Plan revision changed. Read it again, or omit expectedRevision to delete the current revision.', 409,
-    { stage: 'precondition', details: { currentRevision } });
-}
-
-function planNotDeletable(status: string, currentRevision: number): McpError {
-  return new McpError('PLAN_NOT_DELETABLE', `Plan cannot be deleted while its status is "${status}". Wait for it to become idle or reach a terminal status.`, 409,
-    { stage: 'precondition', details: { status, currentRevision, deletableStatuses: [...DELETABLE_PLAN_STATUSES] } });
-}
-
-/** A refused prerequisite change or deletion, as the MCP error envelope. */
-function prerequisiteError(error: unknown): unknown {
-  if (!(error instanceof PlanPrerequisiteError)) return error;
-  return new McpError(error.code, error.message, error.status, { stage: 'precondition', ...(error.details ? { details: error.details } : {}) });
-}
-
-/** The plan access rule for a prerequisite: the caller's own plan, in a repository of the caller's grant. */
-function canReadPlan(principal: McpPrincipal) {
-  const repositories = new Set(principal.grant.repositories.map(repository => repository.toLowerCase()));
-  return (candidate: PrerequisiteCandidate) => candidate.user_id === principal.user.id && repositories.has(candidate.repository.toLowerCase());
-}
-
-const dependsOnPlansSchema = z.array(z.uuid()).max(20)
-  .describe('Ids of your plans (any repository of this grant) that must land before this plan starts. Replaces the list; [] clears it. Only while the plan has not started; a self-dependency or a cycle is refused.');
 
 const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner: 'user_id' };
 const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
@@ -137,7 +113,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         await tx('task_drafts').insert({ draft_id: id, user_id: principal.user.id, repository: args.repository, name: args.name, initial_prompt: args.prompt,
           plan_json: prepared ? prepared.serialized : null, plan_cause: prepared ? 'manual_edit' : null, status });
         if (todoIds.length) await tx('repo_todos').whereIn('todo_id', todoIds).update({ linked_draft_id: id, updated_at: tx.fn.now() });
-        if (args.dependsOnPlans?.length) await setPlanPrerequisites(id, args.dependsOnPlans, { database: tx, canRead: canReadPlan(principal) }).catch(error => { throw prerequisiteError(error); });
+        if (args.dependsOnPlans?.length) await applyPlanPrerequisites(id, args.dependsOnPlans, principal, tx);
       });
       return ok({ planId: id, revision: 0, status, ...(args.dependsOnPlans ? { dependsOnPlans: await listPlanPrerequisites(id, { database: db }) } : {}) });
     } });
@@ -157,16 +133,12 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           updated_at: tx.fn.now(), mcp_revision: args.expectedRevision + 1,
         });
         if (!changed) throw new McpError('STALE_REVISION', 'Plan changed or an operation is active. Read it again before updating.', 409);
-        if (args.dependsOnPlans !== undefined) await setPlanPrerequisites(args.planId, args.dependsOnPlans, { database: tx, canRead: canReadPlan(principal) }).catch(error => { throw prerequisiteError(error); });
+        if (args.dependsOnPlans !== undefined) await applyPlanPrerequisites(args.planId, args.dependsOnPlans, principal, tx);
       });
       return ok({ planId: args.planId, revision: args.expectedRevision + 1,
         ...(args.dependsOnPlans !== undefined ? { dependsOnPlans: await listPlanPrerequisites(args.planId, { database: db }) } : {}) });
     } });
-  tools.push({ name: 'cancel_plan_start', description: 'Cancel the waiting start of your plan: the start implement_plan stored while a prerequisite plan had not landed is removed, nothing is dispatched, and the plan is as it was before. cancelled is false when no start was waiting.', scope: 'execute', target,
-    schema: z.object({ ...mutationShape, ...planShape }).strict(), run: async ({ args }) => {
-      const cancelled = await cancelPendingPlanStart(args.planId, { database: db });
-      return ok({ planId: args.planId, cancelled });
-    } });
+  addCancelPlanStartTool(tools, deps, target);
   tools.push({ name: 'list_plan_revisions', description: 'List earlier versions of your plan, newest first, with their task titles. Every generation, refinement, edit or restore keeps the plan it replaced.', scope: 'read', readOnly: true,
     schema: z.object(planShape).strict(), target, run: async ({ args }) => {
       const revisions = await listPlanRevisions(db, args.planId);
@@ -186,29 +158,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       if (!result.restored) throw new McpError('STALE_REVISION', 'Plan changed, is busy or was already published. Read it again before restoring.', 409);
       return ok({ planId: args.planId, revision: result.revision, status: 'review', plan: result.plan });
     } });
-  tools.push({ name: 'delete_plan', description: 'Delete your plan when it is idle (draft, review, approved) or terminal (failed, merged). Plans that are generating, refining or executing published work cannot be deleted, nor can a plan another plan lists in dependsOnPlans (PLAN_HAS_DEPENDENTS, details.dependents). expectedRevision is optional: when given it must match the current revision, otherwise the current revision is deleted.', scope: 'plan', target,
-    schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0).optional()
-      .describe('Optional guard. When supplied, the delete is refused with STALE_REVISION unless it matches the current revision.') }).strict(), run: async ({ principal, args }) => {
-      const owned = { draft_id: args.planId, user_id: principal.user.id };
-      const current = await db('task_drafts').where(owned).first('status', 'mcp_revision');
-      if (!current) throw new McpError('NOT_FOUND', 'Plan not found.', 404);
-      const revision = Number(current.mcp_revision ?? 0);
-      const status = current.status ?? 'draft';
-      if (args.expectedRevision !== undefined && args.expectedRevision !== revision) throw staleDeleteRevision(revision);
-      if (!(DELETABLE_PLAN_STATUSES as readonly string[]).includes(status)) throw planNotDeletable(status, revision);
-      // A plan another plan waits for cannot be deleted; the error lists the dependents.
-      await assertPlanDeletable(args.planId, { database: db }).catch(error => { throw prerequisiteError(error); });
-      // Delete exactly the state just checked, so a concurrent transition is reported instead of lost.
-      const removed = await db('task_drafts').where({ ...owned, mcp_revision: current.mcp_revision }).whereRaw(`coalesce(status, 'draft') in (${DELETABLE_PLAN_STATUSES.map(() => '?').join(', ')})`, [...DELETABLE_PLAN_STATUSES]).delete();
-      if (!removed) {
-        const latest = await db('task_drafts').where(owned).first('status', 'mcp_revision');
-        if (!latest) return ok({ planId: args.planId, deleted: true });
-        const latestStatus = latest.status ?? 'draft';
-        if (!(DELETABLE_PLAN_STATUSES as readonly string[]).includes(latestStatus)) throw planNotDeletable(latestStatus, Number(latest.mcp_revision ?? 0));
-        throw staleDeleteRevision(Number(latest.mcp_revision ?? 0));
-      }
-      return ok({ planId: args.planId, deleted: true });
-    } });
+  addDeletePlanTool(tools, deps, target);
   workflow(tools, { name: 'generate_plan', description: 'Start generating a plan with a configured model. Poll the plan for progress.', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, generationModel: idSchema, baseBranch: idSchema.optional(), granularity: z.enum(['single', 'balanced', 'granular']).default('balanced') }).strict() }, planner.generate, args => ({ body: { draftId: args.planId, generationModel: args.generationModel, baseBranch: args.baseBranch, granularity: args.granularity } }));
   tools.push({ name: 'refine_plan', description: 'Refine your current plan with an instruction and exact revision.', scope: 'plan', target,

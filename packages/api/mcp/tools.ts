@@ -761,7 +761,8 @@ function activeEpicQueueRefusal(queue: NonNullable<Awaited<ReturnType<typeof get
 
 /** The start request a waiting plan stores: the `implement_plan` arguments and who asked, without the idempotency key. */
 function storedPlanStart(principal: McpPrincipal, args: Args) {
-  const { idempotencyKey: _idempotencyKey, ...request } = args;
+  const request: Args = { ...args };
+  delete request.idempotencyKey;
   return { source: 'mcp' as const, args: request,
     requestedBy: { userId: principal.user.id, login: principal.user.login || null, grantId: principal.grant.id, grant: principal.grant } };
 }
