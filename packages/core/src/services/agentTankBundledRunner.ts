@@ -540,10 +540,16 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
     const run = await runRemoteBundledProbes(sources, options);
     if (run.issue) lastProbeIssue = run.issue;
     if (run.results.length > 0) {
-        const measured = run.results.reduce<BundledRunResult>((merged, result) => ({
-            agents: { ...merged.agents, ...parseBundledAgentTankOutput(result.stdout) },
-            aliases: { ...merged.aliases, ...result.aliases },
-        }), { agents: {}, aliases: {} });
+        // Each runtime's entries carry the time its own probe returned, not the end of the run.
+        const measured = run.results.reduce<BundledRunResult & { measuredAt: Record<string, number> }>((merged, result) => {
+            const agents = parseBundledAgentTankOutput(result.stdout);
+            const measuredAt = Object.fromEntries(Object.keys(agents).map(provider => [provider, result.measuredAt]));
+            return {
+                agents: { ...merged.agents, ...agents },
+                aliases: { ...merged.aliases, ...result.aliases },
+                measuredAt: { ...merged.measuredAt, ...measuredAt },
+            };
+        }, { agents: {}, aliases: {}, measuredAt: {} });
         return { ...measured, retained: retainCachedEntries(cached, run.retained) };
     }
     return run.skipped ? SKIPPED : undefined;

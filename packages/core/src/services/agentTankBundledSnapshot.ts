@@ -36,8 +36,13 @@ export interface RetainedEntries extends BundledRunResult {
     capturedAt: Record<string, number>;
 }
 
-/** A run's measurements, plus the entries it kept for accounts it did not measure. */
-export type MeasuredRun = BundledRunResult & { retained?: RetainedEntries };
+/**
+ * A run's measurements, plus the entries it kept for accounts it did not measure.
+ * `measuredAt` (provider -> time) records when each measurement was taken when
+ * the run probed runtimes one after another; a provider without one was
+ * measured when the run finished.
+ */
+export type MeasuredRun = BundledRunResult & { retained?: RetainedEntries; measuredAt?: Record<string, number> };
 
 /** When `provider`'s entry in `snapshot` was measured. */
 export function entryCapturedAt(snapshot: CachedSnapshot, provider: string): number {
@@ -61,11 +66,11 @@ export function retainCachedEntries(cached: CachedSnapshot | undefined, retained
     return kept;
 }
 
-/** Merge a run's measurements with the entries it kept, each with its own capture time. */
+/** Merge a run's measurements with the entries it kept, each with its own measurement time. */
 export function toCachedSnapshot(result: MeasuredRun, now: number): CachedSnapshot {
     const retained = result.retained ?? { agents: {}, aliases: {}, capturedAt: {} };
     const providerCapturedAt: Record<string, number> = { ...retained.capturedAt };
-    for (const provider of Object.keys(result.agents)) providerCapturedAt[provider] = now;
+    for (const provider of Object.keys(result.agents)) providerCapturedAt[provider] = result.measuredAt?.[provider] ?? now;
     const agents = { ...retained.agents, ...result.agents };
     const aliases = { ...retained.aliases, ...result.aliases };
     const times = Object.keys(agents).map(provider => providerCapturedAt[provider] ?? now);

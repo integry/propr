@@ -373,6 +373,30 @@ test('a runtime skipped inside its interval keeps its cached entry while another
     assert.deepEqual(getBundledStatusesForDelta(), { claude }, 'the kept entry does not pass for a new measurement');
 });
 
+test('each runtime\'s entries carry the time its own probe returned, not when a slower runtime finished', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    const { api, calls } = machinesStub();
+    // The Sprite probe returns Claude at once; provisioning the Fly Machine for Codex then takes minutes.
+    const create = api.create.bind(api);
+    api.create = async launch => { clock += 5 * 60_000; return create(launch); };
+    useSpritesAndFly(stub, api);
+
+    const codex = { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null };
+    const claude = { name: 'claude', usage: { session: { percent: 42 } }, error: null };
+    const startedAt = clock;
+    assert.deepEqual(await refreshBundledStatuses({ force: true }), { claude, codex });
+    assert.equal(stub.calls.acquired.length, 1);
+    assert.equal(calls.created.length, 1);
+
+    // Claude was measured five minutes ago: too old for a per-call delta, whatever Fly did since.
+    assert.equal(getBundledStatusForAlias('claude', { maxAgeMs: 60_000 }), undefined);
+    assert.deepEqual(getBundledStatusForAlias('claude', { maxAgeMs: clock - startedAt }), claude);
+    assert.deepEqual(getBundledStatusForAlias('codex', { maxAgeMs: 60_000 }), codex);
+    assert.deepEqual(getBundledStatusesForDelta(), { codex }, 'the earlier measurement does not pass for a fresh one');
+});
+
 test('a runtime whose probe fails keeps its cached entry while another runtime replaces its own', async () => {
     const stub = spriteStub();
     const { api } = machinesStub();

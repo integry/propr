@@ -40,8 +40,12 @@ export interface BundledRemoteSource {
 }
 
 export interface RemoteBundledRun {
-    /** Agent Tank output of each probe that ran, with the alias inspected per provider. */
-    results: Array<{ stdout: string; aliases: Record<string, string> }>;
+    /**
+     * Agent Tank output of each probe that ran, with the alias inspected per
+     * provider and when that probe returned: runtimes are probed one after
+     * another, so a later, slower one must not make this measurement look newer.
+     */
+    results: Array<{ stdout: string; aliases: Record<string, string>; measuredAt: number }>;
     /** At least one runtime started nothing (throttled, no capacity, idle drain). */
     skipped: boolean;
     /**
@@ -153,7 +157,7 @@ export async function runRemoteBundledProbes(
     const run: RemoteBundledRun = { results: [], skipped: false, retained: {} };
     for (const group of groups.values()) {
         const outcome = await runGroup(group.backend, group.sources, operator);
-        if (outcome.status === 'ok') run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases });
+        if (outcome.status === 'ok') run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now() });
         else {
             if (outcome.status === 'skipped') run.skipped = true;
             if (outcome.issue) issues.add(outcome.issue);
