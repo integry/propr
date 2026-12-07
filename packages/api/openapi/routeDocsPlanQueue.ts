@@ -68,7 +68,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'DELETE /api/planner/drafts/:id/pending-start': {
     operationId: 'cancelPlanWaitingStart',
     summary: 'Cancel a plan\'s waiting start',
-    description: 'Removes the start stored while a prerequisite plan had not landed; nothing is dispatched and the plan is as it was before. `cancelled` is false when no start was waiting.',
+    description: 'Removes the start stored while a prerequisite plan had not landed; nothing is dispatched and the plan is as it was before. `cancelled` is false when no start was waiting, or when its prerequisites have landed and the automatic start is already running.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     responses: {
@@ -130,7 +130,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/planner/drafts/:id/execution-queue': {
     operationId: 'queueRemainingPlanIssues',
     summary: 'Queue the remaining plan issues behind the running ones',
-    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors. While one of the plan\'s prerequisite plans (`dependsOnPlans`) has not landed nothing is queued: the request is stored (replacing one already stored) and the answer is 202 `waiting` with the prerequisites it waits for. When the last one lands, the stored request runs exactly as if it were sent then; a refusal then leaves the plan not waiting, with one Inbox notification and one `plan` / `start_refused` event. `DELETE …/pending-start` cancels it.',
+    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors. While one of the plan\'s prerequisite plans (`dependsOnPlans`) has not landed nothing is queued: the request is stored (replacing one already stored) and the answer is 202 `waiting` with the prerequisites it waits for. Before storing it the route checks that the start would chain (epic or auto-merge) and that the plan has pending issues. When the last one lands, the requester\'s access is checked again (a revoked membership refuses it with `ACCESS_REVOKED`) and the stored request runs as if it were sent then; when nothing is running then, it starts the plan instead: the first pending issue is implemented with the stored settings and the remaining ones are queued behind it. A refusal leaves the plan not waiting, with one Inbox notification and one `plan` / `start_refused` event. `DELETE …/pending-start` cancels it until the automatic start begins.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     requestBody: { schema: QueueRemainingRequest },

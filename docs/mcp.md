@@ -481,13 +481,18 @@ it waits for; `get_plan.waitingStart` shows it (`source`, `requestedAt`,
 `issues`, `waitingFor`). Another `implement_plan` while waiting replaces the
 stored request (`replaced: true`); `cancel_plan_start` removes it. When the last
 prerequisite lands, ProPR runs the stored `implement_plan` call again, as you,
-under the grant that made it, with a new idempotency key: scopes, repository
+under the grant that made it, with a new idempotency key (`plan-start-` and
+the start's execution id): scopes, repository
 access, the preflight, the spend ceiling and the pause rules apply as they are
 then. A paused plan waits until `resume_plan`. A refused automatic start leaves
 the plan not waiting, with one Inbox notification and one `plan` /
 `start_refused` event (`code`, `reason`); a grant revoked or expired in the
 meantime refuses it too. The recovery sweep starts waiting plans whose landing
-it finds was not acted on. When every prerequisite has already landed,
+it finds was not acted on, and finishes an automatic start interrupted by a
+stop: the request stays stored until the start's outcome is recorded, and the
+recovery reuses the same idempotency key, so a call that already ran is
+replayed, not repeated. `cancel_plan_start` does not cancel a start that is
+already running. When every prerequisite has already landed,
 `implement_plan` behaves exactly as without prerequisites.
 
 With `implement_plan` and `useEpic: true`, `epicExecution` defaults to

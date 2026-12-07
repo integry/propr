@@ -8,9 +8,13 @@
  * ceiling and the pause rules apply then. A paused plan is not started; resuming it starts it.
  *
  * The stored request is claimed with a compare-and-swap before it runs, so it starts at most once
- * however many processes see the landing. A refused automatic start leaves the plan not waiting,
- * with one Inbox notification and one `plan` / `start_refused` event.
+ * however many processes see the landing. The claim stays stored (with a stable execution identity
+ * and the plan's start state when claimed) until the start's outcome is recorded, so a process that
+ * stops between the claim and that record does not lose the request: once the claim's lease lapses,
+ * the recovery sweep finishes it (see `startWaitingPlan`). A refused automatic start leaves the plan
+ * not waiting, with one Inbox notification and one `plan` / `start_refused` event.
  */
+import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
@@ -34,8 +38,10 @@ export interface PlanStartRequest {
     /**
      * Who asked: the start runs on their behalf. `grantId` is the MCP grant of an `mcp` start and
      * `grant` the snapshot of a grant the instance does not store (a Connect delegation).
+     * `membershipSource` is how a `rest` requester was an instance member when they asked; the
+     * automatic start refuses it when that membership has since been revoked.
      */
-    requestedBy: { userId: string; login?: string | null; grantId?: string | null; grant?: unknown };
+    requestedBy: { userId: string; login?: string | null; grantId?: string | null; grant?: unknown; membershipSource?: string | null };
     /** ISO timestamp, set when the request is stored. */
     requestedAt?: string;
 }
@@ -53,10 +59,42 @@ export interface PlanWaitingState {
 }
 
 /**
+ * A claimed start: the stored request is being run. `id` is the start's stable execution identity
+ * (a recovered claim keeps it); `pendingIssues` and `executionId` are the plan's start state when it
+ * was claimed, the evidence a recovery compares to tell a start that already dispatched.
+ */
+export interface PlanStartClaim {
+    id: string;
+    claimedAt: string;
+    pendingIssues: number[];
+    executionId: string | null;
+}
+
+/** A stored request, with its claim once one is running it. */
+interface StoredPlanStart extends PlanStartRequest { claim?: PlanStartClaim }
+
+/** Which execution of a stored start the runner performs. */
+export interface PlanStartExecution {
+    /** Stable across a recovery: the same start keeps it, so a runner can make its dispatch idempotent on it. */
+    claimId: string;
+    /** True when a claim interrupted in another (stopped) process is being finished. */
+    recovered: boolean;
+}
+
+/**
  * Runs a stored start. Registered by the process that owns the start path (the API server);
  * throwing refuses the start, and the error's `code` and message are recorded as the reason.
  */
-export type PlanStartRunner = (draftId: string, request: PlanStartRequest) => Promise<void>;
+export type PlanStartRunner = (draftId: string, request: PlanStartRequest, execution: PlanStartExecution) => Promise<void>;
+
+/**
+ * How long a claim belongs to the process that took it. A claim older than this whose process does
+ * not run it any more (it stopped) is recovered by the next landing, resume or sweep.
+ */
+export const PLAN_START_CLAIM_LEASE_MS = 10 * 60_000;
+
+/** Claims this process is running now; never recovered here, however long they take. */
+const runningClaims = new Set<string>();
 
 let runner: PlanStartRunner | null = null;
 
@@ -71,10 +109,10 @@ export function getPlanStartRunner(): PlanStartRunner | null {
 
 interface DatabaseOption { database?: Knex }
 
-function parseRequest(raw: unknown): PlanStartRequest | null {
+function parseRequest(raw: unknown): StoredPlanStart | null {
     if (typeof raw !== 'string' || !raw) return null;
     try {
-        const parsed = JSON.parse(raw) as PlanStartRequest;
+        const parsed = JSON.parse(raw) as StoredPlanStart;
         if (!parsed || typeof parsed !== 'object' || (parsed.source !== 'mcp' && parsed.source !== 'rest') || !parsed.args || !parsed.requestedBy?.userId) return null;
         return parsed;
     } catch {
@@ -82,10 +120,34 @@ function parseRequest(raw: unknown): PlanStartRequest | null {
     }
 }
 
-/** The stored start request, or null when the plan is not waiting. */
-export async function getPendingPlanStart(draftId: string, { database = db }: DatabaseOption = {}): Promise<PlanStartRequest | null> {
+function withoutClaim(stored: StoredPlanStart): PlanStartRequest {
+    const request: StoredPlanStart = { ...stored };
+    delete request.claim;
+    return request;
+}
+
+async function readStoredStart(draftId: string, database: Knex): Promise<{ raw: string; stored: StoredPlanStart } | null> {
     const row = await database('task_drafts').where({ draft_id: draftId }).first('pending_start') as { pending_start?: unknown } | undefined;
-    return parseRequest(row?.pending_start);
+    const stored = parseRequest(row?.pending_start);
+    return stored ? { raw: row!.pending_start as string, stored } : null;
+}
+
+/** The stored start request, or null when the plan is not waiting (none is stored, or a claimed one is being started). */
+export async function getPendingPlanStart(draftId: string, { database = db }: DatabaseOption = {}): Promise<PlanStartRequest | null> {
+    const found = await readStoredStart(draftId, database);
+    return found && !found.stored.claim ? withoutClaim(found.stored) : null;
+}
+
+/** The claim of a stored start being run (or interrupted), or null. */
+export async function getPlanStartClaim(draftId: string, { database = db }: DatabaseOption = {}): Promise<PlanStartClaim | null> {
+    return (await readStoredStart(draftId, database))?.stored.claim ?? null;
+}
+
+/** Removes a stored request that is not claimed (compare-and-swap); a claimed one is left to its start. */
+async function clearUnclaimedStart(draftId: string, database: Knex): Promise<boolean> {
+    const found = await readStoredStart(draftId, database);
+    if (!found || found.stored.claim) return false;
+    return await database('task_drafts').where({ draft_id: draftId, pending_start: found.raw }).update({ pending_start: null }) > 0;
 }
 
 /** The plan's waiting state, or null when no start is stored. */
@@ -115,7 +177,8 @@ export async function gateWaitingPlanStart(draftId: string, request: PlanStartRe
     { database = db, now = Date.now }: DatabaseOption & { now?: () => number } = {}): Promise<PlanStartGate> {
     const waitingFor = await unlandedPlanPrerequisites(draftId, { database });
     if (!waitingFor.length) {
-        await database('task_drafts').where({ draft_id: draftId }).whereNotNull('pending_start').update({ pending_start: null });
+        // A claimed request is not cleared: its start is running (or is recovered), and its outcome releases it.
+        await clearUnclaimedStart(draftId, database);
         return { waiting: false };
     }
     const requestedAt = new Date(now()).toISOString();
@@ -125,7 +188,8 @@ export async function gateWaitingPlanStart(draftId: string, request: PlanStartRe
             { repository?: string; pending_start?: unknown } | undefined;
         if (!draft?.repository) throw new Error('Plan not found');
         await trx('task_drafts').where({ draft_id: draftId }).update({ pending_start: JSON.stringify(stored) });
-        const wasStored = Boolean(parseRequest(draft.pending_start));
+        const previous = parseRequest(draft.pending_start);
+        const wasStored = Boolean(previous && !previous.claim);
         await appendRepositoryEvent(trx, {
             repository: draft.repository, domain: 'plan', type: 'waiting', entityId: draftId, planId: draftId,
             payload: { waitingFor: waitingFor.map(prerequisite => prerequisite.planId), source: request.source, replaced: wasStored },
@@ -136,49 +200,107 @@ export async function gateWaitingPlanStart(draftId: string, request: PlanStartRe
     return { waiting: true, replaced, waitingFor, requestedAt };
 }
 
-/** Cancels a waiting start: the stored request is removed and the plan is as it was before. */
+/**
+ * Cancels a waiting start: the stored request is removed and the plan is as it was before. A start
+ * already claimed (its prerequisites landed and it is being started) is not cancelled.
+ */
 export async function cancelPendingPlanStart(draftId: string, { database = db }: DatabaseOption = {}): Promise<boolean> {
-    const changed = await database('task_drafts').where({ draft_id: draftId }).whereNotNull('pending_start').update({ pending_start: null });
-    return changed > 0;
+    return clearUnclaimedStart(draftId, database);
 }
 
-/** What one attempt to start a waiting plan did. */
-export type WaitingStartOutcome = 'started' | 'refused' | 'not_waiting' | 'not_ready' | 'paused' | 'no_runner';
+/** What one attempt to start a waiting plan did. `claimed`: another attempt holds the start now. */
+export type WaitingStartOutcome = 'started' | 'refused' | 'not_waiting' | 'not_ready' | 'paused' | 'no_runner' | 'claimed';
 
 export interface StartWaitingPlanOptions extends DatabaseOption {
     log?: Log;
     /** Overrides the registered runner (tests). */
     run?: PlanStartRunner;
+    /** The clock claims are dated and their leases judged by (tests). */
+    now?: () => number;
+}
+
+type DraftRow = { pending_start?: string | null; paused?: unknown; repository?: string; user_id?: string | null; name?: string | null };
+
+/** The plan's start state: the evidence a recovered claim compares with the one it recorded. */
+async function readStartEvidence(draftId: string, database: Knex): Promise<Pick<PlanStartClaim, 'pendingIssues' | 'executionId'>> {
+    const pending = await database('plan_issues').where({ draft_id: draftId, status: 'pending' }).orderBy('issue_number').select('issue_number') as Array<{ issue_number: number }>;
+    const queue = await database('epic_execution_queues').where({ draft_id: draftId, status: 'active' }).first('execution_id') as { execution_id?: string } | undefined;
+    return { pendingIssues: pending.map(row => Number(row.issue_number)), executionId: queue?.execution_id ?? null };
+}
+
+/**
+ * Whether the plan has started since the claim recorded its state: an issue pending then was
+ * dispatched (a closed one is no evidence), or an execution that was not active then is.
+ */
+async function startObservedSince(draftId: string, claim: PlanStartClaim, database: Knex): Promise<boolean> {
+    const current = await readStartEvidence(draftId, database);
+    if (current.executionId && current.executionId !== claim.executionId) return true;
+    if (!claim.pendingIssues.length) return false;
+    const rows = await database('plan_issues').where({ draft_id: draftId }).whereIn('issue_number', claim.pendingIssues).select('status') as Array<{ status: string }>;
+    return rows.some(row => row.status !== 'pending' && row.status !== 'closed');
+}
+
+/** Releases a claim once its outcome is recorded (compare-and-swap: a newer request is kept). */
+async function releaseClaim(draftId: string, claimedRaw: string, database: Knex): Promise<void> {
+    await database('task_drafts').where({ draft_id: draftId, pending_start: claimedRaw }).update({ pending_start: null });
 }
 
 /**
  * Starts a waiting plan from its stored request once every prerequisite has landed and the plan is
- * not paused. The request is claimed (cleared under a compare-and-swap) before it runs, so it runs
- * once. A refusal is recorded with one notification and one `start_refused` event.
+ * not paused. The request is claimed under a compare-and-swap before it runs, so it runs once; the
+ * claim stays stored, with a stable execution identity, until the start's outcome is recorded.
+ *
+ * A claim whose lease has lapsed and that no attempt in this process runs was interrupted (its
+ * process stopped). It is recovered under the same identity: when the plan's state shows the start
+ * already dispatched it is only released, otherwise the start runs again (`recovered: true`), which
+ * a runner can make idempotent on the identity. A refusal is recorded (one notification and one
+ * `start_refused` event) before the claim is released.
  */
-export async function startWaitingPlan(draftId: string, { database = db, log = logger, run }: StartWaitingPlanOptions = {}): Promise<WaitingStartOutcome> {
+export async function startWaitingPlan(draftId: string, { database = db, log = logger, run, now = Date.now }: StartWaitingPlanOptions = {}): Promise<WaitingStartOutcome> {
     const draft = await database('task_drafts').where({ draft_id: draftId })
-        .first('pending_start', 'paused', 'repository', 'user_id', 'name') as
-        { pending_start?: string | null; paused?: unknown; repository?: string; user_id?: string | null; name?: string | null } | undefined;
-    const request = parseRequest(draft?.pending_start);
-    if (!draft || !request) return 'not_waiting';
+        .first('pending_start', 'paused', 'repository', 'user_id', 'name') as DraftRow | undefined;
+    const stored = parseRequest(draft?.pending_start);
+    if (!draft || !stored) return 'not_waiting';
     if (draft.paused) return 'paused';
-    if ((await unlandedPlanPrerequisites(draftId, { database })).length) return 'not_ready';
+    const claim = stored.claim;
+    if (claim && (runningClaims.has(claim.id) || now() - Date.parse(claim.claimedAt) < PLAN_START_CLAIM_LEASE_MS)) return 'claimed';
+    if (!claim && (await unlandedPlanPrerequisites(draftId, { database })).length) return 'not_ready';
     const start = run ?? runner;
     if (!start) {
         log.info({ draftId }, 'A waiting plan is ready to start, but this process has no start runner; another process will start it');
         return 'no_runner';
     }
-    const claimed = await database('task_drafts').where({ draft_id: draftId, pending_start: draft.pending_start! }).update({ pending_start: null });
-    if (!claimed) return 'not_waiting';
-    try {
-        await start(draftId, request);
-        log.info({ draftId, source: request.source }, 'Started a waiting plan: its prerequisites have landed');
+    if (claim && await startObservedSince(draftId, claim, database)) {
+        // The interrupted start dispatched before its outcome was recorded: running it again would start the plan twice.
+        await releaseClaim(draftId, draft.pending_start!, database);
+        log.info({ draftId, claimId: claim.id }, 'An interrupted automatic start of a waiting plan had already started it');
         return 'started';
+    }
+    const next: PlanStartClaim = claim ? { ...claim, claimedAt: new Date(now()).toISOString() }
+        : { id: randomUUID(), claimedAt: new Date(now()).toISOString(), ...await readStartEvidence(draftId, database) };
+    const claimedRaw = JSON.stringify({ ...withoutClaim(stored), claim: next });
+    const taken = await database('task_drafts').where({ draft_id: draftId, pending_start: draft.pending_start! }).update({ pending_start: claimedRaw });
+    if (!taken) return 'claimed';
+    return runClaimedStart({ draftId, draft, request: withoutClaim(stored), claim: next, claimedRaw, recovered: Boolean(claim), start, database, log });
+}
+
+async function runClaimedStart({ draftId, draft, request, claim, claimedRaw, recovered, start, database, log }: {
+    draftId: string; draft: DraftRow; request: PlanStartRequest; claim: PlanStartClaim; claimedRaw: string; recovered: boolean;
+    start: PlanStartRunner; database: Knex; log: Log;
+}): Promise<WaitingStartOutcome> {
+    runningClaims.add(claim.id);
+    try {
+        await start(draftId, request, { claimId: claim.id, recovered });
     } catch (error) {
         await recordStartRefusal({ draftId, draft, request, error, database, log });
+        await releaseClaim(draftId, claimedRaw, database);
         return 'refused';
+    } finally {
+        runningClaims.delete(claim.id);
     }
+    await releaseClaim(draftId, claimedRaw, database);
+    log.info({ draftId, source: request.source, claimId: claim.id, recovered }, 'Started a waiting plan: its prerequisites have landed');
+    return 'started';
 }
 
 function refusalOf(error: unknown): { code: string; reason: string } {
@@ -235,7 +357,8 @@ const SWEEP_LIMIT = 25;
 
 /**
  * Recovery sweep: starts waiting plans whose prerequisites have all landed and that are not paused,
- * so a landing hook that never ran (another process, a crash) is repaired.
+ * so a landing hook that never ran (another process, a crash) is repaired, and finishes claims a
+ * stopped process left (see `startWaitingPlan`).
  */
 export async function startReadyWaitingPlans(options: StartWaitingPlanOptions = {}): Promise<{ started: number; refused: number }> {
     const database = options.database ?? db;

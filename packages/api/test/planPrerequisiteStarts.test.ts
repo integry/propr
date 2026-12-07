@@ -103,6 +103,8 @@ const implement = (extra: Record<string, unknown> = {}) => call('implement_plan'
   issues: [10, 20], models, useEpic: true, runUltrafix: true, ultrafixMaxCycles: 4, ...extra });
 const land = (draftId: string) => core.recordPlanLanding({ draftId, baseBranch: null, epicPrNumber: null, mergeSha: null });
 const settle = () => new Promise(resolve => setImmediate(resolve));
+const restRunner: core.PlanStartRunner = (draftId, request, execution) => request.source === 'mcp'
+  ? runStoredMcpStart(draftId, request, execution) : runStoredQueueStart(draftId, request);
 
 function response() {
   const res = { statusCode: 200, body: undefined as unknown,
@@ -112,12 +114,12 @@ function response() {
 
 beforeEach(async () => {
   for (const table of ['repository_events', 'task_draft_dependencies', 'epic_execution_queues',
-    'plan_issues', 'task_drafts', 'mcp_records', 'mcp_operations']) await database(table).delete();
+    'plan_issues', 'task_drafts', 'mcp_records', 'mcp_operations', 'instance_members']) await database(table).delete();
   core.clearPlanLandedSubscribers();
   core.uninstallPlanPrerequisiteStarts();
   // The real runner, as the API server registers it, over this test's tool catalog.
   setMcpStartContext(async () => ({ deps, catalog: tools }));
-  core.setPlanStartRunner((draftId, request) => runStoredMcpStart(draftId, request));
+  core.setPlanStartRunner((draftId, request, execution) => runStoredMcpStart(draftId, request, execution));
   core.installPlanPrerequisiteStarts();
   dispatches.length = 0;
   await database('task_drafts').insert([
@@ -271,7 +273,7 @@ test('cancel_plan_start removes the stored start; nothing starts when the prereq
 });
 
 test('the implement route stores a waiting start, and the landing replays it through the route as the user who asked', async () => {
-  core.setPlanStartRunner((draftId, request) => request.source === 'mcp' ? runStoredMcpStart(draftId, request) : runStoredQueueStart(draftId, request));
+  core.setPlanStartRunner(restRunner);
   await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
   const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
   const res = response();
@@ -287,4 +289,104 @@ test('the implement route stores a waiting start, and the landing replays it thr
   assert.equal(started.status, 'processing');
   assert.equal(started.model_name, 'model');
   assert.equal(await core.getPendingPlanStart(planB), null);
+});
+
+test('a stored execution-queue start on a plan where nothing runs starts it when the prerequisite lands', async () => {
+  core.setPlanStartRunner(restRunner);
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const ownership = { verifyOwnership: async () => ({ authorized: true, draft: await database('task_drafts').where({ draft_id: planB }).first() }) };
+  // The issues carry the models they were planned with.
+  await database('plan_issues').where({ draft_id: planB }).update(models[0]);
+  const res = response();
+  await createQueueRemainingHandler(ownership)({ params: { id: planB }, user: { id: 'user', login: 'octo' }, body: { useEpic: true } } as never, res as never);
+  assert.equal(res.statusCode, 202);
+  await land(planA);
+  await settle();
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  assert.equal((await database('plan_issues').where({ draft_id: planB, issue_number: 10 }).first()).status, 'processing', 'the first pending issue is dispatched');
+  const queue = await core.getEpicExecutionQueue(planB);
+  assert.deepEqual(queue?.issues, [10, 20], 'the remaining issues are queued behind it');
+  assert.equal(queue?.useEpic, true);
+  assert.equal(await core.getPendingPlanStart(planB), null);
+  assert.equal(await core.getPlanStartClaim(planB), null);
+});
+
+test('the execution-queue route refuses to store a start that could not chain, before answering waiting', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const ownership = { verifyOwnership: async () => ({ authorized: true, draft: await database('task_drafts').where({ draft_id: planB }).first() }) };
+  const unchained = response();
+  await createQueueRemainingHandler(ownership)({ params: { id: planB }, user: { id: 'user', login: 'octo' }, body: { useEpic: false, autoMerge: false } } as never, unchained as never);
+  assert.equal(unchained.statusCode, 409);
+  assert.match((unchained.body as { error: string }).error, /auto-merge/);
+  await database('plan_issues').where({ draft_id: planB }).update({ status: 'merged' });
+  const nothingPending = response();
+  await createQueueRemainingHandler(ownership)({ params: { id: planB }, user: { id: 'user', login: 'octo' }, body: { useEpic: true } } as never, nothingPending as never);
+  assert.equal(nothingPending.statusCode, 409);
+  assert.match((nothingPending.body as { error: string }).error, /no pending issues/);
+  assert.equal(await core.getPendingPlanStart(planB), null, 'nothing is stored');
+});
+
+test('a stored REST start is refused when the requester\'s instance membership was revoked meanwhile', async () => {
+  core.setPlanStartRunner(restRunner);
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await database('instance_members').insert({ github_user_id: 'user', github_username: 'octo', role: 'member', source: 'local' });
+  const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
+  const res = response();
+  await handler({ params: { id: planB, issueNumber: '10' }, user: { id: 'user', login: 'octo' }, authorization: { role: 'member', permissions: [], source: 'local' },
+    body: { agent_alias: 'test', model_name: 'model' } } as never, res as never);
+  assert.equal(res.statusCode, 202);
+  assert.equal((await core.getPendingPlanStart(planB))?.requestedBy.membershipSource, 'local');
+  // The member is removed; the plan still belongs to their user ID.
+  await database('instance_members').where({ github_user_id: 'user' }).delete();
+  await land(planA);
+  await settle();
+  const refused = await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload');
+  assert.equal(refused.length, 1);
+  assert.equal(JSON.parse(refused[0].payload).code, 'ACCESS_REVOKED');
+  assert.equal((await database('plan_issues').where({ draft_id: planB, issue_number: 10 }).first()).status, 'pending', 'nothing was dispatched');
+});
+
+test('a stored REST start runs when the requester is still a member', async () => {
+  core.setPlanStartRunner(restRunner);
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await database('instance_members').insert({ github_user_id: 'user', github_username: 'octo', role: 'member', source: 'local' });
+  const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
+  await handler({ params: { id: planB, issueNumber: '10' }, user: { id: 'user', login: 'octo' }, authorization: { role: 'member', permissions: [], source: 'local' },
+    body: { agent_alias: 'test', model_name: 'model' } } as never, response() as never);
+  await land(planA);
+  await settle();
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  assert.equal((await database('plan_issues').where({ draft_id: planB, issue_number: 10 }).first()).status, 'processing');
+});
+
+test('an MCP start keyed on its claim runs once: a recovered claim replays the receipt instead of starting again', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement();
+  const request = (await core.getPendingPlanStart(planB))!;
+  await land(planA);
+  await settle();
+  assert.deepEqual(dispatches, [10]);
+  dispatches.length = 0;
+  await database('plan_issues').where({ draft_id: planB }).update({ status: 'pending' });
+  await database('epic_execution_queues').where({ draft_id: planB }).delete();
+  // The process stopped after this call dispatched and before the claim was released: the recovery reruns the same execution.
+  const claimId = (await database('mcp_operations').where('idempotency_key', 'like', 'plan-start-%').first('idempotency_key')).idempotency_key.slice('plan-start-'.length);
+  await runStoredMcpStart(planB, request, { claimId, recovered: true });
+  assert.deepEqual(dispatches, [], 'the recorded receipt is replayed; nothing is dispatched again');
+});
+
+test('an MCP claim interrupted before dispatch is recovered by the sweep and starts the plan once', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement();
+  core.uninstallPlanPrerequisiteStarts();
+  await land(planA);
+  const row = await database('task_drafts').where({ draft_id: planB }).first('pending_start');
+  await database('task_drafts').where({ draft_id: planB }).update({ pending_start: JSON.stringify({ ...JSON.parse(row.pending_start),
+    claim: { id: 'claim-before-dispatch', claimedAt: new Date(Date.now() - core.PLAN_START_CLAIM_LEASE_MS - 1000).toISOString(), pendingIssues: [10, 20], executionId: null } }) });
+  await core.reconcileEpicExecutionQueues();
+  assert.deepEqual(dispatches, [10]);
+  assert.equal(await core.getPlanStartClaim(planB), null);
+  assert.ok(await database('mcp_operations').where({ idempotency_key: 'plan-start-claim-before-dispatch' }).first());
+  await core.reconcileEpicExecutionQueues();
+  assert.deepEqual(dispatches, [10]);
 });

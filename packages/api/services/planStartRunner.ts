@@ -12,7 +12,8 @@ const SWEEP_INTERVAL_MS = 60_000;
  * recorded it, or a crash). Returns a function that stops the sweep.
  */
 export function installPlanStartRunner(): () => void {
-  setPlanStartRunner((draftId, request) => request.source === 'mcp' ? runStoredMcpStart(draftId, request) : runStoredQueueStart(draftId, request));
+  setPlanStartRunner((draftId, request, execution) => request.source === 'mcp'
+    ? runStoredMcpStart(draftId, request, execution) : runStoredQueueStart(draftId, request));
   installPlanPrerequisiteStarts();
   const sweep = setInterval(() => { void startReadyWaitingPlans().catch(() => undefined); }, SWEEP_INTERVAL_MS);
   sweep.unref();

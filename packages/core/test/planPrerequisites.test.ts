@@ -35,11 +35,12 @@ const B = 'bbbbbbbb-2222-4222-8222-222222222222';
 const C = 'cccccccc-3333-4333-8333-333333333333';
 const OWNER = '1';
 
-let started: Array<{ draftId: string; request: import('../src/services/taskPlanning/planWaitingStart.js').PlanStartRequest }> = [];
+type Execution = import('../src/services/taskPlanning/planWaitingStart.js').PlanStartExecution;
+let started: Array<{ draftId: string; request: import('../src/services/taskPlanning/planWaitingStart.js').PlanStartRequest; execution: Execution }> = [];
 let refuseWith: (Error & { code?: string }) | null = null;
-const runner = async (draftId: string, request: import('../src/services/taskPlanning/planWaitingStart.js').PlanStartRequest) => {
+const runner = async (draftId: string, request: import('../src/services/taskPlanning/planWaitingStart.js').PlanStartRequest, execution: Execution) => {
     if (refuseWith) throw refuseWith;
-    started.push({ draftId, request });
+    started.push({ draftId, request, execution });
 };
 
 const mcpStart = (issues: number[]) => ({
@@ -230,4 +231,87 @@ test('cancelling a waiting start removes the stored request and nothing starts l
     await land(A);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(started.length, 0);
+});
+
+/** The state a process leaves when it stops after claiming B's stored start and before recording its outcome. */
+async function leaveInterruptedClaim(claim: { id: string; claimedAt: string; pendingIssues: number[]; executionId: string | null }) {
+    const row = await database('task_drafts').where({ draft_id: B }).first('pending_start');
+    await database('task_drafts').where({ draft_id: B }).update({ pending_start: JSON.stringify({ ...JSON.parse(row.pending_start), claim }) });
+}
+const longAgo = () => new Date(Date.now() - waiting.PLAN_START_CLAIM_LEASE_MS - 1000).toISOString();
+
+test('the claim stays stored while the start runs, and is released once its outcome is recorded', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    let duringRun: unknown[] = [];
+    waiting.setPlanStartRunner(async (draftId, request, execution) => {
+        duringRun = [await waiting.getPlanStartClaim(B), await waiting.readPlanWaitingState(B), await waiting.cancelPendingPlanStart(B)];
+        await runner(draftId, request, execution);
+    });
+    await land(A);
+    await new Promise(resolve => setImmediate(resolve));
+    const [claim, state, cancelled] = duringRun as [{ id: string; pendingIssues: number[]; executionId: null } | null, unknown, boolean];
+    assert.equal(claim?.id, started[0].execution.claimId, 'the running start carries the claim identity');
+    assert.deepEqual([claim?.pendingIssues, claim?.executionId], [[11, 12], null], 'the plan state when claimed is recorded');
+    assert.equal(state, null, 'a claimed start is no longer waiting');
+    assert.equal(cancelled, false, 'a claimed start cannot be cancelled');
+    assert.equal(started[0].execution.recovered, false);
+    assert.equal((await database('task_drafts').where({ draft_id: B }).first('pending_start')).pending_start, null);
+});
+
+test('a claim interrupted before dispatch is recovered by the sweep under the same identity, once', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-interrupted', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    // The landing hook and resume skip neither: the claim is the start's durable obligation.
+    assert.equal((await database('task_drafts').where({ draft_id: B }).whereNotNull('pending_start')).length, 1);
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0].execution, { claimId: 'claim-interrupted', recovered: true });
+    assert.deepEqual(started[0].request.args.issues, [11, 12]);
+    assert.equal('claim' in started[0].request, false);
+    assert.equal(await waiting.getPlanStartClaim(B), null, 'the recovered start released its claim');
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal(started.length, 1);
+});
+
+test('a claim within its lease is not recovered: the process that took it may still be running it', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-fresh', claimedAt: new Date().toISOString(), pendingIssues: [11, 12], executionId: null });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'claimed');
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal(started.length, 0);
+    assert.equal((await waiting.getPlanStartClaim(B))?.id, 'claim-fresh');
+    // Once the lease lapses it is recovered.
+    assert.equal(await waiting.startWaitingPlan(B, { database, log, now: () => Date.now() + waiting.PLAN_START_CLAIM_LEASE_MS + 1 }), 'started');
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-fresh', recovered: true }]);
+});
+
+test('a claim interrupted after its start dispatched is released without starting the plan again', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-dispatched', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.equal(started.length, 0, 'the dispatched start is not run twice');
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+    assert.equal((await planEvents('start_refused')).length, 0);
+});
+
+test('a claim whose issue was only closed meanwhile is no evidence of a dispatch, and is recovered', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-closed', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await database('plan_issues').where({ draft_id: B, issue_number: 12 }).update({ status: 'closed' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution.claimId), ['claim-closed']);
 });
