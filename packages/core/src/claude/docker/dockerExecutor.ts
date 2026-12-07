@@ -2,7 +2,8 @@ import { startRunPipeline } from '../../agents/runtime/runPipeline.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import { assertNativeLogAdmission, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { createExecutionDeadline, type ExecutionDeadline } from './dockerExecutionDeadline.js';
-import { prepareAdmittedAgent, type AdmittedAgent, type AgentAdmissionExemption } from '../../agents/agentRunAdmission.js';
+import { prepareAdmittedAgent, type AdmissionRunnerRef, type AdmittedAgent, type AgentAdmissionExemption } from '../../agents/agentRunAdmission.js';
+import type { AgentExecutionAdmission } from '../../agents/runtime/types.js';
 import { withWorkflowExecutionDeadline } from '../../workflow/workflowExecution.js';
 import { spawn, SpawnOptions, ChildProcess } from 'child_process';
 import fs from 'fs';
@@ -84,6 +85,13 @@ export interface DockerCommandOptions extends Pick<ExecutionWatchdogOptions, 'wa
     agentAlias?: string;
     /** Documented agent launch without a registered alias: charged to the global admission limit only. */
     agentAdmissionExemption?: AgentAdmissionExemption;
+    /** The runner physical admission charges and records (id and operator limit); the built-in `docker` runner when absent. */
+    agentRunner?: AdmissionRunnerRef;
+    /**
+     * The admission holder a `dispatch`-boundary runtime (Sprites, Fly Machines) runs under, taken by
+     * `runAgent`; the runtime attaches its execution handle before the agent starts. Never set for Docker.
+     */
+    executionAdmission?: AgentExecutionAdmission;
     /** Set by an agent runtime: the run spec this launch renders, and its output stream sink. */
     agentRun?: AgentRunLaunch;
 }
@@ -253,7 +261,7 @@ async function startDockerCommand(
                 return withWorkflowExecutionDeadline(command, executionArgs, deadline.remaining());
             },
             signal: executionSignal, taskId: options.taskId, extraEnvVars: options.extraEnvVars,
-            agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, timeoutReason: timeoutError,
+            agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, runner: options.agentRunner, timeoutReason: timeoutError,
             cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
         })
         : null;

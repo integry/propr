@@ -397,7 +397,7 @@ export async function executeAntigravityNativeGoal(
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
         if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
-        assertNativeGoalRuntime({ runtime: launch.runtime });
+        const runner = assertNativeGoalRuntime({ runtime: launch.runtime });
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
@@ -409,7 +409,7 @@ export async function executeAntigravityNativeGoal(
             const spawned = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
             attachProviderCapture(spawned, capture);
             return spawned;
-        }, { agentAlias: launch.agentAlias });
+        }, { agentAlias: launch.agentAlias, runner });
         current = child;
         // Print mode reads the prompt from non-TTY stdin, avoiding argv limits.
         child.stdin?.end(message);

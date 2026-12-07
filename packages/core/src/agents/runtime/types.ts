@@ -372,9 +372,56 @@ export interface AgentRunHandle<Result extends AgentRunResult = AgentRunResult> 
 export type AgentRunConfigSelection = Pick<AgentConfig, 'runtime'>
     & Partial<Pick<AgentConfig, 'type' | 'id' | 'alias' | 'cliVersionType' | 'cliVersion' | 'cliVersionResolved'>>;
 
+/**
+ * The runner's side of physical agent-run admission: every execution on any
+ * runner holds a slot in the one Redis ledger, and capacity is released only
+ * once the runner confirms the execution gone.
+ */
+export interface AgentRuntimeAdmission {
+    /**
+     * Where the holder is taken: `launch` when the runtime's own launch path
+     * admits (Docker: `executeDockerCommand` keeps its create, register, start
+     * sequence); `dispatch` when `runAgent` takes it before `start` and passes
+     * it in {@link AgentExecutionAdmission}.
+     */
+    readonly boundary: 'launch' | 'dispatch';
+    /** Fenced per runner in the ledger (a Docker daemon ID, a provider account and app); must not change while its holders remain. */
+    identity(): Promise<string>;
+    /** Refuses the runner's first registration in a ledger while executions of `instance` survive on it. */
+    assertEmpty(instance: string, runner: string): Promise<void>;
+    /**
+     * Removes one execution by the handle it attached (Docker `rm -f` of the
+     * container, killing the Sprite session or deleting the Sprite, destroying
+     * the Fly Machine) and resolves only once the runner confirms it gone.
+     * Recovery calls it for a holder whose owner stopped renewing.
+     */
+    removeExecution(handle: string): Promise<void>;
+    /**
+     * The owner's own confirmation once its run settled, before its capacity is
+     * released. Absent: a settled run is gone (the runtime's wait observed its exit).
+     */
+    confirmExecutionGone?(handle: string): Promise<void>;
+}
+
+/** The admission holder a `dispatch`-boundary run executes under (taken by `runAgent`). */
+export interface AgentExecutionAdmission {
+    /** The runner the holder is charged to. */
+    readonly runner: string;
+    /**
+     * Records the execution handle on the holder. Call it before the execution
+     * can start (after reserving the provider resource, before the agent runs);
+     * it rejects when the holder was lost, and the run must then not start.
+     */
+    attach(handle: string): Promise<void>;
+    /** Aborted when the holder is lost: the run must stop. */
+    readonly signal: AbortSignal;
+}
+
 export interface AgentRuntime<Options = unknown, Result extends AgentRunResult = AgentRunResult> {
     readonly kind: string;
     readonly capabilities: AgentRuntimeCapabilities;
+    /** How this runtime's executions take part in admission. Absent: refused while admission is enabled. */
+    readonly admission?: AgentRuntimeAdmission;
     close?(): Promise<void>;
     /** Check for an execution by task ID, including runs started by another worker. */
     inspectTaskLiveness?(taskId: string): Promise<AgentRunLiveness>;

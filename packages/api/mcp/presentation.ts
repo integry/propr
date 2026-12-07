@@ -149,18 +149,22 @@ function runtimeSummary(result: Args): string {
 }
 
 function admissionLimitSummary(result: Args): string {
-  const { admission, agents = [] } = result;
+  const { admission, agents = [], runners = [] } = result;
   if (!admission?.enabled) return 'Agent-run admission is off; queue worker and repository limits still apply.';
   if (!admission.global) return `Agent-run admission is on, but its state is unavailable: ${admission.unavailable ?? 'unknown reason'}.`;
   const { global } = admission;
   const capped = (agents as Args[]).filter(agent => agent.ceiling !== null)
     .map(agent => `${agent.alias} ${agent.inUse}/${agent.ceiling} (${agent.waiting.agentCeiling} waiting, ${agent.deferred} deferred)`);
+  const limitedRunners = (runners as Args[]).filter(runner => runner.limit !== null)
+    .map(runner => `runner ${runner.runner} ${runner.inUse}/${runner.limit} (${runner.waiting.runnerLimit} waiting)`);
   const { configuration } = global;
   if (configuration && !configuration.admitting) {
     return `Agent-run admission refuses every launch: stored configuration ${configuration.status}${configuration.stored ? ` (limit ${configuration.stored.limit}, generation ${configuration.stored.generation})` : ''} vs configured limit ${global.limit}, generation ${global.generation}; ${global.inUse} holding, ${global.waiting.total} waiting, ${global.deferred} deferred.`;
   }
   const pending = configuration?.status === 'pending_generation' ? `; generation ${global.generation} pending: the next admission fences every older reservation first` : '';
-  return `Agent runs ${global.inUse}/${global.limit} in use, ${global.waiting.total} waiting (${global.waiting.globalLimit} on the global limit, ${global.waiting.agentCeiling} on an agent ceiling), ${global.deferred} deferred${pending}${capped.length ? `; ${capped.join('; ')}` : ''}.`;
+  const runnerWaits = global.waiting.runnerLimit ? `, ${global.waiting.runnerLimit} on a runner limit` : '';
+  const details = [...capped, ...limitedRunners];
+  return `Agent runs ${global.inUse}/${global.limit} in use, ${global.waiting.total} waiting (${global.waiting.globalLimit} on the global limit, ${global.waiting.agentCeiling} on an agent ceiling${runnerWaits}), ${global.deferred} deferred${pending}${details.length ? `; ${details.join('; ')}` : ''}.`;
 }
 
 function readSummary(tool: McpTool, args: Args, result: Args): string {

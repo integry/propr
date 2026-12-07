@@ -5,7 +5,9 @@ import { DOCKER_RESTRICTED_NETWORK_ENFORCEMENT, executeDockerRunWithSpecNetwork 
 import { renderDockerRunArgs } from './dockerRunArgs.js';
 import { readDockerContainerFile } from './dockerContainerFiles.js';
 import { DockerComputeUsageSampler } from './dockerComputeUsage.js';
-import type { AgentRunHandle, AgentRunInspection, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities } from './types.js';
+import { admissionDocker, dockerAdmissionHooks } from '../agentRunAdmissionDocker.js';
+import type { AdmissionRunnerRef } from '../agentRunAdmission.js';
+import type { AgentRunHandle, AgentRunInspection, AgentRunSpec, AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities } from './types.js';
 
 export { renderDockerRunArgs } from './dockerRunArgs.js';
 
@@ -155,7 +157,7 @@ class DockerRunHandle implements AgentRunHandle<ExecutionResult> {
     /** Samples the container's cgroup from spawn until the run settles. */
     private usageSampler?: DockerComputeUsageSampler;
 
-    constructor(readonly spec: AgentRunSpec, options: AgentRunOptions) {
+    constructor(readonly spec: AgentRunSpec, options: AgentRunOptions, runner?: AdmissionRunnerRef) {
         this.dockerEnvironment = options.extraEnvVars && Object.keys(options.extraEnvVars).length > 0
             ? Object.freeze({ ...options.extraEnvVars })
             : undefined;
@@ -168,6 +170,9 @@ class DockerRunHandle implements AgentRunHandle<ExecutionResult> {
         const launchOptions: AgentRunOptions = { ...options, ...(restriction && { networkPolicyExempt: undefined }) };
         // The launch's Docker client gets the handle's snapshot, as stop/inspect do, not the caller's object.
         delete launchOptions.extraEnvVars;
+        // Docker admits at its own launch boundary (create, register, start), charged to this runner.
+        delete launchOptions.executionAdmission;
+        if (runner) launchOptions.agentRunner = runner;
         this.result = executeDockerRunWithSpecNetwork(spec, () => executeDockerCommand('docker', args, {
             ...launchOptions,
             ...this.dockerClientOptions(),
@@ -315,8 +320,20 @@ class DockerRunHandle implements AgentRunHandle<ExecutionResult> {
 export class DockerRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'docker';
     readonly capabilities = DOCKER_RUNTIME_CAPABILITIES;
+    /**
+     * Admission at the executor's launch boundary. These hooks address the
+     * worker's Docker client environment, as the launch does: recovery removes
+     * an expired holder's container with `rm -f` on the daemon fenced for its runner.
+     */
+    readonly admission: AgentRuntimeAdmission;
+
+    /** `runner`: the runner this instance serves (recorded on its holders); the built-in `docker` runner when absent. */
+    constructor(private readonly runner?: AdmissionRunnerRef, environment: NodeJS.ProcessEnv = process.env) {
+        const hooks = dockerAdmissionHooks(admissionDocker(environment));
+        this.admission = { boundary: 'launch', identity: hooks.identity, assertEmpty: hooks.assertEmpty, removeExecution: hooks.remove };
+    }
 
     start(spec: AgentRunSpec, options: AgentRunOptions = {}): AgentRunHandle<ExecutionResult> {
-        return new DockerRunHandle(spec, options);
+        return new DockerRunHandle(spec, options, this.runner);
     }
 }

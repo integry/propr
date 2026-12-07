@@ -11772,7 +11772,7 @@ components:
         - admitting
         - stored
       additionalProperties: false
-      description: The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared.
+      description: The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared.
     AgentRunAdmissionReport:
       type: object
       properties:
@@ -11872,6 +11872,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AgentRunAdmissionAgent"
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRunAdmissionRunner"
+          description: Holders and waiters per runner, from the same ledger as `agents`.
         spritePool:
           type: object
           properties:
@@ -11977,12 +11982,59 @@ components:
         - asOf
         - admission
         - agents
+        - runners
         - queueWorkers
         - repositoryWorkflowSlots
         - runtime
         - subscriptionUsage
       additionalProperties: false
       description: What physical agent-run admission enforces, globally and per agent, with the other limits a scheduler must respect.
+    AgentRunAdmissionRunner:
+      type: object
+      properties:
+        runner:
+          type: string
+          description: Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner).
+        limit:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+          description: The runner's operator limit; null = global limit only.
+        inUse:
+          type: integer
+          minimum: 0
+          description: "What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner."
+        holders:
+          $ref: "#/components/schemas/AgentRunAdmissionStateCounts"
+        nested:
+          type: object
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            chargedUnderParent:
+              type: integer
+              minimum: 0
+            countedAgainstLimit:
+              type: integer
+              minimum: 0
+          required:
+            - total
+            - chargedUnderParent
+            - countedAgainstLimit
+          additionalProperties: false
+        waiting:
+          $ref: "#/components/schemas/AgentRunAdmissionWaitingCounts"
+      required:
+        - runner
+        - limit
+        - inUse
+        - holders
+        - nested
+        - waiting
+      additionalProperties: false
+      description: Admission state of one runner. Every runner shares the one global limit and the agent ceilings.
     AgentRunAdmissionRuntime:
       type: object
       properties:
@@ -12136,6 +12188,9 @@ components:
           type:
             - string
             - "null"
+        runner:
+          description: The runner the execution runs (or will run) on.
+          type: string
         state:
           type: string
           enum:
@@ -12149,6 +12204,7 @@ components:
           enum:
             - global_limit
             - alias_limit
+            - runner_limit
             - recovering
             - starting
         nested:
@@ -12177,6 +12233,10 @@ components:
           type: integer
           minimum: 0
           description: Waiting because the agent's own ceiling is full.
+        runnerLimit:
+          type: integer
+          minimum: 0
+          description: Waiting because the runner's own limit is full.
         recovering:
           type: integer
           minimum: 0
@@ -12189,6 +12249,7 @@ components:
         - total
         - globalLimit
         - agentCeiling
+        - runnerLimit
         - recovering
         - starting
       additionalProperties: false

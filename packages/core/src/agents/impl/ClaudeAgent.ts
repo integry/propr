@@ -260,7 +260,7 @@ export class ClaudeAgent implements Agent {
         } = options;
         const startTime = Date.now();
         try {
-            assertNativeGoalRuntime(this.config);
+            const admissionRunner = assertNativeGoalRuntime(this.config);
             await setWorktreeOwnership(worktreePath, issueRef.number, {
                 protectGitMetadata: environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct',
             });
@@ -286,7 +286,7 @@ export class ClaudeAgent implements Agent {
             };
             const response = await executeClaudeNativeGoal(
                 { ...options, resumeSessionId: resumable ? sessionId : undefined },
-                { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, buildDockerArgs: buildGoalDockerArgs, sessionId, transcriptPath, model, timeoutMs: this.timeoutMs, operatorQuestions },
+                { agentAlias: this.config.alias, admissionRunner, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, buildDockerArgs: buildGoalDockerArgs, sessionId, transcriptPath, model, timeoutMs: this.timeoutMs, operatorQuestions },
             ).finally(() => operatorQuestions && removeOperatorQuestionExchange(operatorQuestions));
             if (effectiveReasoningLevel) response.reasoningLevel = effectiveReasoningLevel;
             if (response.success) verifyWorktreePostExecution(worktreePath, issueRef.number, worktreeGitContent);

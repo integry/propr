@@ -1,7 +1,23 @@
-/** Included in the daemon identity because legacy recovery compares that field
- * even across generation changes, but ignores unknown protocol fields. Never
- * change this identity while holders or old execution processes remain. */
-export const ADMISSION_DAEMON_PREFIX = 'propr-agent-admission/nested-v1/';
+/** The admission protocol. It is carried in the stored configuration's
+ * `daemon` field because legacy recovery compares that field even across
+ * generation changes, but ignores unknown protocol fields. Never change this
+ * identity while holders or old execution processes remain.
+ *
+ * - `nested-v1` (`propr-agent-admission/nested-v1/<Docker daemon ID>`): one
+ *   Docker daemon per ledger, holders carry container IDs.
+ * - `runners-v1` (this one): the field is exactly this prefix plus `ledger`;
+ *   each runner's own identity (a Docker daemon ID, ...) is fenced separately
+ *   in the runners hash, and holders carry their runner id and execution handle.
+ *   Every value of the old protocol differs from it, so workers of either
+ *   protocol refuse a ledger initialized by the other. */
+export const ADMISSION_PROTOCOL = 'runners-v1';
+export const ADMISSION_DAEMON_PREFIX = `propr-agent-admission/${ADMISSION_PROTOCOL}/`;
+const ADMISSION_LEDGER_DAEMON = `${ADMISSION_DAEMON_PREFIX}ledger`;
+
+/** The fenced configuration identity: global limit, generation and protocol, no runner identity. */
+export function admissionConfigurationIdentity(config: { limit: number; generation?: number }): string {
+    return JSON.stringify({ limit: config.limit, daemon: ADMISSION_LEDGER_DAEMON, ...(config.generation ? { generation: config.generation } : {}) });
+}
 
 /**
  * Whether the admission configuration stored in Redis lets this process admit.
@@ -14,9 +30,9 @@ export const ADMISSION_DAEMON_PREFIX = 'propr-agent-admission/nested-v1/';
  * documented change: the next admission attempt fences every older reservation
  * and stores the new one.
  *
- * The protocol prefix is also checked. The Docker daemon identity is never
- * returned, and its actual daemon component is not compared:
- * the report does not query Docker, so a daemon change is not detected here.
+ * The protocol is also checked. Runner identities (Docker daemon IDs) are
+ * stored apart, never returned, and not compared here: the report does not
+ * query any runner, so a daemon change is not detected here.
  */
 export type AgentAdmissionConfigurationStatus =
     /** Compatible protocol; stored limit and generation equal this process's. */
@@ -44,7 +60,7 @@ function storedConfiguration(raw: string): { limit: number; generation: number; 
     if (!parsed || typeof parsed !== 'object') return null;
     const { limit, generation = 0, daemon } = parsed as { limit?: unknown; generation?: unknown; daemon?: unknown };
     return Number.isSafeInteger(limit) && Number.isSafeInteger(generation)
-        ? { limit: limit as number, generation: generation as number, compatible: typeof daemon === 'string' && daemon.startsWith(ADMISSION_DAEMON_PREFIX) } : null;
+        ? { limit: limit as number, generation: generation as number, compatible: daemon === ADMISSION_LEDGER_DAEMON } : null;
 }
 
 /**

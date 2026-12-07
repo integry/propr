@@ -9,7 +9,7 @@
 import { ApiClient, createApiClient } from "./index.js";
 
 export interface AdmissionStateCounts { reserved: number; running: number; draining: number; recovering: number; total: number }
-export interface AdmissionWaitingCounts { total: number; globalLimit: number; agentCeiling: number; recovering: number; starting: number }
+export interface AdmissionWaitingCounts { total: number; globalLimit: number; agentCeiling: number; /** Absent from servers before per-runner limits. */ runnerLimit?: number; recovering: number; starting: number }
 
 /** The stored admission configuration compared with the configured limit and generation. */
 export interface AdmissionConfiguration {

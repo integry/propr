@@ -66,7 +66,7 @@ export interface AgentRunAdmissionAgent {
   tasks: AgentRunAdmissionTask[];
 }
 
-/** The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared. */
+/** The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared. */
 export interface AgentRunAdmissionConfiguration {
   /** current: compatible protocol; the stored limit and generation equal the configured ones. uninitialized: nothing stored yet; the first admission stores the configured ones. pending_generation: compatible protocol and the configured generation is higher; the next admission attempt fences and removes every older reservation, then switches. mismatch: incompatible protocol, same generation with another limit, a lower generation, or an unreadable stored record; every launch is refused. A higher generation resolves limit/generation mismatches only within a compatible protocol. For incompatible protocols, draining and raising the generation are insufficient: follow "Rolling restarts with mixed versions" in the agent-run capacity operations docs. Drain with the existing version, stop every execution process, confirm Redis holders and physical Docker work are empty, then reset only the admission configuration key; never clear holder records to force an upgrade. missing: nothing stored while holder records remain; every launch is refused. */
   status: "current" | "uninitialized" | "pending_generation" | "mismatch" | "missing";
@@ -111,6 +111,8 @@ export interface AgentRunAdmissionReport {
     unavailable?: string;
   };
   agents: AgentRunAdmissionAgent[];
+  /** Holders and waiters per runner, from the same ledger as `agents`. */
+  runners: AgentRunAdmissionRunner[];
   spritePool?: {
     cap: number;
     inUse: number;
@@ -143,6 +145,23 @@ export interface AgentRunAdmissionReport {
   runtimeUnavailable?: string;
   /** Subscription usage is reported elsewhere; this says where. */
   subscriptionUsage: string;
+}
+
+/** Admission state of one runner. Every runner shares the one global limit and the agent ceilings. */
+export interface AgentRunAdmissionRunner {
+  /** Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner). */
+  runner: string;
+  /** The runner's operator limit; null = global limit only. */
+  limit: number | null;
+  /** What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner. */
+  inUse: number;
+  holders: AgentRunAdmissionStateCounts;
+  nested: {
+    total: number;
+    chargedUnderParent: number;
+    countedAgainstLimit: number;
+  };
+  waiting: AgentRunAdmissionWaitingCounts;
 }
 
 /** What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks. */
@@ -202,8 +221,10 @@ export interface AgentRunAdmissionStateCounts {
 export interface AgentRunAdmissionTask {
   taskId: string;
   alias: string | null;
+  /** The runner the execution runs (or will run) on. */
+  runner?: string;
   state: "reserved" | "running" | "draining" | "recovering" | "waiting";
-  waitReason?: "global_limit" | "alias_limit" | "recovering" | "starting";
+  waitReason?: "global_limit" | "alias_limit" | "runner_limit" | "recovering" | "starting";
   nested: boolean;
   since?: string;
 }
@@ -215,6 +236,8 @@ export interface AgentRunAdmissionWaitingCounts {
   globalLimit: number;
   /** Waiting because the agent's own ceiling is full. */
   agentCeiling: number;
+  /** Waiting because the runner's own limit is full. */
+  runnerLimit: number;
   /** Waiting until an unconfirmed holder is removed. */
   recovering: number;
   /** Registered; first admission reply still pending. */

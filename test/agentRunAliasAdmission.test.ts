@@ -7,7 +7,7 @@
  * sets, an unavailable Redis fails the suite instead of skipping it.
  */
 import assert from 'node:assert/strict';
-import { ADMISSION_DAEMON_PREFIX } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
+import { admissionConfigurationIdentity } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
 import { after, before, test } from 'node:test';
 import { spawn, spawnSync, fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -18,7 +18,7 @@ import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Redis } from 'ioredis';
 import {
-    AgentAdmissionIdentityError, agentAdmissionAliasHolders, agentAdmissionKeys, agentAdmissionMetrics, prepareAdmittedAgent,
+    AgentAdmissionIdentityError, agentAdmissionAliasHolders, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey, prepareAdmittedAgent,
     resolveAgentRunAdmission, type AdmissionConfig, type AdmissionDocker, type AgentAdmissionWaitReason,
 } from '../packages/core/src/agents/agentRunAdmission.js';
 import { agentRunAliasLimitProblems, parseAgentRunAliasLimits } from '../packages/core/src/agents/agentRunAliasLimits.js';
@@ -201,22 +201,23 @@ test('a configured policy refuses launches whose direct agent is unknown; exempt
     await exempt!.finish(); await local!.finish();
 });
 
-test('unset policy: same decisions and holder data, plus only the alias field', integration(), async () => {
+test('unset policy: same decisions and holder data, plus only the alias field (every holder records its runner)', integration(), async () => {
     const { runtime } = lifecycle();
     const name = instance('unset');
     const config = resolveAgentRunAdmission({ PROPR_AGENT_RUN_LIMIT: '1', PROPR_INSTANCE_ID: name })!;
     assert.equal(config.aliasLimits, undefined);
     const anonymous = await prepareAdmittedAgent(['run', 'agent'], { client: client(), docker: runtime, config });
     const [record] = await holderRecords(name);
-    assert.deepEqual(Object.keys(record).sort(), ['deadline', 'id', 'state', 'token']);
+    assert.deepEqual(Object.keys(record).sort(), ['deadline', 'id', 'runner', 'state', 'token']);
+    assert.equal(record.runner, 'docker', 'a launch that names no runner is charged to the built-in docker runner');
     const blocked = waiting({ client: client(), docker: runtime, config, agentAlias: 'local' });
     assert.equal(await blocked.reason, 'global_limit');
     await anonymous!.finish();
     const named = await blocked.admission;
     const [aliased] = await holderRecords(name);
-    assert.deepEqual(Object.keys(aliased).sort(), ['alias', 'deadline', 'id', 'state', 'token']);
+    assert.deepEqual(Object.keys(aliased).sort(), ['alias', 'deadline', 'id', 'runner', 'state', 'token']);
     assert.equal(aliased.alias, 'local');
-    assert.equal(await client().get(agentAdmissionKeys(name)[1]), JSON.stringify({ limit: 1, daemon: `${ADMISSION_DAEMON_PREFIX}test` }), 'fenced identity carries no alias data');
+    assert.equal(await client().get(agentAdmissionKeys(name)[1]), admissionConfigurationIdentity({ limit: 1 }), 'fenced identity carries no alias data');
     await named!.finish();
 });
 
@@ -281,7 +282,8 @@ test('crashed or lease-lost alias holders keep counting until removal is confirm
     const [holders, configKey] = agentAdmissionKeys(name);
     const config: AdmissionConfig = { instance: name, limit: 2, aliasLimits: { local: 1 } };
     // A holder process crashed: its record outlives it with the alias it was charged to.
-    await client().set(configKey, JSON.stringify({ limit: 2, daemon: `${ADMISSION_DAEMON_PREFIX}test` }));
+    await client().set(configKey, admissionConfigurationIdentity({ limit: 2 }));
+    await client().hset(agentAdmissionRunnersKey(name), 'docker', 'test');
     alive.add('crashed');
     await client().hset(holders, 'dead-owner', JSON.stringify({ state: 'running', deadline: 0, id: 'crashed', alias: 'local' }));
     const failing = { ...runtime, remove: async () => { throw new Error('Docker unavailable'); } };
@@ -292,8 +294,8 @@ test('crashed or lease-lost alias holders keep counting until removal is confirm
     // Another process owns that removal: skip our own recovery pass, so acquire
     // itself observes the recovering holder.
     const othersRecover = { ...client(), get: client().get.bind(client()), hgetall: client().hgetall.bind(client()), zadd: client().zadd.bind(client()), zrem: client().zrem.bind(client()),
-        zremrangebyscore: client().zremrangebyscore.bind(client()), zcard: client().zcard.bind(client()),
-        eval: (script: string, keys: number, ...args: (string | number)[]) => args[3] === 'expired' ? Promise.resolve([]) : client().eval(script, keys, ...args) };
+        zremrangebyscore: client().zremrangebyscore.bind(client()), zcard: client().zcard.bind(client()), zrangebyscore: client().zrangebyscore.bind(client()),
+        eval: (script: string, keys: number, ...args: (string | number)[]) => args[keys] === 'expired' ? Promise.resolve([]) : client().eval(script, keys, ...args) };
     const blocked = waiting({ client: othersRecover, docker: runtime, config, agentAlias: 'cloud' });
     assert.equal(await blocked.reason, 'recovering');
     blocked.cancel(); await assert.rejects(blocked.admission);
@@ -325,7 +327,8 @@ test('alias-less holder records under the current protocol count toward the glob
     const { runtime } = lifecycle();
     const name = instance('legacy');
     const [holders, configKey] = agentAdmissionKeys(name);
-    await client().set(configKey, JSON.stringify({ limit: 2, daemon: `${ADMISSION_DAEMON_PREFIX}test` }));
+    await client().set(configKey, admissionConfigurationIdentity({ limit: 2 }));
+    await client().hset(agentAdmissionRunnersKey(name), 'docker', 'test');
     // Alias-less record shape (for example an exempt launch).
     await client().hset(holders, 'old-owner', JSON.stringify({ state: 'running', deadline: Date.now() + 60_000, id: 'old-container' }));
     const config: AdmissionConfig = { instance: name, limit: 2, aliasLimits: { local: 1 } };
@@ -412,4 +415,39 @@ test('both ceilings hold under multi-process contention across standard and nati
     assert.equal(violation, '', `a ceiling was exceeded: ${violation}`);
     const starts = (await readFile(path.join(directory, 'starts'), 'utf8')).trim().split('\n');
     assert.equal(starts.length, 7, 'every launch ran exactly once');
+});
+
+test('an alias ceiling bounds the agent across runners; a nested execution may run on another runner under that runner\'s limit', integration(), async () => {
+    const { runtime } = lifecycle();
+    const { admitAgentExecution, agentAdmissionRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmission.js');
+    const name = instance('runners');
+    const config: AdmissionConfig = { instance: name, limit: 4, aliasLimits: { local: 1 } };
+    const sprites = { identity: async () => 'sprites-account', assertEmpty: async () => {}, remove: async () => {} };
+    const onSprites = (options: Record<string, unknown>) => admitAgentExecution({ client: client(), config, runner: { id: 'sprites', limit: 1 }, hooks: sprites, ownRemoval: 'caller', ...options } as Parameters<typeof admitAgentExecution>[0]);
+
+    // `local` on Docker fills the alias ceiling for `local` on Sprites too.
+    const local = await prepareAdmittedAgent(['run', 'agent'], { client: client(), docker: runtime, config, agentAlias: 'local', nesting: { register: 'goal:runners-parent' } });
+    const controller = new AbortController();
+    let reason!: (value: AgentAdmissionWaitReason) => void;
+    const first = new Promise<AgentAdmissionWaitReason>(resolve => { reason = resolve; });
+    const blocked = onSprites({ agentAlias: 'local', signal: controller.signal, pollMs: 10, onWaiting: reason });
+    void blocked.catch(() => undefined);
+    assert.equal(await first, 'alias_limit');
+    assert.deepEqual(await agentAdmissionAliasHolders(client(), name, { byRunner: true }), { local: { docker: 1 } });
+    controller.abort(new Error('waiter cancelled')); await assert.rejects(blocked);
+
+    // A nested execution of the Docker parent runs on Sprites, charged to the Sprites limit (1).
+    const nested = await onSprites({ agentAlias: 'local', nesting: { parent: 'goal:runners-parent' } });
+    const [record] = (await holderRecords(name)).filter(entry => entry.runner === 'sprites');
+    assert.equal(record.shared, true, 'same alias: charged under the parent\'s alias slot');
+    assert.equal(record.runnerShared, undefined, 'another runner: counted against that runner');
+    assert.deepEqual(await agentAdmissionRunnerHolders(client(), name), { docker: 1, sprites: 1 });
+    // The Sprites limit is full: one more nested execution there is refused at once, never queued under the parent.
+    await assert.rejects(onSprites({ agentAlias: 'cloud', nesting: { parent: 'goal:runners-parent' } }), (error: Error) => error.name === 'AgentAdmissionNestingError' && /another runner is at its limit/.test(error.message));
+    // On the parent's own runner it is charged under the parent's runner slot.
+    const sameRunner = await prepareAdmittedAgent(['run', 'agent'], { client: client(), docker: runtime, config, agentAlias: 'cloud', nesting: { parent: 'goal:runners-parent' } });
+    assert.equal((await holderRecords(name)).find(entry => entry.id === sameRunner!.id)!.runnerShared, true);
+    assert.deepEqual(await agentAdmissionRunnerHolders(client(), name), { docker: 1, sprites: 1 });
+    await sameRunner!.finish(); await nested!.finish(); await local!.finish();
+    assert.equal(await client().hlen(agentAdmissionKeys(name)[0]), 0);
 });

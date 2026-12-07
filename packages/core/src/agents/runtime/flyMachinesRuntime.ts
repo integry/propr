@@ -28,6 +28,7 @@ import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
+import { flyRuntimeAdmission } from './fly/flyAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
@@ -52,6 +53,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         supportsMcpPrivateNetwork: false, supportsMcpReachableUrl: true, reattach: false, workspaceTransports: ['clone', 'none'] as const };
     readonly capabilities = FlyMachinesRuntime.capabilities;
     readonly unsupportedMount = unsupportedFlyMount;
+
+    /** Admitted at dispatch; see `flyRuntimeAdmission`. */
+    readonly admission = flyRuntimeAdmission(() => this.client ?? new MachinesClient(flyConfig(this.environment)), () => flyConfig(this.environment).app);
 
     constructor(private readonly client?: MachinesApi, private readonly environment = process.env,
         // The list Fly Machines accepted. It is re-checked against the agent image's package index before
@@ -107,7 +111,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const prepared = prepareLaunch(spec, options, config, extension);
         const api = this.client ?? new MachinesClient(config, prepared.secrets);
         const ownership = getExecutionOwnershipContext();
-        const external = AbortSignal.any([options.signal, ownership?.signal].filter((s): s is AbortSignal => !!s));
+        const external = AbortSignal.any([options.signal, ownership?.signal, options.executionAdmission?.signal].filter((s): s is AbortSignal => !!s));
         const workspace = new WorkspaceFiles();
         const output = new LazyOutputStreams();
         const forced = new AbortController();
@@ -170,6 +174,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (refusal) return refuseCostExecution(refusal, preserve);
             external.throwIfAborted();
             if (stopping) throw new Error('Fly run stopped before creation');
+            // Admission: record the Machine's unique launch name before it can exist.
+            await options.executionAdmission?.attach(prepared.launch.name);
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a

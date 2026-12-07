@@ -1,24 +1,35 @@
 /**
  * The atomic admission script. KEYS: holders hash, config, parent scopes hash
- * (`scope -> holder token`). ARGV: op, token, lease ms, extra (configuration
- * identity or container ID), global limit, alias, alias ceiling, parent scope,
- * scope to register, maximum nesting depth, nested executions per parent.
+ * (`scope -> holder token`), runner identities hash (`runner id -> identity`).
+ * ARGV: op, token, lease ms, extra (configuration identity or execution
+ * handle), global limit, alias, alias ceiling, parent scope, scope to
+ * register, maximum nesting depth, nested executions per parent, runner id,
+ * runner limit, runner identity.
  *
- * Records NEVER expire. Expiry permits fencing and Docker removal, not reuse.
- * All clock comparisons use Redis TIME. Each reservation has a unique token.
+ * Records NEVER expire. Expiry permits fencing and the runner's own removal,
+ * not reuse. All clock comparisons use Redis TIME. Each reservation has a
+ * unique token.
  *
  * Holder record fields: `state` (reserved | running | draining | recovering),
- * `deadline`, `id` (immutable container ID), `alias`, and for nesting:
- * `parent` (the parent's token), `depth`, `shared` (charged under the parent's
- * slot of the same alias) and `scope` (the scope this holder registered).
+ * `deadline`, `id` (the execution handle on its runner: an immutable Docker
+ * container ID, a Sprite, a Fly Machine name), `runner` (the runner id the
+ * execution runs on), `alias`, and for nesting: `parent` (the parent's token),
+ * `depth`, `shared` (charged under the parent's slot of the same alias),
+ * `runnerShared` (charged under the parent's slot of the same runner) and
+ * `scope` (the scope this holder registered).
  *
- * Acquire replies: -1 configuration missing, 0 a holder is recovering,
- * 1 admitted, 2 global limit, 3 alias ceiling, 4 admitted as nested,
- * 5 nesting depth exceeded, 6 nested count exceeded, 7 nested cross-alias ceiling refusal.
+ * Acquire replies: -2 runner identity missing, -1 configuration missing,
+ * 0 a holder is recovering, 1 admitted, 2 global limit, 3 alias ceiling,
+ * 4 admitted as nested, 5 nesting depth exceeded, 6 nested count exceeded,
+ * 7 nested cross-alias ceiling refusal, 8 runner limit, 9 nested cross-runner
+ * limit refusal.
  *
+ * Expired replies: {token, handle, runner, ...} for every holder to remove.
  * Fence replies: 0 unknown holder, 2 finished normally while nested executions
- * run (now draining), otherwise {1, nested token, nested container ID, ...}
- * listing every nested execution fenced with it.
+ * run (now draining), otherwise {1, nested token, nested handle, nested
+ * runner, ...} listing every nested execution fenced with it. Release replies:
+ * 0, 1, or {1, parent token, parent handle, parent alias, parent runner} when
+ * the last nested execution hands a finished parent's slot back.
  */
 export const ADMISSION_SCRIPT = `
 local t = redis.call('TIME')
@@ -44,6 +55,14 @@ if op == 'acquire' then
   local config = redis.call('GET', KEYS[2])
   if not config then return -1 end
   if config ~= ARGV[4] then return redis.error_reply('Agent admission configuration/daemon mismatch; drain before reconfiguration') end
+  -- Each runner's own identity (a Docker daemon, a Sprites organization) is
+  -- fenced separately, so runners on different daemons share one ledger.
+  local runner = ARGV[12] or ''
+  if runner == '' then return redis.error_reply('Agent admission requires a runner id') end
+  local runnerIdentity = redis.call('HGET', KEYS[4], runner)
+  if not runnerIdentity then return -2 end
+  if runnerIdentity ~= ARGV[14] then return redis.error_reply('Agent admission runner identity mismatch for runner ' .. runner .. '; drain that runner before reconfiguration') end
+  local runnerLimit = tonumber(ARGV[13] or '')
   -- ARGV[6] is the direct agent alias ('' when unattributed) and ARGV[7] its
   -- ceiling ('' when none). Holders without an alias (written before alias
   -- support, or exempt launches) count toward the global limit only.
@@ -59,17 +78,18 @@ if op == 'acquire' then
       if live(r) then parentToken, parent = candidate, r end
     end
   end
-  local top, same = 0, 0
+  local top, same, onRunner = 0, 0, 0
   for _,e in ipairs(list) do
     local r = e[2]
-    -- A recovering holder still counts (globally and for its alias) until
-    -- its removal is confirmed; nothing is admitted meanwhile.
+    -- A recovering holder still counts (globally, for its alias and its
+    -- runner) until its runner confirms removal; nothing is admitted meanwhile.
     if r.state == 'recovering' then return 0 end
     -- Nested executions are charged under their parent's global slot.
     if not r.parent then top = top + 1 end
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
+    if r.runner == runner and not r.runnerShared then onRunner = onRunner + 1 end
   end
-  local record = {deadline=now+tonumber(ARGV[3]), state='reserved'}
+  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', runner=runner}
   if alias ~= '' then record.alias = alias end
   local result = 1
   if parent then
@@ -81,10 +101,14 @@ if op == 'acquire' then
     -- Same alias: charged under the parent's slot. Another alias: that alias's ceiling applies.
     if alias ~= '' and parent.alias == alias then record.shared = true
     elseif ceiling and same >= ceiling then return 7 end
+    -- Same runner: charged under the parent's runner slot. Another runner: its limit applies, refused at once.
+    if parent.runner == runner then record.runnerShared = true
+    elseif runnerLimit and onRunner >= runnerLimit then return 9 end
     result = 4
   else
     if top >= tonumber(ARGV[5]) then return 2 end
     if ceiling and same >= ceiling then return 3 end
+    if runnerLimit and onRunner >= runnerLimit then return 8 end
   end
   if register ~= '' then
     local current = redis.call('HGET', KEYS[3], register)
@@ -100,13 +124,19 @@ end
 if op == 'initialize' then
   return redis.call('SET', KEYS[2], ARGV[4], 'NX')
 end
+if op == 'runner' then
+  if ARGV[12] == nil or ARGV[12] == '' then return redis.error_reply('Agent admission requires a runner id') end
+  redis.call('HSETNX', KEYS[4], ARGV[12], ARGV[14])
+  return 1
+end
 if op == 'expired' then
   local config = redis.call('GET', KEYS[2])
   if config and config ~= ARGV[4] then
     local old, next = cjson.decode(config), cjson.decode(ARGV[4])
-    -- The daemon identity includes the admission protocol. Legacy recovery
-    -- performs this same comparison, so it cannot recover nested-v1 holders,
+    -- The daemon field carries the admission protocol. Legacy recovery
+    -- performs this same comparison, so it cannot recover runners-v1 holders,
     -- even with a higher generation. Protocol changes require a stopped drain.
+    -- Runner identities live beside it (KEYS[4]) and never change with a generation.
     if old.daemon ~= next.daemon or (next.generation or 0) <= (old.generation or 0) then
       return redis.error_reply('Agent admission configuration/daemon mismatch; stale generation or unsupported daemon change')
     end
@@ -143,7 +173,7 @@ if op == 'expired' then
       redis.call('HSET', KEYS[1], e[1], cjson.encode(r))
       local target = last
       if r.parent then target = first end
-      table.insert(target, e[1]); table.insert(target, r.id or '')
+      table.insert(target, e[1]); table.insert(target, r.id or ''); table.insert(target, r.runner or '')
     end
   end
   for _,v in ipairs(last) do table.insert(first, v) end
@@ -167,7 +197,7 @@ if op == 'release' then
       if p.state == 'draining' and children(list, r.parent) <= 1 then
         p.state = 'recovering'
         redis.call('HSET', KEYS[1], r.parent, cjson.encode(p))
-        return {1, r.parent, p.id or '', p.alias or ''}
+        return {1, r.parent, p.id or '', p.alias or '', p.runner or ''}
       end
     end
   end
@@ -184,8 +214,9 @@ if op == 'fence' then
     return 2
   end
   r.state = 'recovering'
-  -- Reply {1, nested token, nested container ID, ...}: the caller removes and
-  -- releases those nested executions before its own container.
+  -- Reply {1, nested token, nested handle, nested runner, ...}: the caller
+  -- removes (through each one's runner) and releases those nested executions
+  -- before its own execution.
   local fenced = {1}
   for _,e in ipairs(list) do
     if e[2].parent == token then
@@ -193,7 +224,7 @@ if op == 'fence' then
         e[2].state = 'recovering'
         redis.call('HSET', KEYS[1], e[1], cjson.encode(e[2]))
       end
-      table.insert(fenced, e[1]); table.insert(fenced, e[2].id or '')
+      table.insert(fenced, e[1]); table.insert(fenced, e[2].id or ''); table.insert(fenced, e[2].runner or '')
     end
   end
   r.deadline = now + tonumber(ARGV[3])
