@@ -61,11 +61,26 @@ Fly bills Sprites for actual CPU and memory usage. Agents spend much of their ti
 
 You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **Launch an App → From GitHub**, without installing `flyctl` or the ProPR CLI. Fly pulls the released image from Docker Hub, then ProPR's first-visit setup wizard runs in the browser. The dashboard deploys the version pinned in `fly.toml` on the branch or tag you select. An up-to-date `main` gets the latest release once its image is published.
 
-1. **Fork** `integry/propr` into your GitHub account or organization.
-2. In the Fly dashboard, choose **Launch an App → From GitHub**, pick the fork and the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. The fork's root `fly.toml` pins the `docker.io/propr/app:<version>` image and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The instance generates its secrets on first boot.
-3. When the deploy finishes, open the app's **Live Logs** (or run `fly logs`) and find the line `ProPR setup code: XXXX-XXXX-XXXX`. The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
-4. Open `https://<app>.fly.dev/setup` and enter the code. The first browser to enter it claims the instance; anyone else, even with the code, is shut out. A restart before the claim prints a new code.
-5. **Connect GitHub.** Choose one of two paths:
+1. In the Fly dashboard, choose **Launch an App → From GitHub**. Pick `integry/propr`, or paste its URL, `https://github.com/integry/propr`. Select the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. You don't need a fork; see [When to fork](#when-to-fork). The repository's root `fly.toml` pins the `docker.io/propr/app:<version>` image and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The instance generates its secrets on first boot.
+2. **Find the setup code in the logs.** ProPR prints a one-time setup code once per boot. It stores only the code's hash, so it never prints the same code again.
+   1. **Where to look.** Open the app's page in the Fly dashboard, then **Live Logs** (`https://fly.io/apps/<app>/monitoring`). Wait until the deploy shows the Machine as started.
+   2. **What to look for.** The code sits between two banner lines:
+
+      ```text
+      fly-launch: ======================================================
+      fly-launch: ProPR setup code: XXXX-XXXX-XXXX
+      fly-launch: open https://<app>.fly.dev/setup and enter it to set up this instance.
+      fly-launch: ======================================================
+      ```
+
+      If the log view has a search or filter box, type `setup code` to find the line.
+   3. **From the CLI.** Run `fly logs -a <app> --no-tail | grep -A1 "setup code"`.
+   4. **If the code isn't there**, for example because the line scrolled away before you opened the logs or the Machine restarted, restart the Machine: the app's **Machines** page → **Restart**, or `fly machine restart -a <app>`. Watch Live Logs for a fresh code. Each restart before the claim issues a new code and invalidates the earlier ones, so always use the **most recent** code.
+   5. **If the log says** `setup at https://<app>.fly.dev/setup was already claimed by a browser; continue there`, setup has been claimed. Continue in the browser that claimed it. If you lost that browser session, see [What the instance keeps on the volume](#what-the-instance-keeps-on-the-volume).
+
+   The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
+3. Open `https://<app>.fly.dev/setup` and enter the code. The first browser to enter it claims the instance; anyone else, even with the code, is shut out.
+4. **Connect GitHub.** Choose one of two paths:
    - **Use the ProPR App (recommended, the default).** The same path `propr deploy fly` takes (see [GitHub relay and Connect](../operations/deploy-fly.md#github-relay-and-connect)): the shared ProPR App delivers GitHub events through ProPR Connect, so the instance needs no public webhook and no App of its own.
      1. Select **Install the ProPR App on GitHub** and install it on the repositories ProPR should work on.
      2. Connect has to know who you are before it issues this instance a relay token. `propr deploy fly` takes your token from `propr login`; the wizard uses GitHub's device flow with the shared App instead. Select **Sign in with GitHub**: the wizard shows a one-time code and a link to `github.com/login/device`. Enter the code there and authorize the ProPR App. The wizard page checks back on its own, at the interval GitHub sets, and continues once you've authorized. The code works only in the browser that claimed setup and expires after about 15 minutes; **Cancel and go back** drops it.
@@ -74,8 +89,8 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
      3. The wizard asks Connect which installations that account can use. It takes the only one, or lists them for you to pick. After a device sign-in you just pick; the wizard holds that sign-in in memory for up to 10 minutes and uses it once. After a pasted token, paste it again with your pick: it was not kept. Connect then enrolls a relay token labelled `fly:<app>@<host>`, as the CLI labels it. The wizard verifies the relay token by listing the installed repositories. These are the repositories you can choose to monitor at **Finish**.
      4. The wizard also uses the GitHub token to read your profile and verify access to the selected installation. It keeps the verified identity and the relay token. It discards the GitHub token after these checks, so you can delete a pasted token on GitHub right after. Enrolling requires the **owner** of the account where the App is installed (an organization owner for an organization).
    - **Advanced: Create your own GitHub App.** Use this when you want no ProPR-hosted service in the path. The wizard sends GitHub an App manifest with this instance's webhook (`/webhook`), sign-in callback and setup URLs filled in. Leave the organization empty for your personal account. GitHub returns the App's credentials to the instance, which stores them on the volume. Then **install the App** on the repositories you want to make available for selection at **Finish**.
-6. **Confirm the administrator.** On the ProPR App path, select **Continue as administrator** to make the verified account the first administrator (`PROPR_ADMIN_USERS`). Select **Use a different GitHub account** to sign in with another account that can access the enrolled installation. If a pasted token cannot verify installation access, use **Sign in with GitHub** at this step. This requires Device Flow to be enabled on the App. With your own GitHub App, sign in using its OAuth callback.
-7. **Choose the agent runtime.** Only the chosen option's fields are shown. Each choice is checked before it is saved, and the next step shows what the check found, for example `Token works · organization personal · 3 of 3 Sprites free`:
+5. **Confirm the administrator.** On the ProPR App path, select **Continue as administrator** to make the verified account the first administrator (`PROPR_ADMIN_USERS`). Select **Use a different GitHub account** to sign in with another account that can access the enrolled installation. If a pasted token cannot verify installation access, use **Sign in with GitHub** at this step. This requires Device Flow to be enabled on the App. With your own GitHub App, sign in using its OAuth callback.
+6. **Choose the agent runtime.** Only the chosen option's fields are shown. Each choice is checked before it is saved, and the next step shows what the check found, for example `Token works · organization personal · 3 of 3 Sprites free`:
    - **Sprites (the default):** select **Create Token** on Fly's [Sprites tokens page](https://fly.io/dashboard/personal/sprites/tokens). The link opens the personal organization; for another one, switch organization there. Scope the token as the wizard suggests:
      1. **Name prefix:** the prefix shown in the wizard, `propr-<16 hex>-`. ProPR names every Sprite of this instance with it. It is derived from the instance ID (the app name, unless a `PROPR_INSTANCE_ID` secret sets one), or read from the marker ProPR keeps on the volume once it has run.
      2. **Max Sprites:** 3 on the Free Plan. This allows two parallel tasks and one login.
@@ -91,13 +106,22 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
 
      Under **Advanced**, you can build your own image from `Dockerfile.agent` instead. Add a `FLY_API_TOKEN` Actions secret to the fork and run its **Build Fly agent image** workflow; the job summary shows the `registry.fly.io/<agent-app>@sha256:…` reference. An image in the agent app's own registry also lets ProPR [preinstall runtime packages](../architecture/agent-runtime.md#derived-fly-images) once. With the Docker Hub image, they install at each Machine start.
    - **Not yet:** the control plane starts without an agent runtime. ProPR ignores labeled issues and PR follow-ups until it has a usable runtime, agent credentials and a default model. It leaves the original labels and comments in place, and the dashboard's **Needs attention** panel and `propr doctor` show why intake is paused. Add `SPRITES_TOKEN` as a Fly secret, or set `PROPR_AGENT_RUNTIME=fly-machines` with the `PROPR_FLY_*` settings. Then configure an agent and its default model in **Settings → Agents**. Previously skipped issues that still have their trigger label are picked up on the next scan.
-8. **Finish.** Use the repository picker to choose which repositories this instance should monitor. All boxes are unchecked by default. When you finish setup, ProPR starts monitoring only the repositories you selected. You can add or remove repositories later on the **Repositories** page. If another ProPR instance already monitors a repository you select, both instances will process its events.
+7. **Finish.** Use the repository picker to choose which repositories this instance should monitor. All boxes are unchecked by default. When you finish setup, ProPR starts monitoring only the repositories you selected. You can add or remove repositories later on the **Repositories** page. If another ProPR instance already monitors a repository you select, both instances will process its events.
 
    **Sleep when idle to save Fly compute** is checked by default. The Machine stops after 15 minutes without work. Uncheck it to keep the Machine running when idle. Opening the dashboard or receiving a GitHub event wakes it in about 10–20 seconds. On the ProPR App path, finishing with idle shutdown enabled registers the instance's `/wake` URL with Connect. See [Idle shutdown and wake](#idle-shutdown-and-wake).
 
    The wizard closes for good and ProPR starts in the same Machine. On the ProPR App path, the browser that finished setup opens the dashboard signed in as the first administrator. With your own GitHub App, sign in when the dashboard opens. Add a model provider in **Settings → Agents** and label an issue `AI` in a monitored repository.
 
    The automatic dashboard session uses your verified identity. Features that need a personal GitHub credential, such as authorizing MCP browser access, require a regular GitHub sign-in.
+
+### When to fork
+
+A fork of `integry/propr` is optional. Launch from your fork instead (pick it in step 1) only when you want to:
+
+- keep a changed `fly.toml`, for example 1 GB of memory (see [Machine size](#machine-size));
+- deploy your own changes (see [Deploy your own changes](#deploy-your-own-changes));
+- build your own agent image with the fork's **Build Fly agent image** workflow (step 6, **Fly Machines → Advanced**);
+- get deploy-on-push from GitHub (see [Updates](#updates)).
 
 ### Deploy your own changes
 
@@ -161,7 +185,7 @@ For large repositories, heavy indexing, or a Machine that keeps using swap, give
 fly scale memory 1024 --app <app>
 ```
 
-Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change restarts the Machine, and the volume keeps everything. A later deploy from the fork applies `fly.toml` again and goes back to 512 MB. To keep 1 GB, edit `memory` under `[[vm]]` in your fork's `fly.toml` (or in `deploy/fly/source/fly.toml`).
+Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change restarts the Machine, and the volume keeps everything. A later deploy applies the repository's `fly.toml` again and goes back to 512 MB. To keep 1 GB without a fork, run `fly scale memory 1024` again after each deploy. Or [fork](#when-to-fork) and edit `memory` under `[[vm]]` in your fork's `fly.toml` (or in `deploy/fly/source/fly.toml`).
 
 ### Updates
 
@@ -178,10 +202,14 @@ There are three ways to update a Fly deployment.
 
 **From the CLI.** `propr deploy fly --update --app <app>` does the same without an environment file or a full redeploy; see [Deploy to Fly](../operations/deploy-fly.md#update-a-running-deployment).
 
-**With the Fly dashboard's Deploy.** Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`. If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
+**With the Fly dashboard's Deploy.** Without a fork, use **Deploy** in the app's dashboard to redeploy from `integry/propr` `main`. Fly pulls the image version now pinned in its `fly.toml`.
+
+With a fork, keep it current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`.
+
+If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
 
 :::caution The `fly.toml` pin
-After an update from the UI or the CLI, the Machine runs a newer image than the one your repository's `fly.toml` pins. A later **Deploy** from the Fly dashboard with the older pin puts the Machine back on the older image. Because the newer version already migrated the database, the older image refuses to start with a message naming the newer migrations and this cause, and it does not change the database. To keep the new version on future dashboard deploys, redeploy from an up-to-date integry/propr `main` (sync the fork first).
+After an update from the UI or the CLI, the Machine runs a newer image than the one your repository's `fly.toml` pins. A later **Deploy** from the Fly dashboard with the older pin puts the Machine back on the older image. Because the newer version already migrated the database, the older image refuses to start with a message naming the newer migrations and this cause, and it does not change the database. To keep the new version on future dashboard deploys, redeploy from an up-to-date integry/propr `main` (with a fork, sync it first).
 :::
 
 ### Removing ProPR
@@ -197,7 +225,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 
 | | Dashboard launch | `propr deploy fly` |
 | --- | --- | --- |
-| Needs | A browser, a GitHub fork | `flyctl`, the ProPR CLI, an environment file |
+| Needs | A browser (a fork is optional) | `flyctl`, the ProPR CLI, an environment file |
 | Image | Released `propr/app` image pinned in `fly.toml` | Released `propr/app` image, or `--image` |
 | Machine layout | One container: ProPR plus Redis (Valkey) with the same persistence flags | Separate app and Redis containers in one Machine (plus optional tunnel or Docker) |
 | Generated secrets | On first boot, stored on the volume | By the CLI, stored as Fly secrets |
@@ -206,7 +234,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | Agent runtime | Sprites or Fly Machines, chosen and checked in the wizard | `--agent-runtime` and the env file; also legacy Docker |
 | Idle shutdown | On by default at 15 minutes. The ProPR App path registers the Connect wake URL during setup. | On by default at 15 minutes with an app-scoped stop token. Use `--no-idle-shutdown` to keep the Machine running. |
 | Machine memory | 512 MB plus 512 MB swap; `fly scale memory 1024` for more | 1 GB |
-| Updates | **Settings → About & updates**, or sync the fork and Deploy | **Settings → About & updates**, `propr deploy fly --update`, or rerun `propr deploy fly` |
+| Updates | **Settings → About & updates**, or redeploy from the dashboard (or sync your fork) | **Settings → About & updates**, `propr deploy fly --update`, or rerun `propr deploy fly` |
 
 Both use the same env, health check, volume, CPU and stop settings. The dashboard launch defaults to 512 MB plus swap, and the CLI defaults to 1 GB. The released-image config and the build-from-source config are generated from the CLI's builders with `npx tsx packages/cli/scripts/render-fly-launch-toml.ts`.
 
