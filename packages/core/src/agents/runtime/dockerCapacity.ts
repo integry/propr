@@ -31,9 +31,19 @@ const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1).replace(/\.0$/,
  * The runs a Docker daemon can hold: its CPUs divided by the per-run CPU limit
  * (`AGENT_CONTAINER_CPU_LIMIT`) and its memory divided by the per-run memory
  * limit (`AGENT_CONTAINER_MEMORY_LIMIT`), whichever is lower, and at least one.
+ *
+ * The per-run limits are resolved exactly as a container launch resolves them:
+ * without `AGENT_CONTAINER_CPU_LIMIT` the default CPU quota comes from the
+ * worker's own CPUs (`availableParallelism()`), not the daemon's, so the
+ * divisor is the quota the launched containers actually get.
+ * `workerCpus` overrides that detection for tests only.
  */
-export function dockerCapacityFromResources(resources: DockerDaemonResources, environment: NodeJS.ProcessEnv): AgentRuntimeCapacity {
-    const perRun = resolveAgentContainerResources(environment, Math.floor(resources.cpus));
+export function dockerCapacityFromResources(
+    resources: DockerDaemonResources,
+    environment: NodeJS.ProcessEnv,
+    workerCpus?: number,
+): AgentRuntimeCapacity {
+    const perRun = resolveAgentContainerResources(environment, workerCpus);
     const cpusPerRun = Number(perRun.cpus);
     const memoryPerRun = dockerMemoryLimitBytes(perRun.memory);
     // A small epsilon so 8 / 0.1 is 80, not 79.

@@ -77,7 +77,7 @@ Each runner infers how many runs it can hold, and the operator can set a lower `
 
 | Runner | Inferred limit |
 | --- | --- |
-| Docker | The CPUs and memory `docker info` reports, divided by the per-run limits (`AGENT_CONTAINER_CPU_LIMIT`, `AGENT_CONTAINER_MEMORY_LIMIT`); the lower of the two, and at least one. On Docker Desktop these are the CPUs and memory assigned to its Linux VM, not the Mac's totals. Read once and refreshed every five minutes; a failed read keeps the last one, and with no reading the runner infers no limit. |
+| Docker | The CPUs and memory `docker info` reports, divided by the per-run limits (`AGENT_CONTAINER_CPU_LIMIT`, `AGENT_CONTAINER_MEMORY_LIMIT`); the lower of the two, and at least one. Without `AGENT_CONTAINER_CPU_LIMIT` the per-run CPU limit is the one containers are launched with, the worker's CPUs up to four, not the daemon's. On Docker Desktop these are the CPUs and memory assigned to its Linux VM, not the Mac's totals. Read once and refreshed every five minutes; a failed read keeps the last one, and with no reading the runner infers no limit. |
 | Sprites | The task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the default, within `PROPR_SPRITES_TOKEN_MAX` less the login Sprite. |
 | Fly Machines | `PROPR_FLY_MACHINES_MAX`; unlimited without it. |
 

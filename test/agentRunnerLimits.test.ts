@@ -9,6 +9,7 @@ import { after, before, test } from 'node:test';
 import { Redis } from 'ioredis';
 import RedisMock from 'ioredis-mock';
 import { spritePoolKey, spriteTaskPoolSizeKey } from '@propr/shared';
+import { resolveAgentContainerResources } from '../packages/core/src/agents/agentContainerResources.js';
 import { effectiveAgentRunnerLimit } from '../packages/core/src/agents/runtime/agentRunnerLimits.js';
 import { DockerCapacityProbe, dockerCapacityFromResources } from '../packages/core/src/agents/runtime/dockerCapacity.js';
 import { DockerRuntime } from '../packages/core/src/agents/runtime/dockerRuntime.js';
@@ -79,8 +80,23 @@ test('Docker infers its limit from the CPUs and memory docker info reports, divi
     // Fractional CPU limits divide exactly; a daemon smaller than one run still holds one.
     assert.equal(dockerCapacityFromResources({ cpus: 8, memoryBytes: 64 * GIB }, { AGENT_CONTAINER_CPU_LIMIT: '0.1', AGENT_CONTAINER_MEMORY_LIMIT: '512m' }).limit, 80);
     assert.equal(dockerCapacityFromResources({ cpus: 1, memoryBytes: 2 * GIB }, env).limit, 1);
-    // Without AGENT_CONTAINER_CPU_LIMIT the per-run default is min(4, the daemon's CPUs).
-    assert.equal(dockerCapacityFromResources({ cpus: 12, memoryBytes: 64 * GIB }, {}).limit, 3);
+    // Without AGENT_CONTAINER_CPU_LIMIT the per-run default is the launch default, min(4, the worker's CPUs).
+    assert.equal(dockerCapacityFromResources({ cpus: 12, memoryBytes: 64 * GIB }, {}, 12).limit, 3);
+});
+
+test('without AGENT_CONTAINER_CPU_LIMIT Docker divides by the quota launch applies, taken from the worker CPUs, not the daemon CPUs', () => {
+    // A worker restricted to two CPUs launches containers with --cpus 2, so an
+    // eight-CPU daemon with memory for four runs holds four, not two.
+    const launched = resolveAgentContainerResources({}, 2);
+    assert.equal(launched.cpus, '2');
+    const capacity = dockerCapacityFromResources({ cpus: 8, memoryBytes: 24 * GIB }, {}, 2);
+    assert.equal(capacity.limit, 4);
+    assert.match(capacity.source, /8 CPUs \/ 2 per run \(AGENT_CONTAINER_CPU_LIMIT\) = 4/);
+    // A worker with more CPUs than the daemon still uses the launch default (capped at four).
+    assert.equal(dockerCapacityFromResources({ cpus: 2, memoryBytes: 64 * GIB }, {}, 16).limit, 1);
+    // With no override, the divisor is whatever launch resolves on this machine.
+    const here = resolveAgentContainerResources({});
+    assert.equal(dockerCapacityFromResources({ cpus: 64, memoryBytes: 1024 * GIB }, {}).limit, Math.floor(64 / Number(here.cpus)));
 });
 
 test('the Docker runner reads docker info once, caches it, refreshes it on a timer and keeps the last reading on failure', async () => {
