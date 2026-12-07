@@ -24,7 +24,7 @@ import type { GitHubRequest } from '../planDependencyLinks.js';
 import { recheckExternalBlockers } from './planDependencyReadback.js';
 import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
-import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLanding.js';
+import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLandingSweep.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';

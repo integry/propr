@@ -16,7 +16,6 @@ import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { planBaseBranchFromConfig } from '../planBaseBranch.js';
-import { resolvePlanEpicPullRequest } from './planSpendSources.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn'>;
 
@@ -83,7 +82,15 @@ export interface RecordPlanLandingOptions {
     now?: () => number;
 }
 
-function landingTimestamp(value: Date | string | null | undefined, now: () => number): string {
+/** The outcome of one attempt to record a landing. */
+export interface PlanLandingResult {
+    /** This call stored `landed_at` and the event. */
+    recorded: boolean;
+    /** The write failed (rather than the plan being already landed or unknown), so the landing is still owed. */
+    failed?: boolean;
+}
+
+export function landingTimestamp(value: Date | string | null | undefined, now: () => number): string {
     if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
     if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString();
     return new Date(now()).toISOString();
@@ -123,11 +130,12 @@ interface PendingTransaction {
  * sweep) records both. Subscribers are called only after that transaction (and any enclosing one)
  * commits. Inside an enclosing transaction, `recorded: true` means the landing is written in it:
  * the subscribers run once it commits and never if it rolls back, and this call does not wait for
- * that. Never throws: a failed write is logged and reported as not recorded.
+ * that. Never throws: a failed write is logged and reported as not recorded and `failed`. A
+ * caller that knows the merge and is not itself retried should use `recordPlanLandingWithRetry`.
  */
 export async function recordPlanLanding(
     input: RecordPlanLandingInput, { database = db, log = logger, now = Date.now }: RecordPlanLandingOptions = {},
-): Promise<{ recorded: boolean }> {
+): Promise<PlanLandingResult> {
     const landedAt = landingTimestamp(input.landedAt, now);
     let repository: string | null;
     try {
@@ -136,7 +144,7 @@ export async function recordPlanLanding(
                 { repository?: string; landed_at?: unknown } | undefined;
             if (!draft?.repository || draft.landed_at) return null;
             const changed = await trx('task_drafts').where({ draft_id: input.draftId }).whereNull('landed_at')
-                .update({ landed_at: landedAt, landed_merge_sha: input.mergeSha ?? null });
+                .update({ landed_at: landedAt, landed_merge_sha: input.mergeSha ?? null, landing_retry: null, landing_retry_at: null });
             if (!changed) return null;
             const appended = await appendRepositoryEvent(trx, {
                 repository: draft.repository, domain: 'plan', type: 'landed', entityId: input.draftId, planId: input.draftId,
@@ -157,7 +165,7 @@ export async function recordPlanLanding(
     } catch (error) {
         log.warn({ draftId: input.draftId, error: (error as Error)?.message ?? String(error) },
             'Could not record the plan landing; it stays unrecorded for a later trigger');
-        return { recorded: false };
+        return { recorded: false, failed: true };
     }
     const landing: PlanLanding = {
         draftId: input.draftId, repository, baseBranch: input.baseBranch, epicPrNumber: input.epicPrNumber,
@@ -170,7 +178,48 @@ export async function recordPlanLanding(
     return { recorded: true };
 }
 
-function parseContext(value: unknown): Record<string, unknown> {
+/** A landing kept on the plan (`task_drafts.landing_retry`) after its recording failed. */
+export interface PendingPlanLanding {
+    baseBranch: string | null;
+    epicPrNumber: number | null;
+    mergeSha: string | null;
+    landedAt: string;
+}
+
+/**
+ * Records a landing whose merge the caller knows (an epic PR's `closed` webhook, the epic merge
+ * handoff) and, when the write failed, keeps it on the plan as an obligation the recovery sweep
+ * records (`reconcilePendingPlanLandings` in `planLandingSweep.ts`), with the same merge details and time. That covers every
+ * plan, including one without an epic execution queue, which the epic sweep never selects.
+ * `retryScheduled` is false when the write failed and the obligation could not be stored either:
+ * the caller must then keep its own trigger (a pending handoff) for a later attempt. Never throws.
+ */
+export async function recordPlanLandingWithRetry(
+    input: RecordPlanLandingInput, options: RecordPlanLandingOptions = {},
+): Promise<PlanLandingResult & { retryScheduled: boolean }> {
+    const database = options.database ?? db;
+    const log = options.log ?? logger;
+    const now = options.now ?? Date.now;
+    const result = await recordPlanLanding(input, { database, log, now });
+    if (!result.failed) return { ...result, retryScheduled: false };
+    const pending: PendingPlanLanding = {
+        baseBranch: input.baseBranch, epicPrNumber: input.epicPrNumber, mergeSha: input.mergeSha ?? null,
+        landedAt: landingTimestamp(input.landedAt, now),
+    };
+    try {
+        // Not written once the plan landed meanwhile: then nothing is owed.
+        await database('task_drafts').where({ draft_id: input.draftId }).whereNull('landed_at')
+            .update({ landing_retry: JSON.stringify(pending), landing_retry_at: now() });
+        log.info({ draftId: input.draftId }, 'Plan landing was not recorded; the recovery sweep retries it');
+        return { ...result, retryScheduled: true };
+    } catch (error) {
+        log.warn({ draftId: input.draftId, error: (error as Error)?.message ?? String(error) },
+            'Plan landing was not recorded and its retry could not be stored');
+        return { ...result, retryScheduled: false };
+    }
+}
+
+export function parseContext(value: unknown): Record<string, unknown> {
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
     if (typeof value !== 'string') return {};
     try {
@@ -192,7 +241,7 @@ export function planUsesEpic(contextConfig: unknown): boolean {
 }
 
 /** The plan's recorded epic pull request (`context_config.epicPrNumber`), when it is a valid number. */
-function storedEpicPrNumber(context: Record<string, unknown>): number | null {
+export function storedEpicPrNumber(context: Record<string, unknown>): number | null {
     if (context.epicPrNumber === null || context.epicPrNumber === undefined || context.epicPrNumber === '') return null;
     const pr = Number(context.epicPrNumber);
     return Number.isSafeInteger(pr) && pr > 0 ? pr : null;
@@ -247,7 +296,7 @@ export async function recordEpicPullRequestLanding(
     }
     const landed: string[] = [];
     for (const draftId of draftIds) {
-        const { recorded } = await recordPlanLanding({
+        const { recorded } = await recordPlanLandingWithRetry({
             draftId, baseBranch: pull.baseBranch, epicPrNumber: pull.prNumber, mergeSha: pull.mergeSha, landedAt: pull.mergedAt,
         }, options);
         if (recorded) landed.push(draftId);
@@ -259,7 +308,7 @@ export async function recordEpicPullRequestLanding(
  * Records the landing of a plan without an epic once every one of its issues is merged. A plan
  * that used an epic is skipped: its issues merged into the epic branch, not the base branch.
  */
-export async function recordNonEpicPlanLanding(draftId: string, options: RecordPlanLandingOptions = {}): Promise<{ recorded: boolean }> {
+export async function recordNonEpicPlanLanding(draftId: string, options: RecordPlanLandingOptions = {}): Promise<PlanLandingResult> {
     const database = options.database ?? db;
     try {
         const draft = await database('task_drafts').where({ draft_id: draftId }).first('context_config', 'landed_at') as
@@ -274,222 +323,4 @@ export async function recordNonEpicPlanLanding(draftId: string, options: RecordP
         (options.log ?? logger).warn({ draftId, error: (error as Error).message }, 'Could not check whether the plan landed');
         return { recorded: false };
     }
-}
-
-/** A pull request as the recovery sweep reads it from GitHub. */
-export interface LandingPullRequest {
-    merged: boolean;
-    mergeSha: string | null;
-    mergedAt: string | null;
-    baseBranch: string | null;
-}
-
-export type LookupLandingPullRequest = (repository: string, prNumber: number) => Promise<LandingPullRequest | null>;
-
-async function lookupPullRequestOnGitHub(repository: string, prNumber: number): Promise<LandingPullRequest | null> {
-    const [owner, repo] = repository.split('/');
-    const { getAuthenticatedOctokit } = await import('../../auth/githubAuth.js');
-    const octokit = await getAuthenticatedOctokit();
-    const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: prNumber });
-    const pull = data as { merged?: unknown; merged_at?: unknown; merge_commit_sha?: unknown; base?: { ref?: unknown } };
-    const mergedAt = typeof pull.merged_at === 'string' ? pull.merged_at : null;
-    return {
-        merged: pull.merged === true || mergedAt !== null,
-        mergeSha: typeof pull.merge_commit_sha === 'string' ? pull.merge_commit_sha : null,
-        mergedAt,
-        baseBranch: typeof pull.base?.ref === 'string' ? pull.base.ref : null,
-    };
-}
-
-/** Plans the sweep checks per run (epic and non-epic each), and how long one is left alone after a check. */
-const SWEEP_BATCH = 10;
-const SWEEP_RECHECK_MS = 5 * 60 * 1000;
-/** Candidates read per query while the sweep pages through them. */
-const SWEEP_PAGE = 200;
-/** Epics finalized (and plans without an epic updated) longer ago than this are no longer checked. */
-const SWEEP_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-const lastChecked = new Map<string, number>();
-
-/** Where the previous sweep stopped in the candidate order (newest finalized first). */
-interface SweepPosition { finalizedAt: number; draftId: string }
-let sweepCursor: SweepPosition | null = null;
-
-interface SweepCandidate { draft_id: string; repository: string; context_config: unknown; finalized_at: number }
-
-async function sweepCandidates(database: Knex, windowStart: number, after: SweepPosition | null): Promise<SweepCandidate[]> {
-    const query = database('task_drafts')
-        .join('epic_execution_queues', 'epic_execution_queues.draft_id', 'task_drafts.draft_id')
-        .whereNull('task_drafts.landed_at')
-        .whereNotNull('epic_execution_queues.finalized_at')
-        .where('epic_execution_queues.finalized_at', '>=', windowStart)
-        .where('epic_execution_queues.use_epic', true);
-    if (after) {
-        query.where(position => position
-            .where('epic_execution_queues.finalized_at', '<', after.finalizedAt)
-            .orWhere(tie => tie.where('epic_execution_queues.finalized_at', after.finalizedAt)
-                .where('task_drafts.draft_id', '<', after.draftId)));
-    }
-    return await query
-        .orderBy([{ column: 'epic_execution_queues.finalized_at', order: 'desc' }, { column: 'task_drafts.draft_id', order: 'desc' }])
-        .limit(SWEEP_PAGE)
-        .select('task_drafts.draft_id', 'task_drafts.repository', 'task_drafts.context_config', 'epic_execution_queues.finalized_at') as SweepCandidate[];
-}
-
-/** Looks up one candidate's epic pull request and records the landing when it merged. Never throws. */
-async function checkCandidateLanding(
-    row: SweepCandidate,
-    { database, log, now, lookup }: { database: Knex; log: Log; now: () => number; lookup: LookupLandingPullRequest },
-): Promise<boolean> {
-    try {
-        // A recorded epic PR number identifies the PR even for a plan without an epic label, which
-        // the branch-based resolution cannot handle.
-        const prNumber = storedEpicPrNumber(parseContext(row.context_config)) ?? await resolvePlanEpicPullRequest(database, row);
-        if (prNumber === null) return false;
-        const pull = await lookup(row.repository, prNumber);
-        if (!pull?.merged) return false;
-        const result = await recordPlanLanding({
-            draftId: row.draft_id,
-            baseBranch: pull.baseBranch ?? planBaseBranchFromConfig(row.context_config),
-            epicPrNumber: prNumber, mergeSha: pull.mergeSha, landedAt: pull.mergedAt,
-        }, { database, log, now });
-        if (result.recorded) log.info({ draftId: row.draft_id, prNumber }, 'Recorded a plan landing the epic pull request webhook missed');
-        return result.recorded;
-    } catch (error) {
-        log.warn({ draftId: row.draft_id, error: (error as Error).message }, 'Could not check whether the epic plan landed');
-        return false;
-    }
-}
-
-/** Where the previous non-epic sweep stopped (draft ids, descending). */
-let nonEpicSweepCursor: string | null = null;
-
-/** Epoch ms of `task_drafts.updated_at`, whichever way it was stored (number, SQLite text or ISO text). */
-const UPDATED_AT_MS = `CASE typeof(task_drafts.updated_at) WHEN 'integer' THEN task_drafts.updated_at WHEN 'real' THEN task_drafts.updated_at
-    ELSE CAST(strftime('%s', task_drafts.updated_at) AS INTEGER) * 1000 END`;
-const DRAFT_CONTEXT = "CASE WHEN json_valid(task_drafts.context_config) THEN task_drafts.context_config ELSE '{}' END";
-
-/**
- * Merged plans without an epic and without `landed_at`, updated within the window: a landing whose
- * recording failed after the status moved to `merged` (the status change does not roll back with it).
- */
-async function nonEpicSweepCandidates(database: Knex, windowStart: number, after: string | null): Promise<Array<{ draft_id: string; context_config: unknown }>> {
-    const query = database('task_drafts')
-        .whereNull('task_drafts.landed_at')
-        .where('task_drafts.status', 'merged')
-        .whereRaw(`${UPDATED_AT_MS} >= ?`, [windowStart])
-        .whereRaw(`NOT (coalesce(json_extract(${DRAFT_CONTEXT}, '$.epicLabel'), '') GLOB 'base-?*')`)
-        .whereRaw(`coalesce(CAST(json_extract(${DRAFT_CONTEXT}, '$.epicPrNumber') AS INTEGER), 0) <= 0`);
-    if (after) query.where('task_drafts.draft_id', '<', after);
-    return await query.orderBy('task_drafts.draft_id', 'desc').limit(SWEEP_PAGE)
-        .select('task_drafts.draft_id', 'task_drafts.context_config') as Array<{ draft_id: string; context_config: unknown }>;
-}
-
-/**
- * Retries the landing of merged plans without an epic whose recording failed. Bounded like the
- * epic sweep: a batch per run, each plan rechecked at most once per interval, continuing where the
- * previous run stopped. Only reads the database; never throws.
- */
-async function reconcileNonEpicPlanLandings(
-    { database, log, now, timestamp, windowStart }: { database: Knex; log: Log; now: () => number; timestamp: number; windowStart: number },
-): Promise<{ checked: number; landed: number }> {
-    let checked = 0;
-    let landed = 0;
-    const seen = new Set<string>();
-    let position = nonEpicSweepCursor;
-    let wrapped = position === null;
-    sweep: while (checked < SWEEP_BATCH) {
-        let page: Array<{ draft_id: string; context_config: unknown }>;
-        try {
-            page = await nonEpicSweepCandidates(database, windowStart, position);
-        } catch (error) {
-            log.warn({ error: (error as Error).message }, 'Could not read merged plans for the landing sweep');
-            break;
-        }
-        for (const row of page) {
-            if (checked >= SWEEP_BATCH || seen.has(row.draft_id)) break sweep;
-            seen.add(row.draft_id);
-            position = row.draft_id;
-            const previous = lastChecked.get(row.draft_id);
-            if (previous !== undefined && timestamp - previous < SWEEP_RECHECK_MS) continue;
-            if (planUsesEpic(row.context_config)) continue;
-            lastChecked.set(row.draft_id, timestamp);
-            checked++;
-            const result = await recordNonEpicPlanLanding(row.draft_id, { database, log, now });
-            if (result.recorded) {
-                landed++;
-                log.info({ draftId: row.draft_id }, 'Recorded a plan landing whose earlier recording failed');
-            }
-        }
-        if (page.length < SWEEP_PAGE) {
-            position = null;
-            if (wrapped) break;
-            wrapped = true;
-        }
-    }
-    nonEpicSweepCursor = position;
-    return { checked, landed };
-}
-
-export interface ReconcilePlanLandingsOptions extends RecordPlanLandingOptions {
-    lookupPullRequest?: LookupLandingPullRequest;
-}
-
-/**
- * Recovery for a missed `closed` webhook: checks finalized epic plans without `landed_at` and
- * records the landing of those whose epic pull request merged. Also retries merged plans without
- * an epic whose landing was not recorded (see `reconcileNonEpicPlanLandings`). Each plan is checked at most once
- * per few minutes, and a sweep checks a bounded batch. Each sweep continues where the previous one
- * stopped and wraps around at the end, so every candidate is reached in turn however many newer
- * plans stay open. Never throws.
- */
-export async function reconcilePlanLandings(options: ReconcilePlanLandingsOptions = {}): Promise<{ checked: number; landed: number }> {
-    const database = options.database ?? db;
-    const log = options.log ?? logger;
-    const now = options.now ?? Date.now;
-    const lookup = options.lookupPullRequest ?? lookupPullRequestOnGitHub;
-    const timestamp = now();
-    const windowStart = timestamp - SWEEP_WINDOW_MS;
-    let checked = 0;
-    let landed = 0;
-    const seen = new Set<string>();
-    let position = sweepCursor;
-    // Starting from the top already covers the whole order; otherwise one wrap to the top is allowed.
-    let wrapped = position === null;
-    sweep: while (checked < SWEEP_BATCH) {
-        let page: SweepCandidate[];
-        try {
-            page = await sweepCandidates(database, windowStart, position);
-        } catch (error) {
-            log.warn({ error: (error as Error).message }, 'Could not read finalized epic plans for the landing sweep');
-            break;
-        }
-        for (const row of page) {
-            if (checked >= SWEEP_BATCH || seen.has(row.draft_id)) break sweep;
-            seen.add(row.draft_id);
-            position = { finalizedAt: Number(row.finalized_at), draftId: row.draft_id };
-            const previous = lastChecked.get(row.draft_id);
-            if (previous !== undefined && timestamp - previous < SWEEP_RECHECK_MS) continue;
-            if (!planUsesEpic(row.context_config)) continue;
-            lastChecked.set(row.draft_id, timestamp);
-            checked++;
-            if (await checkCandidateLanding(row, { database, log, now, lookup })) landed++;
-        }
-        if (page.length < SWEEP_PAGE) {
-            // The end of the order: the next read starts from the top again.
-            position = null;
-            if (wrapped) break;
-            wrapped = true;
-        }
-    }
-    sweepCursor = position;
-    const nonEpic = await reconcileNonEpicPlanLandings({ database, log, now, timestamp, windowStart });
-    for (const [draftId, at] of lastChecked) if (timestamp - at >= SWEEP_RECHECK_MS) lastChecked.delete(draftId);
-    return { checked: checked + nonEpic.checked, landed: landed + nonEpic.landed };
-}
-
-/** Forgets the sweep's per-plan recheck times and position (tests). */
-export function resetPlanLandingSweep(): void {
-    lastChecked.clear();
-    sweepCursor = null;
-    nonEpicSweepCursor = null;
 }

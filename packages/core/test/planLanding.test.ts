@@ -23,7 +23,8 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: {
 } });
 
 const { recordPlanLandingOnEpicClose } = await import('../src/webhook/planLandingHandler.js');
-const { subscribePlanLanded, clearPlanLandedSubscribers, resetPlanLandingSweep, reconcilePlanLandings } = await import('../src/services/taskPlanning/planLanding.js');
+const { subscribePlanLanded, clearPlanLandedSubscribers } = await import('../src/services/taskPlanning/planLanding.js');
+const { resetPlanLandingSweep, reconcilePlanLandings } = await import('../src/services/taskPlanning/planLandingSweep.js');
 const { settleEpicMergeHandoff, recordPendingEpicMergeHandoff } = await import('../src/services/taskPlanning/epicMergeHandoff.js');
 const { checkAndUpdateDraftStatus } = await import('../src/services/taskPlanning/draftStatus.js');
 const { reconcileEpicExecutionQueues } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
@@ -390,4 +391,107 @@ test('the recovery sweep lands an epic plan known only by its recorded epic PR n
     assert.deepEqual(lookups, [EPIC_PR]);
     assert.equal((await draft(EPIC_PLAN)).landed_merge_sha, 'pr-only-sha');
     assert.deepEqual(landings.map(landing => landing.epicPrNumber), [EPIC_PR]);
+});
+
+const pendingLanding = async (draftId: string) => {
+    const row = await database('task_drafts').where({ draft_id: draftId }).first('landing_retry', 'landing_retry_at');
+    return row.landing_retry === null ? null : JSON.parse(row.landing_retry);
+};
+
+test('a handoff for a plan without an epic queue whose landing failed is recorded by the sweep, without a redelivered webhook', async () => {
+    const redis = fakeRedis();
+    const plan = { draftId: EPIC_PLAN, name: 'Epic plan', userId: '1', executionId: null, contextConfig: { epicOnComplete: 'merge' } };
+    await recordPendingEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR, plan, outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 1 } as never,
+        { redis: redis as never });
+    // The webhook order: the landing handler, then the handoff settlement; both fail to append the landing.
+    const settled = await failingPlanLandedAppend(async () => {
+        assert.deepEqual(await recordPlanLandingOnEpicClose(epicClosed({ base: 'release/2.0' }), log), []);
+        return await settleEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR },
+            { merged: true, landing: { baseBranch: 'release/2.0', mergeSha: 'merge-sha-1', mergedAt: '2026-12-06T12:00:00Z' } },
+            { redis: redis as never, database, log });
+    });
+    // The landing is owed by the plan, so the handoff is released.
+    assert.deepEqual(settled, { result: 'merged', recorded: false, retryScheduled: true });
+    assert.equal(redis.store.size, 0);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    assert.deepEqual(await pendingLanding(EPIC_PLAN),
+        { baseBranch: 'release/2.0', epicPrNumber: EPIC_PR, mergeSha: 'merge-sha-1', landedAt: '2026-12-06T12:00:00.000Z' });
+    assert.equal(landings.length, 0);
+    // No epic execution queue row and no webhook redelivery: the sweep records it from the obligation, with no lookup.
+    let lookups = 0;
+    const lookupPullRequest = async () => { lookups++; return null; };
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    const row = await draft(EPIC_PLAN);
+    assert.equal(row.landed_at, '2026-12-06T12:00:00.000Z');
+    assert.equal(row.landed_merge_sha, 'merge-sha-1');
+    assert.deepEqual((await landedEvents()).map(event => event.payload), [{ baseBranch: 'release/2.0', epicPrNumber: EPIC_PR, mergeSha: 'merge-sha-1' }]);
+    assert.equal(landings.length, 1);
+    assert.equal(lookups, 0);
+    // Released with the landing: later sweeps and a late webhook record nothing more.
+    assert.equal(await pendingLanding(EPIC_PLAN), null);
+    resetPlanLandingSweep();
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest }), { checked: 0, landed: 0 });
+    await recordPlanLandingOnEpicClose(epicClosed(), log);
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('a merged epic PR webhook whose landing failed, for a plan without an epic queue, is recorded by the sweep', async () => {
+    await failingPlanLandedAppend(() => recordPlanLandingOnEpicClose(epicClosed(), log));
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    // Still failing: the obligation is kept and retried after the recheck interval.
+    let clock = Date.now();
+    const failed = await failingPlanLandedAppend(() => reconcilePlanLandings({ database, log, now: () => clock, lookupPullRequest: async () => null }));
+    assert.deepEqual(failed, { checked: 1, landed: 0 });
+    assert.ok(await pendingLanding(EPIC_PLAN));
+    assert.deepEqual(await reconcilePlanLandings({ database, log, now: () => clock, lookupPullRequest: async () => null }), { checked: 0, landed: 0 },
+        'not retried before the recheck interval');
+    clock += 5 * 60 * 1000;
+    assert.deepEqual(await reconcilePlanLandings({ database, log, now: () => clock, lookupPullRequest: async () => null }), { checked: 1, landed: 1 });
+    assert.equal((await draft(EPIC_PLAN)).landed_at, '2026-12-06T12:00:00.000Z');
+    assert.equal(await pendingLanding(EPIC_PLAN), null);
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('a handoff whose landing failed and whose landing retry cannot be stored is kept for a later settlement', async () => {
+    const redis = fakeRedis();
+    const plan = { draftId: EPIC_PLAN, name: 'Epic plan', userId: '1', executionId: null, contextConfig: { epicOnComplete: 'merge' } };
+    await recordPendingEpicMergeHandoff({ repository: REPOSITORY, prNumber: EPIC_PR, plan, outcome: 'goal_reached', score: 9, goal: 8, workEpoch: 1 } as never,
+        { redis: redis as never });
+    const target = { repository: REPOSITORY, prNumber: EPIC_PR };
+    const settlement = { merged: true as const, landing: { baseBranch: 'main', mergeSha: 'merge-sha-1', mergedAt: '2026-12-06T12:00:00Z' } };
+    await database.raw(`CREATE TRIGGER fail_landing_retry BEFORE UPDATE OF landing_retry ON task_drafts
+        WHEN NEW.landing_retry IS NOT NULL BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
+    let kept;
+    try {
+        kept = await failingPlanLandedAppend(() => settleEpicMergeHandoff(target, settlement, { redis: redis as never, database, log }));
+    } finally {
+        await database.raw('DROP TRIGGER fail_landing_retry');
+    }
+    assert.deepEqual(kept, { result: 'merged', recorded: false, retryScheduled: false });
+    assert.equal(redis.store.size, 1, 'the handoff is kept');
+    assert.equal(await pendingLanding(EPIC_PLAN), null);
+    // The later settlement records the landing and releases the handoff.
+    assert.deepEqual(await settleEpicMergeHandoff(target, settlement, { redis: redis as never, database, log }),
+        { result: 'merged', recorded: true, retryScheduled: false });
+    assert.equal(redis.store.size, 0);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, '2026-12-06T12:00:00.000Z');
+    assert.equal((await landedEvents()).length, 1);
+    assert.equal(landings.length, 1);
+});
+
+test('the sweep releases a landing obligation for a plan that already landed, recording nothing more', async () => {
+    await failingPlanLandedAppend(() => recordPlanLandingOnEpicClose(epicClosed(), log));
+    assert.ok(await pendingLanding(EPIC_PLAN));
+    // Landed by another path that does not see the obligation: recording it again is a no-op.
+    const { recordPlanLanding } = await import('../src/services/taskPlanning/planLanding.js');
+    await database.transaction(async trx => {
+        await trx('task_drafts').where({ draft_id: EPIC_PLAN }).update({ landed_at: '2026-12-06T12:00:00.000Z' });
+    });
+    assert.deepEqual(await recordPlanLanding({ draftId: EPIC_PLAN, baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: null }, { database, log }), { recorded: false });
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest: async () => null }), { checked: 1, landed: 0 });
+    assert.equal(await pendingLanding(EPIC_PLAN), null);
+    assert.deepEqual(await landedEvents(), []);
+    assert.equal(landings.length, 0);
 });
