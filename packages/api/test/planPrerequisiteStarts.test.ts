@@ -36,13 +36,12 @@ const eventPublisher = await import('../../core/src/utils/eventPublisher.js');
 await mock.module('../../core/src/utils/eventPublisher.js', { namedExports: { ...eventPublisher,
   getEventPublisher: () => ({ publishActivity: async () => true, publishNotificationUpdate: async () => true }),
 } });
-const queuedJobs: number[] = [];
 const core = await import('@propr/core');
 await mock.module('@propr/core', { namedExports: { ...core,
   loadAgents: async () => [{ enabled: true, alias: 'test', supportedModels: ['model'] }],
   loadSyntheticAgents: async () => [],
   ensureEpicPR: async () => ({ success: true, labelName: 'base-epic', prNumber: 999 }),
-  getIssueQueue: async () => ({ add: async (_name: string, job: { number: number }) => { queuedJobs.push(job.number); } }),
+  getIssueQueue: async () => ({ getJob: async () => undefined, add: async () => ({}) }),
 } });
 const registry = core.AgentRegistry.getInstance();
 mock.method(registry, 'ensureInitialized', async () => undefined);
@@ -121,7 +120,7 @@ function response() {
 }
 
 beforeEach(async () => {
-  for (const table of ['repository_events', 'task_draft_dependencies', 'epic_execution_queues',
+  for (const table of ['issue_dispatch', 'repository_events', 'task_draft_dependencies', 'epic_execution_queues',
     'plan_issues', 'task_drafts', 'mcp_records', 'mcp_operations', 'instance_members']) await database(table).delete();
   core.clearPlanLandedSubscribers();
   core.uninstallPlanPrerequisiteStarts();
