@@ -1,6 +1,7 @@
 import { createReadStream } from 'fs';
 import { StringDecoder } from 'string_decoder';
 import path from 'path';
+import { GENERATED_PROPR_RUNTIME_PATHS } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { createHooklessGit } from './hooklessGit.js';
 import { AI_COMMIT_AUTHOR, commitChanges } from './commitOperations.js';
@@ -27,7 +28,13 @@ export interface ConflictResolutionOptions<R> {
     /** When set, the worktree HEAD must be exactly this commit before merging. */
     expectedHeadSha?: string;
     merge?: MergeBaseIntoBranchOptions;
-    /** Edits the conflicted files in place. Must not commit; throwing aborts the resolution. */
+    /**
+     * Edits the conflicted files in place. Must not commit; throwing aborts the resolution.
+     * On conflicts the worktree is clean: HEAD is a temporary single-parent commit on
+     * the PR head holding the conflicted tree (markers included), so the resolver can
+     * run through any workspace transport, including clone. The pushed result is
+     * still a two-parent merge of the previous head and the base.
+     */
     resolveConflicts: (context: ConflictResolverContext) => Promise<R>;
     /** Also run the resolver after a clean merge (e.g. an agent verifying the merged tree). */
     resolveCleanMerges?: boolean;
@@ -122,6 +129,66 @@ async function abortLocalMerge(worktreePath: string, previousHeadSha: string): P
     }
 }
 
+/** `git commit -m`'s default whitespace cleanup, which `commit-tree` does not apply. */
+function cleanupCommitMessage(message: string): string {
+    const lines = message.split('\n').map(line => line.trimEnd());
+    const kept = lines.filter((line, index) => line !== '' || (index > 0 && lines[index - 1] !== ''));
+    while (kept[0] === '') kept.shift();
+    while (kept.length && kept[kept.length - 1] === '') kept.pop();
+    return kept.join('\n');
+}
+
+async function setCommitIdentity(worktreePath: string, author: { name: string; email: string }): Promise<void> {
+    const git = createHooklessGit(worktreePath);
+    await git.raw(['config', 'user.name', author.name]);
+    await git.raw(['config', 'user.email', author.email]);
+}
+
+/**
+ * Commit-first: records the conflicted tree, markers included, as a temporary
+ * single-parent commit on the PR head and ends the in-progress merge, so the
+ * resolver gets a clean worktree whose HEAD carries the conflicts. A clean
+ * worktree is what the clone workspace transport needs (Sprites, Fly Machines),
+ * and a bind-mounted resolver sees the same files. The temporary commit never
+ * reaches the PR branch: {@link commitResolvedMerge} replaces it.
+ */
+async function commitConflictedTree(worktreePath: string, context: ConflictResolverContext, author: { name: string; email: string }): Promise<string> {
+    const git = createHooklessGit(worktreePath);
+    await setCommitIdentity(worktreePath, author);
+    // Staging a conflicted path records its marker content and clears its unmerged entries.
+    await git.raw(['add', '-A', '--', '.']);
+    const tree = (await git.raw(['write-tree'])).trim();
+    const message = `Unresolved merge of ${context.baseCommit} (temporary, never pushed)\n\nConflicted files:\n${context.conflictedFiles.map(file => `- ${file}`).join('\n')}`;
+    const conflictCommit = (await git.raw(['commit-tree', tree, '-p', context.previousHeadSha, '-m', message])).trim();
+    // Moves the branch to the temporary commit and ends the merge (MERGE_HEAD goes).
+    await git.raw(['reset', '--quiet', '--hard', conflictCommit]);
+    if (await revParse(worktreePath, 'MERGE_HEAD')) throw new Error('Merge is still in progress after recording the conflicted tree');
+    return conflictCommit;
+}
+
+/**
+ * Rebuilds the real merge from the resolved working tree: a two-parent commit
+ * (previous PR head, base commit) whose tree is the resolver's result, made
+ * with `commit-tree` so no hooks run. The branch then points at it.
+ */
+async function commitResolvedMerge(worktreePath: string, context: ConflictResolverContext, message: string, author: { name: string; email: string }): Promise<string> {
+    const git = createHooklessGit(worktreePath);
+    await setCommitIdentity(worktreePath, author);
+    // Drop the temporary commit from the branch, keeping the resolved working tree.
+    await git.raw(['reset', '--quiet', '--soft', context.previousHeadSha]);
+    await git.raw(['add', '-A', '--', '.']);
+    for (const generatedPath of GENERATED_PROPR_RUNTIME_PATHS) {
+        try { await git.raw(['reset', '--quiet', 'HEAD', '--', generatedPath]); } catch { /* path was not staged */ }
+    }
+    const unmerged = (await git.raw(['ls-files', '--unmerged'])).trim();
+    if (unmerged) throw new Error('Cannot commit the merge with unresolved index entries');
+    const tree = (await git.raw(['write-tree'])).trim();
+    const mergeCommit = (await git.raw(['commit-tree', tree, '-p', context.previousHeadSha, '-p', context.baseCommit, '-m', cleanupCommitMessage(message)])).trim();
+    await git.raw(['reset', '--quiet', '--soft', mergeCommit]);
+    logger.info({ worktreePath, mergeCommit, previousHeadSha: context.previousHeadSha, baseCommit: context.baseCommit }, 'Rebuilt the merge commit from the resolved tree');
+    return mergeCommit;
+}
+
 /** Local half of the contract: resolve, verify markers, commit the merge. Never pushes. */
 async function resolveAndCommit<R>(
     options: ConflictResolutionOptions<R>,
@@ -129,12 +196,16 @@ async function resolveAndCommit<R>(
 ): Promise<{ status: 'up_to_date'; resolverResult?: R } | { status: 'unresolved'; remainingMarkers: string[]; resolverResult?: R } | { status: 'committed'; resolverResult?: R }> {
     const { worktreePath, conflictedFiles, baseCommit, previousHeadSha } = context;
     const wasCleanMerge = conflictedFiles.length === 0;
+    const author = options.author ?? AI_COMMIT_AUTHOR;
     await options.onMerged?.(context);
 
     let resolverResult: R | undefined;
     if (wasCleanMerge && !options.resolveCleanMerges) {
         if (await revParse(worktreePath, 'HEAD') === previousHeadSha) return { status: 'up_to_date' };
     } else {
+        // A clean merge is already committed by git, so its worktree is clean;
+        // conflicts are committed first so any workspace transport can carry them.
+        if (!wasCleanMerge) await commitConflictedTree(worktreePath, context, author);
         resolverResult = await options.resolveConflicts(context);
     }
 
@@ -144,13 +215,15 @@ async function resolveAndCommit<R>(
         return { status: 'unresolved', remainingMarkers, resolverResult };
     }
 
-    // The resolver never owns Git operations: stage its result here so the
-    // commit below records MERGE_HEAD as the second parent.
-    await createHooklessGit(worktreePath).add('.');
     const message = typeof options.commitMessage === 'function'
         ? options.commitMessage({ conflictedFiles, wasCleanMerge, resolverResult })
         : options.commitMessage;
-    await commitChanges(worktreePath, message, options.author ?? AI_COMMIT_AUTHOR, { issueTitle: 'Resolve merge conflicts' });
+    if (wasCleanMerge) {
+        // Git's own merge commit stands; the resolver's edits (if any) follow it.
+        await commitChanges(worktreePath, message, author, { issueTitle: 'Resolve merge conflicts' });
+    } else {
+        await commitResolvedMerge(worktreePath, context, message, author);
+    }
     if (await revParse(worktreePath, 'MERGE_HEAD')) throw new Error('Merge is still in progress after committing the resolution');
     await assertCommitIsAncestor(worktreePath, baseCommit);
     return { status: 'committed', resolverResult };
