@@ -423,8 +423,7 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'generate', 'generate_and_start', 'generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped',
     'generation_started', 'generation_failed', 'failed', 'review', 'none', 'step',
   ]);
-  // The /scope and /validate commands have their own tools, documented in the guide and coverage map.
-  const coverage = await readFile(new URL('../../../docs/mcp-coverage.md', import.meta.url), 'utf8');
+  // The /scope and /validate commands have their own tools, documented in the guide and coverage map (read above).
   for (const name of ['record_scope_decision', 'validate_review_findings']) {
     const commandTool = catalog.find(candidate => candidate.name === name);
     assert.ok(commandTool, `${name} is missing from the catalog`);
