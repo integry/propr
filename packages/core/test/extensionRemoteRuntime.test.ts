@@ -137,7 +137,7 @@ test('package servers run on a remote runtime that installs them; catalog stdio 
 test('the run\'s runtime decides support: Docker applies all, Sprites and Fly upload skills and reach the gateway at their MCP URL', async () => {
   assert.deepEqual((await extensionRuntimeSupport({}, 'open', {})).capabilities, { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true });
   const sprites = await extensionRuntimeSupport({ runtime: 'sprites' }, 'open', { PROPR_SPRITES_MCP_URL: 'https://propr.example/api/mcp' });
-  assert.deepEqual(sprites, { kind: 'sprites', capabilities: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }, bindMounts: false, mcpEndpoint: 'https://propr.example/api/mcp' });
+  assert.deepEqual(sprites, { kind: 'sprites', runner: 'sprites', capabilities: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }, bindMounts: false, mcpEndpoint: 'https://propr.example/api/mcp' });
   assert.equal((await extensionRuntimeSupport({ runtime: 'fly-machines' }, 'open', { API_PUBLIC_URL: 'https://propr.example' })).capabilities.packageMcp, true);
   const fly = await extensionRuntimeSupport({ runtime: 'fly-machines' }, 'open', { API_PUBLIC_URL: 'https://propr.example' });
   assert.equal(fly.mcpEndpoint, 'https://propr.example/api/mcp');
@@ -204,7 +204,7 @@ test('a Docker runtime registered with fewer extension classes drops auto-applie
     return Object.assign(runtime, { capabilities: { ...runtime.capabilities, extensions: { skills: true, remoteMcp: false, packageMcp: true } } });
   });
   const support = await extensionRuntimeSupport(claude, 'open', {});
-  assert.deepEqual(support, { kind: 'docker', capabilities: { skills: true, remoteMcp: false, packageMcp: true, catalogMcp: true }, bindMounts: true });
+  assert.deepEqual(support, { kind: 'docker', runner: 'docker', capabilities: { skills: true, remoteMcp: false, packageMcp: true, catalogMcp: true }, bindMounts: true });
 
   const { save, run, bundle } = await fixture(t);
   await save({ servers: [server(), server({ name: 'manual', autoApply: false })], skills: [{ bundleId: bundle.id, enabled: true, repositories: [], agents: [], autoApply: true }] });

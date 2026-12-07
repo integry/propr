@@ -26,7 +26,7 @@ import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
 import { effectiveAgentRuntimeKind } from '../runtime/agentRuntimePackageProfile.js';
-import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
+import { FLY_MACHINES_AGENT_RUNTIME, agentRuntimeConfigured, selectedAgentRuntimeKind, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 
@@ -267,7 +267,7 @@ export class PiAgent implements Agent {
         const model = this.config.defaultModel || this.config.supportedModels[0];
         if (!model) return false;
         try {
-            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeKind(this.config) : await effectiveAgentRuntimeKind(this.config);
+            const runtime = agentRuntimeConfigured(this.config) ? selectedAgentRuntimeKind(this.config) : await effectiveAgentRuntimeKind(this.config);
             if (isRemoteRuntime(runtime)) return checkStoredPiCredentials(this.config, model).status === 'ready';
             return (await this.checkCredentials(model)).status === 'ready';
         } catch {

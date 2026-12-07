@@ -211,7 +211,8 @@ export interface AgentConfig {
   alias: string;
   enabled: boolean;
   dockerImage: string;
-  runtime?: string;
+  /** One runner id, or runner ids in order of preference. */
+  runtime?: string | string[];
   configPath: string;
   supportedModels: string[];
   defaultModel?: string;

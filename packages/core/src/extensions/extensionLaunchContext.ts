@@ -28,3 +28,17 @@ export function extensionLaunchForRun(command: string, args: string[], options: 
   const context = currentExtensionLaunch();
   return context && startsContainer(command, args, options) && options.extensionAgentLaunch === true && options.taskId === context.taskId && !options.costCapExempt ? context : undefined;
 }
+
+/**
+ * The runner a run's Extension Library items were filtered for (auto-applied
+ * items of classes it cannot apply dropped, the rest prepared for it), and a
+ * key of what that runner applies. Placement refuses a listed runner whose key
+ * differs, so a run is never filtered for one runner and launched on another.
+ */
+export interface ExtensionRuntimeFilter { taskId: string; runner: string; key: string; networkMode?: 'open' | 'restricted' }
+export const extensionRuntimeFilterContext = new AsyncLocalStorage<ExtensionRuntimeFilter>();
+/** The filter of the run being launched: only the agent launch of the task it was resolved for. */
+export function extensionRuntimeFilterForRun(options: { taskId?: string; costCapExempt?: boolean; extensionAgentLaunch?: boolean }): ExtensionRuntimeFilter | undefined {
+  const filter = extensionRuntimeFilterContext.getStore();
+  return filter && options.extensionAgentLaunch === true && options.taskId === filter.taskId && !options.costCapExempt ? filter : undefined;
+}

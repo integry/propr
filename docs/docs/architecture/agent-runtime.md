@@ -17,6 +17,18 @@ The worker selects the agent’s configured runtime, then the instance default (
 
 For what each runtime gives the agent from the Extension Library and elsewhere, see [Extensions by runtime](#extensions-by-runtime). For the run contract see [Coding Agent Integration](./coding-agent-integration.md). For a control plane that delegates all agent work to Fly, follow [Run ProPR on Fly](../tutorials/setup-fly.md).
 
+## Runner Preference Lists
+
+An agent's `runtime` can name one runner or several in order of preference, for example `["docker", "sprites"]`. `PROPR_AGENT_RUNTIME` accepts the same as a comma-separated list (`PROPR_AGENT_RUNTIME=docker,sprites`). Saving an agent refuses runner ids that no built-in or operator-defined runner has.
+
+For each run the worker places the run on one listed runner:
+
+1. Runners that cannot run it are skipped: a disabled runner, a restricted network it cannot enforce, Extension Library classes it cannot apply, a CLI version it does not provide, runtime packages it cannot install, or bind mounts it cannot provide. A run is never moved to a runner with weaker isolation than it requires. Library items are filtered for the agent's preferred runner, so a run that carries them is placed only on runners that apply them the same way.
+2. The run takes the first remaining runner with a free slot. Placement and slot taking happen in one atomic admission acquire.
+3. When none has room, the run waits on the preferred runner. Once it has waited `PROPR_AGENT_RUNNER_SPILL_SECONDS` (default 60), the next runner can admit it too, and so on down the list. `0` spills at once.
+
+A run that every listed runner refuses fails with each runner's reason. The chosen runner is recorded on the task (an `agent.runner` timeline event and the task's `agent_runner`), and in the run's compute usage. Liveness checks before a pull request follow-up ask that runner. Native goal sessions ignore the order and run on the list's Docker runner; a list without one is refused.
+
 ## Runtime Model
 
 By default, each coding agent runs in a Docker container so ProPR can control runtime dependencies, workspace mounts, credential mounts, timeouts, logging, and resource boundaries. The agent implementation changes the CLI command, image, credential directory, and output parser, but the container shape is shared:

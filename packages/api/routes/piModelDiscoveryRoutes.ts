@@ -1,5 +1,5 @@
 import type { Request, Response, Router } from 'express';
-import { effectiveAgentRuntimeName, getAgentRegistry, loadAgents, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, type AgentConfig } from '@propr/core';
+import { effectiveAgentRuntimeName, getAgentRegistry, loadAgents, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, parseAgentRunnerList, type AgentConfig } from '@propr/core';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createPiModelDiscovery, PiModelDiscoveryError, type PiModelDiscovery } from '../services/piModelDiscovery.js';
 
@@ -25,7 +25,8 @@ export function getPiModelDiscovery(): PiModelDiscovery {
  * base image when it is present locally.
  */
 async function resolveDiscoveryImage(config: AgentConfig): Promise<{ image?: string; error?: string }> {
-  if (config.runtime === FLY_MACHINES_AGENT_RUNTIME || config.runtime === SPRITES_AGENT_RUNTIME) return { image: config.dockerImage };
+  const preferred = parseAgentRunnerList(config.runtime)[0];
+  if (preferred === FLY_MACHINES_AGENT_RUNTIME || preferred === SPRITES_AGENT_RUNTIME) return { image: config.dockerImage };
   // Loaded lazily: agentRoutes registers these routes.
   const { hasLocalDockerImage, resolveHealthCheckImage } = await import('./agentRoutes.js');
   if (getAgentRegistry().getAgentById(config.id)) return resolveHealthCheckImage(config);

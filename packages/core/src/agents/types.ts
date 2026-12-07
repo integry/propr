@@ -20,8 +20,12 @@ export interface AgentConfig {
     // Docker configuration
     dockerImage: string;    // e.g., 'propr/agent:latest'
     configPath: string;     // Host path or '~' path resolved before Docker bind use
-    /** Agent runtime the runs use (`docker` by default, or PROPR_AGENT_RUNTIME). */
-    runtime?: string;
+    /**
+     * Runner(s) the runs use: one runner id, or runner ids in order of
+     * preference (see `planAgentRunPlacement`). Unset follows PROPR_AGENT_RUNTIME,
+     * else `docker`.
+     */
+    runtime?: string | string[];
 
     // Model configuration
     supportedModels: string[]; // List of models this agent supports

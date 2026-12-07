@@ -240,10 +240,12 @@ export async function loadConfiguredDefaultAgentAlias(): Promise<string | null> 
 }
 
 async function extensionAdmissionRefusal(agent?: AgentConfig) {
-  const kind = agent?.runtime?.trim().toLowerCase();
-  if (!kind) return;
-  const { configuredExtensionRefusal } = await import('../../agents/runtime/registry.js');
-  return configuredExtensionRefusal(kind);
+  const [{ configuredExtensionRefusal }, { parseAgentRunnerList }] = await Promise.all([import('../../agents/runtime/registry.js'), import('../../agents/runtime/runtimeSelection.js')]);
+  const listed = parseAgentRunnerList(agent?.runtime);
+  if (!listed.length) return;
+  // Placement can choose any listed runner: refused only when none of them applies extensions.
+  const refusals = listed.map(id => configuredExtensionRefusal(id));
+  return refusals.every(Boolean) ? refusals[0] : undefined;
 }
 
 /**

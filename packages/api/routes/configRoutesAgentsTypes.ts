@@ -30,6 +30,8 @@ export interface AgentPreparationDeps {
   resolveVersion: typeof resolveVersion;
   computeContentHash: typeof computeContentHash;
   generateAgentBundleImageTag: typeof generateAgentBundleImageTag;
+  /** Every runner id an agent's `runtime` may name (built-in, registered and operator-defined); undefined skips the check. */
+  knownAgentRunnerIds?: () => Promise<readonly string[] | undefined>;
 }
 
 export interface AgentConfigStore {

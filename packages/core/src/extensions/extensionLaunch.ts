@@ -20,8 +20,8 @@ import { npmRegistryUrl } from './packageRegistry.js';
 import { packageServersLogFields, prepareRemotePackageServers, remotePackageDirectory, type RemotePackageServer } from './remotePackageServers.js';
 import { extensionApplicationLog } from './extensionRuntimeSupport.js';
 
-import { EXTENSION_SKILLS_ROOT, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
-import { applyRuntimeSupport, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupport, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
+import { EXTENSION_SKILLS_ROOT, extensionRuntimeFilterContext, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
+import { applyRuntimeSupport, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupport, extensionRuntimeSupportKey, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
 export { currentExtensionLaunch, extensionLaunchForRun as extensionLaunchForDockerRun } from './extensionLaunchContext.js';
 export { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { extensionGatewayBaseUrl } from './extensionGateway.js';
@@ -147,6 +147,9 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   const dropped = mergeRuntimeDrops(support.kind, runtimeFiltered.dropped, remote?.dropped);
   if (dropped) notes.runtimeUnsupported = dropped;
   const notice = dropped && extensionRuntimeDropNotice(dropped);
+  // Items were filtered (and prepared) for this runner: placement keeps the run on a runner that applies the same.
+  const networkMode = currentAgentNetworkPolicy()?.mode;
+  const filter = { taskId: options.taskId, runner: support.runner ?? support.kind, key: extensionRuntimeSupportKey(support), ...(networkMode ? { networkMode } : {}) };
   const withNotice = async (run: Promise<AgentExecutionResult>) => {
     const result = await run;
     return notice ? { ...result, extensionNotice: notice } : result;
@@ -157,7 +160,10 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   try { await store.recordResolution(options.taskId, event); }
   catch { logger.warn({ taskId: options.taskId }, 'Could not record extension resolution'); }
   if (set.skipped.length || set.omitted.length) logger.info({ taskId: options.taskId, skipped: set.skipped, omitted: set.omitted }, 'Some extension library items were not applied to this run');
-  if (!set.servers.length && !set.skills.length) return withNotice(execute({ ...options, extensions: null }));
+  if (!set.servers.length && !set.skills.length) {
+    // Nothing to carry: only a run that dropped items for this runner is bound to its support.
+    return withNotice(dropped ? extensionRuntimeFilterContext.run(filter, () => execute({ ...options, extensions: null })) : execute({ ...options, extensions: null }));
+  }
   const launchServers = set.servers;
   const skillBundles = set.skills.map(s => s.bundle);
   const network = currentAgentNetworkPolicy();
@@ -282,7 +288,7 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
       }
       await validateStaging();
       await store.activateGrant(token, prepared, context);
-    } }, () => execute(launchOptions)));
+    } }, () => extensionRuntimeFilterContext.run(filter, () => execute(launchOptions))));
   } finally {
     // Cleanup must attempt every obligation without replacing the run outcome.
     // Log fixed messages: database and filesystem errors can contain private data.

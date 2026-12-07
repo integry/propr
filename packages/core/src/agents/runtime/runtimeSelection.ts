@@ -92,13 +92,56 @@ export function disabledAgentRunnerRefusal(runner: Pick<SelectedAgentRunner, 'id
     return runner.enabled ? undefined : `Agent runner "${runner.id}" is disabled`;
 }
 
+/** How long a run waits on its preferred runner before it may spill to the next listed one. */
+export const AGENT_RUNNER_SPILL_SECONDS_ENV = 'PROPR_AGENT_RUNNER_SPILL_SECONDS';
+export const DEFAULT_AGENT_RUNNER_SPILL_SECONDS = 60;
+
 /**
- * Which runner agents select (a runner id), without loading any runtime (image
+ * Runner ids in order of preference, from one id, a comma-separated list
+ * (`PROPR_AGENT_RUNTIME=docker,sprites`) or an array. Ids are trimmed and
+ * lowercased; blanks and repeats are dropped (the first position wins).
+ */
+export function parseAgentRunnerList(value: string | readonly unknown[] | null | undefined): string[] {
+    const entries = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+    return [...new Set(entries.map(entry => entry.trim().toLowerCase()).filter(Boolean))];
+}
+
+/** Whether the agent configuration names its own runner(s), rather than following PROPR_AGENT_RUNTIME. */
+export function agentRuntimeConfigured(config?: Pick<AgentConfig, 'runtime'> | null): boolean {
+    return parseAgentRunnerList(config?.runtime).length > 0;
+}
+
+/**
+ * The runners agents select, in order of preference: the agent's own
+ * `runtime`, else `PROPR_AGENT_RUNTIME`, else Docker. Loads no runtime.
+ */
+export function selectedAgentRuntimeNames(config?: Pick<AgentConfig, 'runtime'> | null, environment: NodeJS.ProcessEnv = process.env): string[] {
+    const own = parseAgentRunnerList(config?.runtime);
+    if (own.length > 0) return own;
+    const instance = parseAgentRunnerList(environment[AGENT_RUNTIME_ENV]);
+    return instance.length > 0 ? instance : [DEFAULT_AGENT_RUNTIME];
+}
+
+/**
+ * Which runner agents prefer (a runner id), without loading any runtime (image
  * preparation and Docker sweeps import this). Unknown names count as Docker
  * here, so Docker preparation continues until the launch itself refuses them.
+ * With a list, this is its first entry: placement may still spill a run to a
+ * later one (see `planAgentRunPlacement`).
  */
 export function selectedAgentRuntimeName(config?: Pick<AgentConfig, 'runtime'> | null, environment: NodeJS.ProcessEnv = process.env): string {
-    return (config?.runtime?.trim() || environment[AGENT_RUNTIME_ENV]?.trim() || DEFAULT_AGENT_RUNTIME).toLowerCase();
+    return selectedAgentRuntimeNames(config, environment)[0];
+}
+
+/**
+ * How long a run waits on its preferred runner before it may move to the next
+ * listed runner, in milliseconds: `PROPR_AGENT_RUNNER_SPILL_SECONDS` (default
+ * 60; 0 spills at once). A malformed value keeps the default.
+ */
+export function agentRunnerSpillAfterMs(environment: NodeJS.ProcessEnv = process.env): number {
+    const raw = environment[AGENT_RUNNER_SPILL_SECONDS_ENV]?.trim();
+    const seconds = raw ? Number(raw) : NaN;
+    return (Number.isFinite(seconds) && seconds >= 0 ? seconds : DEFAULT_AGENT_RUNNER_SPILL_SECONDS) * 1000;
 }
 
 /** The runtime kind of the selected runner, for callers that branch on kind. */
@@ -107,8 +150,8 @@ export function selectedAgentRuntimeKind(config?: Pick<AgentConfig, 'runtime'> |
 }
 
 /**
- * Whether any enabled agent (or, with none, the instance default) runs on
- * Docker. When none does, the worker skips agent image preparation, image
+ * Whether any enabled agent (or, with none, the instance default) lists a
+ * Docker runner. When none does, the worker skips agent image preparation, image
  * liveness checks and Docker-only sweeps: a Sprites-only worker has no Docker.
  */
 export function dockerAgentRuntimeInUse(
@@ -117,5 +160,6 @@ export function dockerAgentRuntimeInUse(
 ): boolean {
     const enabled = configs.filter(config => config.enabled !== false);
     const selections = enabled.length > 0 ? enabled : [null];
-    return selections.some(config => ![SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME].includes(selectedAgentRuntimeKind(config, environment)));
+    return selections.some(config => selectedAgentRuntimeNames(config, environment)
+        .some(id => ![SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME].includes(agentRunnerKind(id))));
 }

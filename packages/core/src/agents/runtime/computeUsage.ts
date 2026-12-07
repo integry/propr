@@ -15,6 +15,8 @@ export type ComputeCostSource = 'runtime' | 'rate_table';
 export interface AgentRunComputeUsage {
     /** Runtime kind the run used (`docker`, `fly`, `sprites`, ...). */
     runtime: string;
+    /** Runner id the run was placed on (an agent may list several runners of one kind); absent on older records. */
+    runner?: string;
     /** From the sandbox starting to its exit. */
     wallTimeMs: number;
     queueMs?: number;
@@ -140,6 +142,7 @@ export function normalizeComputeUsage(value: unknown): AgentRunComputeUsage | nu
     const costUsd = finiteOrNull(record.costUsd);
     return {
         runtime: record.runtime,
+        ...(typeof record.runner === 'string' && record.runner ? { runner: record.runner } : {}),
         wallTimeMs,
         ...(finiteOrNull(record.queueMs) !== null && { queueMs: Number(record.queueMs) }),
         ...(finiteOrNull(record.provisioningMs) !== null && { provisioningMs: Number(record.provisioningMs) }),
@@ -186,7 +189,7 @@ export function formatComputeCost(costUsd: number): string {
  * Unmeasured figures are left out rather than shown as zero.
  */
 export function formatComputeUsage(usage: AgentRunComputeUsage): string {
-    const parts = [usage.runtime, `${formatComputeDuration(usage.wallTimeMs)} wall`];
+    const parts = [usage.runner && usage.runner !== usage.runtime ? `${usage.runtime} (${usage.runner})` : usage.runtime, `${formatComputeDuration(usage.wallTimeMs)} wall`];
     if (usage.queueMs) parts.push(`${formatComputeDuration(usage.queueMs)} queued`);
     if (usage.imageWaitMs) parts.push(`${formatComputeDuration(usage.imageWaitMs)} waiting for the package image`);
     if (usage.packageInstallMs) parts.push(`${formatComputeDuration(usage.packageInstallMs)} installing packages`);

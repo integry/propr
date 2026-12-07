@@ -171,7 +171,8 @@ class DockerRunHandle implements AgentRunHandle<ExecutionResult> {
         const launchOptions: AgentRunOptions = { ...options, ...(restriction && { networkPolicyExempt: undefined }) };
         // The launch's Docker client gets the handle's snapshot, as stop/inspect do, not the caller's object.
         delete launchOptions.extraEnvVars;
-        // Docker admits at its own launch boundary (create, register, start), charged to this runner.
+        // Docker admits at its own launch boundary (create, register, start), charged to this runner,
+        // or under the holder placement took on it (`placedAdmission`).
         delete launchOptions.executionAdmission;
         if (runner) launchOptions.agentRunner = runner;
         this.result = executeDockerRunWithSpecNetwork(spec, () => executeDockerCommand('docker', args, {

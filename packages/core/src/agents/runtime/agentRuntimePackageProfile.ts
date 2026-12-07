@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import type { AgentConfig } from '../types.js';
-import { AGENT_RUNTIME_ENV, agentRunnerKind, selectedAgentRunner, type SelectedAgentRunner, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
+import { AGENT_RUNTIME_ENV, agentRunnerKind, selectedAgentRunner, type SelectedAgentRunner, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, selectedAgentRuntimeNames, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
 
 /**
  * The configured instance runtime package list, without the Docker image
@@ -141,7 +141,8 @@ export async function agentRuntimeUsage(
     const agents = await agentSelections(configs);
     const effective = await runtimeEnvironment(environment, published);
     const enabled = agents.filter(config => config.enabled !== false);
-    const runtimes = [...new Set((enabled.length > 0 ? enabled : [null]).map(config => selectedAgentRuntimeKind(config, effective)))].sort();
+    // Every listed runner: placement can put a run on any of them.
+    const runtimes = [...new Set((enabled.length > 0 ? enabled : [null]).flatMap(config => selectedAgentRuntimeNames(config, effective).map(agentRunnerKind)))].sort();
     return { runtimes, docker: dockerAgentRuntimeInUse(agents, effective) };
 }
 
@@ -182,8 +183,8 @@ export async function remoteAgentRuntimeConfigured(
     const remote = (name: string) => name === SPRITES_AGENT_RUNTIME || name === FLY_MACHINES_AGENT_RUNTIME;
     const agents = (await agentSelections(configs).catch(() => [])).filter(config => config.enabled !== false);
     const publishedRuntime = await published().catch(() => undefined);
-    return agents.some(config => remote(selectedAgentRuntimeKind(config, environment)))
-        || remote(selectedAgentRuntimeKind(null, environment))
+    const listsRemote = (config: Pick<AgentConfig, 'runtime'> | null) => selectedAgentRuntimeNames(config, environment).some(id => remote(agentRunnerKind(id)));
+    return agents.some(listsRemote) || listsRemote(null)
         || (publishedRuntime !== undefined && remote(agentRunnerKind(publishedRuntime)));
 }
 

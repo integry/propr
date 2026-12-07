@@ -1,7 +1,6 @@
-import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { createWorkspaceTransport, runWithWorkspaceTransport } from '../../git/workspaceTransport.js';
-import { resolveWorkspaceTransportMode, runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } from '../../git/workspaceTransportMode.js';
+import { runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } from '../../git/workspaceTransportMode.js';
 import { NetworkPolicyError, resolveAgentRunNetworkPolicy, sameNetworkPolicy } from '../../network/egressExecution.js';
 import { stageAgentRunCredentials } from '../credentials/hostCredentialStaging.js';
 import type { AgentConfig } from '../types.js';
@@ -10,18 +9,20 @@ import { withComputeCost } from './computeUsage.js';
 import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
-import { AgentRuntimeCapabilityError, extensionLaunchRefusal, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
+import { AgentRuntimeCapabilityError, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
 import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
 import { effectiveAgentRunnerLimit } from './agentRunnerLimits.js';
 import { flyMachinesMax } from './fly/capacity.js';
-import type { AdmissionRunnerHooks, AdmissionRunnerRef, AgentExecutionHold } from '../agentRunAdmission.js';
-import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
+import type { AdmissionRunnerHooks, AdmissionRunnerRef } from '../agentRunAdmission.js';
+import { placedAgentAdmission, type AgentExecutionHold } from '../agentRunAdmissionHold.js';
+import { planAgentRunPlacement } from './agentRunPlacement.js';
+import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
 import logger from '../../utils/logger.js';
 
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
 import {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME,
-    agentRunnerEnvironment, agentRunnerKind, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeName,
+    agentRunnerEnvironment, agentRunnerKind, agentRuntimeConfigured, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeNames,
 } from './runtimeSelection.js';
 export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment };
 
@@ -141,27 +142,57 @@ export function effectiveAdmissionRunnerRef(runner: Pick<AgentRunnerDefinition, 
     return { ...admissionRunnerRef(runner), refreshLimit: () => effectiveAgentRunnerLimitOf(runner, runtime) };
 }
 
+/** A listed runner whose definition is known, with why it refuses new launches (disabled), if it does. */
+export interface ListedAgentRunner { runner: AgentRunnerDefinition; refusal?: string }
+
 /**
- * The runner an agent runs on: its own `runtime` setting, else
- * `PROPR_AGENT_RUNTIME`, else Docker, resolved as a runner id. Unknown ids
- * fail loudly rather than silently falling back to a different isolation
- * boundary, as do disabled runners and runners of an unregistered kind.
+ * The runners an agent lists, in order of preference: its own `runtime`
+ * setting (one id or an ordered list), else `PROPR_AGENT_RUNTIME` (one id or a
+ * comma-separated list), else Docker. Unknown ids and runners of an
+ * unregistered kind fail loudly rather than silently falling back to a
+ * different isolation boundary; a disabled runner is kept with its refusal so
+ * placement can name it.
+ */
+export function resolveAgentRunnerList(
+    config?: Pick<AgentConfig, 'runtime'> | null,
+    environment: NodeJS.ProcessEnv = process.env,
+): ListedAgentRunner[] {
+    const source = agentRuntimeConfigured(config) ? 'agent configuration' : AGENT_RUNTIME_ENV;
+    const known = agentRunners();
+    return selectedAgentRuntimeNames(config, environment).map(id => {
+        const runner = known.find(candidate => candidate.id === id);
+        if (!runner) {
+            throw new Error(`Unknown agent runtime "${id}" (set by ${source}); available: ${known.filter(item => item.enabled).map(item => item.id).join(', ')}`);
+        }
+        if (!registrations.has(runner.kind)) {
+            throw new Error(`Agent runner "${id}" (set by ${source}) uses unknown runtime kind "${runner.kind}"; available kinds: ${registeredAgentRuntimes().join(', ')}`);
+        }
+        return { runner, ...(!runner.enabled && { refusal: `Agent runner "${id}" (set by ${source}) is disabled` }) };
+    });
+}
+
+/**
+ * The runner an agent prefers: the first enabled runner it lists (its own
+ * `runtime` setting, else `PROPR_AGENT_RUNTIME`, else Docker). Callers that
+ * shape a run before placement read this runner's capabilities; placement then
+ * refuses any later runner that cannot honour what the run requires. Unknown
+ * ids fail loudly, as does a list whose runners are all disabled.
  */
 export function resolveAgentRunner(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): AgentRunnerDefinition {
-    const id = selectedAgentRuntimeName(config, environment);
-    const source = config?.runtime?.trim() ? 'agent configuration' : AGENT_RUNTIME_ENV;
+    const listed = resolveAgentRunnerList(config, environment);
+    const usable = listed.find(entry => !entry.refusal);
+    if (!usable) throw new Error(listed[0].refusal);
+    return usable.runner;
+}
+
+/** The runtime instance of runner `id` (e.g. the runner recorded on a task), or undefined when this process does not know it. */
+export function getAgentRunnerRuntime(id: string): ProviderAgentRuntime | undefined {
     const runner = agentRunners().find(candidate => candidate.id === id);
-    if (!runner) {
-        throw new Error(`Unknown agent runtime "${id}" (set by ${source}); available: ${agentRunners().filter(item => item.enabled).map(item => item.id).join(', ')}`);
-    }
-    if (!registrations.has(runner.kind)) {
-        throw new Error(`Agent runner "${id}" (set by ${source}) uses unknown runtime kind "${runner.kind}"; available kinds: ${registeredAgentRuntimes().join(', ')}`);
-    }
-    if (!runner.enabled) throw new Error(`Agent runner "${id}" (set by ${source}) is disabled`);
-    return runner;
+    if (!runner || !registrations.has(runner.kind)) return undefined;
+    return runtimeForRunner(runner);
 }
 
 /** The runtime kind of the selected runner. For the built-in runners the kind is the id. */
@@ -365,35 +396,62 @@ export async function withAgentRunNetworkRequirement(spec: AgentRunSpec, options
  * workspace reaches the run through its transport: bind-mounted (the
  * default where the runtime can), or cloned in the sandbox with the result
  * applied back to the worker worktree before this resolves.
+ *
+ * An agent that lists several runners has the run placed (see
+ * `planAgentRunPlacement`): runners that cannot run it are skipped, and one
+ * atomic acquire admits it on the first remaining runner with a free slot,
+ * waiting on the preferred one until the spill threshold passes. The chosen
+ * runner is recorded on the task and in the run's compute usage.
  */
 export async function runAgent(
     config: AgentRunConfigSelection | null | undefined,
     spec: AgentRunSpec,
     options: AgentRunOptions,
 ): Promise<ExecutionResult> {
-    const runner = resolveAgentRunner(config);
-    const runtime = runtimeForRunner(runner);
-    // e.g. a CLI version the runtime does not provide: refused, never run on another version.
-    const configRefusal = runtime.unsupportedAgentConfig?.(config ?? null, spec);
-    if (configRefusal) throw new AgentRuntimeCapabilityError(`Agent runtime "${runtime.kind}" cannot run ${spec.name}: ${configRefusal}`, runtime.kind, 'agent_config');
-    // Library items were already filtered for this runtime; this fences a launch that still carries a class it cannot apply.
-    const extension = extensionLaunchForRun(runtime.kind, [], { ...options, agentRun: { spec } });
-    const extensionRefusal = extension && extensionLaunchRefusal(runtime, extension.requires);
-    if (extensionRefusal) throw extensionRefusal;
-    await assertRuntimePackagesSupported(runtime, spec);
+    const listed = resolveAgentRunnerList(config);
     const resolved = await withAgentRunNetworkRequirement(spec, options);
-    const mode = spec.workspace.mode === 'none' ? 'none' : resolveWorkspaceTransportMode(resolved, runtime.capabilities);
-    if (mode !== 'none' && !runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
-        throw new Error(`Agent runtime "${runtime.kind}" cannot run the "${mode}" workspace transport for ${resolved.name}`);
+    const admission = !options.costCapExempt && listed.length > 1 ? await loadAdmission() : undefined;
+    const placement = await planAgentRunPlacement({ listed, config: config ?? null, spec: resolved, options }, {
+        runtimeFor: runtimeForRunner,
+        assertSupports: assertAgentRuntimeSupports,
+        assertRuntimePackages: (runtime, prepared) => assertRuntimePackagesSupported(runtime, prepared, loadRuntimePackagesOnce()),
+        extensionSupportKey: async (runner, filter) => {
+            const { extensionRuntimeSupport, extensionRuntimeSupportKey } = await import('../../extensions/extensionRuntimeSupport.js');
+            return extensionRuntimeSupportKey(await extensionRuntimeSupport({ runtime: runner.id }, filter.networkMode));
+        },
+        requireAdmission: !!admission?.config,
+    });
+    if (placement.candidates.length === 1 || !admission?.config) {
+        // One capable runner, or nothing to measure room by: the first capable runner, admitted as before.
+        const [{ runner, runtime, mode }] = placement.candidates;
+        await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1 });
+        const hold = await admitDispatchedRun(runtime, runner, spec, options);
+        try {
+            return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options), listed.length > 1);
+        } finally {
+            // The run settled (and was released): confirm its execution gone before its capacity is reused.
+            if (hold) await settleDispatchedRun(runtime, hold);
+        }
     }
-    // Runtimes admitted at dispatch take their holder here, before anything
-    // reaches the runner; Docker admits at its own launch boundary.
-    const hold = await admitDispatchedRun(runtime, runner, spec, options);
+    // Several capable runners: placement and slot taking in one atomic acquire.
+    const hold = await admitPlacedRun(placement.candidates.map(({ runner, runtime }) => ({
+        runner: effectiveAdmissionRunnerRef(runner, runtime), hooks: admissionHooksOf(runtime.admission!),
+        // Docker removes its container itself; dispatched runtimes confirm their executions gone.
+        ownRemoval: runtime.admission?.boundary === 'launch' ? 'runner' as const : 'caller' as const,
+    })), admission, spec, options);
+    const candidate = placement.candidates.find(item => item.runner.id === hold.runner) ?? placement.candidates[0];
+    const { runner, runtime, mode } = candidate;
+    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true });
+    const dispatched = runtime.admission?.boundary !== 'launch';
     try {
-        return await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options);
+        const launchOptions: AgentRunOptions = dispatched
+            ? { ...options, executionAdmission: executionAdmissionOf(hold) }
+            : { ...options, placedAdmission: placedAgentAdmission(hold) };
+        return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, launchOptions), true);
     } finally {
-        // The run settled (and was released): confirm its execution gone before its capacity is reused.
-        if (hold) await settleDispatchedRun(runtime, hold);
+        if (dispatched) await settleDispatchedRun(runtime, hold);
+        // Docker finishes the holder with its container; this releases one no container ever took.
+        else await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
     }
 }
 
@@ -447,21 +505,10 @@ async function admitDispatchedRun(runtime: ProviderAgentRuntime, runner: AgentRu
     if (!admission) {
         throw new AgentRuntimeCapabilityError(`Agent runtime "${runtime.kind}" (runner "${runner.id}") offers no admission hooks, so its runs cannot be bounded by the agent-run limit; ${spec.name} is refused`, runtime.kind, 'agent_config');
     }
-    const timeoutMs = options.timeout ?? 300_000;
-    const timeoutReason = new Error(`Timed out waiting for agent-run admission after ${timeoutMs}ms`);
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(timeoutReason), timeoutMs);
-    timer.unref?.();
-    const signals = [options.signal, getExecutionOwnershipContext()?.signal, deadline.signal].filter((signal): signal is AbortSignal => !!signal);
-    try {
-        return await admitAgentExecution({
-            config, runner: effectiveAdmissionRunnerRef(runner, runtime), ownRemoval: 'caller', timeoutReason,
-            hooks: { identity: () => admission.identity(), assertEmpty: (instance, target) => admission.assertEmpty(instance, target), remove: handle => admission.removeExecution(handle) },
-            signal: AbortSignal.any(signals), taskId: options.taskId, agentAlias: options.agentAlias ?? spec.profile.alias, exemption: options.agentAdmissionExemption,
-        });
-    } finally {
-        clearTimeout(timer);
-    }
+    return withAdmissionDeadline(options, ({ signal, timeoutReason }) => admitAgentExecution({
+        config, runner: effectiveAdmissionRunnerRef(runner, runtime), ownRemoval: 'caller', timeoutReason, hooks: admissionHooksOf(admission),
+        signal, taskId: options.taskId, agentAlias: options.agentAlias ?? spec.profile.alias, exemption: options.agentAdmissionExemption,
+    }));
 }
 
 function executionAdmissionOf(hold: AgentExecutionHold): AgentExecutionAdmission {
@@ -522,14 +569,26 @@ export function nativeGoalRuntimeRefusal(
     }
 }
 
-/** Refuses a native goal session on a runtime it cannot use; returns the runner admission charges it to. */
+/**
+ * Refuses a native goal session on a runtime it cannot use; returns the runner
+ * admission charges it to. Native goal sessions launch on the local Docker
+ * runner only: a runner list is not placed, its first Docker runner is used
+ * (the built-in `docker` runner when listed), and a list without one is refused
+ * as a lone non-Docker runner always was.
+ */
 export function assertNativeGoalRuntime(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): AdmissionRunnerRef {
-    const runner = resolveAgentRunner(config, environment);
-    const runtime = runner.kind === DEFAULT_AGENT_RUNTIME ? getAgentRuntime(config, environment) : undefined;
-    const refusal = nativeGoalRuntimeRefusal(runner.kind, environment, runtime);
+    const listed = resolveAgentRunnerList(config, environment);
+    const docker = listed.find(entry => entry.runner.id === DEFAULT_AGENT_RUNTIME) ?? listed.find(entry => entry.runner.kind === DEFAULT_AGENT_RUNTIME);
+    if (!docker) {
+        const refusal = nativeGoalRuntimeRefusal(listed[0].runner.kind, environment, undefined);
+        throw new Error(refusal ?? `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime`);
+    }
+    if (docker.refusal) throw new Error(docker.refusal);
+    const runtime = runtimeForRunner(docker.runner);
+    const refusal = nativeGoalRuntimeRefusal(docker.runner.kind, environment, runtime);
     if (refusal) throw new Error(refusal);
-    return effectiveAdmissionRunnerRef(runner, runtime);
+    return effectiveAdmissionRunnerRef(docker.runner, runtime);
 }

@@ -6,12 +6,17 @@ export interface ResolvedAgentRunAgent {
     agent: Pick<Agent, 'executeTask'>;
     alias: string;
     model: string | undefined;
-    /** The agent's own runtime setting, so its MCP grant is planned for the runtime that will run it. */
+    /**
+     * The agent's own runtime setting (runner ids in order of preference,
+     * comma-separated), so its MCP grant is planned for the runner it prefers;
+     * placement refuses any listed runner that cannot carry that grant.
+     */
     runtime?: string;
 }
 
 function runtimeOf(agent: Agent): { runtime?: string } {
-    const runtime = agent.config.runtime?.trim();
+    const configured = agent.config.runtime;
+    const runtime = (Array.isArray(configured) ? configured.join(',') : configured)?.trim();
     return runtime ? { runtime } : {};
 }
 

@@ -1,19 +1,17 @@
-import { randomUUID, createHash } from 'node:crypto';
-import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
 import logger from '../utils/logger.js';
 import { checkAbortSignal, plannerAbortSignalKeyForTask } from '../claude/docker/dockerAbortController.js';
 import { ExecutionAbortedError, getExecutionAbortError } from '../claude/docker/dockerExecutionOwnership.js';
-import { assertNativeLogAdmission } from '../diagnostics/nativeLogAdmission.js';
 import { agentRunAliasCeiling } from './agentRunAliasLimits.js';
 import { resolveAgentRunAdmission, type AdmissionConfig } from './agentRunAdmissionConfig.js';
 import { aliasCapacityWait, isAgentCapacityError, wakeAgentCapacityWaiters } from './agentCapacity.js';
 import { ADMISSION_SCRIPT as SCRIPT } from './agentRunAdmissionScript.js';
 import { admissionConfigurationIdentity } from './agentRunAdmissionConfigState.js';
-import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
 import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnerUsageKey, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
 import { admissionDetailWriter, admissionWaitTracker, type AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
 import type { AgentExecutionHold } from './agentRunAdmissionHold.js';
+import { acquireReply, admissionCandidates, eligibleAdmissionCandidates, readCandidateIdentities, type AdmissionCandidate } from './agentRunAdmissionCandidates.js';
 import { admissionRunnerLimit, type AdmissionRunnerRef } from './agentRunAdmissionRunnerLimit.js';
 import {
     AGENT_ADMISSION_MAX_NESTING_DEPTH, AgentAdmissionNestingError, DEFAULT_AGENT_RUN_NESTED_LIMIT,
@@ -60,8 +58,8 @@ export interface AdmissionDocker {
     create(args: string[], env?: Record<string, string>, cwd?: string): Promise<string>;
     remove(id: string): Promise<void>;
 }
-const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 export { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
+export { prepareAdmittedAgent, spawnAdmittedAgent, type AgentAdmissionIdentity, type SpawnedAgentLaunch } from './agentRunAdmissionContainer.js';
 export {
     agentAdmissionAliasHolders, agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionNestedHolders,
     agentAdmissionRunnerHolders, agentAdmissionRunnerUsageKey, agentAdmissionRunnersKey, type AgentAdmissionNestedHolder, type AgentAdmissionRunnerCounts,
@@ -72,7 +70,9 @@ export {
 export type AgentAdmissionExemption = 'legacy-claude-analysis';
 
 export type { AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
-export type { AgentExecutionHold } from './agentRunAdmissionHold.js';
+export type { AgentExecutionHold, PlacedAgentAdmission } from './agentRunAdmissionHold.js';
+export { eligibleAdmissionCandidates, type AdmissionCandidate } from './agentRunAdmissionCandidates.js';
+export { placedAgentAdmission } from './agentRunAdmissionHold.js';
 
 export class AgentAdmissionIdentityError extends Error {
     constructor() {
@@ -127,7 +127,10 @@ export interface AdmissionOptions {
     /** Id of the runner executing this launch, recorded on the holder so revoking that runner fences it.
      * Shorthand for `runner: { id }` (no runner limit); ignored when `runner` is given. */
     runnerId?: string;
+    /** A holder placement already took on this runner: the container is created under it, with no second acquire. */
+    hold?: AgentExecutionHold;
 }
+
 export interface AdmittedAgent {
     args: string[];
     environment: NodeJS.ProcessEnv;
@@ -148,14 +151,28 @@ export interface AgentExecutionAdmissionOptions extends Omit<AdmissionOptions, '
      * aborts `signal`, which the caller's run observes.
      */
     ownRemoval?: 'runner' | 'caller';
+    /**
+     * Runners the execution may run on, in order of preference (placement over
+     * an agent's runner list). The acquire admits on the first candidate whose
+     * runner limit has room, in one atomic step; `runner`, `hooks` and
+     * `ownRemoval` are then the admitting candidate's. Absent: `runner` alone.
+     */
+    candidates?: readonly AdmissionCandidate[];
+    /**
+     * With candidates: how long a waiting execution waits on the preferred
+     * runner before the next candidate may admit it, and so on down the list.
+     * The first attempt tries every candidate; 0 keeps every candidate eligible.
+     */
+    spillAfterMs?: number;
 }
 
-/** A capacity refusal is reported as itself; anything else as the cancellation that caused it, if any. */
-function admissionFailure(error: unknown, signal: AbortSignal): unknown {
+/** A capacity refusal is reported as itself; anything else as the cancellation that caused it, if any. @internal */
+export function admissionFailure(error: unknown, signal: AbortSignal): unknown {
     return isAgentCapacityError(error) ? error : getExecutionAbortError(signal) ?? error;
 }
 
-function checkAdmissionAbort(signal: AbortSignal): void {
+/** @internal */
+export function checkAdmissionAbort(signal: AbortSignal): void {
     const error = getExecutionAbortError(signal);
     if (error) throw error;
 }
@@ -208,11 +225,16 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     const config = options.config ?? resolveAgentRunAdmission();
     if (!config) return null;
     const { alias, ceiling, log: aliasLog } = resolveAdmissionAlias(config, options);
-    const runnerRef = options.runner;
-    const runnerLimit = admissionRunnerLimit(runnerRef);
-    const log = { ...aliasLog, runner: runnerRef.id, ...(runnerRef.limit === undefined ? {} : { runnerLimit: runnerRef.limit }) };
-    const hooks = options.hooks;
-    const callerRemoves = options.ownRemoval === 'caller';
+    let candidates = admissionCandidates(options);
+    // The admitting candidate; the preferred one until admission.
+    let chosen = 0;
+    let runnerRef = candidates[0].runner;
+    let hooks = candidates[0].hooks;
+    let callerRemoves = (candidates[0].ownRemoval ?? options.ownRemoval) === 'caller';
+    let limits = candidates.map(candidate => admissionRunnerLimit(candidate.runner));
+    const logOf = (ref: AdmissionRunnerRef, limit: ReturnType<typeof admissionRunnerLimit>) =>
+        ({ ...aliasLog, runner: ref.id, ...(limit.value === undefined ? {} : { runnerLimit: limit.value }), ...(candidates.length > 1 ? { runnerCandidates: candidates.map(c => c.runner.id).join(',') } : {}) });
+    let log: Record<string, string | number | null> = logOf(runnerRef, limits[0]);
     const ownedClient = options.client ? undefined : createAdmissionClient();
     const client = options.client ?? ownedClient!;
     const [holders, configKey, waiting, parents] = agentAdmissionKeys(config.instance);
@@ -222,16 +244,22 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     const leaseMs = options.leaseMs ?? 30_000;
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-    let runnerIdentity = '';
+    /** Each candidate's identity, by runner id; read before the first acquire. */
+    const identities = new Map<string, string>();
     let id: string | undefined;
     let acquired = false;
     let nested = false, runnerShared = false;
     let timer: NodeJS.Timeout | undefined;
     let renewal: Promise<void> = Promise.resolve();
     let closed = false;
-    const call = (op: string, owner = token, extra = '', limit = '') =>
-        client.eval(SCRIPT, 5, holders, configKey, parents, runnersKey, agentAdmissionRunnerUsageKey(config.instance, runnerRef.id), op, owner, String(leaseMs), extra, limit, alias, ceiling,
-            ...nestingArgs, runnerRef.id, runnerLimit.arg, runnerIdentity);
+    /** Runs the script for the candidates `among`, in order: their usage keys and runner arguments. */
+    const evalAmong = (among: readonly number[], [op, owner, extra, limit]: readonly [string, string, string, string]) =>
+        client.eval(SCRIPT, 4 + among.length, holders, configKey, parents, runnersKey,
+            ...among.map(index => agentAdmissionRunnerUsageKey(config.instance, candidates[index].runner.id)),
+            op, owner, String(leaseMs), extra, limit, alias, ceiling, ...nestingArgs,
+            ...among.flatMap(index => [candidates[index].runner.id, limits[index].arg, identities.get(candidates[index].runner.id) ?? '']));
+    /** Runs the script for the admitting candidate (the preferred one until admission). */
+    const call = (op: string, owner = token, extra = '', limit = '') => evalAmong([chosen], [op, owner, extra, limit]);
     // Report-only detail of a token (see agentAdmissionDetailsKey); a failed write never affects admission.
     const writeDetail = admissionDetailWriter(client, agentAdmissionDetailsKey(config.instance));
     const wake = (target: string) => {
@@ -239,6 +267,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         void wakeAgentCapacityWaiters(target, { config })
             .catch(error => logger.debug({ alias: target, error: String(error) }, 'Could not wake agent capacity waiters'));
     };
+    const candidateFor = (runner: string) => candidates.find(candidate => candidate.runner.id === runner);
     // Hooks of the runner a holder's execution runs on. Another runner's hooks
     // are used only when their identity is the one fenced for that runner: a
     // removal on another daemon could report an absence that proves nothing.
@@ -247,9 +276,11 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         const key = runner || runnerRef.id;
         let found = verified.get(key);
         if (!found) verified.set(key, found = (async () => {
-            const target = key === runnerRef.id ? hooks : await (options.runners ?? registryRunnerHooks)(key);
+            const own = candidateFor(key);
+            const target = own ? own.hooks : await (options.runners ?? registryRunnerHooks)(key);
             if (!target) return undefined;
-            const [stored, actual] = await Promise.all([client.hgetall(runnersKey).then(all => all[key]), key === runnerRef.id && runnerIdentity ? runnerIdentity : target.identity()]);
+            const known = own ? identities.get(key) : undefined;
+            const [stored, actual] = await Promise.all([client.hgetall(runnersKey).then(all => all[key]), known || target.identity()]);
             if (stored !== actual) {
                 throw new Error(stored === undefined
                     ? `Agent admission runner identity missing for runner ${key} while its holders remain; drain before recovery`
@@ -370,8 +401,9 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         }, Math.max(10, Math.floor(leaseMs / 3)));
     };
     const initialize = async (identity: string) => {
-        try { await hooks.assertEmpty(config.instance, runnerRef.id); }
-        catch (error) {
+        try {
+            for (const candidate of candidates) await candidate.hooks.assertEmpty(config.instance, candidate.runner.id);
+        } catch (error) {
             // Another process can initialize and launch between our
             // missing-config observation and the runner's inspection.
             if (await client.get(configKey) === identity) return;
@@ -379,18 +411,36 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         }
         await call('initialize', token, identity);
     };
-    const registerRunner = async () => {
-        try { await hooks.assertEmpty(config.instance, runnerRef.id); }
+    const registerRunner = async (index: number) => {
+        const candidate = candidates[index];
+        try { await candidate.hooks.assertEmpty(config.instance, candidate.runner.id); }
         catch (error) {
             // Another process can register the runner and launch on it meanwhile.
-            if ((await client.hgetall(runnersKey))[runnerRef.id] === runnerIdentity) return;
+            if ((await client.hgetall(runnersKey))[candidate.runner.id] === identities.get(candidate.runner.id)) return;
             throw error;
         }
-        await call('runner');
+        await evalAmong([index], ['runner', token, '', '']);
+    };
+    /** Each candidate's identity; a candidate whose identity cannot be read is left out of a placement over several. */
+    const readIdentities = async () => {
+        const kept = await readCandidateIdentities(candidates, identities, config.instance);
+        if (kept.length === candidates.length) return;
+        candidates = kept;
+        limits = candidates.map(candidate => admissionRunnerLimit(candidate.runner));
+        choose(0);
+    };
+    /** Makes candidate `index` the one this holder runs on. */
+    const choose = (index: number) => {
+        chosen = index;
+        runnerRef = candidates[index].runner;
+        hooks = candidates[index].hooks;
+        callerRemoves = (candidates[index].ownRemoval ?? options.ownRemoval) === 'caller';
+        log = logOf(runnerRef, limits[index]);
     };
     const wait = admissionWaitTracker({ token, alias, runner: runnerRef.id, taskId: options.taskId, fields: { instance: config.instance, limit: config.limit, ...log }, write: writeDetail, onWaiting: options.onWaiting });
     const hold: AgentExecutionHold = {
-        token, runner: runnerRef.id, signal,
+        token, signal,
+        get runner() { return runnerRef.id; },
         get handle() { return id; }, get runnerShared() { return runnerShared; },
         async attach(handle: string) {
             if (id !== undefined) throw new Error('Agent admission holder already has an execution handle');
@@ -419,24 +469,31 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     };
     try {
         await checkCancelled();
-        runnerIdentity = await hooks.identity();
-        if (!runnerIdentity) throw new Error(`Agent admission runner ${runnerRef.id} has no identity`);
+        await readIdentities();
         const identity = admissionConfigurationIdentity(config);
         await checkCancelled();
         logger.info({ instance: config.instance, limit: config.limit, ...log, ...nestingLog }, 'Waiting for physical agent admission');
         const aliasWait = aliasCapacityWait(alias, ceiling, options);
+        // Set at the first refusal: the spill threshold counts from there.
+        let waitingSince: number | undefined;
         try {
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
                 await recover(identity);
-                await runnerLimit.refresh();
+                const among = [...candidates.keys()].slice(0, eligibleAdmissionCandidates(candidates.length, waitingSince, options.spillAfterMs));
+                for (const index of among) await limits[index].refresh();
                 await checkCancelled();
-                const result = await call('acquire', token, identity, String(config.limit));
+                const [result, candidate] = acquireReply(await evalAmong(among, ['acquire', token, identity, String(config.limit)]), among);
                 const admitted = admittedReply(result, nestedLimit);
-                if (admitted) { acquired = true; nested = admitted !== 'top'; runnerShared = admitted === 'runner-shared'; break; }
+                if (admitted) {
+                    choose(candidate);
+                    acquired = true; nested = admitted !== 'top'; runnerShared = admitted === 'runner-shared';
+                    break;
+                }
                 if (result === -1) { await initialize(identity); continue; }
-                if (result === -2) { await registerRunner(); continue; }
+                if (result === -2) { await registerRunner(candidate); continue; }
+                waitingSince ??= Date.now();
                 await wait.observe(result);
                 aliasWait.observe(result);
                 await aliasWait.pause(options.pollMs ?? 250, signal);
@@ -452,64 +509,4 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         catch (cleanupError) { logger.error({ error: String(cleanupError) }, 'Agent admission retained for recovery'); }
         throw admissionFailure(error, signal);
     }
-}
-
-/** Acquire exactly once, at the physical Docker boundary, never at logical wrappers.
- * create -> fenced ID registration -> start ID makes crash recovery safe even
- * when a process resumes after its lease expired. Recovery removes that exact
- * container before freeing capacity; a late start of the removed ID fails. */
-export async function prepareAdmittedAgent(args: string[], options: AdmissionOptions = {}): Promise<AdmittedAgent | null> {
-    assertNativeLogAdmission(args);
-    const config = options.config ?? resolveAgentRunAdmission();
-    if (!config) return null;
-    const environment = { ...process.env, ...options.extraEnvVars };
-    const docker = options.docker ?? admissionDocker(environment, options.cwd);
-    const runner = options.runner ?? (options.runnerId ? { id: options.runnerId } : DEFAULT_ADMISSION_RUNNER);
-    const hold = await admitAgentExecution({ ...options, config, runner, hooks: dockerAdmissionHooks(docker) });
-    if (!hold) return null;
-    try {
-        // No agent executes during create. Keep the caller's security, mounts,
-        // names, environment and network policy arguments intact. Do not race or
-        // abandon create on cancellation: collect its immutable ID (the Docker
-        // call is separately bounded), then remove it without ever starting it.
-        const createArgs = await options.createArgs?.() ?? args;
-        assertNativeLogAdmission(createArgs);
-        const id = await docker.create(['run', '--label', `propr.agent-admission.token=${hold.token}`, '--label', `propr.agent-admission.instance=${sha256(config.instance)}`,
-            '--label', `propr.agent-admission.runner=${runner.id}`, ...createArgs.slice(1)], options.extraEnvVars, options.cwd);
-        await hold.attach(id).catch(error => {
-            throw /lost before the execution started/.test(String((error as Error)?.message)) ? new Error('Agent admission lost before container start') : error;
-        });
-        return { id, args: ['start', '--attach', '--interactive', id], environment, signal: hold.signal, finish: hold.finish };
-    } catch (error) {
-        // A created container is removed through the hold's own removal before its capacity is released.
-        try { await hold.finish(); }
-        catch (cleanupError) { logger.error({ error: String(cleanupError) }, 'Agent admission retained for recovery'); }
-        throw admissionFailure(error, hold.signal);
-    }
-}
-
-/** What the spawned `docker` command was derived from. `createArgs` are the
- * final, post-network-policy create arguments, kept separate because admission
- * replaces them with a container start command that carries none of them. */
-export interface SpawnedAgentLaunch { createArgs: readonly string[]; environment?: NodeJS.ProcessEnv }
-
-/** Native goal sessions use the same admission, retaining it until child close
- * and confirmed container removal. Network-policy setup remains outside this. */
-export interface AgentAdmissionIdentity { agentAlias?: string; exemption?: AgentAdmissionExemption; runner?: AdmissionRunnerRef }
-
-export async function spawnAdmittedAgent(args: string[], spawnChild: (args: string[], launch: SpawnedAgentLaunch) => ChildProcess, identity: AgentAdmissionIdentity = {}): Promise<ChildProcess> {
-    const { getExecutionOwnershipContext } = await import('../claude/docker/dockerExecutionOwnership.js');
-    const taskLabel = args.find(arg => arg.startsWith('propr.task.id='));
-    const admission = await prepareAdmittedAgent(args, { signal: getExecutionOwnershipContext()?.signal, taskId: taskLabel?.slice('propr.task.id='.length), ...identity });
-    if (!admission) return spawnChild(args, { createArgs: args });
-    let child: ChildProcess;
-    try { checkAdmissionAbort(admission.signal); child = spawnChild(admission.args, { createArgs: args, environment: admission.environment }); }
-    catch (error) { await admission.finish(); throw error; }
-    const stop = () => { child.kill('SIGKILL'); };
-    admission.signal.addEventListener('abort', stop, { once: true });
-    child.once('close', () => {
-        admission.signal.removeEventListener('abort', stop);
-        void admission.finish().catch(error => logger.error({ error: String(error) }, 'Native agent admission retained for recovery'));
-    });
-    return child;
 }

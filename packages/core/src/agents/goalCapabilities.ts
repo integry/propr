@@ -323,10 +323,12 @@ export class GoalCapabilityProbe {
     async getAll(agents: Agent[], options: { force?: boolean } = {}): Promise<GoalCapability[]> {
         const { goalRuntimeRefusal } = await import('./runtime/agentExecutionCapabilities.js');
         const { effectiveAgentRuntimeName } = await import('./runtime/agentRuntimePackageProfile.js');
-        const { selectedAgentRuntimeKind } = await import('./runtime/runtimeSelection.js');
+        const { agentRunnerKind, selectedAgentRuntimeNames } = await import('./runtime/runtimeSelection.js');
         const environment = { PROPR_AGENT_RUNTIME: await effectiveAgentRuntimeName(null) };
         return Promise.all(agents.map(async agent => {
-            const refusal = goalRuntimeRefusal(selectedAgentRuntimeKind(agent.config, environment));
+            // Native goal sessions ignore a runner list's order: they run on its Docker runner, when it lists one.
+            const kinds = selectedAgentRuntimeNames(agent.config, environment).map(agentRunnerKind);
+            const refusal = goalRuntimeRefusal(kinds.find(kind => !goalRuntimeRefusal(kind)) ?? kinds[0]);
             if (refusal) return unsupportedCapability(agent, refusal);
             const cached = this.cache.get(agent.config.id);
             if (!options.force && cached && cached.expiresAt > this.now()) return cached.capability;

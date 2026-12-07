@@ -1,5 +1,6 @@
 import { AGENT_TYPES, toProprOpenCodeModelId, validateAgentType, type AgentConfig, type CliVersionType } from '@propr/core';
 import {
+  AGENT_RUNNER_ID_PATTERN,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
   getManagedAgentConfigPath,
   getReasoningLevelsForAgentType,
@@ -13,6 +14,44 @@ const VALID_CLI_VERSION_TYPES: CliVersionType[] = ['default', 'tag', 'specific',
 
 export function normalizeAgentAlias(alias: string): string {
   return alias.trim();
+}
+
+/**
+ * An agent's `runtime`: one runner id, or runner ids in order of preference
+ * (an array, or a comma-separated string). Stored as a string for one runner
+ * and as an array for several; blank leaves it unset (PROPR_AGENT_RUNTIME).
+ * Values of another type are kept for validation to refuse.
+ */
+function normalizeAgentRuntime(runtime: unknown): unknown {
+  if (runtime === undefined || runtime === null) return undefined;
+  const entries = typeof runtime === 'string' ? runtime.split(',') : Array.isArray(runtime) && runtime.every(entry => typeof entry === 'string') ? runtime as string[] : undefined;
+  if (!entries) return runtime;
+  const ids = [...new Set(entries.map(entry => entry.trim().toLowerCase()).filter(Boolean))];
+  return ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
+}
+
+/** The runner ids an agent's (normalized) `runtime` names, in order. */
+export function agentRuntimeIds(agent: Pick<AgentConfig, 'runtime'>): string[] {
+  const runtime = agent.runtime;
+  return typeof runtime === 'string' ? [runtime] : Array.isArray(runtime) ? runtime : [];
+}
+
+/** Why an agent's `runtime` is malformed or names runners that do not exist, or null. `known` undefined skips the existence check. */
+export function validateAgentRuntime(agent: AgentConfig, known?: readonly string[]): string | null {
+  const runtime: unknown = agent.runtime;
+  if (runtime === undefined) return null;
+  if (typeof runtime !== 'string' && !(Array.isArray(runtime) && runtime.every(entry => typeof entry === 'string'))) {
+    return `Agent '${agent.id}' has invalid 'runtime'. Must be a runner id or an ordered list of runner ids`;
+  }
+  const ids = agentRuntimeIds(agent);
+  const malformed = ids.filter(id => !AGENT_RUNNER_ID_PATTERN.test(id));
+  if (malformed.length) return `Agent '${agent.id}' has invalid runner id ${malformed.map(id => `'${id}'`).join(', ')} in 'runtime'`;
+  if (!known) return null;
+  const unknown = ids.filter(id => !known.includes(id));
+  if (unknown.length) {
+    return `Agent '${agent.id}' names unknown runner${unknown.length > 1 ? 's' : ''} ${unknown.map(id => `'${id}'`).join(', ')} in 'runtime'; available: ${[...new Set(known)].join(', ')}`;
+  }
+  return null;
 }
 
 function normalizeSupportedModel(agentType: AgentConfig['type'], model: string): string {
@@ -39,8 +78,12 @@ export function normalizeAgentsConfig(agents: AgentConfig[]): AgentConfig[] {
           typeof level === 'string' ? level.trim().toLowerCase() : level
         ])) as AgentConfig['modelReasoningLevels']
       : agent.modelReasoningLevels;
+    const runtime = normalizeAgentRuntime(agent.runtime);
+    const rest: Partial<AgentConfig> = { ...agent };
+    delete rest.runtime;
     return {
-      ...agent,
+      ...rest as AgentConfig,
+      ...(runtime === undefined ? {} : { runtime: runtime as AgentConfig['runtime'] }),
       alias: typeof agent.alias === 'string' ? normalizeAgentAlias(agent.alias) : agent.alias,
       cliVersion: cliVersionType === 'default' ? undefined : (typeof agent.cliVersion === 'string' ? agent.cliVersion.trim() : agent.cliVersion),
       defaultModel: typeof agent.defaultModel === 'string' ? normalizeSupportedModel(agent.type, agent.defaultModel) : agent.defaultModel,
@@ -52,11 +95,11 @@ export function normalizeAgentsConfig(agents: AgentConfig[]): AgentConfig[] {
   });
 }
 
-export function validateAgentsConfig(agents: AgentConfig[]): string | null {
+export function validateAgentsConfig(agents: AgentConfig[], knownRunnerIds?: readonly string[]): string | null {
   if (!Array.isArray(agents)) return 'agents must be an array';
   const seenAliases = new Set<string>();
   for (const agent of agents) {
-    const error = validateSingleAgent(agent, seenAliases);
+    const error = validateSingleAgent(agent, seenAliases) ?? (isAgentRecord(agent) ? validateAgentRuntime(agent, knownRunnerIds) : null);
     if (error) return error;
     seenAliases.add(normalizeAgentAlias(agent.alias));
   }
