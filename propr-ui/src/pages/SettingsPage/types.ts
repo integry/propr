@@ -10,6 +10,7 @@ export interface Settings {
   followup_requires_assignment: boolean;
   review_status_check_enabled: boolean;
   plan_dependency_links_readback: boolean;
+  epic_tracking_issue_enabled: boolean;
   dashboard_summary_enabled?: boolean;
   model_reasoning_level: string;
   pr_review_model: string;

@@ -25,6 +25,7 @@ import { recheckExternalBlockers } from './planDependencyReadback.js';
 import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
 import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLandingSweep.js';
+import { reconcileEpicTrackingIssueClosures } from './epicTrackingIssueClosure.js';
 import { startReadyWaitingPlans } from './planWaitingStart.js';
 import { sweepDeferredPlansInBackground } from './planDeferredGeneration.js';
 
@@ -405,6 +406,8 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
   // plans without an epic whose landing failed to record.
   await reconcilePlanLandings({ database, ...(deps.now ? { now: deps.now } : {}), ...(deps.lookupPullRequest ? { lookupPullRequest: deps.lookupPullRequest } : {}) })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
+  // Tracking issues of landed plans whose closure failed: a landing notifies its subscribers only once.
+  await reconcileEpicTrackingIssueClosures({ database });
   // Deferred plans (onPrerequisitesLanded) whose landing hook never ran or whose chain a stopped process
   // left mid-way; in the background, since a generation takes minutes.
   sweepDeferredPlansInBackground();
