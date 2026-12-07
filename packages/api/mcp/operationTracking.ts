@@ -6,6 +6,7 @@ import { McpError } from './config.js';
 import { redactDetails } from './errorEnvelope.js';
 import {
   COMMAND_NOT_PICKED_UP_FAILURE,
+  COMMAND_RECEIPT_TOOLS,
   PICKUP_DEADLINE_MS,
   detectPickup,
   ultrafixProgress,
@@ -13,8 +14,9 @@ import {
 } from './commandProgress.js';
 import { reconcileTerminalSubmissionProgress, type SubmissionProgress } from './submissionProgress.js';
 import { isUltrafixCommandTool } from './ultrafix.js';
+import { trackScopeDecision, validationReport } from './pullRequestCommandOutcomes.js';
 
-const commentTools = ['review_pull_request', 'fix_review_findings', 'run_ultrafix', 'start_ultrafix', 'resolve_merge_conflicts', 'comment_on_pull_request'];
+const commentTools: readonly string[] = COMMAND_RECEIPT_TOOLS;
 const trackedTools = ['create_task', 'retry_task_submission', ...commentTools, 'send_task_followup', 'revert_pull_request_commit', 'index_repository'];
 const terminalStates = ['completed', 'failed', 'cancelled'];
 
@@ -122,13 +124,16 @@ export async function trackExecution(deps: ToolDeps, row: Operation, principal: 
   // Follow every model review, including a list that ended with a single posted
   // review because the head moved or a later comment could not be posted.
   const fanOut = row.tool === 'review_pull_request' && Array.isArray(result.reviews) && result.reviews.length > 1 && postedReviews(result).length > 0;
-  const task = row.tool === 'index_repository' || fanOut ? undefined : await findExecutionTask(deps, row, result);
+  // A scope decision starts no task: ProPR's acknowledgement comment is its outcome.
+  const scopeDecision = row.tool === 'record_scope_decision';
+  const task = row.tool === 'index_repository' || fanOut || scopeDecision ? undefined : await findExecutionTask(deps, row, result);
   if (result.executionResolved && terminalStates.includes(row.state)) {
     restoreResolvedTarget(receipt, result, task);
     return;
   }
   let pickupTimedOut = false;
   if (fanOut) pickupTimedOut = await trackReviewFanOut(deps, row, result, receipt);
+  else if (scopeDecision && await trackScopeDecision(deps, principal, { row, result, receipt })) { /* acknowledged or refused */ }
   else if (task) await trackTask(deps, row, { task, result, receipt });
   else if (result.jobId) await trackQueuedJob(row, result.jobId, receipt);
   else if (isUltrafixCommandTool(row.tool) && await trackUnpickedUltrafix(deps, row, result, receipt)) { /* deferral or stop reported from loop state */ }
@@ -259,6 +264,7 @@ interface ExecutionResult {
   reviewResults?: Array<{ success: boolean; commentId?: number; commentUrl?: string }>;
   loop?: { completionStatus?: string | null } & Record<string, unknown>;
   ultrafixProgress?: unknown;
+  validation?: ReturnType<typeof validationReport>;
 }
 interface TrackingContext {
   task: { task_id: string; pr_number: number | null; initial_job_data: unknown };
@@ -296,6 +302,10 @@ async function trackTask(deps: ToolDeps, row: Operation, { task, result, receipt
     : commentTools.includes(row.tool) ? 'running'
     : !event || event.state === 'pending' ? 'queued' : 'running';
   if (event?.state === 'completed' && result.reviewResults?.length && result.reviewResults.every(review => !review.success)) receipt.state = 'failed';
+  if (row.tool === 'validate_review_findings' && terminalStates.includes(String(event?.state))) {
+    const validation = validationReport(metadata);
+    if (validation) result.validation = validation;
+  }
   if (isUltrafixCommandTool(row.tool)) await trackUltrafix(deps, row, { task, result, receipt });
 }
 
