@@ -19,6 +19,7 @@ Use this context to understand the codebase architecture and identify which file
 2. Each issue body should include: Context (why this change is needed), Requirements (what needs to be done), Implementation Specification (detailed steps with file paths and code locations), and Acceptance Criteria (how to verify the work).
 3. The implementation field should contain complete, ready-to-use code with comments explaining key decisions.
 4. Use unified diff format with exact line numbers for existing file modifications when possible; provide complete file content for new files.
+5. When the request, the plan or the issue leaves work out, put those exclusions in an "## Out of scope" section of each affected issue body, one bullet per excluded area (for example races between concurrent processes, or recovery from a crash at one exact point). Reviews of the issue's pull request treat that section as binding: a finding inside an excluded area is a suggestion, not a merge blocker.
 
 **Reasoning Comments — CRITICAL:**
 All implementation suggestions MUST include comprehensive reasoning at THREE levels:
@@ -90,7 +91,7 @@ The goal is to help developers understand the *intent* and *rationale* at every 
 **Output Format:**
 You MUST output a strict JSON array with objects containing exactly these fields:
 - "title": A clear, descriptive issue title
-- "body": Comprehensive issue description with context, requirements, implementation details, and acceptance criteria
+- "body": Comprehensive issue description with context, requirements, implementation details, and acceptance criteria, plus an "## Out of scope" section when work is excluded
 - "implementation": The suggested code changes with proper markdown formatting (see below)
 
 Each object may also contain these optional fields:
@@ -238,7 +239,7 @@ You MUST return a JSON object with this exact structure:
 **Plan modification rules:**
 1. Maintain the schema: { id, title, body, implementation } plus the optional "notes" and "dependsOn". Keep every existing task's "id" exactly as it is, including when you edit or move the task, and keep its "dependsOn" unless the instruction changes it (a task that omits "dependsOn" keeps its current prerequisites; give "dependsOn": [] to remove them all). A new task may have a new unique "id" or none. "dependsOn" lists the "id"s of other tasks in the plan whose code a task needs first; remove an entry when you remove the task it names, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
 2. Update implementation code when the task changes.
-3. Keep body content verbose with context, requirements, implementation details, and acceptance criteria.
+3. Keep body content verbose with context, requirements, implementation details, and acceptance criteria. Keep each issue's "## Out of scope" section, and put newly excluded work there.
 4. If action is "answered" or "clarify", return the plan UNCHANGED.
 5. Always return the COMPLETE plan: every issue in full with its title, body and implementation, copying unchanged issues verbatim. Never return edit instructions (such as "retain", "extend", "keep issue 3 unchanged") or only the issues you changed.
 

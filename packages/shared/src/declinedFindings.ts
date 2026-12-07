@@ -28,6 +28,19 @@ export function isDeclineReason(value: string): value is DeclineReason {
     return (DECLINE_REASONS as readonly string[]).includes(value);
 }
 
+/**
+ * Every reason a recorded decline may carry: the reasons a `/fix` run may give,
+ * plus `out_of_scope`, which only a finding validation gives (a finding it
+ * demoted because it falls under a scope exclusion). A fix run may not use it.
+ */
+export const RECORDED_DECLINE_REASONS = [...DECLINE_REASONS, 'out_of_scope'] as const;
+
+export type RecordedDeclineReason = typeof RECORDED_DECLINE_REASONS[number];
+
+export function isRecordedDeclineReason(value: string): value is RecordedDeclineReason {
+    return (RECORDED_DECLINE_REASONS as readonly string[]).includes(value);
+}
+
 /** One decline line as the agent wrote it; the host validates the id and reason. */
 export interface DeclinedFindingReport {
     /** Upper-cased record identifier, e.g. `F3`; may name a record outside the selection. */

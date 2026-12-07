@@ -794,6 +794,7 @@ export {
 export { epicPlanOnComplete, epicFinalizationResult, epicFinalizationNotification, epicFinalizationNotificationKey, recordEpicPRFinalization, type EpicPRFinalizationInput, type EpicPRFinalizationRecord, type EpicFinalizationWrite } from './services/taskPlanning/epicPRFinalization.js';
 export * from './services/reviewScoreStore.js';
 export * from './services/epicReviewContext.js';
+export * from './services/planScopeBriefs.js';
 // The one pull request status computation, its PR body block and its sync.
 export * from './services/pullRequestStatus/index.js';
 // Durable repository change-event journal (pull requests, epic queues, plan issues).

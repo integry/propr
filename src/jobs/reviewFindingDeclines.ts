@@ -8,7 +8,7 @@
 import type { Logger } from 'pino';
 import {
     DECLINE_MARKER, DECLINE_REASONS, describeReviewFeedbackOutcome, isDeclineReason,
-    type DeclineReason, type DeclinedFindingReport, type ReviewFeedbackSelection,
+    type DeclineReason, type DeclinedFindingReport, type RecordedDeclineReason, type ReviewFeedbackSelection,
 } from '@propr/shared';
 import type { AIReviewComment, ActionableFinding } from './reviewCommentGatherer.js';
 
@@ -17,7 +17,8 @@ export interface DeclinedFinding {
     findingId: string;
     /** The review comment the finding came from. */
     commentId: number;
-    reason: DeclineReason;
+    /** A fix run's reason, or `out_of_scope` from a finding validation. */
+    reason: RecordedDeclineReason;
     explanation: string;
 }
 
@@ -111,6 +112,8 @@ export function resolveDeclineReports(
     reports: readonly DeclinedFindingReport[] | undefined,
     selectedComments: readonly AIReviewComment[],
     logger: Pick<Logger, 'warn'>,
+    /** The reasons accepted; a fix run's own reasons unless a validation passes its wider set. */
+    isReason: (reason: string) => reason is RecordedDeclineReason = isDeclineReason,
 ): DeclineResolution {
     if (!reports?.length) return { declined: [], unresolved: [] };
     const owners = new Map<string, number>();
@@ -127,7 +130,7 @@ export function resolveDeclineReports(
             unexplained.set(report.id, commentId);
             continue;
         }
-        const problem = !isDeclineReason(report.reason) ? 'unknown reason'
+        const problem = !isReason(report.reason) ? 'unknown reason'
             : commentId === undefined ? 'id is not a selected finding'
                 : mustImplement.has(report.id) ? 'finding was declined before and selected again explicitly; it may not be declined'
                     : accepted.some(decline => decline.findingId === report.id) ? 'finding was already declined in this run'
@@ -136,7 +139,7 @@ export function resolveDeclineReports(
             logger.warn({ findingId: report.id, reason: report.reason }, `Ignoring ${DECLINE_MARKER} line: ${problem}; the finding counts as addressed`);
             continue;
         }
-        accepted.push({ findingId: report.id, commentId: commentId!, reason: report.reason as DeclineReason, explanation: report.explanation });
+        accepted.push({ findingId: report.id, commentId: commentId!, reason: report.reason as RecordedDeclineReason, explanation: report.explanation });
     }
     const unresolved = [...unexplained]
         .filter(([findingId]) => !accepted.some(decline => decline.findingId === findingId))
