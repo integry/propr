@@ -48,6 +48,7 @@ const helpers = await import('../src/services/taskExecutionHelpers.js');
 await mock.module('../src/services/taskExecutionHelpers.js', { namedExports: { ...helpers, generateAndSaveTaskTitle: async () => undefined } });
 
 const deferred = await import('../src/services/taskPlanning/planDeferredGeneration.js');
+const { deliverPendingEvent } = await import('../src/services/taskPlanning/planDeferredGenerationMarker.js');
 const prerequisites = await import('../src/services/taskPlanning/planPrerequisites.js');
 const waiting = await import('../src/services/taskPlanning/planWaitingStart.js');
 const { recordPlanLanding, clearPlanLandedSubscribers } = await import('../src/services/taskPlanning/planLanding.js');
@@ -615,6 +616,148 @@ test('a terminal generation event left out by a stop or a failed append is appen
         assert.equal((await events('generation_failed')).length, 1);
         assert.equal((await notifications()).length, 1);
     } finally {
+        await journalDown(false);
+    }
+});
+
+test('a publication failure is recorded when the sweep delivered the owed generated event during the publication (F10)', async () => {
+    const journalDown = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER generated_events_down BEFORE INSERT ON repository_events WHEN NEW.type = 'generated' BEGIN SELECT RAISE(ABORT, 'journal down'); END`
+        : 'DROP TRIGGER IF EXISTS generated_events_down');
+    try {
+        await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+        await journalDown(true);
+        deferred.setDeferredGenerationDependencies({ publish: async () => {
+            // The publication carries the owed event; the journal recovers and the other process's sweep appends it.
+            assert.equal((await progress())?.step, 'publishing');
+            assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.pendingEvent.type, 'generated');
+            await journalDown(false);
+            const row = await plan();
+            const marker = JSON.parse(row.context_config).deferredGeneration;
+            assert.ok(await deliverPendingEvent(row, marker, { database, log }));
+            assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.pendingEvent, undefined);
+            throw new Error('GitHub is unavailable');
+        } });
+        await land();
+        const row = await plan();
+        const marker = JSON.parse(row.context_config).deferredGeneration;
+        assert.equal(marker.step, 'stopped', 'not left publishing');
+        assert.equal(marker.failedStep, 'publish');
+        assert.match(marker.reason, /GitHub is unavailable/);
+        assert.equal(marker.pendingEvent, undefined, 'the delivered event is not owed again');
+        assert.equal(marker.notificationPending, undefined);
+        assert.equal(row.status, 'review');
+        const sent = await notifications();
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].body, /publish step failed: GitHub is unavailable/);
+        assert.equal((await events('generated')).length, 1);
+    } finally {
+        await journalDown(false);
+    }
+});
+
+test('a publication outcome keeps a generation event that is still owed (F10)', async () => {
+    const journalDown = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER generated_events_down BEFORE INSERT ON repository_events WHEN NEW.type = 'generated' BEGIN SELECT RAISE(ABORT, 'journal down'); END`
+        : 'DROP TRIGGER IF EXISTS generated_events_down');
+    try {
+        await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+        waiting.setPlanStartRunner(null);
+        await journalDown(true);
+        await land();
+        const marker = JSON.parse((await plan()).context_config).deferredGeneration;
+        assert.equal(marker.step, 'start_requested');
+        assert.equal(marker.pendingEvent.type, 'generated', 'still owed through the publication and the start');
+        await journalDown(false);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await events('generated')).length, 1);
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.pendingEvent, undefined);
+    } finally {
+        await journalDown(false);
+    }
+});
+
+test('a generation_started event that cannot be appended leaves the plan at draft for a later sweep (F11)', async () => {
+    const journalDown = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER started_events_down BEFORE INSERT ON repository_events WHEN NEW.type = 'generation_started' BEGIN SELECT RAISE(ABORT, 'journal down'); END`
+        : 'DROP TRIGGER IF EXISTS started_events_down');
+    try {
+        await save({ onPrerequisitesLanded: 'generate', requestedBy: MCP_REQUESTER });
+        await journalDown(true);
+        await land();
+        let row = await plan();
+        assert.equal(row.status, 'draft', 'the claim is rolled back with the event');
+        assert.equal(JSON.parse(row.context_config).deferredGeneration, undefined);
+        assert.equal(JSON.parse(row.generation_trace ?? '{}').runId, undefined, 'no generation run was claimed');
+        assert.equal(generations.length, 0, 'nothing is generated without its start event');
+        await journalDown(false);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        row = await plan();
+        assert.equal(row.status, 'review');
+        assert.equal(generations.length, 1);
+        const startedEvents = await events('generation_started');
+        assert.equal(startedEvents.length, 1);
+        assert.equal(JSON.parse(startedEvents[0].payload).runId, generations[0]);
+        assert.equal((await events('generated')).length, 1);
+    } finally {
+        await journalDown(false);
+    }
+});
+
+test('an owed failure notification is delivered after the setting is turned off, without resuming the chain (F12)', async () => {
+    const outage = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER notifications_down BEFORE INSERT ON notification_events BEGIN SELECT RAISE(ABORT, 'notifications down'); END`
+        : 'DROP TRIGGER IF EXISTS notifications_down');
+    const journalDown = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER failed_events_down BEFORE INSERT ON repository_events WHEN NEW.type = 'generation_failed' BEGIN SELECT RAISE(ABORT, 'journal down'); END`
+        : 'DROP TRIGGER IF EXISTS failed_events_down');
+    try {
+        // Publication failure, notification owed; then turned off.
+        await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+        failIssueCreation = true;
+        await outage(true);
+        await land();
+        assert.equal((await progress())?.failedStep, 'publish');
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.notificationPending, true);
+        await save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+        await outage(false);
+        failIssueCreation = false;
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        let sent = await notifications();
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].body, /publish step failed/);
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.notificationPending, undefined);
+        assert.equal(createdIssues.length, 0, 'the publication is not retried');
+        assert.equal(started.length, 0);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await notifications()).length, 1);
+
+        // Generation failure with both the event and the notification owed; then turned off.
+        await countNotificationsFromNow();
+        await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null, context_config: '{"baseBranch":"main"}' });
+        await save({ onPrerequisitesLanded: 'generate', requestedBy: MCP_REQUESTER });
+        generationError = new Error('The LLM request timed out');
+        await outage(true);
+        await journalDown(true);
+        await deferred.advanceDeferredPlan(B, { database, log });
+        assert.equal((await plan()).status, 'failed');
+        await save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+        await outage(false);
+        await journalDown(false);
+        generationError = null;
+        const before = generations.length;
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await events('generation_failed')).length, 1);
+        sent = await notifications();
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].body, /generation step failed/);
+        const marker = JSON.parse((await plan()).context_config).deferredGeneration;
+        assert.equal(marker.pendingEvent, undefined);
+        assert.equal(marker.notificationPending, undefined);
+        assert.equal(generations.length, before, 'the generation is not retried');
+        assert.equal((await plan()).status, 'failed');
+    } finally {
+        await outage(false);
         await journalDown(false);
     }
 });

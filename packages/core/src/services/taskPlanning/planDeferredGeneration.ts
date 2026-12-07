@@ -133,6 +133,12 @@ async function advance(draftId: string, options: DeferredGenerationOptions): Pro
         // An owed generation event is appended first, even when the setting was turned off since.
         const owing = markerOf(config);
         if (owing?.pendingEvent && await deliverPendingEvent(draft, owing, context)) continue;
+        // So is an owed failure notification: it reports a step that already failed, and nothing is resumed.
+        const stopped = markerOf(config);
+        if (stopped?.step === 'stopped' && stopped.notificationPending) {
+            await deliverFailureNotification(draft, stopped, context);
+            return stoppedOutcome(stopped);
+        }
         const setting = settingOf(config);
         if (setting === 'none') return 'not_deferred';
         const step = await generationStep(draft, setting, markerOf(config), context) ?? await laterStep(draft, setting, markerOf(config), context);
@@ -166,7 +172,7 @@ async function generationStep(draft: DraftRow, setting: OnPrerequisitesLanded, m
     return published === 'published' || published === 'moved' ? {} : { done: published };
 }
 
-/** The later steps: record a publication that completed unrecorded, request the start, record its outcome, deliver an owed notification. */
+/** The later steps: record a publication that completed unrecorded, request the start, record its outcome. */
 async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker: DeferredMarker | null, context: StepContext): Promise<StepResult> {
     const executed = draft.status === 'executed';
     // The publication committed (`executeDraft` left the plan executed) before its step was recorded: never published again.
@@ -176,11 +182,12 @@ async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker
     }
     if (marker?.step === 'published' && executed && setting === 'generate_and_start') return { done: await requestDeferredStart(draft, marker, context) };
     if (marker?.step === 'start_requested') return { done: await reconcileRequestedStart(draft, marker, context.database) };
-    if (marker?.step === 'stopped' && marker.notificationPending) {
-        await deliverFailureNotification(draft, marker, context);
-        return { done: marker.failedStep === 'generation' ? 'generation_failed' : marker.failedStep === 'publish' ? 'publish_failed' : 'refused' };
-    }
     return null;
+}
+
+/** The outcome a stopped chain reports: the step that failed. */
+function stoppedOutcome(marker: DeferredMarker): DeferredGenerationOutcome {
+    return marker.failedStep === 'generation' ? 'generation_failed' : marker.failedStep === 'publish' ? 'publish_failed' : 'refused';
 }
 
 /** Whether the plan has prerequisites and every one has landed. */
@@ -188,6 +195,8 @@ async function prerequisitesLanded(database: Knex, draftId: string): Promise<boo
     const prerequisites = await listPlanPrerequisites(draftId, { database });
     return prerequisites.length > 0 && prerequisites.every(prerequisite => prerequisite.landedAt);
 }
+
+class GenerationStartNotStored extends Error {}
 
 /** Claims and runs the generation: `draft` → `generating` → `review`, or `failed` with one notification. */
 async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLanded, options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<DeferredGenerationOutcome> {
@@ -199,7 +208,7 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
     const startedAt = new Date((options.now ?? Date.now)()).toISOString();
     const config = parseConfig(draft.context_config);
     const importing = config.mode === 'import';
-    const claimed = await database.transaction(async (trx): Promise<'claimed' | 'in_progress' | 'not_ready'> => {
+    const claim = database.transaction(async (trx): Promise<'claimed' | 'in_progress' | 'not_ready'> => {
         const row = await lockPlanRow<{ status?: string | null; context_config?: unknown }>(trx, draftId, ['status', 'context_config']);
         if (!row || (row.status ?? 'draft') !== 'draft' || row.context_config !== draft.context_config) return 'in_progress';
         // Checked again under the plan row's lock: a prerequisite change (it takes the same lock) is ordered
@@ -214,12 +223,23 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
                 updated_at: trx.fn.now(),
             });
         if (!changed) return 'in_progress';
-        await appendRepositoryEvent(trx, {
+        const appended = await appendRepositoryEvent(trx, {
             repository: String(draft.repository), domain: 'plan', type: 'generation_started', entityId: draftId, planId: draftId,
             payload: { runId, onPrerequisitesLanded: setting }, dedupeKey: `plan-generation-started:${draftId}:${runId}`, occurredAt: startedAt,
         }, { log });
+        // The start event commits with the claim or not at all (a failed append does not roll an SQLite
+        // transaction back by itself): the plan stays at draft and a later sweep claims it again.
+        if (appended.status === 'failed') throw new GenerationStartNotStored(appended.error);
         return 'claimed';
     });
+    let claimed: Awaited<typeof claim>;
+    try {
+        claimed = await claim;
+    } catch (error) {
+        if (!(error instanceof GenerationStartNotStored)) throw error;
+        log.warn({ draftId, error: error.message }, 'Could not record the start of a deferred generation; the plan stays at draft for a later sweep');
+        return 'not_ready';
+    }
     if (claimed !== 'claimed') return claimed;
     log.info({ draftId, runId, setting }, 'Generating a deferred plan: its prerequisites have landed');
     const generate = options.generate ?? generatorOverride ?? defaultGenerator;
@@ -329,32 +349,49 @@ async function publishDeferredPlan(draft: DraftRow, marker: DeferredMarker, opti
  * with the failures it recorded (and one owed notification). Used right after the publication and by
  * the recovery of one that completed (the plan is `executed`) before its outcome was recorded; nothing
  * is published again.
+ *
+ * Recorded under the plan row's lock while the plan still holds this run's `publishing` step: another
+ * process (the sweep) that recorded it meanwhile and moved the chain on is left as it is, and the chain
+ * continues from the plan as it is now. The owed generation event is not ownership: one the sweep
+ * delivered meanwhile is kept delivered, one still owed stays owed.
  */
 async function finishPublication(after: DraftRow, marker: DeferredMarker, thrown: string | null, { database, log }: { database: Knex; log: Log }):
     Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
     const draftId = after.draft_id;
-    // Recorded only while the plan still holds this publication's marker: another process (the sweep) that
-    // recorded it meanwhile and moved the chain on is left as it is, and the chain continues from the plan as it is now.
-    const current = markerOf(parseConfig(after.context_config));
-    if (!current || !sameMarker(current, marker)) return 'moved';
-    let failure = thrown;
-    const failures = parseConfig(after.context_config).executionFailures;
-    if (!failure && Array.isArray(failures) && failures.length) {
-        failure = `${failures.length} issue${failures.length === 1 ? '' : 's'} could not be created: `
-            + failures.map(entry => `"${String((entry as { title?: unknown }).title ?? '')}" (${String((entry as { error?: unknown }).error ?? 'unknown error')})`).join('; ');
-    }
-    if (!failure) {
-        const published = await updateMarker(database, { draftId, from: { context_config: after.context_config, status: 'executed' }, marker: { ...marker, step: 'published' } });
-        return published ? 'published' : 'in_progress';
-    }
-    log.warn({ draftId, reason: failure }, 'The deferred publication of a generated plan failed');
-    // A publication that never got going leaves the plan at Review, as a refused REST publication does.
-    const extra = after.status === 'executing' ? { status: 'review' } : {};
-    const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', reason: failure.slice(0, 1000), notificationPending: true };
-    const stored = await updateMarker(database, { draftId, from: { context_config: after.context_config, status: after.status ?? undefined }, marker: stopped, extra });
-    if (!stored) return 'in_progress';
-    await deliverFailureNotification({ ...after, context_config: stored }, stopped, { database, log });
+    const recorded = await database.transaction(async trx => {
+        const row = await lockPlanRow<{ status?: string | null; context_config?: unknown }>(trx, draftId, ['status', 'context_config']);
+        if (!row) return { outcome: 'publish_failed' as const, stopped: null };
+        const config = parseConfig(row.context_config);
+        const current = markerOf(config);
+        if (!current || !sameMarker(current, marker)) return { outcome: 'moved' as const, stopped: null };
+        const failure = publicationFailure(thrown, config.executionFailures);
+        const write = async (next: DeferredMarker, extra: Record<string, unknown> = {}) => {
+            const stored = JSON.stringify({ ...config, [MARKER_KEY]: next });
+            await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: stored, ...extra, updated_at: trx.fn.now() });
+            return stored;
+        };
+        if (!failure) {
+            if (row.status !== 'executed') return { outcome: 'in_progress' as const, stopped: null };
+            await write({ ...current, step: 'published' });
+            return { outcome: 'published' as const, stopped: null };
+        }
+        // A publication that never got going leaves the plan at Review, as a refused REST publication does.
+        const stopped: DeferredMarker = { ...current, step: 'stopped', failedStep: 'publish', reason: failure.slice(0, 1000), notificationPending: true };
+        const stored = await write(stopped, row.status === 'executing' ? { status: 'review' } : {});
+        return { outcome: 'publish_failed' as const, failure, stopped, stored, status: row.status === 'executing' ? 'review' : row.status };
+    });
+    if (!recorded.stopped) return recorded.outcome;
+    log.warn({ draftId, reason: recorded.failure }, 'The deferred publication of a generated plan failed');
+    await deliverFailureNotification({ ...after, status: recorded.status, context_config: recorded.stored }, recorded.stopped, { database, log });
     return 'publish_failed';
+}
+
+/** The publication's failure: the error it threw, or the issues `executeDraft` recorded as not created; null when it succeeded. */
+function publicationFailure(thrown: string | null, failures: unknown): string | null {
+    if (thrown) return thrown;
+    if (!Array.isArray(failures) || !failures.length) return null;
+    return `${failures.length} issue${failures.length === 1 ? '' : 's'} could not be created: `
+        + failures.map(entry => `"${String((entry as { title?: unknown }).title ?? '')}" (${String((entry as { error?: unknown }).error ?? 'unknown error')})`).join('; ');
 }
 
 /**
@@ -441,7 +478,9 @@ export async function advanceReadyDeferredPlans(options: DeferredGenerationOptio
     const database = options.database ?? db;
     const draftIds = await selectSweepWindow(database, 'deferred-plan-generation', SWEEP_LIMIT, () => database('task_drafts')
         // A generation event the chain owes (appended even when the setting was turned off since).
-        .where(owed => owed.where('context_config', 'like', `%"pendingEvent":%`).orWhere(query => query
+        .where(owed => owed.where('context_config', 'like', `%"pendingEvent":%`)
+        // A failure notification that could not be recorded when the step failed (delivered even when the setting was turned off since).
+        .orWhere('context_config', 'like', `%"notificationPending":true%`).orWhere(query => query
         .where('context_config', 'like', `%"${SETTING_KEY}":"generate%`)
         .where(query => query
             .where(draft => draft.where(status => status.where('status', 'draft').orWhereNull('status'))
@@ -454,9 +493,7 @@ export async function advanceReadyDeferredPlans(options: DeferredGenerationOptio
             .orWhere(draft => draft.where('status', 'executed').where(step => step
                 .where('context_config', 'like', `%"step":"published"%`).orWhere('context_config', 'like', `%"step":"publishing"%`)))
             // A requested start that ran, was refused or was withdrawn after the chain stopped watching it.
-            .orWhere(draft => draft.whereNull('pending_start').where('context_config', 'like', `%"step":"start_requested"%`))
-            // A failure notification that could not be recorded when the step failed.
-            .orWhere('context_config', 'like', `%"notificationPending":true%`)))));
+            .orWhere(draft => draft.whereNull('pending_start').where('context_config', 'like', `%"step":"start_requested"%`))))));
     const outcomes: Record<string, DeferredGenerationOutcome> = {};
     for (const draftId of draftIds) {
         try {

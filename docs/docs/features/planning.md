@@ -177,7 +177,7 @@ Any failure stops the chain at that step and leaves the plan as that step normal
 - **Publish failed**: nothing is started. A publication that created no issue leaves the plan at **Review**; one where some issues failed keeps the ones created.
 - **Start refused** (for example the preflight found errors, or the spend ceiling is reached): the issues are published and nothing starts. One `start_refused` event.
 
-If the notification cannot be recorded when the step fails, it stays owed and the recovery sweep delivers it once; the failed step itself is not retried.
+If the notification cannot be recorded when the step fails, it stays owed and the recovery sweep delivers it once, even if you set **When they land** back to **Wait only** (`none`) meanwhile; the failed step itself is not retried.
 
 The plan view shows how far the chain got: **Start requested** while the start is stored and has not run yet, **Generated, published and started** once it ran, and **Stopped** with the step and the reason when a step failed, including a start refused later.
 

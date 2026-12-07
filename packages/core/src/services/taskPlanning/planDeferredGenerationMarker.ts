@@ -42,7 +42,9 @@ export async function updateMarker(database: Knex, { draftId, from, marker, extr
 /**
  * Replaces the chain's marker when it is still `expected` (compare-and-swap on the marker alone, under
  * the plan row's lock), keeping the rest of the context as it is now: used where other writers (the
- * start, a settings change) may have changed the plan's context since it was read.
+ * start, a settings change) may have changed the plan's context since it was read. The owed generation
+ * event is the marker's bookkeeping, not its step: one delivered meanwhile (`deliverPendingEvent`) does
+ * not make the marker another one, and `next` keeps the obligation as it is now.
  */
 export async function replaceMarker(database: Knex, draftId: string, expected: DeferredMarker, next: DeferredMarker): Promise<boolean> {
     return database.transaction(async trx => {
@@ -51,15 +53,27 @@ export async function replaceMarker(database: Knex, draftId: string, expected: D
         const config = parseConfig(row.context_config);
         const current = markerOf(config);
         if (!current || !sameMarker(current, expected)) return false;
-        await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ ...config, [MARKER_KEY]: next }), updated_at: trx.fn.now() });
+        await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ ...config, [MARKER_KEY]: withEventOf(current, next) }), updated_at: trx.fn.now() });
         return true;
     });
 }
 
+/**
+ * Whether two markers name the same step of the same run: compared without the owed generation event,
+ * which the sweep may deliver (and remove) while another process holds the step.
+ */
 export function sameMarker(left: DeferredMarker, right: DeferredMarker): boolean {
-    const canonical = (marker: DeferredMarker) => JSON.stringify(Object.entries(marker).filter(([, value]) => value !== undefined)
+    const canonical = (marker: DeferredMarker) => JSON.stringify(Object.entries(marker).filter(([key, value]) => value !== undefined && key !== 'pendingEvent')
         .sort(([a], [b]) => a.localeCompare(b)));
     return canonical(left) === canonical(right);
+}
+
+/** `next` with the event obligation `current` holds now (none once it was delivered). */
+export function withEventOf(current: DeferredMarker, next: DeferredMarker): DeferredMarker {
+    const merged: DeferredMarker = { ...next };
+    delete merged.pendingEvent;
+    if (current.pendingEvent) merged.pendingEvent = current.pendingEvent;
+    return merged;
 }
 
 /**
