@@ -1,0 +1,40 @@
+import { AGENT_RUNNERS_CONFIG_KEY, parseAgentRunnerDefinitions, type AgentRunnerDefinition } from '@propr/shared';
+import logger from '../../utils/logger.js';
+import { setAgentRunnerDefinitions } from './runtimeSelection.js';
+
+/**
+ * Operator-defined runners stored with the instance settings. Built-in runners
+ * (`docker`, `sprites`, `fly-machines`) are synthesised from the environment
+ * and never stored.
+ */
+export async function readAgentRunnerDefinitions(): Promise<AgentRunnerDefinition[]> {
+    const { getConfigStrict } = await import('../../config/configStore.js');
+    const { runners, errors } = parseAgentRunnerDefinitions(await getConfigStrict<unknown>(AGENT_RUNNERS_CONFIG_KEY, []));
+    if (errors.length > 0) logger.warn({ errors }, 'Ignoring invalid stored agent runner definitions');
+    return runners;
+}
+
+/**
+ * Reload the operator-defined runners into this process. Instances of runners
+ * whose definition changed or was removed are closed and rebuilt on next use.
+ * A failed read keeps the definitions already loaded.
+ */
+export async function loadAgentRunnerDefinitions(): Promise<AgentRunnerDefinition[] | undefined> {
+    try {
+        const runners = await readAgentRunnerDefinitions();
+        setAgentRunnerDefinitions(runners);
+        return runners;
+    } catch (error) {
+        logger.error({ error: (error as Error).message }, 'Failed to load agent runner definitions; keeping the previous ones');
+        return undefined;
+    }
+}
+
+/** Validate and store the operator-defined runners; refuses the whole list when any entry is invalid. */
+export async function saveAgentRunnerDefinitions(value: unknown): Promise<AgentRunnerDefinition[]> {
+    const { runners, errors } = parseAgentRunnerDefinitions(value);
+    if (errors.length > 0) throw new Error(`Invalid agent runner definitions: ${errors.join('; ')}`);
+    const { saveConfig } = await import('../../config/configStore.js');
+    if (!await saveConfig(AGENT_RUNNERS_CONFIG_KEY, runners)) throw new Error('Could not save agent runner definitions');
+    return runners;
+}

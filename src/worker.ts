@@ -1,5 +1,5 @@
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
+import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -181,6 +181,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await runMigrations().then(async () => (await import('./extensionLibraryStartup.js')).migrateExtensionLibrary());
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
+    await loadAgentRunnerDefinitions(); // operator-defined runners; the built-in ones are not stored
     initializeSpritesRuntime();
 
     await bootstrapEnvironmentSettings();
@@ -361,7 +362,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
                     logger.info('Reloading worker runtime settings due to settings_update event...');
                     try {
-                        await loadSettingsFromConfig();
+                        await Promise.all([loadSettingsFromConfig(), loadAgentRunnerDefinitions()]);
                         logger.info('Worker runtime settings reloaded successfully');
                     } catch (settingsError) {
                         const err = settingsError as Error;

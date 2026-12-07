@@ -13,69 +13,129 @@ import { SpritesRuntime } from './spritesRuntime.js';
 import { AgentRuntimeCapabilityError, extensionLaunchRefusal, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
 import type { AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities } from './types.js';
 
-import { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, noteAgentRuntimeRegistered, selectedAgentRuntimeName } from './runtimeSelection.js';
-export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME };
+import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
+import {
+    AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME,
+    agentRunnerEnvironment, agentRunnerKind, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeName,
+} from './runtimeSelection.js';
+export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment };
 
 /** Every runtime accepts the same launch options and settles with the executor result shape. */
 export type ProviderAgentRuntime = AgentRuntime<AgentRunOptions, ExecutionResult>;
-export type AgentRuntimeFactory = () => ProviderAgentRuntime;
+/** Builds one runtime instance for a runner of the factory's kind, from that runner's settings. */
+export type AgentRuntimeFactory = (runner: AgentRunnerDefinition) => ProviderAgentRuntime;
 
 type RegisteredCapabilities = Pick<AgentRuntimeCapabilities, 'extensions' | 'supportsRuntimePackages'>;
 type RuntimePackagesRuntime = { kind: string; capabilities: Pick<AgentRuntimeCapabilities, 'supportsRuntimePackages'> };
+
 const registrations = new Map<string, { factory: AgentRuntimeFactory; capabilities?: RegisteredCapabilities }>([
     [DEFAULT_AGENT_RUNTIME, { factory: () => new DockerRuntime(), capabilities: DOCKER_RUNTIME_CAPABILITIES }],
-    [FLY_MACHINES_AGENT_RUNTIME, { factory: () => new FlyMachinesRuntime(), capabilities: FlyMachinesRuntime.capabilities }],
-    [SPRITES_AGENT_RUNTIME, { factory: () => new SpritesRuntime(), capabilities: SpritesRuntime.capabilities }],
+    [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: FlyMachinesRuntime.capabilities }],
+    [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: SpritesRuntime.capabilities }],
 ]);
-const instances = new Map<string, ProviderAgentRuntime>();
+/** One runtime instance per runner id, with the definition it was built from. */
+const instances = new Map<string, { runtime: ProviderAgentRuntime; runner: AgentRunnerDefinition }>();
 
 const RUNTIME_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
-/** Register (or replace) a runtime implementation under `kind`. */
+/** Closes of retired instances still in flight; shutdown waits for them as for cached instances. */
+const retiring = new Set<Promise<void>>();
+
+function retireInstance(id: string): void {
+    const entry = instances.get(id);
+    if (!entry) return;
+    instances.delete(id);
+    const closing: Promise<void> = Promise.resolve()
+        .then(() => entry.runtime.close?.())
+        .then(() => undefined, () => undefined)
+        .finally(() => retiring.delete(closing));
+    retiring.add(closing);
+}
+
+const sameRunner = (a: AgentRunnerDefinition | undefined, b: AgentRunnerDefinition | undefined) => JSON.stringify(a) === JSON.stringify(b);
+
+// A settings update that changes or removes an operator runner closes its instance; the next launch builds a new one.
+onAgentRunnerDefinitionsChange(previous => {
+    for (const id of new Set([...previous.keys(), ...operatorAgentRunners().map(runner => runner.id)])) {
+        if (!sameRunner(previous.get(id), operatorAgentRunner(id))) retireInstance(id);
+    }
+});
+
+/** Register (or replace) a runtime implementation under `kind`. Every runner of that kind is rebuilt on next use. */
 export function registerAgentRuntime(kind: string, factory: AgentRuntimeFactory): void {
     if (!RUNTIME_NAME_PATTERN.test(kind)) throw new Error(`Invalid agent runtime name: ${kind}`);
     registrations.set(kind, { factory });
-    instances.delete(kind);
+    for (const [id, entry] of [...instances]) if (entry.runner.kind === kind) instances.delete(id);
     noteAgentRuntimeRegistered(kind);
 }
 
+/** Close every runner's runtime instance (worker shutdown), including retired instances still closing. */
 export async function closeAgentRuntimes(): Promise<void> {
-    const runtimes = [...instances.values()];
+    const runtimes = [...instances.values()].map(entry => entry.runtime);
     instances.clear();
-    await Promise.all(runtimes.map(runtime => runtime.close?.()));
+    await Promise.all([...runtimes.map(runtime => runtime.close?.()), ...retiring]);
 }
 
+/** The registered runtime kinds. */
 export function registeredAgentRuntimes(): string[] {
     return [...registrations.keys()];
 }
 
 /**
- * The runtime an agent runs on: its own `runtime` setting, else
- * `PROPR_AGENT_RUNTIME`, else Docker. Unknown names fail loudly rather than
- * silently falling back to a different isolation boundary.
+ * Every runner: one implicit runner per registered kind (id equal to kind,
+ * configured from the environment; this includes the built-in `docker`,
+ * `sprites` and `fly-machines`), then the operator-defined runners.
  */
+export function agentRunners(): AgentRunnerDefinition[] {
+    const implicit = registeredAgentRuntimes().filter(kind => !operatorAgentRunner(kind))
+        .map(kind => ({ id: kind, kind, settings: {}, enabled: true, ...(isBuiltInAgentRunnerId(kind) && { builtIn: true }) }));
+    return [...implicit, ...operatorAgentRunners()];
+}
+
+/**
+ * The runner an agent runs on: its own `runtime` setting, else
+ * `PROPR_AGENT_RUNTIME`, else Docker, resolved as a runner id. Unknown ids
+ * fail loudly rather than silently falling back to a different isolation
+ * boundary, as do disabled runners and runners of an unregistered kind.
+ */
+export function resolveAgentRunner(
+    config?: Pick<AgentConfig, 'runtime'> | null,
+    environment: NodeJS.ProcessEnv = process.env,
+): AgentRunnerDefinition {
+    const id = selectedAgentRuntimeName(config, environment);
+    const source = config?.runtime?.trim() ? 'agent configuration' : AGENT_RUNTIME_ENV;
+    const runner = agentRunners().find(candidate => candidate.id === id);
+    if (!runner) {
+        throw new Error(`Unknown agent runtime "${id}" (set by ${source}); available: ${agentRunners().filter(item => item.enabled).map(item => item.id).join(', ')}`);
+    }
+    if (!registrations.has(runner.kind)) {
+        throw new Error(`Agent runner "${id}" (set by ${source}) uses unknown runtime kind "${runner.kind}"; available kinds: ${registeredAgentRuntimes().join(', ')}`);
+    }
+    if (!runner.enabled) throw new Error(`Agent runner "${id}" (set by ${source}) is disabled`);
+    return runner;
+}
+
+/** The runtime kind of the selected runner. For the built-in runners the kind is the id. */
 export function resolveAgentRuntimeKind(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): string {
-    const kind = selectedAgentRuntimeName(config, environment);
-    if (!registrations.has(kind)) {
-        throw new Error(`Unknown agent runtime "${kind}" (set by ${config?.runtime?.trim() ? 'agent configuration' : AGENT_RUNTIME_ENV}); available: ${registeredAgentRuntimes().join(', ')}`);
-    }
-    return kind;
+    return resolveAgentRunner(config, environment).kind;
 }
 
+/** The runtime instance of the selected runner: one per runner id, built from that runner's settings. */
 export function getAgentRuntime(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): ProviderAgentRuntime {
-    const kind = resolveAgentRuntimeKind(config, environment);
-    let runtime = instances.get(kind);
-    if (!runtime) {
-        runtime = registrations.get(kind)!.factory();
-        instances.set(kind, runtime);
+    const runner = resolveAgentRunner(config, environment);
+    let entry = instances.get(runner.id);
+    if (!entry || !sameRunner(entry.runner, runner)) {
+        if (entry) retireInstance(runner.id);
+        entry = { runtime: registrations.get(runner.kind)!.factory(runner), runner };
+        instances.set(runner.id, entry);
     }
-    return runtime;
+    return entry.runtime;
 }
 
 export { AgentRuntimeCapabilityError, type AgentRuntimeCapability };
@@ -86,8 +146,9 @@ export { AgentRuntimeCapabilityError, type AgentRuntimeCapability };
  * refuses only a runtime that applies none; the worker refuses the rest at
  * launch, naming the item.
  */
-export function configuredExtensionRefusal(kind: string): string | undefined {
+export function configuredExtensionRefusal(runnerId: string): string | undefined {
     // The API has no worker capability report. A worker-selected or custom runtime checks at launch.
+    const kind = agentRunnerKind(runnerId);
     const capabilities = registrations.get(kind)?.capabilities;
     if (capabilities) return extensionRuntimeRefusal({ kind, capabilities });
 }
@@ -302,11 +363,12 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
 export function nativeGoalRuntimeRefusal(
     kind: string,
     environment: NodeJS.ProcessEnv = process.env,
+    runtime?: Pick<ProviderAgentRuntime, 'capabilities'>,
 ): string | undefined {
     if (kind !== DEFAULT_AGENT_RUNTIME) {
         return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
     }
-    const { capabilities } = getAgentRuntime({ runtime: kind });
+    const { capabilities } = runtime ?? getAgentRuntime({ runtime: kind });
     if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
         return 'Native goal sessions need a runtime that can bind-mount the workspace';
     }
@@ -320,6 +382,7 @@ export function assertNativeGoalRuntime(
     config?: Pick<AgentConfig, 'runtime'> | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): void {
-    const refusal = nativeGoalRuntimeRefusal(resolveAgentRuntimeKind(config, environment), environment);
+    const { kind } = resolveAgentRunner(config, environment);
+    const refusal = nativeGoalRuntimeRefusal(kind, environment, kind === DEFAULT_AGENT_RUNTIME ? getAgentRuntime(config, environment) : undefined);
     if (refusal) throw new Error(refusal);
 }

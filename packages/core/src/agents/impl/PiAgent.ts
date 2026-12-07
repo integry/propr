@@ -25,8 +25,8 @@ import { failedExecutionResult } from './utils/failedAgentExecution.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
-import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile.js';
-import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
+import { effectiveAgentRuntimeKind } from '../runtime/agentRuntimePackageProfile.js';
+import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeKind, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 
@@ -267,7 +267,7 @@ export class PiAgent implements Agent {
         const model = this.config.defaultModel || this.config.supportedModels[0];
         if (!model) return false;
         try {
-            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeName(this.config) : await effectiveAgentRuntimeName(this.config);
+            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeKind(this.config) : await effectiveAgentRuntimeKind(this.config);
             if (isRemoteRuntime(runtime)) return checkStoredPiCredentials(this.config, model).status === 'ready';
             return (await this.checkCredentials(model)).status === 'ready';
         } catch {
@@ -284,7 +284,7 @@ export class PiAgent implements Agent {
     async checkCredentials(model: string, run?: PiAuthCheckRunner): Promise<AgentCredentialCheckResult> {
         const provider = piAuthProvider(model);
         const configPath = resolvePiConfigPath(this.config);
-        const result = !run && isRemoteRuntime(selectedAgentRuntimeName(this.config))
+        const result = !run && isRemoteRuntime(selectedAgentRuntimeKind(this.config))
             ? await runRemotePiAuthCheck(this.config, provider, configPath)
             : withStoredPiProviderStatuses(
                 await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run }),
