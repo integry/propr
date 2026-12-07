@@ -5,6 +5,26 @@ import type logger from '../utils/logger.js';
 import type { EpicProgressOctokit } from './epicMergeEvidence.js';
 import { listChildPullRequests, withTriggeringChildEvidence } from './epicMergeProgress.js';
 import { epicIssuesWithMergedWork } from './epicProgressCount.js';
+import { epicTrackingIssueLine, linkStoredTrackingIssueInEpicPR, syncEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
+
+// The epic PR body links the plan's tracking issue, and a new epic PR is linked back from it.
+export { linkStoredTrackingIssueInEpicPR, storedEpicTrackingIssue, syncEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
+
+/**
+ * Links a just-opened epic PR and its plan's tracking issue both ways (when the plan has one). The
+ * plan records the PR first (`record`), so a sync that started before the PR opened reads it back
+ * after its own write and restores the link; the sync reads the tracking issue afresh, so one
+ * stored since the caller read the plan is linked too. The PR body was built with the tracking
+ * issue of that earlier read (`linkedTrackingIssue`): one stored since then is added to it.
+ */
+export async function linkEpicPRFromTrackingIssue(
+    draftId: string, epicPrNumber: number,
+    { record, log, linkedTrackingIssue }: { record: () => Promise<void>; log: ReturnType<typeof logger.withCorrelation>; linkedTrackingIssue: number | null },
+): Promise<void> {
+    await record();
+    await syncEpicTrackingIssue(draftId, { log, epicPrNumber });
+    await linkStoredTrackingIssueInEpicPR(draftId, epicPrNumber, { linked: linkedTrackingIssue, log });
+}
 
 export interface IssueDetails {
     number: number;
@@ -84,7 +104,8 @@ export async function loadEpicBodyIssueNumbers(
  */
 export function buildEpicPRBody(
     planName: string,
-    allIssueDetails: IssueDetails[]
+    allIssueDetails: IssueDetails[],
+    { trackingIssue = null }: { trackingIssue?: number | null } = {},
 ): string {
     const issueDetails = allIssueDetails.filter(issue => !issue.notPlanned);
     const issueList = issueDetails
@@ -99,7 +120,7 @@ export function buildEpicPRBody(
 
     return `## ${planName}
 
-This Epic PR aggregates all changes for the plan: **${planName}**
+This Epic PR aggregates all changes for the plan: **${planName}**${trackingIssue ? `\n\n${epicTrackingIssueLine(trackingIssue)}` : ''}
 
 ### Issues in this Epic
 ${issueList}

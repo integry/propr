@@ -9,6 +9,8 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   dashboard_summary_enabled?: unknown;
   followup_requires_assignment?: unknown;
   review_status_check_enabled?: unknown;
+  plan_dependency_links_readback?: unknown;
+  epic_tracking_issue_enabled?: unknown;
   model_reasoning_level?: unknown;
   pr_review_model?: unknown;
   ultrafix_escalation_enabled?: unknown;
@@ -44,6 +46,8 @@ export type SettingSaveName =
   | 'dashboard_summary_enabled'
   | 'followup_requires_assignment'
   | 'review_status_check_enabled'
+  | 'plan_dependency_links_readback'
+  | 'epic_tracking_issue_enabled'
   | 'model_reasoning_level'
   | 'pr_review_model'
   | 'ultrafix_escalation_enabled'
@@ -132,7 +136,8 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
     saves.push({ name: 'auto_followup_score_threshold' });
   }
 
-  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment', 'review_status_check_enabled'] as const) {
+  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment', 'review_status_check_enabled',
+    'plan_dependency_links_readback', 'epic_tracking_issue_enabled'] as const) {
     const value = fields[name];
     if (value === undefined) continue;
     if (typeof value !== 'boolean') return { error: `${name} must be a boolean`, saves: [], normalized };

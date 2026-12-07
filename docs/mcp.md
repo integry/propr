@@ -459,6 +459,106 @@ inaccessible repository is rejected before any work starts.
 `/merge` means updating a PR branch; `merge_pull_request` separately requires
 the exact head and satisfied checks/reviews/branch protection.
 
+**Plan prerequisites and waiting starts.** `create_plan` and `update_plan`
+accept `dependsOnPlans`: ids of your plans, in any repository of your grant,
+that must land before this plan starts (a plan lands when its epic pull request
+merges, or, without an epic, when its last issue merges). `update_plan` with
+`[]` clears them. They can change only while the plan has not started (an
+`update_plan` that changes only `dependsOnPlans` is accepted on a published
+plan); otherwise the call fails with `PLAN_ALREADY_STARTED`, and while a start
+of the plan is under way (its prerequisites were checked and it may dispatch)
+with `PLAN_START_IN_PROGRESS`; a start that is refused lets them change again.
+A self-dependency
+fails with `PLAN_PREREQUISITE_SELF`, a change that would close a cycle with
+`PLAN_PREREQUISITE_CYCLE` (`details.cycle` lists the plan ids; a plan outside
+your grant's repositories is listed as `null`), and a plan that
+is not yours or outside your grant with `PLAN_PREREQUISITE_NOT_FOUND`; nothing is
+changed then. `get_plan` returns `dependsOnPlans` with each prerequisite's
+`planId`, `name`, `repository` and `landedAt`, and `waitingStart`. `delete_plan`
+refuses a plan another plan depends on with `PLAN_HAS_DEPENDENTS`
+(`details.dependents`). A linked plan in a repository your grant does not cover
+still counts (the plan still waits for it, the delete is still refused), but
+`dependsOnPlans`, `waitingFor` and `details.dependents` list it as
+`{ "hidden": true }` with its `planId`, `name`, `repository` and `landedAt` null,
+and messages only count it. The `plan` / `waiting` event lists in `waitingFor`
+only the prerequisites in the plan's own repository and counts the others in
+`waitingForElsewhere`.
+
+`implement_plan` on a plan with a prerequisite that has not landed dispatches
+nothing and claims no issue. It stores the request (issues, models and
+settings) and answers `status: "waiting"` with `waitingFor`, the prerequisites
+it waits for; `get_plan.waitingStart` shows it (`source`, `requestedAt`,
+`issues`, `waitingFor`). Another `implement_plan` while waiting replaces the
+stored request (`replaced: true`); `cancel_plan_start` removes it. When the last
+prerequisite lands, ProPR runs the stored `implement_plan` call again, as you,
+under the grant that made it, with a new idempotency key (`plan-start-` and
+the start's execution id): scopes, repository
+access, the preflight, the spend ceiling and the pause rules apply as they are
+then. A paused plan waits until `resume_plan`. A refused automatic start leaves
+the plan not waiting, with one Inbox notification and one `plan` /
+`start_refused` event (`code`, `reason`); a grant revoked or expired in the
+meantime refuses it too. The refusal is stored before the start is released, and
+an event or notification that could not be recorded then is recorded by the
+recovery sweep, without running the refused start again. The recovery sweep starts waiting plans whose landing
+it finds was not acted on, and finishes an automatic start interrupted by a
+stop: the request stays stored until the start's outcome is recorded, and the
+recovery reuses the same idempotency key, so a call that already ran is
+replayed, not repeated. A start interrupted after dispatching some of its
+issues and not others starts only the rest: their execution receipts from the
+interrupted call are released and `implement_plan` runs for them alone. An
+issue counts as started once it was dispatched, or once a sequential or graph
+execution that began meanwhile holds it; another start of only some of the
+requested issues leaves the others to this start. While MCP has not been
+turned on since the API process started, those receipts cannot be released, so
+the interrupted start is held (neither run nor refused) until MCP is
+available. `cancel_plan_start` does not cancel a start that is
+already running. When every prerequisite has already landed,
+`implement_plan` behaves exactly as without prerequisites.
+
+**Generating a plan when its prerequisites land.** `create_plan` and
+`update_plan` accept `onPrerequisitesLanded` for a plan with a prompt and no
+items: `none` (default), `generate` (when the last prerequisite lands the plan
+is generated against the base branch head and left at `review`, with one Inbox
+notification) or `generate_and_start` (generated, published like
+`publish_plan`, then started like `implement_plan` for every generated issue).
+`generate_and_start` needs `executionSettings`, given in the same call or
+stored before: `models` (1 to 4) and the other `implement_plan` options
+(`useEpic`, `autoMerge`, `epicExecution`, `maxParallel`, `epicAdvanceOn`,
+`epicOnComplete`, `runUltrafix`, `ultrafixGoal`, `ultrafixMaxCycles`,
+`ultrafixValidation`, `maxPlanCostUsd`), without `issues`. They are stored in
+the plan's execution settings; a later `executionSettings` replaces them all,
+so an option it omits is cleared. Refused: either value without `dependsOnPlans`,
+or a `dependsOnPlans: []` that would leave such a plan without prerequisites
+(`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either value on a plan without a
+prompt or that already has items (`PLAN_DEFERRED_GENERATION_NOT_DRAFT`);
+`generate_and_start` without execution settings
+(`PLAN_EXECUTION_SETTINGS_REQUIRED`). `get_plan` returns `onPrerequisitesLanded`,
+`executionSettings` (null without models) and `deferredGeneration`: null before
+the chain ran, else its `runId` and `step` (`generating`, `generated`,
+`publishing`, `published`, `start_requested` (the start is stored and has not
+run yet), `done` (a `generate` plan was notified, or a `generate_and_start`
+plan's start ran), or `stopped` with `failedStep` and `reason`; a refused start
+is `stopped` with `failedStep: "start"`).
+
+The start runs `implement_plan` again as you, under the grant that saved the
+setting, exactly as a waiting start does: scopes, the preflight, the spend
+ceiling and the pause rules apply then. Each step writes a `plan` event:
+`generation_started`, `generated` (`itemCount`) or `generation_failed`
+(`reason`). A failed step stops the chain and sends one Inbox notification
+naming it: a failed generation leaves the plan `failed` and publishes nothing;
+a failed publication starts nothing; a refused start (`plan` / `start_refused`)
+leaves the issues published and nothing started. Nothing is retried. A
+failure notification that could not be recorded stays owed and the recovery
+sweep delivers it, without retrying the step. The recovery sweep resumes a
+chain a stop interrupted from its last completed step: it generates a plan
+whose generation never started, and publishes and starts a generated plan that
+was not published, without generating it twice. A publication interrupted
+after it created some issues is not resumed: the plan is `failed`, with one
+`generation_failed` event and one notification naming the publication step
+and the issues created, for a person to finish. A generation or publication
+that completed just before the stop is recorded from the plan's state and not
+run again; a start that ran or was refused later is recorded once known.
+
 With `implement_plan` and `useEpic: true`, `epicExecution` defaults to
 `"sequential"`. Exactly the selected issue numbers run in publication order
 (`plan_issues.id`), regardless of their order in the request. The first issue
@@ -1395,9 +1495,9 @@ or `not_applicable`), `reason` and an optional `detail`:
 | `mergeable` | pass: `mergeable`. fail: `merge_conflict`, `branch_behind_base`. `branch_protection_blocked` waits while checks or a required review are still pending, and fails otherwise. unknown: `merge_state_unknown` |
 | `human_review` | pass: `approved`, `no_changes_requested`. fail: `changes_requested`. waiting: `review_required`. unknown: `review_state_unavailable` |
 | `ai_review` | pass: `goal_reached`. fail: `score_below_goal`. waiting: `review_stale_head` (the latest review is of another head). `no_review` is not applicable, or waiting when the PR has the `ultrafix` label. unknown: `review_scores_unavailable` |
-| `ultrafix` | pass: `ultrafix_succeeded`. fail: `ultrafix_failed`. waiting: `ultrafix_active`, `ultrafix_pending` (label present, no loop has completed). unknown: `ultrafix_state_unavailable`. not applicable: `ultrafix_not_requested` |
+| `ultrafix` | pass: `ultrafix_succeeded`, `ultrafix_failed_review_reached` (the loop failed, then a manual review of the current head reached the goal). fail: `ultrafix_failed` (also after a manual `/review` or `/fix`). waiting: `ultrafix_active`, `ultrafix_pending` (label present, no loop has completed). unknown: `ultrafix_state_unavailable`. not applicable: `ultrafix_not_requested` |
 | `active_work` | pass: `no_active_work`. waiting: `propr_work_active`. unknown: `active_work_unavailable`. An unreadable queue is never reported as idle |
-| `policy` | The auto-merge policy reason. pass: `armed`. fail: `skipped_protected_path`, `skipped_disabled`, `skipped_empty_diff`. unknown: `skipped_policy_invalid`, `skipped_diff_unavailable`, `auto_merge_request_unavailable` (no direct label and the linked issue could not be read), `pull_request_changed` (the head or base moved while the policy was evaluated). not applicable: `auto_merge_not_requested` |
+| `policy` | The auto-merge policy reason. pass: `armed`. fail: `skipped_protected_path`, `skipped_disabled`, `skipped_empty_diff`, and, whatever the policy says, `ultrafix_failed` or `review_failed` when auto-merge is requested but refused for that reason. unknown: `skipped_policy_invalid`, `skipped_diff_unavailable`, `auto_merge_request_unavailable` (no direct label and the linked issue could not be read), `pull_request_changed` (the head or base moved while the policy was evaluated). not applicable: `auto_merge_not_requested` |
 
 `ai_review` never holds a PR that ProPR is not reviewing. The newest score of
 the latest review job counts. `review` reports its `score`, its `goal` (the
@@ -1411,8 +1511,14 @@ The policy is read only when the PR or its linked issue carries the
 verdict. `autoMerge` reports eligibility as `eligible`, `ineligible` or
 `transient`, with a reason: `pr_label`, `linked_issue_label`,
 `no_auto_merge_label`, `epic_without_label`, `epic_incomplete`, `ultrafix_active`,
-`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable`,
-`epic_progress_unavailable` or `linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
+`ultrafix_failed`, `ultrafix_not_succeeded`, `review_failed`, `ultrafix_state_unavailable`,
+`review_unavailable`, `epic_progress_unavailable` or `linked_issue_unavailable`. `ultrafix_failed`: a finished Ultrafix
+loop failed and no manual review of the current head has reached the goal since; a manual `/review` or
+`/fix` does not clear it. `review_failed`: the newest ProPR review of the current head did not reach its
+goal (a score below it, a merge blocker or a partial review); a review of an older head does not count.
+`review_unavailable` (transient): the stored review of a requested PR's current head could not be read,
+so the merge waits rather than assume the review passed.
+Both come from the stored review scores, not from the `ProPR review` status. Its `policy` field is null when auto-merge was not
 requested. `checks` repeats the CI reason, with the names in `blockingFailed`
 and `blockingPending` and the `nonBlockingCount`. The same verdict is served
 at `GET /api/pull-requests/{number}/readiness?repository=owner/repo` and by
@@ -1769,6 +1875,56 @@ Examples for text or a host's supported voice interface:
 Hosts differ in voice/MCP availability. This server does not claim that every
 host or voice mode supports MCP. Durable IDs and concise summaries make
 continuation possible without process/session conversation memory.
+
+## The propr skill over MCP (Skills extension)
+
+The server also serves the bundled `propr` operator skill, the same files
+`propr skill install` copies into a local agent, through the MCP Skills
+extension ([SEP-2640](https://modelcontextprotocol.io/extensions/skills/overview),
+extension identifier `io.modelcontextprotocol/skills`). A connector-only user
+gets the skill from the connection itself, without installing the CLI.
+
+* **Declaration.** The initialize result declares
+  `capabilities.extensions["io.modelcontextprotocol/skills"]` (an empty object)
+  together with the `resources` capability. `directoryRead` is not declared:
+  `resources/directory/read` is not implemented.
+* **Discovery.** `skills/list` returns one entry, `skill://propr/SKILL.md`, with
+  the SKILL.md frontmatter verbatim and a complete manifest of the skill's files
+  (SKILL.md and supporting files such as `agents/openai.yaml`), each with its
+  URI, `sha256:` digest and size in bytes. `skills/get` returns the same entry
+  for that URI and error -32602 for any other.
+* **Reading.** `resources/read` serves every manifest file at its
+  `skill://propr/...` URI, byte-identical to the file the entry describes, so a
+  client's digest check passes. An unknown `skill://` URI returns -32602.
+  Each read is recorded in the MCP access log as a resource read named skill.
+* **Pointer.** The server instructions name `skill://propr/SKILL.md`, so a
+  model can ask its host to confirm it with `skills/get` even when the host
+  does not list skills on its own.
+* **Access.** Every authenticated grant sees the skill. Listing and reading it
+  needs no scope: it contains instructions only, no instance data, and does not
+  vary by grant or instance.
+* **Unchanged surface.** `resources/list`, `tools/list` and `prompts/list` are
+  unchanged: the skill is not listed as an ordinary resource. The only visible
+  addition for a client that does not know the extension is the `skill://`
+  entry in `resources/templates/list`, which the SDK registers so that
+  `resources/read` can serve the files.
+
+The served files come from `packages/cli/skill/propr`, the single source of
+truth. The API build copies that directory to
+`dist/packages/api/mcp/skill/propr`, the app image ships that copy, and the
+image smoke check compares it with the checkout by SHA-256.
+
+**Which clients load it.** Only a host that implements the Skills extension
+lists and loads the skill: it has to send `skills/list` or `skills/get`, read
+the files with `resources/read`, verify their digests and frontmatter, and ask
+the user before activating the skill. Host support is still uneven and partly
+self-reported. ProPR's implementation is exercised in CI against the official
+TypeScript SDK's host helper (`SkillsClient` from
+`@modelcontextprotocol/client/ext/skills`) and the official SEP-2640 server
+conformance scenarios, not against a chat host. A client
+that does not support the extension ignores the declaration and sees the
+server exactly as before; for those clients, `propr skill install` remains the
+way to give an agent the skill.
 
 ## Verification, rollout and rollback
 

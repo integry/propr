@@ -7,6 +7,7 @@ import {
   type EpicExecutionQueue, type EpicQueueBlockedKind, type EpicQueueDependencies, type EpicQueueIssue, type EpicQueueIssueState,
 } from './epicExecutionQueue.js';
 import { latestBlockedEvent } from './epicQueueBlockedEvents.js';
+import { refreshGraphDependencyLinks } from './planDependencyReadback.js';
 
 /**
  * A person moving an epic execution past an issue. Both actions are guarded like every
@@ -42,6 +43,8 @@ export interface EpicQueueActionInput {
 export interface EpicQueueActionDependencies extends EpicQueueDependencies {
   /** Reopens a closed GitHub issue before a retry; injected in tests. */
   reopenIssue?: (repository: string, issueNumber: number) => Promise<void>;
+  /** Overrides the plan_dependency_links_readback setting; injected in tests. */
+  dependencyLinksReadback?: boolean;
 }
 
 export type EpicQueueActionOutcome = 'skipped' | 'already_skipped' | 'retried' | 'already_retried';
@@ -281,6 +284,8 @@ export async function retryEpicQueueIssue(input: EpicQueueActionInput, deps: Epi
   }
   // Every mode dispatches the retried issue from its own pass, which resume and the recovery sweep repeat:
   // a paused plan, or a process that stops here, leaves the dispatch owed rather than lost.
+  // A graph first reads the GitHub "blocked by" links of its unstarted issues (never throws).
+  if (queue.mode === 'graph') await refreshGraphDependencyLinks(input.draftId, { database, request: deps.githubRequest, enabled: deps.dependencyLinksReadback });
   await drive(() => startEpicQueueHead(input.draftId, deps), input);
   return result(database, input, 'retried');
 }

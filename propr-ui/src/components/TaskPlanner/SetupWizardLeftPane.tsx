@@ -5,6 +5,7 @@ import { AttachmentChip, RemoteAttachmentChip } from './ComposerControls';
 import { GenerationProgress } from './GenerationProgress';
 import { NewModeHeader, EditModeHeader, ScopeError } from './SetupWizardHeaders';
 import { ManualFileSelector } from './ManualFileSelector';
+import { DraftPrerequisitesPanel } from './PlanPrerequisitesPanel';
 import { RepoSelection } from '../RepositorySelector';
 import { StudioPhaseSwitcher } from './StudioStepper';
 
@@ -147,6 +148,8 @@ interface SetupWizardLeftPaneProps {
   attachButtonPressed?: boolean;
   /** Generation settings and the Generate button, docked to the bottom edge of the prompt box. */
   composerFooter?: React.ReactNode;
+  /** The saved draft's prerequisites, shown under the composer. */
+  prerequisites?: Omit<React.ComponentProps<typeof DraftPrerequisitesPanel>, 'isReadOnly'> & { isReadOnly?: boolean };
 }
 
 function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, composerDisabled }: Pick<SetupWizardLeftPaneProps, 'importing' | 'onModeChange' | 'modeChangeDisabled'> & { composerDisabled: boolean }) {
@@ -210,6 +213,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   hideManualFileSelector,
   attachButtonPressed,
   composerFooter,
+  prerequisites,
 }) => {
   const composerDisabled = isGenerating || isUploading;
   const displayError = error || generationError;
@@ -303,6 +307,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
             </div>
           )}
         </div>
+        <DraftPrerequisitesPanel isReadOnly={false} {...prerequisites} />
       </div>
 
       {/* Error display - above footer */}

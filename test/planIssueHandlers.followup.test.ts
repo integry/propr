@@ -18,8 +18,23 @@ const mockHandleSingleAgentImplementation = mock.fn();
 const mockReadPlanSpendCeilingStatus = mock.fn(async (): Promise<unknown> => null);
 const mockStoreIssuePlanBudget = mock.fn(async (_repository: string, _issueNumber: number, _remainingUsd: number | null) => undefined);
 
+// The plan's base branch: read from its context_config; the repository default branch is main.
+class MockPlanBaseBranchError extends Error {
+  readonly code = 'PLAN_BASE_BRANCH_UNAVAILABLE';
+  constructor(readonly baseBranch: string, message: string) { super(message); }
+}
+const mockEnsurePlanBaseBranch = mock.fn(async (_octokit: unknown, { baseBranch }: { baseBranch: string }) => ({ baseBranch, created: false }));
+const mockPlanBaseBranchFromConfig = (contextConfig: unknown) => {
+  const parsed = typeof contextConfig === 'string' ? JSON.parse(contextConfig || '{}') : contextConfig;
+  return typeof parsed?.baseBranch === 'string' ? parsed.baseBranch : null;
+};
+
 await mock.module('@propr/core', {
   namedExports: {
+    PlanBaseBranchError: MockPlanBaseBranchError,
+    ensurePlanBaseBranch: mockEnsurePlanBaseBranch,
+    planBaseBranchFromConfig: mockPlanBaseBranchFromConfig,
+    readRepositoryDefaultBranch: async () => 'main',
     PlanIssueStatus: {
       PENDING: 'pending',
       UNDER_REVIEW: 'under_review',
@@ -34,6 +49,8 @@ await mock.module('@propr/core', {
     getAuthenticatedOctokit: mockGetAuthenticatedOctokit,
     getEpicExecutionQueue: async () => null,
     summarizeEpicQueue: () => null,
+    // No prerequisite plans: every start goes ahead.
+    gateWaitingPlanStart: async () => ({ waiting: false }),
     storeIssueCostCapOverride: async () => undefined,
     // Unattended starts run the plan preflight; these fixtures pass it.
     evaluatePlanPreflight: async () => ({ ok: true, errors: [], warnings: [], assumes: { issues: [], executionMode: 'sequential' } }),
@@ -307,6 +324,43 @@ test('planIssueHandlers follow-up fixes', async (t) => {
       ultrafix_max_cycles: 2,
     });
     assert.strictEqual(res.statusCode, 200);
+  });
+
+  await t.test('implementIssue starts on the plan base branch and names it in the response', async () => {
+    resetMocks();
+    mockEnsurePlanBaseBranch.mock.resetCalls();
+    const handler = createImplementIssueHandler({
+      verifyOwnership: async () => ({
+        authorized: true,
+        draft: { repository: 'owner/repo', name: 'Plan', context_config: JSON.stringify({ baseBranch: 'release-x' }) },
+      }),
+    }, { enqueueEpics: false });
+    mockGetPlanIssue.mock.mockImplementationOnce(async () => ({ issue_number: 18, status: 'pending', agent_alias: 'codex', model_name: 'gpt-5.4' }));
+    mockUpdatePlanIssue.mock.mockImplementation(async (_draftId, issueNumber, updates) => ({ issue_number: issueNumber as number, status: 'pending', ...updates }));
+    mockHandleSingleAgentImplementation.mock.mockImplementationOnce(async () => ({ success: true }));
+    const res = createResponse();
+    await handler({ params: { id: 'draft-base', issueNumber: '18' }, user: { id: 'user-1' }, body: {} } as never, res as never);
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
+    assert.strictEqual(mockEnsurePlanBaseBranch.mock.calls[0]?.arguments[1].baseBranch, 'release-x');
+    assert.strictEqual((res.body as Record<string, unknown>).baseBranch, 'release-x');
+  });
+
+  await t.test('implementIssue refuses the start when the plan base branch cannot be created, dispatching nothing', async () => {
+    resetMocks();
+    const handler = createImplementIssueHandler({
+      verifyOwnership: async () => ({
+        authorized: true,
+        draft: { repository: 'owner/repo', name: 'Plan', context_config: JSON.stringify({ baseBranch: 'release-x' }) },
+      }),
+    }, { enqueueEpics: false });
+    mockGetPlanIssue.mock.mockImplementationOnce(async () => ({ issue_number: 19, status: 'pending', agent_alias: 'codex', model_name: 'gpt-5.4' }));
+    mockEnsurePlanBaseBranch.mock.mockImplementationOnce(async () => { throw new MockPlanBaseBranchError('release-x', 'cannot create release-x'); });
+    const res = createResponse();
+    await handler({ params: { id: 'draft-base', issueNumber: '19' }, user: { id: 'user-1' }, body: {} } as never, res as never);
+    assert.strictEqual(res.statusCode, 409);
+    assert.deepStrictEqual(res.body, { error: 'cannot create release-x', code: 'PLAN_BASE_BRANCH_UNAVAILABLE', baseBranch: 'release-x' });
+    assert.strictEqual(mockHandleSingleAgentImplementation.mock.callCount(), 0);
+    assert.strictEqual(mockUpdatePlanIssue.mock.callCount(), 0);
   });
 
   await t.test('implementIssue clears a stored plan budget when an issue is restarted after its ceiling is cleared', async () => {

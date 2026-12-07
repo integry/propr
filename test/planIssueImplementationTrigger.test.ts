@@ -30,6 +30,7 @@ await mock.module('@propr/core', {
       warn: mock.fn(),
     },
     ensureEpicPR: mock.fn(),
+    ensureEpicTrackingIssue: mock.fn(async () => null),
     updatePlanIssue,
     observeIssueDispatch: async () => undefined,
     enqueueIssueDispatch: mock.fn(),

@@ -225,6 +225,8 @@ const modules: Record<string, Record<string, unknown>> = {
     },
     prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
     reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
+    // Scope exclusions read the database; covered by test/reviewScopeExclusions.test.ts.
+    reviewScopeExclusions: { scopeExclusionsSectionForFix: async () => '' },
     prCommentAgentUtils: {
         generateSummaryTitle: noOp, resolvePRCommentModelName: async () => 'model',
         resolvePRCommentRuntime: async () => spriteRuntime ?? { kind: 'docker' },

@@ -159,6 +159,15 @@ await mock.module('../packages/core/src/services/epicReviewContext.js', {
     namedExports: { ...realEpicReviewContext, readEpicPlanCompletion: async () => 'no_plan' },
 });
 
+// Stored review scores of the PR (the auto-merge evaluation reads the review of the head from
+// them). None by default; a test may make the lookup fail.
+const noReviewScores = async () => [] as never[];
+const mockLoadPullRequestScoreHistory = mock.fn(noReviewScores as (...args: unknown[]) => Promise<never[]>);
+const realReviewScoreStore = await import('../packages/core/src/services/reviewScoreStore.js');
+await mock.module('../packages/core/src/services/reviewScoreStore.js', {
+    namedExports: { ...realReviewScoreStore, loadPullRequestScoreHistory: mockLoadPullRequestScoreHistory },
+});
+
 // Mock the repository auto-merge policy gate (covered by packages/core/test/autoMergeGate.test.ts)
 type PolicyDecision = { arm: boolean; reason: string; method?: 'merge' | 'squash' | 'rebase' };
 const armedDecision: PolicyDecision = { arm: true, reason: 'armed' };
@@ -251,6 +260,8 @@ function resetMocks(): void {
     mockTriggerNextPendingIssue.mock.resetCalls();
     mockEvaluatePullRequestAutoMerge.mock.resetCalls();
     mockEvaluatePullRequestAutoMerge.mock.mockImplementation(evaluateCurrentHead);
+    mockLoadPullRequestScoreHistory.mock.resetCalls();
+    mockLoadPullRequestScoreHistory.mock.mockImplementation(noReviewScores);
     mockResolveDirectMergeMethod.mock.resetCalls();
     mockResolveDirectMergeMethod.mock.mockImplementation(resolveWithPolicyMethod);
     resetUltrafixStateRedisForTests();
@@ -1089,8 +1100,10 @@ describe('getPRAutoMergeInfo', () => {
         assert.strictEqual(result.ultrafixCompletionStatus, 'failed');
     });
 
-    for (const completionStatus of ['failed', 'succeeded'] as const) {
-        test(`ignores stale ${completionStatus} completion status from a superseded work epoch`, async () => {
+    // A manual /review or /fix raises the epoch (issue #4105): a stale success no longer counts,
+    // but a finished loop's failure keeps blocking auto-merge until a later loop or review replaces it.
+    for (const [completionStatus, expected] of [['succeeded', null], ['failed', 'failed']] as const) {
+        test(`reads a stale ${completionStatus} completion status from a superseded work epoch as ${expected}`, async () => {
             resetMocks();
             mockRedisGet.mock.mockImplementation(async (key: string) => key.startsWith('ultrafix:state:')
                 ? JSON.stringify({ active: false, completionStatus, workEpoch: 0 })
@@ -1106,7 +1119,7 @@ describe('getPRAutoMergeInfo', () => {
 
             const result = await getPRAutoMergeInfo('owner', 'repo', 42);
             assert.strictEqual(result.hasActiveUltrafixLoop, false);
-            assert.strictEqual(result.ultrafixCompletionStatus, null);
+            assert.strictEqual(result.ultrafixCompletionStatus, expected);
         });
     }
 
@@ -3436,5 +3449,97 @@ describe('ProPR review status self-ignore', () => {
         mockAutoMergePR('abc123sha', [{ name: 'CI', status: 'completed', conclusion: 'success' }], { mergeableState: 'unstable' });
         await handleCheckRunEvent(createMockCheckRunPayload({ pullRequests: [{ number: 77 }] }), 'cid');
         assert.strictEqual(mergeCalls().length, 0);
+    });
+});
+
+describe('auto-merge decision journal on the direct merge path (issue #4105)', () => {
+    const STATE_KEY = 'ultrafix:state:test-owner:test-repo:42';
+    const EPOCH_KEY = 'ultrafix:automatic-work-epoch:test-owner:test-repo:42';
+
+    /** An open PR with green CI whose linked issue #4071 carries `auto-merge` (the #4103 setup). */
+    function mockLinkedIssueAutoMergePR(): void {
+        mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
+            if (endpoint === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge') return { data: { merged: true, sha: 'merge123' } };
+            if (endpoint === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: { labels: [{ name: 'auto-merge' }] } };
+            if (endpoint.includes('check-runs')) return { data: { check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] } };
+            if (endpoint.includes('pulls')) {
+                return { data: {
+                    state: 'open', labels: [], draft: false, mergeable: true, mergeable_state: 'clean', body: 'Fixes #4071',
+                    base: { ref: 'main' }, head: { ref: '4071-feature', sha: 'abc123sha', repo: { owner: { login: 'test-owner' } } },
+                } };
+            }
+            return { data: {} };
+        });
+    }
+    const mergeCalls = () => mockOctokit.request.mock.calls.filter((call: { arguments: unknown[] }) => call.arguments[0] === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge');
+    const recorded = () => mockRecordAutoMergeDecisionEvent.mock.calls.map(call => {
+        const input = call.arguments[0] as { prNumber: number; action?: string; decision: { reason: string; arm: boolean }; headSha?: string; opportunity?: string; oncePerHead?: boolean };
+        return { reason: input.decision.reason, arm: input.decision.arm, action: input.action, headSha: input.headSha, opportunity: input.opportunity, oncePerHead: input.oncePerHead };
+    });
+
+    test('#4103: a failed loop hidden by a manual /review epoch is refused with ultrafix_failed, and the refusal is journaled', async () => {
+        resetMocks();
+        mockLinkedIssueAutoMergePR();
+        // The loop failed at epoch 1; the manual /review raised the epoch to 2.
+        mockRedisGet.mock.mockImplementation((async (key: string) => {
+            if (key === STATE_KEY) return JSON.stringify({ active: false, workEpoch: 1, completionStatus: 'failed', completedAt: '2026-12-07T06:46:59.000Z' });
+            if (key === EPOCH_KEY) return '2';
+            return null;
+        }) as never);
+
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'test-correlation-id');
+
+        assert.equal(mergeCalls().length, 0, 'the PR is not merged');
+        assert.deepEqual(recorded(), [{
+            reason: 'ultrafix_failed', arm: false, action: 'refused', headSha: 'abc123sha', opportunity: 'check_merge', oncePerHead: true,
+        }]);
+    });
+
+    test('a merge by auto-merge is journaled with its reason', async () => {
+        resetMocks();
+        mockLinkedIssueAutoMergePR();
+
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'test-correlation-id');
+
+        assert.equal(mergeCalls().length, 1);
+        assert.deepEqual(recorded(), [{
+            reason: 'armed', arm: true, action: 'merged', headSha: 'abc123sha', opportunity: 'check_merge', oncePerHead: true,
+        }]);
+    });
+
+    test('a policy refusal is journaled with the policy reason', async () => {
+        resetMocks();
+        mockLinkedIssueAutoMergePR();
+        mockEvaluatePullRequestAutoMerge.mock.mockImplementation(async input => ({
+            decision: { arm: false, reason: 'skipped_protected_path' } as PolicyDecision,
+            pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber) } as { headSha: string | null } | null,
+        }));
+
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'test-correlation-id');
+
+        assert.equal(mergeCalls().length, 0);
+        assert.deepEqual(recorded(), [{
+            reason: 'skipped_protected_path', arm: false, action: undefined, headSha: 'abc123sha', opportunity: 'check_merge', oncePerHead: true,
+        }]);
+    });
+
+    test('a PR that never requested auto-merge records no decision', async () => {
+        resetMocks();
+        mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
+            if (endpoint === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: { labels: [] } };
+            if (endpoint.includes('check-runs')) return { data: { check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] } };
+            if (endpoint.includes('pulls')) {
+                return { data: {
+                    state: 'open', labels: [], draft: false, mergeable: true, mergeable_state: 'clean', body: 'Fixes #4071',
+                    base: { ref: 'main' }, head: { ref: '4071-feature', sha: 'abc123sha', repo: { owner: { login: 'test-owner' } } },
+                } };
+            }
+            return { data: {} };
+        });
+
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'test-correlation-id');
+
+        assert.equal(mergeCalls().length, 0);
+        assert.equal(mockRecordAutoMergeDecisionEvent.mock.callCount(), 0);
     });
 });

@@ -16,7 +16,7 @@ const { evaluateAutoMergeEligibilityWithReason } = await import('../src/webhook/
 
 const EPIC = '100-epic-review-plan-abc';
 const prInfo = (overrides: Record<string, unknown> = {}) => ({
-  hasLabel: true, isDraft: false, baseBranch: 'main', headBranch: EPIC, mergeable: true, mergeableState: 'clean', ...overrides,
+  hasLabel: true, isDraft: false, baseBranch: 'main', headBranch: EPIC, headSha: 'head900', mergeable: true, mergeableState: 'clean', ...overrides,
 });
 const evaluate = (info: ReturnType<typeof prInfo>, completion: 'complete' | 'incomplete' | 'no_plan' | 'unavailable') => {
   const calls: unknown[][] = [];
@@ -26,6 +26,8 @@ const evaluate = (info: ReturnType<typeof prInfo>, completion: 'complete' | 'inc
       owner: 'acme', repoName: 'repo', prNumber: 900, prInfo: info as never, log: log as never,
       readLinkedIssueLabel: async () => false,
       readEpicCompletion: async (...args) => { calls.push(args); return completion; },
+      // No ProPR review of the head: the review rule (issue #4105) leaves the label rule alone.
+      readHeadReview: async () => null,
     }),
   };
 };
