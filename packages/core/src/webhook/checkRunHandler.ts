@@ -28,14 +28,14 @@ import { readCheckSuiteFailures } from './checkSuiteFailure.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
 import { isProprApp, isProprReviewCheckRun, isProprReviewStatusContext } from './proprReviewCheck.js';
 import {
-    evaluatePullRequestAutoMerge, recordAutoMergeDecisionEvent, resolveDirectMergeMethod, withdrawNativeAutoMergeForUpToDate,
-    withdrawNativeAutoMergeIfUpToDateRequired, type AutoMergeDecisionEventReason,
+    evaluatePullRequestAutoMerge, resolveDirectMergeMethod, withdrawNativeAutoMergeForUpToDate, withdrawNativeAutoMergeIfUpToDateRequired,
 } from '../services/autoMergeGate.js';
+import { recordCheckMergeDecision, recordEligibilityRefusal, recordPolicyRefusal } from './checkMergeDecision.js';
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
 import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
 import {
     eligibilityRefusalOutcome, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
-    type AutoMergeEligibilityReason, type AutoMergeEvaluationOutcome,
+    type AutoMergeEvaluationOutcome,
 } from './autoMergeEvaluation.js';
 
 export interface StatusEventPayload {
@@ -106,29 +106,6 @@ interface PRMergeContext extends PRContext {
  */
 export async function shouldAutoMergePR(ctx: PRMergeContext): Promise<boolean> {
     return await evaluateAutoMergeEligibility(ctx) === 'eligible';
-}
-
-/** A PR that never requested auto-merge is no auto-merge decision; every other refusal is. */
-const NOT_REQUESTED_REASONS: ReadonlySet<AutoMergeEligibilityReason> = new Set(['no_auto_merge_label', 'epic_without_label']);
-
-/**
- * Journal the end of a direct merge evaluation (`check_merge`): the merge, or a
- * refusal by eligibility (a failed Ultrafix loop, a failing review of the head)
- * or by the policy. Recorded once per head and reason, however often check
- * events re-evaluate the PR. Never throws.
- */
-async function recordCheckMergeDecision(
-    ctx: PRContext & { headSha: string },
-    decision: { arm: boolean; reason: AutoMergeDecisionEventReason; detail?: string; matchedPaths?: string[]; method?: AutoMergePolicyMethod },
-    action: 'merged' | 'refused' | undefined,
-    baseRef?: string,
-): Promise<void> {
-    const { owner, repoName, prNumber, headSha, log } = ctx;
-    await recordAutoMergeDecisionEvent({
-        repository: `${owner}/${repoName}`, prNumber, opportunity: 'check_merge', headSha,
-        decision: { ...decision, opportunity: 'check_merge' }, ...(action ? { action } : {}), ...(baseRef ? { baseRef } : {}),
-        oncePerHead: true,
-    }, {}, log).catch(() => false);
 }
 
 /**
@@ -242,6 +219,24 @@ async function mergeEvaluatedHead(
     return merged ? 'resolved' : 'inconclusive';
 }
 
+/** The outcome for a PR that cannot be merged at all (unreadable, closed, draft); `null` otherwise. */
+function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo): AutoMergeEvaluationOutcome | null {
+    const { owner, repoName, prNumber, log } = ctx;
+    if (prInfo.unavailable) {
+        log.debug({ owner, repoName, prNumber }, 'PR could not be read, skipping auto-merge for now');
+        return 'inconclusive';
+    }
+    if (prInfo.state !== undefined && prInfo.state !== 'open') {
+        log.debug({ owner, repoName, prNumber, state: prInfo.state }, 'PR is not open, skipping auto-merge');
+        return 'resolved';
+    }
+    if (prInfo.isDraft) {
+        log.debug({ owner, repoName, prNumber }, 'PR is a draft, skipping auto-merge');
+        return 'resolved';
+    }
+    return null;
+}
+
 /**
  * Processes a single PR for potential auto-merge. The outcome tells the sweep
  * whether a `require_up_to_date` retry is resolved ({@link AutoMergeEvaluationOutcome}).
@@ -249,21 +244,8 @@ async function mergeEvaluatedHead(
 async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
     const prInfo = await getPRAutoMergeInfo(owner, repoName, prNumber);
-
-    if (prInfo.unavailable) {
-        log.debug({ owner, repoName, prNumber }, 'PR could not be read, skipping auto-merge for now');
-        return 'inconclusive';
-    }
-
-    if (prInfo.state !== undefined && prInfo.state !== 'open') {
-        log.debug({ owner, repoName, prNumber, state: prInfo.state }, 'PR is not open, skipping auto-merge');
-        return 'resolved';
-    }
-
-    if (prInfo.isDraft) {
-        log.debug({ owner, repoName, prNumber }, 'PR is a draft, skipping auto-merge');
-        return 'resolved';
-    }
+    const unmergeable = unmergeablePROutcome(ctx, prInfo);
+    if (unmergeable) return unmergeable;
 
     // `require_up_to_date`: GitHub's own auto-merge would merge a behind head once
     // CI passes, so ProPR's native request is withdrawn before any gate below can
@@ -276,10 +258,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
 
     const { eligibility, reason: eligibilityReason } = await evaluateAutoMergeEligibilityWithReason(mergeCtx);
     if (eligibility !== 'eligible') {
-        // Transient refusals wait for a later event; a final one is a decision worth journaling.
-        if (eligibility === 'ineligible' && !NOT_REQUESTED_REASONS.has(eligibilityReason)) {
-            await recordCheckMergeDecision({ ...ctx, headSha: prInfo.headSha ?? headSha }, { arm: false, reason: eligibilityReason }, 'refused');
-        }
+        await recordEligibilityRefusal(ctx, prInfo.headSha ?? headSha, eligibility, eligibilityReason);
         return eligibilityRefusalOutcome(eligibility);
     }
 
@@ -306,13 +285,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
     const repository = `${owner}/${repoName}`;
     const { hasActive, activeTasks, queuedJobs } = await hasActiveTasksForPR(repository, prNumber, options.ignoreWorkIds);
     if (hasActive) {
-        log.info({
-            owner,
-            repoName,
-            prNumber,
-            activeTasks,
-            queuedJobs,
-        }, 'Skipping auto-merge - active or queued work in progress for this PR');
+        log.info({ owner, repoName, prNumber, activeTasks, queuedJobs }, 'Skipping auto-merge - active or queued work in progress for this PR');
         return 'inconclusive';
     }
 
@@ -322,10 +295,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
     if (!decision.arm) {
         log.info({ owner, repoName, prNumber, reason: decision.reason, matchedPaths: decision.matchedPaths },
             'Auto-merge policy does not allow merging this PR; leaving it for a human');
-        await recordCheckMergeDecision({ ...ctx, headSha: pullRequest?.headSha ?? headSha }, {
-            arm: false, reason: decision.reason,
-            ...(decision.detail ? { detail: decision.detail } : {}), ...(decision.matchedPaths?.length ? { matchedPaths: decision.matchedPaths } : {}),
-        }, undefined, pullRequest?.baseRef);
+        await recordPolicyRefusal(ctx, headSha, decision, pullRequest);
         return policyRefusalOutcome(decision);
     }
     // The decision covers only the head it evaluated, which must be the head whose checks passed.
