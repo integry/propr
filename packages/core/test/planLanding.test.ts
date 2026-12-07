@@ -298,3 +298,96 @@ test('the sweep reaches an older merged plan behind more open plans than one bat
     assert.ok([...looked.values()].every(count => count <= 6));
     assert.deepEqual((await landedEvents()).map(event => event.planId), [plans[250]]);
 });
+
+test('awaited inside an enclosing transaction, the landing completes and notifies only after that transaction commits', async () => {
+    const { recordPlanLanding } = await import('../src/services/taskPlanning/planLanding.js');
+    let resultInside: { recorded: boolean } | undefined;
+    let notifiedInside = -1;
+    await database.transaction(async trx => {
+        resultInside = await recordPlanLanding({ draftId: EPIC_PLAN, baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: 'trx-sha' },
+            { database: trx, log });
+        notifiedInside = landings.length;
+    });
+    assert.deepEqual(resultInside, { recorded: true });
+    assert.equal(notifiedInside, 0, 'no subscriber runs before the enclosing transaction commits');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(landings.map(landing => landing.mergeSha), ['trx-sha']);
+    assert.equal((await landedEvents()).length, 1);
+});
+
+test('a landing written in an enclosing transaction that rolls back notifies nobody and leaves the plan unlanded', async () => {
+    const { recordPlanLanding } = await import('../src/services/taskPlanning/planLanding.js');
+    await assert.rejects(database.transaction(async trx => {
+        assert.deepEqual(await recordPlanLanding({ draftId: EPIC_PLAN, baseBranch: 'main', epicPrNumber: EPIC_PR, mergeSha: 'trx-sha' },
+            { database: trx, log }), { recorded: true });
+        throw new Error('caller rolls back');
+    }), /caller rolls back/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(landings.length, 0);
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    assert.deepEqual(await landedEvents(), []);
+});
+
+async function failingPlanLandedAppend<T>(run: () => Promise<T>): Promise<T> {
+    await database.raw(`CREATE TRIGGER fail_plan_landed BEFORE INSERT ON repository_events
+        WHEN NEW.domain = 'plan' AND NEW.type = 'landed' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END`);
+    try {
+        return await run();
+    } finally {
+        await database.raw('DROP TRIGGER fail_plan_landed');
+    }
+}
+
+test('a plan without an epic whose landing failed to record is retried by the next status check', async () => {
+    await database('plan_issues').where({ draft_id: FLAT_PLAN, issue_number: 202 }).update({ status: 'merged' });
+    await failingPlanLandedAppend(() => checkAndUpdateDraftStatus(FLAT_PLAN));
+    assert.equal((await database('task_drafts').where({ draft_id: FLAT_PLAN }).first('status')).status, 'merged');
+    assert.equal((await draft(FLAT_PLAN)).landed_at, null);
+    // No new transition to `merged`, but the check still records the landing.
+    await checkAndUpdateDraftStatus(FLAT_PLAN);
+    assert.ok((await draft(FLAT_PLAN)).landed_at);
+    assert.equal((await landedEvents()).length, 1);
+    assert.deepEqual(landings.map(landing => landing.draftId), [FLAT_PLAN]);
+});
+
+test('the recovery sweep records a plan without an epic whose landing failed to record', async () => {
+    await database('plan_issues').where({ draft_id: FLAT_PLAN, issue_number: 202 }).update({ status: 'merged' });
+    await failingPlanLandedAppend(() => checkAndUpdateDraftStatus(FLAT_PLAN));
+    assert.equal((await draft(FLAT_PLAN)).landed_at, null);
+    let lookups = 0;
+    const lookupPullRequest = async () => { lookups++; return null; };
+    await reconcileEpicExecutionQueues({ database, lookupPullRequest });
+    assert.ok((await draft(FLAT_PLAN)).landed_at);
+    assert.deepEqual((await landedEvents()).map(event => event.planId), [FLAT_PLAN]);
+    assert.deepEqual(landings.map(landing => landing.draftId), [FLAT_PLAN]);
+    assert.equal(lookups, 0, 'a plan without an epic needs no GitHub lookup');
+    // The epic plan (merged status, epic PR not merged) is never landed by this path.
+    assert.equal((await draft(EPIC_PLAN)).landed_at, null);
+    // Landed: later sweeps record nothing more.
+    resetPlanLandingSweep();
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest }), { checked: 0, landed: 0 });
+    assert.equal((await landedEvents()).length, 1);
+});
+
+test('the sweep leaves merged plans without an epic outside its window alone', async () => {
+    await database('plan_issues').where({ draft_id: FLAT_PLAN, issue_number: 202 }).update({ status: 'merged' });
+    await database('task_drafts').where({ draft_id: FLAT_PLAN }).update({ status: 'merged', updated_at: '2020-01-01 00:00:00' });
+    await reconcilePlanLandings({ database, log, lookupPullRequest: async () => null });
+    assert.equal((await draft(FLAT_PLAN)).landed_at, null);
+});
+
+test('the recovery sweep lands an epic plan known only by its recorded epic PR number', async () => {
+    await database('task_drafts').where({ draft_id: EPIC_PLAN })
+        .update({ context_config: JSON.stringify({ epicPrNumber: EPIC_PR, baseBranch: 'release/2.0' }) });
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: Date.now() });
+    const lookups: number[] = [];
+    const lookupPullRequest = async (_repository: string, prNumber: number) => {
+        lookups.push(prNumber);
+        return { merged: true, mergeSha: 'pr-only-sha', mergedAt: '2026-12-06T14:00:00Z', baseBranch: 'release/2.0' };
+    };
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest }), { checked: 1, landed: 1 });
+    assert.deepEqual(lookups, [EPIC_PR]);
+    assert.equal((await draft(EPIC_PLAN)).landed_merge_sha, 'pr-only-sha');
+    assert.deepEqual(landings.map(landing => landing.epicPrNumber), [EPIC_PR]);
+});

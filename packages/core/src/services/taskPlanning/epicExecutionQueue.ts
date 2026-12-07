@@ -399,7 +399,8 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
   // Spend-ceiling pause notifications whose delivery failed or a crash interrupted.
   await deliverPendingPlanSpendCeilingNotifications({ database, now: deps.now ?? Date.now })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to deliver pending plan spend-ceiling notifications'));
-  // Landings of finalized epic plans whose epic PR `closed` webhook was missed.
+  // Landings of finalized epic plans whose epic PR `closed` webhook was missed, and of merged
+  // plans without an epic whose landing failed to record.
   await reconcilePlanLandings({ database, ...(deps.now ? { now: deps.now } : {}), ...(deps.lookupPullRequest ? { lookupPullRequest: deps.lookupPullRequest } : {}) })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
   let reconciled = 0;

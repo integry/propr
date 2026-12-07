@@ -77,10 +77,6 @@ export async function checkAndUpdateDraftStatus(draftId: string): Promise<void> 
         'Updated draft status based on plan issue statuses'
       );
 
-      // A plan without an epic has landed once its last issue merged; an epic plan lands when
-      // its epic PR merges. Recorded once; never throws.
-      if (newStatus === 'merged') await recordNonEpicPlanLanding(draftId);
-
       // When a draft is merged, automatically complete all linked to-dos
       if (newStatus === 'merged') {
         try {
@@ -100,6 +96,11 @@ export async function checkAndUpdateDraftStatus(draftId: string): Promise<void> 
         }
       }
     }
+
+    // A plan without an epic has landed once its last issue merged; an epic plan lands when its
+    // epic PR merges. Tried on every check that sees all issues merged, not only on the transition
+    // to `merged`, so a landing whose recording failed is retried. Recorded once; never throws.
+    if (allMerged) await recordNonEpicPlanLanding(draftId);
   } catch (error) {
     const err = error as Error;
     logger.error({ draftId, error: err.message }, 'Failed to check and update draft status');
