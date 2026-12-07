@@ -3,7 +3,8 @@
  * `<Sprite name>:<input path>`: the input path is unique per run and appears
  * in the command line of the run's (detached) session, so the session can be
  * told apart from a later run on the same Sprite after the pool restored and
- * reused it. Removing an execution never touches another run's session.
+ * reused it. Removing an execution never touches another run's session or
+ * deletes a (reusable) Sprite.
  */
 import { createHash } from 'node:crypto';
 import type { AgentRuntimeAdmission } from '../types.js';
@@ -11,7 +12,7 @@ import type { SpriteClient } from './spritesProvisioning.js';
 import { spriteGone } from './spritesInventory.js';
 import { spriteInbox } from './spritesRun.js';
 
-type Lookup = Pick<SpriteClient, 'deleteSprite'> & Partial<Pick<SpriteClient, 'getSprite'>>;
+type Lookup = Partial<Pick<SpriteClient, 'getSprite'>>;
 type Sessions = { listSessions(): Promise<Array<{ id: string; command: string; workdir: string; tty: boolean }>>; killSession(id: string, signal?: string, timeout?: string): Promise<{ processAll(handler: () => void): Promise<void> }> };
 
 export function spriteExecutionHandle(sprite: string, inputPath: string): string {
@@ -33,10 +34,12 @@ export function spritesAdmissionIdentity(token: string): string {
 
 /**
  * Removes the run's execution and resolves once the Sprite confirms it gone:
- * a deleted Sprite or a session list without the run's session. The run's
- * session is killed; if it is still listed afterwards, the Sprite is deleted
- * (the pool reprovisions it), which no other run can be using while that
- * session survives, since the pool restores a Sprite's checkpoint before reuse.
+ * a deleted Sprite or a session list without the run's session. Only the run's
+ * own session (matched by its unique input path) is killed. A session that
+ * survives the kill throws, so the holder stays charged and recovery retries:
+ * the Sprite itself is never deleted here, because the pool may restore and
+ * hand it to another run between this check and a deletion, and a deletion by
+ * the reusable Sprite name would then end that run too.
  */
 export async function removeSpriteExecution(client: Lookup, handle: string): Promise<void> {
     const { sprite: name, inputPath } = parseHandle(handle);
@@ -45,17 +48,17 @@ export async function removeSpriteExecution(client: Lookup, handle: string): Pro
     try { sprite = await client.getSprite(name) as unknown as Sessions; }
     catch (error) { if (spriteGone(error)) return; throw error; }
     const running = async () => (await sprite.listSessions()).filter(session => !session.tty && session.command.includes(inputPath));
-    for (const session of await running()) {
+    let survivors: Awaited<ReturnType<typeof running>>;
+    try { survivors = await running(); }
+    catch (error) { if (spriteGone(error)) return; throw error; }
+    for (const session of survivors) {
         try { await (await sprite.killSession(session.id, 'SIGKILL', '10s')).processAll(() => {}); }
         catch (error) { if (spriteGone(error)) return; }
     }
+    if (!survivors.length) return;
     try { if ((await running()).length === 0) return; }
     catch (error) { if (spriteGone(error)) return; throw error; }
-    try { await client.deleteSprite(name); }
-    catch (error) { if (!spriteGone(error)) throw error; }
-    try { await client.getSprite(name); }
-    catch (error) { if (spriteGone(error)) return; throw error; }
-    throw new Error(`Sprite ${name} still exists after deleting it for admission recovery`);
+    throw new Error(`The run's session on Sprite ${name} survived SIGKILL; its admission holder stays charged and recovery retries`);
 }
 
 /** Throws while a task Sprite of this deployment still runs a (non-TTY) agent session. */
@@ -73,10 +76,12 @@ export async function assertNoSpriteExecutions(sprites: Array<{ listSessions(): 
  * Sprites take part in admission at dispatch: `runAgent` takes the holder, and
  * the run attaches `<Sprite>:<input path>` once its Sprite is leased, before
  * anything is uploaded or started. The pool's own Sprite leases stay
- * underneath (they protect the provider quota). Recovery kills the run's
- * session, or deletes the Sprite when the session survives; the owner checks
- * the same after its run settled, since a detached session can outlive its
- * connection by up to a minute.
+ * underneath (they protect the provider quota). Recovery kills the run's own
+ * session and keeps the holder charged while it survives (never deleting the
+ * pooled Sprite); the owner checks the same after its run settled, since a
+ * detached session can outlive its connection by up to a minute. The session
+ * is spawned only after `confirmHeld`, so a recovery that saw no session and
+ * released the holder is never followed by a late start.
  */
 export function spritesRuntimeAdmission(token: () => string, client: (token: string) => Promise<Lookup>,
     taskSprites: (token: string) => Promise<Parameters<typeof assertNoSpriteExecutions>[0]>): AgentRuntimeAdmission {

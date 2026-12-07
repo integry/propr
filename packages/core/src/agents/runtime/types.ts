@@ -413,6 +413,14 @@ export interface AgentExecutionAdmission {
      * it rejects when the holder was lost, and the run must then not start.
      */
     attach(handle: string): Promise<void>;
+    /**
+     * Confirms the holder is still live, immediately before the attached
+     * execution begins running (the Fly start gate, the Sprite session spawn).
+     * Absence seen by a recovery is only safe to release if nothing can start
+     * afterwards; this rejects once recovery released the holder, and the run
+     * must then not start.
+     */
+    confirmHeld(): Promise<void>;
     /** Aborted when the holder is lost: the run must stop. */
     readonly signal: AbortSignal;
 }

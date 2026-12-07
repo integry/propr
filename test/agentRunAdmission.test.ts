@@ -719,6 +719,27 @@ test('recovery removes an expired holder through its own runner\'s hook before t
     await replacement!.finish();
 });
 
+test('a holder recovered while its start was pending (no execution found) refuses that late start', integration, async () => {
+    const remote = remoteRunner();
+    const config = { instance: 'runners-late-start', limit: 1 };
+    // The owner attached its Fly launch name, but its create is still in flight: nothing exists to find.
+    const suspended = await admitRemote({ id: 'fly-machines' }, remote.hooks, { config, leaseMs: 60_000 });
+    await suspended!.attach('propr-00000000-0000-4000-8000-000000000001');
+    await suspended!.confirmHeld(); // A live holder confirms (and renews).
+    const [key] = agentAdmissionKeys(config.instance);
+    const [[token, value]] = Object.entries(await redis.hgetall(key));
+    await redis.hset(key, token, JSON.stringify({ ...JSON.parse(value), deadline: 0 })); // Suspended past its lease.
+    // Recovery finds no execution, so it releases the holder and admits a replacement.
+    const replacement = await admitRemote({ id: 'fly-machines' }, remote.hooks, { config });
+    assert.deepEqual(remote.removed, ['propr-00000000-0000-4000-8000-000000000001']);
+    // The resumed owner's create then completes: its fence refuses the start, and its signal stops the run.
+    await assert.rejects(suspended!.confirmHeld(), /Agent admission lost before the execution started/);
+    assert.equal(suspended!.signal.aborted, true);
+    assert.equal(await redis.hlen(key), 1, 'only the replacement is charged');
+    suspended!.abandon();
+    await replacement!.finish();
+});
+
 test('two Docker-backed runners on different daemons share the ledger without a daemon conflict', integration, async () => {
     const east = lifecycle(), west = lifecycle();
     const config = { instance: 'runners-two-daemons', limit: 2 };

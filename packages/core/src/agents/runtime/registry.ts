@@ -419,7 +419,7 @@ async function admitDispatchedRun(runtime: ProviderAgentRuntime, runner: AgentRu
 }
 
 function executionAdmissionOf(hold: AgentExecutionHold): AgentExecutionAdmission {
-    return { runner: hold.runner, signal: hold.signal, attach: handle => hold.attach(handle) };
+    return { runner: hold.runner, signal: hold.signal, attach: handle => hold.attach(handle), confirmHeld: () => hold.confirmHeld() };
 }
 
 /**

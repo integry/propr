@@ -1,0 +1,26 @@
+/** One admitted physical execution on a runner: a holder in the ledger until `finish()`. */
+export interface AgentExecutionHold {
+    readonly token: string;
+    readonly runner: string;
+    /** Aborted when the holder is lost (lease loss, Redis loss) or cancelled; the execution must stop. */
+    readonly signal: AbortSignal;
+    /** The execution handle once attached. */
+    readonly handle: string | undefined;
+    /** Records the execution handle; must resolve before the execution can start. Rejects when the holder was lost. */
+    attach(handle: string): Promise<void>;
+    /**
+     * Confirms, in one atomic ledger step, that this owner still holds a live holder (not
+     * recovered, not expired) and renews its lease. Call it immediately before a reserved
+     * resource begins executing: a recovery that saw no execution and released the holder
+     * makes it reject, so a late start never runs uncharged. Rejects when the holder was lost.
+     */
+    confirmHeld(): Promise<void>;
+    /** Fences the holder, confirms its execution (and every nested one fenced with it) gone, and releases its capacity. Idempotent. */
+    finish(): Promise<void>;
+    /**
+     * Stops renewing without releasing anything, for an owner that cannot confirm its execution
+     * gone: the lease expires and recovery removes the execution through its runner before the
+     * capacity is reused. Idempotent; a no-op after `finish()`.
+     */
+    abandon(): void;
+}

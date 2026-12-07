@@ -13,6 +13,7 @@ import { admissionConfigurationIdentity } from './agentRunAdmissionConfigState.j
 import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
 import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
 import { admissionDetailWriter, admissionWaitTracker, type AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
+import type { AgentExecutionHold } from './agentRunAdmissionHold.js';
 import {
     AGENT_ADMISSION_MAX_NESTING_DEPTH, AgentAdmissionNestingError, DEFAULT_AGENT_RUN_NESTED_LIMIT,
     currentAgentAdmissionNesting, type AgentAdmissionNesting,
@@ -71,6 +72,7 @@ export {
 export type AgentAdmissionExemption = 'legacy-claude-analysis';
 
 export type { AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
+export type { AgentExecutionHold } from './agentRunAdmissionHold.js';
 
 export class AgentAdmissionIdentityError extends Error {
     constructor() {
@@ -143,26 +145,6 @@ export interface AgentExecutionAdmissionOptions extends Omit<AdmissionOptions, '
      * aborts `signal`, which the caller's run observes.
      */
     ownRemoval?: 'runner' | 'caller';
-}
-
-/** One admitted physical execution on a runner: a holder in the ledger until `finish()`. */
-export interface AgentExecutionHold {
-    readonly token: string;
-    readonly runner: string;
-    /** Aborted when the holder is lost (lease loss, Redis loss) or cancelled; the execution must stop. */
-    readonly signal: AbortSignal;
-    /** The execution handle once attached. */
-    readonly handle: string | undefined;
-    /** Records the execution handle; must resolve before the execution can start. Rejects when the holder was lost. */
-    attach(handle: string): Promise<void>;
-    /** Fences the holder, confirms its execution (and every nested one fenced with it) gone, and releases its capacity. Idempotent. */
-    finish(): Promise<void>;
-    /**
-     * Stops renewing without releasing anything, for an owner that cannot confirm its execution
-     * gone: the lease expires and recovery removes the execution through its runner before the
-     * capacity is reused. Idempotent; a no-op after `finish()`.
-     */
-    abandon(): void;
 }
 
 /** A capacity refusal is reported as itself; anything else as the cancellation that caused it, if any. */
@@ -417,6 +399,10 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
                 instance: config.instance, containerId: handle, ...log, ...nestingLog, nestedUnderParent: nested,
                 ...wait.summary(), ...await agentAdmissionMetrics(client, config.instance),
             }, ADMITTED_MESSAGES[String(nested)]);
+        },
+        async confirmHeld() {
+            if (closed || await call('renew') !== 1) controller.abort(new Error('Agent admission lost before the execution started'));
+            checkAdmissionAbort(signal);
         },
         finish,
         abandon() {

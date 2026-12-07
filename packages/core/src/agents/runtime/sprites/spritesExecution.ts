@@ -65,9 +65,11 @@ interface SpriteExecution {
     signal: AbortSignal;
     prepared: ReturnType<typeof prepareSpriteRun>;
     onSpawn: () => void;
+    /** Runs immediately before the session is spawned; a rejection fails the run and nothing starts (the admission fence). */
+    beforeSpawn?: () => Promise<void>;
 }
 
-export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, prepared, onSpawn }: SpriteExecution): Promise<ExecutionResult> {
+export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, prepared, onSpawn, beforeSpawn }: SpriteExecution): Promise<ExecutionResult> {
     const { spec, options, token, inputPath } = launch;
     const stop = new AbortController();
     const cancellation = AbortSignal.any([stop.signal, signal]);
@@ -96,6 +98,10 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
         // Keep the non-TTY streams separate for workflow reports. The workdir
         // identifies the task in the provider's session list after a worker restart.
         const cwd = path.posix.dirname(inputPath);
+        if (beforeSpawn) {
+            await beforeSpawn();
+            cancellation.throwIfAborted();
+        }
         const command = sprite.spawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'setpriv', '--no-new-privs', '/usr/bin/python3', '-I', spriteLauncher, 'launch', inputPath],
             { cwd, detachable: true, maxRunAfterDisconnect: '60s' });
         exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn);

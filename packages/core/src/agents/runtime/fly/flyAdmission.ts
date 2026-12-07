@@ -16,7 +16,13 @@ export function flyAdmissionIdentity(app: string): string {
     return `fly-machines:${app}`;
 }
 
-/** Destroys the run's Machine and resolves once Fly confirms it gone (absence counts). */
+/**
+ * Destroys the run's Machine and resolves once Fly confirms it gone. Absence
+ * counts, though a create request may still be in flight: such a Machine is
+ * created inert (its wrapper waits on the start gate and exits at its boot
+ * timeout), and its owner opens the gate only after `confirmHeld`, which fails
+ * once this recovery released the holder. So nothing starts uncharged.
+ */
 export async function removeFlyExecution(api: MachinesApi, app: string, handle: string): Promise<void> {
     if (!AGENT_MACHINE.test(handle)) throw new Error('Invalid Fly execution handle');
     const machine = await api.find(handle);
@@ -36,7 +42,9 @@ export async function assertNoFlyExecutions(api: MachinesApi): Promise<void> {
 
 /**
  * Fly Machines take part in admission at dispatch: `runAgent` takes the
- * holder, and the run attaches its launch name before its Machine is created.
+ * holder, and the run attaches its launch name before its Machine is created;
+ * the Machine is created inert and its agent starts only after the owner
+ * confirms the holder still live (create -> confirm holder -> open start gate).
  * `PROPR_FLY_MACHINES_MAX` slots stay underneath (they protect the provider
  * quota). Recovery destroys the Machine and waits until Fly confirms it gone.
  * The owner's own run settles only once the Machine's agent exited, so its
