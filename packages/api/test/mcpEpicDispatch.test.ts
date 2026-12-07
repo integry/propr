@@ -1307,6 +1307,13 @@ test('graph MCP start runs on the stored dependencies when the links cannot be r
   assert.equal(plan.dependencyLinksReadback.authoritative, 'database');
 });
 
+test('get_plan returns the epic tracking issue stored on the plan, or null without one', async () => {
+  const read = async () => ((await getPlan.run({ principal, args: { repository, planId } } as never)).data as { epicTrackingIssue: number | null }).epicTrackingIssue;
+  assert.equal(await read(), null);
+  await database('task_drafts').where({ draft_id: planId }).update({ context_config: JSON.stringify({ epicLabel: 'base-epic', epicPrNumber: 999, epicTrackingIssue: 77 }) });
+  assert.equal(await read(), 77);
+});
+
 test('sequential and parallel epic starts and starts without an epic read no links', async () => {
   await recordLinkSync();
   blockedByLinks = new Map([[30, [inPlanLink(40)]]]);

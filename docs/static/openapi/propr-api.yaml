@@ -15795,6 +15795,11 @@ components:
           type:
             - string
             - "null"
+        epicTrackingIssue:
+          anyOf:
+            - type: integer
+            - type: "null"
+          description: The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one.
       required:
         - draft_id
         - repository
@@ -15806,6 +15811,7 @@ components:
         - pause_details
         - preflight
         - landedAt
+        - epicTrackingIssue
       additionalProperties: {}
       description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
     PluginAcknowledgementRequest:

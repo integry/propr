@@ -21,13 +21,13 @@ import { db } from '../db/connection.js';
 import { recordPlanEpicPullRequest } from '../services/taskPlanning/planSpendSources.js';
 import { settleEpicMergeHandoff } from '../services/taskPlanning/epicMergeHandoff.js';
 import type { PlanIssue } from '../config/planIssueManager.js';
-import { buildEpicPRBody, fetchIssueDetails, loadEpicBodyIssueNumbers } from './epicPRBody.js';
+import { buildEpicPRBody, fetchIssueDetails, loadEpicBodyIssueNumbers, storedEpicTrackingIssue, syncEpicTrackingIssue } from './epicPRBody.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
 
 interface PlanDetails {
     planName: string;
     draftId: string;
-    issues: PlanIssue[];
+    issues: PlanIssue[]; trackingIssue: number | null; // The plan's GitHub tracking issue, when it has one.
 }
 
 /**
@@ -84,7 +84,7 @@ async function getPlanDetailsFromBranch(
         // Get the plan name from task_drafts
         const draft = await db('task_drafts')
             .where({ draft_id: planIssue.draft_id })
-            .select('name', 'draft_id')
+            .select('name', 'draft_id', 'context_config')
             .first();
 
         if (!draft) {
@@ -109,7 +109,7 @@ async function getPlanDetailsFromBranch(
             details: {
                 planName: draft.name || 'Untitled Plan',
                 draftId: draft.draft_id,
-                issues
+                issues, trackingIssue: storedEpicTrackingIssue(draft.context_config)
             }
         };
     } catch (error) {
@@ -292,7 +292,7 @@ async function updateEpicPRBody(
     const planDetails = planLookup.details;
     const issueNumbers = await loadEpicBodyIssueNumbers(octokit as unknown as EpicProgressOctokit, context, planDetails.issues);
     const issueDetails = await fetchIssueDetails(owner, repo, issueNumbers, correlatedLogger);
-    const newBody = buildEpicPRBody(planDetails.planName, issueDetails);
+    const newBody = buildEpicPRBody(planDetails.planName, issueDetails, { trackingIssue: planDetails.trackingIssue });
 
     // Issue and plan reads may take long enough for the aggregate to merge.
     const epic = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
@@ -470,7 +470,7 @@ async function createEpicPR(
         const issueDetails = await fetchIssueDetails(owner, repo, issueNumbers, correlatedLogger);
 
         title = `[Epic] ${planDetails.planName}`;
-        body = buildEpicPRBody(planDetails.planName, issueDetails);
+        body = buildEpicPRBody(planDetails.planName, issueDetails, { trackingIssue: planDetails.trackingIssue });
 
     } else {
         // Fallback if plan details not found
@@ -504,6 +504,8 @@ async function createEpicPR(
         planName: planDetails?.planName
     }, 'Epic PR created after child PR merge');
     requestPullRequestStatusSync(repository, prResponse.data.number);
+    // The tracking issue links the epic PR once it exists.
+    if (planDetails?.trackingIssue) await syncEpicTrackingIssue(planDetails.draftId, { log: correlatedLogger, epicPrNumber: prResponse.data.number });
 
     return { epicPrNumber: prResponse.data.number, carried: false };
 }

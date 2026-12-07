@@ -12,6 +12,7 @@ const SETTINGS = {
   followup_requires_assignment: false,
   review_status_check_enabled: true,
   plan_dependency_links_readback: true,
+  epic_tracking_issue_enabled: false,
   default_max_cost_usd: '',
   default_max_plan_cost_usd: '',
   plan_unattended_max_issues: '',
@@ -71,6 +72,19 @@ it('shows the dependency link read-back toggle under Processing, on by default, 
   const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
   expect(load({}).plan_dependency_links_readback).toBe(true);
   expect(load({ plan_dependency_links_readback: false }).plan_dependency_links_readback).toBe(false);
+});
+
+it('shows the epic tracking issue toggle under Processing, off by default, and loads it as off unless turned on', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const toggle = screen.getByLabelText('Create an epic tracking issue');
+  expect(toggle).not.toBeChecked();
+  expect(screen.getByRole('region', { name: 'Processing' })).toContainElement(toggle);
+  fireEvent.click(toggle);
+  expect(onSettingChange.mock.calls[0][0].target.name).toBe('epic_tracking_issue_enabled');
+  const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
+  expect(load({}).epic_tracking_issue_enabled).toBe(false);
+  expect(load({ epic_tracking_issue_enabled: true }).epic_tracking_issue_enabled).toBe(true);
 });
 
 it('groups follow-up and merge defaults apart from processing limits', () => {

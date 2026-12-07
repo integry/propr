@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all written at publish are read back; a cycle is a `DEPENDENCY_CYCLE`
   preflight error and a failed read changes nothing. The
   `plan_dependency_links_readback` setting (on by default) turns it off. (#4074)
+- **Epic tracking issue.** With the `epic_tracking_issue_enabled` setting on
+  (off by default), starting an epic plan creates one GitHub issue
+  `[Epic] <plan name>` with the plan's brief, a task list of its issues and a
+  link to the epic PR, and attaches each plan issue as a GitHub sub-issue
+  (the task list is the fallback when sub-issues are unavailable). Its number
+  is returned by `get_plan` and the REST plan response as `epicTrackingIssue`,
+  the epic PR links it, issues published later are attached, and ProPR closes
+  it as completed when the plan lands. Labels and comments on it start no
+  task. (#4073)
 
 ## [0.9.4] - 2026-12-01
 

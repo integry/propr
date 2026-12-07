@@ -5,6 +5,10 @@ import type logger from '../utils/logger.js';
 import type { EpicProgressOctokit } from './epicMergeEvidence.js';
 import { listChildPullRequests, withTriggeringChildEvidence } from './epicMergeProgress.js';
 import { epicIssuesWithMergedWork } from './epicProgressCount.js';
+import { epicTrackingIssueLine } from '../services/taskPlanning/epicTrackingIssue.js';
+
+// The epic PR body links the plan's tracking issue, and a new epic PR is linked back from it.
+export { storedEpicTrackingIssue, syncEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 
 export interface IssueDetails {
     number: number;
@@ -84,7 +88,8 @@ export async function loadEpicBodyIssueNumbers(
  */
 export function buildEpicPRBody(
     planName: string,
-    allIssueDetails: IssueDetails[]
+    allIssueDetails: IssueDetails[],
+    { trackingIssue = null }: { trackingIssue?: number | null } = {},
 ): string {
     const issueDetails = allIssueDetails.filter(issue => !issue.notPlanned);
     const issueList = issueDetails
@@ -99,7 +104,7 @@ export function buildEpicPRBody(
 
     return `## ${planName}
 
-This Epic PR aggregates all changes for the plan: **${planName}**
+This Epic PR aggregates all changes for the plan: **${planName}**${trackingIssue ? `\n\n${epicTrackingIssueLine(trackingIssue)}` : ''}
 
 ### Issues in this Epic
 ${issueList}

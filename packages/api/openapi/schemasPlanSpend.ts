@@ -67,6 +67,7 @@ export const PlannerDraft = component('PlannerDraft', z.object({
   pause_details: PlanSpendPauseDetails.nullable().describe('Present for a `spend_ceiling` pause.'),
   preflight: PlanPreflightReport.nullable().describe('For a published plan that has not finished and still has pending issues; null otherwise.'),
   landedAt: z.string().nullable().describe('When the plan\'s work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not.'),
+  epicTrackingIssue: z.number().int().nullable().describe('The plan\'s GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one.'),
 }).loose(), 'A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.');
 
 export const PlanPauseState = component('PlanPauseState', z.object({

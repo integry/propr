@@ -16,6 +16,7 @@ import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 
 // Re-export Epic PR functions from separate module
@@ -365,6 +366,9 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       context_config: JSON.stringify(updatedConfig),
       updated_at: db!.fn.now()
     });
+
+  // Issues published after an epic plan started join its tracking issue (no-op without one).
+  if (results.length > 0) await syncEpicTrackingIssue(draftId, { log: correlatedLogger });
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({

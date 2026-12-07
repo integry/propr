@@ -11,6 +11,7 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
 import { handleEpicPullRequestEvent } from './epicPullRequestEvent.js';
+import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssue.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
@@ -113,6 +114,8 @@ export async function initializeWebhookHandler(options: WebhookHandlerOptions): 
     webhookRedisClient = options.redisClient || null;
     repositoryFilter = options.repositoryFilter || null;
     readIntakeBlocker = options.readIntakeBlocker;
+    // An epic PR's merge webhook lands its plan here, which closes the plan's epic tracking issue.
+    registerEpicTrackingIssueLandingSubscriber();
     logger.info('Webhook handler initialized');
 }
 

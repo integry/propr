@@ -149,6 +149,19 @@ The merge goes through every existing auto-merge gate: the checks on the current
 
 Notifications are plan notifications (kind `plan`) for the plan's owner and the instance members, with a link to the pull request; a repository with notifications turned off gets none. Each loop end also records one `finalized` event for the epic queue in the repository event journal, with the result (`merged`, `ready_to_merge` or `needs_attention`), the Ultrafix outcome and the last score. A plan with policy `none` is left alone, even if someone runs Ultrafix on its epic pull request.
 
+### Epic Tracking Issue
+
+With the instance setting `epic_tracking_issue_enabled` on (off by default; **Settings → Workflow & PR rules → Processing → Create an epic tracking issue**, MCP `update_execution_settings`, or `propr setting update epic_tracking_issue_enabled true`), starting a plan as an epic also creates one GitHub tracking issue in the plan's repository, so the epic's progress shows on GitHub as a parent issue with sub-issues and a progress bar:
+
+- Its title is `[Epic] <plan name>`. Its body holds the plan's brief shortened to one paragraph, a task list of the plan's issues (`- [ ] #123`, checked once an issue is merged) and a link to the epic pull request once that exists.
+- Each plan issue is attached as a GitHub sub-issue of the tracking issue. If the sub-issues API is unavailable (it answers 404 or 403) or fails, the failure is logged, the task list in the body is the fallback, and the plan continues. Issues published to the plan after the start are attached when they are published.
+- It is created once per plan: its number is stored on the plan (`epicTrackingIssue`, next to the epic pull request number), and starting the plan again or retrying an issue reuses it. If creating it fails, the plan starts without one.
+- MCP `get_plan` and the REST plan response (`GET /api/planner/drafts/{id}`) return its number as `epicTrackingIssue` (null without one), and the epic pull request body links it.
+- It is never work: it gets no processing label, it is not a plan issue, and a processing label or a comment command on it starts nothing.
+- When the plan lands (its epic pull request merges into its base branch), ProPR closes the tracking issue as completed. It does not rely on closing keywords, because the epic pull request may target a branch other than the default branch.
+
+Plans that do not use an epic get no tracking issue.
+
 ### Preflight Before An Unattended Run
 
 Starting a plan as an epic or with auto-merge runs it without someone watching each issue, so ProPR first runs a deterministic preflight on the selected issues (no model call). It runs for MCP `implement_plan` with `useEpic` or `autoMerge`, the REST implement route with either (set in the request or in the plan's execution settings), **Queue Remaining**, and Planner Studio's Start buttons. A single issue started by hand without either option has no preflight.
