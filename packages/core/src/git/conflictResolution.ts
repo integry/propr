@@ -1,4 +1,5 @@
-import { createReadStream } from 'fs';
+import { createReadStream, promises as fsp } from 'fs';
+import { randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import path from 'path';
 import { GENERATED_PROPR_RUNTIME_PATHS } from '@propr/shared';
@@ -129,6 +130,66 @@ async function abortLocalMerge(worktreePath: string, previousHeadSha: string): P
     }
 }
 
+/** Generated runtime output moved out of the worktree while the conflicted tree is committed and resolved. */
+interface RelocatedRuntimeOutput { stashDir: string; files: string[] }
+
+/**
+ * Moves unpublishable ProPR runtime output (untracked or locally modified files
+ * under {@link GENERATED_PROPR_RUNTIME_PATHS}) out of the worktree into its git
+ * directory, so the temporary conflict commit cannot carry it to a remote and the
+ * worktree is still clean for the clone workspace transport. Ignored files are
+ * not staged and do not dirty the worktree, so they stay. Unmerged entries are
+ * part of the merge and stay too.
+ */
+async function relocateGeneratedRuntimeOutput(worktreePath: string): Promise<RelocatedRuntimeOutput | null> {
+    const git = createHooklessGit(worktreePath);
+    const status = await git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...GENERATED_PROPR_RUNTIME_PATHS]);
+    const fields = status.split('\0');
+    const files: string[] = [];
+    for (let i = 0; i < fields.length; i++) {
+        const entry = fields[i];
+        if (entry.length < 4) continue;
+        const [x, y, file] = [entry[0], entry[1], entry.slice(3)];
+        if (x === 'R' || x === 'C') i++; // the next field is the rename source
+        const unmerged = x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D');
+        if (unmerged) continue;
+        if ((x === '?' && y === '?') || y === 'M' || y === 'T') files.push(file);
+    }
+    if (files.length === 0) return null;
+    const gitDir = (await git.raw(['rev-parse', '--absolute-git-dir'])).trim();
+    const stashDir = path.join(gitDir, 'propr-relocated-runtime-output', randomUUID());
+    const moved: string[] = [];
+    try {
+        for (const file of files) {
+            const target = path.join(stashDir, file);
+            await fsp.mkdir(path.dirname(target), { recursive: true });
+            await fsp.rename(path.join(worktreePath, file), target);
+            moved.push(file);
+        }
+    } catch (error) {
+        await restoreGeneratedRuntimeOutput(worktreePath, { stashDir, files: moved });
+        throw new Error(`Could not move generated runtime output out of the worktree before committing the conflicted tree: ${(error as Error).message}`);
+    }
+    logger.info({ worktreePath, files: moved.length, stashDir }, 'Moved generated runtime output out of the worktree for conflict resolution');
+    return { stashDir, files: moved };
+}
+
+/** Puts relocated runtime output back; on failure it stays in the git directory for recovery. */
+async function restoreGeneratedRuntimeOutput(worktreePath: string, relocated: RelocatedRuntimeOutput): Promise<void> {
+    let failed = 0;
+    for (const file of relocated.files) {
+        try {
+            const destination = path.join(worktreePath, file);
+            await fsp.mkdir(path.dirname(destination), { recursive: true });
+            await fsp.rename(path.join(relocated.stashDir, file), destination);
+        } catch (error) {
+            failed++;
+            logger.warn({ worktreePath, file, stashDir: relocated.stashDir, error: (error as Error).message }, 'Could not restore relocated generated runtime output');
+        }
+    }
+    if (failed === 0) await fsp.rm(relocated.stashDir, { recursive: true, force: true }).catch(() => undefined);
+}
+
 /** `git commit -m`'s default whitespace cleanup, which `commit-tree` does not apply. */
 function cleanupCommitMessage(message: string): string {
     const lines = message.split('\n').map(line => line.trimEnd());
@@ -157,6 +218,11 @@ async function commitConflictedTree(worktreePath: string, context: ConflictResol
     await setCommitIdentity(worktreePath, author);
     // Staging a conflicted path records its marker content and clears its unmerged entries.
     await git.raw(['add', '-A', '--', '.']);
+    // Generated runtime output is never publishable, and this commit is published
+    // to the remote by the clone transport; keep anything left there at HEAD.
+    for (const generatedPath of GENERATED_PROPR_RUNTIME_PATHS) {
+        try { await git.raw(['reset', '--quiet', 'HEAD', '--', generatedPath]); } catch { /* path was not staged */ }
+    }
     const tree = (await git.raw(['write-tree'])).trim();
     const message = `Unresolved merge of ${context.baseCommit} (temporary, never pushed)\n\nConflicted files:\n${context.conflictedFiles.map(file => `- ${file}`).join('\n')}`;
     const conflictCommit = (await git.raw(['commit-tree', tree, '-p', context.previousHeadSha, '-m', message])).trim();
@@ -192,7 +258,8 @@ async function commitResolvedMerge(worktreePath: string, context: ConflictResolv
 /** Local half of the contract: resolve, verify markers, commit the merge. Never pushes. */
 async function resolveAndCommit<R>(
     options: ConflictResolutionOptions<R>,
-    context: ConflictResolverContext
+    context: ConflictResolverContext,
+    relocation: { output: RelocatedRuntimeOutput | null }
 ): Promise<{ status: 'up_to_date'; resolverResult?: R } | { status: 'unresolved'; remainingMarkers: string[]; resolverResult?: R } | { status: 'committed'; resolverResult?: R }> {
     const { worktreePath, conflictedFiles, baseCommit, previousHeadSha } = context;
     const wasCleanMerge = conflictedFiles.length === 0;
@@ -205,7 +272,10 @@ async function resolveAndCommit<R>(
     } else {
         // A clean merge is already committed by git, so its worktree is clean;
         // conflicts are committed first so any workspace transport can carry them.
-        if (!wasCleanMerge) await commitConflictedTree(worktreePath, context, author);
+        if (!wasCleanMerge) {
+            relocation.output = await relocateGeneratedRuntimeOutput(worktreePath);
+            await commitConflictedTree(worktreePath, context, author);
+        }
         resolverResult = await options.resolveConflicts(context);
     }
 
@@ -253,18 +323,24 @@ export async function performConflictResolution<R = unknown>(options: ConflictRe
     const context: ConflictResolverContext = { worktreePath, conflictedFiles, baseCommit, previousHeadSha };
 
     let local: Awaited<ReturnType<typeof resolveAndCommit<R>>>;
+    const relocation: { output: RelocatedRuntimeOutput | null } = { output: null };
     try {
-        local = await resolveAndCommit(options, context);
-    } catch (error) {
-        await abortLocalMerge(worktreePath, previousHeadSha);
-        throw error;
+        try {
+            local = await resolveAndCommit(options, context, relocation);
+        } catch (error) {
+            await abortLocalMerge(worktreePath, previousHeadSha);
+            throw error;
+        }
+        if (local.status === 'unresolved') await abortLocalMerge(worktreePath, previousHeadSha);
+    } finally {
+        // After any abort's hard reset, so restored local output is not overwritten.
+        if (relocation.output) await restoreGeneratedRuntimeOutput(worktreePath, relocation.output);
     }
     if (local.status === 'up_to_date') {
         return { status: 'up_to_date', previousHeadSha, headSha: previousHeadSha, baseCommit, conflictedFiles };
     }
     const { resolverResult } = local;
     if (local.status === 'unresolved') {
-        await abortLocalMerge(worktreePath, previousHeadSha);
         return { status: 'unresolved', previousHeadSha, baseCommit, conflictedFiles, remainingMarkers: local.remainingMarkers, resolverResult };
     }
 

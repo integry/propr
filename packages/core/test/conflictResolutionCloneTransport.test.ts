@@ -208,3 +208,45 @@ test('clone transport: a resolver that leaves markers yields unresolved and push
     assert.equal(git(f.worktree, 'status', '--porcelain'), '');
     assert.throws(() => git(f.worktree, 'rev-parse', '--verify', '-q', 'MERGE_HEAD'));
 });
+
+const RUNTIME_OUTPUT = path.join('.propr', 'cache', 'build', 'state.json');
+
+test('clone transport: generated runtime output is not published with the conflicted tree and is restored afterwards', async () => {
+    const f = fixture();
+    // Untracked and not ignored: `git add -A` would pick it up.
+    fs.mkdirSync(path.join(f.worktree, path.dirname(RUNTIME_OUTPUT)), { recursive: true });
+    fs.writeFileSync(path.join(f.worktree, RUNTIME_OUTPUT), '{"secret":"local runtime output"}\n');
+    const published: string[][] = [];
+    const { resolveConflicts } = cloneResolver(f, checkout => {
+        published.push(git(checkout, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n'));
+        assert.equal(fs.existsSync(path.join(checkout, RUNTIME_OUTPUT)), false, 'the resolver checkout has no runtime output');
+        fs.writeFileSync(path.join(checkout, 'config.ts'), RESOLVED);
+    });
+    const pushes: string[] = [];
+
+    const outcome = await performConflictResolution(options(f, resolveConflicts, pushes));
+
+    assert.equal(outcome.status, 'resolved');
+    assert.deepEqual(published, [['config.ts']], 'the published base tree carries only the conflicted tree, not .propr/cache');
+    const head = git(f.remote, 'rev-parse', 'refs/heads/feature');
+    assert.equal(git(f.remote, 'ls-tree', '-r', '--name-only', head), 'config.ts');
+    assert.equal(fs.readFileSync(path.join(f.worktree, RUNTIME_OUTPUT), 'utf8'), '{"secret":"local runtime output"}\n', 'local runtime output is restored');
+    assert.equal(git(f.worktree, 'status', '--porcelain', '--untracked-files=all'), `?? ${RUNTIME_OUTPUT}`);
+});
+
+test('clone transport: generated runtime output is restored when the resolver leaves markers', async () => {
+    const f = fixture();
+    fs.mkdirSync(path.join(f.worktree, path.dirname(RUNTIME_OUTPUT)), { recursive: true });
+    fs.writeFileSync(path.join(f.worktree, RUNTIME_OUTPUT), 'kept\n');
+    const { resolveConflicts } = cloneResolver(f, checkout => {
+        assert.equal(fs.existsSync(path.join(checkout, RUNTIME_OUTPUT)), false);
+    });
+    const pushes: string[] = [];
+
+    const outcome = await performConflictResolution(options(f, resolveConflicts, pushes));
+
+    assert.equal(outcome.status, 'unresolved');
+    assert.deepEqual(pushes, []);
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.prHead);
+    assert.equal(fs.readFileSync(path.join(f.worktree, RUNTIME_OUTPUT), 'utf8'), 'kept\n');
+});
