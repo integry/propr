@@ -11,6 +11,8 @@ const SETTINGS = {
   auto_resolve_merge_conflicts: false,
   followup_requires_assignment: false,
   review_status_check_enabled: true,
+  plan_dependency_links_readback: true,
+  epic_tracking_issue_enabled: false,
   default_max_cost_usd: '',
   default_max_plan_cost_usd: '',
   plan_unattended_max_issues: '',
@@ -57,6 +59,32 @@ it('shows the ProPR review status toggle, on by default, and loads it as on unle
   const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
   expect(load({}).review_status_check_enabled).toBe(true);
   expect(load({ review_status_check_enabled: false }).review_status_check_enabled).toBe(false);
+});
+
+it('shows the dependency link read-back toggle under Processing, on by default, and loads it as on unless turned off', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const toggle = screen.getByLabelText('Read dependency links back from GitHub');
+  expect(toggle).toBeChecked();
+  expect(screen.getByRole('region', { name: 'Processing' })).toContainElement(toggle);
+  fireEvent.click(toggle);
+  expect(onSettingChange.mock.calls[0][0].target.name).toBe('plan_dependency_links_readback');
+  const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
+  expect(load({}).plan_dependency_links_readback).toBe(true);
+  expect(load({ plan_dependency_links_readback: false }).plan_dependency_links_readback).toBe(false);
+});
+
+it('shows the epic tracking issue toggle under Processing, off by default, and loads it as off unless turned on', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const toggle = screen.getByLabelText('Create an epic tracking issue');
+  expect(toggle).not.toBeChecked();
+  expect(screen.getByRole('region', { name: 'Processing' })).toContainElement(toggle);
+  fireEvent.click(toggle);
+  expect(onSettingChange.mock.calls[0][0].target.name).toBe('epic_tracking_issue_enabled');
+  const load = (settings: object) => parseLoadedData([settings, {}, {}, {}, {}, {}, {}, {}]).settings;
+  expect(load({}).epic_tracking_issue_enabled).toBe(false);
+  expect(load({ epic_tracking_issue_enabled: true }).epic_tracking_issue_enabled).toBe(true);
 });
 
 it('groups follow-up and merge defaults apart from processing limits', () => {

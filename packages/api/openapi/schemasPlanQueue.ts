@@ -78,7 +78,7 @@ export const EpicQueueActionError = component('EpicQueueActionError', z.object({
   code: z.enum(['NOT_FOUND', 'STALE_EXECUTION', 'IN_FLIGHT', 'ALREADY_DONE', 'STATE_CHANGED', 'NOT_BLOCKED', 'NOT_RETRYABLE']),
 }), 'A refused queue action.');
 
-const PREFLIGHT_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY',
+const PREFLIGHT_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY', 'DEPENDENCY_CYCLE',
   'SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
 
 export const PlanPreflightFinding = component('PlanPreflightFinding', z.object({
@@ -125,6 +125,7 @@ export const ImplementPlanIssueRequest = component('ImplementPlanIssueRequest', 
   epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('The plan\'s epic finalization policy, stored on the plan: `none` (default), `review` or `merge` (both mark the epic pull request ready for review when the epic completes). A value other than `none` without an epic is refused (400).'),
   epicExecution: z.enum(['sequential', 'graph']).optional(),
   maxParallel: z.number().int().min(1).max(20).optional(),
+  epicAdvanceOn: z.enum(['merged', 'terminal']).optional().describe('When a sequential epic starts its next issue: `terminal` (default) once the previous one ends in any way, `merged` only once it merges. Epics only; a graph advances only on merge.'),
   max_cost_usd: z.number().min(0).optional(),
   maxPlanCostUsd: z.number().min(0).nullable().optional().describe('Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`).'),
   acknowledgePreflight: ACKNOWLEDGE,

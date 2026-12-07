@@ -18,6 +18,9 @@ COPY vendor ./vendor
 COPY packages/shared ./packages/shared
 COPY packages/core ./packages/core
 COPY packages/api ./packages/api
+# The bundled operator skill the MCP server serves; the root build copies it
+# into dist/packages/api/mcp/skill/propr.
+COPY packages/cli/skill ./packages/cli/skill
 
 # Copy root src directory (needed by API server for daemon imports)
 COPY src ./src

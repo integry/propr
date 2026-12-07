@@ -89,6 +89,51 @@ async function listBlockedBy(request: GitHubRequest, owner: string, repo: string
   return blockers;
 }
 
+/** One issue another is blocked by, as GitHub lists it. */
+export interface BlockedByIssue {
+  /** REST id. */
+  id: number;
+  number: number;
+  /** `owner/repo` of the blocking issue. */
+  repository: string;
+  /** `open` or `closed`. */
+  state: string;
+}
+
+/** `owner/repo` of a listed issue: from its `repository` object, else its `repository_url`. */
+function repositoryOf(entry: Record<string, unknown>): string | null {
+  const fullName = (entry.repository as { full_name?: unknown } | undefined)?.full_name;
+  if (typeof fullName === 'string' && fullName.includes('/')) return fullName;
+  const url = entry.repository_url;
+  if (typeof url !== 'string') return null;
+  const match = /\/repos\/([^/]+)\/([^/]+)\/?$/.exec(url);
+  return match ? `${match[1]}/${match[2]}` : null;
+}
+
+/**
+ * Every issue `issue` is blocked by, in any repository, with its REST id, repository and state.
+ * Throws when the list cannot be read or an entry does not identify its issue: a partial
+ * answer must never be taken for the whole set of links.
+ */
+export async function listBlockedByIssues(request: GitHubRequest, owner: string, repo: string, issue: number): Promise<BlockedByIssue[]> {
+  const blockers = new Map<number, BlockedByIssue>();
+  for (let page = 1; page <= BLOCKED_BY_MAX_PAGES; page++) {
+    const response = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by',
+      { owner, repo, issue_number: issue, per_page: BLOCKED_BY_PAGE_SIZE, page });
+    if (!Array.isArray(response.data)) throw new Error(`GitHub returned no "blocked by" list for issue #${issue}`);
+    for (const raw of response.data as Array<Record<string, unknown> | null>) {
+      const entry = raw ?? {};
+      const repository = repositoryOf(entry);
+      if (typeof entry.id !== 'number' || typeof entry.number !== 'number' || !repository) {
+        throw new Error(`GitHub listed a "blocked by" issue of #${issue} without its id, number or repository`);
+      }
+      blockers.set(entry.id, { id: entry.id, number: entry.number, repository, state: typeof entry.state === 'string' ? entry.state : 'open' });
+    }
+    if (response.data.length < BLOCKED_BY_PAGE_SIZE) break;
+  }
+  return [...blockers.values()];
+}
+
 interface Repository { request: GitHubRequest; owner: string; repo: string }
 
 async function addBlockedBy({ request, owner, repo }: Repository, issue: number,

@@ -198,7 +198,7 @@ const UltrafixValidationSelect: React.FC<{
   onChange: (value: UltrafixValidationSetting | null) => void;
 }> = ({ value, disabled, onChange }) => (
   <label className="flex items-center gap-1.5 pl-6 text-xs text-slate-700" data-testid="ultrafix-validation-setting"
-    title="Run a finding validation before a fix; findings it cannot reproduce are declined, not fixed">
+    title="Run a finding validation before a fix; findings it cannot reproduce, or that fall outside the issue's or plan's scope, are declined, not fixed">
     <span aria-hidden="true" className="text-slate-400">↳</span>
     <span>Validate before fixes</span>
     <select

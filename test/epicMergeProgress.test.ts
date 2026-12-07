@@ -759,6 +759,14 @@ test('a merged destination changed since handler validation cannot post completi
     assert.equal(octokit.comments.length, 0);
 });
 
+test('a delayed child update of an epic merged into its plan base branch posts final confirmation', async () => {
+    const octokit = createOctokit([{ number: 201, state: 'closed', merged_at: '2026-10-09T00:00:00Z' }]);
+    octokit.epicMerged = true;
+    octokit.base = 'release/next';
+    await updateEpicMergeProgress({ ...baseRequest, planBaseBranch: 'release/next' }, 'test', { getOctokit: async () => octokit });
+    assert.ok(octokit.comments.some(c => c.body.includes(EPIC_FINAL_MERGE_MARKER)));
+});
+
 test('merged candidate order follows merge time and reads the child only once', async () => {
     const { findEpicPRNumber } = await import('../packages/core/src/webhook/epicMergeEvidence.js');
     let childReads = 0;

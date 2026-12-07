@@ -120,6 +120,10 @@ settings that are intentionally browser-only or environment-only.
 - [x] Durable MCP access log with its bounded retention sweep, the
   permission-guarded admin read/stats API, and per-app last-used activity.
 - [x] Direct/Connect operator docs, wire contract, rollback and capability mapping.
+- [x] The bundled `propr` operator skill served through the MCP Skills extension
+  (`io.modelcontextprotocol/skills`, SEP-2640) with the SDK's `ext/skills`
+  helpers: declared capability, `skills/list`/`skills/get`, digest manifest and
+  byte-identical `resources/read`, one source of truth with the CLI.
 
 ## Verification checklist and known limits
 
@@ -229,6 +233,31 @@ Uncertain external side effects remain `unknown` and require inspecting the
 target. They are never reported as rolled back or blindly retried. In
 particular, a partly published plan remains busy with persisted created issue
 links. Cancelling a receipt cannot undo already published issues or comments.
+
+- [x] Skills extension: `packages/api/test/mcpSkills.test.ts` declares the
+  extension and `resources` (no `directoryRead`), lists and gets the `propr`
+  entry against a manifest computed independently from
+  `packages/cli/skill/propr` (SHA-256 and size per file), checks that the
+  frontmatter equals SKILL.md's and that its `name` is the last segment of the
+  skill path, reads every manifest URI back byte for byte (also through the
+  SDK's verifying `SkillsClient`), answers -32602 for unknown skills and skill
+  files, records each read in the access log, and keeps `resources/list` and
+  `prompts/list` unchanged for both protocol eras. It also runs the build's copy
+  step and requires the built server to load that copy. The app image smoke
+  check (`scripts/smoke-check-app-mcp-skill.sh`) hashes the copy inside the
+  image against the checkout and loads it through the built module.
+- [x] Official conformance: `packages/api/test/mcpSkillsConformance.test.ts`
+  runs every server scenario of the extension from the pinned
+  `@modelcontextprotocol/conformance` dev dependency (enumeration, manifest,
+  directory) against the endpoint on a loopback port, with nothing fetched at
+  test time. The manifest scenario's two SHOULD checks on the SKILL.md
+  resource's `name` and `description` report warnings, because SKILL.md is
+  deliberately kept out of `resources/list`; the directory scenario skips,
+  because `directoryRead` is not declared.
+- Known limit: hosts load the skill only if they implement the Skills
+  extension. It has been exercised against the official TypeScript SDK host
+  helper and the conformance scenarios, not against a chat host. Other clients
+  keep using `propr skill install`.
 
 ## Verification in CI
 
@@ -373,4 +402,8 @@ configuration-discovery surface using the production catalog, policy, schemas,
 operation ledger, docs index and SQLite migrations. GitHub, queue/dispatch,
 Redis compatibility and preview-media fetches are the external fixtures. It
 also extracts every backticked `^[a-z_]+$` token in `docs/mcp.md` and requires it
-to be an admin-visible catalog tool or a named non-tool token.
+to be an admin-visible catalog tool or a named non-tool token. It connects the
+admin grant over the protocol and requires the Skills extension declaration,
+the `propr` skill entry and the server-instructions pointer, and requires
+`docs/mcp.md` to describe the extension, the clients it needs and
+`propr skill install` as the path for clients without it.

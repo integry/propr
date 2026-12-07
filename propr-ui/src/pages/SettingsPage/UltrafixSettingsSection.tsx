@@ -131,7 +131,7 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
       <SettingsField
         label="Validation before fixes"
         htmlFor="ultrafix_validation"
-        helperText="Run a finding validation before a fix; findings it cannot reproduce are declined, not fixed. A plan setting or /ultrafix validate= overrides this."
+        helperText="Run a finding validation before a fix; findings it cannot reproduce, or that fall outside the issue's or plan's scope, are declined, not fixed. A plan setting or /ultrafix validate= overrides this."
       >
         <select
           id="ultrafix_validation"

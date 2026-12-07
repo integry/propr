@@ -26,6 +26,7 @@ import { PROPR_VERSION, ROUTING_STATUS_REDIS_KEY, formatBuildLabel, runningBuild
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
+import { installPlanStartRunner } from './services/planStartRunner.js';
 import { getMcpOriginSync, isMcpEnabledSync, invalidateMcpConfigCache, resolveMcpConfig } from './mcp/configResolver.js';
 import { startConnectMcpRegistration, type ConnectRegistrationManager } from './mcp/connectRegistration.js';
 import { getConnectMcpState } from './mcp/tunnelMode.js';
@@ -97,6 +98,7 @@ import {
   generateCorrelationId,
   processWebhookEvent,
   initializeWebhookHandler,
+  registerEpicTrackingIssueLandingSubscriber,
   enablePullRequestStatusSync,
   enableConfigReadCache,
   invalidateConfigReadCache,
@@ -458,6 +460,8 @@ export function setupRoutes(): void {
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
   mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  // Starts plans that wait for prerequisite plans once those land.
+  if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
   // an HMAC signed with SYSTEM_TASK_SECRET instead of a browser session.
   const agentRunInternalRoutes = createAgentRunInternalRoutes({ database: db });
@@ -888,6 +892,8 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
       await initializeUltrafix(getIoRedisClient());
+      // A plan that lands here (its epic PR's webhook) closes its epic tracking issue.
+      registerEpicTrackingIssueLandingSubscriber();
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process
       // owns POST /webhook and dispatches deliveries via processWebhookEvent. In

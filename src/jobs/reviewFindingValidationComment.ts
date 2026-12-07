@@ -3,7 +3,7 @@
  * it back: the reproduction of each `confirmed` finding is handed to a later
  * `/fix` run that selects that finding.
  *
- * A `not_reproduced` verdict is also a decline: the comment carries the
+ * A `not_reproduced` or `out_of_scope` verdict is also a decline: the comment carries the
  * **Declined Findings** section and the hidden `propr:declined-finding`
  * footer markers a `/fix` completion carries, so the next review reads it
  * through `reviewDeclinedFindings.ts` without change.
@@ -37,6 +37,7 @@ const VERDICT_MEANING: Record<ValidationVerdict, string> = {
     confirmed: 'the failure was demonstrated; the finding stays open and `/fix` receives this reproduction',
     not_reproduced: 'a genuine attempt did not show the failure; the finding is declined and left out of `/fix`',
     not_testable: 'the finding cannot be demonstrated by running something; it stays open',
+    out_of_scope: 'the finding falls under a scope exclusion of the issue, the plan or a `/scope` decision; it is demoted to a suggestion, declined and left out of `/fix`',
 };
 
 /** One hidden marker per verdict, beside the work-evidence and decline markers of the footer. */

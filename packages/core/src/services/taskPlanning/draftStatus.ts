@@ -5,6 +5,7 @@
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { completeTodosForDraft } from '../repoTodosService.js';
+import { recordNonEpicPlanLanding } from './planLanding.js';
 
 /**
  * Checks plan issue statuses and updates the draft status accordingly.
@@ -95,6 +96,11 @@ export async function checkAndUpdateDraftStatus(draftId: string): Promise<void> 
         }
       }
     }
+
+    // A plan without an epic has landed once its last issue merged; an epic plan lands when its
+    // epic PR merges. Tried on every check that sees all issues merged, not only on the transition
+    // to `merged`, so a landing whose recording failed is retried. Recorded once; never throws.
+    if (allMerged) await recordNonEpicPlanLanding(draftId);
   } catch (error) {
     const err = error as Error;
     logger.error({ draftId, error: err.message }, 'Failed to check and update draft status');

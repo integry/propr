@@ -5,7 +5,7 @@ import {
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
-    getDefaultModel, resolveLlmLabel, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError,
+    getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolvePlanBaseBranch, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
@@ -92,6 +92,8 @@ export interface DispatcherDeps {
      * settled, failing this attempt so its retry settles it before starting work.
      */
     settleIssueCommand?: (issueRef: IssueJobData) => Promise<IssueCommandSettlement>;
+    /** The base branch set on the issue's plan (via `plan_issues`), or null; an issue without a `base-` label targets it. */
+    planBaseBranch?: (repository: string, issueNumber: number) => Promise<string | null>;
 }
 
 async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promise<{ agentAlias: string; modelToUse: string | undefined }> {
@@ -141,7 +143,7 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
         resolveLlmLabel,
         resolveCustomLabel,
         getAllCustomLabels,
-        resolveDefaultAgentForDispatcher,
+        resolveDefaultAgentForDispatcher, planBaseBranch: findPlanBaseBranchForIssue,
         saveDispatchData: (dispatchJob, data) => dispatchJob.updateData(data),
         // Loaded on use, like registerRequest: the worker's Redis connection holds the intake's records.
         settleIssueCommand: async issue => {
@@ -167,12 +169,11 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
 }
 
 async function resolveDispatchTargets(
-    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number },
+    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number; repository: string },
     deps: DispatcherDeps,
     correlatedLogger: Logger,
 ) {
     const { currentIssueData, repoValidation, issueNumber } = context;
-    const defaultBranch = repoValidation.repoData?.defaultBranch || 'main';
     const labels = currentIssueData.data.labels.map(l => l.name);
 
     const baseLabels = labels.filter(l => l.startsWith('base-'));
@@ -189,7 +190,8 @@ async function resolveDispatchTargets(
 
     const basesToProcess: BaseToProcess[] = baseLabels.length > 0
         ? baseLabels.map(l => ({ branch: l.substring('base-'.length), label: l }))
-        : [{ branch: defaultBranch, label: null }];
+        // Without a `base-` label (an epic's child), an issue of a plan targets the plan's base branch.
+        : [{ branch: await resolvePlanBaseBranch({ planBaseBranch: await deps.planBaseBranch?.(context.repository, issueNumber), defaultBranch: repoValidation.repoData?.defaultBranch || 'main' }), label: null }];
 
     // Resolve LLM labels and custom labels to agent + model pairs
     const agentModelsToProcess: AgentModelToProcess[] = [];
@@ -493,7 +495,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
 
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
-            { currentIssueData, repoValidation, issueNumber: issueRef.number }, deps, correlatedLogger,
+            { currentIssueData, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
