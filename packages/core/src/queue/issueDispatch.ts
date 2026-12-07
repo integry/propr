@@ -101,6 +101,23 @@ export async function readIssueDispatch(database: Knex, owner: string, repo: str
     return database<IssueDispatchRow>('issue_dispatch').where({ repository: dispatchRepository(owner, repo), issue_number: issueNumber }).first();
 }
 
+/**
+ * The data of the issue's job, the evidence a claimed plugin command reads:
+ * the job of the issue's dispatch while the queue holds it, the data its live
+ * dispatch record committed for its add otherwise, or a job queued before
+ * dispatch records under the issue's old job ID.
+ */
+export async function readIssueDispatchJobData(
+    queue: { getJob(jobId: string): Promise<{ data?: unknown } | null | undefined> },
+    { owner, repo, issueNumber }: Pick<IssueDispatchRequest, 'owner' | 'repo' | 'issueNumber'>, database: Knex = db,
+): Promise<unknown> {
+    const row = await readIssueDispatch(database, owner, repo, issueNumber);
+    if (!row) return (await queue.getJob(legacyIssueJobId(owner, repo, issueNumber)))?.data;
+    const job = await queue.getJob(row.job_id);
+    if (job) return job.data;
+    return isLiveDispatch(row) && row.job_data ? JSON.parse(row.job_data) as unknown : undefined;
+}
+
 export interface IssueDispatchRequest {
     owner: string;
     repo: string;

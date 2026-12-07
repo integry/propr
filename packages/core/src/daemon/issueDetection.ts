@@ -5,8 +5,7 @@ import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
-import { db } from '../db/connection.js';
-import { enqueueIssueDispatch, isLiveDispatch, legacyIssueJobId, readIssueDispatch, type DispatchQueue, type IssueDispatchResult } from '../queue/issueDispatch.js';
+import { enqueueIssueDispatch, readIssueDispatchJobData, type DispatchQueue, type IssueDispatchResult } from '../queue/issueDispatch.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -177,21 +176,6 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
 }
 
 /** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
-/**
- * The data of the issue's job, the evidence a claimed plugin command reads:
- * the job of the issue's dispatch while the queue holds it, the data its live
- * dispatch record committed for its add otherwise, or a job queued before
- * dispatch records under the issue's old job ID.
- */
-async function issueDispatchJobData(issue: Pick<DetectedIssue, 'repoOwner' | 'repoName' | 'number'>): Promise<unknown> {
-    const queue = await getIssueQueue();
-    const row = await readIssueDispatch(db, issue.repoOwner, issue.repoName, issue.number);
-    if (!row) return (await queue.getJob(legacyIssueJobId(issue.repoOwner, issue.repoName, issue.number)))?.data;
-    const job = await queue.getJob(row.job_id);
-    if (job) return job.data;
-    return isLiveDispatch(row) && row.job_data ? JSON.parse(row.job_data) as unknown : undefined;
-}
-
 const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 // Trust the configured GitHub App bot as well as actors on the user whitelist.
@@ -324,7 +308,7 @@ export async function processDetectedIssue(
         triggeringLabel
     }, 'Enqueueing parent job for matrix dispatch');
 
-    const storedJobData = (): Promise<unknown> => issueDispatchJobData(issue);
+    const storedJobData = async (): Promise<unknown> => readIssueDispatchJobData(await getIssueQueue(), { owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number });
 
     // A plugin command that published this issue's label but failed to queue
     // its job: the label starts the job carrying that command, not ordinary work.

@@ -206,6 +206,10 @@ await mock.module('../packages/core/src/queue/issueDispatch.js', {
         dispatchRepository: (owner: string, repo: string) => `${owner}/${repo}`.toLowerCase(),
         isLiveDispatch: (row: { state: string }) => row.state === 'queued' || row.state === 'running',
         readIssueDispatch: async () => undefined,
+        readIssueDispatchJobData: async (
+            queue: { getJob(jobId: string): Promise<{ data?: unknown } | null | undefined> },
+            { owner, repo, issueNumber }: { owner: string; repo: string; issueNumber: number },
+        ) => (await queue.getJob(legacyIssueJobId(owner, repo, issueNumber)))?.data,
         enqueueIssueDispatch: async (
             { owner, repo, issueNumber, data }: { owner: string; repo: string; issueNumber: number; data: unknown },
             { queue, retryAdd = add => add() }: { queue: StubDispatchQueue; retryAdd?: (add: () => Promise<unknown>) => Promise<unknown> },
