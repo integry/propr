@@ -39,6 +39,11 @@ const octokit = {
 };
 const githubAuth = await import('../src/auth/githubAuth.js');
 await mock.module('../src/auth/githubAuth.js', { namedExports: { ...githubAuth, getAuthenticatedOctokit: async () => octokit } });
+// The real default selection initialises the agent registry, which runs `docker image inspect` (a 30s
+// deadline on a busy runner) and arms a retry timer that keeps the process alive after the last test.
+await mock.module('../src/config/planIssueDefaults.js', { namedExports: {
+    resolvePlanIssueDefaultSelection: async () => ({ agent_alias: 'claude', model_name: 'opus' }),
+} });
 const helpers = await import('../src/services/taskExecutionHelpers.js');
 await mock.module('../src/services/taskExecutionHelpers.js', { namedExports: { ...helpers, generateAndSaveTaskTitle: async () => undefined } });
 
