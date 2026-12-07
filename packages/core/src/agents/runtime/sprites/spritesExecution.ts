@@ -28,16 +28,27 @@ async function drainOutput(command: SpriteCommand) {
     });
 }
 
-function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void) {
+/**
+ * Waits for a session connection to end. `onSpawn` runs once the provider confirms the
+ * session exists; when it rejects, the session is stopped and the rejection is thrown
+ * after the exit (an exit that raced it never stands for the agent's result).
+ */
+function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void | Promise<void>) {
     let force: ReturnType<typeof setTimeout> | undefined;
-    let abort: () => void;
+    let abort: () => void = () => {};
+    let spawning: Promise<void> | undefined;
+    let spawnFailure: { error: unknown } | undefined;
     const stdout = (data: Buffer) => write('stdout', data);
     const stderr = (data: Buffer) => write('stderr', data);
     command.stdout.on('data', stdout);
     command.stderr.on('data', stderr);
-    const spawned = () => { onSpawn(); command.stdin.end(); };
+    const spawned = () => {
+        command.stdin.end();
+        spawning = Promise.resolve().then(onSpawn).catch(error => { spawnFailure = { error }; abort(); });
+    };
     return new Promise<number>(resolve => {
         abort = () => {
+            if (force) return;
             command.kill('SIGTERM');
             force = setTimeout(() => { command.kill('SIGKILL'); resolve(-1); }, 5000);
             force.unref();
@@ -48,11 +59,14 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
         if (signal.aborted) abort();
         else signal.addEventListener('abort', abort, { once: true });
     }).then(async code => {
+        await spawning;
         clearTimeout(force);
         signal.removeEventListener('abort', abort);
+        if (spawnFailure) throw spawnFailure.error;
         if (code >= 0) await drainOutput(command);
         return code;
     }).finally(() => {
+        clearTimeout(force);
         command.off('spawn', spawned);
         command.stdout.off('data', stdout);
         command.stderr.off('data', stderr);
@@ -60,14 +74,28 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
     });
 }
 
+/** Written by the worker to let the run's inert launch session start the agent (`scripts/sprites-launcher.py`). */
+export function spriteStartGate(inputPath: string): string {
+    return inputPath + '.start';
+}
+
 interface SpriteExecution {
     output: LazyOutputStreams;
     signal: AbortSignal;
     prepared: ReturnType<typeof prepareSpriteRun>;
+    /** Runs once the agent was let start (its start gate opened). */
     onSpawn: () => void;
+    /**
+     * The admission fence. Runs after the run's launch session exists, inert behind its
+     * start gate, and before the gate opens; a rejection stops the session and fails the
+     * run, and the agent never starts. Because the session already exists, a recovery
+     * after this check finds it by its input path and kills it, so a delayed gate write
+     * cannot start it.
+     */
+    beforeStart?: () => Promise<void>;
 }
 
-export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, prepared, onSpawn }: SpriteExecution): Promise<ExecutionResult> {
+export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, prepared, onSpawn, beforeStart }: SpriteExecution): Promise<ExecutionResult> {
     const { spec, options, token, inputPath } = launch;
     const stop = new AbortController();
     const cancellation = AbortSignal.any([stop.signal, signal]);
@@ -96,9 +124,16 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
         // Keep the non-TTY streams separate for workflow reports. The workdir
         // identifies the task in the provider's session list after a worker restart.
         const cwd = path.posix.dirname(inputPath);
+        // The launch session starts inert: the launcher waits for the start gate, which
+        // opens only after the session exists and the admission holder is confirmed.
         const command = sprite.spawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'setpriv', '--no-new-privs', '/usr/bin/python3', '-I', spriteLauncher, 'launch', inputPath],
             { cwd, detachable: true, maxRunAfterDisconnect: '60s' });
-        exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn);
+        exitCode = await waitForConnection(command, cancellation, pipeline.write, async () => {
+            if (beforeStart) await beforeStart();
+            cancellation.throwIfAborted();
+            await startupStep(cancellation, () => sprite.filesystem().writeFile(spriteStartGate(inputPath), '', { mode: 0o600 }));
+            onSpawn();
+        });
         if (exitCode < 0 && !cancellation.aborted) {
             outputIncomplete = 'Sprite execution disconnected. Provider output and workflow reports may be incomplete.';
             const sessions = await startupStep(cancellation, () => sprite.listSessions());

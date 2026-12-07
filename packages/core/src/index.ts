@@ -858,7 +858,7 @@ export { resolveRepositoryWorktreeRoot } from './git/repositoryPaths.js';
 
 export { validateAgentRunAdmissionPolicy, revalidateAgentRunAdmissionPolicy } from './agents/agentRunAdmissionPolicy.js';
 export {
-    readAgentRunAdmissionSnapshot, type AgentRunAdmissionSnapshot, type AgentAdmissionAgentReport, type AgentAdmissionTaskRef,
+    readAgentRunAdmissionSnapshot, type AgentRunAdmissionSnapshot, type AgentAdmissionAgentReport, type AgentAdmissionRunnerReport, type AgentAdmissionTaskRef,
     type AgentAdmissionStateCounts, type AgentAdmissionWaitingCounts,
 } from './agents/agentRunAdmissionSnapshot.js';
 export type { AgentAdmissionConfigurationState, AgentAdmissionConfigurationStatus } from './agents/agentRunAdmissionConfigState.js';

@@ -28,6 +28,7 @@ import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
+import { flyRuntimeAdmission } from './fly/flyAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
@@ -52,6 +53,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         supportsMcpPrivateNetwork: false, supportsMcpReachableUrl: true, reattach: false, workspaceTransports: ['clone', 'none'] as const };
     readonly capabilities = FlyMachinesRuntime.capabilities;
     readonly unsupportedMount = unsupportedFlyMount;
+
+    /** Admitted at dispatch; see `flyRuntimeAdmission`. */
+    readonly admission = flyRuntimeAdmission(() => this.client ?? new MachinesClient(flyConfig(this.environment)), () => flyConfig(this.environment).app);
 
     constructor(private readonly client?: MachinesApi, private readonly environment = process.env,
         // The list Fly Machines accepted. It is re-checked against the agent image's package index before
@@ -107,7 +111,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const prepared = prepareLaunch(spec, options, config, extension);
         const api = this.client ?? new MachinesClient(config, prepared.secrets);
         const ownership = getExecutionOwnershipContext();
-        const external = AbortSignal.any([options.signal, ownership?.signal].filter((s): s is AbortSignal => !!s));
+        const external = AbortSignal.any([options.signal, ownership?.signal, options.executionAdmission?.signal].filter((s): s is AbortSignal => !!s));
         const workspace = new WorkspaceFiles();
         const output = new LazyOutputStreams();
         const forced = new AbortController();
@@ -121,6 +125,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         let timedOut = false;
         let costMessage: string | undefined;
         let callbackError: unknown;
+        let admissionLost: unknown;
         const hasWorkspaceResult = spec.workspace.mode === 'clone';
         let workspaceSafeToDestroy = !hasWorkspaceResult;
         let credentialsPending = !!prepared.credentialPath;
@@ -170,6 +175,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (refusal) return refuseCostExecution(refusal, preserve);
             external.throwIfAborted();
             if (stopping) throw new Error('Fly run stopped before creation');
+            // Admission: record the Machine's unique launch name before it can exist. The Machine
+            // is created inert (its agent waits on the start gate); the gate opens only after
+            // `confirmHeld` below, so a Machine whose create outlived a recovery never runs.
+            await options.executionAdmission?.attach(prepared.launch.name);
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
@@ -308,6 +317,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     async start(machine) {
                         if (stopping) return false;
                         await installs.readCompleted(api, machine, forced.signal);
+                        // Admission fence: the Machine exists and stays inert behind its start gate, so a
+                        // recovery from here on finds and destroys it. A recovery that ran while the create
+                        // was still in flight saw no Machine and may have released the holder; then the
+                        // holder is gone and the gate must never open.
+                        try { await options.executionAdmission?.confirmHeld(); }
+                        catch (error) { admissionLost = error; requestStop(); return false; }
                         // A lost exec response can still have opened the guest gate.
                         mayHaveStarted = true;
                         const response = await api.exec(machine, ['/usr/bin/touch', RUN + '/start'], forced.signal).catch(() => undefined);
@@ -365,6 +380,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 await live?.close().catch(() => {});
             }
             if (callbackError) throw callbackError;
+            if (admissionLost) throw admissionLost;
             const result: ExecutionResult = pipeline.result(exitCode);
             // Every Fly run on the same basis: wall time from dispatch, provisioning up to the agent start,
             // with the derived-image wait, the capacity queue and each start-time install (runtime packages,

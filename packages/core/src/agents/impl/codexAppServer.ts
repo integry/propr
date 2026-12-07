@@ -81,7 +81,7 @@ export async function executeCodexAppServerGoal(
     const control = options.goalControl;
     if (!control || !options.nativeGoalObjective) throw new Error('Codex native goal execution requires durable goal controls and an objective');
     // The app-server session launches Docker directly from rendered argv.
-    assertNativeGoalRuntime(config);
+    const runner = assertNativeGoalRuntime(config);
     const ownership = getExecutionOwnershipContext();
     const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
     if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
@@ -101,7 +101,7 @@ export async function executeCodexAppServerGoal(
         const spawned = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
         attachProviderCapture(spawned, capture);
         return spawned;
-    }, { agentAlias: config.alias });
+    }, { agentAlias: config.alias, runner });
     const abort = (): void => { child.kill('SIGTERM'); };
     ownership?.signal.addEventListener('abort', abort, { once: true });
     const connection = new AppServerConnection(child, options.taskId, records => control.appendOutput(records));

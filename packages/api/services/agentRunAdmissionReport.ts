@@ -90,6 +90,7 @@ export async function buildAgentRunAdmissionReport(deps: AgentRunAdmissionReport
       ...(snapshot.unavailable ? { unavailable: snapshot.unavailable } : {}),
     },
     agents: snapshot.agents.map(agent => ({ ...agent, tasks: agent.tasks.filter(task => visibleTasks.has(task.taskId)) })),
+    runners: snapshot.runners ?? [],
     queueWorkers: workers,
     ...(spritePool && { spritePool }),
     repositoryWorkflowSlots: {

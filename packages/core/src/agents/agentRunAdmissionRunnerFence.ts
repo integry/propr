@@ -1,6 +1,6 @@
 import logger from '../utils/logger.js';
 import { ADMISSION_SCRIPT as SCRIPT } from './agentRunAdmissionScript.js';
-import { agentAdmissionKeys, createAdmissionClient, resolveAgentRunAdmission, type AdmissionConfig, type AdmissionRedis } from './agentRunAdmission.js';
+import { agentAdmissionKeys, agentAdmissionRunnersKey, createAdmissionClient, resolveAgentRunAdmission, type AdmissionConfig, type AdmissionRedis } from './agentRunAdmission.js';
 
 export interface RunnerFenceOptions {
     /** Infrastructure injection for real Redis tests; never sourced from request data. */
@@ -23,7 +23,7 @@ export async function fenceAgentRunnerHolders(runnerId: string, options: RunnerF
     const client = options.client ?? ownedClient!;
     const [holders, configKey, , parents] = agentAdmissionKeys(config.instance);
     try {
-        const fenced = await client.eval(SCRIPT, 3, holders, configKey, parents, 'fence-runner', '', '0', runnerId, '', '', '', '', '', '', '', '');
+        const fenced = await client.eval(SCRIPT, 4, holders, configKey, parents, agentAdmissionRunnersKey(config.instance), 'fence-runner', '', '0', runnerId, '', '', '', '', '', '', '', '');
         const count = Number(fenced) || 0;
         logger.info({ instance: config.instance, runnerId, fenced: count }, 'Fenced the admission holders of a revoked runner');
         return count;

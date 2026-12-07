@@ -72,7 +72,7 @@ export function parseAgentRunNestedLimit(raw: string | undefined): number | unde
     return value;
 }
 
-export type AgentAdmissionNestingRefusal = 'depth' | 'count' | 'alias';
+export type AgentAdmissionNestingRefusal = 'depth' | 'count' | 'alias' | 'runner';
 
 /** A nested launch that cannot safely proceed. Refused at once, never waited for. */
 export class AgentAdmissionNestingError extends Error {
@@ -80,6 +80,8 @@ export class AgentAdmissionNestingError extends Error {
     constructor(reason: AgentAdmissionNestingRefusal, limit: number = 0) {
         super(reason === 'alias'
             ? `Nested agent execution refused: another agent alias is at its ceiling; change the parent plan instead of waiting`
+            : reason === 'runner'
+            ? `Nested agent execution refused: another runner is at its limit; change the parent plan instead of waiting`
             : reason === 'depth'
             ? `Nested agent execution refused: its parent is itself nested, and nesting is limited to depth ${limit}`
             : `Nested agent execution refused: its parent already carries ${limit} running nested executions (${AGENT_RUN_NESTED_LIMIT_ENV}=${limit})`);

@@ -1,59 +1,25 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { execFile, type ChildProcess } from 'node:child_process';
-import { promisify } from 'node:util';
+import type { ChildProcess } from 'node:child_process';
 import { Redis } from 'ioredis';
 import logger from '../utils/logger.js';
 import { checkAbortSignal, plannerAbortSignalKeyForTask } from '../claude/docker/dockerAbortController.js';
 import { ExecutionAbortedError, getExecutionAbortError } from '../claude/docker/dockerExecutionOwnership.js';
 import { assertNativeLogAdmission } from '../diagnostics/nativeLogAdmission.js';
-import { AGENT_RUN_ALIAS_LIMITS_ENV, agentRunAliasCeiling, parseAgentRunAliasLimits, type AgentRunAliasLimits } from './agentRunAliasLimits.js';
+import { agentRunAliasCeiling } from './agentRunAliasLimits.js';
+import { resolveAgentRunAdmission, type AdmissionConfig } from './agentRunAdmissionConfig.js';
 import { aliasCapacityWait, isAgentCapacityError, wakeAgentCapacityWaiters } from './agentCapacity.js';
 import { ADMISSION_SCRIPT as SCRIPT } from './agentRunAdmissionScript.js';
-import { ADMISSION_DAEMON_PREFIX } from './agentRunAdmissionConfigState.js';
+import { admissionConfigurationIdentity } from './agentRunAdmissionConfigState.js';
+import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
+import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
 import { admissionDetailWriter, admissionWaitTracker, type AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
+import type { AgentExecutionHold } from './agentRunAdmissionHold.js';
 import {
-    AGENT_ADMISSION_MAX_NESTING_DEPTH, AGENT_RUN_NESTED_LIMIT_ENV, AgentAdmissionNestingError, DEFAULT_AGENT_RUN_NESTED_LIMIT,
-    currentAgentAdmissionNesting, parseAgentRunNestedLimit, type AgentAdmissionNesting,
+    AGENT_ADMISSION_MAX_NESTING_DEPTH, AgentAdmissionNestingError, DEFAULT_AGENT_RUN_NESTED_LIMIT,
+    currentAgentAdmissionNesting, type AgentAdmissionNesting,
 } from './agentRunNesting.js';
 
-/** Fleet's existing server-side activation boundary is PROPR_FLEET_CONTROL_SECRET.
- * WORKER_CONCURRENCY is provisioned by Fleet, not the persisted UI setting.
- * Deliberately separate from #2989's per-worker CONFIG_REPO resolver. */
-export interface AdmissionConfig {
-    instance: string; limit: number; generation?: number;
-    /** Per-direct-agent ceilings. Deliberately outside the fenced identity:
-     * each acquire passes the current value, so changes need no drain. */
-    aliasLimits?: AgentRunAliasLimits;
-    /** Running nested executions one parent may carry (`PROPR_AGENT_RUN_NESTED_LIMIT`); absent = the default. */
-    nestedLimit?: number;
-}
-
-export function resolveAgentRunAdmission(env: NodeJS.ProcessEnv = process.env): AdmissionConfig | null {
-    const config = resolveGlobalAgentRunAdmission(env);
-    const aliasLimits = parseAgentRunAliasLimits(env[AGENT_RUN_ALIAS_LIMITS_ENV], config?.limit ?? null);
-    const nestedLimit = parseAgentRunNestedLimit(env[AGENT_RUN_NESTED_LIMIT_ENV]);
-    if (nestedLimit !== undefined && !config) throw new Error(`${AGENT_RUN_NESTED_LIMIT_ENV} requires agent-run admission (PROPR_AGENT_RUN_LIMIT or the Hosted entitlement)`);
-    if (!config) return null;
-    return { ...config, ...(aliasLimits ? { aliasLimits } : {}), ...(nestedLimit !== undefined ? { nestedLimit } : {}) };
-}
-
-function resolveGlobalAgentRunAdmission(env: NodeJS.ProcessEnv): AdmissionConfig | null {
-    const hosted = Boolean(env.PROPR_FLEET_CONTROL_SECRET);
-    if (!hosted && env.PROPR_AGENT_RUN_LIMIT === undefined) return null;
-    const raw = hosted ? env.WORKER_CONCURRENCY : env.PROPR_AGENT_RUN_LIMIT;
-    const limit = raw?.trim() ? Number(raw) : NaN;
-    if (!Number.isSafeInteger(limit) || limit < 1 || (hosted && ![2, 6, 12].includes(limit))) {
-        throw new Error('Invalid physical agent-run entitlement; Hosted requires WORKER_CONCURRENCY=2, 6 or 12');
-    }
-    const instance = env.PROPR_INSTANCE_ID?.trim();
-    if (!instance) throw new Error('Agent-run admission requires PROPR_INSTANCE_ID');
-    const generation = env.PROPR_AGENT_RUN_GENERATION === undefined ? 0 : Number(env.PROPR_AGENT_RUN_GENERATION);
-    if (!Number.isSafeInteger(generation) || generation < 0 || env.PROPR_AGENT_RUN_GENERATION?.trim() === '') {
-        throw new Error('Invalid PROPR_AGENT_RUN_GENERATION; expected a nonnegative safe integer');
-    }
-    return generation ? { instance, limit, generation } : { instance, limit };
-}
-
+export { resolveAgentRunAdmission, type AdmissionConfig } from './agentRunAdmissionConfig.js';
 
 export interface AdmissionRedis {
     get(key: string): Promise<string | null>;
@@ -63,123 +29,50 @@ export interface AdmissionRedis {
     zrem(key: string, member: string): Promise<unknown>;
     zremrangebyscore(key: string, min: string, max: number): Promise<unknown>;
     zcard(key: string): Promise<number>;
+    zrangebyscore(key: string, min: string | number, max: string | number): Promise<string[]>;
 }
+
+/**
+ * What the ledger needs from the runner an execution runs on, whatever its
+ * kind: Docker, Sprites, Fly Machines. Recovery reaches an execution only
+ * through its own runner's hooks, never through Docker directly.
+ */
+export interface AdmissionRunnerHooks {
+    /** Fenced per runner (a Docker daemon ID, a provider account): it must not change while holders on the runner remain. */
+    identity(): Promise<string>;
+    /** Refuses the runner's first registration in a ledger while executions of this instance survive on it. */
+    assertEmpty(instance: string, runner: string): Promise<void>;
+    /** Removes one execution by its handle and resolves only once the runner confirms it is gone; absence counts as gone. */
+    remove(handle: string): Promise<void>;
+}
+
+/** The runner a holder is charged to: its id (recorded on the holder) and its operator limit. */
+export interface AdmissionRunnerRef { id: string; limit?: number }
+/** The runner every launch that names none is charged to. */
+export const DEFAULT_ADMISSION_RUNNER: AdmissionRunnerRef = Object.freeze({ id: 'docker' });
+
+/** Looks up another runner's hooks, for recovering and fencing executions that run there. */
+export type AdmissionRunnerResolver = (runner: string) => AdmissionRunnerHooks | undefined | Promise<AdmissionRunnerHooks | undefined>;
+
 export interface AdmissionDocker {
     daemon(): Promise<string>;
-    assertEmpty(instance: string): Promise<void>;
+    assertEmpty(instance: string, runner?: string): Promise<void>;
     create(args: string[], env?: Record<string, string>, cwd?: string): Promise<string>;
     remove(id: string): Promise<void>;
 }
-const exec = promisify(execFile);
-function admissionDocker(env: NodeJS.ProcessEnv, cwd?: string): AdmissionDocker {
-    const execute = (args: string[], timeout: number) => exec('docker', args, { env, cwd, timeout, maxBuffer: 1024 * 1024 });
-    return {
-        async daemon() {
-            const { stdout } = await execute(['info', '--format', '{{.ID}}'], 10_000);
-            if (!stdout.trim()) throw new Error('Docker daemon identity unavailable');
-            return stdout.trim();
-        },
-        async assertEmpty(instance) {
-            const scope = createHash('sha256').update(instance).digest('hex');
-            const { stdout } = await execute(['ps', '-aq', '--filter', `label=propr.agent-admission.instance=${scope}`], 10_000);
-            if (stdout.trim()) throw new Error('Agent admission state missing while Docker containers survive; drain before recovery');
-        },
-        async create(args) {
-            // execFile errors embed the full command, which can contain credentials.
-            // Never propagate that error or its cause outside this boundary.
-            const { stdout } = await execute(['create', ...args.slice(1)], 120_000).catch(() => { throw new Error('Docker could not create the admitted agent container; inspect the Docker daemon for details'); });
-            const id = stdout.trim();
-            if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Docker create returned no immutable container ID');
-            return id;
-        },
-        async remove(id) {
-            if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid admission container ID');
-            // A successful daemon query, not an ambiguous CLI error, proves absence.
-            const { stdout } = await execute(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`], 10_000);
-            if (!stdout.split('\n').includes(id)) return;
-            try { await execute(['rm', '-f', id], 30_000); }
-            catch (error) {
-                const check = await execute(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`], 10_000);
-                if (check.stdout.split('\n').includes(id)) throw error;
-            }
-        },
-    };
-}
-
-export function agentAdmissionKeys(instance: string): [string, string, string, string] {
-    const scope = createHash('sha256').update(instance).digest('hex');
-    return [`propr:agent-admission:{${scope}}:holders`, `propr:agent-admission:{${scope}}:config`, `propr:agent-admission:{${scope}}:waiting`, `propr:agent-admission:{${scope}}:parents`];
-}
-
-/** Hash of `token -> JSON detail` beside the admission keys (same hash tag): the
- * alias, task and wait reason of each waiting or admitted token, which the bare
- * waiting-set members and the holder records do not carry. Read by
- * `readAgentRunAdmissionSnapshot`, which also removes entries of tokens that are
- * gone. Never read by the admission decision itself. */
-export function agentAdmissionDetailsKey(instance: string): string {
-    return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:details`;
-}
-
-interface HolderRecord { state: 'reserved' | 'running' | 'draining' | 'recovering'; alias?: string; id?: string; parent?: string; depth?: number; shared?: boolean; scope?: string; runner?: string }
-async function holderRecords(client: AdmissionRedis, instance: string): Promise<Array<[string, HolderRecord]>> {
-    return Object.entries(await client.hgetall(agentAdmissionKeys(instance)[0])).map(([token, value]) => [token, JSON.parse(value) as HolderRecord]);
-}
-
-/** `nested` counts executions charged under a parent's reservation; each is
- * also counted in its own state. `draining` parents finished but keep their
- * slot until their nested executions end. */
-export async function agentAdmissionMetrics(client: AdmissionRedis, instance: string) {
-    const [, , waiting] = agentAdmissionKeys(instance);
-    await client.zremrangebyscore(waiting, '-inf', Date.now());
-    const counts = { waiting: await client.zcard(waiting), reserved: 0, running: 0, draining: 0, recovering: 0, nested: 0 };
-    for (const [, record] of await holderRecords(client, instance)) {
-        counts[record.state]++;
-        if (record.parent) counts.nested++;
-    }
-    return counts;
-}
-
-/** Holder count per direct agent alias, every state included: a recovering
- * holder occupies its alias until removal is confirmed. Holders without an
- * alias (pre-upgrade records, exempt launches) appear under no alias. A nested
- * execution on its parent's alias is charged under the parent's slot and is
- * not counted here; see agentAdmissionNestedHolders. */
-export async function agentAdmissionAliasHolders(client: AdmissionRedis, instance: string): Promise<Record<string, number>> {
-    // A Map, so an alias such as `constructor` never reads an inherited property.
-    const counts = new Map<string, number>();
-    for (const [, { alias, shared }] of await holderRecords(client, instance)) {
-        if (alias && !shared) counts.set(alias, (counts.get(alias) ?? 0) + 1);
-    }
-    return Object.fromEntries(counts);
-}
-
-export interface AgentAdmissionNestedHolder {
-    /** First 8 characters of the parent's holder token (never the full token). */
-    parent: string;
-    parentAlias?: string;
-    parentState: HolderRecord['state'] | 'missing';
-    nested: Array<{ alias?: string; state: HolderRecord['state']; chargedUnderParent: boolean; containerId?: string }>;
-}
-
-/** Each parent holder with the nested executions charged under it, for diagnostics. */
-export async function agentAdmissionNestedHolders(client: AdmissionRedis, instance: string): Promise<AgentAdmissionNestedHolder[]> {
-    const records = new Map(await holderRecords(client, instance));
-    const parents = new Map<string, AgentAdmissionNestedHolder>();
-    for (const record of records.values()) {
-        if (!record.parent) continue;
-        const parent = records.get(record.parent);
-        const entry = parents.get(record.parent) ?? { parent: record.parent.slice(0, 8), ...(parent?.alias ? { parentAlias: parent.alias } : {}), parentState: parent?.state ?? 'missing', nested: [] };
-        parents.set(record.parent, entry);
-        entry.nested.push({ ...(record.alias ? { alias: record.alias } : {}), state: record.state, chargedUnderParent: Boolean(record.shared), ...(record.id ? { containerId: record.id } : {}) });
-    }
-    return [...parents.values()];
-}
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+export { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
+export {
+    agentAdmissionAliasHolders, agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionNestedHolders,
+    agentAdmissionRunnerHolders, agentAdmissionRunnersKey, type AgentAdmissionNestedHolder, type AgentAdmissionRunnerCounts,
+} from './agentRunAdmissionLedger.js';
 
 /** Launches that have no registered direct agent and are deliberately
  * charged to the global limit only. Listed in the architecture doc. */
 export type AgentAdmissionExemption = 'legacy-claude-analysis';
 
 export type { AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
+export type { AgentExecutionHold } from './agentRunAdmissionHold.js';
 
 export class AgentAdmissionIdentityError extends Error {
     constructor() {
@@ -207,6 +100,10 @@ export interface AdmissionOptions {
     agentAlias?: string;
     /** A documented launch without a registered agent: global limit only. */
     exemption?: AgentAdmissionExemption;
+    /** The runner the execution runs on; recorded on the holder. Defaults to the built-in `docker` runner. */
+    runner?: AdmissionRunnerRef;
+    /** Hooks of other runners, for recovering and fencing their executions. Defaults to the runtime registry. */
+    runners?: AdmissionRunnerResolver;
     /** Observes each change of the reason an acquire is still waiting. */
     onWaiting?: (reason: AgentAdmissionWaitReason) => void;
     /**
@@ -227,7 +124,8 @@ export interface AdmissionOptions {
     pollMs?: number;
     /** Parent link for a nested execution. Defaults to the async context (`runWithAgentAdmissionParent`). */
     nesting?: AgentAdmissionNesting;
-    /** Id of the runner executing this launch, recorded on the holder so revoking that runner fences it. */
+    /** Id of the runner executing this launch, recorded on the holder so revoking that runner fences it.
+     * Shorthand for `runner: { id }` (no runner limit); ignored when `runner` is given. */
     runnerId?: string;
 }
 export interface AdmittedAgent {
@@ -236,6 +134,20 @@ export interface AdmittedAgent {
     id: string;
     signal: AbortSignal;
     finish(): Promise<void>;
+}
+
+/** Options of a runtime-neutral admission (`admitAgentExecution`). */
+export interface AgentExecutionAdmissionOptions extends Omit<AdmissionOptions, 'createArgs' | 'docker' | 'extraEnvVars' | 'cwd' | 'runner' | 'runnerId'> {
+    runner: AdmissionRunnerRef;
+    hooks: AdmissionRunnerHooks;
+    /**
+     * Who confirms that this holder's own execution is gone before its capacity is released:
+     * `runner` (default) calls `hooks.remove(handle)` on finish, lease loss and cleanup, as the
+     * Docker boundary does; `caller` means the caller calls `finish()` only after its runner
+     * confirmed the execution gone (the run handle settled and released), and lease loss only
+     * aborts `signal`, which the caller's run observes.
+     */
+    ownRemoval?: 'runner' | 'caller';
 }
 
 /** A capacity refusal is reported as itself; anything else as the cancellation that caused it, if any. */
@@ -259,7 +171,7 @@ export function createAdmissionClient(): Redis {
 }
 
 /** The nesting arguments of the admission script, and their log fields (scope kinds only: a goal nonce is never logged). */
-function admissionNesting(options: AdmissionOptions, config: AdmissionConfig) {
+function admissionNesting(options: Pick<AdmissionOptions, 'nesting'>, config: AdmissionConfig) {
     const nesting: AgentAdmissionNesting = options.nesting ?? currentAgentAdmissionNesting() ?? {};
     const nestedLimit = config.nestedLimit ?? DEFAULT_AGENT_RUN_NESTED_LIMIT;
     const kind = (scope: string | undefined) => scope?.split(':')[0];
@@ -271,30 +183,46 @@ function admissionNesting(options: AdmissionOptions, config: AdmissionConfig) {
 function admittedReply(result: unknown, nestedLimit: number): 'top' | 'nested' | null {
     if (result === 5) throw new AgentAdmissionNestingError('depth', AGENT_ADMISSION_MAX_NESTING_DEPTH);
     if (result === 7) throw new AgentAdmissionNestingError('alias');
+    if (result === 9) throw new AgentAdmissionNestingError('runner');
     if (result === 6) throw new AgentAdmissionNestingError('count', nestedLimit);
     return result === 1 ? 'top' : result === 4 ? 'nested' : null;
 }
 const ADMITTED_MESSAGES: Record<string, string> = { true: 'Physical agent admitted as nested under its parent', false: 'Physical agent admitted' };
 
-/** Acquire exactly once, at the physical Docker boundary, never at logical wrappers.
- * create -> fenced ID registration -> start ID makes crash recovery safe even
- * when a process resumes after its lease expired. Recovery removes that exact
- * container before freeing capacity; a late start of the removed ID fails. */
-export async function prepareAdmittedAgent(args: string[], options: AdmissionOptions = {}): Promise<AdmittedAgent | null> {
-    assertNativeLogAdmission(args);
+/** The runtime registry's hooks for `runner`; loaded lazily (the registry imports the Docker executor, which imports this module). */
+async function registryRunnerHooks(runner: string): Promise<AdmissionRunnerHooks | undefined> {
+    const { agentRunnerAdmissionHooks } = await import('./runtime/registry.js');
+    return agentRunnerAdmissionHooks(runner);
+}
+
+/** Admission of one physical execution on any runner, independent of how the
+ * runner starts it. Returns null when admission is disabled. The holder is
+ * charged to the global limit, the alias ceiling and the runner's limit in one
+ * atomic acquire, and records the runner id; the caller attaches the
+ * execution handle before the execution can run (reserve -> attach -> start).
+ * Capacity is released only after the execution is confirmed gone, through
+ * the runner's own hooks (or the caller, with `ownRemoval: 'caller'`);
+ * recovery of an expired holder removes its execution through its own
+ * runner's hooks, never another runner's. */
+export async function admitAgentExecution(options: AgentExecutionAdmissionOptions): Promise<AgentExecutionHold | null> {
     const config = options.config ?? resolveAgentRunAdmission();
     if (!config) return null;
-    const { alias, ceiling, log } = resolveAdmissionAlias(config, options);
+    const { alias, ceiling, log: aliasLog } = resolveAdmissionAlias(config, options);
+    const runnerRef = options.runner;
+    const runnerLimit = runnerRef.limit === undefined ? '' : String(runnerRef.limit);
+    const log = { ...aliasLog, runner: runnerRef.id, ...(runnerRef.limit === undefined ? {} : { runnerLimit: runnerRef.limit }) };
+    const hooks = options.hooks;
+    const callerRemoves = options.ownRemoval === 'caller';
     const ownedClient = options.client ? undefined : createAdmissionClient();
     const client = options.client ?? ownedClient!;
-    const environment = { ...process.env, ...options.extraEnvVars };
-    const runtime = options.docker ?? admissionDocker(environment, options.cwd);
     const [holders, configKey, waiting, parents] = agentAdmissionKeys(config.instance);
+    const runnersKey = agentAdmissionRunnersKey(config.instance);
     const { args: nestingArgs, log: nestingLog, nestedLimit } = admissionNesting(options, config);
     const token: string = randomUUID();
     const leaseMs = options.leaseMs ?? 30_000;
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    let runnerIdentity = '';
     let id: string | undefined;
     let acquired = false;
     let nested = false;
@@ -302,8 +230,8 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
     let renewal: Promise<void> = Promise.resolve();
     let closed = false;
     const call = (op: string, owner = token, extra = '', limit = '') =>
-        client.eval(SCRIPT, 3, holders, configKey, parents, op, owner, String(leaseMs), extra, limit, alias, ceiling,
-            ...nestingArgs, options.runnerId ?? '');
+        client.eval(SCRIPT, 4, holders, configKey, parents, runnersKey, op, owner, String(leaseMs), extra, limit, alias, ceiling,
+            ...nestingArgs, runnerRef.id, runnerLimit, runnerIdentity);
     // Report-only detail of a token (see agentAdmissionDetailsKey); a failed write never affects admission.
     const writeDetail = admissionDetailWriter(client, agentAdmissionDetailsKey(config.instance));
     const wake = (target: string) => {
@@ -311,14 +239,52 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         void wakeAgentCapacityWaiters(target, { config })
             .catch(error => logger.debug({ alias: target, error: String(error) }, 'Could not wake agent capacity waiters'));
     };
+    // Hooks of the runner a holder's execution runs on. Another runner's hooks
+    // are used only when their identity is the one fenced for that runner: a
+    // removal on another daemon could report an absence that proves nothing.
+    const verified = new Map<string, Promise<AdmissionRunnerHooks | undefined>>();
+    const hooksFor = (runner: string) => {
+        const key = runner || runnerRef.id;
+        let found = verified.get(key);
+        if (!found) verified.set(key, found = (async () => {
+            const target = key === runnerRef.id ? hooks : await (options.runners ?? registryRunnerHooks)(key);
+            if (!target) return undefined;
+            const [stored, actual] = await Promise.all([client.hgetall(runnersKey).then(all => all[key]), key === runnerRef.id && runnerIdentity ? runnerIdentity : target.identity()]);
+            if (stored !== actual) {
+                throw new Error(stored === undefined
+                    ? `Agent admission runner identity missing for runner ${key} while its holders remain; drain before recovery`
+                    : `Agent admission runner identity mismatch for runner ${key}; this process cannot confirm removal there`);
+            }
+            return target;
+        })());
+        void found.catch(() => verified.delete(key));
+        return found;
+    };
+    const unreachableRunners = new Set<string>();
+    /** Removes another holder's execution through its runner. False: no hooks here for that runner (capacity stays charged). */
+    const removeOn = async (runner: string, handle: string): Promise<boolean> => {
+        if (!handle) return true;
+        const target = await hooksFor(runner);
+        if (!target) {
+            // Once per attempt: the holder stays charged until a process with the runner recovers it.
+            if (!unreachableRunners.has(runner)) logger.warn({ instance: config.instance, runner }, 'Agent admission cannot reach this runner from here');
+            return !unreachableRunners.add(runner);
+        }
+        await target.remove(handle);
+        return true;
+    };
+    /** This holder's own execution: through its runner, unless the caller confirms it. */
+    const removeOwn = async () => {
+        if (id && !callerRemoves) await hooks.remove(id);
+    };
     // The last nested execution of a finished (draining) parent also hands the
     // parent's slot back: the reply names it, and it is removed and released here.
     const release = async (owner: string) => {
         let reply = await call('release', owner);
         if (reply) await writeDetail(owner);
         while (Array.isArray(reply)) {
-            const [, parentToken, parentId, parentAlias] = reply as [number, string, string, string];
-            if (parentId) await runtime.remove(parentId);
+            const [, parentToken, parentId, parentAlias, parentRunner] = reply as [number, string, string, string, string];
+            if (!await removeOn(parentRunner, parentId)) return;
             reply = await call('release', parentToken);
             if (reply) await writeDetail(parentToken);
             if (parentAlias) wake(parentAlias);
@@ -333,25 +299,25 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
     };
     const recover = async (identity: string) => {
         const expired = await call('expired', token, identity) as string[];
-        for (let i = 0; i < expired.length; i += 2) {
-            if (expired[i + 1]) await runtime.remove(expired[i + 1]);
-            await release(expired[i]);
+        for (let i = 0; i < expired.length; i += 3) {
+            if (await removeOn(expired[i + 2], expired[i + 1])) await release(expired[i]);
         }
     };
     // Fence this owner, and with it every nested execution charged under it
     // (unless it finished normally while they run: then it is `draining`).
-    // Containers are removed child first: physical nested work never outlives
-    // its fenced parent, on local cleanup as on external recovery.
+    // Executions are removed child first, each through its own runner: physical
+    // nested work never outlives its fenced parent, on local cleanup as on external recovery.
     const fenceAndStop = async () => {
         let coordinationError: unknown;
         let fenced: unknown;
         try { fenced = await call('fence'); } catch (error) { coordinationError = error; }
         const nestedHolders = Array.isArray(fenced) ? (fenced as string[]).slice(1) : [];
-        for (let i = 0; i < nestedHolders.length; i += 2) {
-            if (nestedHolders[i + 1]) await runtime.remove(nestedHolders[i + 1]);
+        const unreachable = new Set<string>();
+        for (let i = 0; i < nestedHolders.length; i += 3) {
+            if (!await removeOn(nestedHolders[i + 2], nestedHolders[i + 1])) unreachable.add(nestedHolders[i]);
         }
-        if (id) await runtime.remove(id);
-        return { draining: fenced === 2, nestedHolders, coordinationError };
+        await removeOwn();
+        return { draining: fenced === 2, nestedHolders, unreachable, coordinationError };
     };
     const finish = async () => {
         if (closed) return;
@@ -361,16 +327,17 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         try {
             // Fence before removal: no future attach/renew can resurrect this owner.
             // Stop physical work even while Redis is unavailable. Retain the
-            // reservation if either coordination or Docker removal failed.
-            const { draining, nestedHolders, coordinationError } = acquired
+            // reservation if either coordination or the runner's removal failed.
+            const { draining, nestedHolders, unreachable, coordinationError } = acquired
                 ? await fenceAndStop()
-                : { draining: false, nestedHolders: [], coordinationError: undefined };
-            if (!acquired && id) await runtime.remove(id);
+                : { draining: false, nestedHolders: [], unreachable: new Set<string>(), coordinationError: undefined };
+            if (!acquired) await removeOwn();
             if (coordinationError) throw coordinationError;
-            // Fenced nested executions are released before the parent they are charged under.
+            // Fenced nested executions are released before the parent they are charged under;
+            // one on a runner this process cannot reach keeps the parent charged for recovery.
             if (acquired && !draining) {
-                for (let i = 0; i < nestedHolders.length; i += 2) await release(nestedHolders[i]);
-                await release(token);
+                for (let i = 0; i < nestedHolders.length; i += 3) if (!unreachable.has(nestedHolders[i])) await release(nestedHolders[i]);
+                if (!unreachable.size) await release(token);
             }
             await client.zrem(waiting, token);
             // A draining parent stays a holder: its detail stays with it until its release.
@@ -388,36 +355,75 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
                         const error = new Error('Agent admission ownership lost');
                         controller.abort(error);
                         // A lost lease fences this owner's nested executions too: stop
-                        // them before this container even if the caller is suspended.
+                        // them before this execution even if the caller is suspended.
                         await fenceAndStop().catch(failure => logger.error({ error: String(failure) }, 'Agent admission stop failed'));
                         return;
                     }
                     if (!closed) renew();
                 } catch (error) {
                     controller.abort(error);
-                    // Redis loss never frees a slot. Stop the immutable ID even if
-                    // the caller is suspended; a future acquirer will reconcile it.
-                    if (id) await runtime.remove(id).catch(failure => logger.error({ error: String(failure) }, 'Agent admission stop failed'));
+                    // Redis loss never frees a slot. Stop the execution even if the
+                    // caller is suspended; a future acquirer will reconcile it.
+                    await removeOwn().catch(failure => logger.error({ error: String(failure) }, 'Agent admission stop failed'));
                 }
             })();
         }, Math.max(10, Math.floor(leaseMs / 3)));
     };
     const initialize = async (identity: string) => {
-        try { await runtime.assertEmpty(config.instance); }
+        try { await hooks.assertEmpty(config.instance, runnerRef.id); }
         catch (error) {
             // Another process can initialize and launch between our
-            // missing-config observation and Docker inspection.
+            // missing-config observation and the runner's inspection.
             if (await client.get(configKey) === identity) return;
             throw error;
         }
         await call('initialize', token, identity);
     };
+    const registerRunner = async () => {
+        try { await hooks.assertEmpty(config.instance, runnerRef.id); }
+        catch (error) {
+            // Another process can register the runner and launch on it meanwhile.
+            if ((await client.hgetall(runnersKey))[runnerRef.id] === runnerIdentity) return;
+            throw error;
+        }
+        await call('runner');
+    };
+    const wait = admissionWaitTracker({ token, alias, runner: runnerRef.id, taskId: options.taskId, fields: { instance: config.instance, limit: config.limit, ...log }, write: writeDetail, onWaiting: options.onWaiting });
+    const hold: AgentExecutionHold = {
+        token, runner: runnerRef.id, signal,
+        get handle() { return id; },
+        async attach(handle: string) {
+            if (id !== undefined) throw new Error('Agent admission holder already has an execution handle');
+            id = handle;
+            await checkCancelled();
+            if (await call('attach', token, handle) !== 1) throw new Error('Agent admission lost before the execution started');
+            checkAdmissionAbort(signal);
+            logger.info({
+                instance: config.instance, containerId: handle, ...log, ...nestingLog, nestedUnderParent: nested,
+                ...wait.summary(), ...await agentAdmissionMetrics(client, config.instance),
+            }, ADMITTED_MESSAGES[String(nested)]);
+        },
+        async confirmHeld() {
+            if (closed || await call('renew') !== 1) controller.abort(new Error('Agent admission lost before the execution started'));
+            checkAdmissionAbort(signal);
+        },
+        finish,
+        abandon() {
+            if (closed) return;
+            closed = true;
+            clearTimeout(timer);
+            controller.abort(new Error('Agent admission holder abandoned; recovery confirms its execution gone before reuse'));
+            logger.warn({ instance: config.instance, containerId: id, ...log }, 'Agent admission holder abandoned; it stays charged until recovery confirms its execution gone');
+            void renewal.finally(() => ownedClient?.disconnect());
+        },
+    };
     try {
         await checkCancelled();
-        const identity = JSON.stringify({ limit: config.limit, daemon: `${ADMISSION_DAEMON_PREFIX}${await runtime.daemon()}`, ...(config.generation ? { generation: config.generation } : {}) });
+        runnerIdentity = await hooks.identity();
+        if (!runnerIdentity) throw new Error(`Agent admission runner ${runnerRef.id} has no identity`);
+        const identity = admissionConfigurationIdentity(config);
         await checkCancelled();
         logger.info({ instance: config.instance, limit: config.limit, ...log, ...nestingLog }, 'Waiting for physical agent admission');
-        const wait = admissionWaitTracker({ token, alias, taskId: options.taskId, fields: { instance: config.instance, limit: config.limit, ...log }, write: writeDetail, onWaiting: options.onWaiting });
         const aliasWait = aliasCapacityWait(alias, ceiling, options);
         try {
             while (true) {
@@ -428,10 +434,8 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
                 const result = await call('acquire', token, identity, String(config.limit));
                 const admitted = admittedReply(result, nestedLimit);
                 if (admitted) { acquired = true; nested = admitted === 'nested'; break; }
-                if (result === -1) {
-                    await initialize(identity);
-                    continue;
-                }
+                if (result === -1) { await initialize(identity); continue; }
+                if (result === -2) { await registerRunner(); continue; }
                 await wait.observe(result);
                 aliasWait.observe(result);
                 await aliasWait.pause(options.pollMs ?? 250, signal);
@@ -441,25 +445,45 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         await client.zrem(waiting, token);
         renew();
         await checkCancelled();
+        return hold;
+    } catch (error) {
+        try { await finish(); }
+        catch (cleanupError) { logger.error({ error: String(cleanupError) }, 'Agent admission retained for recovery'); }
+        throw admissionFailure(error, signal);
+    }
+}
+
+/** Acquire exactly once, at the physical Docker boundary, never at logical wrappers.
+ * create -> fenced ID registration -> start ID makes crash recovery safe even
+ * when a process resumes after its lease expired. Recovery removes that exact
+ * container before freeing capacity; a late start of the removed ID fails. */
+export async function prepareAdmittedAgent(args: string[], options: AdmissionOptions = {}): Promise<AdmittedAgent | null> {
+    assertNativeLogAdmission(args);
+    const config = options.config ?? resolveAgentRunAdmission();
+    if (!config) return null;
+    const environment = { ...process.env, ...options.extraEnvVars };
+    const docker = options.docker ?? admissionDocker(environment, options.cwd);
+    const runner = options.runner ?? (options.runnerId ? { id: options.runnerId } : DEFAULT_ADMISSION_RUNNER);
+    const hold = await admitAgentExecution({ ...options, config, runner, hooks: dockerAdmissionHooks(docker) });
+    if (!hold) return null;
+    try {
         // No agent executes during create. Keep the caller's security, mounts,
         // names, environment and network policy arguments intact. Do not race or
         // abandon create on cancellation: collect its immutable ID (the Docker
         // call is separately bounded), then remove it without ever starting it.
         const createArgs = await options.createArgs?.() ?? args;
         assertNativeLogAdmission(createArgs);
-        id = await runtime.create(['run', '--label', `propr.agent-admission.token=${token}`, '--label', `propr.agent-admission.instance=${createHash('sha256').update(config.instance).digest('hex')}`, ...createArgs.slice(1)], options.extraEnvVars, options.cwd);
-        await checkCancelled();
-        if (await call('attach', token, id) !== 1) throw new Error('Agent admission lost before container start');
-        checkAdmissionAbort(signal);
-        logger.info({
-            instance: config.instance, containerId: id, ...log, ...nestingLog, nestedUnderParent: nested,
-            ...wait.summary(), ...await agentAdmissionMetrics(client, config.instance),
-        }, ADMITTED_MESSAGES[String(nested)]);
-        return { id, args: ['start', '--attach', '--interactive', id], environment, signal, finish };
+        const id = await docker.create(['run', '--label', `propr.agent-admission.token=${hold.token}`, '--label', `propr.agent-admission.instance=${sha256(config.instance)}`,
+            '--label', `propr.agent-admission.runner=${runner.id}`, ...createArgs.slice(1)], options.extraEnvVars, options.cwd);
+        await hold.attach(id).catch(error => {
+            throw /lost before the execution started/.test(String((error as Error)?.message)) ? new Error('Agent admission lost before container start') : error;
+        });
+        return { id, args: ['start', '--attach', '--interactive', id], environment, signal: hold.signal, finish: hold.finish };
     } catch (error) {
-        try { await finish(); }
+        // A created container is removed through the hold's own removal before its capacity is released.
+        try { await hold.finish(); }
         catch (cleanupError) { logger.error({ error: String(cleanupError) }, 'Agent admission retained for recovery'); }
-        throw admissionFailure(error, signal);
+        throw admissionFailure(error, hold.signal);
     }
 }
 
@@ -470,7 +494,7 @@ export interface SpawnedAgentLaunch { createArgs: readonly string[]; environment
 
 /** Native goal sessions use the same admission, retaining it until child close
  * and confirmed container removal. Network-policy setup remains outside this. */
-export interface AgentAdmissionIdentity { agentAlias?: string; exemption?: AgentAdmissionExemption }
+export interface AgentAdmissionIdentity { agentAlias?: string; exemption?: AgentAdmissionExemption; runner?: AdmissionRunnerRef }
 
 export async function spawnAdmittedAgent(args: string[], spawnChild: (args: string[], launch: SpawnedAgentLaunch) => ChildProcess, identity: AgentAdmissionIdentity = {}): Promise<ChildProcess> {
     const { getExecutionOwnershipContext } = await import('../claude/docker/dockerExecutionOwnership.js');
