@@ -26,11 +26,18 @@ async function resolveDecisionTaskId(database: Knex, repository: string, numbers
 }
 
 /**
+ * A direct merge refusal decided outside eligibility and policy: the PR is a
+ * draft, or ProPR work on it is still active or queued.
+ */
+export type CheckMergeRefusalReason = 'draft' | 'propr_work_active';
+
+/**
  * A decision's reason: a policy reason, or (action `refused`) the eligibility
  * reason that refused the merge before the policy was read, such as
- * `ultrafix_failed` or `review_failed`.
+ * `ultrafix_failed`, `review_failed` or `ultrafix_active`, or a
+ * {@link CheckMergeRefusalReason}.
  */
-export type AutoMergeDecisionEventReason = AutoMergeDecision['reason'] | AutoMergeEligibilityReason;
+export type AutoMergeDecisionEventReason = AutoMergeDecision['reason'] | AutoMergeEligibilityReason | CheckMergeRefusalReason;
 
 export interface AutoMergeDecisionEventInput {
     repository: string; prNumber: number; issueNumber?: number; taskId?: string;

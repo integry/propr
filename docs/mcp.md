@@ -1412,10 +1412,12 @@ verdict. `autoMerge` reports eligibility as `eligible`, `ineligible` or
 `transient`, with a reason: `pr_label`, `linked_issue_label`,
 `no_auto_merge_label`, `epic_without_label`, `epic_incomplete`, `ultrafix_active`,
 `ultrafix_failed`, `ultrafix_not_succeeded`, `review_failed`, `ultrafix_state_unavailable`,
-`epic_progress_unavailable` or `linked_issue_unavailable`. `ultrafix_failed`: a finished Ultrafix
+`review_unavailable`, `epic_progress_unavailable` or `linked_issue_unavailable`. `ultrafix_failed`: a finished Ultrafix
 loop failed and no manual review of the current head has reached the goal since; a manual `/review` or
 `/fix` does not clear it. `review_failed`: the newest ProPR review of the current head did not reach its
 goal (a score below it, a merge blocker or a partial review); a review of an older head does not count.
+`review_unavailable` (transient): the stored review of a requested PR's current head could not be read,
+so the merge waits rather than assume the review passed.
 Both come from the stored review scores, not from the `ProPR review` status. Its `policy` field is null when auto-merge was not
 requested. `checks` repeats the CI reason, with the names in `blockingFailed`
 and `blockingPending` and the `nonBlockingCount`. The same verdict is served

@@ -1,12 +1,19 @@
 import type logger from '../utils/logger.js';
-import { recordAutoMergeDecisionEvent, type AutoMergeDecisionEventReason, type PullRequestSnapshot } from '../services/autoMergeGate.js';
+import {
+    recordAutoMergeDecisionEvent, type AutoMergeDecisionEventReason, type CheckMergeRefusalReason, type PullRequestSnapshot,
+} from '../services/autoMergeGate.js';
+import { isEpicBranch } from '../services/taskExecutionService.js';
+import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
-import type { AutoMergeEligibility, AutoMergeEligibilityReason } from './autoMergeEvaluation.js';
+import {
+    eligibilityRefusalOutcome, type AutoMergeEligibility, type AutoMergeEligibilityReason, type AutoMergeEvaluationOutcome,
+} from './autoMergeEvaluation.js';
 
 /**
  * Journal entries for the end of a direct merge evaluation (`check_merge`): the
- * merge, or a refusal by eligibility (a failed Ultrafix loop, a failing review
- * of the head) or by the policy. Recorded once per head and reason, however
+ * merge, or a refusal by eligibility (a failed or active Ultrafix loop, a
+ * failing or unreadable review of the head), by the PR being a draft, by active
+ * ProPR work, or by the policy. Recorded once per head and reason, however
  * often check events re-evaluate the PR. Never throws.
  */
 
@@ -20,9 +27,6 @@ interface CheckMergeContext {
 type CheckMergeDecision = {
     arm: boolean; reason: AutoMergeDecisionEventReason; detail?: string; matchedPaths?: string[]; method?: AutoMergePolicyMethod;
 };
-
-/** A PR that never requested auto-merge is no auto-merge decision; every other refusal is. */
-const NOT_REQUESTED_REASONS: ReadonlySet<AutoMergeEligibilityReason> = new Set(['no_auto_merge_label', 'epic_without_label']);
 
 /** Journal one `check_merge` decision for `headSha`. Never throws. */
 export async function recordCheckMergeDecision(
@@ -39,14 +43,60 @@ export async function recordCheckMergeDecision(
     }, {}, log).catch(() => false);
 }
 
+/** The head GitHub reported, else the evaluated head (which alone can merge): the eligibility reads its review. */
+export function withEvaluatedHead(prInfo: PRAutoMergeInfo, headSha: string): PRAutoMergeInfo & { headSha: string } {
+    return { ...prInfo, headSha: prInfo.headSha || headSha };
+}
+
+/** A PR that never requested auto-merge is no auto-merge decision. */
+const NOT_REQUESTED_REASONS: ReadonlySet<AutoMergeEligibilityReason> = new Set(['no_auto_merge_label', 'epic_without_label']);
+
 /**
- * Journal an eligibility refusal. Transient refusals wait for a later event, and a
- * PR that never requested auto-merge is no decision; any other refusal is final.
+ * Reasons decided before the evaluation read the PR's labels, so the refusal is
+ * an auto-merge decision only when the PR or its linked issue requests auto-merge.
+ * Every other eligibility refusal comes after a label was found.
  */
-export async function recordEligibilityRefusal(
-    ctx: CheckMergeContext, headSha: string, eligibility: AutoMergeEligibility, reason: AutoMergeEligibilityReason,
+const DECIDED_BEFORE_LABELS: ReadonlySet<AutoMergeEligibilityReason> = new Set([
+    'ultrafix_active', 'ultrafix_failed', 'ultrafix_state_unavailable', 'ultrafix_not_succeeded',
+]);
+
+/** What tells whether the PR requests auto-merge: its own label, else its linked issue's (non-epic PRs only). */
+export interface AutoMergeRequestFacts {
+    hasLabel: boolean;
+    headBranch: string;
+}
+
+/** Whether the PR or (for a non-epic PR) its linked issue carries `auto-merge`; an unreadable issue is not a request. */
+async function autoMergeRequested(ctx: CheckMergeContext, pr: AutoMergeRequestFacts): Promise<boolean> {
+    if (pr.hasLabel) return true;
+    if (isEpicBranch(pr.headBranch)) return false;
+    return await readLinkedIssueAutoMergeLabel(ctx.owner, ctx.repoName, ctx.prNumber) === true;
+}
+
+/**
+ * Journal an eligibility refusal, transient ones included (Ultrafix still active, a state,
+ * plan or review that could not be read), and return its outcome. A PR that never requested
+ * auto-merge is no decision; neither is one whose request is unknown (`linked_issue_unavailable`).
+ */
+export async function refuseForEligibility(
+    ctx: CheckMergeContext, pr: AutoMergeRequestFacts & { headSha: string },
+    { eligibility, reason }: { eligibility: Exclude<AutoMergeEligibility, 'eligible'>; reason: AutoMergeEligibilityReason },
+): Promise<AutoMergeEvaluationOutcome> {
+    const requestKnown = !NOT_REQUESTED_REASONS.has(reason) && reason !== 'linked_issue_unavailable';
+    if (requestKnown && (!DECIDED_BEFORE_LABELS.has(reason) || await autoMergeRequested(ctx, pr))) {
+        await recordCheckMergeDecision({ ...ctx, headSha: pr.headSha }, { arm: false, reason }, 'refused');
+    }
+    return eligibilityRefusalOutcome(eligibility);
+}
+
+/**
+ * Journal a refusal decided outside eligibility: a draft PR that requests auto-merge, or
+ * ProPR work still active on an eligible PR (`requested` already known).
+ */
+export async function recordCheckMergeRefusal(
+    ctx: CheckMergeContext, headSha: string, reason: CheckMergeRefusalReason, pr: AutoMergeRequestFacts | { requested: true },
 ): Promise<void> {
-    if (eligibility !== 'ineligible' || NOT_REQUESTED_REASONS.has(reason)) return;
+    if (!('requested' in pr) && !await autoMergeRequested(ctx, pr)) return;
     await recordCheckMergeDecision({ ...ctx, headSha }, { arm: false, reason }, 'refused');
 }
 

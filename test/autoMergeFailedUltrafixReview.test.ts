@@ -248,3 +248,29 @@ test('an epic PR with a complete plan is refused by a failing review of its head
     });
     assert.deepEqual(result, { eligibility: 'ineligible', reason: 'review_failed' });
 });
+
+test('a review of the head that cannot be read keeps a labelled PR from merging (transient review_unavailable)', async () => {
+    // A failing review of the current head is stored, but the lookup throws: its verdict is unknown.
+    await reviewed({ head: HEAD, score: 6, blockers: 1 });
+    const prInfo = await getPRAutoMergeInfo(OWNER, REPO, PR);
+    const unreadable = async () => { throw new Error('SQLITE_BUSY: database is locked'); };
+    const evaluateWith = (info: typeof prInfo, readHeadReview = unreadable) => evaluateAutoMergeEligibilityWithReason({
+        owner: OWNER, repoName: REPO, prNumber: PR, prInfo: info, log: log as never, readHeadReview,
+    });
+    assert.deepEqual(await evaluateWith(prInfo), { eligibility: 'transient', reason: 'review_unavailable' });
+    assert.deepEqual(await evaluateWith({ ...prInfo, hasLabel: true }), { eligibility: 'transient', reason: 'review_unavailable' });
+    // A PR without a known head cannot have its review read either.
+    assert.deepEqual(await evaluateWith({ ...prInfo, headSha: undefined }, async () => null), { eligibility: 'transient', reason: 'review_unavailable' });
+    // A labelled epic PR with a complete plan is held the same way.
+    const epic = { ...prInfo, hasLabel: true, headBranch: '100-epic-review-plan-abc' };
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason({
+        owner: OWNER, repoName: REPO, prNumber: PR, prInfo: epic, log: log as never, readEpicCompletion: async () => 'complete', readHeadReview: unreadable,
+    }), { eligibility: 'transient', reason: 'review_unavailable' });
+    // A failed loop stays failed when the review cannot be read.
+    await loopEnded('failed');
+    assert.deepEqual(await evaluateWith(await getPRAutoMergeInfo(OWNER, REPO, PR)), { eligibility: 'ineligible', reason: 'ultrafix_failed' });
+    // A PR that never requested auto-merge keeps its reason: no review read is needed.
+    redis.store.clear();
+    github.issueLabels = [];
+    assert.deepEqual(await evaluateWith(await getPRAutoMergeInfo(OWNER, REPO, PR)), { eligibility: 'ineligible', reason: 'no_auto_merge_label' });
+});

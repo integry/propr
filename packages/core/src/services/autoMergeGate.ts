@@ -15,7 +15,7 @@ import {
     type AutoMergePolicyMethod,
 } from '../workflow/autoMergePolicy.js';
 
-export { recordAutoMergeDecisionEvent, type AutoMergeDecisionEventReason } from './autoMergeDecisionEvents.js';
+export { recordAutoMergeDecisionEvent, type AutoMergeDecisionEventReason, type CheckMergeRefusalReason } from './autoMergeDecisionEvents.js';
 
 /** The subset of Octokit the gate uses, so tests can supply a fake GitHub client. */
 export interface AutoMergeGateOctokit {

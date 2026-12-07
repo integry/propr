@@ -30,11 +30,11 @@ import { isProprApp, isProprReviewCheckRun, isProprReviewStatusContext } from '.
 import {
     evaluatePullRequestAutoMerge, resolveDirectMergeMethod, withdrawNativeAutoMergeForUpToDate, withdrawNativeAutoMergeIfUpToDateRequired,
 } from '../services/autoMergeGate.js';
-import { recordCheckMergeDecision, recordEligibilityRefusal, recordPolicyRefusal } from './checkMergeDecision.js';
+import { recordCheckMergeDecision, recordCheckMergeRefusal, recordPolicyRefusal, refuseForEligibility, withEvaluatedHead } from './checkMergeDecision.js';
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
 import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
 import {
-    eligibilityRefusalOutcome, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
+    evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
     type AutoMergeEvaluationOutcome,
 } from './autoMergeEvaluation.js';
 
@@ -101,11 +101,9 @@ interface PRMergeContext extends PRContext {
     prInfo: PRAutoMergeInfo;
 }
 
-/**
- * Determines if a PR should be auto-merged based on labels.
- */
+/** Determines if a PR should be auto-merged based on labels, the Ultrafix result and the review of its head. */
 export async function shouldAutoMergePR(ctx: PRMergeContext): Promise<boolean> {
-    return await evaluateAutoMergeEligibility(ctx) === 'eligible';
+    return await evaluateAutoMergeEligibility({ ...ctx, prInfo: withEvaluatedHead(ctx.prInfo, ctx.headSha) }) === 'eligible';
 }
 
 /**
@@ -219,8 +217,8 @@ async function mergeEvaluatedHead(
     return merged ? 'resolved' : 'inconclusive';
 }
 
-/** The outcome for a PR that cannot be merged at all (unreadable, closed, draft); `null` otherwise. */
-function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo): AutoMergeEvaluationOutcome | null {
+/** The outcome for a PR that cannot be merged at all (unreadable, closed, draft); `null` otherwise. A requested draft is journaled. */
+async function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo & { headSha: string }): Promise<AutoMergeEvaluationOutcome | null> {
     const { owner, repoName, prNumber, log } = ctx;
     if (prInfo.unavailable) {
         log.debug({ owner, repoName, prNumber }, 'PR could not be read, skipping auto-merge for now');
@@ -232,6 +230,7 @@ function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo): AutoMerg
     }
     if (prInfo.isDraft) {
         log.debug({ owner, repoName, prNumber }, 'PR is a draft, skipping auto-merge');
+        await recordCheckMergeRefusal(ctx, prInfo.headSha, 'draft', prInfo);
         return 'resolved';
     }
     return null;
@@ -243,8 +242,8 @@ function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo): AutoMerg
  */
 async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
-    const prInfo = await getPRAutoMergeInfo(owner, repoName, prNumber);
-    const unmergeable = unmergeablePROutcome(ctx, prInfo);
+    const prInfo = withEvaluatedHead(await getPRAutoMergeInfo(owner, repoName, prNumber), headSha);
+    const unmergeable = await unmergeablePROutcome(ctx, prInfo);
     if (unmergeable) return unmergeable;
 
     // `require_up_to_date`: GitHub's own auto-merge would merge a behind head once
@@ -256,11 +255,8 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
 
     const mergeCtx: PRMergeContext = { ...ctx, headSha, prInfo };
 
-    const { eligibility, reason: eligibilityReason } = await evaluateAutoMergeEligibilityWithReason(mergeCtx);
-    if (eligibility !== 'eligible') {
-        await recordEligibilityRefusal(ctx, prInfo.headSha ?? headSha, eligibility, eligibilityReason);
-        return eligibilityRefusalOutcome(eligibility);
-    }
+    const eligibility = await evaluateAutoMergeEligibilityWithReason(mergeCtx);
+    if (eligibility.eligibility !== 'eligible') return refuseForEligibility(ctx, prInfo, { ...eligibility, eligibility: eligibility.eligibility });
 
     const currentPrHead = await getCurrentPRHead(owner, repoName, prNumber);
     if (currentPrHead !== headSha) {
@@ -286,6 +282,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
     const { hasActive, activeTasks, queuedJobs } = await hasActiveTasksForPR(repository, prNumber, options.ignoreWorkIds);
     if (hasActive) {
         log.info({ owner, repoName, prNumber, activeTasks, queuedJobs }, 'Skipping auto-merge - active or queued work in progress for this PR');
+        await recordCheckMergeRefusal(ctx, headSha, 'propr_work_active', { requested: true });
         return 'inconclusive';
     }
 
