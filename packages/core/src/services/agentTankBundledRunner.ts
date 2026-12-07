@@ -26,6 +26,10 @@ import {
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import {
+    entryCapturedAt, freshEntries, retainCachedEntries, toCachedSnapshot,
+    type BundledRunResult, type CachedSnapshot, type MeasuredRun,
+} from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import {
     evaluateBundledAvailability,
@@ -94,26 +98,6 @@ const CONFIG_BOOTSTRAP = [
  */
 const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
 
-/**
- * One Agent Tank run: the per-provider snapshots plus which configured account
- * each one actually describes.
- */
-interface BundledRunResult {
-    agents: Record<string, AgentStatusResponse>;
-    /**
-     * Provider key -> the alias of the enabled agent whose credentials were
-     * mounted for that provider. Agent Tank knows only providers, so this is the
-     * ONLY record of which configured account the numbers belong to: the
-     * generated id is the provider key, so two accounts of the same provider are
-     * indistinguishable from the snapshot itself.
-     */
-    aliases: Record<string, string>;
-}
-
-interface CachedSnapshot extends BundledRunResult {
-    capturedAt: number;
-}
-
 /** One entry of the generated Agent Tank `agents` array. */
 export interface BundledAgentTankEntry {
     /** Agent Tank provider key (`claude`, `codex`, `agy`). */
@@ -139,7 +123,7 @@ interface BundledCredentialSource {
 
 /** A run that started nothing (remote probe throttled, capacity busy, idle drain): the cache stays as it is. */
 const SKIPPED = 'skipped' as const;
-type BundledRunOutcome = BundledRunResult | undefined | typeof SKIPPED;
+type BundledRunOutcome = MeasuredRun | undefined | typeof SKIPPED;
 
 let cached: CachedSnapshot | undefined;
 // Coalesces concurrent refresh requests onto a single container run. Without
@@ -556,10 +540,11 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
     const run = await runRemoteBundledProbes(sources, options);
     if (run.issue) lastProbeIssue = run.issue;
     if (run.results.length > 0) {
-        return run.results.reduce<BundledRunResult>((merged, result) => ({
+        const measured = run.results.reduce<BundledRunResult>((merged, result) => ({
             agents: { ...merged.agents, ...parseBundledAgentTankOutput(result.stdout) },
             aliases: { ...merged.aliases, ...result.aliases },
         }), { agents: {}, aliases: {} });
+        return { ...measured, retained: retainCachedEntries(cached, run.retained) };
     }
     return run.skipped ? SKIPPED : undefined;
 }
@@ -573,9 +558,13 @@ export function getCachedBundledStatuses(
     return Date.now() - cached.capturedAt <= maxAge ? cached.agents : undefined;
 }
 
-/** Cache-only read bounded by the delta freshness window. */
+/**
+ * Cache-only read bounded by the delta freshness window. Each entry is judged
+ * by its own measurement time: an entry kept from an earlier probe of another
+ * runtime is left out instead of hiding the entries measured just now.
+ */
 export function getBundledStatusesForDelta(): Record<string, AgentStatusResponse> | undefined {
-    return getCachedBundledStatuses({ maxAgeMs: DELTA_FRESHNESS_MS });
+    return cached ? freshEntries(cached, DELTA_FRESHNESS_MS, Date.now()) : undefined;
 }
 
 /**
@@ -594,7 +583,6 @@ export function getBundledStatusForAlias(
 ): AgentStatusResponse | undefined {
     if (!cached) return undefined;
     const maxAge = options.maxAgeMs ?? DELTA_FRESHNESS_MS;
-    if (Date.now() - cached.capturedAt > maxAge) return undefined;
     const provider = Object.entries(cached.aliases)
         .find(([, snapshotAlias]) => snapshotAlias === alias)?.[0];
     if (!provider) {
@@ -602,6 +590,8 @@ export function getBundledStatusForAlias(
             'No bundled Agent Tank snapshot belongs to this alias');
         return undefined;
     }
+    // Each runtime is probed on its own schedule: judge this entry by its own measurement time.
+    if (Date.now() - entryCapturedAt(cached, provider) > maxAge) return undefined;
     return cached.agents[provider];
 }
 
@@ -651,10 +641,12 @@ export async function refreshBundledStatuses(
         inFlight = runBundledAgentTank({ operator: options.operator })
             .then(result => {
                 // Only replace the cache on success: a transient container failure
-                // should not blank out a perfectly good recent snapshot.
+                // should not blank out a perfectly good recent snapshot, and a
+                // runtime left unmeasured in this run keeps its own entry.
                 if (result && result !== SKIPPED) {
-                    cached = { ...result, capturedAt: Date.now() };
+                    cached = toCachedSnapshot(result, Date.now());
                     lastProbeIssue = undefined;
+                    return { agents: cached.agents, aliases: cached.aliases };
                 }
                 return result;
             })

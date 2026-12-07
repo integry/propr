@@ -50,7 +50,7 @@ await mock.module('../packages/core/src/config/configManager.js', {
 
 const {
     bundledAgentTankAvailability, canRunBundledAgentTank, clearBundledAgentTankCache, getBundledAgentTankProbeIssue,
-    getBundledStatusForAlias, refreshBundledStatuses,
+    getBundledStatusForAlias, getBundledStatusesForDelta, refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
 const { REMOTE_AGENT_TANK_DIR } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
@@ -325,6 +325,71 @@ test('remote probes keep the cache and run at most once per interval unless an o
     // The Settings refresh button is not held back.
     assert.ok(await refreshBundledStatuses({ force: true, operator: true }));
     assert.equal(stub.calls.acquired.length, 2);
+});
+
+/** Claude on Sprites, Codex on Fly Machines: each runtime is probed, and throttled, on its own. */
+function useSpritesAndFly(stub: ReturnType<typeof spriteStub>, api: MachinesApi): void {
+    const fly = flyConfig();
+    setBundledTransportDependencies({
+        dockerAvailable: () => false,
+        runtimeOf: async agentConfig => agentConfig.type === 'codex' ? 'fly-machines' : 'sprites',
+        remoteBackend: runtime => runtime === 'fly-machines'
+            ? { runtime, start: request => startFlyLogin(api, fly, request, { pollMs: 1 }) }
+            : { runtime, start: request => startSpriteLogin(stub.pool, request) },
+    });
+}
+
+test('a runtime skipped inside its interval keeps its cached entry while another runtime replaces its own', async (t) => {
+    process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = String(15 * 60_000);
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    // Provisioning the first Sprite takes minutes, so the Fly probe starts later than the Sprite probe.
+    const acquire = stub.pool.acquire;
+    stub.pool.acquire = async (...args) => {
+        if (stub.calls.acquired.length === 0) clock += 5 * 60_000;
+        return acquire(...args);
+    };
+    const { api, calls } = machinesStub();
+    useSpritesAndFly(stub, api);
+
+    const codex = { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null };
+    const claude = { name: 'claude', usage: { session: { percent: 42 } }, error: null };
+    assert.deepEqual(await refreshBundledStatuses(), { claude, codex });
+    assert.equal(stub.calls.acquired.length, 1);
+    assert.equal(calls.created.length, 1);
+    const codexMeasuredAt = clock;
+
+    // Past the Sprite interval, still inside the Fly one: only Sprites probes.
+    clock += 15 * 60_000 - 4 * 60_000;
+    const agents = await refreshBundledStatuses();
+    assert.equal(stub.calls.acquired.length, 2, 'the Sprite probed again');
+    assert.equal(calls.created.length, 1, 'the Fly probe was skipped');
+    assert.deepEqual(agents, { claude, codex }, 'the skipped runtime keeps its snapshot');
+    // Provenance survives, and the kept entry keeps its original measurement time.
+    assert.deepEqual(getBundledStatusForAlias('codex', { maxAgeMs: clock - codexMeasuredAt }), codex);
+    assert.equal(getBundledStatusForAlias('codex'), undefined, 'not fresh enough for a per-call delta');
+    assert.deepEqual(getBundledStatusForAlias('claude'), claude);
+    assert.deepEqual(getBundledStatusesForDelta(), { claude }, 'the kept entry does not pass for a new measurement');
+});
+
+test('a runtime whose probe fails keeps its cached entry while another runtime replaces its own', async () => {
+    const stub = spriteStub();
+    const { api } = machinesStub();
+    useSpritesAndFly(stub, api);
+    const first = await refreshBundledStatuses({ force: true });
+    assert.ok(first?.codex);
+
+    api.create = async () => { throw new Error('Fly API unavailable'); };
+    const agents = await refreshBundledStatuses({ force: true });
+    assert.equal(stub.calls.acquired.length, 2);
+    assert.deepEqual(agents, first, 'a failed Fly probe does not erase the Codex snapshot');
+    assert.deepEqual(getBundledStatusForAlias('codex', { maxAgeMs: 60 * 60_000 }), first.codex);
+
+    // A different account configured for the provider is never answered from the kept entry.
+    configuredAgents = [configuredAgents[0], agent({ alias: 'codex-work', type: 'codex', configPath: codexHome })];
+    assert.deepEqual(Object.keys(await refreshBundledStatuses({ force: true }) ?? {}), ['claude']);
+    assert.equal(getBundledStatusForAlias('codex-work', { maxAgeMs: 60 * 60_000 }), undefined);
 });
 
 test('no remote probe starts while the instance drains for an idle stop', async () => {

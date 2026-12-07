@@ -44,6 +44,12 @@ export interface RemoteBundledRun {
     results: Array<{ stdout: string; aliases: Record<string, string> }>;
     /** At least one runtime started nothing (throttled, no capacity, idle drain). */
     skipped: boolean;
+    /**
+     * Provider key -> alias of each account whose runtime produced no new
+     * measurement this run (skipped or failed). Its previous snapshot is still
+     * the latest one, so the runner keeps it instead of dropping it.
+     */
+    retained: Record<string, string>;
     /** Why a runtime produced nothing, for Settings and `propr doctor`. */
     issue?: string;
 }
@@ -144,13 +150,14 @@ export async function runRemoteBundledProbes(
     }
     if (groups.size === 0) logger.warn({ reason: [...issues].join(' ') }, 'Bundled Agent Tank cannot run here');
 
-    const run: RemoteBundledRun = { results: [], skipped: false };
+    const run: RemoteBundledRun = { results: [], skipped: false, retained: {} };
     for (const group of groups.values()) {
         const outcome = await runGroup(group.backend, group.sources, operator);
         if (outcome.status === 'ok') run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases });
         else {
             if (outcome.status === 'skipped') run.skipped = true;
             if (outcome.issue) issues.add(outcome.issue);
+            for (const source of group.sources) run.retained[source.entry.provider] = source.entry.alias;
         }
     }
     if (issues.size) run.issue = [...issues].join(' ');
