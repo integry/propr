@@ -1,4 +1,6 @@
-import { createCipheriv, createDecipheriv, createHash, createPrivateKey, generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:crypto';
+import {
+    createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, type KeyObject
+} from 'node:crypto';
 import type { Knex } from 'knex';
 import { publicKeyFingerprint } from './runnerKeys.js';
 
@@ -82,7 +84,34 @@ async function hostPrivateKey(database: Knex, environment: NodeJS.ProcessEnv): P
     await getOrCreateRunnerHostKey(database, environment);
     const row = await database<HostKeyRow>('runner_host_keys').where({ id: HOST_KEY_ID }).first();
     if (!row) throw new Error('The runner host key is missing');
-    return createPrivateKey({ key: unseal(row.private_key_sealed, environment), format: 'pem' });
+    let privateKey: KeyObject;
+    try {
+        privateKey = createPrivateKey({ key: unseal(row.private_key_sealed, environment), format: 'pem' });
+    } catch (error) {
+        if (error instanceof Error && error.message.startsWith('The runner host key')) throw error;
+        throw new Error('The stored runner host private key cannot be loaded; restore the original key');
+    }
+    const derived = String(createPublicKey(privateKey).export({ type: 'spki', format: 'pem' })).trim();
+    if (derived !== row.public_key.trim()) {
+        throw new Error('The stored runner host private key does not match its public key; restore the original key');
+    }
+    return privateKey;
+}
+
+/**
+ * The instance host key, after proving this instance can use it: the sealed
+ * private key is unsealed with the current credential root, loaded, and
+ * checked against the stored public key. Use this before handing the public
+ * key to a runner to pin, so a runner never pins a key this instance cannot
+ * sign with (for example after the credential root was lost or changed).
+ */
+export async function requireUsableRunnerHostKey(
+    database: Knex,
+    environment: NodeJS.ProcessEnv = process.env
+): Promise<RunnerHostKey> {
+    const hostKey = await getOrCreateRunnerHostKey(database, environment);
+    await hostPrivateKey(database, environment);
+    return hostKey;
 }
 
 /** Sign a runner's challenge with the host key, proving this is the instance it pinned. */

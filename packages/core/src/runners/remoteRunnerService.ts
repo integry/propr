@@ -13,7 +13,7 @@ import logger from '../utils/logger.js';
 import { fenceAgentRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
 import { INSTANCE_SYSTEM_AUDIT_ACTOR, writeInstanceAudit, type InstanceAuditParty } from '../services/instanceAudit.js';
 import { closeRunnerConnections } from './runnerConnections.js';
-import { getOrCreateRunnerHostKey } from './runnerHostKey.js';
+import { requireUsableRunnerHostKey } from './runnerHostKey.js';
 import { constantTimeEqual, parseRunnerPublicKey, verifyRunnerSignature } from './runnerKeys.js';
 import {
     RemoteRunnerError, invalid, normalizeId, normalizeKind, normalizeLabels, normalizeName, normalizeTtl, optionalText
@@ -278,11 +278,21 @@ export class RemoteRunnerService {
             }
             const token = newToken(id);
             const expiresAt = new Date(this.now() + ttl).toISOString();
-            await trx('runners').where({ id }).update({
+            // Conditional on `pending`: the read above does not lock the row,
+            // so an enrolment or revocation committing in between must make
+            // this miss rather than restore a token on an active or revoked row.
+            const updated = await trx('runners').where({ id, state: 'pending' }).update({
                 enrolment_token_hash: hashToken(token),
                 enrolment_token_expires_at: expiresAt,
                 updated_at: this.nowIso()
             });
+            if (updated !== 1) {
+                const current = await this.requireRow(trx, id);
+                if (current.state === 'active') {
+                    throw new RemoteRunnerError('This runner is already enrolled; revoke it and create a new runner to enrol another machine', 409, 'RUNNER_ALREADY_ENROLLED');
+                }
+                throw new RemoteRunnerError('This runner has been revoked', 409, 'RUNNER_REVOKED');
+            }
             await writeInstanceAudit(trx, { actor, target: runnerParty(row), action });
             return { runner: toRunner(await this.requireRow(trx, id)), enrolment: { token, expiresAt } };
         });
@@ -300,9 +310,11 @@ export class RemoteRunnerService {
         if (!publicKey) throw invalid('publicKey must be an Ed25519 public key (SPKI PEM or base64 DER)', 'INVALID_RUNNER_PUBLIC_KEY');
         const runnerId = tokenRunnerId(token);
         if (!runnerId) throw TOKEN_REFUSED();
-        // Resolve the host key before consuming the token, so a missing
-        // credential root does not burn a one-time token.
-        const hostKey = await getOrCreateRunnerHostKey(this.database, this.environment);
+        // Resolve the host key and prove it is usable (the private key unseals
+        // with the current credential root and matches) before consuming the
+        // token, so a missing or changed root does not burn a one-time token
+        // or let a runner pin a key this instance cannot sign with.
+        const hostKey = await requireUsableRunnerHostKey(this.database, this.environment);
         const presented = hashToken(token);
         await this.database.transaction(async trx => {
             const row = await this.row(trx, runnerId);

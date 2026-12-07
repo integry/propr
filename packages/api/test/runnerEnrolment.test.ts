@@ -137,6 +137,37 @@ describe('runner enrolment', () => {
         await refusedWith(service.rotateEnrolmentToken(admin, 'expiry'), 'RUNNER_ALREADY_ENROLLED');
     });
 
+    test('an existing host key that the current credential root cannot unseal refuses enrolment and keeps the token', async () => {
+        // The instance already holds a host key sealed under the original root.
+        const first = await service.createRunner(admin, { name: 'Earlier', id: 'earlier' });
+        const pinned = await service.enrol({ token: first.enrolment.token, publicKey: runnerKeys().publicKey });
+        const { enrolment } = await service.createRunner(admin, { name: 'After restart', id: 'after-restart' });
+
+        for (const restarted of [
+            { PROPR_CREDENTIAL_ENCRYPTION_KEY: 'a-different-root' } as NodeJS.ProcessEnv,
+            {} as NodeJS.ProcessEnv
+        ]) {
+            const broken = new RemoteRunnerService({ database, environment: restarted, now: () => clock });
+            await assert.rejects(broken.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey }), /runner host key/);
+            const runner = await service.getRunner('after-restart');
+            assert.equal(runner?.state, 'pending');
+            assert.equal(runner?.publicKeyFingerprint, null);
+            assert.equal(runner?.enrolmentTokenExpiresAt, enrolment.expiresAt);
+        }
+
+        // A host private key that no longer matches the stored public key is refused too.
+        const original = await database('runner_host_keys').where({ id: 'instance' }).first();
+        await database('runner_host_keys').where({ id: 'instance' }).update({ public_key: runnerKeys().publicKey.trim() });
+        await assert.rejects(service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey }), /does not match/);
+        assert.equal((await service.getRunner('after-restart'))?.state, 'pending');
+        await database('runner_host_keys').where({ id: 'instance' }).update({ public_key: original.public_key });
+
+        // With the original root restored the same token still enrols, against the same host key.
+        const result = await service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey });
+        assert.equal(result.hostKey, pinned.hostKey);
+        assert.deepEqual(await auditActions(), ['runner_created', 'runner_enrolled', 'runner_created', 'runner_enrolled']);
+    });
+
     test('malformed and forged tokens and non-Ed25519 keys are refused', async () => {
         const { enrolment } = await service.createRunner(admin, { name: 'Forged', id: 'forged' });
         const keys = runnerKeys();
@@ -322,6 +353,65 @@ describe('provisioned runners', () => {
             { actor_github_user_id: 'system', action: 'runner_enrolment_token_minted' },
             { actor_github_user_id: `runner:${runner.id}`, action: 'runner_enrolled' },
         ]);
+    });
+});
+
+describe('enrolment token minting races', () => {
+    type RowReader = { row: (trx: Knex, id: string) => Promise<unknown> };
+
+    /** Apply `effect` right after the first read of the runner, handing back the stale snapshot (read committed). */
+    function raceAfterFirstRead(target: RemoteRunnerService, effect: (trx: Knex, id: string) => Promise<unknown>): () => boolean {
+        const reader = target as unknown as RowReader;
+        const original = reader.row.bind(target);
+        let raced = false;
+        reader.row = async (trx, id) => {
+            const snapshot = await original(trx, id);
+            if (!raced) {
+                raced = true;
+                await effect(trx, id);
+            }
+            return snapshot;
+        };
+        return () => raced;
+    }
+
+    test('a rotation that loses the race to an enrolment returns no token and writes none', async () => {
+        await service.createRunner(admin, { name: 'Rotating', id: 'rotating' });
+        const before = await database('runners').where({ id: 'rotating' }).first();
+        const keys = runnerKeys();
+        const raced = raceAfterFirstRead(service, (trx, id) => trx('runners').where({ id, state: 'pending' }).update({
+            public_key: keys.publicKey,
+            public_key_fingerprint: 'rotating-fingerprint',
+            state: 'active',
+            enrolment_token_hash: null,
+            enrolment_token_expires_at: null,
+            enrolled_at: new Date(clock).toISOString()
+        }));
+        await refusedWith(service.rotateEnrolmentToken(admin, 'rotating'), 'RUNNER_ALREADY_ENROLLED');
+        assert.equal(raced(), true);
+        // The refused rotation rolls back with the simulated enrolment that ran
+        // inside its transaction; what matters is that it wrote no new token.
+        const row = await database('runners').where({ id: 'rotating' }).first();
+        assert.equal(row.enrolment_token_hash, before.enrolment_token_hash);
+        assert.equal(row.enrolment_token_expires_at, before.enrolment_token_expires_at);
+        assert.deepEqual(await auditActions(), ['runner_created']);
+    });
+
+    test('a core mint that loses the race to a revocation returns no token and writes none', async () => {
+        const { runner } = await service.provisionRunner({ name: 'cloud-race', providerPlugin: 'acme-cloud' });
+        const before = await database('runners').where({ id: runner.id }).first();
+        const raced = raceAfterFirstRead(service, (trx, id) => trx('runners').where({ id }).update({
+            state: 'revoked',
+            enrolment_token_hash: null,
+            enrolment_token_expires_at: null,
+            revoked_at: new Date(clock).toISOString()
+        }));
+        await refusedWith(service.mintEnrolmentToken(runner.id), 'RUNNER_REVOKED');
+        assert.equal(raced(), true);
+        const row = await database('runners').where({ id: runner.id }).first();
+        assert.equal(row.enrolment_token_hash, before.enrolment_token_hash);
+        assert.equal(row.enrolment_token_expires_at, before.enrolment_token_expires_at);
+        assert.deepEqual(await auditActions(), ['runner_provisioned']);
     });
 });
 
