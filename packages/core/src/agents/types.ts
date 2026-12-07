@@ -109,6 +109,12 @@ export interface AgentTaskOptions {
      * ones. Worker-built only; never read from issue text or customer input.
      */
     extensions?: AgentExtensionRequest | null;
+    /**
+     * Set by the extension launch when it filtered the run's library items for
+     * a runner and none remained: the launch is still the run's agent launch,
+     * so placement keeps the run on runners that filter its items the same way.
+     */
+    extensionRuntimeFiltered?: boolean;
     worktreePath: string;
     issueRef: IssueRef;
     issueDetails?: IssueDetails;

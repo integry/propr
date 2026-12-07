@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { assertToolPolicySupported, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import logger from '../../utils/logger.js';
@@ -130,7 +130,7 @@ export class PiAgent implements Agent {
             const invocation = this.buildRunSpec({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
             const sessionReporter = createSessionReporter(onSessionId, goalSession);
             const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
-                agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: this.diagnosticContext(invocation),
+                agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: this.diagnosticContext(invocation),
                 timeout: this.timeoutMs, cwd: worktreePath, ...sessionReporter.streamOptions, onContainerId, worktreePath, taskId,
                 stdinData: prompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv },
                 streamToRedis: true, streamStderrToRedis: true, preserveOutputOnTimeout: true, model: effectiveModel,

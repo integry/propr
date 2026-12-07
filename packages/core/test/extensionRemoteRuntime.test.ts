@@ -8,7 +8,8 @@ import path from 'node:path';
 import type { ExtensionLibraryInput, ExtensionLibraryServer, ExtensionLibraryServerInput, ResolvedExtensionSet } from '@propr/shared';
 import { extensionTestResources } from './helpers/extensionTestResources.js';
 import { ExtensionLibraryStore } from '../src/extensions/extensionProfileStore.js';
-import { executeWithExtensions, currentExtensionLaunch } from '../src/extensions/extensionLaunch.js';
+import { executeWithExtensions, currentExtensionLaunch, isExtensionAgentLaunch } from '../src/extensions/extensionLaunch.js';
+import { extensionRuntimeFilterForRun } from '../src/extensions/extensionLaunchContext.js';
 import { taskRunExtensionRequest } from '../src/extensions/extensionRunResolution.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass, type ExtensionRuntimeSupport } from '../src/extensions/extensionRuntimeSupport.js';
 import type { AgentConfig, AgentExecutionResult, AgentExtensionRequest, AgentTaskOptions } from '../src/agents/types.js';
@@ -46,13 +47,15 @@ async function fixture(t: TestContext) {
   const run = async (extensions: AgentExtensionRequest, runtimeSupport?: ExtensionRuntimeSupport, fence?: (launch: ReturnType<typeof currentExtensionLaunch>) => void) => {
     const taskId = randomUUID();
     await database('tasks').insert({ task_id: taskId });
-    let launched: { prepared: AgentTaskOptions; launch: ReturnType<typeof currentExtensionLaunch> } | undefined;
+    let launched: { prepared: AgentTaskOptions; launch: ReturnType<typeof currentExtensionLaunch>; filter: ReturnType<typeof extensionRuntimeFilterForRun> } | undefined;
     const options: AgentTaskOptions = { extensions, taskId, issueRef: { repoOwner: 'team', repoName: 'repo', number: 1 }, worktreePath: root, prompt: 'Run', githubToken: '' };
     const returned: AgentExecutionResult = await executeWithExtensions(claude, options, async prepared => {
       const launch = currentExtensionLaunch();
       fence?.(launch);
       if (launch) await launch.beforeLaunch();
-      launched = { prepared, launch };
+      // The filter placement sees for the agent's own launch, flagged as every agent caller flags it.
+      const filter = extensionRuntimeFilterForRun({ taskId: prepared.taskId, extensionAgentLaunch: isExtensionAgentLaunch(prepared) });
+      launched = { prepared, launch, filter };
       return result;
     }, store, runtimeSupport ? { runtimeSupport } : {});
     const history = await database('task_history').where({ task_id: taskId });
@@ -97,6 +100,10 @@ test('auto-applied items a remote runtime cannot apply are dropped with a note; 
   assert.equal(none.launched.launch, undefined);
   assert.equal(none.launched.prepared.extensions, null);
   assert.match(none.returned.extensionNotice!, /skill bundle "release-notes"/);
+  // Its items were still filtered for this runner: the agent launch stays bound to it for placement.
+  assert.equal(isExtensionAgentLaunch(none.launched.prepared), true);
+  assert.equal(none.launched.filter?.runner, 'sprites');
+  assert.deepEqual(none.launched.filter?.classes, ['skills', 'remoteMcp']);
 });
 
 test('explicitly added items a remote runtime cannot apply refuse the run with the capability error naming them', async t => {
@@ -222,4 +229,14 @@ test('a Docker runtime registered with fewer extension classes drops auto-applie
   await assert.rejects(run({ ...issueTask(), servers: ['manual'] }, undefined, () => { launched = true; }),
     (error: Error & { capability?: string }) => error.name === 'AgentRuntimeCapabilityError' && error.capability === 'remote_mcp' && /"manual"/.test(error.message));
   assert.equal(launched, false);
+});
+
+test('every agent caller flags its launch as the extension launch when all items were dropped for the runner', async () => {
+  assert.equal(isExtensionAgentLaunch({ extensions: null }), false);
+  assert.equal(isExtensionAgentLaunch({ extensions: null, extensionRuntimeFiltered: true }), true);
+  for (const agent of ['Claude', 'Codex', 'OpenCode', 'Vibe', 'Antigravity', 'Pi']) {
+    const source = await fs.readFile(new URL(`../src/agents/impl/${agent}Agent.ts`, import.meta.url), 'utf8');
+    assert.match(source, /extensionAgentLaunch: isExtensionAgentLaunch\(options\)/, agent);
+    assert.doesNotMatch(source, /extensionAgentLaunch: !!options\.extensions/, agent);
+  }
 });

@@ -27,6 +27,15 @@ export { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { closeExtensionGrantSessions } from './mcpUpstreamSessions.js';
 
+/**
+ * Whether the agent's own launch is the extension launch of its task: it
+ * carries library items, or its items were all dropped for the runner they
+ * were filtered for (placement must still honour that filter).
+ */
+export function isExtensionAgentLaunch(options: Pick<AgentTaskOptions, 'extensions' | 'extensionRuntimeFiltered'>): boolean {
+  return !!options.extensions || options.extensionRuntimeFiltered === true;
+}
+
 /** The launch context of a run's extension request, before any resolution. */
 function launchContextFor(config: Pick<AgentConfig, 'alias' | 'type' | 'cliVersionResolved'>, options: AgentTaskOptions, maxServers: number = EXTENSION_LIMITS.servers): ExtensionLaunchContext {
   const request = options.extensions!;
@@ -164,7 +173,7 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   if (set.skipped.length || set.omitted.length) logger.info({ taskId: options.taskId, skipped: set.skipped, omitted: set.omitted }, 'Some extension library items were not applied to this run');
   if (!set.servers.length && !set.skills.length) {
     // Nothing to carry: only a run that dropped items for this runner is bound to its support.
-    return withNotice(dropped ? extensionRuntimeFilterContext.run(filter, () => execute({ ...options, extensions: null })) : execute({ ...options, extensions: null }));
+    return withNotice(dropped ? extensionRuntimeFilterContext.run(filter, () => execute({ ...options, extensions: null, extensionRuntimeFiltered: true })) : execute({ ...options, extensions: null }));
   }
   const launchServers = set.servers;
   const skillBundles = set.skills.map(s => s.bundle);
