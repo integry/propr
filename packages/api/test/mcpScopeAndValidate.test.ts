@@ -54,6 +54,7 @@ test('the /scope and /validate MCP tools post the hand-typed commands and follow
     return { data: { ...restComment(comment) } };
   };
   const posted: string[] = [];
+  const listedPages: number[] = [];
   const github = {
     graphql: async () => { throw new Error('No GraphQL expected'); },
     request: async (route: string, args: Args) => {
@@ -63,7 +64,10 @@ test('the /scope and /validate MCP tools post the hand-typed commands and follow
       if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}/comments') {
         const perPage = Number(args.per_page ?? 30);
         const page = Number(args.page ?? 1);
-        return { data: comments.slice((page - 1) * perPage, page * perPage).map(restComment) };
+        // GitHub's `since` keeps comments updated at or after it; these fixtures are never edited after creation.
+        const since = args.since ? Date.parse(String(args.since)) : -Infinity;
+        listedPages.push(page);
+        return { data: comments.filter(comment => Date.parse(comment.createdAt) >= since).slice((page - 1) * perPage, page * perPage).map(restComment) };
       }
       if (route === 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}') {
         const found = comments.find(comment => comment.id === Number(args.comment_id));
@@ -259,8 +263,11 @@ test('the /scope and /validate MCP tools post the hand-typed commands and follow
       const stale = await mutate('validate_review_findings', { ...pull, findings: ['F20'], expectedHead: 'f'.repeat(40) });
       assert.equal(stale.result.error.code, 'STALE_HEAD');
       assert.equal(stale.result.error.stage, 'precondition');
-      const denied = await mutate('validate_review_findings', { ...pull }, principalWith(['read', 'review'])).catch((error: { code?: string }) => ({ thrown: error.code }));
-      assert.equal(denied.thrown ?? denied.result?.error?.code, 'INSUFFICIENT_SCOPE');
+      // Execute and review scope, like record_scope_decision: either one alone is refused.
+      for (const scopes of [['read', 'review'], ['read', 'execute']]) {
+        const denied = await mutate('validate_review_findings', { ...pull, findings: ['F20'] }, principalWith(scopes)).catch((error: { code?: string }) => ({ thrown: error.code }));
+        assert.equal(denied.thrown ?? denied.result?.error?.code, 'INSUFFICIENT_SCOPE', `scopes ${scopes.join(', ')}`);
+      }
       await assert.rejects(call('validate_review_findings', { ...pull, findings: ['X1'], idempotencyKey: 'validate-bad-shape' }));
       assert.equal(posted.length, before, 'a refused validation must post nothing');
     });
@@ -321,6 +328,40 @@ test('the /scope and /validate MCP tools post the hand-typed commands and follow
         assert.equal(refusedComment.result.error.details.tool, expected);
       }
       assert.equal(posted.length, before);
+    });
+
+    await t.test('a conversation longer than one scan still reaches the review, the decision and its acknowledgement', async () => {
+      // 2,000 older comments push everything this test needs past the first 20 pages of 100.
+      const filler = Array.from({ length: 2000 }, (_, index) => ({ id: 100_000 + index, body: `Older note ${index}.`, createdAt: minutesAgo(10 * 24 * 60 - index / 100), author: USER }));
+      const saved = [...comments];
+      comments.unshift(...filler);
+      try {
+        // The review offering F20 lies beyond the cutoff: naming it is accepted, not FINDINGS_UNAVAILABLE.
+        const validate = await mutate('validate_review_findings', { ...pull, findings: ['F20'] });
+        assert.equal(validate.state, 'posted', JSON.stringify(validate.result?.error));
+        assert.deepEqual(validate.result.findingIds, ['F20']);
+
+        const receipt = await mutate('record_scope_decision', { ...pull, decision: 'Keep the long thread tidy.' });
+        const comment = comments.find(item => item.id === receipt.result.commentId)!;
+        assert.deepEqual(await intake(comment), { state: 'handled' });
+        listedPages.length = 0;
+        const done = await call('get_operation', { operationId: receipt.operationId });
+        assert.equal(done.state, 'completed');
+        assert.equal(done.targetState.bound, true);
+        assert.ok(listedPages.length > 0 && Math.max(...listedPages) === 1, 'the acknowledgement is found without rereading the older history');
+        const single = await call('get_pull_request_discussion', { ...pull, commentId: comment.id });
+        assert.equal(single.comments[0].scopeDecision, true);
+
+        // A /scope comment followed by more comments than one scan reads, with no acknowledgement among them:
+        // the scan cannot rule one out further on, so the marker is unknown rather than false.
+        const early = { id: 99_999, body: '/scope An early decision.', createdAt: minutesAgo(11 * 24 * 60), author: USER };
+        comments.unshift(early);
+        const first = await call('get_pull_request_discussion', { ...pull, limit: 1 });
+        assert.equal(first.comments[0].id, early.id);
+        assert.equal(first.comments[0].scopeDecision, null);
+      } finally {
+        comments.splice(0, comments.length, ...saved);
+      }
     });
 
     head = 'b'.repeat(40);

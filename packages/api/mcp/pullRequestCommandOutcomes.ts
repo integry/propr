@@ -24,22 +24,37 @@ export interface ConversationComment {
   user?: { login?: string } | null;
 }
 
-/** Pages of 100 read when the whole conversation is needed (scope acknowledgements, open findings). */
+/** Pages of 100 read in one scan (scope acknowledgements, open findings) before it stops and reports itself incomplete. */
 export const MAX_CONVERSATION_PAGES = 20;
 
-/** Every conversation comment of a pull request, oldest first, up to `MAX_CONVERSATION_PAGES` pages. */
-export async function readConversation(principal: McpPrincipal, target: { repository: string; pullRequest: number }): Promise<ConversationComment[]> {
+/**
+ * Conversation comments of a pull request, oldest first. `since` narrows the
+ * scan to comments created or edited at or after that time (GitHub filters on
+ * `updated_at`, which is never earlier than `created_at`), so a read that only
+ * needs what followed a known comment does not start at the oldest one.
+ * `complete` is false when the scan stopped at `MAX_CONVERSATION_PAGES` with
+ * comments left unread: a comment missing from such a read may still exist.
+ */
+export async function readConversation(
+  principal: McpPrincipal, target: { repository: string; pullRequest: number }, options: { since?: string } = {},
+): Promise<{ comments: ConversationComment[]; complete: boolean }> {
   const [owner, repo] = target.repository.split('/');
   const comments: ConversationComment[] = [];
   for (let page = 1; page <= MAX_CONVERSATION_PAGES; page++) {
     const { data } = await principal.github.request('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-      owner, repo, issue_number: target.pullRequest, per_page: 100, page,
+      owner, repo, issue_number: target.pullRequest, per_page: 100, page, ...(options.since ? { since: options.since } : {}),
     }) as { data: ConversationComment[] };
     const list = Array.isArray(data) ? data : [];
     comments.push(...list);
-    if (list.length < 100) break;
+    if (list.length < 100) return { comments, complete: true };
   }
-  return comments;
+  return { comments, complete: false };
+}
+
+/** The earliest valid `created_at` among `comments`, as an ISO timestamp; undefined when none has one. */
+function earliestCreated(comments: ReadonlyArray<ConversationComment>): string | undefined {
+  const times = comments.map(comment => Date.parse(comment.created_at ?? '')).filter(Number.isFinite);
+  return times.length ? new Date(Math.min(...times)).toISOString() : undefined;
 }
 
 /** The decision of a `/scope` command comment, or null when the comment is not one (or names no decision). */
@@ -64,9 +79,13 @@ export function scopeDecisionState(comment: ConversationComment, conversation: r
 /**
  * Mark the `/scope` comments of a discussion page: `scopeDecision` is true on a
  * decision in force and false on a `/scope` comment that was never acknowledged
- * or was unbound by an edit. Other comments are left unmarked. The whole
- * conversation is read only when the page holds a `/scope` comment, because the
- * acknowledgement may sit on another page.
+ * or was unbound by an edit. Other comments are left unmarked. The conversation
+ * is read only when the page holds a `/scope` comment, because the
+ * acknowledgement may sit on another page, and only from the earliest such
+ * comment on (an acknowledgement always follows its command). When that read
+ * stops before the end without finding an acknowledgement, `scopeDecision` is
+ * null: the scan cannot tell an unacknowledged comment from one acknowledged
+ * further on.
  */
 export async function markScopeDecisions(
   principal: McpPrincipal, target: { repository: string; pullRequest: number },
@@ -74,10 +93,11 @@ export async function markScopeDecisions(
 ): Promise<void> {
   const scopeIndexes = page.flatMap((comment, index) => scopeCommandText(comment.body) !== null ? [index] : []);
   if (scopeIndexes.length === 0) return;
-  const conversation = await readConversation(principal, target);
+  const { comments: conversation, complete } = await readConversation(principal, target, { since: earliestCreated(scopeIndexes.map(index => page[index])) });
   for (const index of scopeIndexes) {
     // The page body is the one the digest must match; the conversation read may be a moment newer.
-    projected[index].scopeDecision = scopeDecisionState(page[index], conversation) === 'bound';
+    const state = scopeDecisionState(page[index], conversation);
+    projected[index].scopeDecision = state === 'none' && !complete ? null : state === 'bound';
   }
 }
 
@@ -99,8 +119,16 @@ export async function observeScopeDecision(
   deps: ToolDeps, principal: McpPrincipal, target: { repository: string; pullRequest: number; commentId: number },
 ): Promise<ScopeDecisionObservation> {
   const [owner, repo] = target.repository.split('/');
-  const conversation = await readConversation(principal, target);
-  const comment = conversation.find(item => item.id === target.commentId);
+  // The command comment itself, then only what followed it: the acknowledgement
+  // is posted after the command, however long the conversation was before it.
+  // A scan that stops early without the acknowledgement stays pending.
+  let comment: ConversationComment | undefined;
+  try {
+    comment = (await principal.github.request('GET /repos/{owner}/{repo}/issues/comments/{comment_id}', { owner, repo, comment_id: target.commentId }) as { data: ConversationComment }).data;
+  } catch (error) {
+    if ((error as { status?: number }).status !== 404) throw error;
+  }
+  const conversation = comment ? (await readConversation(principal, target, { since: earliestCreated([comment]) })).comments : [];
   const acknowledgement = comment ? conversation.find(item => item.id !== comment.id && acknowledgedScopeDigests(
     [{ user: item.user?.login ? { login: item.user.login } : null, body: item.body ?? null }], comment.id).size > 0) : undefined;
   if (comment && acknowledgement) {

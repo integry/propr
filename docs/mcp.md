@@ -1704,18 +1704,24 @@ Editing the comment on GitHub withdraws the decision; recording a changed one
 takes a new call. `get_pull_request_discussion` marks every `/scope` comment
 with `scopeDecision`: `true` while ProPR's acknowledgement still binds its body
 (a decision in force), `false` when it was never acknowledged or an edit unbound
-it. Other comments have no `scopeDecision` field.
+it, and `null` when more comments followed it than one read covers and none of
+those read acknowledged it, so its state is unknown. Other comments have no
+`scopeDecision` field.
 
 **Validate findings before a fix.** `validate_review_findings` is the MCP
 equivalent of `/validate [F# ...]`. It takes `repository`, `pullRequest`,
 `idempotencyKey`, optional `findings` (F# ids; S# ids are accepted but never
-validated, as with `/validate`) and optional `expectedHead`, with the scope, head
-handling and receipt shape of `fix_review_findings`. Omitting `findings` posts a
+validated, as with `/validate`) and optional `expectedHead`, with the head
+handling and receipt shape of `fix_review_findings`. It requires execute and
+review scope, like `record_scope_decision`. Omitting `findings` posts a
 bare `/validate`, which validates every open merge blocker. Named ids are checked
 against the ProPR reviews on the pull request first: one that is not offered
 fails with `FINDINGS_UNAVAILABLE` and a per-id `reason` of `not_in_review`,
 `consumed` or `expired` in `details.unavailable`, and naming only suggestions
-fails with `INVALID_INPUT`; nothing is posted in either case. The receipt
+fails with `INVALID_INPUT`; nothing is posted in either case. When the last
+seven days of conversation hold more comments than one read covers and a named
+id was not found among them, the call fails with `FINDINGS_LOOKUP_INCOMPLETE`
+(409) instead, listing them in `details.unresolvedIds`. The receipt
 reports `findingIds` (null for the default selection) and
 `ignoredSuggestionIds`. `get_operation` follows the validation task to its
 terminal state and then returns `result.validation`: `findingIds`, one
