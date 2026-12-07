@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs. It is information only: ProPR never treats it as CI, waits on it or
   merges by it. New Apps request Checks write access; the
   `review_status_check_enabled` setting (on by default) turns it off. (#4047)
+- **MCP tools for `/scope` and `/validate`.** `record_scope_decision` posts a
+  `/scope` decision and its receipt completes when ProPR acknowledges it (or
+  fails with the refusal reason); `validate_review_findings` posts `/validate`
+  for named or all open findings and its receipt reports each finding's verdict
+  and evidence. `get_pull_request_discussion` marks `/scope` comments whose
+  decision is in force with `scopeDecision`, and `comment_on_pull_request`
+  names the tool to use when a message starts a slash command. (#4122)
 
 ## [0.9.4] - 2026-12-01
 

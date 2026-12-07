@@ -313,6 +313,8 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'applied', 'skipped', 'comparison', 'same_head', 'compared', 'unavailable', 'code_removed',
     // Reasons fix_review_findings gives for an identifier it cannot locate.
     'not_in_review', 'consumed', 'expired',
+    // Inputs of record_scope_decision and validate_review_findings, and the verdicts the validation receipt reports.
+    'decision', 'findings', 'verdicts', 'evidence', 'confirmed', 'not_reproduced', 'not_testable',
     // Instance settings the omitted ultrafix bounds resolve from.
     'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_stall_limit', 'goal', 'maxCycles',
     // Ultrafix validation modes, the inputs that choose one and the instance setting they fall back to.
@@ -372,6 +374,16 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'pull_request_count', 'pull_requests', 'pull_requests_truncated', 'agent_alias', 'offset', 'limit',
     'state', 'queued', 'merged',
   ]);
+  // The /scope and /validate commands have their own tools, documented in the guide and coverage map.
+  const coverage = await readFile(new URL('../../../docs/mcp-coverage.md', import.meta.url), 'utf8');
+  for (const name of ['record_scope_decision', 'validate_review_findings']) {
+    const commandTool = catalog.find(candidate => candidate.name === name);
+    assert.ok(commandTool, `${name} is missing from the catalog`);
+    assert.equal(commandTool.scope, 'execute');
+    assert.ok(commandTool.description.length > 200, `${name} needs a description`);
+    assert.ok(documentedTokens.has(name), `docs/mcp.md must document ${name}`);
+    assert.ok(coverage.includes(`\`${name}\``), `docs/mcp-coverage.md must map ${name}`);
+  }
   const adminToolNames = new Set(catalog
     .filter(tool => principal.scopes.includes(tool.scope)
       && (!tool.permission || principal.authorization.permissions.includes(tool.permission)))

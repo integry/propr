@@ -1426,7 +1426,8 @@ at `GET /api/pull-requests/{number}/readiness?repository=owner/repo` and by
 that the App cannot see, fails with `PULL_REQUEST_NOT_FOUND`.
 
 **4. Act on it at a known head.** The append-only
-`review_pull_request`, `fix_review_findings`, `run_ultrafix` and
+`review_pull_request`, `fix_review_findings`, `validate_review_findings`,
+`record_scope_decision`, `run_ultrafix` and
 `comment_on_pull_request` tools make `expectedHead` optional. When it is
 omitted, the tool uses the current head from its own pull-request read and
 returns that SHA as `resolvedHead` with `headSource: "server"`. Supplying
@@ -1443,9 +1444,11 @@ fails with `STALE_HEAD` at the `precondition` stage and reports both
 
 `comment_on_pull_request` posts an ordinary follow-up comment, which is how
 ProPR queues a scoped refinement. A message that starts a slash command is
-rejected with `USE_EXPLICIT_TOOL`; use `review_pull_request`,
-`fix_review_findings` (with `reviewCommentId` and explicit `findingIds` and/or
-`suggestionIds`, plus optional `instructions`) or `run_ultrafix` instead, so
+rejected with `USE_EXPLICIT_TOOL`, whose message and `details.tool` name the
+tool to use: `review_pull_request`, `fix_review_findings` (with
+`reviewCommentId` and explicit `findingIds` and/or `suggestionIds`, plus
+optional `instructions`), `validate_review_findings` for `/validate`,
+`record_scope_decision` for `/scope`, `start_ultrafix` or `run_ultrafix`, so
 their scope and optional head preconditions are checked. Each posted marker
 records the resolved SHA, so review/fix tracking is identical in both modes.
 `fix_review_findings` needs at
@@ -1673,6 +1676,54 @@ Pickup requires a merge-conflict task that explicitly records this command's
 `commentId`; an unrelated follow-up that merely reads the comment as context
 does not count. Retry the same request with the same `idempotencyKey` and
 arguments to retrieve its receipt without posting another `/merge` comment.
+
+**Record a scope decision.** `record_scope_decision` is the MCP equivalent of
+typing `/scope <decision>` on the pull request. It takes `repository`,
+`pullRequest`, `decision` (the decision text; several lines are fine),
+`idempotencyKey` and optional `expectedHead`, and needs execute and review
+scope. An empty or whitespace-only decision fails with `INVALID_INPUT` and a
+moved `expectedHead` with `STALE_HEAD`, both before anything is posted. The tool
+posts the same `/scope` command a hand-typed comment does, with the decision
+verbatim on the lines below the command and no receipt marker, so the existing
+intake records and acknowledges it, and reviews and fix runs read it exactly as
+one typed by hand. No agent run starts.
+
+```json
+{ "repository": "acme/web", "pullRequest": 42,
+  "decision": "The retry cap moves to a separate PR.",
+  "idempotencyKey": "pr-42-scope-retry-cap" }
+```
+
+The receipt reports `commentId`, `url`, `resolvedHead`/`headSource` and the
+recorded `decision`. `get_operation` reports `completed` once ProPR's
+acknowledgement is posted (`targetState.acknowledgementCommentId`), `failed`
+with `SCOPE_DECISION_REFUSED` and the reason when the intake refused the command
+(for example the follow-up assignment gate refused its author), and `unknown`
+with `COMMAND_NOT_PICKED_UP` when nothing answered within the pickup window.
+Editing the comment on GitHub withdraws the decision; recording a changed one
+takes a new call. `get_pull_request_discussion` marks every `/scope` comment
+with `scopeDecision`: `true` while ProPR's acknowledgement still binds its body
+(a decision in force), `false` when it was never acknowledged or an edit unbound
+it. Other comments have no `scopeDecision` field.
+
+**Validate findings before a fix.** `validate_review_findings` is the MCP
+equivalent of `/validate [F# ...]`. It takes `repository`, `pullRequest`,
+`idempotencyKey`, optional `findings` (F# ids; S# ids are accepted but never
+validated, as with `/validate`) and optional `expectedHead`, with the scope, head
+handling and receipt shape of `fix_review_findings`. Omitting `findings` posts a
+bare `/validate`, which validates every open merge blocker. Named ids are checked
+against the ProPR reviews on the pull request first: one that is not offered
+fails with `FINDINGS_UNAVAILABLE` and a per-id `reason` of `not_in_review`,
+`consumed` or `expired` in `details.unavailable`, and naming only suggestions
+fails with `INVALID_INPUT`; nothing is posted in either case. The receipt
+reports `findingIds` (null for the default selection) and
+`ignoredSuggestionIds`. `get_operation` follows the validation task to its
+terminal state and then returns `result.validation`: `findingIds`, one
+`verdicts` entry per finding (`findingId`, `reviewCommentId`, `verdict` of
+`confirmed`, `not_reproduced`, `not_testable` or null when the run gave none,
+and the `evidence` line the validation comment reports), the comment's
+`commentUrl` and a `summary`. A `not_reproduced` finding is declined, exactly as
+by hand.
 
 **5. Follow a one-off task.** After `create_task`, keep both the returned
 `operationId` and `submissionId`. The submission view explains the handoff from

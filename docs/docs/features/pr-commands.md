@@ -438,6 +438,8 @@ concrete reproduction), and `/fix F3` selects it again explicitly. A finding
 without a valid verdict line, or every finding of a run that fails, stays open
 and unchanged.
 
+MCP clients post the same command with the `validate_review_findings` tool, which checks the named finding ids before posting, accepts an optional `expectedHead`, and returns a receipt whose `get_operation` reports each finding's verdict and evidence once the run ends.
+
 ### `/scope`
 
 Use `/scope` to record a decision about the pull request's scope that reviews must accept, without starting a run:
@@ -464,6 +466,8 @@ Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: rev
 `/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
 
 The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
+
+MCP clients record a decision with the `record_scope_decision` tool, which posts the same `/scope` command and returns a receipt that completes when ProPR's acknowledgement is posted (or fails with the refusal reason). `get_pull_request_discussion` marks `/scope` comments whose decision is in force with `scopeDecision: true`.
 
 ## Model Routing
 
