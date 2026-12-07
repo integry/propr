@@ -9,6 +9,7 @@ import type logger from '../../utils/logger.js';
 import { planLabel, repositoryNotificationsEnabled } from './epicQueueBlockedNotify.js';
 import { lockPlanRow } from './planStartAdmission.js';
 import { parseStartRefusals } from './planStartRefusal.js';
+import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { markerOf, MARKER_KEY, parseConfig, type DeferredMarker } from './planDeferredGenerationSetting.js';
 import type { WaitingStartOutcome } from './planWaitingStart.js';
 
@@ -55,10 +56,40 @@ export async function replaceMarker(database: Knex, draftId: string, expected: D
     });
 }
 
-function sameMarker(left: DeferredMarker, right: DeferredMarker): boolean {
+export function sameMarker(left: DeferredMarker, right: DeferredMarker): boolean {
     const canonical = (marker: DeferredMarker) => JSON.stringify(Object.entries(marker).filter(([, value]) => value !== undefined)
         .sort(([a], [b]) => a.localeCompare(b)));
     return canonical(left) === canonical(right);
+}
+
+/**
+ * Appends the terminal generation event the marker owes (deduplicated on its key) and then removes the
+ * obligation from whatever marker of this run the plan holds now (the chain may have moved on); one that
+ * cannot be appended now stays owed and the sweep appends it. Returns the marker without the obligation,
+ * or null when it is still owed.
+ */
+export async function deliverPendingEvent(draft: DraftRow, marker: DeferredMarker, { database, log }: { database: Knex; log: Log }): Promise<DeferredMarker | null> {
+    const pending = marker.pendingEvent;
+    if (!pending) return marker;
+    if (draft.repository) {
+        const appended = await appendRepositoryEvent(database, {
+            repository: String(draft.repository), domain: 'plan', type: pending.type, entityId: draft.draft_id, planId: draft.draft_id,
+            payload: pending.payload, dedupeKey: pending.dedupeKey,
+        }, { log });
+        if (appended.status === 'failed') return null;
+    }
+    const delivered: DeferredMarker = { ...marker };
+    delete delivered.pendingEvent;
+    await database.transaction(async trx => {
+        const row = await lockPlanRow<{ context_config?: unknown }>(trx, draft.draft_id, ['context_config']);
+        const config = parseConfig(row?.context_config);
+        const current = markerOf(config);
+        if (!current || current.runId !== marker.runId || current.pendingEvent?.dedupeKey !== pending.dedupeKey) return;
+        const cleared: DeferredMarker = { ...current };
+        delete cleared.pendingEvent;
+        await trx('task_drafts').where({ draft_id: draft.draft_id }).update({ context_config: JSON.stringify({ ...config, [MARKER_KEY]: cleared }), updated_at: trx.fn.now() });
+    });
+    return delivered;
 }
 
 /** The notification a failed step owes, named after the step. */

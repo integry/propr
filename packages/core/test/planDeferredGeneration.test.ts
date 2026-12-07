@@ -24,11 +24,13 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: {
 // A stubbed GitHub for the real publication: every issue POST creates the next issue number.
 let createdIssues: Array<{ title: string; labels: string[] }> = [];
 let failIssueCreation = false;
+let onIssueCreated: (() => Promise<void>) | null = null;
 const octokit = {
     request: async (route: string, parameters: Record<string, unknown>) => {
         if (route === 'POST /repos/{owner}/{repo}/issues') {
             if (failIssueCreation) throw Object.assign(new Error('Validation Failed'), { status: 422 });
             createdIssues.push({ title: String(parameters.title), labels: parameters.labels as string[] });
+            await onIssueCreated?.();
             const number = 100 + createdIssues.length;
             return { data: { number, id: number * 10, title: parameters.title, html_url: `https://github.com/acme/app/issues/${number}` } };
         }
@@ -97,6 +99,7 @@ beforeEach(async () => {
     generationError = null;
     createdIssues = [];
     failIssueCreation = false;
+    onIssueCreated = null;
     await database('task_drafts').insert([
         { draft_id: A, user_id: OWNER, repository: 'acme/lib', name: 'Plan A', status: 'executed', context_config: '{}' },
         { draft_id: B, user_id: OWNER, repository: 'acme/app', name: 'Plan B', status: 'draft', initial_prompt: 'Build the follow-up on top of plan A.', context_config: '{"baseBranch":"main"}' },
@@ -490,4 +493,123 @@ test('a start that has not run yet reads as requested, and its later outcome (re
     });
     await deferred.advanceReadyDeferredPlans({ database, log });
     assert.equal((await progress())?.step, 'done');
+});
+
+test('a publication whose outcome another process recorded and moved on is not overwritten by the publishing run (F7)', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    // No start runner in this process: the start the other process stores stays pending.
+    waiting.setPlanStartRunner(null);
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    let movedOn: Record<string, unknown> | null = null;
+    deferred.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId) => {
+        const result = await executeDraft(draftId, userId, correlationId);
+        // Another process's sweep saw the committed publication, recorded it and stored the start before this publisher returned.
+        const config = JSON.parse((await plan()).context_config);
+        movedOn = { ...config.deferredGeneration, step: 'start_requested', requestedAt: new Date().toISOString() };
+        await database('task_drafts').where({ draft_id: B }).update({
+            pending_start: JSON.stringify({ source: 'mcp', args: {}, requestedBy: { userId: OWNER }, requestedAt: movedOn.requestedAt, origin: 'generate_and_start' }),
+            context_config: JSON.stringify({ ...config, deferredGeneration: movedOn }),
+        });
+        return result;
+    } });
+    await land();
+    assert.ok(movedOn);
+    const marker = JSON.parse((await plan()).context_config).deferredGeneration;
+    assert.deepEqual(marker, movedOn, 'the other process\'s start is kept, not replaced by `published` or `stopped`');
+    assert.notEqual((await plan()).pending_start, null);
+    assert.equal((await notifications()).length, 0, 'no failure notification for a valid start');
+    assert.equal(createdIssues.length, 2);
+});
+
+test('turning the setting off during generation or publication is kept: the plan is not published or started (F8)', async () => {
+    const { persistGenerationCompletion } = await import('../src/services/taskPlanningService.js');
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    // As generatePlan does: the context is read when generation begins and written back from that snapshot on completion.
+    deferred.setDeferredGenerationDependencies({ generate: async ({ draftId, runId }) => {
+        generations.push(runId);
+        const snapshot = await database('task_drafts').where({ draft_id: draftId }).first('context_config', 'generation_trace');
+        await save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+        assert.equal(await persistGenerationCompletion({ database, draftId, runId, expectedTrace: snapshot.generation_trace,
+            updates: { plan_json: JSON.stringify(ITEMS), context_config: JSON.stringify({ ...JSON.parse(snapshot.context_config), generationModel: 'claude:opus' }), status: 'review' } }), true);
+    } });
+    await land();
+    let row = await plan();
+    let config = JSON.parse(row.context_config);
+    assert.equal(row.status, 'review');
+    assert.equal(config.onPrerequisitesLanded, 'none', 'the disable saved during generation is kept');
+    assert.equal(config.deferredStartRequestedBy, undefined);
+    assert.equal(config.generationModel, 'claude:opus', 'the generation\'s own context changes are written');
+    assert.equal(config.baseBranch, 'main');
+    assert.equal(createdIssues.length, 0, 'not published');
+    assert.equal(started.length, 0, 'not started');
+    assert.equal((await events('generated')).length, 1);
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(createdIssues.length, 0);
+
+    // The same during the publication: executeDraft writes its context back from the snapshot it read.
+    await database('repository_events').delete();
+    await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null, context_config: '{"baseBranch":"main"}' });
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    deferred.setDeferredGenerationDependencies({ generate: generator, publish: null });
+    // Saved while executeDraft creates the issues (after it read the context).
+    onIssueCreated = async () => {
+        onIssueCreated = null;
+        await save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+    };
+    await deferred.advanceDeferredPlan(B, { database, log });
+    row = await plan();
+    config = JSON.parse(row.context_config);
+    assert.equal(row.status, 'executed');
+    assert.equal(createdIssues.length, 2, 'the publication that was under way completes');
+    assert.equal(config.onPrerequisitesLanded, 'none', 'the disable saved during publication is kept');
+    assert.equal(started.length, 0, 'not started');
+    assert.equal(row.pending_start, null);
+});
+
+test('a terminal generation event left out by a stop or a failed append is appended by the sweep, once (F9)', async () => {
+    const journalDown = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER generation_events_down BEFORE INSERT ON repository_events WHEN NEW.type IN ('generated', 'generation_failed') BEGIN SELECT RAISE(ABORT, 'journal down'); END`
+        : 'DROP TRIGGER IF EXISTS generation_events_down');
+    try {
+        // `generated`: the step is recorded, the event is owed.
+        await save({ onPrerequisitesLanded: 'generate', requestedBy: MCP_REQUESTER });
+        await journalDown(true);
+        await land();
+        assert.equal((await plan()).status, 'review');
+        assert.equal((await events('generated')).length, 0);
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.pendingEvent.type, 'generated');
+        await journalDown(false);
+        // Turned off meanwhile: the owed event is still appended.
+        await save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        const generated = await events('generated');
+        assert.equal(generated.length, 1);
+        assert.deepEqual(JSON.parse(generated[0].payload), { runId: generations[0], onPrerequisitesLanded: 'generate', itemCount: 2 });
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.pendingEvent, undefined);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await events('generated')).length, 1);
+
+        // `generation_failed`: a stop after the failure was recorded, before the event and the notification.
+        await countNotificationsFromNow();
+        await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null, context_config: '{"baseBranch":"main"}' });
+        await save({ onPrerequisitesLanded: 'generate', requestedBy: MCP_REQUESTER });
+        generationError = new Error('The LLM request timed out');
+        await journalDown(true);
+        await deferred.advanceDeferredPlan(B, { database, log });
+        assert.equal((await plan()).status, 'failed');
+        assert.equal((await events('generation_failed')).length, 0);
+        assert.equal((await notifications()).length, 0, 'the notification follows the event');
+        await journalDown(false);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await events('generation_failed')).length, 1);
+        assert.equal((await notifications()).length, 1);
+        const marker = JSON.parse((await plan()).context_config).deferredGeneration;
+        assert.equal(marker.pendingEvent, undefined);
+        assert.equal(marker.notificationPending, undefined);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await events('generation_failed')).length, 1);
+        assert.equal((await notifications()).length, 1);
+    } finally {
+        await journalDown(false);
+    }
 });

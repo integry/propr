@@ -78,6 +78,19 @@ export interface DeferredMarker {
     notificationPending?: boolean;
     /** For `start_requested` and after: when the start was stored (it names the start's refusal, if any). */
     requestedAt?: string;
+    /**
+     * The terminal generation event (`generated` or `generation_failed`) is owed: stored with the step that
+     * records the generation's outcome and removed once the (deduplicated) event is in the journal, so the
+     * recovery sweep appends one a stop or a failed append left out.
+     */
+    pendingEvent?: DeferredPendingEvent;
+}
+
+/** A journal event the chain owes, as it is appended. */
+export interface DeferredPendingEvent {
+    type: 'generated' | 'generation_failed';
+    dedupeKey: string;
+    payload: Record<string, unknown>;
 }
 
 /** The context_config key of the setting, of the marker and of the requester. */
@@ -197,6 +210,28 @@ export const EXECUTION_SETTINGS_KEYS = [
     'executionModels', 'useEpic', 'autoMerge', 'epicExecution', 'maxParallel', 'epicAdvanceOn', 'epicOnComplete',
     'runUltrafix', 'ultrafixGoal', 'ultrafixMaxCycles', 'ultrafixValidation', 'maxPlanCostUsd',
 ] as const;
+
+/**
+ * Every `context_config` key the deferred-generation setting owns: the setting, its requester, the
+ * chain's marker and the stored execution settings.
+ */
+export const DEFERRED_CONFIG_KEYS: readonly string[] = [SETTING_KEY, REQUESTER_KEY, MARKER_KEY, ...EXECUTION_SETTINGS_KEYS];
+
+/**
+ * A context written from a snapshot read earlier (a generation's or a publication's completion), with
+ * the deferred-generation keys taken from the context as it is now: a setting saved meanwhile (turning
+ * the automation off, replacing the execution settings) and the chain's latest marker are kept, not
+ * restored from the snapshot. A key absent now is absent from the result.
+ */
+export function withCurrentDeferredConfig(next: Config, current: unknown): Config {
+    const latest = parseConfig(current);
+    const merged: Config = { ...next };
+    for (const key of DEFERRED_CONFIG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(latest, key)) merged[key] = latest[key];
+        else delete merged[key];
+    }
+    return merged;
+}
 
 /** The execution-settings keys of `context_config` for the stored settings, with every key they omit cleared. */
 function executionSettingsConfig(settings: DeferredExecutionSettings): Config {

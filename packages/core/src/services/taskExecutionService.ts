@@ -17,6 +17,8 @@ import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
+import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
 // Re-export Epic PR functions from separate module
 export {
@@ -357,14 +359,19 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
-  await db!('task_drafts')
-    .where({ draft_id: draftId })
-    .update({
-      status: 'executed',
-      plan_json: JSON.stringify(planJson),
-      context_config: JSON.stringify(updatedConfig),
-      updated_at: db!.fn.now()
-    });
+  // The context was read when the publication began: a deferred-generation setting saved meanwhile
+  // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
+  await db!.transaction(async trx => {
+    const current = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+    await trx('task_drafts')
+      .where({ draft_id: draftId })
+      .update({
+        status: 'executed',
+        plan_json: JSON.stringify(planJson),
+        context_config: JSON.stringify(withCurrentDeferredConfig(updatedConfig as Record<string, unknown>, current?.context_config)),
+        updated_at: trx.fn.now()
+      });
+  });
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({
