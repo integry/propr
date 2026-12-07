@@ -122,6 +122,32 @@ Several plans can share one base branch, which then works as an **integration br
 
 When a plan starts (Planner Studio, the REST implement route or MCP `implement_plan`) and its base branch does not exist yet, ProPR creates it from the current head of the repository default branch before anything is dispatched. A second plan that starts with the same base branch reuses it. If the branch cannot be created, the start is refused with `PLAN_BASE_BRANCH_UNAVAILABLE` and nothing is dispatched. The REST implement route and `implement_plan` return the base branch in use as `baseBranch`, and MCP `get_plan` shows the plan's `baseBranch` (null when the plan uses the repository default branch). The base branch of a plan that has already started cannot be changed.
 
+### Plans That Wait For Other Plans
+
+A plan can list **prerequisite plans**: other plans whose work must land before it starts. Use it to run plan B only after plan A's epic pull request has merged, without watching A and starting B by hand. A prerequisite can be in another repository. A plan **lands** when its work reaches its base branch: its epic pull request merged, or, for a plan without an epic, its last issue merged (`landedAt`).
+
+**Setting prerequisites.** Prerequisites can be set and changed while the plan has not started:
+
+- Planner Studio: the **Prerequisites** list in the plan view shows each prerequisite with **Landed** or **Not landed**. **Add prerequisite** offers your plans; **Remove** takes one off.
+- REST: `PUT /api/planner/drafts/{id}` with `dependsOnPlans` (plan ids; `[]` clears them). `GET /api/planner/drafts/{id}` returns `dependsOnPlans` with each prerequisite's `name`, `repository` and `landedAt`.
+- MCP: `dependsOnPlans` on `create_plan` and `update_plan`; `get_plan` returns it the same way.
+
+You can only add plans you can read (your own plans). A plan cannot depend on itself (`PLAN_PREREQUISITE_SELF`), and a change that would create a cycle, such as A waiting for B while B waits for A, is refused with `PLAN_PREREQUISITE_CYCLE` and the cycle it would close. Once the plan has started, its prerequisites can no longer change (`PLAN_ALREADY_STARTED`). A plan another plan depends on cannot be deleted: the delete is refused with `PLAN_HAS_DEPENDENTS` and the list of dependents.
+
+**Waiting starts.** Starting a plan (MCP `implement_plan`, Planner Studio's start and the REST implement route `POST /api/planner/drafts/{id}/issues/{issueNumber}/implement`, or the REST execution-queue start `POST /api/planner/drafts/{id}/execution-queue`) while a prerequisite has not landed dispatches nothing. ProPR stores the start request (the selected issues, models and execution settings) and answers `waiting` with the prerequisites it waits for. The plan view shows **Waiting for: …** with a **Cancel start** action in place of the running state, and `get_plan` / the REST plan read return it as `waitingStart`. A second start while the plan is waiting replaces the stored one. Cancelling (**Cancel start**, `DELETE /api/planner/drafts/{id}/pending-start`, or MCP `cancel_plan_start`) removes the stored request and leaves the plan as it was. Each stored start writes a `plan` / `waiting` event to the [repository event journal](../architecture/repository-event-journal.md).
+
+A start whose prerequisites have all landed already runs exactly as it would without prerequisites.
+
+**Automatic start.** When the last unlanded prerequisite lands, ProPR starts the plan from the stored request, exactly as if the start had been requested at that moment: authorization, the preflight, the spend ceiling and the pause rules apply then. With two prerequisites, the plan starts only after the second lands. The start itself is recorded by the usual `epic_queue` / `started` event.
+
+- **Refused.** If the start is refused (for example, the preflight finds an issue without acceptance criteria, or the spend ceiling is reached), the plan leaves the waiting state, you get one Inbox notification saying why, and one `plan` / `start_refused` event is written. Fix the cause and start the plan again.
+- **Paused.** A paused plan does not start when its prerequisites land. It starts when you resume it.
+- **Missed landings.** The recovery sweep also starts waiting plans whose prerequisites have all landed, so a landing whose hook did not run (for example, recorded by another process) is repaired within about a minute.
+
+An MCP start runs again on behalf of the caller and the MCP grant that requested it: a grant that was revoked or expired in the meantime (grants last 30 days) refuses the start, and so does a lost GitHub authorization. A start requested through ProPR Connect is checked again against your current instance membership and GitHub access. A REST start runs again, through the same route, as the user who requested it.
+
+Not covered: dependencies between individual issues of different plans, and plans whose prerequisite's epic pull request was closed without merging. Such a plan keeps waiting until you change its prerequisites or cancel the start.
+
 ### When The Epic Completes
 
 An epic pull request is created as a draft (or ready for review on a GitHub Free private repository, where drafts are unavailable). When the last issue of the epic is done, ProPR adds the processing label to the epic pull request and then applies the plan's finalization policy, `epicOnComplete`:

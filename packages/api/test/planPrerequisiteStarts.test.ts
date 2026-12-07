@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import { after, beforeEach, mock, test } from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Request, Response } from 'express';
+import type { McpTool, ToolDeps } from '../mcp/tools.js';
+import type { McpPrincipal, McpPolicy } from '../mcp/policy.js';
+import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
+
+/**
+ * Plans that wait for prerequisite plans: `implement_plan` and the execution-queue route store the
+ * start while a prerequisite has not landed; the landing runs the stored `implement_plan` call
+ * through the real runner, once, with the stored issues, models and settings.
+ */
+const root = await mkdtemp(path.join(tmpdir(), 'propr-plan-prerequisites-'));
+process.env.DATA_DIR = root;
+process.env.DB_FILENAME = path.join(root, 'test.sqlite');
+
+const budgetStore = await import('../../core/src/budget/runCostCapStore.js');
+await mock.module('../../core/src/budget/runCostCapStore.js', { namedExports: { ...budgetStore, storeIssuePlanBudget: async () => {} } });
+const auth = await import('../../core/src/auth/githubAuth.js');
+await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth,
+  getAuthenticatedOctokit: async () => ({ request: async (route: string, input: Record<string, unknown>) => {
+    if (route === 'GET /repos/{owner}/{repo}') return { data: { default_branch: 'main' } };
+    if (route.startsWith('GET /repos/{owner}/{repo}/git/ref/')) return { data: { object: { sha: 'main-head' } } };
+    if (route.startsWith('GET') && route.includes('/issues/')) return { data: { labels: [] } };
+    if (route.startsWith('POST') && route.includes('/labels')) return { data: [] };
+    if (route.startsWith('DELETE')) return { data: {} };
+    throw new Error(`Unexpected route: ${route} ${JSON.stringify(input)}`);
+  }, graphql: async () => ({}) }),
+} });
+const eventPublisher = await import('../../core/src/utils/eventPublisher.js');
+await mock.module('../../core/src/utils/eventPublisher.js', { namedExports: { ...eventPublisher,
+  getEventPublisher: () => ({ publishActivity: async () => true, publishNotificationUpdate: async () => true }),
+} });
+const queuedJobs: number[] = [];
+const core = await import('@propr/core');
+await mock.module('@propr/core', { namedExports: { ...core,
+  loadAgents: async () => [{ enabled: true, alias: 'test', supportedModels: ['model'] }],
+  loadSyntheticAgents: async () => [],
+  ensureEpicPR: async () => ({ success: true, labelName: 'base-epic', prNumber: 999 }),
+  getIssueQueue: async () => ({ add: async (_name: string, job: { number: number }) => { queuedJobs.push(job.number); } }),
+} });
+const registry = core.AgentRegistry.getInstance();
+mock.method(registry, 'ensureInitialized', async () => undefined);
+mock.method(registry, 'getAgentByAlias', (alias: string) => alias === 'test' ? {
+  config: { alias: 'test', type: 'codex', supportedModels: ['model'], defaultModel: 'model', enabled: true },
+} : undefined);
+const issueHelpers = await import('../routes/planIssueHelpers.js');
+await mock.module('../routes/planIssueHelpers.js', { namedExports: { ...issueHelpers, getLlmLabel: async (model: string | null) => model ? `llm-${model}` : 'llm-old',
+  getAttachedLlmLabels: async (model: string | null) => [model ? `llm-${model}` : 'llm-old'],
+} });
+const { createUpdateIssueHandler, createImplementIssueHandler } = await import('../routes/planIssueHandlers.js');
+const { createQueueRemainingHandler, createCancelPendingStartHandler, runStoredQueueStart } = await import('../routes/planExecutionQueueHandlers.js');
+const { verifyDraftOwnership } = await import('../routes/plannerHelpers/auth.js');
+const { addPlanningTools } = await import('../mcp/toolsPlanning.js');
+const { McpError } = await import('../mcp/config.js');
+const { setMcpStartContext, runStoredMcpStart } = await import('../mcp/planStartRunner.js');
+const database = core.db;
+await database.migrate.latest({ directory: fileURLToPath(new URL('../../core/src/db/migrations/', import.meta.url)) });
+after(async () => { await core.closeConnection(); await rm(root, { recursive: true, force: true }); });
+
+const repository = 'acme/repo';
+const planB = '20000000-0000-4000-8000-00000000000b';
+const planA = '20000000-0000-4000-8000-00000000000a';
+const planC = '20000000-0000-4000-8000-00000000000c';
+const models = [{ agent_alias: 'test', model_name: 'model' }];
+const dispatches: number[] = [];
+const PREFLIGHT_READY_BODY = `${'Describe the change in enough detail for an unattended run. '.repeat(4)}\n\n## Acceptance criteria\n\n- [ ] It works.\n`;
+
+const principal = { user: { id: 'user', login: 'octo' }, scopes: ['read', 'plan', 'execute', 'merge', 'review'],
+  authorization: { permissions: [] }, grant: { id: 'grant-1', ownerId: 'user', repositories: [repository, 'acme/lib'] },
+  github: { request: async () => ({ data: {} }) } } as unknown as McpPrincipal;
+const policy = {
+  repository: async () => {}, requireScope: () => {}, requirePermission: () => {}, admit: async () => {},
+  config: { origin: 'http://localhost', instanceId: 'instance' },
+  oauth: { store: { seal: (value: unknown) => JSON.stringify(value), unseal: (value: string) => JSON.parse(value) } },
+  principalForStoredRequest: async (stored: { ownerId: string; grantId: string }) => {
+    assert.equal(stored.ownerId, 'user');
+    assert.equal(stored.grantId, 'grant-1');
+    return principal;
+  },
+} as unknown as McpPolicy;
+const deps = { db: database, policy, taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never } satisfies ToolDeps;
+const realUpdateIssue = createUpdateIssueHandler({ verifyOwnership: async () => ({ authorized: true,
+  draft: await database('task_drafts').where({ draft_id: planB }).first() }) });
+const planner = {
+  implementIssue: async (req: Request, res: Response) => {
+    const number = Number(req.params.issueNumber);
+    dispatches.push(number);
+    await database('plan_issues').where({ draft_id: planB, issue_number: number }).update({ status: 'processing', ...models[0] });
+    res.json({ issueNumber: number });
+  },
+  updateIssue: async (req: Request, res: Response) => realUpdateIssue(req as never, res),
+} as unknown as ReturnType<typeof createPlannerRoutes>;
+const tools: McpTool[] = [];
+addPlanningTools(tools, deps, planner);
+const tool = (name: string) => tools.find(candidate => candidate.name === name)!;
+const call = (name: string, args: Record<string, unknown>) => tool(name).run({ principal, args: tool(name).schema.parse(args), operationId: `op-${name}` } as never);
+const implement = (extra: Record<string, unknown> = {}) => call('implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-1',
+  issues: [10, 20], models, useEpic: true, runUltrafix: true, ultrafixMaxCycles: 4, ...extra });
+const land = (draftId: string) => core.recordPlanLanding({ draftId, baseBranch: null, epicPrNumber: null, mergeSha: null });
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function response() {
+  const res = { statusCode: 200, body: undefined as unknown,
+    status(code: number) { res.statusCode = code; return res; }, json(body: unknown) { res.body = body; return res; }, send() { return res; } };
+  return res;
+}
+
+beforeEach(async () => {
+  for (const table of ['repository_events', 'task_draft_dependencies', 'epic_execution_queues',
+    'plan_issues', 'task_drafts', 'mcp_records', 'mcp_operations']) await database(table).delete();
+  core.clearPlanLandedSubscribers();
+  core.uninstallPlanPrerequisiteStarts();
+  // The real runner, as the API server registers it, over this test's tool catalog.
+  setMcpStartContext(async () => ({ deps, catalog: tools }));
+  core.setPlanStartRunner((draftId, request) => runStoredMcpStart(draftId, request));
+  core.installPlanPrerequisiteStarts();
+  dispatches.length = 0;
+  await database('task_drafts').insert([
+    { draft_id: planA, user_id: 'user', repository: 'acme/lib', name: 'Library plan', status: 'executed', context_config: '{}' },
+    { draft_id: planC, user_id: 'user', repository, name: 'Schema plan', status: 'executed', context_config: '{}' },
+    { draft_id: planB, user_id: 'user', repository, name: 'App plan', status: 'executed', context_config: JSON.stringify({ epicLabel: 'base-epic' }),
+      plan_json: JSON.stringify([10, 20].map(issue_number => ({ title: `Issue ${issue_number}`, body: PREFLIGHT_READY_BODY, implementation: 'x', issue_number }))) },
+  ]);
+  await database('plan_issues').insert([10, 20].map(issue_number => ({ draft_id: planB, repository, issue_number, status: 'pending' })));
+});
+
+test('implement_plan on a plan whose prerequisite has not landed dispatches nothing and reports waiting', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const result = await implement();
+  const data = result.data as { status: string; waitingFor: Array<{ planId: string; repository: string; name: string; landedAt: null }>; started: number[] };
+  assert.equal(result.status, 202);
+  assert.equal(data.status, 'waiting');
+  assert.deepEqual(data.waitingFor, [{ planId: planA, repository: 'acme/lib', name: 'Library plan', landedAt: null }]);
+  assert.deepEqual(data.started, []);
+  assert.deepEqual(dispatches, []);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0, 'no issue is claimed');
+  assert.equal(await core.getEpicExecutionQueue(planB), null);
+  const plan = (await call('get_plan', { repository, planId: planB })).data as {
+    dependsOnPlans: Array<{ planId: string; landedAt: string | null }>; waitingStart: { waiting: boolean; issues: number[]; waitingFor: Array<{ planId: string }> } };
+  assert.deepEqual(plan.dependsOnPlans.map(prerequisite => [prerequisite.planId, prerequisite.landedAt]), [[planA, null]]);
+  assert.equal(plan.waitingStart.waiting, true);
+  assert.deepEqual(plan.waitingStart.issues, [10, 20]);
+  assert.deepEqual(plan.waitingStart.waitingFor.map(prerequisite => prerequisite.planId), [planA]);
+});
+
+test('when the prerequisite lands the plan starts once, with the stored issues, models and settings', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement();
+  // A second start replaces the stored one.
+  await implement({ idempotencyKey: 'start-b-2', issues: [20, 10], ultrafixMaxCycles: 5 });
+  assert.deepEqual(dispatches, []);
+  await land(planA);
+  await settle();
+  assert.deepEqual(dispatches, [10], 'a sequential epic dispatches its head');
+  const queue = await core.getEpicExecutionQueue(planB);
+  assert.deepEqual(queue?.issues, [10, 20]);
+  const issues = await database('plan_issues').where({ draft_id: planB }).orderBy('issue_number');
+  assert.deepEqual(issues.map(issue => [issue.issue_number, issue.agent_alias, issue.model_name, Boolean(issue.run_ultrafix), issue.ultrafix_max_cycles]),
+    [[10, 'test', 'model', true, 5], [20, 'test', 'model', true, 5]]);
+  const settings = JSON.parse((await database('task_drafts').where({ draft_id: planB }).first()).context_config);
+  assert.equal(settings.useEpic, true);
+  assert.equal((await call('get_plan', { repository, planId: planB })).data.waitingStart, null);
+  // A redelivered landing and the recovery sweep start nothing more.
+  await land(planA);
+  await core.reconcileEpicExecutionQueues();
+  assert.deepEqual(dispatches, [10]);
+  const started = await database('repository_events').where({ domain: 'epic_queue', type: 'started' });
+  assert.equal(started.length, 1);
+});
+
+test('with two prerequisites the plan starts only after the second lands', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA, planC] });
+  await implement();
+  await land(planC);
+  await settle();
+  assert.deepEqual(dispatches, []);
+  await land(planA);
+  await settle();
+  assert.deepEqual(dispatches, [10]);
+});
+
+test('a start whose prerequisites have all landed behaves exactly as without prerequisites', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await land(planA);
+  const result = await implement();
+  const data = result.data as Record<string, unknown>;
+  assert.equal(result.status, 202);
+  assert.equal(data.executionMode, 'sequential');
+  assert.deepEqual(data.started, [10]);
+  assert.deepEqual(data.queued, [20]);
+  assert.equal(data.status, undefined);
+  assert.deepEqual(dispatches, [10]);
+});
+
+test('update_plan refuses a self-dependency and a cycle with a clear error, and changes nothing', async () => {
+  await assert.rejects(call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planB] }),
+    error => error instanceof McpError && error.code === 'PLAN_PREREQUISITE_SELF' && /itself/.test(error.message));
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-2', expectedRevision: 0, dependsOnPlans: [planA] });
+  await assert.rejects(call('update_plan', { repository, planId: planA, idempotencyKey: 'deps-a-1', expectedRevision: 0, dependsOnPlans: [planB] }),
+    error => error instanceof McpError && error.code === 'PLAN_PREREQUISITE_CYCLE' && /cycle/.test(error.message)
+      && JSON.stringify((error.details as { cycle?: string[] }).cycle) === JSON.stringify([planA, planB, planA]));
+  const planARow = await database('task_drafts').where({ draft_id: planA }).first('mcp_revision');
+  assert.equal(Number(planARow.mcp_revision ?? 0), 0, 'the refused update rolled back');
+  assert.deepEqual(await database('task_draft_dependencies').where({ draft_id: planA }), []);
+  // create_plan validates its prerequisites the same way.
+  await assert.rejects(call('create_plan', { repository, idempotencyKey: 'create-1', name: 'New', prompt: 'x', dependsOnPlans: ['20000000-0000-4000-8000-0000000000ff'] }),
+    error => error instanceof McpError && error.code === 'PLAN_PREREQUISITE_NOT_FOUND');
+});
+
+test('delete_plan refuses a plan another plan depends on, listing the dependents', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planC] });
+  await database('task_drafts').where({ draft_id: planC }).update({ status: 'review' });
+  await assert.rejects(call('delete_plan', { repository, planId: planC, idempotencyKey: 'delete-c-1' }),
+    error => error instanceof McpError && error.code === 'PLAN_HAS_DEPENDENTS' && /App plan/.test(error.message));
+  assert.ok(await database('task_drafts').where({ draft_id: planC }).first());
+});
+
+test('a refused automatic start leaves the plan not started, with one notification and one start_refused event', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement();
+  // Issue #20 lost its acceptance criteria meanwhile: the preflight refuses the unattended start.
+  await database('task_drafts').where({ draft_id: planB }).update({ plan_json: JSON.stringify([
+    { title: 'Issue 10', body: PREFLIGHT_READY_BODY, implementation: 'x', issue_number: 10 },
+    { title: 'Issue 20', body: 'Too short.', implementation: 'x', issue_number: 20 }]) });
+  const refusalNotifications = async () => (await database('notification_events').where('deduplication_key', 'like', 'plan-start-refused:%')).length;
+  const before = await refusalNotifications();
+  await land(planA);
+  await settle();
+  assert.deepEqual(dispatches, []);
+  const refused = await database('repository_events').where({ domain: 'plan', type: 'start_refused' });
+  assert.equal(refused.length, 1);
+  assert.equal(JSON.parse(refused[0].payload).code, 'PREFLIGHT_FAILED');
+  assert.equal(await refusalNotifications() - before, 1, 'one Inbox notification');
+  assert.equal((await call('get_plan', { repository, planId: planB })).data.waitingStart, null);
+  assert.deepEqual((await database('plan_issues').where({ draft_id: planB })).map(issue => issue.status), ['pending', 'pending']);
+});
+
+test('the execution-queue route stores a waiting start, and the cancel route removes it', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const ownership = { verifyOwnership: async () => ({ authorized: true, draft: await database('task_drafts').where({ draft_id: planB }).first() }) };
+  const req = { params: { id: planB }, user: { id: 'user', login: 'octo' }, body: { useEpic: true } };
+  const res = response();
+  await createQueueRemainingHandler(ownership)(req as never, res as never);
+  assert.equal(res.statusCode, 202);
+  const body = res.body as { status: string; waitingFor: Array<{ planId: string }> };
+  assert.equal(body.status, 'waiting');
+  assert.deepEqual(body.waitingFor.map(prerequisite => prerequisite.planId), [planA]);
+  assert.equal(await core.getEpicExecutionQueue(planB), null);
+  assert.deepEqual(dispatches, []);
+  const stored = await core.getPendingPlanStart(planB);
+  assert.equal(stored?.source, 'rest');
+  assert.deepEqual(stored?.args, { useEpic: true });
+  const cancel = response();
+  await createCancelPendingStartHandler(ownership)({ params: { id: planB }, user: { id: 'user' } } as never, cancel as never);
+  assert.deepEqual(cancel.body, { cancelled: true, waitingStart: null });
+  assert.equal((await database('task_drafts').where({ draft_id: planB }).first()).pending_start, null);
+});
+
+test('cancel_plan_start removes the stored start; nothing starts when the prerequisite lands', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement();
+  assert.deepEqual((await call('cancel_plan_start', { repository, planId: planB, idempotencyKey: 'cancel-b-1' })).data, { planId: planB, cancelled: true });
+  await land(planA);
+  await settle();
+  assert.deepEqual(dispatches, []);
+});
+
+test('the implement route stores a waiting start, and the landing replays it through the route as the user who asked', async () => {
+  core.setPlanStartRunner((draftId, request) => request.source === 'mcp' ? runStoredMcpStart(draftId, request) : runStoredQueueStart(draftId, request));
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
+  const res = response();
+  await handler({ params: { id: planB, issueNumber: '10' }, user: { id: 'user', login: 'octo' }, body: { agent_alias: 'test', model_name: 'model' } } as never, res as never);
+  assert.equal(res.statusCode, 202);
+  assert.equal((res.body as { status: string }).status, 'waiting');
+  assert.equal((await database('plan_issues').where({ draft_id: planB, issue_number: 10 }).first()).status, 'pending');
+  assert.deepEqual((await core.getPendingPlanStart(planB))?.args, { agent_alias: 'test', model_name: 'model', route: 'implement', issueNumber: 10 });
+  await land(planA);
+  await settle();
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  const started = await database('plan_issues').where({ draft_id: planB, issue_number: 10 }).first();
+  assert.equal(started.status, 'processing');
+  assert.equal(started.model_name, 'model');
+  assert.equal(await core.getPendingPlanStart(planB), null);
+});

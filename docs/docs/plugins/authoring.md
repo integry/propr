@@ -203,6 +203,8 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | `plan.preflight_acknowledged` | `codes: string[]`, `errorIssues: number[]`, `warningCodes: string[]`, `issueCount: number`, `acknowledgedBy: string`, `source: string` |
 | `plan.paused` | `reason: string`, `spentUsd: number`, `ceilingUsd: number`, `source: string` |
 | `plan.landed` | `baseBranch: string \| null`, `epicPrNumber: number \| null`, `mergeSha: string \| null` |
+| `plan.waiting` | `waitingFor: string[]`, `source: string`, `replaced: boolean` |
+| `plan.start_refused` | `code: string`, `reason: string`, `source: string` |
 | `task.queued` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number` |
 | `task.started` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number` |
 | `task.completed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |

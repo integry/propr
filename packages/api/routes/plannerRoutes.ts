@@ -23,6 +23,7 @@ import {
   createImplementIssueHandler,
   createGetExecutionQueueHandler,
   createQueueRemainingHandler,
+  createCancelPendingStartHandler,
   createUpdateIssueHandler,
   validatePreviewInput,
   recoverStaleRefinement,
@@ -50,7 +51,7 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError } from '@propr/core';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -79,6 +80,22 @@ const upload = multer({
 
 export const attachmentUpload = upload.single('file');
 export const goalAttachmentUpload = upload.array('files', 10);
+
+/** `dependsOnPlans` of a plan update: plan ids, or undefined when the field is absent; an Error when it is malformed. */
+function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || !validateUUID(id, 'Plan ID').valid)) {
+    return new Error('dependsOnPlans must be an array of plan ids');
+  }
+  return value as string[];
+}
+
+/** Answers a refused prerequisite change or deletion with its status, code and details; false for any other error. */
+function sendPrerequisiteError(res: Response, error: unknown): boolean {
+  if (!(error instanceof PlanPrerequisiteError)) return false;
+  res.status(error.status).json({ error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) });
+  return true;
+}
 
 interface PlannerRoutesDeps {
   db: Knex; enqueueEpics?: boolean;
@@ -240,6 +257,8 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       Object.assign(parsedDraft, await readPlanPauseAndCeiling(draft, db!, (parsedDraft.spend as { totalUsd?: number } | null)?.totalUsd));
       parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
       parsedDraft.landedAt = draft.landed_at ?? null;
+      parsedDraft.dependsOnPlans = await listPlanPrerequisites(draft.draft_id, { database: db! });
+      parsedDraft.waitingStart = await readPlanWaitingState(draft.draft_id, { database: db! });
 
       res.json(parsedDraft);
     } catch (error) {
@@ -259,7 +278,9 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
-      const { plan_json, context_config, status, name, chat_history, initial_prompt } = req.body;
+      const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
+      const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
+      if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
       const updateData: Record<string, unknown> = { updated_at: db!.fn.now() };
       if (Array.isArray(plan_json)) {
         const prepared = preparePlanForStorage(plan_json);
@@ -276,10 +297,19 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (chat_history !== undefined) updateData.chat_history = JSON.stringify(chat_history);
       if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
 
-      await db!('task_drafts').where({ draft_id: req.params.id }).update(updateData);
+      await db!.transaction(async trx => {
+        await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
+        // A caller may add only plans it can read: its own.
+        if (prerequisiteIds) await setPlanPrerequisites(req.params.id, prerequisiteIds, { database: trx, canRead: candidate => candidate.user_id === req.user!.id });
+      });
       const updated = await db!('task_drafts').where({ draft_id: req.params.id }).first();
-      if (updated) { const responseData: Record<string, unknown> & { task_title?: string } = { ...updated }; responseData.task_title = updated.name; res.json(responseData); } else { res.json(updated); }
+      if (updated) {
+        const responseData: Record<string, unknown> & { task_title?: string } = { ...updated }; responseData.task_title = updated.name;
+        responseData.dependsOnPlans = await listPlanPrerequisites(req.params.id, { database: db! });
+        res.json(responseData);
+      } else { res.json(updated); }
     } catch (error) {
+      if (sendPrerequisiteError(res, error)) return;
       console.error('Update draft error:', error);
       res.status(500).json({ error: 'Failed to update draft' });
     }
@@ -293,9 +323,11 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     try {
       const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
+      await assertPlanDeletable(req.params.id, { database: db! });
       await db!('task_drafts').where({ draft_id: req.params.id }).delete();
       res.status(204).send();
     } catch (error) {
+      if (sendPrerequisiteError(res, error)) return;
       console.error('Delete draft error:', error);
       res.status(500).json({ error: 'Failed to delete draft' });
     }
@@ -340,6 +372,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   const updateIssue = withAuthCheck(db, createUpdateIssueHandler({ verifyOwnership: ownershipVerifier }));
   const getExecutionQueue = withAuthCheck(db, createGetExecutionQueueHandler({ verifyOwnership: ownershipVerifier }));
   const queueRemaining = withAuthCheck(db, createQueueRemainingHandler({ verifyOwnership: ownershipVerifier }));
+  const cancelPendingStart = withAuthCheck(db, createCancelPendingStartHandler({ verifyOwnership: ownershipVerifier }));
   const listBlockedEvents = withAuthCheck(db, createListBlockedEventsHandler({ verifyOwnership: ownershipVerifier }));
   const skipQueueIssue = withAuthCheck(db, createSkipQueueIssueHandler({ verifyOwnership: ownershipVerifier }));
   const retryQueueIssue = withAuthCheck(db, createRetryQueueIssueHandler({ verifyOwnership: ownershipVerifier }));
@@ -406,7 +439,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     listRepositories, listDrafts, createDraft, getDraft, updateDraft, deleteDraft,
     uploadAttachment, deleteAttachment, getAttachmentContent, getRepositoryInfo,
     getContextStats, previewContext, downloadContext, generate, refine, finalize,
-    resetDraftToSetup, getIssues, implementIssue, updateIssue, getExecutionQueue, queueRemaining,
+    resetDraftToSetup, getIssues, implementIssue, updateIssue, getExecutionQueue, queueRemaining, cancelPendingStart,
     listBlockedEvents, skipQueueIssue, retryQueueIssue,
     validateContextRepository, abortGeneration, abortRefinement, reviseDraft,
     pauseDraftExecution, resumeDraftExecution, updateExecutionSettings,

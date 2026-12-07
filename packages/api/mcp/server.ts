@@ -12,6 +12,7 @@ import { MCP_CONNECT_CONTRACT } from './connect.js';
 import { McpStore } from './store.js';
 import { McpOAuthProvider, validatePublicTokenRequest } from './oauth.js';
 import { McpPolicy, type McpPrincipal } from './policy.js';
+import { setMcpStartContext } from './planStartRunner.js';
 import { mountMcpBrowser } from './browser.js';
 import { createToolCatalog, executeTool, type McpTool, type ToolDeps } from './tools.js';
 import { accessPrincipal, mcpRequestId, recordMcpAccess, withMcpDispatch, withMcpRequestContext, withMcpSurface } from './accessLog.js';
@@ -285,6 +286,9 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
     }
     return initPromise;
   }
+
+  // A plan start stored while the plan waited for its prerequisites runs through the same tool later.
+  setMcpStartContext(async () => (await mcpActive()) ? { deps, catalog } : null);
 
   // The resolver is the authority on the current on/off state, so a Settings
   // change takes effect without a restart. It is TTL-cached, so per-request

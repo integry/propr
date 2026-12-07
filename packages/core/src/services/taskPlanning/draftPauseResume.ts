@@ -8,6 +8,13 @@ async function resumeEpicQueue(draftId: string): Promise<void> {
   } catch (error) {
     logger.warn({ draftId, error: (error as Error).message }, 'Failed to resume epic queue');
   }
+  try {
+    // A waiting plan whose prerequisites landed while it was paused starts now.
+    const { startWaitingPlan } = await import('./planWaitingStart.js');
+    await startWaitingPlan(draftId);
+  } catch (error) {
+    logger.warn({ draftId, error: (error as Error).message }, 'Failed to start a waiting plan on resume');
+  }
 }
 
 /**

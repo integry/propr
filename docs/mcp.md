@@ -459,6 +459,37 @@ inaccessible repository is rejected before any work starts.
 `/merge` means updating a PR branch; `merge_pull_request` separately requires
 the exact head and satisfied checks/reviews/branch protection.
 
+**Plan prerequisites and waiting starts.** `create_plan` and `update_plan`
+accept `dependsOnPlans`: ids of your plans, in any repository of your grant,
+that must land before this plan starts (a plan lands when its epic pull request
+merges, or, without an epic, when its last issue merges). `update_plan` with
+`[]` clears them. They can change only while the plan has not started (an
+`update_plan` that changes only `dependsOnPlans` is accepted on a published
+plan); otherwise the call fails with `PLAN_ALREADY_STARTED`. A self-dependency
+fails with `PLAN_PREREQUISITE_SELF`, a change that would close a cycle with
+`PLAN_PREREQUISITE_CYCLE` (`details.cycle` lists the plan ids), and a plan that
+is not yours or outside your grant with `PLAN_PREREQUISITE_NOT_FOUND`; nothing is
+changed then. `get_plan` returns `dependsOnPlans` with each prerequisite's
+`planId`, `name`, `repository` and `landedAt`, and `waitingStart`. `delete_plan`
+refuses a plan another plan depends on with `PLAN_HAS_DEPENDENTS`
+(`details.dependents`).
+
+`implement_plan` on a plan with a prerequisite that has not landed dispatches
+nothing and claims no issue. It stores the request (issues, models and
+settings) and answers `status: "waiting"` with `waitingFor`, the prerequisites
+it waits for; `get_plan.waitingStart` shows it (`source`, `requestedAt`,
+`issues`, `waitingFor`). Another `implement_plan` while waiting replaces the
+stored request (`replaced: true`); `cancel_plan_start` removes it. When the last
+prerequisite lands, ProPR runs the stored `implement_plan` call again, as you,
+under the grant that made it, with a new idempotency key: scopes, repository
+access, the preflight, the spend ceiling and the pause rules apply as they are
+then. A paused plan waits until `resume_plan`. A refused automatic start leaves
+the plan not waiting, with one Inbox notification and one `plan` /
+`start_refused` event (`code`, `reason`); a grant revoked or expired in the
+meantime refuses it too. The recovery sweep starts waiting plans whose landing
+it finds was not acted on. When every prerequisite has already landed,
+`implement_plan` behaves exactly as without prerequisites.
+
 With `implement_plan` and `useEpic: true`, `epicExecution` defaults to
 `"sequential"`. Exactly the selected issue numbers run in publication order
 (`plan_issues.id`), regardless of their order in the request. The first issue

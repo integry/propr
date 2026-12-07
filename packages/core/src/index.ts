@@ -795,6 +795,8 @@ export {
     planUsesEpic, type PlanLanding, type PlanLandedSubscriber,
 } from './services/taskPlanning/planLanding.js';
 export { reconcilePlanLandings, type LookupLandingPullRequest, type LandingPullRequest } from './services/taskPlanning/planLandingSweep.js';
+export * from './services/taskPlanning/planPrerequisites.js';
+export * from './services/taskPlanning/planWaitingStart.js';
 export {
     recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
     epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,

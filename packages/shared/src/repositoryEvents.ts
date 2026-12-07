@@ -39,8 +39,10 @@ export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
  * Plan-level events; the entity is the plan (draft) id.
  * `landed`: the plan's work reached its base branch (its epic pull request merged, or, without an
  * epic, its last issue merged). Written once per plan.
+ * `waiting`: a start was requested while a prerequisite plan has not landed; it was stored, not dispatched.
+ * `start_refused`: the automatic start of a waiting plan was refused (preflight, spend ceiling, …).
  */
-export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed'] as const;
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed', 'waiting', 'start_refused'] as const;
 export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 
 export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
@@ -123,6 +125,25 @@ export interface PlanLandedEventPayload {
   epicPrNumber: number | null;
   /** The epic pull request's merge commit, when known. */
   mergeSha: string | null;
+}
+
+/** Payload of `plan` / `waiting`. */
+export interface PlanWaitingEventPayload {
+  /** Ids of the prerequisite plans that had not landed when the start was stored. */
+  waitingFor: string[];
+  /** Where the start was requested: `mcp` (implement_plan) or `rest` (execution-queue start). */
+  source: string;
+  /** Whether this start replaced one already stored. */
+  replaced: boolean;
+}
+
+/** Payload of `plan` / `start_refused`. */
+export interface PlanStartRefusedEventPayload {
+  /** The refusal's error code (for example `PREFLIGHT_FAILED`), or `START_FAILED` when it has none. */
+  code: string;
+  /** Why the start was refused. */
+  reason: string;
+  source: string;
 }
 
 /** Payload of `epic_queue` / `advanced`. */

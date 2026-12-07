@@ -12,7 +12,7 @@ import {
   storeIssuePlanBudget,
   type PlanIssue
 } from '@propr/core';
-import { PlanIssueStatus } from '@propr/core';
+import { PlanIssueStatus, gateWaitingPlanStart } from '@propr/core';
 import { EPIC_ON_COMPLETE_REQUIRES_EPIC, epicOnCompleteRequiresEpic, parseProjectSlug } from '@propr/shared';
 import {
   handleMultiAgentImplementation,
@@ -340,6 +340,16 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
     if (issueNumber === null) return;
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
+      // The waiting branch (the public route only; MCP checked its own start): while a prerequisite plan has not
+      // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
+      if (enqueueEpics) {
+        const gate = await gateWaitingPlanStart(draftId, { source: 'rest', args: { ...(req.body ?? {}), route: 'implement', issueNumber },
+          requestedBy: { userId: req.user!.id, login: req.user!.login || null } });
+        if (gate.waiting) {
+          res.status(202).json({ status: 'waiting', waiting: true, waitingFor: gate.waitingFor, replaced: gate.replaced, requestedAt: gate.requestedAt });
+          return;
+        }
+      }
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
