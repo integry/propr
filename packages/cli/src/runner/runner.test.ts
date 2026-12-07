@@ -1068,3 +1068,51 @@ test("a stale-lock takeover in progress by a live process is respected; one aban
   assert.ok(!existsSync(join(stateDir, "owner.lock.break.crashed")), "its own claim is given up");
   releaseStateDir(stateDir, token);
 });
+
+test("a start whose lease lapsed mid-startup and whose reap was cut short by a crash is reaped and reported after the restart", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  // Startup stalls after the container exists (and is recorded as owed a removal).
+  simulator.beforeStart = () => new Promise<void>(() => {});
+  // The reap's removal never reaches the engine: the runner crashes while it is outstanding.
+  simulator.beforeRemove = container => container === containerOf("stalled") ? new Promise<void>(() => {}) : Promise.resolve();
+  void first.instance.request<"start">({ op: "start", runId: "stalled", spec: cloneSpec(), files: [], leaseMs: 20 }).catch(() => undefined);
+  await eventually(() => {
+    const reaping = existsSync(join(stateDir, "reaping.json")) ? JSON.parse(readFileSync(join(stateDir, "reaping.json"), "utf8")) as Array<{ runId: string }> : [];
+    return reaping.some(obligation => obligation.runId === "stalled");
+  }, 3000, "reap committed");
+  await first.runner.shutdown();
+  simulator.beforeStart = undefined;
+  simulator.beforeRemove = undefined;
+  assert.ok(simulator.containers.has(containerOf("stalled")), "the crash comes before the removal");
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "orphans.json"), "utf8")), [containerOf("stalled")]);
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.has(containerOf("stalled")), false);
+  assert.deepEqual(restarted.pendingCleanups, []);
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "orphans.json"), "utf8")), []);
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "reaping.json"), "utf8")), []);
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  const hello = await instance.hello;
+  assert.deepEqual(hello.reaped.map(report => [report.runId, report.reason]), [["stalled", "lease-expired"]]);
+});
+
+test("a missing image is never pulled for a run whose pull policy is never: the start fails before anything is created", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => { throw new Error("must not start"); };
+  const image = `ghcr.io/integry/propr-agent@sha256:${"e".repeat(64)}`;
+  await assert.rejects(
+    h.instance.request<"start">({ op: "start", runId: "unpulled", spec: cloneSpec({ profile: { image }, pull: "never" }), files: [] }),
+    /not present on the runner/,
+  );
+  assert.deepEqual(h.simulator.pulls, []);
+  assert.equal(h.simulator.operations.some(operation => operation.startsWith("create ")), false);
+  assert.equal(h.simulator.containers.has(containerOf("unpulled")), false);
+  assert.deepEqual(h.runner.activeRunIds, []);
+});

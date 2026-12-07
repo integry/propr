@@ -589,7 +589,10 @@ export class ProprRunner {
       const runId = container.labels[RUNNER_CONTAINER_LABELS.run];
       // Another runner's container (say, one serving another instance under the same runner id) is never touched.
       if (!runId || !RUN_ID_PATTERN.test(runId) || !this.owns(container, runId)) continue;
-      if (this.orphans.has(container.name)) {
+      const committed = this.reapObligations.get(container.name);
+      // A reap committed to outranks an owed plain removal of the same container (a start whose lease
+      // lapsed mid-startup leaves both): the removal goes on as the reap, so its report is not lost.
+      if (this.orphans.has(container.name) && !(committed && committed.runId === runId)) {
         // A container an earlier process dropped and still owed a removal: removed, never reported as a reap.
         await this.removeOrRetry(container.name);
         continue;
@@ -597,7 +600,6 @@ export class ProprRunner {
       seen.add(runId);
       const dir = join(this.runsDir, runId);
       const persisted = readJson<PersistedRun>(join(dir, RUN_FILE));
-      const committed = this.reapObligations.get(container.name);
       if (committed && committed.runId === runId) {
         // An earlier process committed to reaping the run (whatever its lease says since): the reap goes on.
         this.log(`Reaping run ${runId}: an earlier runner process was reaping it`);
@@ -899,6 +901,8 @@ export class ProprRunner {
     try {
       if (await this.backend.imageArchitecture(spec.profile.image) === null) {
         proceed();
+        // `pull: 'never'` runs only an image already present: a missing one fails the start, unpulled.
+        if (spec.pull === "never") throw new Error(`Image ${spec.profile.image} is not present on the runner and the run's pull policy is never`);
         this.emit(run, { kind: "startup", step: "pull", status: "started", detail: spec.profile.image });
         await this.backend.pullImage(spec.profile.image, line => this.emit(run, { kind: "startup", step: "pull", status: "progress", detail: line }));
         this.emit(run, { kind: "startup", step: "pull", status: "completed" });
@@ -1312,6 +1316,8 @@ export class ProprRunner {
     }
     if (this.pendingReapEntries.get(container) !== pending) return;
     this.pendingReapEntries.delete(container);
+    // The reap removed the container: a plain removal owed for it is settled too.
+    if (this.orphans.delete(container)) this.saveOrphans();
     this.completeReap(this.reapObligations.get(container) ?? { runId: pending.runId, container, leaseExpiredAt: pending.leaseExpiresAt, whileDown: pending.whileDown });
   }
 
