@@ -43,7 +43,7 @@ test('a custom or unversioned agent image reports previews unknown and names wha
     for (const image of ['registry.fly.io/my-agents:deployment-1', 'ghcr.io/acme/agent:1.0.0', 'propr/agent:latest', 'propr/agent@sha256:' + 'a'.repeat(64)]) {
         const report = agentImageVisualPreviewTools(image, 'PROPR_FLY_IMAGE');
         assert.deepEqual([report.images, report.video], ['unknown', 'unknown'], image);
-        assert.match(report.reason, new RegExp(`PROPR_FLY_IMAGE ${image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+        assert.ok(report.reason.includes(`PROPR_FLY_IMAGE ${image}`), report.reason);
         assert.match(report.reason, /libnss3.*ffmpeg with libx264/);
     }
 });
