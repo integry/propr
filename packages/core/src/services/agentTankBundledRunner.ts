@@ -541,24 +541,20 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
     if (run.issue) lastProbeIssue = run.issue;
     if (run.results.length > 0) {
         // Each runtime's entries carry the time its own probe returned, not the end of the run.
-        const measured = run.results.reduce<BundledRunResult & { measuredAt: Record<string, number> }>((merged, result) => {
+        const measured: BundledRunResult & { measuredAt: Record<string, number> } = { agents: {}, aliases: {}, measuredAt: {} };
+        for (const result of run.results) {
             const agents = parseBundledAgentTankOutput(result.stdout);
-            const measuredAt = Object.fromEntries(Object.keys(agents).map(provider => [provider, result.measuredAt]));
-            return {
-                agents: { ...merged.agents, ...agents },
-                aliases: { ...merged.aliases, ...result.aliases },
-                measuredAt: { ...merged.measuredAt, ...measuredAt },
-            };
-        }, { agents: {}, aliases: {}, measuredAt: {} });
+            Object.assign(measured.agents, agents);
+            Object.assign(measured.aliases, result.aliases);
+            for (const provider of Object.keys(agents)) measured.measuredAt[provider] = result.measuredAt;
+        }
         return { ...measured, retained: retainCachedEntries(cached, run.retained) };
     }
     return run.skipped ? SKIPPED : undefined;
 }
 
 /** Cache-only read. Safe on the hot path: never spawns a container. */
-export function getCachedBundledStatuses(
-    options: { maxAgeMs?: number } = {}
-): Record<string, AgentStatusResponse> | undefined {
+export function getCachedBundledStatuses(options: { maxAgeMs?: number } = {}): Record<string, AgentStatusResponse> | undefined {
     if (!cached) return undefined;
     const maxAge = options.maxAgeMs ?? cacheTtlMs();
     return Date.now() - cached.capturedAt <= maxAge ? cached.agents : undefined;
