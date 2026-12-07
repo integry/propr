@@ -456,10 +456,13 @@ The run receives the same scope exclusions as the review (each linked issue's
 **Out of scope** / **Non-goals** sections and the plan brief's constraints, see
 [Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints))
 and the `/scope` decisions recorded on the pull request, which are newer and
-override a conflicting exclusion. The decisions come with every authorized
-follow-up request completed after the oldest of them, since a newer request
-supersedes a conflicting older decision: work a later follow-up puts back in
-scope is never `out_of_scope`. A finding can be both reproducible and out of
+override a conflicting exclusion. When the issue or plan has exclusions, the
+run also receives every authorized follow-up request completed on the pull
+request, newest first, since each is newer than the issue and the plan: work a
+follow-up puts back in scope is never `out_of_scope`, with or without a
+`/scope` decision. Without such exclusions, the decisions come with every
+authorized follow-up request completed after the oldest of them, since a newer
+request supersedes a conflicting older decision. A finding can be both reproducible and out of
 scope: `out_of_scope` wins. The exceptions are the same as in reviews: an
 acceptance-criterion failure, a security or authorization defect, data loss or
 corruption on the normal, single-process path, or a regression is never

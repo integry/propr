@@ -197,6 +197,19 @@ export function scopeDecisionsWithNewerRequests(requests: readonly AuthorizedFol
 }
 
 /**
+ * The authorized requests a finding validation judges `out_of_scope` against,
+ * newest first. With issue or plan exclusions, every completed authorized
+ * request: each is newer than the issue and the plan, so one that puts
+ * excluded work back in scope overrides the exclusion whether or not a `/scope`
+ * decision exists, and the newest-first order keeps a later decision's
+ * precedence over an earlier request. Without exclusions only the decisions
+ * can exclude anything, so it is `scopeDecisionsWithNewerRequests`.
+ */
+export function validationScopeRequests(requests: readonly AuthorizedFollowupRequest[], { exclusionsGiven }: { exclusionsGiven: boolean }): AuthorizedFollowupRequest[] {
+    return exclusionsGiven ? [...requests].sort(newestFirst) : scopeDecisionsWithNewerRequests(requests);
+}
+
+/**
  * Bound `/scope` decisions for a fix prompt: a fix must respect the ones still
  * in effect, but they are not work to implement. A decision follows the
  * review's effective-objective precedence, so any newer conflicting authorized

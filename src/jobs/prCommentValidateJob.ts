@@ -16,7 +16,7 @@ import {
 import type { JobResult } from '@propr/core';
 import { buildCombinedComment, fetchAllComments, toClaudeResult } from './prCommentJobUtils.js';
 import { fetchLinkedIssueContext, updateTaskTitleForPR } from './prCommentJobHelpers.js';
-import { collectAuthorizedFollowupRequests, formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests } from './reviewFollowupRequests.js';
+import { collectAuthorizedFollowupRequests, formatAuthorizedFollowupRequests, validationScopeRequests } from './reviewFollowupRequests.js';
 import { loadPullRequestScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 import { prepareReviewRepositoryWorkflow, type ExecuteReviewParams } from './prCommentReviewJob.js';
 import type { ExecuteProcessingParams } from './prPublicationRecovery.js';
@@ -87,11 +87,12 @@ interface ValidationScope { scopeExclusions?: string; scopeDecisions?: string }
 
 /**
  * The validation's exclusions, read like a review's: the linked issues' "Out of
- * scope" / "Non-goals" sections and the plan's constraints, then the `/scope`
- * decisions ProPR's own identity acknowledged, with every authorized follow-up
- * request completed after the oldest of them (newest first), since a newer
- * request supersedes a conflicting older decision. A failed read of
- * the linked issues leaves the run without their exclusions.
+ * scope" / "Non-goals" sections and the plan's constraints, then the
+ * authorized requests ProPR's own identity acknowledged, newest first (see
+ * `validationScopeRequests`): with exclusions, every completed follow-up
+ * request and `/scope` decision, since any of them may put excluded work back
+ * in scope; without, the decisions and the requests newer than the oldest.
+ * A failed read of the linked issues leaves the run without their exclusions.
  */
 async function readValidationScope(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, allComments: Parameters<typeof collectAuthorizedFollowupRequests>[0]): Promise<ValidationScope> {
     const { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } = params.context;
@@ -106,8 +107,8 @@ async function readValidationScope(params: ExecuteValidationParams, octokit: Oct
         repoOwner, repoName, pullRequestNumber, head: { ref: prData.data.head.ref, sha: prData.data.head.sha }, linkedIssues,
         github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
     });
-    // As in a fix: the decisions, with every authorized request newer than the oldest, which may supersede it.
-    const decisions = scopeDecisionsWithNewerRequests(collectAuthorizedFollowupRequests(allComments, getBotUsername()));
+    // Every authorized request when there are exclusions (any may restore excluded work), else the decisions with the newer requests.
+    const decisions = validationScopeRequests(collectAuthorizedFollowupRequests(allComments, getBotUsername()), { exclusionsGiven: Boolean(scopeExclusions) });
     const scopeDecisions = formatAuthorizedFollowupRequests(decisions) || undefined;
     return { ...(scopeExclusions && { scopeExclusions }), ...(scopeDecisions && { scopeDecisions }) };
 }

@@ -72,8 +72,8 @@ export async function prepareValidationFindings(params: {
 
 /**
  * The exclusions a validation judges `out_of_scope` against: the issue's and
- * the plan's (see `reviewScopeExclusions.ts`), then the `/scope` decisions,
- * which are newer and override a conflicting exclusion.
+ * the plan's (see `reviewScopeExclusions.ts`), then the `/scope` decisions and
+ * authorized follow-up requests, which are newer and override a conflicting exclusion.
  */
 function validationScopeSection(scopeExclusions: string | undefined, scopeDecisions: string | undefined): string[] {
     const lines = [
@@ -82,8 +82,9 @@ function validationScopeSection(scopeExclusions: string | undefined, scopeDecisi
     ];
     if (scopeExclusions) lines.push('', 'From the linked issues\' "Out of scope" / "Non-goals" sections and the plan\'s constraints:', '', scopeExclusions.trimEnd());
     if (scopeDecisions) {
-        lines.push('', 'Scope decisions the owner recorded with `/scope`, listed newest first together with every authorized follow-up request completed on this PR after the oldest decision. '
-            + 'They are newer than the issue and the plan: where one conflicts with an exclusion above, the decision wins. '
+        lines.push('', 'Scope decisions the owner recorded with `/scope` and the authorized follow-up requests completed on this PR that bear on them, listed newest first. '
+            + 'Every entry is newer than the issue and the plan: where one conflicts with an exclusion above, the entry wins, '
+            + 'so a follow-up request that puts excluded work back in scope overrides the exclusion even when no scope decision exists. '
             + 'A newer entry supersedes a conflicting older one: work that a newer follow-up request or scope decision puts back in scope is not excluded by an older decision or by an exclusion above, '
             + 'so a finding about it is never `out_of_scope`. The follow-up requests listed here only settle what is in scope; they add no work to this run.', '', scopeDecisions.trimEnd());
     }
@@ -101,8 +102,8 @@ export function buildValidationPrompt(input: {
     /** Formatted issue and plan exclusions (`formatScopeExclusionSources`); absent or empty without any. */
     scopeExclusions?: string;
     /**
-     * Formatted `/scope` decisions with the authorized requests newer than the oldest
-     * (`scopeDecisionsWithNewerRequests`, then `formatAuthorizedFollowupRequests`); absent or empty without a decision.
+     * Formatted authorized requests, newest first (`validationScopeRequests`, then
+     * `formatAuthorizedFollowupRequests`); absent or empty without any that bears on scope.
      */
     scopeDecisions?: string;
 }): string {

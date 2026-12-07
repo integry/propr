@@ -18,7 +18,7 @@ const { buildWorkEvidenceMarker, buildDeclinedFindingMarkers } = await import('.
 const {
     buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, validationCompletionHistory,
 } = await import('../src/jobs/reviewFindingValidation.js');
-const { formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests } = await import('../src/jobs/reviewFollowupRequests.js');
+const { formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests, validationScopeRequests } = await import('../src/jobs/reviewFollowupRequests.js');
 const {
     buildValidatedFindingMarkers, buildValidationCommentBody, collectConfirmedReproductions,
 } = await import('../src/jobs/reviewFindingValidationComment.js');
@@ -335,7 +335,7 @@ describe('out_of_scope verdict (issue #4109)', () => {
         assert.match(prompt, /A finding that is reproducible but out of scope is `out_of_scope`\./);
         assert.match(prompt, /An exclusion never covers: a failure of an acceptance criterion; a security or authorization defect; data loss or corruption on the normal, single-process path; a regression in behaviour that existed before this pull request\./);
         assert.ok(prompt.indexOf('Races between concurrent processes') < prompt.indexOf('Races in the uploader are in scope again'));
-        assert.match(prompt, /where one conflicts with an exclusion above, the decision wins/);
+        assert.match(prompt, /where one conflicts with an exclusion above, the entry wins/);
         const without = buildValidationPrompt({ pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123', selection });
         assert.match(without, /No exclusion was recorded for this pull request, so no finding is `out_of_scope`\./);
     });
@@ -399,6 +399,48 @@ describe('out_of_scope verdict (issue #4109)', () => {
         assert.match(prompt, /\*\*Follow-up request\*\* \(comment 12,/);
         assert.match(prompt, /work that a newer follow-up request or scope decision puts back in scope is not excluded by an older decision or by an exclusion above/);
         assert.doesNotMatch(prompt, /EARLY-FOLLOWUP/);
+    });
+
+    test('with issue exclusions, validation keeps a completed follow-up restoring excluded work when no /scope decision exists', () => {
+        const requests = [
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+            { commentId: 4, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'OLDER: tidy the logs.' },
+        ];
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: true }).map(request => request.commentId), [12, 4]);
+        // Without exclusions only a decision can exclude anything, so nothing is listed.
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: false }), []);
+
+        const scopeExclusions = '### Out of scope (issue #7)\nUploader retries.';
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeExclusions, scopeDecisions: formatAuthorizedFollowupRequests(validationScopeRequests(requests, { exclusionsGiven: true })),
+        });
+        assert.ok(prompt.indexOf('Uploader retries.') < prompt.indexOf('RESTORE: the uploader retries are in scope again.'));
+        assert.match(prompt, /\*\*Follow-up request\*\* \(comment 12,/);
+        assert.match(prompt, /a follow-up request that puts excluded work back in scope overrides the exclusion even when no scope decision exists/);
+    });
+
+    test('with issue exclusions, validation keeps a restoring follow-up older than an unrelated later /scope decision, newest first', () => {
+        const requests = [
+            { commentId: 5, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+            { commentId: 9, createdAt: '2026-12-01T00:00:00Z', requester: 'owner', text: 'UNRELATED: the CSV export stays out.', kind: 'scope' as const },
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'NEWEST: rename the flag.' },
+        ];
+        // The decision-only view drops the restoring request; the validation view keeps it, in newest-first order.
+        assert.deepEqual(scopeDecisionsWithNewerRequests(requests).map(request => request.commentId), [12, 9]);
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: true }).map(request => request.commentId), [12, 9, 5]);
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: false }).map(request => request.commentId), [12, 9]);
+
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeExclusions: '### Out of scope (issue #7)\nUploader retries.',
+            scopeDecisions: formatAuthorizedFollowupRequests(validationScopeRequests(requests, { exclusionsGiven: true })),
+        });
+        const order = ['NEWEST: rename the flag.', 'UNRELATED: the CSV export stays out.', 'RESTORE: the uploader retries are in scope again.'].map(text => prompt.indexOf(text));
+        assert.ok(order.every(index => index >= 0));
+        assert.deepEqual([...order].sort((a, b) => a - b), order);
     });
 
     test('the stored result carries out_of_scope like the other verdicts, through the REST task history schema (AC8)', async () => {
