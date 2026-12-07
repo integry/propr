@@ -9,7 +9,7 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-mcp-skill.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
@@ -18,7 +18,7 @@
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.1",
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "@modelcontextprotocol/server": "^2.3.1",
+    "@modelcontextprotocol/server": "^2.4.0",
     "@propr/core": "^0.9.4",
     "@propr/local-setup": "^0.9.4",
     "@propr/shared": "^0.9.4",
@@ -49,7 +49,8 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.30.1",
-    "@modelcontextprotocol/client": "^2.3.0",
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.6",
     "@types/express-session": "^1.18.0",

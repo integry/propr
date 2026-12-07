@@ -62,6 +62,37 @@ export class McpPolicy {
   }
 
   /**
+   * The principal of a stored request, rebuilt when it runs later (a waiting plan start). A grant
+   * this instance stores is read again, so a revoked or expired grant refuses the run. A Connect
+   * delegation is not stored (each call carries a short-lived signed token), so its snapshot from
+   * the request is used. Either way the owner's GitHub credential is verified now and instance
+   * membership is resolved now, exactly as `authenticate` does.
+   */
+  async principalForStoredRequest(stored: { ownerId: string; grantId: string; grant?: McpGrant | null }): Promise<McpPrincipal> {
+    let grant: McpGrant;
+    try {
+      grant = await this.oauth.grant(stored.grantId);
+    } catch {
+      const snapshot = stored.grant;
+      if (!snapshot || snapshot.membershipSource !== 'connect' || snapshot.id !== stored.grantId) {
+        throw new McpError('ACCESS_REVOKED', 'The MCP grant that requested this start has expired or was revoked; request the start again.', 403);
+      }
+      grant = snapshot;
+    }
+    if (grant.ownerId !== stored.ownerId) throw new McpError('ACCESS_REVOKED', 'The stored request does not belong to this grant.', 403);
+    const allowed = this.oauth.allowedScopes();
+    const scopes = grant.scopes.filter(scope => allowed.has(scope));
+    const { github, identity, user: verifiedUser } = await this.verifiedGitHubCredential('', grant);
+    if (String(identity.id) !== grant.ownerId || !isUserWhitelisted(identity.login)) throw new McpError('ACCESS_REVOKED', 'Current instance access denied.', 403);
+    const user = { ...verifiedUser, username: identity.login, login: identity.login };
+    const authorization = await resolveInstanceAuthorization(user, this.oauth.store.db);
+    if (authorization.source === 'demo' || (['local', 'managed', 'connect'].includes(grant.membershipSource) && authorization.source === 'implicit')) {
+      throw new McpError('ACCESS_REVOKED', 'Instance membership was revoked.', 403);
+    }
+    return { user, authorization, grant, scopes, github };
+  }
+
+  /**
    * Admits one mutating operation under the principal's grant, inside the
    * transaction that writes its receipt. `authenticate` read the grant before
    * authorization; a revocation that commits meanwhile is seen here (the grant

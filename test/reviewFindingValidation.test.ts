@@ -16,8 +16,9 @@ const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js')
 const { collectReviewDeclinedFindings, formatReviewDeclinedFindings } = await import('../src/jobs/reviewDeclinedFindings.js');
 const { buildWorkEvidenceMarker, buildDeclinedFindingMarkers } = await import('../src/shared/workEvidenceMarker.js');
 const {
-    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports,
+    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, validationCompletionHistory,
 } = await import('../src/jobs/reviewFindingValidation.js');
+const { formatAuthorizedFollowupRequests, scopeDecisionsWithNewerRequests, validationScopeRequests } = await import('../src/jobs/reviewFollowupRequests.js');
 const {
     buildValidatedFindingMarkers, buildValidationCommentBody, collectConfirmedReproductions,
 } = await import('../src/jobs/reviewFindingValidationComment.js');
@@ -141,7 +142,7 @@ describe('/validate selection', () => {
         assert.match(prompt, /Invariant 3 holds/);
         assert.match(prompt, /src\/worker\.ts:103 — the change breaks it/);
         assert.match(prompt, /restore invariant 3/);
-        assert.match(prompt, /PROPR_VALIDATED: <id> \| <confirmed \| not_reproduced \| not_testable>/);
+        assert.match(prompt, /PROPR_VALIDATED: <id> \| <confirmed \| not_reproduced \| not_testable \| out_of_scope>/);
         assert.match(prompt, /never commits or pushes/);
         assert.doesNotMatch(prompt, /### F1:/);
     });
@@ -272,5 +273,188 @@ describe('after validation', () => {
         const gathered = await gatherUnprocessedReviewComments([REVIEW_COMMENT], h.options);
         assert.deepEqual(gathered[0].actionableFindings.map(finding => finding.id), ['F1', 'F3']);
         assert.deepEqual(gathered[0].declinedFindings?.map(finding => finding.id), ['F2']);
+    });
+});
+
+describe('out_of_scope verdict (issue #4109)', () => {
+    const OUT_OF_SCOPE_MESSAGE = [
+        'Validated the findings.',
+        '',
+        'PROPR_VALIDATED: F1 | Out_Of_Scope | Out of scope (issue #7): "races between concurrent processes". The failure needs two workers;',
+        'it reproduces, but the issue excludes it.',
+        'PROPR_VALIDATED: F3 | not_testable | Structural.',
+    ].join('\n');
+
+    test('the verdict line is parsed, with its continuation, and lower-cased', () => {
+        const { reports } = extractValidatedFindings(OUT_OF_SCOPE_MESSAGE);
+        assert.deepEqual(reports.map(report => [report.id, report.verdict]), [['F1', 'out_of_scope'], ['F3', 'not_testable']]);
+        assert.match(reports[0].evidence, /^Out of scope \(issue #7\): "races between concurrent processes"\. .* it reproduces, but the issue excludes it\.$/);
+    });
+
+    test('an out_of_scope verdict becomes an out_of_scope decline that names the exclusion', async () => {
+        const h = harness();
+        const selection = await select('', h);
+        const { verdicts, declined } = resolveValidationReports(extractValidatedFindings(OUT_OF_SCOPE_MESSAGE).reports, selection, h.logger as any);
+        assert.deepEqual(verdicts.map(verdict => [verdict.findingId, verdict.verdict]), [['F1', 'out_of_scope'], ['F3', 'not_testable']]);
+        assert.deepEqual(declined.map(decline => [decline.findingId, decline.commentId, decline.reason]), [['F1', REVIEW_COMMENT_ID, 'out_of_scope']]);
+        assert.match(declined[0].explanation, /^Out of scope \(issue #7\)/);
+    });
+
+    test('without any exclusion given to the run, an out_of_scope line is ignored and the finding stays open', async () => {
+        const h = harness();
+        const selection = await select('', h);
+        const { verdicts, declined } = resolveValidationReports(extractValidatedFindings(OUT_OF_SCOPE_MESSAGE).reports, selection, h.logger as any,
+            { scopeExclusionsGiven: false });
+        assert.deepEqual(verdicts.map(verdict => verdict.findingId), ['F3']);
+        assert.deepEqual(declined, []);
+        assert.match(h.warnings[0], /no scope exclusion was given to this run/);
+    });
+
+    test('a misspelled or missing verdict behaves as before: ignored, the finding stays open', async () => {
+        const h = harness();
+        const selection = await select('', h);
+        const { reports } = extractValidatedFindings([
+            'PROPR_VALIDATED: F1 | out-of-scope | Out of scope (issue #7)',
+            'PROPR_VALIDATED: F2 | out_of_scope |',
+            'PROPR_VALIDATED: F3',
+        ].join('\n'));
+        const { verdicts, declined } = resolveValidationReports(reports, selection, h.logger as any);
+        assert.deepEqual(verdicts, []);
+        assert.deepEqual(declined, []);
+        assert.equal(h.warnings.length, 3);
+    });
+
+    test('the prompt offers the verdict with the exclusions, the exceptions and the newer /scope decisions', async () => {
+        const selection = await select('');
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123', selection,
+            scopeExclusions: '---\n**Out of scope** (issue #7)\n- Races between concurrent processes.\n---\n',
+            scopeDecisions: '---\n**Scope decision** (comment 9, 2026-12-01T00:00:00Z, requested by @owner)\nRaces in the uploader are in scope again.\n---\n',
+        });
+        assert.match(prompt, /- `out_of_scope`: the finding falls under one of the scope exclusions below/);
+        assert.match(prompt, /A finding that is reproducible but out of scope is `out_of_scope`\./);
+        assert.match(prompt, /An exclusion never covers: a failure of an acceptance criterion; a security or authorization defect; data loss or corruption on the normal, single-process path; a regression in behaviour that existed before this pull request\./);
+        assert.ok(prompt.indexOf('Races between concurrent processes') < prompt.indexOf('Races in the uploader are in scope again'));
+        assert.match(prompt, /where one conflicts with an exclusion above, the entry wins/);
+        const without = buildValidationPrompt({ pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123', selection });
+        assert.match(without, /No exclusion was recorded for this pull request, so no finding is `out_of_scope`\./);
+    });
+
+    async function demoted(h: ReturnType<typeof harness>) {
+        const selection = await select('', h);
+        const { verdicts, declined } = resolveValidationReports(extractValidatedFindings(OUT_OF_SCOPE_MESSAGE).reports, selection, h.logger as any);
+        await markReviewFindingsProcessed(declinedComments(selection.comments, declined), { ...h.options, ...h.lock, declined });
+        return validationComment(970, verdicts, declined);
+    }
+
+    test('the finding is left out of the next /fix, and /fix F1 still selects it explicitly', async () => {
+        const h = harness();
+        const comment = await demoted(h);
+        const fix = await prepareFixReviewFeedback({ job: fixJob(''), allComments: [REVIEW_COMMENT, comment], ...h.options, proprLogin: BOT });
+        assert.deepEqual(fix.resolution.selected.findingIds, ['F2', 'F3']);
+        const explicit = await prepareFixReviewFeedback({ job: fixJob('F1'), allComments: [REVIEW_COMMENT, comment], ...h.options, proprLogin: BOT });
+        assert.deepEqual(explicit.resolution.selected.findingIds, ['F1']);
+    });
+
+    test('the validation comment shows the verdict, and the next review is told the finding was demoted', async () => {
+        const h = harness();
+        const comment = await demoted(h);
+        assert.match(comment.body, /- \*\*F1\*\* \(`out_of_scope`\): Out of scope \(issue #7\)/);
+        assert.match(comment.body, /> `out_of_scope`: the finding falls under a scope exclusion/);
+        assert.match(comment.body, /<!-- propr:validated-finding finding-id=F1 review-comment-id=501 verdict=out_of_scope -->/);
+        const declines = collectReviewDeclinedFindings([REVIEW_COMMENT, comment], BOT);
+        assert.deepEqual(declines.map(decline => [decline.findingId, decline.reason, decline.summaryCommentId]), [['F1', 'out_of_scope', 970]]);
+        const section = formatReviewDeclinedFindings(declines);
+        assert.match(section, /\*\*F1: Preserve invariant 1\*\* — demoted as `out_of_scope` by a finding validation/);
+        assert.match(section, /Exclusion it falls under, per the validation: Out of scope \(issue #7\)/);
+
+        const { buildReviewPrompt } = await import('../src/jobs/reviewPromptBuilder.js');
+        const prompt = buildReviewPrompt({
+            pullRequestNumber: 1, combinedCommentBody: '/review', commentHistory: '', originalTaskSpec: 'spec', repoOwner: 'o', repoName: 'r', declinedFindings: section,
+        });
+        assert.match(prompt, /it is never raised again as an F# blocker: you may mention it again only as an S# suggestion that names the exclusion/);
+        const other = buildReviewPrompt({
+            pullRequestNumber: 1, combinedCommentBody: '/review', commentHistory: '', originalTaskSpec: 'spec', repoOwner: 'o', repoName: 'r',
+            declinedFindings: '- **F2** — declined as `immaterial` (review comment 501; fix summary comment 6)',
+        });
+        assert.doesNotMatch(other, /never raised again as an F# blocker/);
+    });
+
+    test('validation keeps a newer completed follow-up that restores work an older /scope decision excluded', () => {
+        const requests = [
+            { commentId: 5, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'EARLY-FOLLOWUP predates every decision.' },
+            { commentId: 9, createdAt: '2026-12-01T00:00:00Z', requester: 'owner', text: 'Exclude the uploader retries.', kind: 'scope' as const },
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+        ];
+        const scoped = scopeDecisionsWithNewerRequests(requests);
+        assert.deepEqual(scoped.map(request => request.commentId), [12, 9]);
+        assert.deepEqual(scopeDecisionsWithNewerRequests(requests.filter(request => !request.kind)), []);
+
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeDecisions: formatAuthorizedFollowupRequests(scoped),
+        });
+        assert.ok(prompt.indexOf('RESTORE: the uploader retries are in scope again.') < prompt.indexOf('Exclude the uploader retries.'));
+        assert.match(prompt, /\*\*Follow-up request\*\* \(comment 12,/);
+        assert.match(prompt, /work that a newer follow-up request or scope decision puts back in scope is not excluded by an older decision or by an exclusion above/);
+        assert.doesNotMatch(prompt, /EARLY-FOLLOWUP/);
+    });
+
+    test('with issue exclusions, validation keeps a completed follow-up restoring excluded work when no /scope decision exists', () => {
+        const requests = [
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+            { commentId: 4, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'OLDER: tidy the logs.' },
+        ];
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: true }).map(request => request.commentId), [12, 4]);
+        // Without exclusions only a decision can exclude anything, so nothing is listed.
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: false }), []);
+
+        const scopeExclusions = '### Out of scope (issue #7)\nUploader retries.';
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeExclusions, scopeDecisions: formatAuthorizedFollowupRequests(validationScopeRequests(requests, { exclusionsGiven: true })),
+        });
+        assert.ok(prompt.indexOf('Uploader retries.') < prompt.indexOf('RESTORE: the uploader retries are in scope again.'));
+        assert.match(prompt, /\*\*Follow-up request\*\* \(comment 12,/);
+        assert.match(prompt, /a follow-up request that puts excluded work back in scope overrides the exclusion even when no scope decision exists/);
+    });
+
+    test('with issue exclusions, validation keeps a restoring follow-up older than an unrelated later /scope decision, newest first', () => {
+        const requests = [
+            { commentId: 5, createdAt: '2026-11-01T00:00:00Z', requester: 'owner', text: 'RESTORE: the uploader retries are in scope again.' },
+            { commentId: 9, createdAt: '2026-12-01T00:00:00Z', requester: 'owner', text: 'UNRELATED: the CSV export stays out.', kind: 'scope' as const },
+            { commentId: 12, createdAt: '2026-12-03T00:00:00Z', requester: 'owner', text: 'NEWEST: rename the flag.' },
+        ];
+        // The decision-only view drops the restoring request; the validation view keeps it, in newest-first order.
+        assert.deepEqual(scopeDecisionsWithNewerRequests(requests).map(request => request.commentId), [12, 9]);
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: true }).map(request => request.commentId), [12, 9, 5]);
+        assert.deepEqual(validationScopeRequests(requests, { exclusionsGiven: false }).map(request => request.commentId), [12, 9]);
+
+        const prompt = buildValidationPrompt({
+            pullRequestNumber: 1, repoOwner: 'o', repoName: 'r', headSha: 'abc123',
+            selection: { comments: [], findingIds: [], ignoredSuggestionIds: [] } as never,
+            scopeExclusions: '### Out of scope (issue #7)\nUploader retries.',
+            scopeDecisions: formatAuthorizedFollowupRequests(validationScopeRequests(requests, { exclusionsGiven: true })),
+        });
+        const order = ['NEWEST: rename the flag.', 'UNRELATED: the CSV export stays out.', 'RESTORE: the uploader retries are in scope again.'].map(text => prompt.indexOf(text));
+        assert.ok(order.every(index => index >= 0));
+        assert.deepEqual([...order].sort((a, b) => a - b), order);
+    });
+
+    test('the stored result carries out_of_scope like the other verdicts, through the REST task history schema (AC8)', async () => {
+        const history = validationCompletionHistory(['F1', 'F2', 'F3'], [
+            { findingId: 'F1', commentId: 501, verdict: 'out_of_scope', evidence: 'Out of scope (issue #7)' },
+            { findingId: 'F2', commentId: 501, verdict: 'confirmed', evidence: 'Ran it.' },
+            { findingId: 'F3', commentId: 501, verdict: 'out_of_scope', evidence: 'Non-goals (issue #7)' },
+        ] as never);
+        assert.deepEqual(history.validation.verdicts.map(verdict => verdict.verdict), ['out_of_scope', 'confirmed', 'out_of_scope']);
+        assert.equal(history.notificationRecap, 'Validated 3 findings: 2 out_of_scope, 1 confirmed');
+
+        // REST (`GET /api/task/{taskId}/history`), its generated client type and MCP `get_task_events` return the stored metadata as is.
+        const { TaskEvent } = await import('../packages/api/openapi/schemasTaskHistory.js');
+        const event = { state: 'completed', timestamp: '2026-12-07T00:00:00Z', metadata: { commandMode: 'validate', validation: history.validation, notificationRecap: history.notificationRecap } };
+        assert.deepEqual(TaskEvent.parse(event).metadata, event.metadata);
     });
 });

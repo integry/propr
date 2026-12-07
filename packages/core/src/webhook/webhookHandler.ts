@@ -10,7 +10,8 @@ import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
-import { handleEpicPRCreationOnMerge, handleEpicPRLabelCleanup, settleEpicMergeHandoffOnClose } from './epicPRHandler.js';
+import { handleEpicPullRequestEvent } from './epicPullRequestEvent.js';
+import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssueClosure.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
@@ -113,6 +114,8 @@ export async function initializeWebhookHandler(options: WebhookHandlerOptions): 
     webhookRedisClient = options.redisClient || null;
     repositoryFilter = options.repositoryFilter || null;
     readIntakeBlocker = options.readIntakeBlocker;
+    // An epic PR's merge webhook lands its plan here, which closes the plan's epic tracking issue.
+    registerEpicTrackingIssueLandingSubscriber();
     logger.info('Webhook handler initialized');
 }
 
@@ -484,10 +487,8 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        await handleEpicPRCreationOnMerge(payload, correlationId, correlatedLogger);
-        // A `merge` epic PR handed to auto-merge records its finalization once it merges or closes.
-        await settleEpicMergeHandoffOnClose(payload, correlatedLogger);
-        await handleEpicPRLabelCleanup(payload, correlationId, correlatedLogger);
+        // Epic PR creation and progress, the plan landing, the merge handoff and label cleanup.
+        await handleEpicPullRequestEvent(payload, correlationId, correlatedLogger);
         // A new head (or base) may add protected changes after auto-merge was armed.
         await handleAutoMergePolicyPullRequestEvent(payload, correlatedLogger);
         // A closed pull request's validation is as obsolete as one a follow-up replaces.

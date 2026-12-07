@@ -1,9 +1,19 @@
 async function resumeEpicQueue(draftId: string): Promise<void> {
   try {
+    // A graph epic reads the GitHub "blocked by" links of its unstarted issues first (never throws).
+    const { refreshGraphDependencyLinks } = await import('./planDependencyReadback.js');
+    await refreshGraphDependencyLinks(draftId);
     const { startEpicQueueHead } = await import('./epicExecutionQueue.js');
     await startEpicQueueHead(draftId);
   } catch (error) {
     logger.warn({ draftId, error: (error as Error).message }, 'Failed to resume epic queue');
+  }
+  try {
+    // A waiting plan whose prerequisites landed while it was paused starts now.
+    const { startWaitingPlan } = await import('./planWaitingStart.js');
+    await startWaitingPlan(draftId);
+  } catch (error) {
+    logger.warn({ draftId, error: (error as Error).message }, 'Failed to start a waiting plan on resume');
   }
 }
 

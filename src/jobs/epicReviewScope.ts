@@ -12,6 +12,7 @@ import { retainOriginalReviewScope } from './ultrafixReviewScope.js';
 import { buildEpicReviewObjective, formatEpicReviewPlan, formatEpicReviewScope, partialEpicReviewLine, type EpicReviewScopeText } from './epicReviewPrompt.js';
 import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
 import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues } from './epicCarriedFindings.js';
+import { epicScopeExclusionSources, type EpicScopeExclusions } from './reviewScopeExclusions.js';
 
 /**
  * An epic PR with a resolvable plan is reviewed as an integration of its plan
@@ -57,6 +58,7 @@ export async function resolveReviewScope(
         epicProgress,
         ...(epicSeams && { epicSeams }),
         ...(epicCarriedFindings && { epicCarriedFindings }),
+        epicScopeExclusions: epicScopeExclusionSources(context),
     };
 }
 
@@ -172,4 +174,6 @@ export interface ReviewScope {
     epicCarriedFindings?: string;
     /** Seam files and unreviewed commits of this head; read on every cycle and never retained. */
     epicSeams?: EpicSeams;
+    /** The plan brief's constraints and every plan issue's exclusions; read on every cycle and never retained. */
+    epicScopeExclusions?: EpicScopeExclusions;
 }

@@ -30,6 +30,8 @@ export interface EpicMergeProgressRequest {
     planName?: string;
     /** Plan issues of the epic; planned work without a child PR yet counts as unmerged. */
     planIssues?: PlanIssue[];
+    /** The base branch set on the epic's plan; its merged epic PRs target it instead of the default branch. */
+    planBaseBranch?: string | null;
 }
 
 export interface EpicMergeProgressDependencies {
@@ -264,8 +266,10 @@ async function readEpicMergeState(octokit: EpicProgressOctokit, request: EpicMer
     if (epicMerged && !Number.isFinite(mergedAt)) throw new Error('Epic merge boundary unavailable');
     if (epicMerged && request.mergedChildPrNumber !== null) {
         const repository = (await octokit.request('GET /repos/{owner}/{repo}', { owner, repo })).data;
-        if (!baseBranch || !isRecord(repository) || baseBranch !== repository.default_branch) {
-            throw new Error('Merged epic does not target the default branch');
+        // The epic merges into its plan's base branch, else the repository default branch.
+        const defaultBranch = isRecord(repository) && typeof repository.default_branch === 'string' ? repository.default_branch : undefined;
+        if (!baseBranch || !defaultBranch || (baseBranch !== defaultBranch && baseBranch !== request.planBaseBranch)) {
+            throw new Error('Merged epic does not target the default branch or its plan base branch');
         }
     }
     return { comments, epicMerged, baseBranch, mergedAt, headSha };

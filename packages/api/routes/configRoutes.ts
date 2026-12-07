@@ -280,8 +280,8 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         // Experimental and opt-in: only an explicitly saved true turns it on.
         dashboard_summary_enabled: (await configStore.getConfig('dashboard_summary_enabled', false)) === true,
         followup_requires_assignment: await followupRequiresAssignmentResponse(configStore),
-        // On unless explicitly turned off.
-        review_status_check_enabled: await configManager.loadReviewStatusCheckEnabled((key, fallback) => configStore.getConfig(key, fallback)),
+        // Both on unless explicitly turned off; the epic tracking issue is off unless turned on.
+        review_status_check_enabled: await configManager.loadReviewStatusCheckEnabled((key, fallback) => configStore.getConfig(key, fallback)), plan_dependency_links_readback: await configManager.loadPlanDependencyLinksReadback((key, fallback) => configStore.getConfig(key, fallback)), epic_tracking_issue_enabled: await configManager.loadEpicTrackingIssueEnabled((key, fallback) => configStore.getConfig(key, fallback)),
         model_reasoning_level: modelReasoningLevel,
         pr_review_model: prReviewModel,
         ...await configStore.loadUltrafixEscalationSettings().then(escalation => ({
