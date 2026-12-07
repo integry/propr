@@ -178,13 +178,36 @@ test('generate_and_start: the plan is generated, published through executeDraft 
     assert.equal(generations.length, 1);
 });
 
-test('a REST requester stores the execution-queue start body', async () => {
-    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: { ...SETTINGS, epicExecution: 'parallel', epicAdvanceOn: 'terminal' },
-        requestedBy: { source: 'rest', userId: OWNER, login: 'octo', membershipSource: 'local' }, requireChaining: true });
+test('a REST requester stores the execution-queue start body with the settings it saved', async () => {
+    const REST_REQUESTER = { source: 'rest' as const, userId: OWNER, login: 'octo', membershipSource: 'local' as const };
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: { ...SETTINGS, epicExecution: 'sequential', epicAdvanceOn: 'merged' },
+        requestedBy: REST_REQUESTER, requireChaining: true });
     await land();
     assert.equal(started.length, 1);
     assert.equal(started[0].request.source, 'rest');
-    assert.deepEqual(started[0].request.args, { models: [{ agent_alias: 'claude', model_name: 'opus' }], useEpic: true, autoMerge: false, maxPlanCostUsd: 20 });
+    // `merged` is the REST start's only advance policy, so it needs no key; the scheduling is kept.
+    assert.deepEqual(started[0].request.args, { models: [{ agent_alias: 'claude', model_name: 'opus' }], useEpic: true, epicExecution: 'sequential', autoMerge: false, maxPlanCostUsd: 20 });
+});
+
+test('a REST requester cannot save policies the REST start cannot run, and nothing is stored', async () => {
+    const REST_REQUESTER = { source: 'rest' as const, userId: OWNER, login: 'octo', membershipSource: 'local' as const };
+    const before = (await plan()).context_config;
+    for (const executionSettings of [{ ...SETTINGS, epicExecution: 'parallel' as const }, { ...SETTINGS, epicExecution: 'sequential' as const, epicAdvanceOn: 'terminal' as const }]) {
+        await assert.rejects(save({ onPrerequisitesLanded: 'generate_and_start', executionSettings, requestedBy: REST_REQUESTER, requireChaining: true }),
+            { code: 'PLAN_DEFERRED_GENERATION_INVALID', status: 400 });
+    }
+    assert.equal((await plan()).context_config, before);
+    // Settings stored over MCP with those policies are not taken over by a REST save of the setting alone.
+    await save({ onPrerequisitesLanded: 'generate', executionSettings: { ...SETTINGS, epicExecution: 'parallel', epicAdvanceOn: 'terminal' }, requestedBy: MCP_REQUESTER });
+    await assert.rejects(save({ onPrerequisitesLanded: 'generate_and_start', requestedBy: REST_REQUESTER, requireChaining: true }),
+        { code: 'PLAN_DEFERRED_GENERATION_INVALID' });
+    assert.equal(deferred.readPlanDeferredGeneration((await plan()).context_config).onPrerequisitesLanded, 'generate');
+    // Over MCP both policies are kept and reach implement_plan.
+    await save({ onPrerequisitesLanded: 'generate_and_start', requestedBy: MCP_REQUESTER });
+    await land();
+    assert.equal(started.length, 1);
+    assert.equal(started[0].request.args.epicExecution, 'parallel');
+    assert.equal(started[0].request.args.epicAdvanceOn, 'terminal');
 });
 
 test('a generation failure: the plan is not published, one notification names generation, one generation_failed event', async () => {

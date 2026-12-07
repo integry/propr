@@ -14,7 +14,8 @@ export function deferredGenerationFields(contextConfig: unknown): Record<string,
  * The `onPrerequisitesLanded` and `executionSettings` fields of a REST plan update. Validates them now (throws a
  * `PlanDeferredGenerationError`) and returns what the update runs in its transaction, after the prerequisites: the
  * setting, or, when only the prerequisites change, the check that a deferred plan keeps one. The REST start chains
- * every issue (an epic or auto-merge), so `generate_and_start` needs one of them.
+ * every issue (an epic or auto-merge), so `generate_and_start` needs one of them; it runs no parallel epic and
+ * advances only on merge, so `epicExecution: "parallel"` and `epicAdvanceOn: "terminal"` are refused when saved.
  */
 export function parseDeferredGenerationUpdate(body: Record<string, unknown>, requestedBy: DeferredStartRequester) {
   const { onPrerequisitesLanded, executionSettings } = body;

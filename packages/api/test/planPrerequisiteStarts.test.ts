@@ -702,6 +702,13 @@ test('the REST plan route saves the setting and refuses generate_and_start witho
   assert.equal((noSettings.body as { code: string }).code, 'PLAN_EXECUTION_SETTINGS_REQUIRED');
   const noChaining = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models } });
   assert.equal((noChaining.body as { code: string }).code, 'PLAN_EXECUTION_SETTINGS_REQUIRED');
+  // Policies the REST start cannot run are refused, not saved and dropped when the plan starts.
+  for (const unsupported of [{ epicExecution: 'parallel' }, { epicAdvanceOn: 'terminal' }]) {
+    const refused = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true, ...unsupported } });
+    assert.equal(refused.statusCode, 400);
+    assert.equal((refused.body as { code: string }).code, 'PLAN_DEFERRED_GENERATION_INVALID');
+    assert.match((refused.body as { error: string }).error, /not supported from the Planner or REST/);
+  }
   const saved = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true } });
   assert.equal(saved.statusCode, 200);
   assert.equal((saved.body as { onPrerequisitesLanded: string }).onPrerequisitesLanded, 'generate_and_start');

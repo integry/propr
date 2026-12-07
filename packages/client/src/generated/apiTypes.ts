@@ -2529,7 +2529,7 @@ export interface UpdatePlannerDraftRequest {
   dependsOnPlans?: string[];
   /** What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue. */
   onPrerequisitesLanded?: "none" | "generate" | "generate_and_start";
-  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. */
+  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph and advances it only on merge: `epicExecution` `parallel` and `epicAdvanceOn` `terminal` are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
   executionSettings?: PlanDeferredExecutionSettings;
   [key: string]: unknown;
 }

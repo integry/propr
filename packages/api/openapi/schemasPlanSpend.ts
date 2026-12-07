@@ -173,7 +173,7 @@ export const UpdatePlannerDraftRequest = component('UpdatePlannerDraftRequest', 
     .describe('Replaces the plan\'s prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started.'),
   onPrerequisitesLanded: onPrerequisitesLanded.optional()
     .describe('What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue.'),
-  executionSettings: PlanDeferredExecutionSettings.optional().describe('The settings a `generate_and_start` plan starts with; replaces the stored ones.'),
+  executionSettings: PlanDeferredExecutionSettings.optional().describe('The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph and advances it only on merge: `epicExecution` `parallel` and `epicAdvanceOn` `terminal` are refused with `PLAN_DEFERRED_GENERATION_INVALID`.'),
 }).loose(), 'Fields of a plan to change; omitted fields keep their value.');
 
 export const PlanPrerequisiteRefusal = component('PlanPrerequisiteRefusal', z.object({

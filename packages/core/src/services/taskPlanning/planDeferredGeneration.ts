@@ -457,9 +457,9 @@ function startArgs(source: PlanStartSource, { repository, planId, issues }: { re
     const { models, ...rest } = settings;
     const defined = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined && value !== null));
     if (source === 'mcp') return { repository, planId, issues, models, ...defined };
-    // The REST start chains every pending issue; it takes no parallel fan-out and no advance policy.
-    delete defined.epicAdvanceOn;
-    if (defined.epicExecution === 'parallel') delete defined.epicExecution;
+    // The REST start advances an epic on merge, its only policy, and takes no advance key; the save refuses
+    // the policies it cannot run (parallel, terminal), so nothing else is dropped here.
+    if (defined.epicAdvanceOn === 'merged') delete defined.epicAdvanceOn;
     return { models, ...defined };
 }
 

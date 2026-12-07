@@ -309,6 +309,22 @@ async function assertDeferredGenerationAllowed(trx: Knex, draftId: string, { row
         throw new PlanDeferredGenerationError('PLAN_EXECUTION_SETTINGS_REQUIRED',
             'onPrerequisitesLanded "generate_and_start" from the Planner starts every issue by chaining them: turn on useEpic or autoMerge in the execution settings.', 400);
     }
+    if (changing && options.requestedBy.source === 'rest') assertRestStartable(stored);
+}
+
+/**
+ * The REST start (the execution-queue route) runs an epic in sequence or as a graph and advances it only on
+ * merge: a policy it cannot run is refused when saved rather than dropped when the plan starts.
+ */
+function assertRestStartable(settings: DeferredExecutionSettings): void {
+    if (settings.epicExecution === 'parallel') {
+        throw new PlanDeferredGenerationError('PLAN_DEFERRED_GENERATION_INVALID',
+            'executionSettings.epicExecution "parallel" is not supported from the Planner or REST: use "sequential" or "graph", or save the setting through MCP.', 400);
+    }
+    if (settings.epicAdvanceOn === 'terminal') {
+        throw new PlanDeferredGenerationError('PLAN_DEFERRED_GENERATION_INVALID',
+            'executionSettings.epicAdvanceOn "terminal" is not supported from the Planner or REST, which advance an epic only on merge: omit it or use "merged", or save the setting through MCP.', 400);
+    }
 }
 
 /** A plan that can still be generated: it has a brief, no items, and is at draft. */
