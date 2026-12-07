@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 380
-    documented: 140
+    total: 382
+    documented: 142
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -979,7 +979,7 @@ paths:
       operationId: startFlyUpdate
       summary: Update this Fly Machine to a newer ProPR release
       description: |-
-        Checks that the target is a newer stable release, that no work is running (unless confirmed), that the token covers the app and that the image exists, records the current image for rollback, then switches the Machine image through the Machines API.
+        Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -999,7 +999,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FlyUpdateAccepted"
+                $ref: "#/components/schemas/FlyUpdateStarted"
         "400":
           description: Not a newer stable release (`INVALID_TARGET`) or an invalid body.
           content:
@@ -1027,7 +1027,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "502":
-          description: The Machines API or the registry failed.
+          description: The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).
           content:
             application/json:
               schema:
@@ -1179,6 +1179,60 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProprUpdateStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates/restart-hold:
+    post:
+      operationId: holdProprRestart
+      summary: Hold new work back and report what runs, before a restart
+      description: |-
+        Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE`.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The hold and the work running now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestartHoldStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    delete:
+      operationId: releaseProprRestartHold
+      summary: Release the restart hold (the restart is not happening)
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: New work may start again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestartHoldReleased"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
@@ -14523,6 +14577,29 @@ components:
         - revision
       additionalProperties: false
       description: Legacy profile selection; no longer accepted for new submissions.
+    FlyRollbackGuard:
+      type: object
+      properties:
+        machineId:
+          type: string
+          description: The guard Machine; address it with the `fly-force-instance-id` header.
+        url:
+          type: string
+          description: The app address the guard answers on (`https://<app>.fly.dev`).
+        key:
+          type: string
+          description: One-time key for `POST <url>/api/updates/fly/guard/rollback` with body `{ key }`. Only its hash leaves this response.
+        expiresAt:
+          type: string
+          format: date-time
+          description: When the guard stops offering the rollback.
+      required:
+        - machineId
+        - url
+        - key
+        - expiresAt
+      additionalProperties: false
+      description: A short-lived Machine on the previous image that rolls the instance back if the new image never comes up.
     FlyRollbackRequest:
       type: object
       properties:
@@ -14602,6 +14679,24 @@ components:
           type: boolean
       additionalProperties: false
       description: Start a Fly self-update.
+    FlyUpdateStarted:
+      type: object
+      properties:
+        update:
+          $ref: "#/components/schemas/FlyUpdateRecord"
+        guard:
+          anyOf:
+            - $ref: "#/components/schemas/FlyRollbackGuard"
+            - type: "null"
+          description: Null when the instance has no HTTP service the guard could answer on.
+        pinNote:
+          type: string
+      required:
+        - update
+        - guard
+        - pinNote
+      additionalProperties: false
+      description: Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`.
     FlyUpdateTokenRequest:
       type: object
       properties:
@@ -18410,7 +18505,7 @@ components:
                 - $ref: "#/components/schemas/FlyUpdateRecord"
                 - type: "null"
             rollbackImage:
-              description: The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it).
+              description: "The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it)."
               type:
                 - string
                 - "null"
@@ -18749,6 +18844,64 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RestartHoldReleased:
+      type: object
+      properties:
+        held:
+          type: boolean
+      required:
+        - held
+      additionalProperties: false
+      description: The restart hold was released.
+    RestartHoldStatus:
+      type: object
+      properties:
+        held:
+          type: boolean
+          description: Whether new work is held back (every work queue paused); false when the hold could not be taken.
+        expiresAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the hold lapses on its own unless the restart (or `DELETE`) releases it first.
+        blockers:
+          anyOf:
+            - type: array
+              items:
+                type: object
+                properties:
+                  signal:
+                    type: string
+                  detail:
+                    type: string
+                required:
+                  - signal
+                  - detail
+                additionalProperties: false
+            - type: "null"
+          description: Work running now, read after the hold; null when it could not be read.
+        unreadable:
+          type: array
+          items:
+            type: object
+            properties:
+              signal:
+                type: string
+              detail:
+                type: string
+            required:
+              - signal
+              - detail
+            additionalProperties: false
+          description: Work sources that could not be read.
+      required:
+        - held
+        - expiresAt
+        - blockers
+        - unreadable
+      additionalProperties: false
+      description: The restart hold `propr deploy fly --update` takes before it switches the Machine.
     SpriteCapacity:
       type: object
       properties:

@@ -37,7 +37,7 @@ describe('routes', () => {
 
   test('return the error code and status of a refused update', async () => {
     const h = harness();
-    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps) });
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
     const res = response();
     await routes.startFlyUpdate({ body: { version: '0.9.0' } } as Request, res);
     assert.equal(res.statusCode, 400);
@@ -59,7 +59,7 @@ describe('routes', () => {
       idleStatus: null,
       machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } },
     });
-    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps) });
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
     const bad = response();
     await routes.rollbackFlyUpdate({ body: { confirmRunningWork: 'yes' } } as unknown as Request, bad);
     assert.equal(bad.statusCode, 400);
@@ -75,7 +75,7 @@ describe('routes', () => {
 
   test('status never includes a token', async () => {
     const h = harness();
-    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps) });
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
     const res = response();
     await routes.getStatus({} as Request, res);
     assert.doesNotMatch(JSON.stringify(res.body), /good-token/);

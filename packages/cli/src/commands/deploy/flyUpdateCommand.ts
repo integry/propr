@@ -17,7 +17,7 @@ import {
 import { createConfigManager } from "../../config/index.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./flyctlBackend.js";
 import { FLY_MACHINES_API_URL, FlyMachinesApi } from "./flyMachinesApi.js";
-import { runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions } from "./flyUpdate.js";
+import { runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions, type RestartHoldResult } from "./flyUpdate.js";
 
 const MACHINES_API_ORIGIN = FLY_MACHINES_API_URL.replace(/\/v1$/, "");
 
@@ -27,9 +27,11 @@ export interface FlyUpdateCommandOptions extends FlyUpdateCliOptions {
 }
 
 /**
- * Work a restart would interrupt, from the instance's idle status
- * (administrators only). Null when it is unknown: no status, a stale one, or a
- * fresh one in which the detector could not read a work source.
+ * For --dry-run: work a restart would interrupt, from the instance's published
+ * idle status (administrators only). It says what ran when the detector last
+ * looked, so it never authorizes a restart ({@link holdRestart} does). Null
+ * when it is unknown: no status, a stale one, or a fresh one in which the
+ * detector could not read a work source.
  */
 export async function readRunningWork(
   url: string,
@@ -48,6 +50,42 @@ export async function readRunningWork(
   const work = classifyUpdateRunningWork(status.blockers);
   if (work.unreadable.length > 0) return null;
   return work.running;
+}
+
+/**
+ * The instance's restart hold (`POST /api/admin/updates/restart-hold`): new
+ * work is held back, then what runs now is read. Null when the instance
+ * cannot (not signed in, or a release without the endpoint).
+ */
+export async function holdRestart(
+  url: string,
+  githubToken: string | undefined,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<RestartHoldResult | null> {
+  if (!githubToken) return null;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const endpoint = `${url}/api/admin/updates/restart-hold`;
+  const headers = { Authorization: `Bearer ${githubToken}`, Accept: "application/json" };
+  const response = await fetchImpl(endpoint, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const body = await response.json() as { held?: unknown; blockers?: unknown; unreadable?: unknown };
+  const unreadable = Array.isArray(body.unreadable) ? body.unreadable : [];
+  return {
+    held: body.held === true,
+    blockers: unreadable.length > 0 || !Array.isArray(body.blockers) ? null : body.blockers as IdleBlocker[],
+    async release() {
+      const released = await fetchImpl(endpoint, { method: "DELETE", headers, signal: AbortSignal.timeout(30_000) });
+      await released.body?.cancel();
+    },
+  };
 }
 
 async function readHealthVersion(url: string): Promise<string | null> {
@@ -82,6 +120,7 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
     imageExists: (version) => proprAppImageExists(version),
     healthVersion: readHealthVersion,
     runningWork: (url) => readRunningWork(url, githubToken),
+    holdRestart: (url) => holdRestart(url, githubToken),
     async ensureUpdateTokenSecret(app) {
       const names = await api.listSecretNames(app).catch(() => [] as string[]);
       if (names.includes(FLY_UPDATE_TOKEN_ENV)) return "existing";

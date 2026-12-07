@@ -43,7 +43,7 @@ export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
       sources: z.array(z.enum(['fly_secret', 'volume', 'idle_stop_token'])),
     }),
     lastUpdate: FlyUpdateRecord.nullable(),
-    rollbackImage: z.string().nullable().describe('The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it).'),
+    rollbackImage: z.string().nullable().describe('The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it).'),
     pinNote: z.string(),
   }),
 }), 'Running and latest ProPR version, and the Fly self-update state.');
@@ -65,6 +65,32 @@ export const FlyUpdateAccepted = component('FlyUpdateAccepted', z.object({
   update: FlyUpdateRecord,
   pinNote: z.string(),
 }), 'Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version.');
+
+const RollbackGuardHandle = component('FlyRollbackGuard', z.object({
+  machineId: z.string().describe('The guard Machine; address it with the `fly-force-instance-id` header.'),
+  url: z.string().describe('The app address the guard answers on (`https://<app>.fly.dev`).'),
+  key: z.string().describe('One-time key for `POST <url>/api/updates/fly/guard/rollback` with body `{ key }`. Only its hash leaves this response.'),
+  expiresAt: isoDateTime.describe('When the guard stops offering the rollback.'),
+}), 'A short-lived Machine on the previous image that rolls the instance back if the new image never comes up.');
+
+export const FlyUpdateStarted = component('FlyUpdateStarted', z.object({
+  update: FlyUpdateRecord,
+  guard: RollbackGuardHandle.nullable().describe('Null when the instance has no HTTP service the guard could answer on.'),
+  pinNote: z.string(),
+}), 'Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`.');
+
+const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
+
+export const RestartHoldStatus = component('RestartHoldStatus', z.object({
+  held: z.boolean().describe('Whether new work is held back (every work queue paused); false when the hold could not be taken.'),
+  expiresAt: isoDateTime.nullable().describe('When the hold lapses on its own unless the restart (or `DELETE`) releases it first.'),
+  blockers: z.array(IdleBlockerSchema).nullable().describe('Work running now, read after the hold; null when it could not be read.'),
+  unreadable: z.array(IdleBlockerSchema).describe('Work sources that could not be read.'),
+}), 'The restart hold `propr deploy fly --update` takes before it switches the Machine.');
+
+export const RestartHoldReleased = component('RestartHoldReleased', z.object({
+  held: z.boolean(),
+}), 'The restart hold was released.');
 
 const TOKEN_ERRORS = {
   403: { description: 'The token does not cover this app; code `TOKEN_INSUFFICIENT`.' },
@@ -108,16 +134,16 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly': {
     operationId: 'startFlyUpdate',
     summary: 'Update this Fly Machine to a newer ProPR release',
-    description: 'Checks that the target is a newer stable release, that no work is running (unless confirmed), that the token covers the app and that the image exists, records the current image for rollback, then switches the Machine image through the Machines API.',
+    description: 'Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API.',
     tags: ['Administration'],
     requestBody: { schema: FlyUpdateRequest },
     responses: {
-      202: { description: 'Fly accepted the update and restarts the Machine.', schema: FlyUpdateAccepted },
+      202: { description: 'Fly accepted the update and restarts the Machine.', schema: FlyUpdateStarted },
       400: { description: 'Not a newer stable release (`INVALID_TARGET`) or an invalid body.' },
       403: TOKEN_ERRORS[403],
       409: { description: 'Running work needs confirming (`RUNNING_WORK`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
-      502: { description: 'The Machines API or the registry failed.' },
+      502: { description: 'The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).' },
       503: { description: 'The latest release could not be read; code `NO_RELEASE`.' },
     },
   },
@@ -135,5 +161,18 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },
+  },
+  'POST /api/admin/updates/restart-hold': {
+    operationId: 'holdProprRestart',
+    summary: 'Hold new work back and report what runs, before a restart',
+    description: 'Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE`.',
+    tags: ['Administration'],
+    responses: { 200: { description: 'The hold and the work running now.', schema: RestartHoldStatus } },
+  },
+  'DELETE /api/admin/updates/restart-hold': {
+    operationId: 'releaseProprRestartHold',
+    summary: 'Release the restart hold (the restart is not happening)',
+    tags: ['Administration'],
+    responses: { 200: { description: 'New work may start again.', schema: RestartHoldReleased } },
   },
 };

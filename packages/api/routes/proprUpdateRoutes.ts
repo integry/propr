@@ -1,15 +1,20 @@
 import type { Request, Response } from 'express';
 import type { ReleaseChecker, ReleaseCheckStatus } from '../services/proprUpdate/releaseChecker.js';
+import { FLY_UPDATE_PIN_NOTE } from '@propr/shared';
 import { FlyUpdateError, type FlySelfUpdate, type FlyUpdateStatus } from '../services/proprUpdate/flySelfUpdate.js';
+import type { RestartGate } from '../services/proprUpdate/restartGate.js';
 
 /**
  * Settings → About & updates (#4118): the running and latest ProPR version
  * for administrators, and on Fly the one-click update, its token and rollback.
+ * `propr deploy fly --update` takes the same restart hold through
+ * `/api/admin/updates/restart-hold` before it switches the Machine.
  */
 
 export interface ProprUpdateRouteDeps {
   releases: ReleaseChecker;
   fly: FlySelfUpdate;
+  gate: Pick<RestartGate, 'hold' | 'release'>;
 }
 
 export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
@@ -25,11 +30,11 @@ function sendError(res: Response, error: unknown, fallback: string): void {
 }
 
 export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
-  const describe = (status: ReleaseCheckStatus): ProprUpdateStatusResponse => ({ ...status, fly: deps.fly.status() });
+  const describe = async (status: ReleaseCheckStatus): Promise<ProprUpdateStatusResponse> => ({ ...status, fly: await deps.fly.status() });
 
   async function getStatus(_req: Request, res: Response): Promise<void> {
     try {
-      res.json(describe(deps.releases.status()));
+      res.json(await describe(deps.releases.status()));
     } catch (error) {
       sendError(res, error, 'Update status is unavailable');
     }
@@ -37,7 +42,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
 
   async function checkNow(_req: Request, res: Response): Promise<void> {
     try {
-      res.json(describe(await deps.releases.refresh()));
+      res.json(await describe(await deps.releases.refresh()));
     } catch (error) {
       sendError(res, error, 'The release check failed');
     }
@@ -51,7 +56,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
     try {
       await deps.fly.saveToken(body.token);
-      res.json(describe(deps.releases.status()));
+      res.json(await describe(deps.releases.status()));
     } catch (error) {
       sendError(res, error, 'The Fly token could not be saved');
     }
@@ -60,7 +65,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
   async function deleteFlyToken(_req: Request, res: Response): Promise<void> {
     try {
       deps.fly.removeToken();
-      res.json(describe(deps.releases.status()));
+      res.json(await describe(deps.releases.status()));
     } catch (error) {
       sendError(res, error, 'The Fly token could not be removed');
     }
@@ -76,8 +81,8 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
       return;
     }
     try {
-      const record = await deps.fly.start({ version: body.version as string | undefined, confirmRunningWork: body.confirmRunningWork === true });
-      res.status(202).json({ update: record, pinNote: deps.fly.status().pinNote });
+      const started = await deps.fly.start({ version: body.version as string | undefined, confirmRunningWork: body.confirmRunningWork === true });
+      res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The update could not be started');
     }
@@ -92,11 +97,43 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
     try {
       const record = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true });
-      res.status(202).json({ update: record, pinNote: deps.fly.status().pinNote });
+      res.status(202).json({ update: record, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The rollback could not be started');
     }
   }
 
-  return { getStatus, checkNow, putFlyToken, deleteFlyToken, startFlyUpdate, rollbackFlyUpdate };
+  /**
+   * For `propr deploy fly --update`: hold new work back and report what runs
+   * now. The CLI switches the Machine right after; the restarted process
+   * releases the hold, and so does the lease or `DELETE` when it does not.
+   */
+  async function holdRestart(req: Request, res: Response): Promise<void> {
+    if (Object.keys((req.body ?? {}) as Record<string, unknown>).length > 0) {
+      res.status(400).json({ error: 'Body must be empty', code: 'INVALID_INPUT' });
+      return;
+    }
+    try {
+      const hold = await deps.gate.hold();
+      res.json({
+        held: hold.held,
+        expiresAt: hold.expiresAt === null ? null : new Date(hold.expiresAt).toISOString(),
+        blockers: hold.work.blockers,
+        unreadable: hold.work.unreadable,
+      });
+    } catch (error) {
+      sendError(res, error, 'New work could not be held back');
+    }
+  }
+
+  async function releaseRestartHold(_req: Request, res: Response): Promise<void> {
+    try {
+      await deps.gate.release();
+      res.json({ held: false });
+    } catch (error) {
+      sendError(res, error, 'The restart hold could not be released');
+    }
+  }
+
+  return { getStatus, checkNow, putFlyToken, deleteFlyToken, startFlyUpdate, rollbackFlyUpdate, holdRestart, releaseRestartHold };
 }

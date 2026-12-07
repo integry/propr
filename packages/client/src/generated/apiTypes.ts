@@ -863,6 +863,18 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** A short-lived Machine on the previous image that rolls the instance back if the new image never comes up. */
+export interface FlyRollbackGuard {
+  /** The guard Machine; address it with the `fly-force-instance-id` header. */
+  machineId: string;
+  /** The app address the guard answers on (`https://<app>.fly.dev`). */
+  url: string;
+  /** One-time key for `POST <url>/api/updates/fly/guard/rollback` with body `{ key }`. Only its hash leaves this response. */
+  key: string;
+  /** When the guard stops offering the rollback. */
+  expiresAt: string;
+}
+
 /** Roll back a Fly self-update. */
 export interface FlyRollbackRequest {
   /** Restart even though work is running (it is interrupted as on any restart). */
@@ -896,6 +908,14 @@ export interface FlyUpdateRequest {
   version?: string;
   /** Restart even though work is running (it is interrupted as on any restart). */
   confirmRunningWork?: boolean;
+}
+
+/** Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`. */
+export interface FlyUpdateStarted {
+  update: FlyUpdateRecord;
+  /** Null when the instance has no HTTP service the guard could answer on. */
+  guard: FlyRollbackGuard | null;
+  pinNote: string;
 }
 
 /** Store the token the Machine updates itself with. */
@@ -2160,7 +2180,7 @@ export interface ProprUpdateStatus {
       sources: Array<"fly_secret" | "volume" | "idle_stop_token">;
     };
     lastUpdate: FlyUpdateRecord | null;
-    /** The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it). */
+    /** The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it). */
     rollbackImage: string | null;
     pinNote: string;
   };
@@ -2271,6 +2291,29 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+/** The restart hold was released. */
+export interface RestartHoldReleased {
+  held: boolean;
+}
+
+/** The restart hold `propr deploy fly --update` takes before it switches the Machine. */
+export interface RestartHoldStatus {
+  /** Whether new work is held back (every work queue paused); false when the hold could not be taken. */
+  held: boolean;
+  /** When the hold lapses on its own unless the restart (or `DELETE`) releases it first. */
+  expiresAt: string | null;
+  /** Work running now, read after the hold; null when it could not be read. */
+  blockers: {
+    signal: string;
+    detail: string;
+  }[] | null;
+  /** Work sources that could not be read. */
+  unreadable: {
+    signal: string;
+    detail: string;
+  }[];
 }
 
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */

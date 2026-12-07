@@ -12,5 +12,7 @@ export function createProprUpdateRouteEntries(routes: ReturnType<typeof createPr
     ['delete', '/api/admin/updates/fly/token', requireManageRuntime, routes.deleteFlyToken],
     ['post', '/api/admin/updates/fly', requireManageRuntime, routes.startFlyUpdate],
     ['post', '/api/admin/updates/fly/rollback', requireManageRuntime, routes.rollbackFlyUpdate],
+    ['post', '/api/admin/updates/restart-hold', requireManageRuntime, routes.holdRestart],
+    ['delete', '/api/admin/updates/restart-hold', requireManageRuntime, routes.releaseRestartHold],
   ];
 }

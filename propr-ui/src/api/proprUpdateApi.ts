@@ -49,6 +49,22 @@ export interface FlyUpdateAccepted {
   pinNote: string;
 }
 
+/**
+ * The rollback guard an update starts (#4118): a short-lived Machine on the
+ * previous image that can roll the instance back while the new image does not
+ * come up, when the instance's own rollback endpoint is unreachable.
+ */
+export interface FlyRollbackGuard {
+  machineId: string;
+  url: string;
+  key: string;
+  expiresAt: string;
+}
+
+export interface FlyUpdateStarted extends FlyUpdateAccepted {
+  guard: FlyRollbackGuard | null;
+}
+
 /** A refusal the update page acts on: running work to confirm, a token to ask for. */
 export class ProprUpdateError extends Error {
   constructor(message: string, readonly code: string, readonly status: number, readonly blockers: Array<{ signal: string; detail: string }> | null = null) {
@@ -59,7 +75,7 @@ export class ProprUpdateError extends Error {
 
 const UPDATE_ERROR_CODES = new Set([
   'NOT_FLY', 'AIR_GAPPED', 'NO_RELEASE', 'INVALID_TARGET', 'RUNNING_WORK', 'TOKEN_REQUIRED', 'TOKEN_INSUFFICIENT',
-  'NOT_PROPR_IMAGE', 'IMAGE_NOT_FOUND', 'REGISTRY_UNAVAILABLE', 'NO_ROLLBACK_IMAGE', 'FLY_API_FAILED',
+  'NOT_PROPR_IMAGE', 'IMAGE_NOT_FOUND', 'REGISTRY_UNAVAILABLE', 'NO_ROLLBACK_IMAGE', 'ROLLBACK_GUARD_FAILED', 'FLY_API_FAILED',
 ]);
 
 async function readUpdateResponse<T>(response: Response): Promise<T> {
@@ -92,12 +108,39 @@ export async function saveFlyUpdateToken(token: string): Promise<ProprUpdateStat
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/token`, json('PUT', { token })));
 }
 
-export async function startFlyUpdate(input: { version?: string; confirmRunningWork?: boolean }): Promise<FlyUpdateAccepted> {
+export async function startFlyUpdate(input: { version?: string; confirmRunningWork?: boolean }): Promise<FlyUpdateStarted> {
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input)));
 }
 
 export async function rollbackFlyUpdate(input: { confirmRunningWork?: boolean } = {}): Promise<FlyUpdateAccepted> {
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input)));
+}
+
+/**
+ * Roll back through the update's guard Machine: it answers at the app's Fly
+ * address while the instance is down (`fly-force-instance-id` routes to it),
+ * authorized by the one-time key the update returned. Code `UPDATE_RUNNING`
+ * means the instance came up after all, so its own rollback applies.
+ */
+export async function rollbackThroughGuard(guard: FlyRollbackGuard): Promise<FlyUpdateAccepted> {
+  let response: Response;
+  try {
+    response = await fetch(`${guard.url}/api/updates/fly/guard/rollback`, {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'fly-force-instance-id': guard.machineId },
+      body: JSON.stringify({ key: guard.key }),
+      signal: AbortSignal.timeout(60_000),
+    });
+  } catch (error) {
+    throw new ProprUpdateError(`The rollback guard at ${guard.url} could not be reached: ${(error as Error).message}`, 'GUARD_UNREACHABLE', 0);
+  }
+  const data = await response.json().catch(() => null) as { error?: string; code?: string; update?: FlyUpdateRecord } | null;
+  if (!response.ok || !data?.update) {
+    throw new ProprUpdateError(data?.error ?? `The rollback guard answered HTTP ${response.status}`, data?.code ?? 'GUARD_FAILED', response.status);
+  }
+  return { update: data.update, pinNote: '' };
 }
 
 /**

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readRunningWork } from "./flyUpdateCommand.js";
+import { holdRestart, readRunningWork } from "./flyUpdateCommand.js";
 
 const NOW = Date.parse("2026-12-07T12:00:00.000Z");
 
@@ -28,4 +28,26 @@ test("unread request counters alone do not hide running work", async () => {
     now: NOW,
   });
   assert.deepEqual(work, [{ signal: "agent_runs", detail: "1 agent run in progress" }]);
+});
+
+test("the restart hold is taken with a POST, reports current work, and is released with a DELETE", async () => {
+  const calls: string[] = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    calls.push(`${init?.method} ${String(input)}`);
+    if (init?.method === "DELETE") return new Response(JSON.stringify({ held: false }), { status: 200 });
+    return new Response(JSON.stringify({ held: true, expiresAt: null, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], unreadable: [] }), { status: 200 });
+  }) as typeof fetch;
+  const hold = await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl });
+  assert.equal(hold?.held, true);
+  assert.deepEqual(hold?.blockers, [{ signal: "agent_runs", detail: "1 active agent run" }]);
+  await hold?.release();
+  assert.deepEqual(calls, ["POST https://my-propr.fly.dev/api/admin/updates/restart-hold", "DELETE https://my-propr.fly.dev/api/admin/updates/restart-hold"]);
+});
+
+test("an unread work source, an instance without the hold, or no sign-in leaves the work unknown", async () => {
+  const unread = (async () => new Response(JSON.stringify({ held: true, blockers: [], unreadable: [{ signal: "unavailable", detail: "could not read database work" }] }), { status: 200 })) as typeof fetch;
+  assert.equal((await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: unread }))?.blockers, null);
+  const older = (async () => new Response("Not found", { status: 404 })) as typeof fetch;
+  assert.equal(await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: older }), null);
+  assert.equal(await holdRestart("https://my-propr.fly.dev", undefined), null);
 });

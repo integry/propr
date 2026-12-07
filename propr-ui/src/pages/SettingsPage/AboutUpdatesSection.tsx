@@ -5,8 +5,10 @@ import {
   ProprUpdateError,
   readRunningVersion,
   rollbackFlyUpdate,
+  rollbackThroughGuard,
   saveFlyUpdateToken,
   startFlyUpdate,
+  type FlyRollbackGuard,
   type FlyUpdateRecord,
   type ProprUpdateStatus,
 } from '../../api/proprUpdateApi';
@@ -28,7 +30,10 @@ type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
   | { kind: 'confirm'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
-  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction };
+  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery };
+
+/** How the page rolls back an update whose image never comes up: through the guard Machine, to the version it replaced. */
+interface GuardRecovery { guard: FlyRollbackGuard; fromVersion: string }
 
 function headerState(status: ProprUpdateStatus | null, error: string | null): { tone: SettingsStatusTone; label: string } {
   if (error && !status) return { tone: 'error', label: 'Unavailable' };
@@ -59,15 +64,15 @@ function useUpdateFlow() {
     return () => { cancelled.current = true; };
   }, [reload]);
 
-  const waitForVersion = useCallback(async (target: string, action: UpdateAction) => {
-    setProgress({ kind: 'restarting', target, action });
+  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery) => {
+    setProgress({ kind: 'restarting', target, action, recovery });
     const deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS;
     while (!cancelled.current) {
       await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
       const version = await readRunningVersion();
       const finished = version === target ? 'done' : Date.now() >= deadline ? 'timeout' : null;
       if (finished) {
-        setProgress({ kind: finished, target, action });
+        setProgress({ kind: finished, target, action, recovery });
         reload().catch(() => undefined);
         return;
       }
@@ -101,8 +106,26 @@ function useUpdateFlow() {
     const version = status?.latest?.version;
     if (!version) return;
     const accepted = await startFlyUpdate({ version, confirmRunningWork });
-    void waitForVersion(accepted.update.toVersion ?? version, 'update');
+    const fromVersion = accepted.update.fromVersion ?? versionFromImage(accepted.update.fromImage);
+    const recovery = accepted.guard && fromVersion ? { guard: accepted.guard, fromVersion } : undefined;
+    void waitForVersion(accepted.update.toVersion ?? version, 'update', recovery);
   }, { action: 'update', confirmRunningWork });
+
+  /**
+   * One-click recovery when the new image never came up: the guard Machine
+   * rolls back (the instance's own endpoint is down with it). If the instance
+   * did come up meanwhile, the guard refuses and its own rollback applies.
+   */
+  const rollbackUnbooted = (recovery: GuardRecovery) => run(async () => {
+    try {
+      const accepted = await rollbackThroughGuard(recovery.guard);
+      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback');
+    } catch (reason) {
+      if (!(reason instanceof ProprUpdateError) || reason.code !== 'UPDATE_RUNNING') throw reason;
+      const accepted = await rollbackFlyUpdate({ confirmRunningWork: false });
+      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? recovery.fromVersion, 'rollback');
+    }
+  }, { action: 'rollback', confirmRunningWork: false });
 
   const rollback = (confirmRunningWork = false) => run(async () => {
     const accepted = await rollbackFlyUpdate({ confirmRunningWork });
@@ -124,7 +147,7 @@ function useUpdateFlow() {
 
   const checkNow = () => run(async () => { setStatus(await checkProprUpdateNow()); });
 
-  return { status, error, busy, progress, setProgress, update, saveTokenAndContinue, rollback, resume, checkNow };
+  return { status, error, busy, progress, setProgress, update, saveTokenAndContinue, rollback, rollbackUnbooted, resume, checkNow };
 }
 
 function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
@@ -192,7 +215,7 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
   );
 }
 
-function ProgressMessage({ progress, app }: { progress: Progress; app: string }) {
+function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress: Progress; app: string; busy: boolean; onRollbackUnbooted(recovery: GuardRecovery): void }) {
   if (progress.kind === 'restarting') {
     const doing = progress.action === 'update' ? `Updating to ${progress.target}` : `Rolling back to ${progress.target}`;
     return <p className="text-slate-700" role="status">{doing}: Fly is restarting the Machine. Waiting for the instance to report {progress.target}…</p>;
@@ -204,9 +227,17 @@ function ProgressMessage({ progress, app }: { progress: Progress; app: string })
   if (progress.kind === 'timeout') {
     return (
       <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">
-        The Machine did not report {progress.target} within five minutes. Check <code>fly logs --app {app}</code>.
+        <p>The Machine did not report {progress.target} within five minutes. Check <code>fly logs --app {app}</code>.</p>
+        {progress.action === 'update' && progress.recovery && (
+          <div className="mt-2">
+            <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => onRollbackUnbooted(progress.recovery as GuardRecovery)}>
+              {busy ? 'Rolling back…' : `Roll back to ${progress.recovery.fromVersion}`}
+            </button>
+            <p className="mt-1 text-red-700">Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} switches it back.</p>
+          </div>
+        )}
         {progress.action === 'update' && (
-          <> If this page cannot reach the instance, roll back from a terminal with <code>propr deploy fly --update --rollback --app {app}</code>.</>
+          <p className="mt-2">{progress.recovery ? 'Or roll back' : 'If this page cannot reach the instance, roll back'} from a terminal with <code>propr deploy fly --update --rollback --app {app}</code>.</p>
         )}
       </div>
     );
@@ -276,7 +307,7 @@ function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdate
       {progress.kind === 'confirm' && (
         <RunningWorkPrompt progress={progress} busy={busy} onConfirm={() => void flow.resume({ ...progress.pending, confirmRunningWork: true })} onCancel={idle} />
       )}
-      <ProgressMessage progress={progress} app={app} />
+      <ProgressMessage progress={progress} app={app} busy={busy} onRollbackUnbooted={recovery => void flow.rollbackUnbooted(recovery)} />
       {last && <LastUpdate record={last} />}
       {offerRollback && fly.rollbackImage && (
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => void flow.rollback()}>

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after } from 'node:test';
 import {
   FlyUpdateApiError,
-  IDLE_STATUS_REDIS_KEY,
+  classifyUpdateRunningWork,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -13,7 +13,8 @@ import {
 } from '@propr/shared';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore, type UpdateStore } from '../services/proprUpdate/updateStore.js';
-import { FlyUpdateError, type FlySelfUpdateDeps } from '../services/proprUpdate/flySelfUpdate.js';
+import { FlyUpdateError, type FlySelfUpdateDeps, type RunningWorkCheck } from '../services/proprUpdate/flySelfUpdate.js';
+import type { RestartGate } from '../services/proprUpdate/restartGate.js';
 
 export const tempDirs: string[] = [];
 after(() => { for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true }); });
@@ -34,11 +35,13 @@ export const FLY_ENV = {
 };
 
 export interface Harness {
-  deps: FlySelfUpdateDeps;
+  deps: FlySelfUpdateDeps & { gate: RestartGate };
   store: UpdateStore;
   updates: FlyMachineImageUpdate['body'][];
   tokensTried: string[];
   machine: FlyMachineSnapshot;
+  /** What happened, in order: `hold`, `release`, `guard`, `guard-destroyed`, `switch`. */
+  events: string[];
 }
 
 export function harness(options: {
@@ -62,17 +65,38 @@ export function harness(options: {
     ? { enabled: false, afterMs: 900000, source: 'default', idle: true, idleSince: null, shutdownAt: null, blockers: [], nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null }
     : options.idleStatus;
   const latest = options.latest === undefined ? '0.10.0' : options.latest;
-  const deps: FlySelfUpdateDeps = {
+  const events: string[] = [];
+  // The work the gate reads after its hold: the blockers of `idleStatus`, or unknown without one.
+  const work = (): RunningWorkCheck => {
+    if (!idleStatus) return { blockers: null, unreadable: [] };
+    const classified = classifyUpdateRunningWork((idleStatus as { blockers: [] }).blockers);
+    return { blockers: classified.running, unreadable: classified.unreadable };
+  };
+  const deps: Harness['deps'] = {
     env,
     currentVersion: '0.9.4',
     store,
     releases: createReleaseChecker({ env: {}, currentVersion: '0.9.4', fetchLatest: async () => (latest ? release(latest) : null) }),
-    redis: { get: async key => (key === IDLE_STATUS_REDIS_KEY && idleStatus ? JSON.stringify(idleStatus) : null) },
+    gate: {
+      hold: async () => {
+        events.push('hold');
+        return { work: work(), held: true, expiresAt: Date.now() + 60_000, release: async () => { events.push('release'); } };
+      },
+      release: async () => { events.push('release'); },
+      releaseLeftoverHold: async () => [],
+    } as FlySelfUpdateDeps['gate'] & RestartGate,
+    launchGuard: async input => {
+      events.push('guard');
+      return {
+        handle: { machineId: 'guard-1', url: `https://${input.context.app}.fly.dev`, key: 'one-time-key', expiresAt: new Date(Date.now() + 60_000).toISOString() },
+        destroy: async () => { events.push('guard-destroyed'); },
+      };
+    },
     createClient: (_context, token): FlyMachineUpdateClient => {
       const deny = () => { throw new FlyUpdateApiError(403, `the Fly token does not cover app ${FLY_ENV.FLY_APP_NAME} (HTTP 403)`); };
       return {
         getMachine: async () => { tokensTried.push(token); if (!accepted.has(token)) deny(); return structuredClone(machine); },
-        updateMachine: async body => { if (!accepted.has(token)) deny(); updates.push(body); return { id: machine.id, config: body.config }; },
+        updateMachine: async body => { if (!accepted.has(token)) deny(); events.push('switch'); updates.push(body); return { id: machine.id, config: body.config }; },
       };
     },
     imageExists: async () => {
@@ -80,7 +104,7 @@ export function harness(options: {
       return options.imageExists ?? true;
     },
   };
-  return { deps, store, updates, tokensTried, machine };
+  return { deps, store, updates, tokensTried, machine, events };
 }
 
 export async function rejectsWith(promise: Promise<unknown>, code: string): Promise<FlyUpdateError> {

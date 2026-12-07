@@ -6,7 +6,9 @@
  * with the same rules as the one-click update in Settings:
  *
  * - only a newer stable release (the latest, or --version), never a downgrade;
- * - running work refuses the restart unless --yes;
+ * - right before the switch the instance holds new work back and reports
+ *   what runs now (`/api/admin/updates/restart-hold`); running work, or an
+ *   instance that cannot hold or report it, refuses the restart unless --yes;
  * - the target image must exist on Docker Hub;
  * - the replaced image is recorded in the Machine metadata, and
  *   `--update --rollback` switches back to it;
@@ -52,8 +54,14 @@ export interface FlyUpdateCliDeps {
   imageExists(version: string): Promise<boolean>;
   /** The version /health reports, or null when it does not answer. */
   healthVersion(url: string): Promise<string | null>;
-  /** Work a restart would interrupt; null when it cannot be read. */
+  /** For --dry-run only: work a restart would interrupt, from the published status; null when it cannot be read. */
   runningWork(url: string): Promise<IdleBlocker[] | null>;
+  /**
+   * Hold new work back on the instance and read what runs now, right before
+   * the switch; null when the instance cannot (an older release, or not
+   * signed in as an administrator who manages the runtime).
+   */
+  holdRestart(url: string): Promise<RestartHoldResult | null>;
   /**
    * Make sure the app has the PROPR_FLY_UPDATE_TOKEN secret for one-click
    * updates from Settings; returns whether it is (or was already) set.
@@ -62,6 +70,15 @@ export interface FlyUpdateCliDeps {
   sleep?(ms: number): Promise<void>;
   now?(): number;
   log(line: string): void;
+}
+
+export interface RestartHoldResult {
+  /** Whether new work is held back. */
+  held: boolean;
+  /** Work running now; null when (some of) it could not be read. */
+  blockers: IdleBlocker[] | null;
+  /** Let held work start again: the restart is not happening. */
+  release(): Promise<void>;
 }
 
 export interface FlyUpdateCliResult {
@@ -160,24 +177,39 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     return { machineId: machine.id, fromImage: update.fromImage, toImage: update.toImage, confirmed: false };
   }
 
-  if (!options.yes) {
-    const work = await deps.runningWork(url).catch(() => null);
-    if (work === null) {
-      throw new Error(`What is running on ${url} could not be read (sign in with \`propr login\` as an instance administrator), so the restart could interrupt work. Pass --yes to restart anyway.`);
-    }
-    if (work.length > 0) {
-      throw new Error(`The restart would interrupt running work (${work.map((blocker) => blocker.detail).join("; ")}). Wait for it to finish, or pass --yes.`);
-    }
-  }
-
   let body = update.body;
   if (deps.ensureUpdateTokenSecret) {
+    // A staged secret: it restarts nothing, and the next run finds it.
     const secret = await deps.ensureUpdateTokenSecret(options.app).catch(() => "unavailable" as const);
     if (secret === "created") deps.log(`Created an app-scoped deploy token for one-click updates from Settings (secret ${FLY_UPDATE_TOKEN_ENV}).`);
     if (secret !== "unavailable") body = withUpdateTokenSecret(body);
   }
 
-  const updated = await deps.updateMachine(options.app, machine.id, body);
+  // Last step before the switch: the instance stops new work from starting, then reports what runs now.
+  // An earlier status is no authorization: work may have started since it was published.
+  const hold = await deps.holdRestart(url).catch(() => null);
+  if (!options.yes) {
+    const refusal = !hold || !hold.held
+      ? `New work on ${url} could not be held back for the restart (sign in with \`propr login\` as an instance administrator; an instance older than this CLI cannot), so the restart could interrupt work. Pass --yes to restart anyway.`
+      : hold.blockers === null
+        ? `What is running on ${url} could not be read, so the restart could interrupt work. Pass --yes to restart anyway.`
+        : hold.blockers.length > 0
+          ? `The restart would interrupt running work (${hold.blockers.map((blocker) => blocker.detail).join("; ")}). Wait for it to finish, or pass --yes.`
+          : null;
+    if (refusal) {
+      await hold?.release().catch(() => undefined);
+      throw new Error(refusal);
+    }
+  }
+
+  let updated: FlyMachineSnapshot;
+  try {
+    updated = await deps.updateMachine(options.app, machine.id, body);
+  } catch (error) {
+    await hold?.release().catch(() => undefined);
+    throw error;
+  }
+  // Accepted: the instance that boots after the restart lets held work start again.
   deps.log("Fly accepted the new config; the Machine is restarting (migrations run on boot).");
   await deps.waitStarted(options.app, updated);
   const expected = proprImageVersion(update.toImage);

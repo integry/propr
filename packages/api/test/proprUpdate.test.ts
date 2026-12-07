@@ -86,7 +86,8 @@ describe('update store', () => {
 describe('Fly self-update', () => {
   test('builds the machine update to the latest release and records the old image', async () => {
     const h = harness();
-    const record = await createFlySelfUpdate(h.deps).start({});
+    const { record, guard } = await createFlySelfUpdate(h.deps).start({});
+    assert.equal(guard?.machineId, 'guard-1');
     assert.equal(h.updates.length, 1);
     assert.deepEqual(h.updates[0], {
       skip_launch: false,
@@ -163,7 +164,7 @@ describe('Fly self-update', () => {
     assert.equal(h.store.readToken(), null);
     await update.saveToken('pasted');
     assert.equal(h.store.readToken(), 'pasted');
-    assert.deepEqual(update.status().token, { configured: true, sources: ['volume'] });
+    assert.deepEqual((await update.status()).token, { configured: true, sources: ['volume'] });
     await update.start({});
     assert.equal(h.updates.length, 1);
   });
@@ -178,7 +179,7 @@ describe('Fly self-update', () => {
 
   test('is not offered off Fly or on an air-gapped deployment', async () => {
     const off = harness({ env: { FLY_APP_NAME: '', FLY_MACHINE_ID: '' } });
-    assert.equal(createFlySelfUpdate(off.deps).status().supported, false);
+    assert.equal((await createFlySelfUpdate(off.deps).status()).supported, false);
     await rejectsWith(createFlySelfUpdate(off.deps).start({}), 'NOT_FLY');
     const gapped = harness({ env: { PROPR_AIR_GAPPED: '1' } });
     await rejectsWith(createFlySelfUpdate(gapped.deps).start({}), 'AIR_GAPPED');
@@ -259,8 +260,8 @@ describe('Fly self-update', () => {
     // The new process (0.9.4) confirms the rollback; the Machine now runs 0.9.4 with no metadata.
     reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.9.4' });
     assert.equal(h.store.readRecord()?.phase, 'rolled_back');
-    assert.equal(update.status().rollbackImage, null);
     h.machine.config = h.updates[0].config;
+    assert.equal((await update.status()).rollbackImage, null);
     await rejectsWith(update.rollback(), 'NO_ROLLBACK_IMAGE');
     assert.equal(h.updates.length, 1);
   });
@@ -272,7 +273,7 @@ describe('Fly self-update', () => {
       fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: new Date().toISOString(),
     });
     const update = createFlySelfUpdate(h.deps);
-    assert.equal(update.status().rollbackImage, 'docker.io/propr/app:0.9.4');
+    assert.equal((await update.status()).rollbackImage, 'docker.io/propr/app:0.9.4');
     const record = await update.rollback();
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
     assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');

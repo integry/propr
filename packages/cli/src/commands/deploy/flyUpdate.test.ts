@@ -22,19 +22,21 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
   const updates: Array<FlyMachineImageUpdate["body"]> = [];
   let healthCalls = 0;
   const log: string[] = [];
+  const events: string[] = [];
   const value: FlyUpdateCliDeps = {
     listMachines: async () => [machine, { id: "agent-1", config: { image: "propr/agent:0.9.4" } }],
-    updateMachine: async (_app, id, body) => { updates.push(body); return { id, config: body.config }; },
+    updateMachine: async (_app, id, body) => { events.push("switch"); updates.push(body); return { id, config: body.config }; },
     waitStarted: async () => {},
     latestRelease: async () => ({ version: "0.10.0", releaseNotesUrl: "https://github.com/integry/propr/releases/tag/v0.10.0", publishedAt: null }),
     imageExists: async () => true,
     healthVersion: async () => { healthCalls += 1; return healthCalls > 1 ? "0.10.0" : "0.9.4"; },
     runningWork: async () => [],
+    holdRestart: async () => { events.push("hold"); return { held: true, blockers: [], release: async () => { events.push("release"); } }; },
     sleep: async () => {},
     log: (line) => log.push(line),
     ...overrides,
   };
-  return { value, updates, log };
+  return { value, updates, log, events };
 }
 
 test("updates only the app container to the latest release and confirms /health", async () => {
@@ -56,13 +58,41 @@ test("refuses a downgrade and a pre-release", async () => {
 });
 
 test("refuses while work is running or unreadable, unless --yes", async () => {
-  const busy = deps({ runningWork: async () => [{ signal: "agent_runs", detail: "1 agent run in progress" }] });
+  const released: string[] = [];
+  const busyHold = { held: true, blockers: [{ signal: "agent_runs", detail: "1 agent run in progress" }], release: async () => { released.push("busy"); } };
+  const busy = deps({ holdRestart: async () => busyHold });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 agent run in progress/);
   assert.equal(busy.updates.length, 0);
-  const unknown = deps({ runningWork: async () => null });
+  assert.deepEqual(released, ["busy"], "a refusal lets held work start again");
+  const unknown = deps({ holdRestart: async () => ({ held: true, blockers: null, release: async () => {} }) });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, unknown.value), /--yes/);
   await runFlyUpdate({ app: "my-propr", yes: true }, busy.value);
   assert.equal(busy.updates.length, 1);
+});
+
+test("an earlier empty status does not authorize the restart: the hold reads work right before the switch", async () => {
+  // The published status says nothing runs; a task started since. Only the hold's live read sees it.
+  const d = deps({
+    runningWork: async () => [],
+    holdRestart: async () => ({ held: true, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], release: async () => {} }),
+  });
+  await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /1 active agent run/);
+  assert.equal(d.updates.length, 0);
+
+  // An instance that cannot hold new work back (older release, not signed in) needs --yes.
+  const old = deps({ runningWork: async () => [], holdRestart: async () => null });
+  await assert.rejects(runFlyUpdate({ app: "my-propr" }, old.value), /could not be held back[\s\S]*--yes/);
+  assert.equal(old.updates.length, 0);
+});
+
+test("the hold is the last step before the switch and is kept for the restart; a refused switch releases it", async () => {
+  const d = deps({ ensureUpdateTokenSecret: async () => "existing" });
+  await runFlyUpdate({ app: "my-propr" }, d.value);
+  assert.deepEqual(d.events, ["hold", "switch"]);
+
+  const refused = deps({ updateMachine: async () => { throw new Error("HTTP 500"); } });
+  await assert.rejects(runFlyUpdate({ app: "my-propr" }, refused.value), /HTTP 500/);
+  assert.deepEqual(refused.events, ["hold", "release"]);
 });
 
 test("refuses a release whose image is not published", async () => {

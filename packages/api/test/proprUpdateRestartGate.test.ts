@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { after, describe, test } from 'node:test';
+import { db, emptyIdleSignals, type IdleSignals } from '@propr/core';
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError, type IdleShutdownStatus } from '@propr/shared';
+import { createRestartGate, type RestartGateDeps } from '../services/proprUpdate/restartGate.js';
+import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
+import { harness, rejectsWith } from './proprUpdateTestHelpers.js';
+
+// Importing @propr/core opens its database connection.
+after(async () => { await db.destroy(); });
+
+const NOW = Date.parse('2026-12-07T12:00:00.000Z');
+
+function daemonStatus(blockers: IdleShutdownStatus['blockers'], checkedAt = new Date(NOW - 10_000).toISOString()): IdleShutdownStatus {
+  return {
+    enabled: false, afterMs: 900000, source: 'default', idle: blockers.length === 0, idleSince: null, shutdownAt: null,
+    blockers, nextDueAt: null, checkedAt, lastShutdown: null, lastWake: null,
+  };
+}
+
+function gateHarness(options: {
+  queues?: Record<string, boolean>;
+  live?: () => Partial<IdleSignals>;
+  status?: IdleShutdownStatus | null;
+  holder?: string;
+  failPause?: string;
+  leaseMs?: number;
+} = {}) {
+  const paused = new Map(Object.entries(options.queues ?? { 'github-issue-processor': false, 'agent-runtime-build': false }));
+  const events: string[] = [];
+  let stored: string | null = null;
+  const deps: RestartGateDeps = {
+    queues: {
+      names: async () => [...paused.keys()],
+      isPaused: async name => paused.get(name) ?? false,
+      pause: async name => {
+        if (name === options.failPause) throw new Error('Redis went away');
+        events.push(`pause:${name}`);
+        paused.set(name, true);
+      },
+      resume: async name => { events.push(`resume:${name}`); paused.set(name, false); },
+    },
+    store: {
+      read: async () => stored,
+      write: async value => { stored = value; },
+      clear: async () => { stored = null; },
+    },
+    collectLive: async () => {
+      events.push('collect');
+      return { ...emptyIdleSignals(), ...options.live?.() };
+    },
+    readDaemonStatus: async () => (options.status === undefined ? daemonStatus([]) : options.status),
+    now: () => NOW,
+    holder: options.holder ?? 'm-123',
+    leaseMs: options.leaseMs,
+  };
+  return { deps, paused, events, stored: () => stored, setStored: (value: string | null) => { stored = value; } };
+}
+
+describe('restart gate', () => {
+  test('work started after the daemon published an empty status is found by the live check', async () => {
+    // The detector's last status says nothing runs; an agent run and a goal started since.
+    const g = gateHarness({ status: daemonStatus([]), live: () => ({ activeAgentRuns: 1, runningGoals: 1 }) });
+    const hold = await createRestartGate(g.deps).hold();
+    assert.deepEqual(hold.work.blockers?.map(blocker => blocker.signal), ['agent_runs', 'goals']);
+    await hold.release();
+  });
+
+  test('new work is held back before the check, and a release lets it start again', async () => {
+    const g = gateHarness({ queues: { tasks: false, builds: false, 'already-paused': true } });
+    const gate = createRestartGate(g.deps);
+    const hold = await gate.hold();
+    assert.equal(hold.held, true);
+    assert.deepEqual(g.events, ['pause:tasks', 'pause:builds', 'collect'], 'every queue is paused before work is read');
+    assert.deepEqual(JSON.parse(g.stored() as string).queues, ['tasks', 'builds']);
+    await hold.release();
+    await hold.release();
+    // Only the queues the hold paused resume; one paused before stays paused.
+    assert.deepEqual(g.events.slice(3), ['resume:tasks', 'resume:builds']);
+    assert.equal(g.paused.get('already-paused'), true);
+    assert.equal(g.stored(), null);
+  });
+
+  test('a stale daemon status leaves running work unknown', async () => {
+    const g = gateHarness({ status: daemonStatus([], new Date(NOW - 5 * 60_000).toISOString()) });
+    const hold = await createRestartGate(g.deps).hold();
+    assert.equal(hold.work.blockers, null);
+    await hold.release();
+  });
+
+  test('daemon-only signals come from its status; queues and database work from the live read', async () => {
+    const g = gateHarness({
+      status: daemonStatus([
+        { signal: 'connect_deliveries', detail: '1 Connect delivery being processed' },
+        // Stale for what is read live: neither counts.
+        { signal: 'agent_runs', detail: '3 active agent runs' },
+        { signal: 'unavailable', detail: 'could not read database work' },
+      ]),
+      live: () => ({ queues: [{ name: 'tasks', waiting: 0, active: 1, prioritized: 0, waitingChildren: 0, paused: 0 }] }),
+    });
+    const hold = await createRestartGate(g.deps).hold();
+    assert.deepEqual(hold.work.blockers?.map(blocker => blocker.detail), ['tasks: 1 active', '1 Connect delivery being processed']);
+    assert.deepEqual(hold.work.unreadable, []);
+    await hold.release();
+  });
+
+  test('a hold that cannot be taken resumes what it paused and leaves running work unknown', async () => {
+    const g = gateHarness({ queues: { tasks: false, builds: false }, failPause: 'builds' });
+    const hold = await createRestartGate(g.deps).hold();
+    assert.equal(hold.held, false);
+    assert.equal(hold.work.blockers, null);
+    assert.equal(g.paused.get('tasks'), false);
+    assert.equal(g.stored(), null);
+  });
+
+  test('the hold lapses after its lease when no restart follows', async () => {
+    const g = gateHarness({ queues: { tasks: false }, leaseMs: 20 });
+    await createRestartGate(g.deps).hold();
+    assert.equal(g.paused.get('tasks'), true);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(g.paused.get('tasks'), false);
+    assert.equal(g.stored(), null);
+  });
+
+  test('the process that boots after the restart resumes the held queues', async () => {
+    const g = gateHarness({ queues: { tasks: true } });
+    g.setStored(JSON.stringify({ holder: 'm-123', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
+    assert.deepEqual(await createRestartGate(g.deps).releaseLeftoverHold(), ['tasks']);
+    assert.equal(g.paused.get('tasks'), false);
+    assert.equal(g.stored(), null);
+
+    // Another live API process's hold is left to it.
+    const other = gateHarness({ queues: { tasks: true } });
+    other.setStored(JSON.stringify({ holder: 'other-host', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
+    assert.deepEqual(await createRestartGate(other.deps).releaseLeftoverHold(), []);
+    assert.equal(other.paused.get('tasks'), true);
+  });
+});
+
+describe('Fly self-update holds new work right before the switch', () => {
+  test('the update checks work after every other step, immediately before switching', async () => {
+    const h = harness();
+    await createFlySelfUpdate(h.deps).start({});
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+  });
+
+  test('a refusal for running work lets held work start again and removes the guard', async () => {
+    const h = harness({ idleStatus: null });
+    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RUNNING_WORK');
+    assert.deepEqual(h.events, ['guard', 'hold', 'release', 'guard-destroyed']);
+  });
+
+  test('a switch Fly refuses lets held work start again', async () => {
+    const h = harness();
+    h.deps.createClient = () => ({
+      getMachine: async () => structuredClone(h.machine),
+      updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
+    });
+    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'FLY_API_FAILED');
+    assert.deepEqual(h.events, ['guard', 'hold', 'release', 'guard-destroyed']);
+  });
+
+  test('a rollback reads work after authorizing, right before switching, and releases on refusal', async () => {
+    const machine = { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } };
+    const busy = harness({ idleStatus: null, machine });
+    await rejectsWith(createFlySelfUpdate(busy.deps).rollback(), 'RUNNING_WORK');
+    assert.deepEqual(busy.events, ['hold', 'release']);
+    assert.equal(busy.tokensTried.length, 1, 'authorized before the hold');
+
+    const idle = harness({ machine });
+    await createFlySelfUpdate(idle.deps).rollback();
+    assert.deepEqual(idle.events, ['hold', 'switch']);
+  });
+});

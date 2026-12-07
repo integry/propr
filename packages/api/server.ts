@@ -153,6 +153,7 @@ import { createProprUpdateRouteEntries } from './proprUpdateRouteRegistry.js';
 import { createProprUpdateRoutes } from './routes/proprUpdateRoutes.js';
 import { createReleaseChecker } from './services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from './services/proprUpdate/updateStore.js';
+import { createDefaultRestartGate } from './services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
@@ -537,17 +538,23 @@ export function setupRoutes(): void {
   // Release check (#4118): cached, in the background, never on the startup path.
   const releaseChecker = createReleaseChecker();
   const updateStore = createUpdateStore();
+  const restartGate = createDefaultRestartGate({ redis: getIoRedisClient, database: db });
   if (!demoMode) {
     try {
       reconcileFlyUpdateAtBoot(updateStore);
     } catch (error) {
       console.warn('[update] Could not read the last Fly update record:', (error as Error).message);
     }
+    // An update's restart held new work back; this process is the restart (or outlived the hold's lease).
+    void restartGate.releaseLeftoverHold()
+      .then(queues => { if (queues.length > 0) console.log(`[update] Resumed the queues held for the restart: ${queues.join(', ')}`); })
+      .catch(error => console.warn('[update] Could not release the restart hold:', (error as Error).message));
     releaseChecker.status();
   }
   const proprUpdateRoutes = createProprUpdateRoutes({
     releases: releaseChecker,
-    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, redis: redisClient }),
+    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, gate: restartGate }),
+    gate: restartGate,
   });
   const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
