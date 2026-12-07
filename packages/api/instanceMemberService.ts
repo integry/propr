@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { writeInstanceAudit } from '@propr/core';
 import type {
     InstanceMember,
     InstanceMemberSource,
@@ -40,8 +41,6 @@ interface AuditWrite {
     newRole: InstanceRole | null;
 }
 
-const AUDIT_RETENTION_LIMIT = 10_000;
-
 export class InstanceMemberError extends Error {
     constructor(
         message: string,
@@ -79,25 +78,8 @@ function toAuditEntry(row: AuditRow): InstanceRoleAuditEntry {
     };
 }
 
-async function writeAudit(
-    trx: Knex.Transaction,
-    { actor, target, action, previousRole, newRole }: AuditWrite
-): Promise<void> {
-    const insertedRows = await trx<AuditRow>('instance_role_audit').insert({
-        actor_github_user_id: actor.id,
-        actor_github_username: actor.username,
-        target_github_user_id: target.id,
-        target_github_username: target.username,
-        action,
-        previous_role: previousRole,
-        new_role: newRole
-    }, ['id']);
-    const insertedId = Number(insertedRows[0]?.id);
-    if (Number.isSafeInteger(insertedId) && insertedId > AUDIT_RETENTION_LIMIT) {
-        await trx('instance_role_audit')
-            .where('id', '<=', insertedId - AUDIT_RETENTION_LIMIT)
-            .delete();
-    }
+async function writeAudit(trx: Knex.Transaction, entry: AuditWrite): Promise<void> {
+    await writeInstanceAudit(trx, entry);
 }
 
 async function assertAnotherAdminExists(trx: Knex.Transaction): Promise<void> {

@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 373
-    documented: 131
+    total: 379
+    documented: 137
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -68,7 +68,7 @@ tags:
   - name: Automations
     description: Saved automation definitions, their runs, reports and approvals. The agent-definitions and agent-runs paths are deprecated compatibility aliases.
   - name: Administration
-    description: Instance members and MCP administration.
+    description: Instance members, remote runners and MCP administration.
   - name: MCP
     description: The Model Context Protocol endpoint, its OAuth 2.1 authorization server and its browser pages.
   - name: Webhooks
@@ -768,6 +768,234 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_members
       x-undocumented: true
+      x-legacy-error: true
+  /api/admin/runners:
+    get:
+      operationId: listRunners
+      summary: List remote runners
+      description: |-
+        Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Every runner, by name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerList"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+    post:
+      operationId: createRunner
+      summary: Create a remote runner and its one-time enrolment token
+      description: |-
+        The runner is `pending` until a machine enrols with the token, which expires (one hour by default) and works once. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerCreateRequest"
+      responses:
+        "201":
+          description: The pending runner and its enrolment token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerWithToken"
+        "400":
+          description: Invalid name, id, kind, labels or token lifetime.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: A runner with this id or name exists; code `RUNNER_EXISTS`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}:
+    delete:
+      operationId: deleteRunner
+      summary: Delete a remote runner
+      description: |-
+        An enrolled runner is revoked first. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "204":
+          description: The runner is deleted.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The runner was revoked, but its admission holders could not be fenced, so it was not deleted; code `RUNNER_FENCE_FAILED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/enrolment-token:
+    post:
+      operationId: rotateRunnerEnrolmentToken
+      summary: Replace a pending runner's enrolment token
+      description: |-
+        The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: Optional; `{}` issues a token with the default lifetime.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerTokenRequest"
+      responses:
+        "200":
+          description: The runner and its new enrolment token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerWithToken"
+        "400":
+          description: Invalid token lifetime.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The runner is enrolled (`RUNNER_ALREADY_ENROLLED`) or revoked (`RUNNER_REVOKED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/revoke:
+    post:
+      operationId: revokeRunner
+      summary: Revoke a remote runner
+      description: |-
+        Closes the runner's connection, refuses every reconnect and fences its holders in the agent-run admission ledger, so its running executions stop. Revoking again repeats the closing and fencing. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The runner is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerRevocation"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The runner is revoked, but its admission holders could not be fenced; code `RUNNER_FENCE_FAILED`. Revoke again to retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
       x-legacy-error: true
   /api/admin/sprites:
     get:
@@ -9539,6 +9767,49 @@ paths:
           $ref: "#/components/responses/EnvelopeUnexpectedError"
       x-propr-query-type: RepositoryEventsWaitQuery
       x-propr-auth: member
+  /api/runners/enrol:
+    post:
+      operationId: enrolRunner
+      summary: Enrol a runner with its one-time token
+      description: Called by the runner on first start. The token is compared in constant time and consumed; the public key is stored and from then on is the only key accepted for this runner id. The response carries the instance host key the runner pins. Written to the instance audit log.
+      tags:
+        - Administration
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerEnrolRequest"
+      responses:
+        "200":
+          description: The runner is enrolled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerEnrolment"
+        "400":
+          description: The public key is not an Ed25519 key; code `INVALID_RUNNER_PUBLIC_KEY`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          description: The token is unknown or already used (`ENROLMENT_TOKEN_INVALID`) or has expired (`ENROLMENT_TOKEN_EXPIRED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "429":
+          description: Too many requests from this address.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
   /api/stats/cost:
     get:
       operationId: getCostExport
@@ -17761,6 +18032,221 @@ components:
           description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
           type: boolean
       additionalProperties: {}
+    RemoteRunner:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Runner id; shares the runner id syntax of `agent_runners`.
+        name:
+          type: string
+        kind:
+          type: string
+        state:
+          type: string
+          enum:
+            - pending
+            - active
+            - revoked
+          description: "`pending` until the runner enrols, `active` after, `revoked` for good."
+        publicKeyFingerprint:
+          description: "`SHA256:<base64>` of the enrolled public key; null until enrolment."
+          type:
+            - string
+            - "null"
+        enrolmentTokenExpiresAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: Expiry of the outstanding enrolment token; null when none is outstanding.
+        lastSeenAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        reportedCapacity:
+          anyOf:
+            - type: object
+              propertyNames:
+                type: string
+              additionalProperties: {}
+            - type: "null"
+          description: What the runner last reported about its capacity.
+        labels:
+          type: array
+          items:
+            type: string
+        providerPlugin:
+          description: Plugin that provisioned this runner, if a provider plugin did.
+          type:
+            - string
+            - "null"
+        providerMachineId:
+          type:
+            - string
+            - "null"
+        createdByUserId:
+          type:
+            - string
+            - "null"
+        enrolledAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        revokedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - kind
+        - state
+        - publicKeyFingerprint
+        - enrolmentTokenExpiresAt
+        - lastSeenAt
+        - reportedCapacity
+        - labels
+        - providerPlugin
+        - providerMachineId
+        - createdByUserId
+        - enrolledAt
+        - revokedAt
+        - createdAt
+        - updatedAt
+      additionalProperties: {}
+      description: A remote runner. Never carries its enrolment token or token hash.
+    RemoteRunnerCreateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        id:
+          description: Runner id (lowercase letters, digits and hyphens, starting with a letter); generated when omitted. Built-in runner ids are refused.
+          type: string
+        kind:
+          description: Runner kind; default `remote`.
+          type: string
+        labels:
+          maxItems: 32
+          type: array
+          items:
+            type: string
+        expiresInSeconds:
+          description: Enrolment token lifetime in seconds; default 3600 (one hour), at most one day.
+          type: integer
+          minimum: 60
+          maximum: 86400
+      required:
+        - name
+      additionalProperties: false
+      description: Create a runner.
+    RemoteRunnerEnrolRequest:
+      type: object
+      properties:
+        token:
+          type: string
+          description: The one-time enrolment token.
+        publicKey:
+          type: string
+          description: The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER.
+      required:
+        - token
+        - publicKey
+      additionalProperties: false
+      description: A runner's enrolment exchange.
+    RemoteRunnerEnrolment:
+      type: object
+      properties:
+        runnerId:
+          type: string
+        hostKey:
+          type: string
+          description: The instance host key (Ed25519, SPKI PEM) the runner pins.
+        hostKeyFingerprint:
+          type: string
+          description: "`SHA256:<base64>` of the host key."
+      required:
+        - runnerId
+        - hostKey
+        - hostKeyFingerprint
+      additionalProperties: false
+      description: The result of a runner's enrolment.
+    RemoteRunnerEnrolmentToken:
+      type: object
+      properties:
+        token:
+          type: string
+          description: One-time enrolment token (`prre_<runner id>.<secret>`). Shown only in this response.
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+        - token
+        - expiresAt
+      additionalProperties: false
+      description: A one-time enrolment token.
+    RemoteRunnerList:
+      type: object
+      properties:
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/RemoteRunner"
+      required:
+        - runners
+      additionalProperties: false
+      description: Every runner of this instance.
+    RemoteRunnerRevocation:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        closedConnections:
+          type: integer
+          description: Live connections of the runner this API process closed.
+        fencedHolders:
+          type: integer
+          description: Admission ledger holders on this runner that were fenced.
+      required:
+        - runner
+        - closedConnections
+        - fencedHolders
+      additionalProperties: false
+      description: Result of revoking a runner.
+    RemoteRunnerTokenRequest:
+      type: object
+      properties:
+        expiresInSeconds:
+          description: Enrolment token lifetime in seconds; default 3600 (one hour), at most one day.
+          type: integer
+          minimum: 60
+          maximum: 86400
+      additionalProperties: false
+      description: Issue a new enrolment token.
+    RemoteRunnerWithToken:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        enrolment:
+          $ref: "#/components/schemas/RemoteRunnerEnrolmentToken"
+      required:
+        - runner
+        - enrolment
+      additionalProperties: false
+      description: A pending runner and its one-time enrolment token.
     RepositoryEvent:
       type: object
       properties:

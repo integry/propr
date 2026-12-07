@@ -149,6 +149,8 @@ import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js
 import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
+import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
+import { createRunnerRoutes } from './routes/runnerRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
@@ -456,6 +458,11 @@ export function setupRoutes(): void {
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
   mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  // INTENTIONALLY UNAUTHENTICATED: a runner's enrolment exchange. The
+  // one-time, short-lived enrolment token an administrator issued is the
+  // credential; it is compared in constant time and consumed on success.
+  const runnerRoutes = createRunnerRoutes({ database: db });
+  app.post('/api/runners/enrol', createDiscoveryRequestRateLimiter(), runnerRoutes.enrol);
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
   // an HMAC signed with SYSTEM_TASK_SECRET instead of a browser session.
   const agentRunInternalRoutes = createAgentRunInternalRoutes({ database: db });
@@ -596,6 +603,7 @@ export function setupRoutes(): void {
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
+    ...createRunnerRouteEntries(runnerRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,
