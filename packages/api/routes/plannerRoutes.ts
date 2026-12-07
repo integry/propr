@@ -311,12 +311,11 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
         await applyDeferredGeneration(trx, req.params.id, Boolean(prerequisiteIds));
       });
       const updated = await db!('task_drafts').where({ draft_id: req.params.id }).first();
-      if (updated) {
-        const responseData: Record<string, unknown> & { task_title?: string } = { ...updated }; responseData.task_title = updated.name;
-        responseData.dependsOnPlans = await listPlanPrerequisites(req.params.id, { database: db! });
-        Object.assign(responseData, deferredGenerationFields(updated.context_config));
-        res.json(responseData);
-      } else { res.json(updated); }
+      if (!updated) { res.json(updated); return; }
+      const responseData: Record<string, unknown> & { task_title?: string } = { ...updated }; responseData.task_title = updated.name;
+      responseData.dependsOnPlans = await listPlanPrerequisites(req.params.id, { database: db! });
+      Object.assign(responseData, deferredGenerationFields(updated.context_config));
+      res.json(responseData);
     } catch (error) {
       if (sendPrerequisiteError(res, error)) return;
       console.error('Update draft error:', error);

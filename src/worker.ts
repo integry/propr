@@ -315,11 +315,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     registerEpicTrackingIssueLandingSubscriber();
 
     // Wire up check_run dependencies for ultrafix readiness gating
-    setCheckRunDeps({
-        areAllChecksPassing,
-        getCurrentPRHead,
-        getCheckRunsStatus: getCheckRunsStatusForRepo,
-    });
+    setCheckRunDeps({ areAllChecksPassing, getCurrentPRHead, getCheckRunsStatus: getCheckRunsStatusForRepo });
     logger.info('Check run dependencies initialized for ultrafix');
 
     // --- Real-time Config Subscription Setup ---
