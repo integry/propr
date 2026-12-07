@@ -53,7 +53,7 @@ const NOT_REQUESTED_REASONS: ReadonlySet<AutoMergeEligibilityReason> = new Set([
 
 /**
  * Reasons decided before the evaluation read the PR's labels, so the refusal is
- * an auto-merge decision only when the PR or its linked issue requests auto-merge.
+ * an auto-merge decision unless neither the PR nor its readable linked issue requests auto-merge.
  * Every other eligibility refusal comes after a label was found, except
  * `linked_issue_unavailable`, which journals the unreadable lookup itself.
  */
@@ -67,11 +67,32 @@ export interface AutoMergeRequestFacts {
     headBranch: string;
 }
 
-/** Whether the PR or (for a non-epic PR) its linked issue carries `auto-merge`; an unreadable issue is not a request. */
-async function autoMergeRequested(ctx: CheckMergeContext, pr: AutoMergeRequestFacts): Promise<boolean> {
+/**
+ * Whether the PR or (for a non-epic PR) its linked issue carries `auto-merge`: `null` when the
+ * linked issue's labels cannot be read, so the request is unknown rather than absent.
+ */
+async function autoMergeRequested(ctx: CheckMergeContext, pr: AutoMergeRequestFacts): Promise<boolean | null> {
     if (pr.hasLabel) return true;
     if (isEpicBranch(pr.headBranch)) return false;
-    return await readLinkedIssueAutoMergeLabel(ctx.owner, ctx.repoName, ctx.prNumber) === true;
+    return await readLinkedIssueAutoMergeLabel(ctx.owner, ctx.repoName, ctx.prNumber);
+}
+
+/** Detail on a refusal journaled while the request is unknown, so the event says why it was recorded. */
+const REQUEST_UNKNOWN_DETAIL = 'linked issue labels could not be read; auto-merge may be requested';
+
+/**
+ * Journal a refusal decided before the labels were read unless the PR explicitly does not
+ * request auto-merge. An unknown request (unreadable linked issue) is journaled with the
+ * selected reason: the evaluation refused a merge the PR may have asked for.
+ */
+async function recordUnlessNotRequested(
+    ctx: CheckMergeContext, pr: AutoMergeRequestFacts, headSha: string, reason: AutoMergeDecisionEventReason,
+): Promise<void> {
+    const requested = await autoMergeRequested(ctx, pr);
+    if (requested === false) return;
+    await recordCheckMergeDecision({ ...ctx, headSha }, {
+        arm: false, reason, ...(requested === null ? { detail: REQUEST_UNKNOWN_DETAIL } : {}),
+    }, 'refused');
 }
 
 /**
@@ -79,27 +100,28 @@ async function autoMergeRequested(ctx: CheckMergeContext, pr: AutoMergeRequestFa
  * plan or review that could not be read), and return its outcome. A PR that never requested
  * auto-merge is no decision. A linked issue whose labels cannot be read (`linked_issue_unavailable`)
  * is journaled with that reason: the evaluation declined to merge without knowing whether
- * auto-merge was requested, and the event records why.
+ * auto-merge was requested, and the event records why. A reason decided before the labels
+ * (a failed or active loop) is journaled likewise when the linked issue cannot be read.
  */
 export async function refuseForEligibility(
     ctx: CheckMergeContext, pr: AutoMergeRequestFacts & { headSha: string },
     { eligibility, reason }: { eligibility: Exclude<AutoMergeEligibility, 'eligible'>; reason: AutoMergeEligibilityReason },
 ): Promise<AutoMergeEvaluationOutcome> {
-    if (!NOT_REQUESTED_REASONS.has(reason) && (!DECIDED_BEFORE_LABELS.has(reason) || await autoMergeRequested(ctx, pr))) {
-        await recordCheckMergeDecision({ ...ctx, headSha: pr.headSha }, { arm: false, reason }, 'refused');
-    }
+    if (NOT_REQUESTED_REASONS.has(reason)) return eligibilityRefusalOutcome(eligibility);
+    if (DECIDED_BEFORE_LABELS.has(reason)) await recordUnlessNotRequested(ctx, pr, pr.headSha, reason);
+    else await recordCheckMergeDecision({ ...ctx, headSha: pr.headSha }, { arm: false, reason }, 'refused');
     return eligibilityRefusalOutcome(eligibility);
 }
 
 /**
- * Journal a refusal decided outside eligibility: a draft PR that requests auto-merge, or
- * ProPR work still active on an eligible PR (`requested` already known).
+ * Journal a refusal decided outside eligibility: a draft PR that requests auto-merge (or whose
+ * linked issue cannot be read), or ProPR work still active on an eligible PR (`requested` already known).
  */
 export async function recordCheckMergeRefusal(
     ctx: CheckMergeContext, headSha: string, reason: CheckMergeRefusalReason, pr: AutoMergeRequestFacts | { requested: true },
 ): Promise<void> {
-    if (!('requested' in pr) && !await autoMergeRequested(ctx, pr)) return;
-    await recordCheckMergeDecision({ ...ctx, headSha }, { arm: false, reason }, 'refused');
+    if ('requested' in pr) await recordCheckMergeDecision({ ...ctx, headSha }, { arm: false, reason }, 'refused');
+    else await recordUnlessNotRequested(ctx, pr, headSha, reason);
 }
 
 /** Journal the repository policy refusing the merge of the evaluated head. */
