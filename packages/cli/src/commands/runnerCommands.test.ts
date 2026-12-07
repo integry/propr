@@ -209,3 +209,87 @@ test("runners serving different instances get separate default state directories
   assert.notEqual(defaultRunnerStateDir("laptop"), defaultRunnerStateDir("laptop", "instance-a"));
   assert.equal(defaultRunnerStateDir("laptop", "instance-a"), defaultRunnerStateDir("laptop", "instance-a"));
 });
+
+test("a replacement `propr runner run` reconnects to the supervising runner during the grace window", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  simulator.program = (container, docker) => docker.emit(container.name, "stdout", "before\n");
+  const logs: string[] = [];
+  const command = (pair: ReturnType<typeof createInProcessRunnerChannelPair>, onRunner?: (runner: ProprRunner) => void) => {
+    const program = new Command().exitOverride();
+    program.addCommand(createRunnerCommand({
+      createBackend: () => simulator,
+      createChannel: () => pair.runner,
+      ...(onRunner ? { onRunner } : {}),
+      log: line => logs.push(line),
+      leaseCheckMs: 10,
+      sampleIntervalMs: 0,
+    }));
+    return program.parseAsync(["node", "propr", "runner", "run", "--runner-id", "laptop", "--instance", "abc123",
+      "--state-dir", stateDir, "--grace-seconds", "2"]);
+  };
+
+  // The first process starts a run, then its input ends: the channel is gone for good.
+  const first = createInProcessRunnerChannelPair();
+  const firstInstance = new TestInstance(first.instance);
+  let supervisor: ProprRunner | undefined;
+  const supervising = command(first, runner => { supervisor = runner; });
+  await firstInstance.hello;
+  const { container, leaseExpiresAt: initialLease } = await firstInstance.request<"start">({ op: "start", runId: "task-7", spec, files: [], leaseMs: 100 });
+  await firstInstance.waitFor(() => firstInstance.output("task-7") === "before\n");
+  const held = firstInstance.received.get("task-7")!;
+  first.instance.close("ssh dropped");
+  // Output produced while nobody is connected stays in the spool.
+  simulator.emit(container, "stdout", "during\n");
+
+  // A replacement process for the same identity and state directory, within the grace window.
+  const second = createInProcessRunnerChannelPair();
+  const secondInstance = new TestInstance(second.instance, { resume: { "task-7": held } });
+  const relaying = command(second);
+  const hello = await secondInstance.hello;
+  assert.deepEqual(hello.runs.map(run => run.runId), ["task-7"], "the surviving run is offered for reattachment");
+  await secondInstance.waitFor(() => secondInstance.output("task-7") === "during\n", 5_000, "replayed output");
+  assert.deepEqual(secondInstance.violations, [], "no loss and no duplication across the reconnect");
+  const renewed = await secondInstance.request<"renew-lease">({ op: "renew-lease", runId: "task-7", leaseMs: 60_000 });
+  assert.ok(renewed.leaseExpiresAt > initialLease + 30_000, "the lease is renewed through the relayed connection");
+  // Live output keeps flowing after the reconnect.
+  simulator.emit(container, "stdout", "after\n");
+  await secondInstance.waitFor(() => secondInstance.output("task-7") === "during\nafter\n", 5_000, "live output");
+  assert.ok(simulator.containers.has(container), "the run was not reaped");
+  assert.ok(supervisor?.activeRunIds.includes("task-7"));
+
+  simulator.exit(container, 0);
+  await secondInstance.waitFor(() => secondInstance.runEvents("task-7").some(event => event.kind === "lifecycle" && event.state === "exited"));
+  await secondInstance.request<"remove">({ op: "remove", runId: "task-7" });
+  second.instance.close("instance done");
+  await relaying;
+  await supervising;
+  assert.equal(simulator.containers.size, 0);
+  assert.ok(logs.some(line => line.includes("relayed to the runner process supervising")));
+  assert.ok(logs.some(line => line.includes("reconnected")));
+  assert.equal(existsSync(join(stateDir, "attach.json")), false, "the attach endpoint is removed when the process exits");
+});
+
+test("a replacement takes over the state directory once the supervising process has exited", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  const options = { runnerId: "laptop", stateDir, spoolCapBytes: 1024 * 1024, graceMs: 50, backend: simulator, log: () => undefined, sampleIntervalMs: 0, leaseCheckMs: 10 };
+  const first = createInProcessRunnerChannelPair();
+  const firstInstance = new TestInstance(first.instance);
+  const running = runRunnerProcess({ ...options, channel: first.runner });
+  await firstInstance.hello;
+  first.instance.close("done");
+  await running;
+  // Nothing supervises the directory any more: the next process owns it, it does not relay.
+  const second = createInProcessRunnerChannelPair();
+  const secondInstance = new TestInstance(second.instance);
+  let owner: ProprRunner | undefined;
+  const next = runRunnerProcess({ ...options, channel: second.runner, onRunner: runner => { owner = runner; } });
+  await secondInstance.hello;
+  assert.ok(owner, "the replacement started its own runner");
+  second.instance.close("done");
+  await next;
+});

@@ -194,6 +194,9 @@ function claimStateDir(stateDir: string, identity: RunnerIdentity, write: boolea
   if (write) writeJsonAtomic(path, wanted);
 }
 
+/** A state directory owned by another live runner process on this host (which may accept an attached connection). */
+export class StateDirInUseError extends Error {}
+
 /** What the ownership lock of a state directory records about its owner. */
 interface StateDirOwner {
   pid: number;
@@ -330,7 +333,7 @@ export function acquireStateDir(stateDir: string, onStep?: (step: StateDirTakeov
       const owner = (() => { try { return JSON.parse(raw) as Partial<StateDirOwner>; } catch { return null; } })();
       const gone = ownerGone(stateDir, owner);
       if (gone === false) {
-        throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)}; only one runner process may use it at a time`);
+        throw new StateDirInUseError(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)}; only one runner process may use it at a time`);
       }
       if (gone === undefined) {
         throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)} on host ${String(owner?.host)};`
@@ -541,6 +544,8 @@ export class ProprRunner {
   get hasOutstandingWork(): boolean {
     return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0 || this.pendingReapEntries.size > 0 || this.nameOperations.size > 0;
   }
+  /** Whether a channel is attached (handshaking or connected) and not closed. */
+  get connectionOpen(): boolean { return Boolean(this.channel && !this.channel.closed); }
   /** Reports of runs removed on their own that the instance has not been told about yet. */
   get pendingReapedRuns(): readonly RunnerReapedRun[] { return this.pendingReaped; }
 

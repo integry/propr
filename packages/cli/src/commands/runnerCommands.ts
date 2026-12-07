@@ -15,7 +15,8 @@ import {
 } from "@propr/shared";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
 import { DockerRunnerBackend } from "../runner/dockerBackend.js";
-import { ProprRunner, RunnerRefusedError, runnerIdentityKey } from "../runner/runner.js";
+import { attachToSupervisor, openAttachEndpoint, type AttachEndpoint } from "../runner/attach.js";
+import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { parsePositiveInteger } from "../utils/positiveInteger.js";
 
@@ -36,23 +37,58 @@ export interface RunnerProcessOptions {
   leaseCheckMs?: number;
 }
 
+/** How long a replacement waits between attempts to reach (or succeed) the process owning its state directory. */
+const ATTACH_RETRY_MS = 200;
+const ATTACH_ATTEMPTS = 25;
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
 /**
  * Runs one runner process: reaps and adopts its containers, connects over
  * the channel, and keeps enforcing leases after the channel closes until no
  * run remains, so an orphaned run is still stopped and removed on its own.
+ *
+ * While it supervises, the process accepts a replacement connection on its
+ * attach endpoint (see `runner/attach.ts`): a second `propr runner run` for
+ * the same state directory, started while this one still owns it, relays its
+ * channel here, so the instance can reconnect within the grace window,
+ * resume output and renew its leases. The process stays up while a
+ * connection is open.
  */
 export async function runRunnerProcess(options: RunnerProcessOptions): Promise<void> {
-  const runner = new ProprRunner({
-    runnerId: options.runnerId,
-    ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}),
-    stateDir: options.stateDir,
-    backend: options.backend,
-    spoolCapBytes: options.spoolCapBytes,
-    graceMs: options.graceMs,
-    log: options.log,
-    ...(options.sampleIntervalMs !== undefined ? { sampleIntervalMs: options.sampleIntervalMs } : {}),
-    ...(options.leaseCheckMs !== undefined ? { leaseCheckMs: options.leaseCheckMs } : {}),
-  });
+  for (let attempt = 1; ; attempt++) {
+    let runner: ProprRunner;
+    try {
+      runner = new ProprRunner({
+        runnerId: options.runnerId,
+        ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}),
+        stateDir: options.stateDir,
+        backend: options.backend,
+        spoolCapBytes: options.spoolCapBytes,
+        graceMs: options.graceMs,
+        log: options.log,
+        ...(options.sampleIntervalMs !== undefined ? { sampleIntervalMs: options.sampleIntervalMs } : {}),
+        ...(options.leaseCheckMs !== undefined ? { leaseCheckMs: options.leaseCheckMs } : {}),
+      });
+    } catch (error) {
+      // Another live process of this identity owns the directory: the connection is handed to it.
+      if (!(error instanceof StateDirInUseError)) throw error;
+      const outcome = await attachToSupervisor(options.stateDir, options.channel);
+      if (outcome === "relayed") {
+        options.log(`Runner ${options.runnerId}: connection relayed to the runner process supervising ${options.stateDir}`);
+        return;
+      }
+      if (options.channel.closed) throw new Error("Channel closed before the runner connected");
+      // The owner is not answering: it is exiting (and releasing the directory), or it predates attaching.
+      if (attempt >= ATTACH_ATTEMPTS) throw error;
+      await sleep(ATTACH_RETRY_MS);
+      continue;
+    }
+    return superviseRunner(runner, options);
+  }
+}
+
+async function superviseRunner(runner: ProprRunner, options: RunnerProcessOptions): Promise<void> {
   // Subscribed before startup awaits anything: a channel closing meanwhile notifies only the listeners it has.
   const closed = new Promise<void>((resolve) => {
     options.channel.onClose(() => resolve());
@@ -66,6 +102,24 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
     throw error;
   }
   options.onRunner?.(runner);
+  let reattached = false;
+  const accept = (channel: RunnerSideChannel) => {
+    options.log(`Runner ${options.runnerId}: a replacement connection attached`);
+    runner.connect(channel).then(
+      () => { reattached = true; options.log(`Runner ${options.runnerId} reconnected`); },
+      (error: unknown) => options.log(`Attached connection failed: ${error instanceof Error ? error.message : String(error)}`),
+    );
+  };
+  const openEndpoint = async (): Promise<AttachEndpoint | undefined> => {
+    try {
+      return await openAttachEndpoint(options.stateDir, accept);
+    } catch (error) {
+      // Without the endpoint the runner still serves this connection; only reattaching is lost.
+      options.log(`Could not open the attach endpoint: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  };
+  let endpoint = await openEndpoint();
   let connectError: unknown;
   try {
     await runner.connect(options.channel);
@@ -80,10 +134,18 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
     options.log(`${connectError ? "Connection failed" : "Channel closed"}; enforcing leases until ${runner.activeRunIds.length} run(s) end`
       + ` and ${runner.pendingCleanups.length + runner.pendingReaps.length} owed removal(s) succeed`);
   }
-  // Runs, starts still settling and owed container removals all keep the runner supervising.
-  while (runner.hasOutstandingWork) await new Promise(resolve => setTimeout(resolve, IDLE_CHECK_MS));
+  // Runs, starts still settling, owed container removals and an attached connection all keep the runner supervising.
+  const busy = () => runner.hasOutstandingWork || runner.connectionOpen;
+  for (;;) {
+    while (busy()) await sleep(IDLE_CHECK_MS);
+    // Stops accepting at once; a connection accepted before that is attached already and keeps the process up.
+    endpoint?.close();
+    endpoint = undefined;
+    if (!busy()) break;
+    endpoint = await openEndpoint();
+  }
   await runner.shutdown();
-  if (connectError !== undefined) throw connectError;
+  if (connectError !== undefined && !reattached) throw connectError;
 }
 
 export interface RunnerCommandDependencies {
@@ -125,6 +187,12 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
 The stdio transport carries one JSON protocol message per line on stdin and
 stdout; logs go to stderr. Runs execute in Docker (Docker Engine on Linux,
 Docker Desktop or another Linux-container engine on macOS).
+
+After its channel closes the runner keeps supervising its runs until they
+end. Starting \`propr runner run\` again with the same runner id, instance and
+state directory meanwhile reconnects to it: the new process relays its
+channel to the supervising one, so runs that survived the grace window are
+resumed rather than refused.
 `)
     .action(async (options: {
       runnerId: string; instance?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; transport: string;
