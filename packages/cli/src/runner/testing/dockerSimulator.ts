@@ -79,6 +79,8 @@ export class DockerSimulator implements RunnerExecutionBackend {
   attachError?: string;
   /** Awaited before a `remove` reaches the engine (a Docker client that has not submitted its request yet). */
   beforeRemove?: (container: string) => Promise<void>;
+  /** Awaited once a `remove` took effect, before it answers (a runner that never hears back models a crash after the removal). */
+  afterRemove?: (container: string) => Promise<void>;
   /** The next this-many removals fail as an unreachable engine would. */
   failRemovals = 0;
   /** When set, `start` fails with this engine error and the container stays `created`. */
@@ -258,6 +260,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
     if (target?.state === "running") { target.state = "exited"; target.exitCode = 137; }
     this.endAttachments(container);
     this.containers.delete(container);
+    await this.afterRemove?.(container);
   }
 
   /** Stops every sidecar process the simulator started. */

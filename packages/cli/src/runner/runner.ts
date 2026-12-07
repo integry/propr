@@ -57,6 +57,7 @@ const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const RUN_FILE = "run.json";
 const REAPED_FILE = "reaped.json";
 const ORPHANS_FILE = "orphans.json";
+const REAPING_FILE = "reaping.json";
 const IDENTITY_FILE = "identity.json";
 const OWNER_FILE = "owner.lock";
 
@@ -76,6 +77,17 @@ export interface ProprRunnerOptions {
   leaseCheckMs?: number;
   now?: () => number;
   log?: (line: string) => void;
+}
+
+/**
+ * A reap the runner committed to, persisted before the container's removal starts and dropped
+ * only once the reap's report is durable: a runner that crashes in between still reports it.
+ */
+interface ReapObligation {
+  runId: string;
+  container: string;
+  leaseExpiredAt: number;
+  whileDown: boolean;
 }
 
 /** What survives a runner restart about one run. Never the spec: it carries credentials. */
@@ -211,33 +223,93 @@ function ownerGone(stateDir: string, owner: Partial<StateDirOwner> | null): bool
   return !processAlive(owner.pid);
 }
 
-/**
- * Moves a lock judged stale out of the way. When the lock changed hands since it was judged
- * (another process broke it and took the directory first), the new owner's lock is put back.
- */
-function breakStaleLock(path: string, staleToken: unknown): boolean {
-  const aside = `${path}.${randomUUID()}.stale`;
+/** Reads a file whole, or null when it is not there. */
+function readRaw(path: string): string | null {
   try {
-    renameSync(path, aside);
+    return readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  try {
-    if (readJson<Partial<StateDirOwner>>(aside)?.token === staleToken) return true;
-    try { linkSync(aside, path); } catch { /* a third process holds it now */ }
-    return false;
-  } finally {
-    rmSync(aside, { force: true });
+}
+
+/** The key naming one lock (or claim) file's content: its token, or a digest of an unreadable content. */
+function lockKey(raw: string): string {
+  let token: unknown;
+  try { token = (JSON.parse(raw) as Partial<StateDirOwner>)?.token; } catch { /* an unreadable lock */ }
+  return typeof token === "string" && /^[A-Za-z0-9-]{1,64}$/.test(token) ? token : `x${createHash("sha256").update(raw).digest("hex").slice(0, 32)}`;
+}
+
+/** Whether a process that claimed a takeover is gone; undefined when this host cannot tell. */
+function claimantGone(claimant: Partial<StateDirOwner> | null): boolean | undefined {
+  if (!claimant || typeof claimant.pid !== "number") return true;
+  if (claimant.host !== hostname()) return undefined;
+  // A claim is taken and given up within one synchronous call: one of this process's own is a leftover.
+  if (claimant.pid === process.pid) return true;
+  return !processAlive(claimant.pid);
+}
+
+/** Points in a stale-lock takeover a test can interleave another contender at. */
+export type StateDirTakeoverStep = "judged-stale" | "claimed";
+
+/**
+ * Replaces a lock judged stale with this process's own (`lockFile`, linked into place).
+ *
+ * Only the holder of the takeover claim for a lock's key (`<lock>.break.<key>`, created
+ * exclusively) may remove that lock, and it removes it only after reading it again under the
+ * claim: a lock whose key changed since it was judged stale was taken by a live owner and is never
+ * touched. A claim left by a contender that died mid-takeover is superseded by a claim on that
+ * contender's own key, which inherits its authority. Returns whether this process now owns the
+ * lock; false means the lock changed hands and the caller looks at it again.
+ */
+function takeOverStaleLock(path: string, staleKey: string, lockFile: string, onStep?: (step: StateDirTakeoverStep) => void): boolean {
+  // The keys this takeover may remove: the stale lock's, and those of dead contenders whose claim it inherits.
+  const authority = [staleKey];
+  for (let depth = 0; depth < 8; depth++) {
+    const claim = `${path}.break.${authority[authority.length - 1]}`;
+    try {
+      linkSync(lockFile, claim);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const raw = readRaw(claim);
+      if (raw === null) return false;
+      const claimant = (() => { try { return JSON.parse(raw) as Partial<StateDirOwner>; } catch { return null; } })();
+      const gone = claimantGone(claimant);
+      if (gone === false) throw new Error(`runner process ${String(claimant?.pid)} is taking it over`);
+      if (gone === undefined) throw new Error(`runner process ${String(claimant?.pid)} on host ${String(claimant?.host)} is taking it over; if that process is gone, remove ${claim}`);
+      authority.push(lockKey(raw));
+      continue;
+    }
+    try {
+      onStep?.("claimed");
+      const current = readRaw(path);
+      if (current !== null) {
+        // Taken since it was judged stale (by a live owner, which no claim covers): left alone.
+        if (!authority.includes(lockKey(current))) return false;
+        rmSync(path, { force: true });
+      }
+      try {
+        linkSync(lockFile, path);
+        return true;
+      } catch (error) {
+        // A starter that found the path empty owns it now.
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw error;
+      }
+    } finally {
+      rmSync(claim, { force: true });
+    }
   }
+  throw new Error("too many abandoned takeovers");
 }
 
 /**
  * Takes exclusive ownership of a state directory: a second live process (of any identity) is
  * refused, since two writers would share leases and spools. The lock names the owning process;
  * one left by a process that died is broken, so a restarted runner recovers on its own.
+ * `onStep` lets a test interleave contenders.
  */
-function acquireStateDir(stateDir: string): string {
+export function acquireStateDir(stateDir: string, onStep?: (step: StateDirTakeoverStep) => void): string {
   const path = join(stateDir, OWNER_FILE);
   const token = randomUUID();
   const record: StateDirOwner = { pid: process.pid, host: hostname(), token, since: Date.now() };
@@ -253,7 +325,9 @@ function acquireStateDir(stateDir: string): string {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      const owner = readJson<Partial<StateDirOwner>>(path);
+      const raw = readRaw(path);
+      if (raw === null) continue;
+      const owner = (() => { try { return JSON.parse(raw) as Partial<StateDirOwner>; } catch { return null; } })();
       const gone = ownerGone(stateDir, owner);
       if (gone === false) {
         throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)}; only one runner process may use it at a time`);
@@ -262,7 +336,17 @@ function acquireStateDir(stateDir: string): string {
         throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)} on host ${String(owner?.host)};`
           + ` if that process is gone, remove ${path}`);
       }
-      if (!breakStaleLock(path, owner?.token)) break;
+      onStep?.("judged-stale");
+      let taken: boolean;
+      try {
+        taken = takeOverStaleLock(path, lockKey(raw), temporary, onStep);
+      } catch (error) {
+        throw new Error(`State directory ${stateDir} is in use: ${errorMessage(error)}`);
+      }
+      if (taken) {
+        ownedStateDirs.set(resolve(stateDir), token);
+        return token;
+      }
     }
     throw new Error(`State directory ${stateDir} is in use by another runner process`);
   } finally {
@@ -271,7 +355,7 @@ function acquireStateDir(stateDir: string): string {
 }
 
 /** Gives up ownership of a state directory, unless it has passed to someone else. */
-function releaseStateDir(stateDir: string, token: string): void {
+export function releaseStateDir(stateDir: string, token: string): void {
   const key = resolve(stateDir);
   if (ownedStateDirs.get(key) === token) ownedStateDirs.delete(key);
   const path = join(stateDir, OWNER_FILE);
@@ -290,6 +374,19 @@ function validateUploadPath(file: RunnerUploadFile): string {
     throw new Error(`Uploaded file path is not a normalized file path: ${file.path}`);
   }
   return normalized;
+}
+
+/**
+ * The tmpfs mount an upload would land beneath, if any. Uploads are copied into the stopped
+ * container before it starts, so a tmpfs mounted at start over their directory would hide them.
+ */
+export function uploadShadowingMount(spec: RunnerRunSpec, path: string): string | undefined {
+  for (const mount of spec.mounts) {
+    if (mount.type !== "tmpfs") continue;
+    const target = posix.normalize(mount.target).replace(/\/+$/, "") || "/";
+    if (target === "/" || path === target || path.startsWith(`${target}/`)) return mount.target;
+  }
+  return undefined;
 }
 
 /** Why the runner cannot execute a spec as given, or undefined. */
@@ -397,6 +494,8 @@ export class ProprRunner {
    * and a reap is reported only once its removal succeeded.
    */
   private readonly pendingReapEntries = new Map<string, { runId: string; dir: string; leaseExpiresAt: number; whileDown: boolean }>();
+  /** Reaps committed to (by container) whose report is not durable yet; persisted in {@link REAPING_FILE}. */
+  private readonly reapObligations = new Map<string, ReapObligation>();
   /** This process's ownership of the state directory. */
   private ownership?: string;
 
@@ -415,6 +514,11 @@ export class ProprRunner {
       mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
       this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
       for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
+      for (const obligation of readJson<ReapObligation[]>(join(options.stateDir, REAPING_FILE)) ?? []) {
+        if (obligation && typeof obligation.container === "string" && typeof obligation.runId === "string" && RUN_ID_PATTERN.test(obligation.runId)) {
+          this.reapObligations.set(obligation.container, obligation);
+        }
+      }
     } catch (error) {
       this.releaseOwnership();
       throw error;
@@ -493,6 +597,14 @@ export class ProprRunner {
       seen.add(runId);
       const dir = join(this.runsDir, runId);
       const persisted = readJson<PersistedRun>(join(dir, RUN_FILE));
+      const committed = this.reapObligations.get(container.name);
+      if (committed && committed.runId === runId) {
+        // An earlier process committed to reaping the run (whatever its lease says since): the reap goes on.
+        this.log(`Reaping run ${runId}: an earlier runner process was reaping it`);
+        this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: committed.leaseExpiredAt, whileDown: committed.whileDown });
+        await this.reapPending(container.name);
+        continue;
+      }
       if (!persisted || persisted.leaseExpiresAt <= this.now()) {
         this.log(`Reaping run ${runId}: its lease lapsed while the runner was down`);
         // A failed reap stays owed: the lease check retries it, and recovery goes on with the other containers.
@@ -514,11 +626,17 @@ export class ProprRunner {
         this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: persisted.leaseExpiresAt, whileDown: false });
       }
     }
+    // A reap committed to whose container is gone was carried out before a crash: its report is
+    // made durable before the obligation and the run's state go.
+    const present = new Set(containers.map(container => container.name));
+    for (const [container, obligation] of [...this.reapObligations]) {
+      if (present.has(container) || this.pendingReapEntries.has(container)) continue;
+      this.completeReap(obligation);
+    }
     for (const entry of existsSync(this.runsDir) ? readdirSync(this.runsDir) : []) {
       if (!seen.has(entry)) rmSync(join(this.runsDir, entry), { recursive: true, force: true });
     }
     // An owed removal whose container is gone is settled.
-    const present = new Set(containers.map(container => container.name));
     for (const orphan of [...this.orphans]) if (!present.has(orphan)) this.orphans.delete(orphan);
     this.saveOrphans();
     const interval = this.options.leaseCheckMs ?? DEFAULT_LEASE_CHECK_MS;
@@ -726,12 +844,19 @@ export class ProprRunner {
     if (!RUN_ID_PATTERN.test(runId)) throw new Error(`Invalid run id: ${runId}`);
     if (this.runs.has(runId)) throw new Error(`Run ${runId} already exists on this runner`);
     const name = this.containerName(runId);
-    if (this.settling.has(runId) || this.orphans.has(name) || this.pendingReapEntries.has(name) || this.nameOperations.has(name)) {
+    if (this.settling.has(runId) || this.orphans.has(name) || this.pendingReapEntries.has(name) || this.nameOperations.has(name)
+      || this.reapObligations.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
     const unsupported = unsupportedRunnerSpec(spec);
     if (unsupported) throw new Error(`Run ${runId} refused: ${unsupported}`);
     const files = request.files.map(file => ({ file, path: validateUploadPath(file) }));
+    for (const { path } of files) {
+      const mount = uploadShadowingMount(spec, path);
+      if (mount !== undefined) {
+        throw new Error(`Run ${runId} refused: uploaded file ${path} is beneath the tmpfs mount at ${mount}, which would hide it once the run starts; upload it outside every tmpfs mount`);
+      }
+    }
     if (request.stdinBase64 !== undefined && !spec.stdin) throw new Error(`Run ${runId} sends stdin but its spec does not keep stdin open`);
 
     const dir = join(this.runsDir, runId);
@@ -1132,6 +1257,10 @@ export class ProprRunner {
       run.doomed ??= { leaseExpiredAt: run.leaseExpiresAt };
       run.ending = true;
       run.attachment?.detach();
+      // The reap is owed a report from before the removal starts, even across a crash.
+      if (run.doomed.leaseExpiredAt !== undefined) {
+        this.commitReap({ runId: run.runId, container: run.container, leaseExpiredAt: run.doomed.leaseExpiredAt, whileDown: false });
+      }
       try {
         await this.reapContainer(run.container);
       } catch (error) {
@@ -1139,13 +1268,20 @@ export class ProprRunner {
         if (this.active(run)) run.ending = false;
         continue;
       }
-      if (!this.active(run)) continue;
+      if (!this.active(run)) {
+        // Dropped meanwhile, but this reap removed its container: the report is still owed.
+        const owed = this.reapObligations.get(run.container);
+        if (owed && owed.runId === run.runId) this.completeReap(owed);
+        continue;
+      }
       this.recordExit(run, run.exitCode, "lease-expired");
-      // The report is durable before the run's own state goes.
-      if (run.doomed.leaseExpiredAt !== undefined) {
-        this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt: run.doomed.leaseExpiredAt, reapedAt: this.now(), whileDown: false });
+      // The report is durable before the obligation and the run's own state go.
+      const obligation = this.reapObligations.get(run.container);
+      if (obligation && obligation.runId === run.runId) {
+        this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt: obligation.leaseExpiredAt, reapedAt: this.now(), whileDown: false });
       }
       this.discard(run);
+      if (obligation && obligation.runId === run.runId) this.dropReapObligation(run.container);
     }
     for (const [container, pending] of [...this.pendingReapEntries]) {
       // A reap already outstanding is not issued again by an overlapping check.
@@ -1164,6 +1300,10 @@ export class ProprRunner {
   private async reapPending(container: string): Promise<void> {
     const pending = this.pendingReapEntries.get(container);
     if (!pending) return;
+    // The reap is owed a report from before the removal starts, even across a crash.
+    if (this.reapObligations.get(container)?.runId !== pending.runId) {
+      this.commitReap({ runId: pending.runId, container, leaseExpiredAt: pending.leaseExpiresAt, whileDown: pending.whileDown });
+    }
     try {
       await this.reapContainer(container);
     } catch (error) {
@@ -1172,10 +1312,41 @@ export class ProprRunner {
     }
     if (this.pendingReapEntries.get(container) !== pending) return;
     this.pendingReapEntries.delete(container);
-    rmSync(pending.dir, { recursive: true, force: true });
-    this.recordReaped({
-      runId: pending.runId, reason: "lease-expired", leaseExpiredAt: pending.leaseExpiresAt, reapedAt: this.now(), whileDown: pending.whileDown,
-    });
+    this.completeReap(this.reapObligations.get(container) ?? { runId: pending.runId, container, leaseExpiredAt: pending.leaseExpiresAt, whileDown: pending.whileDown });
+  }
+
+  /** Records durably that the runner is about to reap a container and owes its report. */
+  private commitReap(obligation: ReapObligation): void {
+    const held = this.reapObligations.get(obligation.container);
+    if (held && held.runId === obligation.runId) return;
+    this.reapObligations.set(obligation.container, obligation);
+    this.saveReapObligations();
+  }
+
+  private dropReapObligation(container: string): void {
+    if (!this.reapObligations.delete(container)) return;
+    this.saveReapObligations();
+  }
+
+  private saveReapObligations(): void {
+    writeJsonAtomic(join(this.options.stateDir, REAPING_FILE), [...this.reapObligations.values()]);
+  }
+
+  /**
+   * Settles a reap whose container is gone: its report is made durable first (once: a crash
+   * after the report and before the obligation went leaves the report pending already), then the
+   * obligation and the run's state go.
+   */
+  private completeReap(obligation: ReapObligation): void {
+    const reported = this.pendingReaped.some(report => report.runId === obligation.runId && report.leaseExpiredAt === obligation.leaseExpiredAt);
+    if (!reported) {
+      this.recordReaped({
+        runId: obligation.runId, reason: "lease-expired", leaseExpiredAt: obligation.leaseExpiredAt, reapedAt: this.now(), whileDown: obligation.whileDown,
+      });
+    }
+    this.dropReapObligation(obligation.container);
+    // A run registered again under the id owns the directory from then on.
+    if (!this.runs.has(obligation.runId)) rmSync(join(this.runsDir, obligation.runId), { recursive: true, force: true });
   }
 
   /**

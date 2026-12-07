@@ -12,7 +12,9 @@ import {
   type RunnerRunSpec,
 } from "@propr/shared";
 import { normalizeArchitecture } from "./backend.js";
-import { ProprRunner, RunnerRefusedError, admissionTokenDigest, runnerContainerName, type ProprRunnerOptions } from "./runner.js";
+import {
+  ProprRunner, RunnerRefusedError, acquireStateDir, admissionTokenDigest, releaseStateDir, runnerContainerName, uploadShadowingMount, type ProprRunnerOptions,
+} from "./runner.js";
 import { DockerSimulator } from "./testing/dockerSimulator.js";
 import { TestInstance, eventually } from "./testing/testInstance.js";
 
@@ -231,6 +233,17 @@ test("specs a runner cannot honour are refused before anything is created", asyn
   await assert.rejects(h.instance.request<"start">({
     op: "start", runId: "refused", spec: cloneSpec(), files: [{ path: "/etc/../root/x", contentBase64: "", purpose: "other" }],
   }), /normalized file path/);
+  // A tmpfs mounted at start would hide a file copied in beneath it before the start.
+  for (const [mounts, path] of [
+    [cloneSpec().mounts, "/tmp/prompt.md"],
+    [cloneSpec().mounts, "/tmp"],
+    [[{ type: "tmpfs" as const, target: "/run/propr/", options: "rw", order: 0 }], "/run/propr/bin/helper"],
+    [[{ type: "tmpfs" as const, target: "/", options: "rw", order: 0 }], "/home/node/x"],
+  ] as const) {
+    await assert.rejects(h.instance.request<"start">({
+      op: "start", runId: "refused", spec: cloneSpec({ mounts: [...mounts] }), files: [{ path, contentBase64: "", purpose: "prompt" }],
+    }), /beneath the tmpfs mount at .*would hide it/);
+  }
   assert.equal(h.simulator.containers.size, 0);
   assert.deepEqual(readdirSync(join(h.stateDir, "runs")), []);
 });
@@ -926,4 +939,132 @@ test("a restarted runner continues each stream after output recorded since its l
     && Buffer.from(event.dataBase64, "base64").toString() === text);
   assert.equal(offsetOf("stdout", "next")?.kind === "output" && offsetOf("stdout", "next")?.streamOffset, 13);
   assert.equal(offsetOf("stderr", "def")?.kind === "output" && offsetOf("stderr", "def")?.streamOffset, 3);
+});
+
+test("an upload is shadowed only by a tmpfs mounted at or above its path", () => {
+  const spec = cloneSpec({ mounts: [{ type: "tmpfs", target: "/tmp", options: "rw", order: 0 }] });
+  assert.equal(uploadShadowingMount(spec, "/tmp/prompt.md"), "/tmp");
+  assert.equal(uploadShadowingMount(spec, "/tmp/a/b"), "/tmp");
+  assert.equal(uploadShadowingMount(spec, "/tmp"), "/tmp");
+  assert.equal(uploadShadowingMount(spec, "/tmpfiles/prompt.md"), undefined);
+  assert.equal(uploadShadowingMount(spec, "/run/propr/prompt.md"), undefined);
+});
+
+test("a run whose reap removed its container just before the runner crashed is still reported after the restart", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "lapses", spec: cloneSpec(), files: [], leaseMs: 30 });
+  // The removal takes effect, but the runner never hears back: it crashes before recording the reap.
+  simulator.afterRemove = container => container === containerOf("lapses") ? new Promise<void>(() => {}) : Promise.resolve();
+  await eventually(() => !simulator.containers.has(containerOf("lapses")), 3000, "container removed");
+  assert.deepEqual(first.runner.pendingReapedRuns, [], "the crash comes before the report");
+  await first.runner.shutdown();
+  simulator.afterRemove = undefined;
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(existsSync(join(stateDir, "runs", "lapses")), false, "the run's state goes once the report is durable");
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "reaping.json"), "utf8")), []);
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  const hello = await instance.hello;
+  assert.deepEqual(hello.reaped.map(report => [report.runId, report.reason, report.whileDown]), [["lapses", "lease-expired", false]]);
+
+  // Once reported, a further restart does not report it again.
+  await restarted.shutdown();
+  const again = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => again.shutdown());
+  await again.start();
+  assert.deepEqual(again.pendingReapedRuns, []);
+});
+
+test("a run reaped at startup whose removal succeeded just before the runner crashed again is reported after the next restart", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "expired", spec: cloneSpec(), files: [], leaseMs: 50 });
+  await first.runner.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 80));
+
+  simulator.afterRemove = container => container === containerOf("expired") ? new Promise<void>(() => {}) : Promise.resolve();
+  const crashing = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => crashing.shutdown());
+  void crashing.start();
+  await eventually(() => !simulator.containers.has(containerOf("expired")), 3000, "container removed");
+  await crashing.shutdown();
+  simulator.afterRemove = undefined;
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.pendingReapedRuns.map(report => [report.runId, report.whileDown]), [["expired", true]]);
+  assert.equal(existsSync(join(stateDir, "runs", "expired")), false);
+});
+
+test("a run whose reap was committed is reaped after a restart even if a dropped channel extended its lease", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator, graceMs: 60_000 });
+  await first.instance.request<"start">({ op: "start", runId: "doomed", spec: cloneSpec(), files: [], leaseMs: 30 });
+  simulator.failRemovals = 1_000;
+  await eventually(() => simulator.operations.includes(`rm-failed ${containerOf("doomed")}`), 3000, "failed reap");
+  // The dropped channel extends every lease, the doomed run's too; then the runner crashes.
+  first.drop();
+  await first.runner.shutdown();
+  simulator.failRemovals = 0;
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.has(containerOf("doomed")), false, "the committed reap goes on");
+  assert.deepEqual(restarted.activeRunIds, []);
+  assert.deepEqual(restarted.pendingReapedRuns.map(report => [report.runId, report.whileDown]), [["doomed", false]]);
+});
+
+test("a stale state-directory lock is taken over by one process only, never displacing a live owner", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const lock = join(stateDir, "owner.lock");
+  const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+  writeFileSync(lock, JSON.stringify({ pid: Number(dead.stdout), host: hostname(), token: "dead", since: 0 }));
+
+  // A judges the lock stale; before it acts, B breaks it and owns the directory, and C starts while A holds the takeover claim.
+  let b: string | undefined;
+  let cError: unknown;
+  assert.throws(() => acquireStateDir(stateDir, (step) => {
+    if (step === "judged-stale" && b === undefined) b = acquireStateDir(stateDir);
+    else if (step === "claimed") {
+      try { acquireStateDir(stateDir); } catch (error) { cError = error; }
+    }
+  }), /is in use/);
+  assert.ok(b, "B took the directory over");
+  assert.match(String(cError), /is in use/, "C is refused");
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, b, "B's lock was never displaced");
+  assert.deepEqual(readdirSync(stateDir).sort(), ["owner.lock"]);
+  releaseStateDir(stateDir, b);
+});
+
+test("a stale-lock takeover in progress by a live process is respected; one abandoned by a dead process is superseded", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const lock = join(stateDir, "owner.lock");
+  const claim = join(stateDir, "owner.lock.break.dead");
+  const deadPid = () => Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout);
+  writeFileSync(lock, JSON.stringify({ pid: deadPid(), host: hostname(), token: "dead", since: 0 }));
+
+  writeFileSync(claim, JSON.stringify({ pid: process.ppid, host: hostname(), token: "contender", since: 0 }));
+  assert.throws(() => acquireStateDir(stateDir), /is taking it over/);
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, "dead");
+
+  writeFileSync(claim, JSON.stringify({ pid: deadPid(), host: hostname(), token: "crashed", since: 0 }));
+  const token = acquireStateDir(stateDir);
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, token);
+  assert.ok(!existsSync(join(stateDir, "owner.lock.break.crashed")), "its own claim is given up");
+  releaseStateDir(stateDir, token);
 });
