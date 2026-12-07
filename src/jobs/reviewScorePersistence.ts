@@ -43,8 +43,12 @@ export function buildReviewScoreInputs(
         })
         : null);
     const goal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
-    // A partial epic review judged only the progress so far, so it never reaches the goal.
-    const goalReached = goal === null ? (context.epic?.partial ? false : null)
+    // A partial review (part of the diff, or an incomplete epic) and a job where not every reviewer
+    // posted a complete scored review never reach the goal, as the `ProPR review` status judges it;
+    // auto-merge reads this verdict from the stored rows.
+    const incomplete = results.some((result, index) => !result.analysisResult.success || result.commentId === undefined
+        || result.isPartial || reviews[index] === null);
+    const goalReached = goal === null ? (context.epic?.partial || incomplete ? false : null)
         : !context.epic?.partial && jobReachedGoal(results, reviews, goal);
     // The rows share one timestamp and history orders ties by insertion, so
     // insert in publication order: the newest posted review is also the

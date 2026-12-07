@@ -8,6 +8,7 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { findPlanIssueByRepoAndPR } from '../config/planIssueManager.js';
 import { markEpicQueueAwaitingHumanMerge } from './taskPlanning/epicQueueHumanMerge.js';
 import { parseRepositoryWorkflow, WORKFLOW_MAX_BYTES, WORKFLOW_PATH } from '../workflow/repositoryWorkflow.js';
+import type { AutoMergeEligibilityReason } from '../webhook/autoMergeEvaluation.js';
 import {
     decideAutoMerge,
     describeAutoMergeDecision,
@@ -204,17 +205,35 @@ async function resolveDecisionTaskId(database: Knex, repository: string, numbers
     return row?.task_id ?? null;
 }
 
+/**
+ * A decision's reason: a policy reason, or (action `refused`) the eligibility
+ * reason that refused the merge before the policy was read, such as
+ * `ultrafix_failed` or `review_failed`.
+ */
+export type AutoMergeDecisionEventReason = AutoMergeDecision['reason'] | AutoMergeEligibilityReason;
+
 interface AutoMergeDecisionEventInput {
     repository: string; prNumber: number; issueNumber?: number; taskId?: string;
-    opportunity: AutoMergeOpportunity; decision: AutoMergeDecision; headSha?: string; baseRef?: string;
-    /** `branch_updated`/`waiting` are `require_up_to_date` decisions taken instead of a merge. */
-    action?: 'disarmed' | 'branch_updated' | 'waiting';
+    opportunity: AutoMergeOpportunity;
+    decision: Omit<AutoMergeDecision, 'reason'> & { reason: AutoMergeDecisionEventReason };
+    headSha?: string; baseRef?: string;
+    /**
+     * `branch_updated`/`waiting` are `require_up_to_date` decisions taken instead of a merge;
+     * `merged` and `refused` end a direct merge evaluation (`check_merge`).
+     */
+    action?: 'disarmed' | 'branch_updated' | 'waiting' | 'merged' | 'refused';
     /** Base commit the head was compared with (`require_up_to_date`). */
     baseSha?: string;
+    /**
+     * Record the decision once per head: when the journal already holds the same decision for
+     * the head, the task timeline gets no repeat either. The direct merge path re-evaluates a
+     * PR on every check event.
+     */
+    oncePerHead?: boolean;
 }
 
 const DECISION_VERBS: Record<NonNullable<AutoMergeDecisionEventInput['action']>, string> = {
-    disarmed: 'disarmed', branch_updated: 'updated the branch', waiting: 'waiting',
+    disarmed: 'disarmed', branch_updated: 'updated the branch', waiting: 'waiting', merged: 'merged the PR', refused: 'refused',
 };
 
 function decisionEventMetadata(input: AutoMergeDecisionEventInput): Record<string, unknown> {
@@ -235,9 +254,11 @@ function decisionEventMetadata(input: AutoMergeDecisionEventInput): Record<strin
  * Journal an auto-merge decision. The same decision for the same head is one
  * event, however often the opportunity is re-evaluated. Never throws.
  */
-async function journalAutoMergeDecision(database: Knex, input: AutoMergeDecisionEventInput, occurredAt: number, log: Log): Promise<void> {
+async function journalAutoMergeDecision(
+    database: Knex, input: AutoMergeDecisionEventInput, occurredAt: number, log: Log,
+): Promise<Awaited<ReturnType<typeof appendRepositoryEvent>>> {
     const outcome = input.action ?? (input.decision.arm ? 'armed' : 'not_armed');
-    await appendRepositoryEvent(database, {
+    return appendRepositoryEvent(database, {
         repository: input.repository, domain: 'pull_request', type: 'auto_merge_decision', entityId: input.prNumber,
         prNumber: input.prNumber, issueNumber: input.issueNumber ?? null, headSha: input.headSha ?? null,
         payload: decisionEventMetadata(input), occurredAt: new Date(occurredAt),
@@ -267,7 +288,13 @@ export async function recordAutoMergeDecisionEvent(input: AutoMergeDecisionEvent
         // The read and the append share one write transaction (SQLite opens it with BEGIN
         // IMMEDIATE), so a lifecycle transition cannot land between them; "latest" uses the
         // same history_id order lifecycle readers use, and a replay re-reads it.
+        let repeated = false;
         await database.transaction(async trx => {
+            if (input.oncePerHead && input.headSha) {
+                // Journal first: a duplicate means this decision for this head is already on the timeline.
+                repeated = (await journalAutoMergeDecision(trx, input, occurredAt, log)).status === 'duplicate';
+                if (repeated) return;
+            }
             const latest = await trx('task_history').where({ task_id: taskId }).orderBy('history_id', 'desc').first('state');
             await trx('task_history').insert({
                 task_id: taskId,
@@ -276,9 +303,9 @@ export async function recordAutoMergeDecisionEvent(input: AutoMergeDecisionEvent
                 reason: `Auto-merge ${verb} for PR #${input.prNumber}: ${decision.reason}`,
                 metadata: JSON.stringify({ autoMergeDecision: decisionEventMetadata(input) }),
             });
-            await journalAutoMergeDecision(trx, input, occurredAt, log);
+            if (!(input.oncePerHead && input.headSha)) await journalAutoMergeDecision(trx, input, occurredAt, log);
         }, replayableTransaction());
-        return true;
+        return !repeated;
     } catch (error) {
         log.warn({ repository: input.repository, prNumber: input.prNumber, error: (error as Error).message }, 'Failed to record auto-merge decision event');
         // The journal does not depend on the task timeline.

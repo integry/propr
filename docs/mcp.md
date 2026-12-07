@@ -1395,9 +1395,9 @@ or `not_applicable`), `reason` and an optional `detail`:
 | `mergeable` | pass: `mergeable`. fail: `merge_conflict`, `branch_behind_base`. `branch_protection_blocked` waits while checks or a required review are still pending, and fails otherwise. unknown: `merge_state_unknown` |
 | `human_review` | pass: `approved`, `no_changes_requested`. fail: `changes_requested`. waiting: `review_required`. unknown: `review_state_unavailable` |
 | `ai_review` | pass: `goal_reached`. fail: `score_below_goal`. waiting: `review_stale_head` (the latest review is of another head). `no_review` is not applicable, or waiting when the PR has the `ultrafix` label. unknown: `review_scores_unavailable` |
-| `ultrafix` | pass: `ultrafix_succeeded`. fail: `ultrafix_failed`. waiting: `ultrafix_active`, `ultrafix_pending` (label present, no loop has completed). unknown: `ultrafix_state_unavailable`. not applicable: `ultrafix_not_requested` |
+| `ultrafix` | pass: `ultrafix_succeeded`, `ultrafix_failed_review_reached` (the loop failed, then a manual review of the current head reached the goal). fail: `ultrafix_failed` (also after a manual `/review` or `/fix`). waiting: `ultrafix_active`, `ultrafix_pending` (label present, no loop has completed). unknown: `ultrafix_state_unavailable`. not applicable: `ultrafix_not_requested` |
 | `active_work` | pass: `no_active_work`. waiting: `propr_work_active`. unknown: `active_work_unavailable`. An unreadable queue is never reported as idle |
-| `policy` | The auto-merge policy reason. pass: `armed`. fail: `skipped_protected_path`, `skipped_disabled`, `skipped_empty_diff`. unknown: `skipped_policy_invalid`, `skipped_diff_unavailable`, `auto_merge_request_unavailable` (no direct label and the linked issue could not be read), `pull_request_changed` (the head or base moved while the policy was evaluated). not applicable: `auto_merge_not_requested` |
+| `policy` | The auto-merge policy reason. pass: `armed`. fail: `skipped_protected_path`, `skipped_disabled`, `skipped_empty_diff`, and, whatever the policy says, `ultrafix_failed` or `review_failed` when auto-merge is requested but refused for that reason. unknown: `skipped_policy_invalid`, `skipped_diff_unavailable`, `auto_merge_request_unavailable` (no direct label and the linked issue could not be read), `pull_request_changed` (the head or base moved while the policy was evaluated). not applicable: `auto_merge_not_requested` |
 
 `ai_review` never holds a PR that ProPR is not reviewing. The newest score of
 the latest review job counts. `review` reports its `score`, its `goal` (the
@@ -1411,8 +1411,12 @@ The policy is read only when the PR or its linked issue carries the
 verdict. `autoMerge` reports eligibility as `eligible`, `ineligible` or
 `transient`, with a reason: `pr_label`, `linked_issue_label`,
 `no_auto_merge_label`, `epic_without_label`, `epic_incomplete`, `ultrafix_active`,
-`ultrafix_failed`, `ultrafix_not_succeeded`, `ultrafix_state_unavailable`,
-`epic_progress_unavailable` or `linked_issue_unavailable`. Its `policy` field is null when auto-merge was not
+`ultrafix_failed`, `ultrafix_not_succeeded`, `review_failed`, `ultrafix_state_unavailable`,
+`epic_progress_unavailable` or `linked_issue_unavailable`. `ultrafix_failed`: a finished Ultrafix
+loop failed and no manual review of the current head has reached the goal since; a manual `/review` or
+`/fix` does not clear it. `review_failed`: the newest ProPR review of the current head did not reach its
+goal (a score below it, a merge blocker or a partial review); a review of an older head does not count.
+Both come from the stored review scores, not from the `ProPR review` status. Its `policy` field is null when auto-merge was not
 requested. `checks` repeats the CI reason, with the names in `blockingFailed`
 and `blockingPending` and the `nonBlockingCount`. The same verdict is served
 at `GET /api/pull-requests/{number}/readiness?repository=owner/repo` and by
