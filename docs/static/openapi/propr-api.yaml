@@ -16030,6 +16030,11 @@ components:
           type:
             - string
             - "null"
+        epicTrackingIssue:
+          anyOf:
+            - type: integer
+            - type: "null"
+          description: The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one.
         dependsOnPlans:
           type: array
           items:
@@ -16051,6 +16056,7 @@ components:
         - pause_details
         - preflight
         - landedAt
+        - epicTrackingIssue
         - dependsOnPlans
         - waitingStart
       additionalProperties: {}

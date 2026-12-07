@@ -1460,6 +1460,8 @@ export interface PlannerDraft {
   preflight: PlanPreflightReport | null;
   /** When the plan's work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not. */
   landedAt: string | null;
+  /** The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one. */
+  epicTrackingIssue: number | null;
   /** The plans that must land before this plan starts, with whether each has landed. */
   dependsOnPlans: PlanPrerequisite[];
   /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */

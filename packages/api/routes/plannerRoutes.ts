@@ -51,7 +51,7 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError } from '@propr/core';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -257,6 +257,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       Object.assign(parsedDraft, await readPlanPauseAndCeiling(draft, db!, (parsedDraft.spend as { totalUsd?: number } | null)?.totalUsd));
       parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
       parsedDraft.landedAt = draft.landed_at ?? null;
+      parsedDraft.epicTrackingIssue = storedEpicTrackingIssue(draft.context_config);
       parsedDraft.dependsOnPlans = await listPlanPrerequisites(draft.draft_id, { database: db! });
       parsedDraft.waitingStart = await readPlanWaitingState(draft.draft_id, { database: db! });
 

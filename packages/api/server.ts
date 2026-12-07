@@ -98,6 +98,7 @@ import {
   generateCorrelationId,
   processWebhookEvent,
   initializeWebhookHandler,
+  registerEpicTrackingIssueLandingSubscriber,
   enablePullRequestStatusSync,
   enableConfigReadCache,
   invalidateConfigReadCache,
@@ -883,6 +884,8 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
       await initializeUltrafix(getIoRedisClient());
+      // A plan that lands here (its epic PR's webhook) closes its epic tracking issue.
+      registerEpicTrackingIssueLandingSubscriber();
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process
       // owns POST /webhook and dispatches deliveries via processWebhookEvent. In

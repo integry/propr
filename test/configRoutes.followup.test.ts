@@ -270,6 +270,44 @@ describe('config route follow-up helpers', () => {
         assert.strictEqual(await project(true), true);
     });
 
+    test('epic tracking issue setting is validated as a boolean and projected as off unless turned on', async () => {
+        const { extractSettingSaves } = await import('../packages/api/routes/configSettings.ts');
+        const saves = await extractSettingSaves({ epic_tracking_issue_enabled: true });
+        assert.deepStrictEqual(saves.saves.map(save => save.name), ['epic_tracking_issue_enabled']);
+        assert.deepStrictEqual((await extractSettingSaves({ epic_tracking_issue_enabled: 'yes' })).error, 'epic_tracking_issue_enabled must be a boolean');
+        const project = async (stored: unknown) => {
+            const routes = createConfigRoutes({
+                redisClient: {} as never,
+                configStore: {
+                    loadSettings: async () => ({}),
+                    loadModelReasoningLevel: async () => '',
+                    loadAutoFollowupScoreThreshold: async () => 4,
+                    loadAutoResolveMergeConflicts: async () => false,
+                    getConfig: async <T,>(key: string, fallback: T) => (key === 'epic_tracking_issue_enabled' && stored !== undefined ? stored as T : fallback),
+                    loadPrReviewModel: async () => '',
+                    loadUltrafixRatingGoal: async () => 7,
+                    loadUltrafixMaxCycles: async () => 5,
+                    loadUltrafixPauseSeconds: async () => 60,
+                    loadDefaultMaxCostUsd: async () => 0,
+                    loadPlanUnattendedMaxIssues: async () => 25,
+                    loadDefaultMaxPlanCostUsd: async () => 0,
+                    loadUltrafixEscalationSettings: async () => ({ enabled: false, models: [], patience: 3, maxReasoningLevels: 2 }),
+                },
+            });
+            const res = {
+                body: undefined as Record<string, unknown> | undefined,
+                json(payload: Record<string, unknown>) { this.body = payload; return this; },
+                status(_code: number) { return this; },
+            };
+            await routes.getSettings({} as never, res as never);
+            return res.body?.epic_tracking_issue_enabled;
+        };
+        assert.strictEqual(await project(undefined), false);
+        assert.strictEqual(await project(true), true);
+        assert.strictEqual(await project(false), false);
+        assert.strictEqual(await project('garbage'), false);
+    });
+
     test('getSettings projects follow-up requires assignment as a boolean', async () => {
         const project = async (stored: unknown) => {
             const routes = createConfigRoutes({
@@ -1339,6 +1377,7 @@ describe('config route follow-up helpers', () => {
             followup_requires_assignment: false,
             review_status_check_enabled: true,
             plan_dependency_links_readback: true,
+            epic_tracking_issue_enabled: false,
             model_reasoning_level: '',
             pr_review_model: '',
             ultrafix_rating_goal: 8,
@@ -1443,6 +1482,7 @@ describe('config route follow-up helpers', () => {
             followup_requires_assignment: false,
             review_status_check_enabled: true,
             plan_dependency_links_readback: true,
+            epic_tracking_issue_enabled: false,
             model_reasoning_level: '',
             pr_review_model: 'review-model',
             ultrafix_rating_goal: 8,
@@ -1540,6 +1580,7 @@ describe('config route follow-up helpers', () => {
             followup_requires_assignment: false,
             review_status_check_enabled: true,
             plan_dependency_links_readback: true,
+            epic_tracking_issue_enabled: false,
             model_reasoning_level: '',
             pr_review_model: '',
             ultrafix_rating_goal: 8,
@@ -3266,6 +3307,7 @@ describe('config route follow-up helpers', () => {
                 followup_requires_assignment: false,
                 review_status_check_enabled: true,
                 plan_dependency_links_readback: true,
+                epic_tracking_issue_enabled: false,
                 model_reasoning_level: '',
                 pr_review_model: 'review-model',
                 ultrafix_rating_goal: 7,
