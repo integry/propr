@@ -7,11 +7,8 @@ import { resolveEpicTitleGenerationModel } from './epicTitleModel.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { loadSummarizationSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
-import {
-  processTaskAndCreateIssue,
-  type PlanTask,
-  type CreatedIssue
-} from './githubIssueService.js';
+import { type PlanTask, type CreatedIssue } from './githubIssueService.js';
+import { publishPlanTask, type PublishFailure } from './taskExecutionPublishTask.js';
 import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
@@ -267,7 +264,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   const octokit = await getAuthenticatedOctokit();
   const results: CreatedIssue[] = [];
-  const failures: Array<{ taskIndex: number; title: string; error: string }> = [];
+  const failures: PublishFailure[] = [];
 
   correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
 
@@ -286,72 +283,14 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       continue;
     }
 
-    const result = await processTaskAndCreateIssue({
-      octokit,
-      owner,
-      repoName,
-      task,
-      taskIndex: i,
-      draftId,
-      repository: draft.repository,
-      runUltrafix: contextConfig.runUltrafix === true ? true : undefined,
-      ultrafixGoal: contextConfig.runUltrafix === true ? contextConfig.ultrafixGoal ?? null : undefined,
-      ultrafixMaxCycles: contextConfig.runUltrafix === true ? contextConfig.ultrafixMaxCycles ?? null : undefined,
-      correlatedLogger,
-      correlationId
+    const issue = await publishPlanTask({
+      octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, task, taskIndex: i,
+      totalCount, results, failures, eventPublisher, correlatedLogger, correlationId,
     });
-
-    if (result.success && result.issue) {
-      results.push(result.issue);
+    if (issue) {
       // Update the task with issue information
-      planJson[i].issue_number = result.issue.number;
-      planJson[i].issue_url = result.issue.url;
-
-      // Emit progress event after each successful issue creation
-      await eventPublisher.publishDraftUpdate({
-        draftId,
-        step: 'execution',
-        status: 'in_progress',
-        data: {
-          createdCount: results.length,
-          totalCount,
-          failedCount: failures.length,
-          lastCreatedIssue: {
-            number: result.issue.number,
-            url: result.issue.url,
-            title: result.issue.title
-          }
-        }
-      });
-    } else {
-      failures.push({
-        taskIndex: i,
-        title: task.title,
-        error: result.error || 'Unknown error'
-      });
-      correlatedLogger.warn({
-        draftId,
-        taskIndex: i + 1,
-        taskTitle: task.title,
-        error: result.error
-      }, 'Task failed, continuing with remaining tasks');
-
-      // Emit progress event on failure as well
-      await eventPublisher.publishDraftUpdate({
-        draftId,
-        step: 'execution',
-        status: 'in_progress',
-        data: {
-          createdCount: results.length,
-          totalCount,
-          failedCount: failures.length,
-          lastFailedTask: {
-            index: i,
-            title: task.title,
-            error: result.error || 'Unknown error'
-          }
-        }
-      });
+      planJson[i].issue_number = issue.number;
+      planJson[i].issue_url = issue.url;
     }
 
     if (i < planJson.length - 1 && !adopted.has(i + 1)) {

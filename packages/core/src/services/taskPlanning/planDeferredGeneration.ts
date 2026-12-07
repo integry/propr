@@ -37,17 +37,18 @@ import { getSafePlannerFailureMessage } from '../planning/plannerFailureMessage.
 import { subscribePlanLanded, type PlanLanding } from './planLanding.js';
 import { listPlanPrerequisites } from './planPrerequisites.js';
 import {
-    deliverFailureNotification, deliverPendingEvent, findStartRefusal, notify, readDraft, reconcileRequestedStart, recordGenerationOutcome, refusedMarker, replaceMarker, sameMarker, updateMarker,
+    deliverFailureNotification, deliverPendingEvent, findStartRefusal, notify, readDraft, reconcileRequestedStart, recordGenerationOutcome, refusedMarker, replaceMarker, updateMarker,
     type DraftRow, type Log,
 } from './planDeferredGenerationMarker.js';
 import { planLabel } from './epicQueueBlockedNotify.js';
 import { lockPlanRow } from './planStartAdmission.js';
 import { selectSweepWindow } from './planSweepCursor.js';
-import { startWaitingPlan, type PlanStartRequest, type PlanStartRunner, type PlanStartSource, type WaitingStartOutcome } from './planWaitingStart.js';
+import { startWaitingPlan, type PlanStartRequest, type PlanStartRunner, type WaitingStartOutcome } from './planWaitingStart.js';
 import { matchPublishedIssues, readPublicationEvidence, type DeferredPublicationEvidence } from './planDeferredPublicationEvidence.js';
+import { finishPublication, parsePlanItems } from './planDeferredPublicationOutcome.js';
 import {
-    hasPlanItems, markerOf, MARKER_KEY, parseConfig, REQUESTER_KEY, SETTING_KEY, settingOf, storedDeferredExecutionSettings,
-    type DeferredExecutionSettings, type DeferredMarker, type DeferredStartRequester, type OnPrerequisitesLanded,
+    deferredStartArgs, hasPlanItems, markerOf, MARKER_KEY, parseConfig, REQUESTER_KEY, SETTING_KEY, settingOf, storedDeferredExecutionSettings,
+    type DeferredMarker, type DeferredStartRequester, type OnPrerequisitesLanded,
 } from './planDeferredGenerationSetting.js';
 
 export * from './planDeferredGenerationSetting.js';
@@ -302,22 +303,13 @@ async function recordGenerated(draft: DraftRow, marker: DeferredMarker, setting:
     const stored = await recordGenerationOutcome(database, { draftId, runId: marker.runId, status: 'review', build: row => {
         generated = { ...marker, step: 'generated', pendingEvent: {
             type: 'generated', dedupeKey: `plan-generated:${draftId}:${marker.runId}`,
-            payload: { runId: marker.runId, onPrerequisitesLanded: setting, itemCount: countItems(row.plan_json) },
+            payload: { runId: marker.runId, onPrerequisitesLanded: setting, itemCount: parsePlanItems(row.plan_json).length },
         } };
         return { marker: generated };
     } });
     if (!stored) return false;
     await deliverPendingEvent(stored, generated, { database, log });
     return true;
-}
-
-function countItems(raw: unknown): number {
-    try {
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) as unknown : raw;
-        return Array.isArray(parsed) ? parsed.length : 0;
-    } catch {
-        return 0;
-    }
 }
 
 /** A failed generation: the plan is `failed` (as a failed manual generation leaves it), with one event and one notification. */
@@ -430,65 +422,6 @@ async function recoverInterruptedPublication(draft: DraftRow, marker: DeferredMa
     return published === 'published' || published === 'moved' ? {} : { done: published };
 }
 
-function parsePlanItems(raw: unknown): Array<{ title?: unknown }> {
-    try {
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) as unknown : raw;
-        return Array.isArray(parsed) ? parsed as Array<{ title?: unknown }> : [];
-    } catch {
-        return [];
-    }
-}
-
-/**
- * Records a publication's outcome from the plan as `executeDraft` left it: `published`, or `stopped`
- * with the failures it recorded (and one owed notification). Used right after the publication and by
- * the recovery of one that completed (the plan is `executed`) before its outcome was recorded; nothing
- * is published again.
- *
- * Recorded under the plan row's lock while the plan still holds this run's `publishing` step: another
- * process (the sweep) that recorded it meanwhile and moved the chain on is left as it is, and the chain
- * continues from the plan as it is now. The owed generation event is not ownership: one the sweep
- * delivered meanwhile is kept delivered, one still owed stays owed.
- */
-async function finishPublication(after: DraftRow, marker: DeferredMarker, thrown: string | null, { database, log }: { database: Knex; log: Log }):
-    Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
-    const draftId = after.draft_id;
-    const recorded = await database.transaction(async trx => {
-        const row = await lockPlanRow<{ status?: string | null; context_config?: unknown }>(trx, draftId, ['status', 'context_config']);
-        if (!row) return { outcome: 'publish_failed' as const, stopped: null };
-        const config = parseConfig(row.context_config);
-        const current = markerOf(config);
-        if (!current || !sameMarker(current, marker)) return { outcome: 'moved' as const, stopped: null };
-        const failure = publicationFailure(thrown, config.executionFailures);
-        const write = async (next: DeferredMarker, extra: Record<string, unknown> = {}) => {
-            const stored = JSON.stringify({ ...config, [MARKER_KEY]: next });
-            await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: stored, ...extra, updated_at: trx.fn.now() });
-            return stored;
-        };
-        if (!failure) {
-            if (row.status !== 'executed') return { outcome: 'in_progress' as const, stopped: null };
-            await write({ ...current, step: 'published' });
-            return { outcome: 'published' as const, stopped: null };
-        }
-        // A publication that never got going leaves the plan at Review, as a refused REST publication does.
-        const stopped: DeferredMarker = { ...current, step: 'stopped', failedStep: 'publish', reason: failure.slice(0, 1000), notificationPending: true };
-        const stored = await write(stopped, row.status === 'executing' ? { status: 'review' } : {});
-        return { outcome: 'publish_failed' as const, failure, stopped, stored, status: row.status === 'executing' ? 'review' : row.status };
-    });
-    if (!recorded.stopped) return recorded.outcome;
-    log.warn({ draftId, reason: recorded.failure }, 'The deferred publication of a generated plan failed');
-    await deliverFailureNotification({ ...after, status: recorded.status, context_config: recorded.stored }, recorded.stopped, { database, log });
-    return 'publish_failed';
-}
-
-/** The publication's failure: the error it threw, or the issues `executeDraft` recorded as not created; null when it succeeded. */
-function publicationFailure(thrown: string | null, failures: unknown): string | null {
-    if (thrown) return thrown;
-    if (!Array.isArray(failures) || !failures.length) return null;
-    return `${failures.length} issue${failures.length === 1 ? '' : 's'} could not be created: `
-        + failures.map(entry => `"${String((entry as { title?: unknown }).title ?? '')}" (${String((entry as { error?: unknown }).error ?? 'unknown error')})`).join('; ');
-}
-
 /**
  * The start of a published `generate_and_start` plan: the stored execution settings, for every
  * published issue, stored as the plan's start and run through `startWaitingPlan` (its prerequisites
@@ -516,7 +449,7 @@ async function requestDeferredStart(draft: DraftRow, marker: DeferredMarker, opt
     const { source, ...requestedBy } = requester;
     const requestedAt = new Date((options.now ?? Date.now)()).toISOString();
     const request: PlanStartRequest = {
-        source, args: startArgs(source, { repository: String(draft.repository), planId: draftId, issues }, settings), requestedBy,
+        source, args: deferredStartArgs(source, { repository: String(draft.repository), planId: draftId, issues }, settings), requestedBy,
         requestedAt, origin: 'generate_and_start',
     };
     const requested: DeferredMarker = { ...marker, step: 'start_requested', requestedAt };
@@ -534,17 +467,6 @@ async function requestDeferredStart(draft: DraftRow, marker: DeferredMarker, opt
     if (outcome === 'started') await replaceMarker(database, draftId, requested, { ...requested, step: 'done' });
     if (outcome === 'refused') await replaceMarker(database, draftId, requested, refusedMarker(requested, await findStartRefusal(database, draft, requestedAt)));
     return outcome;
-}
-
-/** The start request's arguments: `implement_plan` arguments for MCP, the execution-queue start body for REST. */
-function startArgs(source: PlanStartSource, { repository, planId, issues }: { repository: string; planId: string; issues: number[] }, settings: DeferredExecutionSettings): Record<string, unknown> {
-    const { models, ...rest } = settings;
-    const defined = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined && value !== null));
-    if (source === 'mcp') return { repository, planId, issues, models, ...defined };
-    // The REST start applies `epicAdvanceOn` to the epic it creates (a sequential one; a graph advances on merge only,
-    // and the save refuses a graph with any other policy). It is meaningless without an epic, so it is not passed then.
-    if (defined.useEpic !== true) delete defined.epicAdvanceOn;
-    return { models, ...defined };
 }
 
 /** Advances the deferred plans that depend on a plan that just landed. */

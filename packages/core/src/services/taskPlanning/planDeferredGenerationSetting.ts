@@ -157,6 +157,17 @@ export function storedDeferredExecutionSettings(contextConfig: unknown): Deferre
     return settings;
 }
 
+/** The start request's arguments: `implement_plan` arguments for MCP, the execution-queue start body for REST. */
+export function deferredStartArgs(source: PlanStartSource, { repository, planId, issues }: { repository: string; planId: string; issues: number[] }, settings: DeferredExecutionSettings): Record<string, unknown> {
+    const { models, ...rest } = settings;
+    const defined = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined && value !== null));
+    if (source === 'mcp') return { repository, planId, issues, models, ...defined };
+    // The REST start applies `epicAdvanceOn` to the epic it creates (a sequential one; a graph advances on merge only,
+    // and the save refuses a graph with any other policy). It is meaningless without an epic, so it is not passed then.
+    if (defined.useEpic !== true) delete defined.epicAdvanceOn;
+    return { models, ...defined };
+}
+
 /** What the plan surfaces report about the setting. */
 export interface PlanDeferredGenerationState {
     onPrerequisitesLanded: OnPrerequisitesLanded;
