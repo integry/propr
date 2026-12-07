@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_UPDATE_TOKEN_ENV, type FlyMachineImageUpdate, type FlyMachineSnapshot } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_UPDATE_TOKEN_ENV, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 function controlPlane(image = "docker.io/propr/app:0.9.4", metadata: Record<string, string> = {}): FlyMachineSnapshot {
@@ -59,7 +59,8 @@ test("refuses a downgrade and a pre-release", async () => {
 
 test("refuses while work is running or unreadable, unless --yes", async () => {
   const released: string[] = [];
-  const busyHold = { held: true, blockers: [{ signal: "agent_runs", detail: "1 agent run in progress" }], release: async () => { released.push("busy"); } };
+  const busyBlockers: IdleBlocker[] = [{ signal: "agent_runs", detail: "1 agent run in progress" }];
+  const busyHold = { held: true, blockers: busyBlockers, release: async () => { released.push("busy"); } };
   const busy = deps({ holdRestart: async () => busyHold });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 agent run in progress/);
   assert.equal(busy.updates.length, 0);
