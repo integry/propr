@@ -16,7 +16,7 @@ function planNotDeletable(status: string, currentRevision: number): McpError {
 /** delete_plan: an idle or terminal plan, at its current or the expected revision, that no other plan waits for. */
 export function addDeletePlanTool(tools: McpTool[], deps: ToolDeps, target: McpTool['target']): void {
   const { db } = deps;
-  tools.push({ name: 'delete_plan', description: 'Delete your plan when it is idle (draft, review, approved) or terminal (failed, merged). Plans that are generating, refining or executing published work cannot be deleted, nor can a plan another plan lists in dependsOnPlans (PLAN_HAS_DEPENDENTS, details.dependents). expectedRevision is optional: when given it must match the current revision, otherwise the current revision is deleted.', scope: 'plan', target,
+  tools.push({ name: 'delete_plan', description: 'Delete your plan when it is idle (draft, review, approved) or terminal (failed, merged). Plans that are generating, refining or executing published work cannot be deleted, nor can a plan another plan lists in dependsOnPlans (PLAN_HAS_DEPENDENTS, details.dependents; a dependent outside this grant\'s repositories is listed as hidden: true, without details). expectedRevision is optional: when given it must match the current revision, otherwise the current revision is deleted.', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0).optional()
       .describe('Optional guard. When supplied, the delete is refused with STALE_REVISION unless it matches the current revision.') }).strict(), run: async ({ principal, args }) => {
       const owned = { draft_id: args.planId, user_id: principal.user.id };
@@ -27,7 +27,7 @@ export function addDeletePlanTool(tools: McpTool[], deps: ToolDeps, target: McpT
       if (args.expectedRevision !== undefined && args.expectedRevision !== revision) throw staleDeleteRevision(revision);
       if (!(DELETABLE_PLAN_STATUSES as readonly string[]).includes(status)) throw planNotDeletable(status, revision);
       // A plan another plan waits for cannot be deleted; the error lists the dependents.
-      await assertPlanDeletableForMcp(args.planId, db);
+      await assertPlanDeletableForMcp(args.planId, principal, db);
       // Delete exactly the state just checked, so a concurrent transition is reported instead of lost.
       const removed = await db('task_drafts').where({ ...owned, mcp_revision: current.mcp_revision }).whereRaw(`coalesce(status, 'draft') in (${DELETABLE_PLAN_STATUSES.map(() => '?').join(', ')})`, [...DELETABLE_PLAN_STATUSES]).delete();
       if (!removed) {

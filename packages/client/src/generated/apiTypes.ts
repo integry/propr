@@ -1339,7 +1339,7 @@ export interface PlanPrerequisite {
 /** A refused prerequisite change or plan deletion. */
 export interface PlanPrerequisiteRefusal {
   error: string;
-  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_HAS_DEPENDENTS";
+  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_START_IN_PROGRESS" | "PLAN_HAS_DEPENDENTS";
   /** `cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion. */
   details?: {
     [key: string]: unknown;

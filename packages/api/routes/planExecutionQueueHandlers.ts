@@ -147,7 +147,9 @@ export function createQueueRemainingHandler(deps: PlanIssueDeps) {
         return;
       }
       const repository = `${repositoryParts.owner}/${repositoryParts.repo}`;
-      res.json(await runQueueRemainingStart({ draftId, repository, contextConfig: ownership.draft!.context_config, body, actor: req.user!.login || req.user!.id }));
+      // A refused start gives its admission up, so the plan's prerequisites can change again.
+      res.json(await runQueueRemainingStart({ draftId, repository, contextConfig: ownership.draft!.context_config, body, actor: req.user!.login || req.user!.id })
+        .catch(async error => { await gate.release?.(); throw error; }));
     } catch (error) {
       sendImplementIssueError(res, error);
     }

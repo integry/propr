@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one scenario suite: the waiting starts share the real MCP and REST start setup below. */
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -86,9 +87,12 @@ const policy = {
 const deps = { db: database, policy, taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never } satisfies ToolDeps;
 const realUpdateIssue = createUpdateIssueHandler({ verifyOwnership: async () => ({ authorized: true,
   draft: await database('task_drafts').where({ draft_id: planB }).first() }) });
+/** Runs while an issue is dispatched (a concurrent request during an admitted start). */
+let onDispatch: (() => Promise<void>) | null = null;
 const planner = {
   implementIssue: async (req: Request, res: Response) => {
     const number = Number(req.params.issueNumber);
+    await onDispatch?.();
     dispatches.push(number);
     await database('plan_issues').where({ draft_id: planB, issue_number: number }).update({ status: 'processing', ...models[0] });
     res.json({ issueNumber: number });
@@ -98,7 +102,10 @@ const planner = {
 const tools: McpTool[] = [];
 addPlanningTools(tools, deps, planner);
 const tool = (name: string) => tools.find(candidate => candidate.name === name)!;
-const call = (name: string, args: Record<string, unknown>) => tool(name).run({ principal, args: tool(name).schema.parse(args), operationId: `op-${name}` } as never);
+const callAs = (caller: McpPrincipal, name: string, args: Record<string, unknown>) => tool(name).run({ principal: caller, args: tool(name).schema.parse(args), operationId: `op-${name}` } as never);
+const call = (name: string, args: Record<string, unknown>) => callAs(principal, name, args);
+/** The same owner through a grant that covers only some of their repositories. */
+const grantFor = (repositories: string[]) => ({ ...principal, grant: { ...principal.grant, repositories } }) as McpPrincipal;
 const implement = (extra: Record<string, unknown> = {}) => call('implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-1',
   issues: [10, 20], models, useEpic: true, runUltrafix: true, ultrafixMaxCycles: 4, ...extra });
 const land = (draftId: string) => core.recordPlanLanding({ draftId, baseBranch: null, epicPrNumber: null, mergeSha: null });
@@ -122,6 +129,7 @@ beforeEach(async () => {
   core.setPlanStartRunner((draftId, request, execution) => runStoredMcpStart(draftId, request, execution));
   core.installPlanPrerequisiteStarts();
   dispatches.length = 0;
+  onDispatch = null;
   await database('task_drafts').insert([
     { draft_id: planA, user_id: 'user', repository: 'acme/lib', name: 'Library plan', status: 'executed', context_config: '{}' },
     { draft_id: planC, user_id: 'user', repository, name: 'Schema plan', status: 'executed', context_config: '{}' },
@@ -389,4 +397,70 @@ test('an MCP claim interrupted before dispatch is recovered by the sweep and sta
   assert.ok(await database('mcp_operations').where({ idempotency_key: 'plan-start-claim-before-dispatch' }).first());
   await core.reconcileEpicExecutionQueues();
   assert.deepEqual(dispatches, [10]);
+});
+
+const revisionOf = async (draftId: string) => Number((await database('task_drafts').where({ draft_id: draftId }).first('mcp_revision')).mcp_revision ?? 0);
+
+test('a prerequisite added while an admitted start is under way is refused, not skipped by the start', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await land(planA);
+  let edit: unknown = null;
+  onDispatch = async () => {
+    onDispatch = null;
+    edit = await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-2', expectedRevision: await revisionOf(planB), dependsOnPlans: [planA, planC] })
+      .then(() => 'changed', (error: { code?: string }) => error.code);
+  };
+  await implement();
+  assert.equal(edit, 'PLAN_START_IN_PROGRESS');
+  assert.deepEqual(dispatches, [10]);
+  assert.deepEqual((await core.listPlanPrerequisites(planB)).map(prerequisite => prerequisite.planId), [planA]);
+});
+
+test('a start refused after the waiting branch admitted it lets the plan\'s prerequisites change again', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await land(planA);
+  await database('task_drafts').where({ draft_id: planB }).update({ plan_json: JSON.stringify([
+    { title: 'Issue 10', body: 'Too short.', implementation: 'x', issue_number: 10 },
+    { title: 'Issue 20', body: 'Too short.', implementation: 'x', issue_number: 20 }]) });
+  await assert.rejects(implement(), (error: { code?: string }) => error.code === 'PREFLIGHT_FAILED');
+  assert.deepEqual(dispatches, []);
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-2', expectedRevision: await revisionOf(planB), dependsOnPlans: [planA, planC] });
+  assert.deepEqual((await core.listPlanPrerequisites(planB)).map(prerequisite => prerequisite.planId), [planA, planC]);
+  // The REST implement route releases its admission on a refusal too.
+  await database('task_drafts').where({ draft_id: planB }).update({ start_admission: null });
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-3', expectedRevision: await revisionOf(planB), dependsOnPlans: [planA] });
+  const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
+  const refused = response();
+  await handler({ params: { id: planB, issueNumber: '10' }, user: { id: 'user', login: 'octo' }, body: { agent_alias: 'test', model_name: 'model', useEpic: false, epicOnComplete: 'merge' } } as never, refused as never);
+  assert.equal(refused.statusCode, 400);
+  assert.equal((await database('task_drafts').where({ draft_id: planB }).first('start_admission')).start_admission, null);
+});
+
+test('plan prerequisites and dependents outside the caller\'s grant are counted but not described', async () => {
+  // Set up through a grant covering both repositories: the app plan waits for the library plan.
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  const appOnly = grantFor([repository]);
+  const hidden = { hidden: true, planId: null, name: null, repository: null, landedAt: null };
+  const read = (await callAs(appOnly, 'get_plan', { repository, planId: planB })).data as { dependsOnPlans: unknown[] };
+  assert.deepEqual(read.dependsOnPlans, [hidden]);
+  const waiting = (await callAs(appOnly, 'implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-narrow', issues: [10, 20], models, useEpic: true })).data as {
+    status: string; waitingFor: unknown[]; message: string };
+  assert.equal(waiting.status, 'waiting', 'the plan still waits for it');
+  assert.deepEqual(waiting.waitingFor, [hidden]);
+  assert.doesNotMatch(waiting.message, /Library plan|acme\/lib|20000000-0000-4000-8000-00000000000a/);
+  const state = (await callAs(appOnly, 'get_plan', { repository, planId: planB })).data as { waitingStart: { waitingFor: unknown[] } };
+  assert.deepEqual(state.waitingStart.waitingFor, [hidden]);
+  // The grant covering both still sees the details.
+  const full = (await call('get_plan', { repository, planId: planB })).data as { dependsOnPlans: Array<{ planId: string }> };
+  assert.deepEqual(full.dependsOnPlans.map(prerequisite => prerequisite.planId), [planA]);
+  // Deleting the library plan through a library-only grant is refused without describing the app plan.
+  await database('task_drafts').where({ draft_id: planA }).update({ status: 'review' });
+  await assert.rejects(callAs(grantFor(['acme/lib']), 'delete_plan', { repository: 'acme/lib', planId: planA, idempotencyKey: 'delete-a-1' }),
+    error => error instanceof McpError && error.code === 'PLAN_HAS_DEPENDENTS' && !/App plan|acme\/repo/.test(error.message)
+      && JSON.stringify((error.details as { dependents?: unknown[] }).dependents) === JSON.stringify([hidden]));
+  // A cycle through the library plan names it only as a plan outside the grant.
+  await call('update_plan', { repository: 'acme/lib', planId: planA, idempotencyKey: 'deps-a-1', expectedRevision: await revisionOf(planA), dependsOnPlans: [planC] });
+  await assert.rejects(callAs(appOnly, 'update_plan', { repository, planId: planC, idempotencyKey: 'deps-c-1', expectedRevision: await revisionOf(planC), dependsOnPlans: [planB] }),
+    error => error instanceof McpError && error.code === 'PLAN_PREREQUISITE_CYCLE' && !error.message.includes(planA)
+      && JSON.stringify((error.details as { cycle?: unknown[] }).cycle) === JSON.stringify([planC, planB, null, planC]));
 });

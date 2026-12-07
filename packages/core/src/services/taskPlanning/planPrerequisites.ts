@@ -7,6 +7,7 @@
  */
 import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
+import { lockPlanRow, planStartInProgress } from './planStartAdmission.js';
 
 /** At most this many prerequisites per plan. */
 export const MAX_PLAN_PREREQUISITES = 20;
@@ -17,6 +18,7 @@ export type PlanPrerequisiteErrorCode =
     | 'PLAN_PREREQUISITE_NOT_FOUND'
     | 'PLAN_PREREQUISITE_LIMIT'
     | 'PLAN_ALREADY_STARTED'
+    | 'PLAN_START_IN_PROGRESS'
     | 'PLAN_HAS_DEPENDENTS';
 
 /** A refused prerequisite change or plan deletion; `status` is the HTTP status the routes answer with. */
@@ -118,38 +120,40 @@ export interface SetPlanPrerequisitesOptions extends DatabaseOption {
      * each prerequisite not already on the plan; false refuses it as not found.
      */
     canRead: (candidate: PrerequisiteCandidate) => boolean | Promise<boolean>;
+    /** The clock start admissions are judged by (tests). */
+    now?: () => number;
 }
 
 /**
  * Replaces the plan's prerequisites. Refuses a self-dependency, an unknown or unreadable plan, a
- * change to a plan that has started, and a change that would create a cycle. Setting the same list
- * again is accepted at any time.
+ * change to a plan that has started or whose start has been admitted (see `planStartAdmission`),
+ * and a change that would create a cycle. Setting the same list again is accepted at any time.
+ *
+ * The change runs in one transaction under the plan row's lock, the same lock a start's admission
+ * takes, so a start and a prerequisite change are ordered: a change made first is seen by the
+ * start's waiting check, and a change made after an admission is refused.
  */
 export async function setPlanPrerequisites(draftId: string, prerequisiteIds: readonly string[],
-    { database = db, canRead }: SetPlanPrerequisitesOptions): Promise<PlanPrerequisite[]> {
+    { database = db, canRead, now = Date.now }: SetPlanPrerequisitesOptions): Promise<PlanPrerequisite[]> {
     const requested = [...new Set(prerequisiteIds)];
     if (requested.includes(draftId)) throw new PlanPrerequisiteError('PLAN_PREREQUISITE_SELF', 'A plan cannot depend on itself.', 400, { planId: draftId });
     if (requested.length > MAX_PLAN_PREREQUISITES) {
         throw new PlanPrerequisiteError('PLAN_PREREQUISITE_LIMIT', `A plan can have at most ${MAX_PLAN_PREREQUISITES} prerequisites.`, 400);
     }
-    const current = (await database('task_draft_dependencies').where({ draft_id: draftId }).select('depends_on_draft_id') as Array<{ depends_on_draft_id: string }>)
-        .map(row => row.depends_on_draft_id);
-    const unchanged = current.length === requested.length && requested.every(id => current.includes(id));
-    if (unchanged) return listPlanPrerequisites(draftId, { database });
-    if (await planHasStarted(draftId, { database })) {
-        throw new PlanPrerequisiteError('PLAN_ALREADY_STARTED', 'Prerequisites can only be changed before the plan starts.', 409);
-    }
-    const added = requested.filter(id => !current.includes(id));
-    if (added.length) {
-        const rows = await database('task_drafts').whereIn('draft_id', added).select('draft_id', 'user_id', 'repository', 'name') as PrerequisiteCandidate[];
-        const readable = new Set<string>();
-        for (const row of rows) if (await canRead(row)) readable.add(row.draft_id);
-        const missing = added.filter(id => !readable.has(id));
-        if (missing.length) {
-            throw new PlanPrerequisiteError('PLAN_PREREQUISITE_NOT_FOUND', `Prerequisite plan not found: ${missing.join(', ')}.`, 404, { planIds: missing });
+    const work = async (trx: Knex) => {
+        const current = (await trx('task_draft_dependencies').where({ draft_id: draftId }).select('depends_on_draft_id') as Array<{ depends_on_draft_id: string }>)
+            .map(row => row.depends_on_draft_id);
+        const unchanged = current.length === requested.length && requested.every(id => current.includes(id));
+        if (unchanged) return;
+        const draft = await lockPlanRow<{ start_admission?: unknown; pending_start?: unknown }>(trx, draftId, ['start_admission', 'pending_start']);
+        if (draft && planStartInProgress(draft, now)) {
+            throw new PlanPrerequisiteError('PLAN_START_IN_PROGRESS',
+                'A start of this plan has been admitted and is running, so its prerequisites cannot change now. They can change again if the start is refused.', 409);
         }
-    }
-    await database.transaction(async trx => {
+        if (await planHasStarted(draftId, { database: trx })) {
+            throw new PlanPrerequisiteError('PLAN_ALREADY_STARTED', 'Prerequisites can only be changed before the plan starts.', 409);
+        }
+        await assertReadable(trx, requested.filter(id => !current.includes(id)), canRead);
         const cycle = await findCycle(trx, draftId, requested);
         if (cycle) {
             throw new PlanPrerequisiteError('PLAN_PREREQUISITE_CYCLE',
@@ -161,8 +165,22 @@ export async function setPlanPrerequisites(draftId: string, prerequisiteIds: rea
         for (const [index, id] of requested.entries()) {
             await trx('task_draft_dependencies').insert({ draft_id: draftId, depends_on_draft_id: id, created_at: new Date(base + index).toISOString() });
         }
-    });
+    };
+    if ((database as Knex.Transaction).isTransaction) await work(database);
+    else await database.transaction(trx => work(trx));
     return listPlanPrerequisites(draftId, { database });
+}
+
+/** Refuses prerequisites the caller cannot read, as not found. */
+async function assertReadable(database: Knex, added: string[], canRead: SetPlanPrerequisitesOptions['canRead']): Promise<void> {
+    if (!added.length) return;
+    const rows = await database('task_drafts').whereIn('draft_id', added).select('draft_id', 'user_id', 'repository', 'name') as PrerequisiteCandidate[];
+    const readable = new Set<string>();
+    for (const row of rows) if (await canRead(row)) readable.add(row.draft_id);
+    const missing = added.filter(id => !readable.has(id));
+    if (missing.length) {
+        throw new PlanPrerequisiteError('PLAN_PREREQUISITE_NOT_FOUND', `Prerequisite plan not found: ${missing.join(', ')}.`, 404, { planIds: missing });
+    }
 }
 
 /**

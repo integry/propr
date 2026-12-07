@@ -49,7 +49,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
       400: { description: 'A field is invalid, or the plan would depend on itself.', schema: PlanPrerequisiteRefusal },
       403: { description: 'The plan belongs to another user.' },
       404: { description: 'The plan, or a prerequisite plan, does not exist or is not yours.', schema: PlanPrerequisiteRefusal },
-      409: { description: 'Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), or the plan has started (`PLAN_ALREADY_STARTED`).', schema: PlanPrerequisiteRefusal },
+      409: { description: 'Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), or a start of it is under way (`PLAN_START_IN_PROGRESS`).', schema: PlanPrerequisiteRefusal },
     },
   },
   'DELETE /api/planner/drafts/:id': {

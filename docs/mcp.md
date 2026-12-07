@@ -465,14 +465,22 @@ that must land before this plan starts (a plan lands when its epic pull request
 merges, or, without an epic, when its last issue merges). `update_plan` with
 `[]` clears them. They can change only while the plan has not started (an
 `update_plan` that changes only `dependsOnPlans` is accepted on a published
-plan); otherwise the call fails with `PLAN_ALREADY_STARTED`. A self-dependency
+plan); otherwise the call fails with `PLAN_ALREADY_STARTED`, and while a start
+of the plan is under way (its prerequisites were checked and it may dispatch)
+with `PLAN_START_IN_PROGRESS`; a start that is refused lets them change again.
+A self-dependency
 fails with `PLAN_PREREQUISITE_SELF`, a change that would close a cycle with
-`PLAN_PREREQUISITE_CYCLE` (`details.cycle` lists the plan ids), and a plan that
+`PLAN_PREREQUISITE_CYCLE` (`details.cycle` lists the plan ids; a plan outside
+your grant's repositories is listed as `null`), and a plan that
 is not yours or outside your grant with `PLAN_PREREQUISITE_NOT_FOUND`; nothing is
 changed then. `get_plan` returns `dependsOnPlans` with each prerequisite's
 `planId`, `name`, `repository` and `landedAt`, and `waitingStart`. `delete_plan`
 refuses a plan another plan depends on with `PLAN_HAS_DEPENDENTS`
-(`details.dependents`).
+(`details.dependents`). A linked plan in a repository your grant does not cover
+still counts (the plan still waits for it, the delete is still refused), but
+`dependsOnPlans`, `waitingFor` and `details.dependents` list it as
+`{ "hidden": true }` with its `planId`, `name`, `repository` and `landedAt` null,
+and messages only count it.
 
 `implement_plan` on a plan with a prerequisite that has not landed dispatches
 nothing and claims no issue. It stores the request (issues, models and
@@ -487,7 +495,9 @@ access, the preflight, the spend ceiling and the pause rules apply as they are
 then. A paused plan waits until `resume_plan`. A refused automatic start leaves
 the plan not waiting, with one Inbox notification and one `plan` /
 `start_refused` event (`code`, `reason`); a grant revoked or expired in the
-meantime refuses it too. The recovery sweep starts waiting plans whose landing
+meantime refuses it too. The refusal is stored before the start is released, and
+an event or notification that could not be recorded then is recorded by the
+recovery sweep, without running the refused start again. The recovery sweep starts waiting plans whose landing
 it finds was not acted on, and finishes an automatic start interrupted by a
 stop: the request stays stored until the start's outcome is recorded, and the
 recovery reuses the same idempotency key, so a call that already ran is

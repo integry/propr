@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { assertPlanDeletable, cancelPendingPlanStart, PlanPrerequisiteError, setPlanPrerequisites, type PrerequisiteCandidate } from '@propr/core';
 import { McpError } from './config.js';
 import type { McpPrincipal } from './policy.js';
+import { redactPrerequisiteError } from './planPrerequisiteVisibility.js';
 import { type McpTool, type ToolDeps, mutationShape, ok, planShape } from './tools.js';
 
 /**
@@ -9,10 +10,11 @@ import { type McpTool, type ToolDeps, mutationShape, ok, planShape } from './too
  * delete_plan, and cancel_plan_start, which removes the start implement_plan stored while a prerequisite had not landed.
  */
 
-/** A refused prerequisite change or deletion, as the MCP error envelope. */
-function prerequisiteError(error: unknown): unknown {
+/** A refused prerequisite change or deletion, as the MCP error envelope; linked plans outside the grant are redacted. */
+async function prerequisiteError(error: unknown, principal: McpPrincipal, database: ToolDeps['db']): Promise<unknown> {
   if (!(error instanceof PlanPrerequisiteError)) return error;
-  return new McpError(error.code, error.message, error.status, { stage: 'precondition', ...(error.details ? { details: error.details } : {}) });
+  const redacted = await redactPrerequisiteError(principal, error, database);
+  return new McpError(redacted.code, redacted.message, redacted.status, { stage: 'precondition', ...(redacted.details ? { details: redacted.details } : {}) });
 }
 
 /** The plan access rule for a prerequisite: the caller's own plan, in a repository of the caller's grant. */
@@ -22,16 +24,16 @@ function canReadPlan(principal: McpPrincipal) {
 }
 
 export const dependsOnPlansSchema = z.array(z.uuid()).max(20)
-  .describe('Ids of your plans (any repository of this grant) that must land before this plan starts. Replaces the list; [] clears it. Only while the plan has not started; a self-dependency or a cycle is refused.');
+  .describe('Ids of your plans (any repository of this grant) that must land before this plan starts. Replaces the list; [] clears it. Only while the plan has not started and no start of it is under way (PLAN_START_IN_PROGRESS); a self-dependency or a cycle is refused.');
 
 /** Replaces the prerequisites of a plan, limited to plans the caller can read; a refusal becomes an MCP error. */
 export async function applyPlanPrerequisites(planId: string, dependsOnPlans: string[], principal: McpPrincipal, database: ToolDeps['db']): Promise<void> {
-  await setPlanPrerequisites(planId, dependsOnPlans, { database, canRead: canReadPlan(principal) }).catch(error => { throw prerequisiteError(error); });
+  await setPlanPrerequisites(planId, dependsOnPlans, { database, canRead: canReadPlan(principal) }).catch(async error => { throw await prerequisiteError(error, principal, database); });
 }
 
-/** Refuses deleting a plan another plan waits for; the error lists the dependents. */
-export async function assertPlanDeletableForMcp(planId: string, database: ToolDeps['db']): Promise<void> {
-  await assertPlanDeletable(planId, { database }).catch(error => { throw prerequisiteError(error); });
+/** Refuses deleting a plan another plan waits for; the error lists the dependents the grant may see. */
+export async function assertPlanDeletableForMcp(planId: string, principal: McpPrincipal, database: ToolDeps['db']): Promise<void> {
+  await assertPlanDeletable(planId, { database }).catch(async error => { throw await prerequisiteError(error, principal, database); });
 }
 
 export function addCancelPlanStartTool(tools: McpTool[], deps: ToolDeps, target: McpTool['target']): void {

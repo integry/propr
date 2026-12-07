@@ -147,7 +147,7 @@ export const UpdatePlannerDraftRequest = component('UpdatePlannerDraftRequest', 
 
 export const PlanPrerequisiteRefusal = component('PlanPrerequisiteRefusal', z.object({
   error: z.string(),
-  code: z.enum(['PLAN_PREREQUISITE_SELF', 'PLAN_PREREQUISITE_CYCLE', 'PLAN_PREREQUISITE_NOT_FOUND', 'PLAN_PREREQUISITE_LIMIT', 'PLAN_ALREADY_STARTED', 'PLAN_HAS_DEPENDENTS']),
+  code: z.enum(['PLAN_PREREQUISITE_SELF', 'PLAN_PREREQUISITE_CYCLE', 'PLAN_PREREQUISITE_NOT_FOUND', 'PLAN_PREREQUISITE_LIMIT', 'PLAN_ALREADY_STARTED', 'PLAN_START_IN_PROGRESS', 'PLAN_HAS_DEPENDENTS']),
   details: z.record(z.string(), z.unknown()).optional().describe('`cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion.'),
 }), 'A refused prerequisite change or plan deletion.');
 

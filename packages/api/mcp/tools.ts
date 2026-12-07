@@ -39,6 +39,7 @@ import { planEpicDispatch, type EpicDispatch } from './epicDispatchPolicy.js';
 import { implementPlanPreflight } from './implementPlanPreflight.js';
 import { implementPlanSpendCeiling, maxPlanCostUsdSchema } from './implementPlanSpendCeiling.js';
 import { implementPlanBaseBranch } from './implementPlanBaseBranch.js';
+import { describeLinkedPlans, visiblePrerequisites } from './planPrerequisiteVisibility.js';
 import type { PlanPreflightOutcome } from '../routes/planPreflightGate.js';
 import { addPullRequestTools } from './toolsPullRequests.js';
 import { addContextTools, assertRelativePath } from './toolsContext.js';
@@ -767,9 +768,10 @@ function storedPlanStart(principal: McpPrincipal, args: Args) {
     requestedBy: { userId: principal.user.id, login: principal.user.login || null, grantId: principal.grant.id, grant: principal.grant } };
 }
 
-function waitingImplementationResponse(args: Args, gate: Extract<Awaited<ReturnType<typeof gateWaitingPlanStart>>, { waiting: true }>): OperationResult {
-  const names = gate.waitingFor.map(prerequisite => `"${prerequisite.name || prerequisite.planId}" (${prerequisite.repository})`).join(', ');
-  return { status: 202, data: { planId: args.planId, issues: args.issues, status: 'waiting', waiting: true, waitingFor: gate.waitingFor,
+/** The waiting answer; prerequisites outside the grant's repositories are counted but not described. */
+function waitingImplementationResponse(args: Args, gate: Extract<Awaited<ReturnType<typeof gateWaitingPlanStart>>, { waiting: true }>, principal: McpPrincipal): OperationResult {
+  const names = describeLinkedPlans(principal, gate.waitingFor);
+  return { status: 202, data: { planId: args.planId, issues: args.issues, status: 'waiting', waiting: true, waitingFor: visiblePrerequisites(principal, gate.waitingFor),
     replaced: gate.replaced, requestedAt: gate.requestedAt, started: [], queued: [],
     message: `Nothing was started: this plan waits for ${names} to land. The start is stored and runs when the last prerequisite lands; a new implement_plan replaces it and cancel_plan_start cancels it.` } };
 }
@@ -785,123 +787,127 @@ export function addPlanImplementationTool(
       // The waiting branch: while a prerequisite plan has not landed nothing is dispatched; the request is stored and
       // started from here, through this same tool, once the last prerequisite lands.
       const gate = await gateWaitingPlanStart(args.planId, storedPlanStart(principal, args));
-      if (gate.waiting) return waitingImplementationResponse(args, gate);
-      const readback = await readBackGraphStartLinks(principal, args);
-      const graphInput = await planGraphInput(db, args);
-      const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
-        planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,
-        epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel, ...graphInput,
-        externalBlockers: readback.externalBlockers }));
-      // Stores maxPlanCostUsd and refuses a plan whose spend reached its ceiling; the preflight then reads the stored ceiling.
-      await implementPlanSpendCeiling(args);
-      // Refuses before any claim, queue row or dispatch.
-      const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
-      // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
-      const baseBranch = await implementPlanBaseBranch(db, args);
-      // A chain and a graph dispatch only their head now; the queue starts the rest.
-      const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
-      const queued = new Set(dispatch.queued);
-      const { ultrafixGoal, ultrafixMaxCycles } = await implementationUltrafix(args);
-      const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
-        const previous = await getEpicExecutionQueue(args.planId, { database: tx });
-        if (previous?.unstarted) {
-          const records = await tx('mcp_records').where({ kind: 'issue_execution' })
-            .whereIn('id', previous.issues.map(number => `${args.planId}:${number}`));
-          for (const record of records) {
-            const claim = policy.oauth.store.unseal<{ executionId?: string }>(record.value);
-            if (claim.executionId === previous.executionId) await tx('mcp_records')
-              .where({ kind: 'issue_execution', id: record.id, value: record.value }).delete();
-          }
-        }
-        for (const number of args.issues) {
-          const id = `${args.planId}:${number}`;
-          const inserted = await tx('mcp_records').insert({ kind: 'issue_execution', id, owner_id: principal.user.id,
-            value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id }), expires_at: null }).onConflict(['kind', 'id']).ignore().returning('id');
-          if (!inserted.length) throw new McpError('IMPLEMENTATION_ALREADY_REQUESTED', 'An implementation receipt already owns a selected issue. Inspect the plan and prior operation before recovery.', 409);
-          await tx('plan_issues').where({ draft_id: args.planId, issue_number: number }).update({
-            // The head keeps its prior selection until its handler replaces that model label.
-            ...(queued.has(number) ? args.models[0] : {}),
-            run_ultrafix: args.runUltrafix, ultrafix_goal: ultrafixGoal,
-            ultrafix_max_cycles: ultrafixMaxCycles,
-          });
-        }
-        // A plan holds one execution queue: a chain or graph cannot start beside a running one. Checked after
-        // the claims, so an issue that queue already owns is refused as already requested; this transaction rolls back.
-        if (queuedMode && previous?.status === 'active') throw activeEpicQueueRefusal(previous);
-        // Planner Studio reads these from the draft; record what this start runs with, committed with the start itself.
-        await persistDraftExecutionSettings(tx, args.planId, { useEpic: args.useEpic, autoMerge: args.autoMerge,
-          epicOnComplete: args.epicOnComplete, runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
-        if (queuedMode) {
-          const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
-            issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,
-            autoMerge: args.autoMerge, headSelection: args.models[0], ready: false,
-            ...(dispatch.dispatchNow.length ? { headStartedAt: Date.now() } : {}),
-            ...graphQueueOptions(dispatch) }, { database: tx });
-          await tx('mcp_records').where({ kind: 'issue_execution' })
-            .whereIn('id', args.issues.map((number: number) => `${args.planId}:${number}`))
-            .update({ value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id, executionId: queue.executionId }) });
-          return { executionId: queue.executionId };
-        }
-        if (args.useEpic) {
-          // An active epic execution's finalization stays owed until the whole plan is done, so it also
-          // covers these children, including a non-epic queue that inherited that obligation.
-          const active = await getEpicExecutionQueue(args.planId, { database: tx });
-          if (active?.status === 'active' && !active.owesEpicFinalization) throw new McpError('PRECONDITION_FAILED', 'A non-epic execution queue is running for this plan. Wait for it to finish before starting a parallel epic.', 409);
-          if (active?.status !== 'active') {
-            const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository, issues: dispatch.dispatchNow,
-              advanceOn: dispatch.advanceOn, autoMerge: args.autoMerge, parallel: true }, { database: tx });
-            return { parallelExecutionId: queue.executionId };
-          }
-        }
-        return {};
-      });
-      const executionId = claimed.executionId;
-      await preflight?.recordAcknowledgement(principal.user.login || principal.user.id);
-      const results = [];
-      const prepareIssue = async (number: number) => {
-        await policy.repository(principal, args.repository, true);
-        if (!args.autoMerge) {
-          const [owner, repo] = args.repository.split('/');
-          try { await principal.github.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { owner, repo, issue_number: number, name: 'auto-merge' }); }
-          catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
-        }
-      };
-      const attempted = new Set<number>();
-      try {
-        for (const number of dispatch.dispatchNow) {
-          await prepareIssue(number);
-          // Once entered, a failed workflow may still have started external work.
-          attempted.add(number);
-          results.push((await callWorkflow(planner.implementIssue, principal, { params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
-        }
-      } catch (error) {
-        if (dispatch.mode === 'parallel') {
-          // Handler entry makes the outcome uncertain. Preparation alone does not dispatch.
-          for (const number of dispatch.dispatchNow.filter(number => !attempted.has(number))) {
-            const id = `${args.planId}:${number}`;
-            const record = await db('mcp_records').where({ kind: 'issue_execution', id }).first();
-            if (record && policy.oauth.store.unseal<{ operationId?: string }>(record.value).operationId === operationId) {
-              await db('mcp_records').where({ kind: 'issue_execution', id, value: record.value }).delete();
+      if (gate.waiting) return waitingImplementationResponse(args, gate, principal);
+      const startAdmitted = async () => {
+        const readback = await readBackGraphStartLinks(principal, args);
+        const graphInput = await planGraphInput(db, args);
+        const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
+          planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,
+          epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel, ...graphInput,
+          externalBlockers: readback.externalBlockers }));
+        // Stores maxPlanCostUsd and refuses a plan whose spend reached its ceiling; the preflight then reads the stored ceiling.
+        await implementPlanSpendCeiling(args);
+        // Refuses before any claim, queue row or dispatch.
+        const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
+        // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
+        const baseBranch = await implementPlanBaseBranch(db, args);
+        // A chain and a graph dispatch only their head now; the queue starts the rest.
+        const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
+        const queued = new Set(dispatch.queued);
+        const { ultrafixGoal, ultrafixMaxCycles } = await implementationUltrafix(args);
+        const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
+          const previous = await getEpicExecutionQueue(args.planId, { database: tx });
+          if (previous?.unstarted) {
+            const records = await tx('mcp_records').where({ kind: 'issue_execution' })
+              .whereIn('id', previous.issues.map(number => `${args.planId}:${number}`));
+            for (const record of records) {
+              const claim = policy.oauth.store.unseal<{ executionId?: string }>(record.value);
+              if (claim.executionId === previous.executionId) await tx('mcp_records')
+                .where({ kind: 'issue_execution', id: record.id, value: record.value }).delete();
             }
           }
-        }
-        const ownedExecutionId = executionId ?? claimed.parallelExecutionId;
-        if (ownedExecutionId) {
-          const failed = await getEpicExecutionQueue(args.planId);
-          if (failed?.executionId === ownedExecutionId && executionId) {
-            await cancelUnstartedEpicExecutionQueue(failed).catch(() => false);
-          } else if (!attempted.size) await cancelEpicExecutionQueue(args.planId, ownedExecutionId);
-        }
-        throw error;
-      }
-      if (queuedMode) {
-        await configureQueuedIssues({ args, dispatch, executionId }, async number => {
-          await prepareIssue(number);
-          await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
-            body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });
+          for (const number of args.issues) {
+            const id = `${args.planId}:${number}`;
+            const inserted = await tx('mcp_records').insert({ kind: 'issue_execution', id, owner_id: principal.user.id,
+              value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id }), expires_at: null }).onConflict(['kind', 'id']).ignore().returning('id');
+            if (!inserted.length) throw new McpError('IMPLEMENTATION_ALREADY_REQUESTED', 'An implementation receipt already owns a selected issue. Inspect the plan and prior operation before recovery.', 409);
+            await tx('plan_issues').where({ draft_id: args.planId, issue_number: number }).update({
+              // The head keeps its prior selection until its handler replaces that model label.
+              ...(queued.has(number) ? args.models[0] : {}),
+              run_ultrafix: args.runUltrafix, ultrafix_goal: ultrafixGoal,
+              ultrafix_max_cycles: ultrafixMaxCycles,
+            });
+          }
+          // A plan holds one execution queue: a chain or graph cannot start beside a running one. Checked after
+          // the claims, so an issue that queue already owns is refused as already requested; this transaction rolls back.
+          if (queuedMode && previous?.status === 'active') throw activeEpicQueueRefusal(previous);
+          // Planner Studio reads these from the draft; record what this start runs with, committed with the start itself.
+          await persistDraftExecutionSettings(tx, args.planId, { useEpic: args.useEpic, autoMerge: args.autoMerge,
+            epicOnComplete: args.epicOnComplete, runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
+          if (queuedMode) {
+            const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
+              issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,
+              autoMerge: args.autoMerge, headSelection: args.models[0], ready: false,
+              ...(dispatch.dispatchNow.length ? { headStartedAt: Date.now() } : {}),
+              ...graphQueueOptions(dispatch) }, { database: tx });
+            await tx('mcp_records').where({ kind: 'issue_execution' })
+              .whereIn('id', args.issues.map((number: number) => `${args.planId}:${number}`))
+              .update({ value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id, executionId: queue.executionId }) });
+            return { executionId: queue.executionId };
+          }
+          if (args.useEpic) {
+            // An active epic execution's finalization stays owed until the whole plan is done, so it also
+            // covers these children, including a non-epic queue that inherited that obligation.
+            const active = await getEpicExecutionQueue(args.planId, { database: tx });
+            if (active?.status === 'active' && !active.owesEpicFinalization) throw new McpError('PRECONDITION_FAILED', 'A non-epic execution queue is running for this plan. Wait for it to finish before starting a parallel epic.', 409);
+            if (active?.status !== 'active') {
+              const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository, issues: dispatch.dispatchNow,
+                advanceOn: dispatch.advanceOn, autoMerge: args.autoMerge, parallel: true }, { database: tx });
+              return { parallelExecutionId: queue.executionId };
+            }
+          }
+          return {};
         });
-        await readyEpicExecutionQueue(args.planId, executionId);
-      }
-      return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results, preflight: preflight?.outcome, baseBranch });
+        const executionId = claimed.executionId;
+        await preflight?.recordAcknowledgement(principal.user.login || principal.user.id);
+        const results = [];
+        const prepareIssue = async (number: number) => {
+          await policy.repository(principal, args.repository, true);
+          if (!args.autoMerge) {
+            const [owner, repo] = args.repository.split('/');
+            try { await principal.github.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { owner, repo, issue_number: number, name: 'auto-merge' }); }
+            catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
+          }
+        };
+        const attempted = new Set<number>();
+        try {
+          for (const number of dispatch.dispatchNow) {
+            await prepareIssue(number);
+            // Once entered, a failed workflow may still have started external work.
+            attempted.add(number);
+            results.push((await callWorkflow(planner.implementIssue, principal, { params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
+          }
+        } catch (error) {
+          if (dispatch.mode === 'parallel') {
+            // Handler entry makes the outcome uncertain. Preparation alone does not dispatch.
+            for (const number of dispatch.dispatchNow.filter(number => !attempted.has(number))) {
+              const id = `${args.planId}:${number}`;
+              const record = await db('mcp_records').where({ kind: 'issue_execution', id }).first();
+              if (record && policy.oauth.store.unseal<{ operationId?: string }>(record.value).operationId === operationId) {
+                await db('mcp_records').where({ kind: 'issue_execution', id, value: record.value }).delete();
+              }
+            }
+          }
+          const ownedExecutionId = executionId ?? claimed.parallelExecutionId;
+          if (ownedExecutionId) {
+            const failed = await getEpicExecutionQueue(args.planId);
+            if (failed?.executionId === ownedExecutionId && executionId) {
+              await cancelUnstartedEpicExecutionQueue(failed).catch(() => false);
+            } else if (!attempted.size) await cancelEpicExecutionQueue(args.planId, ownedExecutionId);
+          }
+          throw error;
+        }
+        if (queuedMode) {
+          await configureQueuedIssues({ args, dispatch, executionId }, async number => {
+            await prepareIssue(number);
+            await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
+              body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });
+          });
+          await readyEpicExecutionQueue(args.planId, executionId);
+        }
+        return implementationResponse({ planId: args.planId, issues: args.issues, dispatch, executionId, results, preflight: preflight?.outcome, baseBranch });
+      };
+      // A refused start gives its admission up, so the plan's prerequisites can change again.
+      return startAdmitted().catch(async error => { await gate.release?.(); throw error; });
     } });
 }

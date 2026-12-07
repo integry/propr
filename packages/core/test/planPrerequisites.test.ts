@@ -26,6 +26,7 @@ const { recordPlanLanding, clearPlanLandedSubscribers } = await import('../src/s
 const { resetPlanLandingSweep } = await import('../src/services/taskPlanning/planLandingSweep.js');
 const { reconcileEpicExecutionQueues } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
 const { pauseDraft, resumeDraft } = await import('../src/services/taskPlanning/draftPauseResume.js');
+const { PLAN_START_ADMISSION_LEASE_MS } = await import('../src/services/taskPlanning/planStartAdmission.js');
 
 await database.migrate.latest({ directory: fileURLToPath(new URL('../src/db/migrations/', import.meta.url)) });
 after(async () => database.destroy());
@@ -50,7 +51,7 @@ const mcpStart = (issues: number[]) => ({
 });
 
 beforeEach(async () => {
-    for (const table of ['repository_events', 'task_draft_dependencies', 'plan_issues', 'epic_execution_queues', 'task_drafts']) {
+    for (const table of ['repository_events', 'task_draft_dependencies', 'plan_issues', 'epic_execution_queue_issues', 'epic_execution_queues', 'task_drafts']) {
         await database(table).delete().catch(() => undefined);
     }
     clearPlanLandedSubscribers();
@@ -160,7 +161,8 @@ test('a start when every prerequisite has already landed is not held', async () 
     await prerequisites.setPlanPrerequisites(B, [A], { canRead });
     await land(A);
     const gate = await waiting.gateWaitingPlanStart(B, mcpStart([11]));
-    assert.deepEqual(gate, { waiting: false });
+    assert.equal(gate.waiting, false);
+    assert.ok(!gate.waiting && gate.admission, 'the start is admitted');
     assert.equal(await waiting.getPendingPlanStart(B), null);
     assert.equal((await planEvents('waiting')).length, 0);
 });
@@ -238,6 +240,10 @@ async function leaveInterruptedClaim(claim: { id: string; claimedAt: string; pen
     const row = await database('task_drafts').where({ draft_id: B }).first('pending_start');
     await database('task_drafts').where({ draft_id: B }).update({ pending_start: JSON.stringify({ ...JSON.parse(row.pending_start), claim }) });
 }
+/** A stored request whose claim a stopped process left (the plan's prerequisites have all landed). */
+async function storeInterruptedClaim(request: object, claim: { id: string; claimedAt: string; pendingIssues: number[]; executionId: string | null }) {
+    await database('task_drafts').where({ draft_id: B }).update({ pending_start: JSON.stringify({ ...request, requestedAt: new Date().toISOString(), claim }) });
+}
 const longAgo = () => new Date(Date.now() - waiting.PLAN_START_CLAIM_LEASE_MS - 1000).toISOString();
 
 test('the claim stays stored while the start runs, and is released once its outcome is recorded', async () => {
@@ -252,7 +258,7 @@ test('the claim stays stored while the start runs, and is released once its outc
     await new Promise(resolve => setImmediate(resolve));
     const [claim, state, cancelled] = duringRun as [{ id: string; pendingIssues: number[]; executionId: null } | null, unknown, boolean];
     assert.equal(claim?.id, started[0].execution.claimId, 'the running start carries the claim identity');
-    assert.deepEqual([claim?.pendingIssues, claim?.executionId], [[11, 12], null], 'the plan state when claimed is recorded');
+    assert.deepEqual([claim?.pendingIssues, claim?.executionId], [[11], null], 'the selected issues pending when claimed are recorded, not the plan\'s others');
     assert.equal(state, null, 'a claimed start is no longer waiting');
     assert.equal(cancelled, false, 'a claimed start cannot be cancelled');
     assert.equal(started[0].execution.recovered, false);
@@ -314,4 +320,144 @@ test('a claim whose issue was only closed meanwhile is no evidence of a dispatch
     await database('plan_issues').where({ draft_id: B, issue_number: 12 }).update({ status: 'closed' });
     assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
     assert.deepEqual(started.map(start => start.execution.claimId), ['claim-closed']);
+});
+
+test('an unrelated issue of the plan starting does not discharge an interrupted claim: its own issues are still started', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-11', claimedAt: longAgo(), pendingIssues: [11], executionId: null });
+    // The owner starts issue 12 by hand (with an epic) while the claim is interrupted.
+    await database('plan_issues').where({ draft_id: B, issue_number: 12 }).update({ status: 'processing' });
+    await database('epic_execution_queues').insert({ draft_id: B, execution_id: 'exec-12', repository: 'acme/app', issues: '[12]', status: 'active',
+        created_at: Date.now(), updated_at: Date.now() });
+    await database('epic_execution_queue_issues').insert({ draft_id: B, execution_id: 'exec-12', issue_number: 12, position: 0, created_at: Date.now(), updated_at: Date.now() });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => [start.execution, start.request.args.issues]), [[{ claimId: 'claim-11', recovered: true }, [11]]],
+        'the stored request is run, with its own issue');
+    // A claim recorded before this change (every pending issue) is judged by the request's issues too.
+    started = [];
+    await storeInterruptedClaim(mcpStart([11]), { id: 'claim-legacy', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'pending' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution.claimId), ['claim-legacy']);
+});
+
+test('an execution-queue claim is discharged only by an execution holding the issues it queued, not by an issue started by hand', async () => {
+    const queueStart = { source: 'rest' as const, args: { useEpic: true }, requestedBy: { userId: OWNER, login: 'octo' } };
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, queueStart);
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-queue', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    await database('plan_issues').where({ draft_id: B, issue_number: 12 }).update({ status: 'processing' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution.claimId), ['claim-queue'], 'the queue start runs: it queues the rest behind issue 12');
+    // Its interrupted run that created the queue is evidence it ran.
+    started = [];
+    await storeInterruptedClaim(queueStart, { id: 'claim-queued', claimedAt: longAgo(), pendingIssues: [11], executionId: null });
+    await database('epic_execution_queues').insert({ draft_id: B, execution_id: 'exec-queue', repository: 'acme/app', issues: '[12,11]', status: 'active',
+        created_at: Date.now(), updated_at: Date.now() });
+    await database('epic_execution_queue_issues').insert([{ draft_id: B, execution_id: 'exec-queue', issue_number: 12, position: 0, created_at: Date.now(), updated_at: Date.now() },
+        { draft_id: B, execution_id: 'exec-queue', issue_number: 11, position: 1, created_at: Date.now(), updated_at: Date.now() }]);
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.equal(started.length, 0);
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+});
+
+test('prerequisites cannot change while a start is admitted or claimed; a released or lapsed admission lets them change', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await land(A);
+    const gate = await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    assert.equal(gate.waiting, false);
+    // The start awaits something before it dispatches; a prerequisite added meanwhile is refused, not skipped.
+    await assert.rejects(prerequisites.setPlanPrerequisites(B, [A, C], { canRead }), { code: 'PLAN_START_IN_PROGRESS' });
+    assert.deepEqual((await prerequisites.listPlanPrerequisites(B)).map(prerequisite => prerequisite.planId), [A]);
+    // The same list is not a change.
+    assert.equal((await prerequisites.setPlanPrerequisites(B, [A], { canRead })).length, 1);
+    // A lapsed admission (its process stopped) no longer holds the plan.
+    await prerequisites.setPlanPrerequisites(B, [A, C], { canRead, now: () => Date.now() + PLAN_START_ADMISSION_LEASE_MS + 1 });
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead, now: () => Date.now() + PLAN_START_ADMISSION_LEASE_MS + 1 });
+    // A refused start releases its admission.
+    const next = await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    await assert.rejects(prerequisites.setPlanPrerequisites(B, [], { canRead }), { code: 'PLAN_START_IN_PROGRESS' });
+    assert.ok(!next.waiting && next.release);
+    await next.release!();
+    assert.deepEqual(await prerequisites.setPlanPrerequisites(B, [], { canRead }), []);
+});
+
+test('a claimed automatic start fences prerequisite changes while it runs, and its claim checks the prerequisites again', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    let duringRun: unknown = null;
+    waiting.setPlanStartRunner(async (draftId, request, execution) => {
+        duringRun = await prerequisites.setPlanPrerequisites(B, [A, C], { canRead }).then(() => 'changed', (error: { code?: string }) => error.code);
+        await runner(draftId, request, execution);
+    });
+    await land(A);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(duringRun, 'PLAN_START_IN_PROGRESS');
+    assert.equal(started.length, 1);
+    assert.deepEqual((await prerequisites.listPlanPrerequisites(B)).map(prerequisite => prerequisite.planId), [A]);
+});
+
+test('a refusal whose event or notification fails to record stays owed, and the sweep records it without running the start again', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    const before = await notificationCount();
+    let attempts = 0;
+    waiting.setPlanStartRunner(async () => {
+        attempts++;
+        throw Object.assign(new Error('Preflight found errors.'), { code: 'PREFLIGHT_FAILED' });
+    });
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    // The journal and the Inbox are unavailable when the start is refused.
+    await database.schema.renameTable('repository_events', 'repository_events_offline');
+    await database.schema.renameTable('notification_events', 'notification_events_offline');
+    try {
+        assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'refused');
+    } finally {
+        await database.schema.renameTable('repository_events_offline', 'repository_events');
+        await database.schema.renameTable('notification_events_offline', 'notification_events');
+    }
+    assert.equal(attempts, 1);
+    assert.equal(await waiting.readPlanWaitingState(B), null, 'the plan is no longer waiting');
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+    assert.equal((await planEvents('start_refused')).length, 0);
+    assert.equal(await notificationCount() - before, 0);
+    const owed = (await database('task_drafts').where({ draft_id: B }).first('start_refusals')).start_refusals;
+    assert.equal(JSON.parse(owed)[0].code, 'PREFLIGHT_FAILED', 'the refusal is stored');
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal(attempts, 1, 'the refused start is not run again');
+    const refused = await planEvents('start_refused');
+    assert.equal(refused.length, 1);
+    assert.equal(JSON.parse(refused[0].payload).code, 'PREFLIGHT_FAILED');
+    assert.equal(await notificationCount() - before, 1);
+    assert.equal((await database('task_drafts').where({ draft_id: B }).first('start_refusals')).start_refusals, null);
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal((await planEvents('start_refused')).length, 1);
+    assert.equal(await notificationCount() - before, 1);
+});
+
+test('a refusal whose notification alone failed is completed by the sweep, once', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    const before = await notificationCount();
+    refuseWith = Object.assign(new Error('Spend ceiling reached.'), { code: 'PLAN_SPEND_CEILING_REACHED' });
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await database.schema.renameTable('notification_events', 'notification_events_offline');
+    try {
+        assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'refused');
+    } finally {
+        await database.schema.renameTable('notification_events_offline', 'notification_events');
+    }
+    assert.equal((await planEvents('start_refused')).length, 1);
+    assert.equal(await notificationCount() - before, 0);
+    await reconcileEpicExecutionQueues({ database });
+    assert.equal((await planEvents('start_refused')).length, 1, 'the event is not duplicated');
+    assert.equal(await notificationCount() - before, 1);
+    assert.equal((await database('task_drafts').where({ draft_id: B }).first('start_refusals')).start_refusals, null);
 });

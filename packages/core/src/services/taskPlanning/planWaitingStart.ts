@@ -12,16 +12,23 @@
  * and the plan's start state when claimed) until the start's outcome is recorded, so a process that
  * stops between the claim and that record does not lose the request: once the claim's lease lapses,
  * the recovery sweep finishes it (see `startWaitingPlan`). A refused automatic start leaves the plan
- * not waiting, with one Inbox notification and one `plan` / `start_refused` event.
+ * not waiting, with one Inbox notification and one `plan` / `start_refused` event: the refusal is
+ * stored in the transaction that releases the claim, and kept until both are recorded
+ * (`planStartRefusal`).
+ *
+ * A start the waiting branch lets through is admitted under the plan row's lock (`planStartAdmission`),
+ * and a prerequisite change is refused while that admission or a claim is held, so a prerequisite
+ * added while a start is under way cannot be skipped by it.
  */
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
-import { planLabel, repositoryNotificationsEnabled } from './epicQueueBlockedNotify.js';
 import { subscribePlanLanded, type PlanLanding } from './planLanding.js';
 import { unlandedPlanPrerequisites, type PlanPrerequisite } from './planPrerequisites.js';
+import { admitPlanStart, lockPlanRow, releasePlanStartAdmission } from './planStartAdmission.js';
+import { deliverPendingStartRefusals, deliverStartRefusals, storeStartRefusal } from './planStartRefusal.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn'>;
 
@@ -60,8 +67,10 @@ export interface PlanWaitingState {
 
 /**
  * A claimed start: the stored request is being run. `id` is the start's stable execution identity
- * (a recovered claim keeps it); `pendingIssues` and `executionId` are the plan's start state when it
- * was claimed, the evidence a recovery compares to tell a start that already dispatched.
+ * (a recovered claim keeps it); `pendingIssues` (the issues the stored request selects that were
+ * pending when it was claimed) and `executionId` (the execution active then) are the evidence a
+ * recovery compares to tell a start that already dispatched. An execution-queue start selects
+ * every pending issue, and only an execution queue it created is evidence of it.
  */
 export interface PlanStartClaim {
     id: string;
@@ -163,41 +172,49 @@ export async function readPlanWaitingState(draftId: string, options: DatabaseOpt
     };
 }
 
-/** The outcome of offering a start to the waiting branch. */
+/**
+ * The outcome of offering a start to the waiting branch. A start let through is admitted:
+ * `release` gives the admission up, and a start that is then refused must call it so the plan's
+ * prerequisites can change again (an accepted start leaves it to lapse).
+ */
 export type PlanStartGate =
-    | { waiting: false }
+    | { waiting: false; admission?: string; release?: () => Promise<void> }
     | { waiting: true; replaced: boolean; waitingFor: PlanPrerequisite[]; requestedAt: string };
 
 /**
  * The waiting branch in front of every start. While a prerequisite has not landed, stores the
  * request (replacing a stored one), appends one `plan` / `waiting` event and reports `waiting`.
- * Otherwise clears any stored request (this start supersedes it) and lets the caller start now.
+ * Otherwise clears any stored request (this start supersedes it), admits the start and lets the
+ * caller start now. The prerequisites are read under the plan row's lock and the admission is
+ * stored in the same transaction, so a prerequisite change is ordered before the check (and seen)
+ * or after the admission (and refused).
  */
 export async function gateWaitingPlanStart(draftId: string, request: PlanStartRequest,
     { database = db, now = Date.now }: DatabaseOption & { now?: () => number } = {}): Promise<PlanStartGate> {
-    const waitingFor = await unlandedPlanPrerequisites(draftId, { database });
-    if (!waitingFor.length) {
-        // A claimed request is not cleared: its start is running (or is recovered), and its outcome releases it.
-        await clearUnclaimedStart(draftId, database);
-        return { waiting: false };
-    }
     const requestedAt = new Date(now()).toISOString();
     const stored: PlanStartRequest = { ...request, requestedAt };
-    const replaced = await database.transaction(async trx => {
-        const draft = await trx('task_drafts').where({ draft_id: draftId }).first('repository', 'pending_start') as
-            { repository?: string; pending_start?: unknown } | undefined;
+    const outcome = await database.transaction(async trx => {
+        const draft = await lockPlanRow<{ repository?: string; pending_start?: unknown }>(trx, draftId, ['repository', 'pending_start']);
         if (!draft?.repository) throw new Error('Plan not found');
-        await trx('task_drafts').where({ draft_id: draftId }).update({ pending_start: JSON.stringify(stored) });
         const previous = parseRequest(draft.pending_start);
+        const waitingFor = await unlandedPlanPrerequisites(draftId, { database: trx });
+        if (!waitingFor.length) {
+            // A claimed request is not cleared: its start is running (or is recovered), and its outcome releases it.
+            if (previous && !previous.claim) await trx('task_drafts').where({ draft_id: draftId }).update({ pending_start: null });
+            return { waiting: false as const, admission: await admitPlanStart(trx, draftId, now) };
+        }
+        await trx('task_drafts').where({ draft_id: draftId }).update({ pending_start: JSON.stringify(stored) });
         const wasStored = Boolean(previous && !previous.claim);
         await appendRepositoryEvent(trx, {
             repository: draft.repository, domain: 'plan', type: 'waiting', entityId: draftId, planId: draftId,
             payload: { waitingFor: waitingFor.map(prerequisite => prerequisite.planId), source: request.source, replaced: wasStored },
             occurredAt: requestedAt,
         });
-        return wasStored;
+        return { waiting: true as const, replaced: wasStored, waitingFor, requestedAt };
     });
-    return { waiting: true, replaced, waitingFor, requestedAt };
+    if (outcome.waiting) return outcome;
+    const { admission } = outcome;
+    return { waiting: false, admission, release: () => releasePlanStartAdmission(draftId, admission, { database }) };
 }
 
 /**
@@ -221,22 +238,47 @@ export interface StartWaitingPlanOptions extends DatabaseOption {
 
 type DraftRow = { pending_start?: string | null; paused?: unknown; repository?: string; user_id?: string | null; name?: string | null };
 
-/** The plan's start state: the evidence a recovered claim compares with the one it recorded. */
-async function readStartEvidence(draftId: string, database: Knex): Promise<Pick<PlanStartClaim, 'pendingIssues' | 'executionId'>> {
-    const pending = await database('plan_issues').where({ draft_id: draftId, status: 'pending' }).orderBy('issue_number').select('issue_number') as Array<{ issue_number: number }>;
+/**
+ * The issues a stored request selects: the `implement_plan` issues, the issue of an implement-route
+ * start, or null for an execution-queue start (it queues every pending issue).
+ */
+function selectedIssues(request: PlanStartRequest): number[] | null {
+    const numbers = (values: unknown[]) => values.map(Number).filter(value => Number.isInteger(value) && value > 0);
+    if (request.source === 'mcp') return Array.isArray(request.args.issues) ? numbers(request.args.issues as unknown[]) : [];
+    if (request.args.route === 'implement') return numbers([request.args.issueNumber]);
+    return null;
+}
+
+/** The plan's start state for a request: the evidence a recovered claim compares with the one it recorded. */
+async function readStartEvidence(draftId: string, request: PlanStartRequest, database: Knex): Promise<Pick<PlanStartClaim, 'pendingIssues' | 'executionId'>> {
+    const selected = selectedIssues(request);
+    const query = database('plan_issues').where({ draft_id: draftId, status: 'pending' });
+    if (selected) query.whereIn('issue_number', selected);
+    const pending = await query.orderBy('issue_number').select('issue_number') as Array<{ issue_number: number }>;
     const queue = await database('epic_execution_queues').where({ draft_id: draftId, status: 'active' }).first('execution_id') as { execution_id?: string } | undefined;
     return { pendingIssues: pending.map(row => Number(row.issue_number)), executionId: queue?.execution_id ?? null };
 }
 
 /**
- * Whether the plan has started since the claim recorded its state: an issue pending then was
- * dispatched (a closed one is no evidence), or an execution that was not active then is.
+ * Whether the claimed start has run since the claim recorded the plan's state. Only evidence of the
+ * stored request counts, never another start of the plan's other issues: an execution queue that
+ * was not active then and holds an issue the request selected, or (for a start that dispatches its
+ * selected issues itself, not through a queue it creates) a selected issue pending then that was
+ * dispatched since (a closed one is no evidence).
  */
-async function startObservedSince(draftId: string, claim: PlanStartClaim, database: Knex): Promise<boolean> {
-    const current = await readStartEvidence(draftId, database);
-    if (current.executionId && current.executionId !== claim.executionId) return true;
-    if (!claim.pendingIssues.length) return false;
-    const rows = await database('plan_issues').where({ draft_id: draftId }).whereIn('issue_number', claim.pendingIssues).select('status') as Array<{ status: string }>;
+async function startObservedSince(draftId: string, request: PlanStartRequest, claim: PlanStartClaim, database: Knex): Promise<boolean> {
+    const selected = selectedIssues(request);
+    // A claim recorded every pending issue before claims were scoped to their request: only the request's own count.
+    const issues = selected ? claim.pendingIssues.filter(issue => selected.includes(issue)) : claim.pendingIssues;
+    if (!issues.length) return false;
+    const current = await readStartEvidence(draftId, request, database);
+    if (current.executionId && current.executionId !== claim.executionId) {
+        const held = await database('epic_execution_queue_issues').where({ draft_id: draftId, execution_id: current.executionId })
+            .whereIn('issue_number', issues).first('issue_number');
+        if (held) return true;
+    }
+    if (!selected) return false;
+    const rows = await database('plan_issues').where({ draft_id: draftId }).whereIn('issue_number', issues).select('status') as Array<{ status: string }>;
     return rows.some(row => row.status !== 'pending' && row.status !== 'closed');
 }
 
@@ -270,18 +312,36 @@ export async function startWaitingPlan(draftId: string, { database = db, log = l
         log.info({ draftId }, 'A waiting plan is ready to start, but this process has no start runner; another process will start it');
         return 'no_runner';
     }
-    if (claim && await startObservedSince(draftId, claim, database)) {
+    if (claim && await startObservedSince(draftId, withoutClaim(stored), claim, database)) {
         // The interrupted start dispatched before its outcome was recorded: running it again would start the plan twice.
         await releaseClaim(draftId, draft.pending_start!, database);
         log.info({ draftId, claimId: claim.id }, 'An interrupted automatic start of a waiting plan had already started it');
         return 'started';
     }
-    const next: PlanStartClaim = claim ? { ...claim, claimedAt: new Date(now()).toISOString() }
-        : { id: randomUUID(), claimedAt: new Date(now()).toISOString(), ...await readStartEvidence(draftId, database) };
-    const claimedRaw = JSON.stringify({ ...withoutClaim(stored), claim: next });
-    const taken = await database('task_drafts').where({ draft_id: draftId, pending_start: draft.pending_start! }).update({ pending_start: claimedRaw });
-    if (!taken) return 'claimed';
+    const taken = await takeClaim(draftId, draft.pending_start!, stored, { now, database });
+    if (taken === 'not_ready' || taken === 'claimed') return taken;
+    const { claim: next, claimedRaw } = taken;
     return runClaimedStart({ draftId, draft, request: withoutClaim(stored), claim: next, claimedRaw, recovered: Boolean(claim), start, database, log });
+}
+
+/**
+ * Claims the stored request (compare-and-swap on the request read) under the plan row's lock. A new
+ * claim checks the prerequisites again under that lock: a prerequisite change is ordered before it
+ * (and seen) or after it (and refused while the claim is held, see `planStartAdmission`).
+ */
+async function takeClaim(draftId: string, readRaw: string, stored: StoredPlanStart, { now, database }: { now: () => number; database: Knex }):
+    Promise<{ claim: PlanStartClaim; claimedRaw: string } | 'not_ready' | 'claimed'> {
+    return database.transaction(async trx => {
+        const row = await lockPlanRow<{ pending_start?: unknown }>(trx, draftId, ['pending_start']);
+        if (row?.pending_start !== readRaw) return 'claimed';
+        const request = withoutClaim(stored);
+        if (!stored.claim && (await unlandedPlanPrerequisites(draftId, { database: trx })).length) return 'not_ready';
+        const claim: PlanStartClaim = stored.claim ? { ...stored.claim, claimedAt: new Date(now()).toISOString() }
+            : { id: randomUUID(), claimedAt: new Date(now()).toISOString(), ...await readStartEvidence(draftId, request, trx) };
+        const claimedRaw = JSON.stringify({ ...request, claim });
+        const taken = await trx('task_drafts').where({ draft_id: draftId, pending_start: readRaw }).update({ pending_start: claimedRaw });
+        return taken ? { claim, claimedRaw } : 'claimed';
+    });
 }
 
 async function runClaimedStart({ draftId, draft, request, claim, claimedRaw, recovered, start, database, log }: {
@@ -292,8 +352,7 @@ async function runClaimedStart({ draftId, draft, request, claim, claimedRaw, rec
     try {
         await start(draftId, request, { claimId: claim.id, recovered });
     } catch (error) {
-        await recordStartRefusal({ draftId, draft, request, error, database, log });
-        await releaseClaim(draftId, claimedRaw, database);
+        await recordStartRefusal({ draftId, draft, request, claimedRaw, error, database, log });
         return 'refused';
     } finally {
         runningClaims.delete(claim.id);
@@ -310,36 +369,26 @@ function refusalOf(error: unknown): { code: string; reason: string } {
     return { code, reason: reason.slice(0, 1000) };
 }
 
-async function recordStartRefusal({ draftId, draft, request, error, database, log }: {
-    draftId: string; draft: { repository?: string; user_id?: string | null; name?: string | null }; request: PlanStartRequest;
-    error: unknown; database: Knex; log: Log;
+/**
+ * Records a refused start: the refusal is stored in the transaction that releases the claim, so the
+ * owed event and notification survive any failure to record them now (the sweep retries them), and
+ * the refused start is not run again.
+ */
+async function recordStartRefusal({ draftId, draft, request, claimedRaw, error, database, log }: {
+    draftId: string; draft: DraftRow; request: PlanStartRequest; claimedRaw: string; error: unknown; database: Knex; log: Log;
 }): Promise<void> {
     const { code, reason } = refusalOf(error);
     log.warn({ draftId, code, reason }, 'The automatic start of a waiting plan was refused');
-    if (!draft.repository) return;
-    const key = `plan-start-refused:${draftId}:${request.requestedAt ?? ''}`;
-    await appendRepositoryEvent(database, {
-        repository: draft.repository, domain: 'plan', type: 'start_refused', entityId: draftId, planId: draftId,
-        payload: { code, reason, source: request.source }, dedupeKey: key,
-    }, { log });
     const userId = typeof draft.user_id === 'string' && draft.user_id ? draft.user_id : request.requestedBy.userId;
-    try {
-        if (!await repositoryNotificationsEnabled(draft.repository)) return;
-        const { NotificationService } = await import('../notificationService.js');
-        await new NotificationService({ database }).createNotificationEvent({
-            deduplicationKey: key,
-            kind: 'plan',
-            severity: 'warning',
-            target: { type: 'plan', repository: draft.repository, draftId },
-            title: 'Plan did not start after its prerequisites landed',
-            body: `${planLabel(draft, 'Your plan')} was waiting for its prerequisite plans. They have landed, but the start was refused: ${reason} `
-                + 'The plan is no longer waiting; start it again once the cause is fixed.',
-            actions: ['dismiss'],
-            metadata: { event: 'plan.start_refused', code, source: request.source },
-        }, [{ userId, pushEnabled: true }]);
-    } catch (notifyError) {
-        log.warn({ draftId, error: (notifyError as Error)?.message ?? String(notifyError) }, 'Failed to notify a refused automatic plan start');
-    }
+    const refusal = { key: `plan-start-refused:${draftId}:${request.requestedAt ?? ''}`, code, reason, source: request.source, userId,
+        refusedAt: new Date().toISOString() };
+    await database.transaction(async trx => {
+        await storeStartRefusal(trx, draftId, refusal);
+        await releaseClaim(draftId, claimedRaw, trx);
+    });
+    // Whatever is not recorded now stays owed and is recorded by the recovery sweep.
+    await deliverStartRefusals(draftId, { database, log })
+        .catch(deliveryError => log.warn({ draftId, error: (deliveryError as Error)?.message ?? String(deliveryError) }, 'Failed to record a refused plan start; it is retried'));
 }
 
 /** Starts the waiting plans that depend on a plan that just landed and have no other unlanded prerequisite. */
@@ -362,6 +411,9 @@ const SWEEP_LIMIT = 25;
  */
 export async function startReadyWaitingPlans(options: StartWaitingPlanOptions = {}): Promise<{ started: number; refused: number }> {
     const database = options.database ?? db;
+    // Refusals whose event or notification could not be recorded when the start was refused.
+    await deliverPendingStartRefusals({ database, log: options.log ?? logger })
+        .catch(error => (options.log ?? logger).warn({ error: (error as Error)?.message ?? String(error) }, 'Failed to record refused plan starts'));
     if (!(options.run ?? runner)) return { started: 0, refused: 0 };
     const rows = await database('task_drafts').whereNotNull('pending_start').where(query => query.where('paused', false).orWhereNull('paused'))
         .whereNotExists(database('task_draft_dependencies as d').join('task_drafts as p', 'p.draft_id', 'd.depends_on_draft_id')

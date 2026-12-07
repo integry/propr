@@ -7748,7 +7748,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/PlanPrerequisiteRefusal"
         "409":
-          description: "Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), or the plan has started (`PLAN_ALREADY_STARTED`)."
+          description: "Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), or a start of it is under way (`PLAN_START_IN_PROGRESS`)."
           content:
             application/json:
               schema:
@@ -15727,6 +15727,7 @@ components:
             - PLAN_PREREQUISITE_NOT_FOUND
             - PLAN_PREREQUISITE_LIMIT
             - PLAN_ALREADY_STARTED
+            - PLAN_START_IN_PROGRESS
             - PLAN_HAS_DEPENDENTS
         details:
           description: "`cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion."
