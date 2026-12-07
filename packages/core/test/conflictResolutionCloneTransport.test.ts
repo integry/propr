@@ -250,3 +250,86 @@ test('clone transport: generated runtime output is restored when the resolver le
     assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.prHead);
     assert.equal(fs.readFileSync(path.join(f.worktree, RUNTIME_OUTPUT), 'utf8'), 'kept\n');
 });
+
+const NOTES = path.join('docs', 'notes.txt');
+
+/** Local work the merge leaves alone: an untracked file outside generated runtime output that neither branch tracks. */
+function writeLocalNotes(f: Fixture): void {
+    fs.mkdirSync(path.join(f.worktree, path.dirname(NOTES)), { recursive: true });
+    fs.writeFileSync(path.join(f.worktree, NOTES), 'my local notes\n');
+}
+
+test('clone transport: a pre-existing untracked file survives a resolver that throws', async () => {
+    const f = fixture();
+    writeLocalNotes(f);
+    const pushes: string[] = [];
+    const resolveConflicts = async (context: ConflictResolverContext) => {
+        assert.equal(fs.existsSync(path.join(context.worktreePath, NOTES)), false, 'the local file is moved aside while resolving');
+        assert.equal(git(context.worktreePath, 'ls-tree', '-r', '--name-only', 'HEAD'), 'config.ts', 'the temporary commit does not carry it');
+        throw new Error('resolver crashed');
+    };
+
+    await assert.rejects(performConflictResolution(options(f, resolveConflicts, pushes)), /resolver crashed/);
+
+    assert.deepEqual(pushes, []);
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.prHead);
+    assert.equal(fs.readFileSync(path.join(f.worktree, NOTES), 'utf8'), 'my local notes\n', 'the local file is restored');
+    assert.equal(git(f.worktree, 'status', '--porcelain', '--untracked-files=all'), `?? ${NOTES}`);
+});
+
+test('clone transport: a pre-existing untracked file survives a resolver that leaves markers and is never published', async () => {
+    const f = fixture();
+    writeLocalNotes(f);
+    const published: string[][] = [];
+    const { resolveConflicts } = cloneResolver(f, checkout => {
+        published.push(git(checkout, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n'));
+    });
+    const pushes: string[] = [];
+
+    const outcome = await performConflictResolution(options(f, resolveConflicts, pushes));
+
+    assert.equal(outcome.status, 'unresolved');
+    assert.deepEqual(published, [['config.ts']]);
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.prHead);
+    assert.equal(fs.readFileSync(path.join(f.worktree, NOTES), 'utf8'), 'my local notes\n');
+});
+
+test('clone transport: a pre-existing untracked file stays local after a successful resolution', async () => {
+    const f = fixture();
+    writeLocalNotes(f);
+    const { resolveConflicts } = cloneResolver(f, checkout => {
+        fs.writeFileSync(path.join(checkout, 'config.ts'), RESOLVED);
+    });
+    const pushes: string[] = [];
+
+    const outcome = await performConflictResolution(options(f, resolveConflicts, pushes));
+
+    assert.equal(outcome.status, 'resolved');
+    const head = git(f.remote, 'rev-parse', 'refs/heads/feature');
+    assert.equal(git(f.remote, 'ls-tree', '-r', '--name-only', head), 'config.ts');
+    assert.equal(fs.readFileSync(path.join(f.worktree, NOTES), 'utf8'), 'my local notes\n');
+    assert.equal(git(f.worktree, 'status', '--porcelain', '--untracked-files=all'), `?? ${NOTES}`);
+});
+
+test('clone transport: uncommitted changes to tracked files are refused on conflicts and kept', async () => {
+    const f = fixture();
+    // A tracked file the merge does not touch, modified locally.
+    fs.writeFileSync(path.join(f.worktree, 'local.ts'), 'committed\n');
+    git(f.worktree, 'add', 'local.ts');
+    git(f.worktree, 'commit', '-q', '-m', 'local tracked file');
+    const localHead = git(f.worktree, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(f.worktree, 'local.ts'), 'uncommitted edit\n');
+    let resolverCalls = 0;
+    const pushes: string[] = [];
+
+    await assert.rejects(
+        performConflictResolution({ ...options(f, async () => { resolverCalls++; return ''; }, pushes), expectedHeadSha: localHead }),
+        /uncommitted changes to tracked files \(local\.ts\)/,
+    );
+
+    assert.equal(resolverCalls, 0);
+    assert.deepEqual(pushes, []);
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), localHead);
+    assert.throws(() => git(f.worktree, 'rev-parse', '--verify', '-q', 'MERGE_HEAD'));
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'local.ts'), 'utf8'), 'uncommitted edit\n');
+});

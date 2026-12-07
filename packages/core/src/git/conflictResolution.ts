@@ -2,7 +2,7 @@ import { createReadStream, promises as fsp } from 'fs';
 import { randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import path from 'path';
-import { GENERATED_PROPR_RUNTIME_PATHS } from '@propr/shared';
+import { GENERATED_PROPR_RUNTIME_PATHS, isGeneratedRuntimePath } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { createHooklessGit } from './hooklessGit.js';
 import { AI_COMMIT_AUTHOR, commitChanges } from './commitOperations.js';
@@ -130,34 +130,74 @@ async function abortLocalMerge(worktreePath: string, previousHeadSha: string): P
     }
 }
 
-/** Generated runtime output moved out of the worktree while the conflicted tree is committed and resolved. */
-interface RelocatedRuntimeOutput { stashDir: string; files: string[] }
+/** Local files moved out of the worktree while the conflicted tree is committed and resolved. */
+interface RelocatedLocalFiles { stashDir: string; files: string[] }
 
-/**
- * Moves unpublishable ProPR runtime output (untracked or locally modified files
- * under {@link GENERATED_PROPR_RUNTIME_PATHS}) out of the worktree into its git
- * directory, so the temporary conflict commit cannot carry it to a remote and the
- * worktree is still clean for the clone workspace transport. Ignored files are
- * not staged and do not dirty the worktree, so they stay. Unmerged entries are
- * part of the merge and stay too.
- */
-async function relocateGeneratedRuntimeOutput(worktreePath: string): Promise<RelocatedRuntimeOutput | null> {
-    const git = createHooklessGit(worktreePath);
-    const status = await git.raw(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...GENERATED_PROPR_RUNTIME_PATHS]);
+interface StatusEntry { x: string; y: string; file: string }
+
+/** Parses `git status --porcelain=v1 -z` (untracked files listed individually, ignored files omitted). */
+async function readWorktreeStatus(worktreePath: string, pathspecs: readonly string[] = []): Promise<StatusEntry[]> {
+    const status = await createHooklessGit(worktreePath).raw(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...pathspecs]);
     const fields = status.split('\0');
-    const files: string[] = [];
+    const entries: StatusEntry[] = [];
     for (let i = 0; i < fields.length; i++) {
         const entry = fields[i];
         if (entry.length < 4) continue;
         const [x, y, file] = [entry[0], entry[1], entry.slice(3)];
         if (x === 'R' || x === 'C') i++; // the next field is the rename source
+        entries.push({ x, y, file });
+    }
+    return entries;
+}
+
+/**
+ * Local work present before the merge, outside generated runtime output. The
+ * commit-first flow records the whole worktree in a temporary commit and a
+ * failed resolution hard-resets to the previous head, which would delete or
+ * revert this work, so it is moved aside (untracked files) or refused (tracked
+ * changes) before the conflicted tree is committed.
+ */
+interface PreMergeLocalWork { untracked: Set<string>; trackedChanges: string[] }
+
+async function readPreMergeLocalWork(worktreePath: string): Promise<PreMergeLocalWork> {
+    const untracked = new Set<string>();
+    const trackedChanges: string[] = [];
+    for (const { x, y, file } of await readWorktreeStatus(worktreePath)) {
+        if (isGeneratedRuntimePath(file)) continue; // relocated on its own terms
+        if (x === '?' && y === '?') untracked.add(file);
+        else trackedChanges.push(file);
+    }
+    return { untracked, trackedChanges };
+}
+
+/**
+ * Moves local files that must not enter the temporary conflict commit out of
+ * the worktree into its git directory, so that commit cannot carry them to a
+ * remote, a failed resolution's hard reset cannot delete them, and the worktree
+ * is still clean for the clone workspace transport:
+ * - unpublishable ProPR runtime output (untracked or locally modified files
+ *   under {@link GENERATED_PROPR_RUNTIME_PATHS});
+ * - untracked files that were already present before the merge (local work the
+ *   merge left alone; files git itself writes during the merge are not moved).
+ * Ignored files are not staged and do not dirty the worktree, so they stay.
+ * Unmerged entries are part of the merge and stay too.
+ */
+async function relocateLocalFiles(worktreePath: string, preMergeUntracked: ReadonlySet<string>): Promise<RelocatedLocalFiles | null> {
+    const git = createHooklessGit(worktreePath);
+    const files: string[] = [];
+    for (const { x, y, file } of await readWorktreeStatus(worktreePath)) {
         const unmerged = x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D');
         if (unmerged) continue;
-        if ((x === '?' && y === '?') || y === 'M' || y === 'T') files.push(file);
+        const untracked = x === '?' && y === '?';
+        if (isGeneratedRuntimePath(file)) {
+            if (untracked || y === 'M' || y === 'T') files.push(file);
+        } else if (untracked && preMergeUntracked.has(file)) {
+            files.push(file);
+        }
     }
     if (files.length === 0) return null;
     const gitDir = (await git.raw(['rev-parse', '--absolute-git-dir'])).trim();
-    const stashDir = path.join(gitDir, 'propr-relocated-runtime-output', randomUUID());
+    const stashDir = path.join(gitDir, 'propr-relocated-local-files', randomUUID());
     const moved: string[] = [];
     try {
         for (const file of files) {
@@ -167,15 +207,15 @@ async function relocateGeneratedRuntimeOutput(worktreePath: string): Promise<Rel
             moved.push(file);
         }
     } catch (error) {
-        await restoreGeneratedRuntimeOutput(worktreePath, { stashDir, files: moved });
-        throw new Error(`Could not move generated runtime output out of the worktree before committing the conflicted tree: ${(error as Error).message}`);
+        await restoreLocalFiles(worktreePath, { stashDir, files: moved });
+        throw new Error(`Could not move local files out of the worktree before committing the conflicted tree: ${(error as Error).message}`);
     }
-    logger.info({ worktreePath, files: moved.length, stashDir }, 'Moved generated runtime output out of the worktree for conflict resolution');
+    logger.info({ worktreePath, files: moved.length, stashDir }, 'Moved local files out of the worktree for conflict resolution');
     return { stashDir, files: moved };
 }
 
-/** Puts relocated runtime output back; on failure it stays in the git directory for recovery. */
-async function restoreGeneratedRuntimeOutput(worktreePath: string, relocated: RelocatedRuntimeOutput): Promise<void> {
+/** Puts relocated local files back; on failure they stay in the git directory for recovery. */
+async function restoreLocalFiles(worktreePath: string, relocated: RelocatedLocalFiles): Promise<void> {
     let failed = 0;
     for (const file of relocated.files) {
         try {
@@ -184,7 +224,7 @@ async function restoreGeneratedRuntimeOutput(worktreePath: string, relocated: Re
             await fsp.rename(path.join(relocated.stashDir, file), destination);
         } catch (error) {
             failed++;
-            logger.warn({ worktreePath, file, stashDir: relocated.stashDir, error: (error as Error).message }, 'Could not restore relocated generated runtime output');
+            logger.warn({ worktreePath, file, stashDir: relocated.stashDir, error: (error as Error).message }, 'Could not restore relocated local file');
         }
     }
     if (failed === 0) await fsp.rm(relocated.stashDir, { recursive: true, force: true }).catch(() => undefined);
@@ -259,7 +299,8 @@ async function commitResolvedMerge(worktreePath: string, context: ConflictResolv
 async function resolveAndCommit<R>(
     options: ConflictResolutionOptions<R>,
     context: ConflictResolverContext,
-    relocation: { output: RelocatedRuntimeOutput | null }
+    relocation: { output: RelocatedLocalFiles | null },
+    preMergeLocalWork: PreMergeLocalWork
 ): Promise<{ status: 'up_to_date'; resolverResult?: R } | { status: 'unresolved'; remainingMarkers: string[]; resolverResult?: R } | { status: 'committed'; resolverResult?: R }> {
     const { worktreePath, conflictedFiles, baseCommit, previousHeadSha } = context;
     const wasCleanMerge = conflictedFiles.length === 0;
@@ -273,7 +314,11 @@ async function resolveAndCommit<R>(
         // A clean merge is already committed by git, so its worktree is clean;
         // conflicts are committed first so any workspace transport can carry them.
         if (!wasCleanMerge) {
-            relocation.output = await relocateGeneratedRuntimeOutput(worktreePath);
+            if (preMergeLocalWork.trackedChanges.length > 0) {
+                // `git merge --abort` (on the way out) keeps these changes; a rollback of the temporary commit would not.
+                throw new Error(`Cannot resolve conflicts: the worktree has uncommitted changes to tracked files (${preMergeLocalWork.trackedChanges.slice(0, 5).join(', ')}${preMergeLocalWork.trackedChanges.length > 5 ? ', ...' : ''}); commit or discard them first`);
+            }
+            relocation.output = await relocateLocalFiles(worktreePath, preMergeLocalWork.untracked);
             await commitConflictedTree(worktreePath, context, author);
         }
         resolverResult = await options.resolveConflicts(context);
@@ -315,6 +360,7 @@ export async function performConflictResolution<R = unknown>(options: ConflictRe
         return { status: 'head_moved', previousHeadSha, expectedHeadSha: options.expectedHeadSha };
     }
 
+    const preMergeLocalWork = await readPreMergeLocalWork(worktreePath);
     const mergeResult = await mergeBaseIntoBranch(worktreePath, baseBranch, options.merge ?? {});
     if (mergeResult.outcome === 'failed') throw new Error(`Merge failed: ${mergeResult.error}`);
     if (!mergeResult.baseCommit) throw new Error(`Merge did not identify the fetched base commit for ${baseBranch}`);
@@ -323,18 +369,18 @@ export async function performConflictResolution<R = unknown>(options: ConflictRe
     const context: ConflictResolverContext = { worktreePath, conflictedFiles, baseCommit, previousHeadSha };
 
     let local: Awaited<ReturnType<typeof resolveAndCommit<R>>>;
-    const relocation: { output: RelocatedRuntimeOutput | null } = { output: null };
+    const relocation: { output: RelocatedLocalFiles | null } = { output: null };
     try {
         try {
-            local = await resolveAndCommit(options, context, relocation);
+            local = await resolveAndCommit(options, context, relocation, preMergeLocalWork);
         } catch (error) {
             await abortLocalMerge(worktreePath, previousHeadSha);
             throw error;
         }
         if (local.status === 'unresolved') await abortLocalMerge(worktreePath, previousHeadSha);
     } finally {
-        // After any abort's hard reset, so restored local output is not overwritten.
-        if (relocation.output) await restoreGeneratedRuntimeOutput(worktreePath, relocation.output);
+        // After any abort's hard reset, so restored local files are not overwritten or deleted.
+        if (relocation.output) await restoreLocalFiles(worktreePath, relocation.output);
     }
     if (local.status === 'up_to_date') {
         return { status: 'up_to_date', previousHeadSha, headSha: previousHeadSha, baseCommit, conflictedFiles };
