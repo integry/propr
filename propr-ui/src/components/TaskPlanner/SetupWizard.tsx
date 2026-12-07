@@ -204,7 +204,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           manualFiles={config.manualFiles}
           onAddManualFile={appendConfigArrayValue(setConfig, 'manualFiles')}
           onRemoveManualFile={handleRemoveManualFile}
-          composerFooter={isMobile ? undefined : composerFooter}
+          composerFooter={isMobile ? undefined : composerFooter} prerequisites={{ draft, hidden: importing, isReadOnly: isDemoMode, busy: composerBusy, defaultModel: config.generationModel, agents }}
         />
         {!isMobile && !importing && <SetupWizardRightPane
           contextLevel={config.contextLevel}

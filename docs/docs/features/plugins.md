@@ -974,6 +974,12 @@ bodies, comments, prompts, logs or diffs.
 | `plan_issue.status_changed` | A plan issue changed status | `from`, `to` |
 | `plan.preflight_acknowledged` | An unattended plan start overrode its preflight errors | `codes`, `errorIssues`, `warningCodes`, `issueCount`, `acknowledgedBy`, `source` |
 | `plan.paused` | The plan spend ceiling paused the plan | `reason`, `spentUsd`, `ceilingUsd`, `source` |
+| `plan.landed` | The plan's work reached its base branch (its epic PR merged, or its last issue merged for a plan without an epic); once per plan | `baseBranch`, `epicPrNumber`, `mergeSha` |
+| `plan.waiting` | A plan start was stored because a prerequisite plan has not landed | `waitingFor`, `waitingForElsewhere`, `source`, `replaced` |
+| `plan.start_refused` | The automatic start of a waiting plan was refused | `code`, `reason`, `source` |
+| `plan.generation_started` | The deferred generation of a plan started when its last prerequisite landed | `runId`, `onPrerequisitesLanded` |
+| `plan.generated` | A deferred generation left the plan at review | `runId`, `onPrerequisitesLanded`, `itemCount` |
+| `plan.generation_failed` | A deferred generation failed | `runId`, `onPrerequisitesLanded`, `reason` |
 | `task.queued`, `task.started` | A task was queued, or started running | `taskId`, `kind`, `issueNumber`, `prNumber`, `agent`, `model`, `attempts` |
 | `task.completed`, `task.failed`, `task.cancelled` | A task finished | The `task.queued` fields and `status`, `terminalReason`, `durationMs`, `pullRequest`, `failureCategory` |
 

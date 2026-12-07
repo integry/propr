@@ -20,6 +20,7 @@ import logger from '../../utils/logger.js';
 import type { EpicPullRequestPlan } from '../epicReviewContext.js';
 import { recordEpicPRFinalization } from './epicPRFinalization.js';
 import { scheduleEpicFinalizationRetry, type EpicFinalizationRetryRedis } from './epicFinalizationRetry.js';
+import { recordPlanLandingWithRetry } from './planLanding.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn' | 'error'>;
 
@@ -88,16 +89,41 @@ export interface EpicMergeHandoffSettlement {
     retryScheduled: boolean;
 }
 
+/** What GitHub reported about the merged epic PR, for the plan's landing record. */
+export interface EpicMergeLanding {
+    baseBranch: string | null;
+    mergeSha: string | null;
+    mergedAt?: string | null;
+}
+
+/**
+ * Records the landing of a merged handoff's plan. A landing that fails to record is kept on the
+ * plan for the recovery sweep, which covers a plan without an epic execution queue too; when even
+ * that cannot be stored (`failed` without `retryScheduled`), the landing holds the handoff, so a
+ * later settlement records it.
+ */
+async function recordHandoffLanding(
+    draftId: string, prNumber: number, landing: EpicMergeLanding | undefined, options: { database: Knex; log: Log },
+): Promise<{ failed: boolean; retryScheduled: boolean }> {
+    const result = await recordPlanLandingWithRetry({
+        draftId, baseBranch: landing?.baseBranch ?? null, epicPrNumber: prNumber,
+        mergeSha: landing?.mergeSha ?? null, landedAt: landing?.mergedAt ?? null,
+    }, options);
+    return { failed: Boolean(result.failed), retryScheduled: result.retryScheduled };
+}
+
 /**
  * Records the actual result of a pending epic merge handoff: `merged` when GitHub reported the PR
- * merged, otherwise `needs_attention` with `detail`. The pending record is released only once the
- * journal event and the notification are recorded, or once their retry obligation is stored.
+ * merged, otherwise `needs_attention` with `detail`. A merge also records the plan's landing
+ * (once per plan: the epic PR's `closed` webhook records the same landing and only one is kept). The pending record is released only once the
+ * journal event, the notification and the landing are recorded, or once the retry obligations for
+ * the missing ones are stored (a landing's obligation is kept on the plan, see `recordPlanLandingWithRetry`).
  * Returns the settlement, or null when no handoff was pending for the PR or the store could not
  * be read. Never throws.
  */
 export async function settleEpicMergeHandoff(
     target: { repository: string; prNumber: number },
-    settlement: { merged: true } | { merged: false; detail: string },
+    settlement: { merged: true; landing?: EpicMergeLanding } | { merged: false; detail: string },
     { redis, database = db, log = logger }: { redis?: EpicMergeHandoffRedis; database?: Knex; log?: Log } = {},
 ): Promise<EpicMergeHandoffSettlement | null> {
     const key = epicMergeHandoffKey(target.repository, target.prNumber);
@@ -113,20 +139,27 @@ export async function settleEpicMergeHandoff(
         const result = settlement.merged ? 'merged' as const : 'needs_attention' as const;
         const finalization = { ...pending, result, ...(settlement.merged ? {} : { detail: settlement.detail }) };
         const record = await recordEpicPRFinalization(finalization, { database, log });
-        if (!record.complete) {
-            // The resolved finalization becomes a retry obligation the sweep records; only once it is
-            // stored is the handoff released, so a failure before this point is settled again later.
-            const retryScheduled = await scheduleEpicFinalizationRetry(finalization, { redis: client, log });
-            log.warn({ ...target, result, journal: record.journal, notification: record.notification, retryScheduled },
-                retryScheduled
-                    ? 'Epic merge handoff settlement was not fully recorded; the retry sweep records the rest'
-                    : 'Epic merge handoff settlement was not fully recorded; keeping the handoff for a retry');
-            if (retryScheduled) await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
-            return { result, recorded: false, retryScheduled };
+        const landing = settlement.merged
+            ? await recordHandoffLanding(pending.plan.draftId, target.prNumber, settlement.landing, { database, log })
+            : { failed: false, retryScheduled: false };
+        const landingFailed = landing.failed;
+        if (record.complete && !landingFailed) {
+            // Removed only after the result is recorded, so a failure before this point is settled again later.
+            await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
+            return { result, recorded: true, retryScheduled: false };
         }
-        // Removed only after the result is recorded, so a failure before this point is settled again later.
-        await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
-        return { result, recorded: true, retryScheduled: false };
+        // The resolved finalization becomes a retry obligation the sweep records; only once every
+        // missing write is owned by a retry obligation is the handoff released, so a failure before
+        // this point is settled again later.
+        const finalizationScheduled = record.complete || await scheduleEpicFinalizationRetry(finalization, { redis: client, log });
+        const landingScheduled = !landingFailed || landing.retryScheduled;
+        const retryScheduled = finalizationScheduled && landingScheduled;
+        log.warn({ ...target, result, journal: record.journal, notification: record.notification, landingFailed, retryScheduled },
+            retryScheduled
+                ? 'Epic merge handoff settlement was not fully recorded; the retry sweeps record the rest'
+                : 'Epic merge handoff settlement was not fully recorded; keeping the handoff for a retry');
+        if (retryScheduled) await client.eval(DELETE_IF_UNCHANGED, 1, key, raw);
+        return { result, recorded: false, retryScheduled };
     } catch (error) {
         log.warn({ ...target, error: (error as Error).message }, 'Could not settle the epic merge handoff');
         return null;
