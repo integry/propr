@@ -10,7 +10,11 @@
  */
 import type { BackendProcess } from "./backend.js";
 
-export const FORWARD_FRAME = { listening: 0, open: 1, data: 2, end: 3 } as const;
+/**
+ * `end` finishes one direction of a connection (a TCP FIN); `close`, sent only
+ * by the sidecar, retires a connection whose socket closed in both directions.
+ */
+export const FORWARD_FRAME = { listening: 0, open: 1, data: 2, end: 3, close: 4 } as const;
 const HEADER_BYTES = 9;
 
 /**
@@ -29,21 +33,28 @@ function send(type, id, payload) {
   header.writeUInt32BE(payload ? payload.length : 0, 5);
   process.stdout.write(payload ? Buffer.concat([header, payload]) : header);
 }
-function close(id) {
-  const socket = sockets.get(id);
-  if (!socket) return;
-  sockets.delete(id);
-  send(${FORWARD_FRAME.end}, id);
-  socket.destroy();
+// Each direction finishes on its own: the agent's FIN becomes an end frame
+// while the instance can still answer, and an end frame from the instance
+// half-closes the socket while the agent can still write. A connection is
+// retired only once the socket closes, which a close frame reports.
+function finishLocal(entry) {
+  if (entry.localEnded) return;
+  entry.localEnded = true;
+  send(${FORWARD_FRAME.end}, entry.id);
 }
-const server = net.createServer((socket) => {
-  const id = next++;
-  sockets.set(id, socket);
-  send(${FORWARD_FRAME.open}, id);
-  socket.on("data", (data) => send(${FORWARD_FRAME.data}, id, data));
-  socket.on("end", () => close(id));
-  socket.on("close", () => close(id));
-  socket.on("error", () => close(id));
+const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+  const entry = { id: next++, socket, localEnded: false };
+  sockets.set(entry.id, entry);
+  send(${FORWARD_FRAME.open}, entry.id);
+  socket.on("data", (data) => send(${FORWARD_FRAME.data}, entry.id, data));
+  socket.on("end", () => finishLocal(entry));
+  socket.on("error", () => socket.destroy());
+  socket.on("close", () => {
+    if (sockets.get(entry.id) !== entry) return;
+    sockets.delete(entry.id);
+    finishLocal(entry);
+    send(${FORWARD_FRAME.close}, entry.id);
+  });
 });
 server.on("error", (error) => { process.stderr.write(String(error && error.message || error) + "\\n"); process.exit(2); });
 server.listen(port, "127.0.0.1", () => send(${FORWARD_FRAME.listening}, 0, Buffer.from(String(server.address().port))));
@@ -57,10 +68,10 @@ process.stdin.on("data", (chunk) => {
     const id = pending.readUInt32BE(1);
     const payload = pending.subarray(${HEADER_BYTES}, ${HEADER_BYTES} + length);
     pending = pending.subarray(${HEADER_BYTES} + length);
-    const socket = sockets.get(id);
-    if (!socket) continue;
-    if (type === ${FORWARD_FRAME.data}) socket.write(payload);
-    else if (type === ${FORWARD_FRAME.end}) { sockets.delete(id); socket.end(); }
+    const entry = sockets.get(id);
+    if (!entry) continue;
+    if (type === ${FORWARD_FRAME.data}) entry.socket.write(payload);
+    else if (type === ${FORWARD_FRAME.end}) entry.socket.end();
   }
 });
 process.stdin.on("end", () => process.exit(0));
@@ -91,7 +102,11 @@ export class ForwardRelay {
   private closed = false;
   private resolveReady!: (port: number) => void;
   private rejectReady!: (error: Error) => void;
-  private readonly open = new Set<number>();
+  /**
+   * Connections the sidecar still holds, with whether each direction ended:
+   * `local` from the run to the instance, `remote` from the instance to the run.
+   */
+  private readonly open = new Map<number, { localEnded: boolean; remoteEnded: boolean }>();
 
   constructor(private readonly sidecar: BackendProcess, private readonly handlers: ForwardRelayHandlers) {
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
@@ -106,13 +121,19 @@ export class ForwardRelay {
 
   /** Bytes from the instance to a connection inside the run. */
   write(connection: number, data: Uint8Array): void {
-    if (this.closed || !this.open.has(connection)) return;
+    const state = this.open.get(connection);
+    if (this.closed || !state || state.remoteEnded) return;
     this.sidecar.stdin.write(encodeForwardFrame(FORWARD_FRAME.data, connection, data));
   }
 
-  /** The instance closed a connection. */
+  /**
+   * The instance finished sending on a connection. Bytes from the run keep
+   * flowing until the run's side ends too.
+   */
   end(connection: number): void {
-    if (this.closed || !this.open.delete(connection)) return;
+    const state = this.open.get(connection);
+    if (this.closed || !state || state.remoteEnded) return;
+    state.remoteEnded = true;
     this.sidecar.stdin.write(encodeForwardFrame(FORWARD_FRAME.end, connection));
   }
 
@@ -126,7 +147,7 @@ export class ForwardRelay {
   private shutdown(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const connection of this.open) this.handlers.onEnd(connection);
+    for (const [connection, state] of this.open) if (!state.localEnded) this.handlers.onEnd(connection);
     this.open.clear();
   }
 
@@ -141,9 +162,18 @@ export class ForwardRelay {
       this.pending = this.pending.subarray(HEADER_BYTES + length);
       if (type === FORWARD_FRAME.listening) this.resolveReady(Number(payload.toString("utf8")));
       else if (this.closed) continue;
-      else if (type === FORWARD_FRAME.open) { this.open.add(connection); this.handlers.onOpen(connection); }
-      else if (type === FORWARD_FRAME.data) this.handlers.onData(connection, payload);
-      else if (type === FORWARD_FRAME.end && this.open.delete(connection)) this.handlers.onEnd(connection);
+      else if (type === FORWARD_FRAME.open) { this.open.set(connection, { localEnded: false, remoteEnded: false }); this.handlers.onOpen(connection); }
+      else if (type === FORWARD_FRAME.data) { if (this.open.get(connection)?.localEnded === false) this.handlers.onData(connection, payload); }
+      else if (type === FORWARD_FRAME.end) this.endLocal(connection);
+      else if (type === FORWARD_FRAME.close) { this.endLocal(connection); this.open.delete(connection); }
     }
+  }
+
+  /** The run's side of a connection finished sending; reported to the instance once. */
+  private endLocal(connection: number): void {
+    const state = this.open.get(connection);
+    if (!state || state.localEnded) return;
+    state.localEnded = true;
+    this.handlers.onEnd(connection);
   }
 }

@@ -453,6 +453,62 @@ test("a loopback listener inside the run relays bytes to the instance over the c
   assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-mcp", forwardId: "mcp" }), { closed: true });
 });
 
+test("a forwarded connection still gets its response after the agent half-closes it", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-mcp", spec: cloneSpec(), files: [] });
+  // The instance answers only after the agent's FIN arrived, and then finishes its own side.
+  const received = new Map<number, string>();
+  h.instance.channel.onMessage((message) => {
+    if (message.type !== "forward") return;
+    if (message.action === "data") received.set(message.connectionId, (received.get(message.connectionId) ?? "") + Buffer.from(message.dataBase64!, "base64").toString("utf8"));
+    if (message.action !== "end") return;
+    const reply = Buffer.from(`response to ${received.get(message.connectionId)}`);
+    setTimeout(() => {
+      h.instance.channel.send({ type: "forward", forwardId: message.forwardId, connectionId: message.connectionId, action: "data", dataBase64: reply.subarray(0, 9).toString("base64") });
+      h.instance.channel.send({ type: "forward", forwardId: message.forwardId, connectionId: message.connectionId, action: "data", dataBase64: reply.subarray(9).toString("base64") });
+      h.instance.channel.send({ type: "forward", forwardId: message.forwardId, connectionId: message.connectionId, action: "end" });
+    }, 50);
+  });
+  const { port } = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-mcp", forwardId: "mcp", port: 0 });
+
+  const socket = connect(port, "127.0.0.1");
+  t.after(() => socket.destroy());
+  const response = await new Promise<string>((resolve, reject) => {
+    let body = "";
+    socket.on("error", reject);
+    socket.on("data", data => { body += data.toString("utf8"); });
+    socket.on("end", () => resolve(body));
+    socket.end("request from the agent");
+  });
+  assert.equal(response, "response to request from the agent");
+  assert.deepEqual(h.instance.forwards.map(message => message.action).filter(action => action !== "data"), ["open", "end"]);
+});
+
+test("a forwarded connection still carries the agent's bytes after the instance half-closes it", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-mcp", spec: cloneSpec(), files: [] });
+  // The instance finishes its side as soon as the connection opens.
+  h.instance.channel.onMessage((message) => {
+    if (message.type === "forward" && message.action === "open") h.instance.channel.send({ type: "forward", forwardId: message.forwardId, connectionId: message.connectionId, action: "end" });
+  });
+  const { port } = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-mcp", forwardId: "mcp", port: 0 });
+
+  // The agent keeps its side open after the instance finishes.
+  const socket = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+  t.after(() => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    socket.on("error", reject);
+    socket.on("end", resolve);
+    socket.resume();
+  });
+  socket.end("written after the instance finished");
+  await h.instance.waitFor(() => h.instance.forwards.some(message => message.action === "end"), 3000, "agent end");
+  const sent = h.instance.forwards.flatMap(message => message.action === "data" ? [Buffer.from(message.dataBase64!, "base64").toString("utf8")] : []).join("");
+  assert.equal(sent, "written after the instance finished");
+});
+
 test("resource samples report CPU seconds and memory from Docker", async (t) => {
   const h = await harness(t, { sampleIntervalMs: 15 });
   h.simulator.program = () => undefined;
