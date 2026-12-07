@@ -95,7 +95,7 @@ function spriteSpec() {
     }).command('agy', '--version').build();
 }
 
-test('a Sprite run whose holder a recovery released never spawns its session', async () => {
+test('a Sprite run whose holder a recovery released never starts its agent: the inert session is stopped before its start gate opens', async () => {
     const events: string[] = [];
     const client = new FakeSprites();
     const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
@@ -103,23 +103,66 @@ test('a Sprite run whose holder a recovery released never spawns its session', a
         const run = runtime.start(spriteSpec(), { executionAdmission: admission(events, () => false) });
         await assert.rejects(run.wait(), new RegExp(LOST));
         await run.release?.();
-        assert.deepEqual(client.created[0].launches, [], 'no session was spawned');
-        assert.ok(!client.created[0].events.includes('launch'));
+        const sprite = client.created[0];
+        assert.deepEqual(sprite.agentStarts, [], 'the agent never started');
+        assert.ok(![...sprite.files.keys()].some(file => file.endsWith('.start')), 'the start gate was never written');
+        assert.deepEqual(await sprite.listSessions(), [], 'the inert session was stopped');
         assert.deepEqual(events.map(event => event.split(' ')[0]), ['attach', 'confirm']);
     } finally { await runtime.close(); }
 });
 
-test('a Sprite run with a live holder confirms it immediately before spawning its session', async () => {
+test('a Sprite run with a live holder confirms it after its session exists and before the start gate opens', async () => {
     const events: string[] = [];
     const client = new FakeSprites();
+    client.setup = sprite => { sprite.beforeWrite = async file => { if (file.endsWith('.start')) events.push('open start gate'); }; };
     const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
     try {
-        const run = runtime.start(spriteSpec(), { executionAdmission: admission(events, () => true) });
+        const run = runtime.start(spriteSpec(), {
+            executionAdmission: { ...admission(events, () => true), confirmHeld: async () => {
+                events.push(`confirm with ${(await client.created[0].listSessions()).length} session`);
+            } },
+        });
         assert.equal((await run.wait()).exitCode, 0);
         await run.release?.();
-        assert.deepEqual(events.map(event => event.split(' ')[0]), ['attach', 'confirm']);
-        assert.equal(client.created[0].launches.length, 1);
+        assert.deepEqual(events.map(event => event.startsWith('attach') ? 'attach' : event), ['attach', 'confirm with 1 session', 'open start gate']);
+        assert.equal(client.created[0].agentStarts.length, 1);
     } finally { await runtime.close(); }
+});
+
+test('a Sprite run suspended after confirming its holder and before opening the start gate cannot start once recovery removed it', async () => {
+    // The owner confirms its holder, then stalls (a suspended process) before opening the start gate. Its lease
+    // expires; recovery on another worker removes the execution through the runner's own hook and admits a
+    // replacement. When the owner resumes and opens the gate, the old agent must not run.
+    const events: string[] = [];
+    const client = new FakeSprites();
+    const stalled = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    client.setup = sprite => {
+        sprite.beforeWrite = async file => {
+            if (!file.endsWith('.start')) return;
+            stalled.resolve();
+            await resume.promise;
+        };
+    };
+    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: 'test-org-secret' }, undefined, async () => []);
+    try {
+        let handle = '';
+        const run = runtime.start(spriteSpec(), {
+            executionAdmission: { ...admission(events, () => true), attach: async attached => { handle = attached; } },
+        });
+        await stalled.promise;
+        const sprite = client.created[0];
+        assert.equal((await sprite.listSessions()).length, 1, 'the inert session exists before the holder is confirmed');
+        // Recovery on another worker: the run's session is found by its input path and killed; the holder is then released.
+        await removeSpriteExecution({ getSprite: async () => sprite as never }, handle);
+        assert.ok(sprite.events.includes('kill'), 'recovery killed the inert session');
+        assert.deepEqual(await sprite.listSessions(), [], 'recovery confirmed the execution gone');
+        resume.resolve();
+        const outcome = await run.wait().then(result => result.exitCode, () => 'failed');
+        assert.notEqual(outcome, 0, 'the old run does not report success');
+        await run.release?.();
+        assert.deepEqual(sprite.agentStarts, [], 'the late start gate started nothing');
+    } finally { resume.resolve(); await runtime.close(); }
 });
 
 /** A pooled Sprite: sessions by command line, kills that may not take, and a deletion that must never happen. */

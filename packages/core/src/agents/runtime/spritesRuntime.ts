@@ -280,8 +280,9 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 const executionSignal = AbortSignal.any([signal, transportLost.signal, AbortSignal.timeout(options.timeout ?? 300_000)]);
                 const executed = await execute(sprite, launch, {
                     output, signal: executionSignal, prepared, onSpawn: () => { commit = () => prepared.commit(sprite); },
-                    // Admission fence: a recovery that saw no session for this run may have released its holder; then it must never start.
-                    beforeSpawn: options.executionAdmission ? () => options.executionAdmission!.confirmHeld() : undefined,
+                    // Admission fence: the inert session exists before this check; a recovery before it released the holder
+                    // (the check fails), a recovery after it finds and kills the session (its start gate opens on nothing).
+                    beforeStart: options.executionAdmission ? () => options.executionAdmission!.confirmHeld() : undefined,
                 });
                 // Before the release restores the checkpoint: runtime home results (Vibe's usage export) the provider's parsers read on the worker.
                 if (commit) await prepared.collect(sprite);

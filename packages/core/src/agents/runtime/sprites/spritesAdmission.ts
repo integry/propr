@@ -80,8 +80,10 @@ export async function assertNoSpriteExecutions(sprites: Array<{ listSessions(): 
  * session and keeps the holder charged while it survives (never deleting the
  * pooled Sprite); the owner checks the same after its run settled, since a
  * detached session can outlive its connection by up to a minute. The session
- * is spawned only after `confirmHeld`, so a recovery that saw no session and
- * released the holder is never followed by a late start.
+ * is spawned inert (its launcher waits on a start gate) and the gate opens only
+ * after `confirmHeld`: a recovery that saw no session released the holder, so
+ * the check fails and the gate never opens; a recovery after the check finds the
+ * inert session by its input path and kills it, so a late gate starts nothing.
  */
 export function spritesRuntimeAdmission(token: () => string, client: (token: string) => Promise<Lookup>,
     taskSprites: (token: string) => Promise<Parameters<typeof assertNoSpriteExecutions>[0]>): AgentRuntimeAdmission {
