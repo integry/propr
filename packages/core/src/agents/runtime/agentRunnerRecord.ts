@@ -12,6 +12,12 @@ export interface AgentRunnerPlacementDetail {
     run?: string;
     /** Listed runners skipped before this one, with why. */
     skipped?: ReadonlyArray<{ runner: string; reason: string }>;
+    /**
+     * Only replace a runner already recorded (a launch on an agent's single
+     * runner): a task that only ever ran on one runner keeps no record, while
+     * one an earlier listed placement recorded stays accurate.
+     */
+    replaceOnly?: boolean;
 }
 
 async function database(given?: Knex): Promise<Knex> {
@@ -21,12 +27,13 @@ async function database(given?: Knex): Promise<Knex> {
 /**
  * Records `runner` as the runner of task `taskId`'s latest run. The timeline
  * gets an `agent.runner` event when the runner changes (or a listed runner was
- * skipped), not for every run on the same runner.
+ * skipped), not for every run on the same runner. With `replaceOnly`, a task
+ * with no recorded runner is left without one.
  */
 export async function recordTaskAgentRunner(taskId: string, runner: string, detail: AgentRunnerPlacementDetail = {}, given?: Knex): Promise<void> {
     const knex = await database(given);
     const row = await knex('tasks').where({ task_id: taskId }).first('agent_runner') as { agent_runner?: string | null } | undefined;
-    if (!row) return;
+    if (!row || (detail.replaceOnly && !row.agent_runner)) return;
     const changed = row.agent_runner !== runner;
     if (changed) await knex('tasks').where({ task_id: taskId }).update({ agent_runner: runner });
     if (!changed && !detail.skipped?.length) return;

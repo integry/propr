@@ -6,6 +6,7 @@ import { inspectPRCommentContainerCollision } from '../src/jobs/prCommentCollisi
 import { normalizeAgentsConfig, validateAgentRuntime } from '../packages/api/routes/configAgentValidation.ts';
 import knex from 'knex';
 import { recordTaskAgentRunner, taskAgentRunner } from '../packages/core/src/agents/runtime/agentRunnerRecord.ts';
+import { notePlacement } from '../packages/core/src/agents/runtime/agentRunPlacementLaunch.ts';
 import { up as addAgentRunnerColumns } from '../packages/core/src/db/migrations/20261207100000_add_agent_runner_columns.js';
 
 function fake(kind: string, extra: Partial<ProviderAgentRuntime> = {}): ProviderAgentRuntime {
@@ -73,6 +74,37 @@ test('the runner a run was placed on is recorded on the task row and its timelin
         // An unknown task records nothing.
         await recordTaskAgentRunner('missing', 'docker', {}, database);
         assert.equal(await database('task_history').where({ task_id: 'missing' }).count({ n: '*' }).first().then(row => Number(row?.n)), 0);
+    } finally {
+        await database.destroy();
+    }
+});
+
+test('a launch on a single runner replaces a runner an earlier listed placement recorded', async () => {
+    const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    try {
+        await database.schema.createTable('tasks', table => { table.string('task_id').primary(); });
+        await database.schema.createTable('llm_executions', table => { table.increments('id'); });
+        await database.schema.createTable('task_history', table => {
+            table.increments('history_id'); table.string('task_id'); table.string('state'); table.string('timestamp'); table.text('reason'); table.text('metadata');
+        });
+        await addAgentRunnerColumns(database);
+        await database('tasks').insert([{ task_id: 'listed' }, { task_id: 'single' }]);
+        const record = (taskId: string, runner: string, detail: object) => recordTaskAgentRunner(taskId, runner, detail, database);
+        const note = (taskId: string, id: string, listed: boolean) => notePlacement({
+            runner: { id, kind: id, settings: {}, enabled: true }, spec: { name: `run-${taskId}` } as any, options: { taskId }, refusals: [], listed,
+        }, record);
+        // Placed on Sprites from a list, then the agent switched to Docker alone.
+        await note('listed', 'sprites', true);
+        assert.equal(await taskAgentRunner('listed', database), 'sprites');
+        await note('listed', 'docker', false);
+        assert.equal(await taskAgentRunner('listed', database), 'docker');
+        // Liveness (which prefers the recorded runner) now asks Docker, which hosts the latest execution.
+        // A task that only ever ran on one runner keeps no record (its agent's selection names the runner).
+        await note('single', 'docker', false);
+        assert.equal(await taskAgentRunner('single', database), undefined);
+        // Probes outside admission record nothing.
+        await notePlacement({ runner: { id: 'sprites', kind: 'sprites', settings: {}, enabled: true }, spec: { name: 'probe' } as any, options: { taskId: 'listed', costCapExempt: true }, refusals: [], listed: false }, record);
+        assert.equal(await taskAgentRunner('listed', database), 'docker');
     } finally {
         await database.destroy();
     }

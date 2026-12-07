@@ -10,6 +10,7 @@ import type { AgentRunnerDefinition } from '@propr/shared';
 import type { AdmissionCandidate, AdmissionRunnerHooks } from '../agentRunAdmission.js';
 import type { AgentExecutionHold } from '../agentRunAdmissionHold.js';
 import type { AgentRunPlacementRefusal } from './agentRunPlacement.js';
+import type { AgentRunnerPlacementDetail } from './agentRunnerRecord.js';
 import type { AgentRunOptions } from './dockerRuntime.js';
 import { agentRunnerSpillAfterMs } from './runtimeSelection.js';
 import type { AgentRunSpec, AgentRuntimeAdmission } from './types.js';
@@ -74,19 +75,27 @@ export function withPlacedRunner(runner: AgentRunnerDefinition, result: Executio
 }
 
 /**
- * Logs, and for an agent that lists several runners records on the task, the
- * runner a run was placed on. With one listed runner the agent's own selection
- * already names it. Best effort: never fails the run.
+ * Logs, and records on the task, the runner a run was placed on. An agent
+ * listing several runners always records it; a launch on an agent's single
+ * runner only replaces a runner an earlier listed placement recorded (its
+ * selection already names the runner), so liveness checks never ask a runner
+ * the task's latest run is not on. Best effort: never fails the run.
  */
 export async function notePlacement({ runner, spec, options, refusals, listed }: {
     runner: AgentRunnerDefinition; spec: AgentRunSpec; options: AgentRunOptions; refusals: readonly AgentRunPlacementRefusal[]; listed: boolean;
-}): Promise<void> {
+}, record: (taskId: string, runner: string, detail: AgentRunnerPlacementDetail) => Promise<void> = recordTaskAgentRunnerLazily): Promise<void> {
     if (refusals.length) logger.info({ run: spec.name, runner: runner.id, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) }, 'Agent runners skipped for this run');
-    if (!listed || !options.taskId || options.costCapExempt) return;
+    if (!options.taskId || options.costCapExempt) return;
     try {
-        const { recordTaskAgentRunner } = await import('./agentRunnerRecord.js');
-        await recordTaskAgentRunner(options.taskId, runner.id, { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) });
+        await record(options.taskId, runner.id, listed
+            ? { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) }
+            : { run: spec.name, replaceOnly: true });
     } catch (error) {
         logger.warn({ taskId: options.taskId, runner: runner.id, error: (error as Error).message }, 'Could not record the agent runner on the task');
     }
+}
+
+async function recordTaskAgentRunnerLazily(taskId: string, runner: string, detail: AgentRunnerPlacementDetail): Promise<void> {
+    const { recordTaskAgentRunner } = await import('./agentRunnerRecord.js');
+    await recordTaskAgentRunner(taskId, runner, detail);
 }

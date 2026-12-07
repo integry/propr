@@ -55,6 +55,20 @@ export class AgentRunPlacementError extends AgentRuntimeCapabilityError {
     }
 }
 
+/**
+ * An agent lists several runners but agent-run admission is not configured
+ * (`PROPR_AGENT_RUN_LIMIT` and `PROPR_INSTANCE_ID`, or the Hosted
+ * entitlement). Admission is what knows which runner has a free slot, so a
+ * list cannot be placed by capacity without it.
+ */
+export class AgentRunnerListAdmissionError extends AgentRuntimeCapabilityError {
+    constructor(spec: Pick<AgentRunSpec, 'name'>, readonly runners: readonly string[]) {
+        super(`Agent runner list (${runners.join(', ')}) needs agent-run admission (PROPR_AGENT_RUN_LIMIT and PROPR_INSTANCE_ID) to place runs on the first runner with a free slot; ${spec.name} is refused. Configure admission, or select a single runner`,
+            runners[0] ?? '', 'agent_config');
+        this.name = 'AgentRunnerListAdmissionError';
+    }
+}
+
 /** What placement needs from the registry; injected so the predicates can be tested without runtimes. */
 export interface AgentRunPlacementDeps {
     runtimeFor(runner: AgentRunnerDefinition): ProviderAgentRuntime;
@@ -62,7 +76,7 @@ export interface AgentRunPlacementDeps {
     assertSupports(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void;
     /** Throws the runtime-packages refusal, when the runtime cannot install the configured packages. */
     assertRuntimePackages(runtime: ProviderAgentRuntime, spec: AgentRunSpec): Promise<void>;
-    /** The extension support key of a runner (see `extensionRuntimeSupportKey`). */
+    /** The extension support key of a runner over the filter's classes (see `extensionRuntimeSupportKey`). */
     extensionSupportKey?(runner: AgentRunnerDefinition, filter: ExtensionRuntimeFilter): Promise<string>;
     /** Whether candidates must offer admission hooks (admission is enabled and the run takes part in it). */
     requireAdmission?: boolean;
@@ -90,7 +104,7 @@ export interface AgentRunPlacementRequest {
 
 type Refusal = { error: Error } | undefined;
 
-/** Library items prepared for this run: classes the runner cannot apply, or items prepared for a runner with other support, refuse it. */
+/** Library items prepared for this run: classes the runner cannot apply, or items prepared for a runner that applies the run's classes differently, refuse it. */
 async function extensionRefusalOf(runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, { spec, options }: AgentRunPlacementRequest, deps: AgentRunPlacementDeps): Promise<Refusal> {
     const extension = extensionLaunchForRun(runtime.kind, [], { ...options, agentRun: { spec } });
     const extensionRefusal = extension && extensionLaunchRefusal(runtime, extension.requires);

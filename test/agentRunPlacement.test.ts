@@ -157,6 +157,58 @@ test('a run whose library items were prepared for one runner is placed only on r
     assert.deepEqual(unbound.candidates.map(candidate => candidate.runner.id), ['sprites', 'docker']);
 });
 
+test('classes a run carries no item of do not keep it off a runner that applies its items the same way', async () => {
+    const { extensionClassesOf, extensionRuntimeSupportKey } = await import('../packages/core/src/extensions/extensionRuntimeSupport.ts');
+    // Both bind mounts and skills; only the second applies remote MCP servers.
+    const supports: Record<string, any> = {
+        docker: { kind: 'docker', runner: 'docker', bindMounts: true, capabilities: { skills: true, remoteMcp: false, packageMcp: true, catalogMcp: true } },
+        'docker-2': { kind: 'docker', runner: 'docker-2', bindMounts: true, capabilities: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true } },
+        sprites: { kind: 'sprites', runner: 'sprites', bindMounts: false, capabilities: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true } },
+    };
+    const skillOnly = await extensionClassesOf({ skills: [{ bundleId: 'b' }] as any, servers: [] }, () => 'remoteMcp');
+    assert.deepEqual(skillOnly, ['skills']);
+    assert.deepEqual(await extensionClassesOf({ skills: [], servers: [{ name: 'u', kind: 'https' }, { name: 'c', kind: 'catalog' }] as any },
+        server => server.name === 'u' ? 'remoteMcp' : 'unavailable'), ['remoteMcp']);
+    assert.equal(extensionRuntimeSupportKey(supports.docker, skillOnly), extensionRuntimeSupportKey(supports['docker-2'], skillOnly));
+    assert.notEqual(extensionRuntimeSupportKey(supports.docker), extensionRuntimeSupportKey(supports['docker-2']), 'over every class the keys differ');
+    const plan = (classes: readonly string[]) => {
+        const filter = { taskId: 'task-3', runner: 'docker', classes: classes as any, key: extensionRuntimeSupportKey(supports.docker, classes as any) };
+        return extensionRuntimeFilterContext.run(filter, () => planAgentRunPlacement(
+            { listed: [runner('docker'), runner('docker-2'), runner('sprites')], config: null, spec: spec(), options: { taskId: 'task-3', extensionAgentLaunch: true } },
+            { ...deps({ docker: fake('docker'), 'docker-2': fake('docker'), sprites: fake('sprites') }),
+                extensionSupportKey: async (definition, given) => extensionRuntimeSupportKey(supports[definition.id], given.classes) },
+        ));
+    };
+    // A skill-only run can spill to docker-2; sprites would still upload instead of mount, so it stays refused.
+    const skills = await plan(['skills']);
+    assert.deepEqual(skills.candidates.map(candidate => candidate.runner.id), ['docker', 'docker-2']);
+    assert.deepEqual(skills.refusals.map(refusal => refusal.runner), ['sprites']);
+    // A run that carried (and dropped) a remote MCP server is filtered differently on docker-2.
+    const remote = await plan(['skills', 'remoteMcp']);
+    assert.deepEqual(remote.candidates.map(candidate => candidate.runner.id), ['docker']);
+});
+
+test('a runner list without agent-run admission is refused instead of pinned to its first runner', async t => {
+    const saved = { limit: process.env.PROPR_AGENT_RUN_LIMIT, fleet: process.env.PROPR_FLEET_CONTROL_SECRET };
+    delete process.env.PROPR_AGENT_RUN_LIMIT;
+    delete process.env.PROPR_FLEET_CONTROL_SECRET;
+    t.after(() => {
+        setAgentRunnerDefinitions([]);
+        if (saved.limit !== undefined) process.env.PROPR_AGENT_RUN_LIMIT = saved.limit;
+        if (saved.fleet !== undefined) process.env.PROPR_FLEET_CONTROL_SECRET = saved.fleet;
+    });
+    setAgentRunnerDefinitions([{ id: 'second-docker', kind: 'docker', settings: {}, enabled: true }]);
+    calls.length = 0;
+    await assert.rejects(runAgent({ runtime: ['docker', 'second-docker'] }, spec(), {}), (error: Error) => {
+        assert.equal(error.name, 'AgentRunnerListAdmissionError');
+        assert.match(error.message, /Agent runner list \(docker, second-docker\) needs agent-run admission \(PROPR_AGENT_RUN_LIMIT and PROPR_INSTANCE_ID\)/);
+        return true;
+    });
+    assert.equal(calls.length, 0, 'nothing launched');
+    // A single runner needs no admission, as before.
+    assert.equal((await runAgent({ runtime: 'second-docker' }, spec(), {})).exitCode, 0);
+});
+
 test('runAgent launches on the first capable listed runner and records it in the compute usage', async t => {
     t.after(() => setAgentRunnerDefinitions([]));
     // A Docker-kind runtime that does not provide the configured CLI version, listed first: the run skips it.

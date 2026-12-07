@@ -65,14 +65,29 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
 
 /**
  * What decides how a run's library items are filtered and prepared for a
- * runner: the classes it applies, bind mounts (staged and mounted, or uploaded
- * and installed in the sandbox) and, without them, its kind and the MCP
- * endpoint the gateway is derived from. Runners with equal keys get the same
- * prepared items; the runner id itself is not part of it.
+ * runner: whether it applies each class the run's items use (`classes`; every
+ * class when not given), bind mounts (staged and mounted, or uploaded and
+ * installed in the sandbox) and, without them, its kind and, for URL servers,
+ * the MCP endpoint the gateway is derived from. Runners with equal keys get
+ * the same prepared items; the runner id itself is not part of it, nor are
+ * classes the run carries no item of.
  */
-export function extensionRuntimeSupportKey(support: ExtensionRuntimeSupport): string {
-  const capabilities = EXTENSION_CLASSES.map(extensionClass => `${extensionClass}=${support.capabilities[extensionClass]}`).join(',');
-  return support.bindMounts ? `bind;${capabilities}` : `remote;${support.kind};${capabilities};${support.mcpEndpoint ?? ''}`;
+export function extensionRuntimeSupportKey(support: ExtensionRuntimeSupport, classes: readonly AgentRuntimeExtensionClass[] = EXTENSION_CLASSES): string {
+  const used = EXTENSION_CLASSES.filter(extensionClass => classes.includes(extensionClass));
+  const capabilities = used.map(extensionClass => `${extensionClass}=${support.capabilities[extensionClass]}`).join(',');
+  if (support.bindMounts) return `bind;${capabilities}`;
+  return `remote;${support.kind};${capabilities};${used.includes('remoteMcp') ? support.mcpEndpoint ?? '' : ''}`;
+}
+
+/** The classes of a run's items, before any is dropped for its runner: each decides how the items are filtered. */
+export async function extensionClassesOf(set: Pick<ResolvedExtensionSet, 'servers' | 'skills'>, classify: ServerClassifier): Promise<AgentRuntimeExtensionClass[]> {
+  const classes = new Set<AgentRuntimeExtensionClass>();
+  if (set.skills.length) classes.add('skills');
+  for (const server of set.servers) {
+    const extensionClass = await classify(server);
+    if (extensionClass !== 'unavailable') classes.add(extensionClass);
+  }
+  return EXTENSION_CLASSES.filter(extensionClass => classes.has(extensionClass));
 }
 
 /**

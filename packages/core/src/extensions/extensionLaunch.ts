@@ -21,7 +21,7 @@ import { packageServersLogFields, prepareRemotePackageServers, remotePackageDire
 import { extensionApplicationLog } from './extensionRuntimeSupport.js';
 
 import { EXTENSION_SKILLS_ROOT, extensionRuntimeFilterContext, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
-import { applyRuntimeSupport, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupport, extensionRuntimeSupportKey, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
+import { applyRuntimeSupport, extensionClassesOf, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupport, extensionRuntimeSupportKey, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
 export { currentExtensionLaunch, extensionLaunchForRun as extensionLaunchForDockerRun } from './extensionLaunchContext.js';
 export { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { extensionGatewayBaseUrl } from './extensionGateway.js';
@@ -137,6 +137,8 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
     const resolution = await resolveCatalog(server);
     return 'error' in resolution ? 'unavailable' as const : serverExtensionClass(server, resolution.entry.kind);
   };
+  // The classes the run's items use (dropped ones included): only these bind placement to the support they were filtered for.
+  const classes = await extensionClassesOf(resolved.prepared.set, classify);
   const runtimeFiltered = await applyRuntimeSupport(resolved.prepared.set, options.extensions, support, classify);
   // Package servers install once per integrity value and are verified before use; refused ones leave the set.
   const packageCache = hooks.packageCache ?? new ExtensionPackageCache(store.environment);
@@ -147,9 +149,9 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   const dropped = mergeRuntimeDrops(support.kind, runtimeFiltered.dropped, remote?.dropped);
   if (dropped) notes.runtimeUnsupported = dropped;
   const notice = dropped && extensionRuntimeDropNotice(dropped);
-  // Items were filtered (and prepared) for this runner: placement keeps the run on a runner that applies the same.
+  // Items were filtered (and prepared) for this runner: placement keeps the run on a runner that applies the same to these classes.
   const networkMode = currentAgentNetworkPolicy()?.mode;
-  const filter = { taskId: options.taskId, runner: support.runner ?? support.kind, key: extensionRuntimeSupportKey(support), ...(networkMode ? { networkMode } : {}) };
+  const filter = { taskId: options.taskId, runner: support.runner ?? support.kind, key: extensionRuntimeSupportKey(support, classes), classes, ...(networkMode ? { networkMode } : {}) };
   const withNotice = async (run: Promise<AgentExecutionResult>) => {
     const result = await run;
     return notice ? { ...result, extensionNotice: notice } : result;

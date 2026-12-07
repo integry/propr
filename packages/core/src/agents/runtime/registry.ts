@@ -15,7 +15,7 @@ import { effectiveAgentRunnerLimit } from './agentRunnerLimits.js';
 import { flyMachinesMax } from './fly/capacity.js';
 import type { AdmissionRunnerHooks, AdmissionRunnerRef } from '../agentRunAdmission.js';
 import { placedAgentAdmission, type AgentExecutionHold } from '../agentRunAdmissionHold.js';
-import { planAgentRunPlacement } from './agentRunPlacement.js';
+import { AgentRunnerListAdmissionError, planAgentRunPlacement } from './agentRunPlacement.js';
 import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
 import logger from '../../utils/logger.js';
 
@@ -411,18 +411,20 @@ export async function runAgent(
     const listed = resolveAgentRunnerList(config);
     const resolved = await withAgentRunNetworkRequirement(spec, options);
     const admission = !options.costCapExempt && listed.length > 1 ? await loadAdmission() : undefined;
+    // Capacity is measured only by admission: without it a list could never spill, so it is refused, not silently pinned to its first runner.
+    if (admission && !admission.config) throw new AgentRunnerListAdmissionError(spec, listed.map(entry => entry.runner.id));
     const placement = await planAgentRunPlacement({ listed, config: config ?? null, spec: resolved, options }, {
         runtimeFor: runtimeForRunner,
         assertSupports: assertAgentRuntimeSupports,
         assertRuntimePackages: (runtime, prepared) => assertRuntimePackagesSupported(runtime, prepared, loadRuntimePackagesOnce()),
         extensionSupportKey: async (runner, filter) => {
             const { extensionRuntimeSupport, extensionRuntimeSupportKey } = await import('../../extensions/extensionRuntimeSupport.js');
-            return extensionRuntimeSupportKey(await extensionRuntimeSupport({ runtime: runner.id }, filter.networkMode));
+            return extensionRuntimeSupportKey(await extensionRuntimeSupport({ runtime: runner.id }, filter.networkMode), filter.classes);
         },
         requireAdmission: !!admission?.config,
     });
     if (placement.candidates.length === 1 || !admission?.config) {
-        // One capable runner, or nothing to measure room by: the first capable runner, admitted as before.
+        // One capable runner, or a probe outside admission: the first capable runner, admitted as before.
         const [{ runner, runtime, mode }] = placement.candidates;
         await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1 });
         const hold = await admitDispatchedRun(runtime, runner, spec, options);
