@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { PlanStartExecution, PlanStartRequest } from '@propr/core';
+import type { McpPrincipal } from './policy.js';
 import { McpError } from './config.js';
 import type { McpGrant } from './oauth.js';
 import { McpOperations } from './operations.js';
@@ -24,6 +26,12 @@ export function setMcpStartContext(resolver: (() => Promise<McpStartContext | nu
  * The call's idempotency key is the start's execution identity, so a claim recovered after its
  * process stopped replays the receipt of a call that already ran instead of starting the plan again;
  * a receipt whose invocation was interrupted reports an unknown outcome (a refusal the owner is told of).
+ *
+ * A recovered start that had dispatched some of its issues and not others (`remainingIssues`) starts
+ * only those: the execution receipts its interrupted run took for them are released (they were never
+ * dispatched, and would refuse any new start of them), and the call is made for them alone, under a
+ * key of its own per remaining set. A refusal of it names the issues that did start and the ones that
+ * did not, whose receipts stay released so they can be started again.
  */
 export async function runStoredMcpStart(draftId: string, request: PlanStartRequest, execution: PlanStartExecution): Promise<void> {
   const context = resolveContext ? await resolveContext() : null;
@@ -35,18 +43,62 @@ export async function runStoredMcpStart(draftId: string, request: PlanStartReque
     ownerId: request.requestedBy.userId, grantId, grant: (request.requestedBy as { grant?: McpGrant }).grant ?? null,
   });
   // Not the original call's key (its receipt recorded the waiting answer): one per execution of the stored start.
-  const idempotencyKey = `plan-start-${execution.claimId}`;
-  if (execution.recovered) {
-    const operations = new McpOperations(context.deps.db);
-    const receipt = await context.deps.db('mcp_operations')
-      .where({ owner_id: principal.user.id, grant_id: principal.grant.id, idempotency_key: idempotencyKey }).first('id') as { id?: string } | undefined;
-    if (receipt?.id) await operations.markInterruptedInvocations(principal, receipt.id);
-  }
-  const presented = await executeTool(tool, { ...request.args, planId: draftId, idempotencyKey }, principal, context.deps);
+  const remaining = execution.remainingIssues?.length ? execution.remainingIssues : null;
+  const idempotencyKey = remaining ? remainingIssuesKey(execution.claimId, remaining) : `plan-start-${execution.claimId}`;
+  if (execution.recovered) await markInterrupted(context.deps, principal, idempotencyKey);
+  if (remaining) await releaseInterruptedIssueReceipts(context.deps, { principal, draftId, claimId: execution.claimId, issues: remaining });
+  const args = remaining ? { ...request.args, issues: remaining } : request.args;
+  const presented = await executeTool(tool, { ...args, planId: draftId, idempotencyKey }, principal, context.deps);
   const data = presented.data as { state?: string; result?: { error?: { code?: string; message?: string }; status?: string } | null };
-  if (data.state === 'failed' || data.state === 'unknown') {
-    const error = data.result?.error;
-    throw Object.assign(new Error(error?.message || 'The plan start failed.'), { code: error?.code || 'START_FAILED' });
-  }
+  if (data.state === 'failed' || data.state === 'unknown') throw startRefusal(request, remaining, data.result?.error);
   if (data.result?.status === 'waiting') throw Object.assign(new Error('A prerequisite plan has not landed.'), { code: 'PLAN_WAITING' });
+}
+
+/** Marks the receipt of an interrupted call under this key, so replaying it reports an unknown outcome. */
+async function markInterrupted(deps: ToolDeps, principal: McpPrincipal, idempotencyKey: string): Promise<void> {
+  const receipt = await deps.db('mcp_operations')
+    .where({ owner_id: principal.user.id, grant_id: principal.grant.id, idempotency_key: idempotencyKey }).first('id') as { id?: string } | undefined;
+  if (receipt?.id) await new McpOperations(deps.db).markInterruptedInvocations(principal, receipt.id);
+}
+
+/** The refusal of a stored start; for a partly started request it names the issues that started and the ones that did not. */
+function startRefusal(request: PlanStartRequest, remaining: number[] | null, error?: { code?: string; message?: string }): Error {
+  const message = error?.message || 'The plan start failed.';
+  return Object.assign(new Error(remaining ? `${startedBefore(request, remaining)}${message}` : message), { code: error?.code || 'START_FAILED' });
+}
+
+/** The key of the call that starts the issues an interrupted start left: one per claim and remaining set. */
+function remainingIssuesKey(claimId: string, remaining: number[]): string {
+  return `plan-start-${claimId}.rest-${createHash('sha256').update(remaining.join(',')).digest('hex').slice(0, 16)}`;
+}
+
+/** The refusal's prefix for a partly started request: which issues started before the interruption, and which did not. */
+function startedBefore(request: PlanStartRequest, remaining: number[]): string {
+  const selected = Array.isArray(request.args.issues) ? (request.args.issues as unknown[]).map(Number) : [];
+  const started = selected.filter(issue => !remaining.includes(issue));
+  const list = (issues: number[]) => issues.map(issue => `#${issue}`).join(', ');
+  return `The start was interrupted after starting ${list(started) || 'some issues'}; ${list(remaining)} did not start and can be started again: `;
+}
+
+/**
+ * Releases the execution receipts (`mcp_records` issue_execution) of issues the interrupted start
+ * never dispatched, when a call made for this claim holds them. A receipt of any other call is kept.
+ */
+async function releaseInterruptedIssueReceipts(deps: ToolDeps, { principal, draftId, claimId, issues }: {
+  principal: McpPrincipal; draftId: string; claimId: string; issues: number[];
+}): Promise<void> {
+  const prefix = `plan-start-${claimId}`;
+  const operations = await deps.db('mcp_operations').where({ owner_id: principal.user.id, grant_id: principal.grant.id })
+    .where('idempotency_key', 'like', `${prefix}%`).select('id', 'idempotency_key') as Array<{ id: string; idempotency_key: string }>;
+  const owned = new Set(operations.filter(operation => operation.idempotency_key === prefix || operation.idempotency_key.startsWith(`${prefix}.`))
+    .map(operation => operation.id));
+  if (!owned.size) return;
+  const records = await deps.db('mcp_records').where({ kind: 'issue_execution' })
+    .whereIn('id', issues.map(issue => `${draftId}:${issue}`)).select('id', 'value') as Array<{ id: string; value: string }>;
+  for (const record of records) {
+    const receipt = deps.policy.oauth.store.unseal<{ operationId?: string }>(record.value);
+    if (receipt.operationId && owned.has(receipt.operationId)) {
+      await deps.db('mcp_records').where({ kind: 'issue_execution', id: record.id, value: record.value }).delete();
+    }
+  }
 }

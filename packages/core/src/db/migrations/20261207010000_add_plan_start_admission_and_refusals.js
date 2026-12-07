@@ -1,8 +1,8 @@
 // Plan start admission and owed start refusals.
 //
-// `task_drafts.start_admission`: the token of a start that passed the waiting branch (its
-// prerequisites had all landed) and may now dispatch: JSON `{ id, admittedAt }`. While it is
-// within its lease, the plan's prerequisites cannot change; a refused start clears it.
+// `task_drafts.start_admission`: the admissions of starts that passed the waiting branch (their
+// prerequisites had all landed) and may now dispatch: a JSON array of `{ id, admittedAt }`. While
+// any is within its lease, the plan's prerequisites cannot change; a refused start removes its own.
 //
 // `task_drafts.start_refusals`: refused automatic starts whose `plan` / `start_refused` event or
 // Inbox notification has not been recorded yet (JSON array). The recovery sweep finishes them.

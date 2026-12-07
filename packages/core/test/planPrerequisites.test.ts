@@ -305,10 +305,58 @@ test('a claim interrupted after its start dispatched is released without startin
     await land(A);
     await leaveInterruptedClaim({ id: 'claim-dispatched', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
     await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    await database('plan_issues').where({ draft_id: B, issue_number: 12 }).update({ status: 'in_review' });
     assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
     assert.equal(started.length, 0, 'the dispatched start is not run twice');
     assert.equal(await waiting.getPlanStartClaim(B), null);
     assert.equal((await planEvents('start_refused')).length, 0);
+});
+
+const directStart = (issues: number[]) => ({ ...mcpStart(issues), args: { ...mcpStart(issues).args, useEpic: false, epicExecution: undefined } });
+
+test('a direct start interrupted after its first dispatch starts only the issues it left, and keeps its claim until they start', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, directStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-partial', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    // Issue 11 was dispatched; the process stopped before dispatching 12.
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    let claimDuringRun: unknown = null;
+    waiting.setPlanStartRunner(async (draftId, request, execution) => {
+        claimDuringRun = await waiting.getPlanStartClaim(B);
+        await runner(draftId, request, execution);
+    });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-partial', recovered: true, remainingIssues: [12] }],
+        'the undispatched issue is started, not discharged with the dispatched one');
+    assert.deepEqual(started[0].request.args.issues, [11, 12], 'the runner receives the stored request');
+    assert.equal((claimDuringRun as { id?: string } | null)?.id, 'claim-partial', 'the claim is kept while the rest start');
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+    // A refused remainder is recorded and notified, not silently dropped.
+    started = [];
+    await storeInterruptedClaim(directStart([11, 12]), { id: 'claim-partial-refused', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    refuseWith = Object.assign(new Error('Issue #12 could not start.'), { code: 'PREFLIGHT_FAILED' });
+    waiting.setPlanStartRunner(runner);
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'refused');
+    assert.equal((await planEvents('start_refused')).length, 1);
+    assert.equal(await waiting.getPlanStartClaim(B), null);
+});
+
+test('a parallel epic execution holding the selected issues is no evidence that each was dispatched', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11, 12]));
+    waiting.uninstallPlanPrerequisiteStarts();
+    await land(A);
+    await leaveInterruptedClaim({ id: 'claim-parallel', claimedAt: longAgo(), pendingIssues: [11, 12], executionId: null });
+    // The parallel execution is created before its issues are dispatched; the process stopped after dispatching 11.
+    await database('epic_execution_queues').insert({ draft_id: B, execution_id: 'exec-parallel', repository: 'acme/app', issues: '[11,12]', status: 'active',
+        parallel: true, created_at: Date.now(), updated_at: Date.now() });
+    await database('epic_execution_queue_issues').insert([{ draft_id: B, execution_id: 'exec-parallel', issue_number: 11, position: 0, created_at: Date.now(), updated_at: Date.now() },
+        { draft_id: B, execution_id: 'exec-parallel', issue_number: 12, position: 1, created_at: Date.now(), updated_at: Date.now() }]);
+    await database('plan_issues').where({ draft_id: B, issue_number: 11 }).update({ status: 'processing' });
+    assert.equal(await waiting.startWaitingPlan(B, { database, log }), 'started');
+    assert.deepEqual(started.map(start => start.execution), [{ claimId: 'claim-parallel', recovered: true, remainingIssues: [12] }]);
 });
 
 test('a claim whose issue was only closed meanwhile is no evidence of a dispatch, and is recovered', async () => {
@@ -379,12 +427,37 @@ test('prerequisites cannot change while a start is admitted or claimed; a releas
     // A lapsed admission (its process stopped) no longer holds the plan.
     await prerequisites.setPlanPrerequisites(B, [A, C], { canRead, now: () => Date.now() + PLAN_START_ADMISSION_LEASE_MS + 1 });
     await prerequisites.setPlanPrerequisites(B, [A], { canRead, now: () => Date.now() + PLAN_START_ADMISSION_LEASE_MS + 1 });
-    // A refused start releases its admission.
+    // A refused start releases its admission (the first start's is given up too: admissions are kept side by side).
+    assert.ok(!gate.waiting && gate.release);
+    await gate.release!();
     const next = await waiting.gateWaitingPlanStart(B, mcpStart([11]));
     await assert.rejects(prerequisites.setPlanPrerequisites(B, [], { canRead }), { code: 'PLAN_START_IN_PROGRESS' });
     assert.ok(!next.waiting && next.release);
     await next.release!();
     assert.deepEqual(await prerequisites.setPlanPrerequisites(B, [], { canRead }), []);
+});
+
+test('a second start refused before dispatch does not lift the admission of a first start still preparing its dispatch', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A], { canRead });
+    await land(A);
+    // Start A is admitted and awaits its preparation; start B is admitted beside it.
+    const first = await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    const second = await waiting.gateWaitingPlanStart(B, mcpStart([12]));
+    assert.ok(!first.waiting && first.release && !second.waiting && second.release);
+    assert.notEqual(first.admission, second.admission);
+    // B is refused (say its preflight fails) and gives its admission up.
+    await second.release!();
+    // A still holds the plan: the prerequisite it did not check cannot be added under it.
+    await assert.rejects(prerequisites.setPlanPrerequisites(B, [A, C], { canRead }), { code: 'PLAN_START_IN_PROGRESS' });
+    assert.deepEqual((await prerequisites.listPlanPrerequisites(B)).map(prerequisite => prerequisite.planId), [A]);
+    // Releasing in the other order behaves the same; once both are released the prerequisites can change.
+    const third = await waiting.gateWaitingPlanStart(B, mcpStart([12]));
+    await first.release!();
+    await assert.rejects(prerequisites.setPlanPrerequisites(B, [A, C], { canRead }), { code: 'PLAN_START_IN_PROGRESS' });
+    assert.ok(!third.waiting && third.release);
+    await third.release!();
+    assert.equal((await database('task_drafts').where({ draft_id: B }).first('start_admission')).start_admission, null);
+    await prerequisites.setPlanPrerequisites(B, [A, C], { canRead });
 });
 
 test('a claimed automatic start fences prerequisite changes while it runs, and its claim checks the prerequisites again', async () => {

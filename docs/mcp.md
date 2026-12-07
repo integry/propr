@@ -501,7 +501,9 @@ recovery sweep, without running the refused start again. The recovery sweep star
 it finds was not acted on, and finishes an automatic start interrupted by a
 stop: the request stays stored until the start's outcome is recorded, and the
 recovery reuses the same idempotency key, so a call that already ran is
-replayed, not repeated. `cancel_plan_start` does not cancel a start that is
+replayed, not repeated. A start interrupted after dispatching some of its
+issues and not others starts only the rest: their execution receipts from the
+interrupted call are released and `implement_plan` runs for them alone. `cancel_plan_start` does not cancel a start that is
 already running. When every prerequisite has already landed,
 `implement_plan` behaves exactly as without prerequisites.
 

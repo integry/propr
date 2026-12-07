@@ -4,10 +4,16 @@
  * A start that passes the waiting branch (every prerequisite has landed) is admitted in the same
  * transaction that read the prerequisites, under the plan row's lock, and the admission is stored
  * on the plan (`task_drafts.start_admission`). A prerequisite change takes the same lock and is
- * refused while an admission is within its lease or a stored start is claimed (being run by the
+ * refused while any admission is within its lease or a stored start is claimed (being run by the
  * automatic start), so a prerequisite added after the check cannot be skipped by the start the
  * check let through. A refused start releases its admission; an accepted one leaves it to lapse,
  * by which time the plan has started and its prerequisites are frozen anyway.
+ *
+ * Several starts can be admitted at once (two callers, or a caller and the automatic start), and
+ * each is still running until it dispatches or is refused, so every admission is kept: a new one
+ * is added beside the live ones (lapsed ones are dropped), and a release removes only its own.
+ * Otherwise a second start refused before dispatch would, by releasing, lift the fence of a first
+ * one still preparing its dispatch.
  */
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
@@ -19,16 +25,6 @@ export const PLAN_START_ADMISSION_LEASE_MS = 10 * 60_000;
 
 interface StoredAdmission { id: string; admittedAt: string }
 
-function parseAdmission(raw: unknown): StoredAdmission | null {
-    if (typeof raw !== 'string' || !raw) return null;
-    try {
-        const parsed = JSON.parse(raw) as StoredAdmission;
-        return parsed && typeof parsed.id === 'string' && typeof parsed.admittedAt === 'string' ? parsed : null;
-    } catch {
-        return null;
-    }
-}
-
 /** Reads the plan row under its lock (a no-op lock on SQLite, whose writers are serialized). */
 export async function lockPlanRow<T extends Record<string, unknown>>(trx: Knex, draftId: string, columns: string[]): Promise<T | undefined> {
     const query = trx('task_drafts').where({ draft_id: draftId });
@@ -36,17 +32,54 @@ export async function lockPlanRow<T extends Record<string, unknown>>(trx: Knex, 
     return (client.includes('sqlite') ? query : query.forUpdate()).first(columns) as Promise<T | undefined>;
 }
 
-/** Stores a new admission for the plan (replacing a lapsed or earlier one) and returns its token. */
-export async function admitPlanStart(trx: Knex, draftId: string, now: () => number = Date.now): Promise<string> {
-    const token = JSON.stringify({ id: randomUUID(), admittedAt: new Date(now()).toISOString() } satisfies StoredAdmission);
-    await trx('task_drafts').where({ draft_id: draftId }).update({ start_admission: token });
-    return token;
+/** The stored admissions: a JSON array, or one admission as stored before admissions were kept side by side. */
+function parseAdmissions(raw: unknown): StoredAdmission[] {
+    if (typeof raw !== 'string' || !raw) return [];
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return [];
+    }
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    return entries.filter((entry): entry is StoredAdmission => Boolean(entry) && typeof (entry as StoredAdmission).id === 'string'
+        && typeof (entry as StoredAdmission).admittedAt === 'string');
 }
 
-/** Releases an admission (compare-and-swap: a newer admission is kept). Never throws. */
+function live(admission: StoredAdmission, now: () => number): boolean {
+    return now() - Date.parse(admission.admittedAt) < PLAN_START_ADMISSION_LEASE_MS;
+}
+
+function serializeAdmissions(admissions: StoredAdmission[]): string | null {
+    return admissions.length ? JSON.stringify(admissions) : null;
+}
+
+/**
+ * Adds an admission for the plan beside the live ones (dropping lapsed ones) and returns its token.
+ * Runs in the transaction that locked the plan row (`lockPlanRow`), so concurrent admissions and
+ * releases are serialized and none is lost.
+ */
+export async function admitPlanStart(trx: Knex, draftId: string, now: () => number = Date.now): Promise<string> {
+    const admission: StoredAdmission = { id: randomUUID(), admittedAt: new Date(now()).toISOString() };
+    const row = await trx('task_drafts').where({ draft_id: draftId }).first('start_admission') as { start_admission?: unknown } | undefined;
+    const kept = parseAdmissions(row?.start_admission).filter(existing => live(existing, now));
+    await trx('task_drafts').where({ draft_id: draftId }).update({ start_admission: serializeAdmissions([...kept, admission]) });
+    return JSON.stringify(admission);
+}
+
+/** Releases one admission under the plan row's lock; every other admission is kept. Never throws. */
 export async function releasePlanStartAdmission(draftId: string, token: string, { database = db }: { database?: Knex } = {}): Promise<void> {
+    const released = parseAdmissions(token)[0];
+    if (!released) return;
     try {
-        await database('task_drafts').where({ draft_id: draftId, start_admission: token }).update({ start_admission: null });
+        await database.transaction(async trx => {
+            const row = await lockPlanRow<{ start_admission?: unknown }>(trx, draftId, ['start_admission']);
+            if (!row) return;
+            const admissions = parseAdmissions(row.start_admission);
+            const kept = admissions.filter(admission => admission.id !== released.id);
+            if (kept.length === admissions.length) return;
+            await trx('task_drafts').where({ draft_id: draftId }).update({ start_admission: serializeAdmissions(kept) });
+        });
     } catch (error) {
         logger.warn({ draftId, error: (error as Error)?.message ?? String(error) }, 'Failed to release a plan start admission; it lapses with its lease');
     }
@@ -63,11 +96,10 @@ function claimedStart(raw: unknown): boolean {
 }
 
 /**
- * Whether a start of the plan is in progress, judged from its locked row: an admission within its
+ * Whether a start of the plan is in progress, judged from its locked row: any admission within its
  * lease, or a claimed stored start.
  */
 export function planStartInProgress(row: { start_admission?: unknown; pending_start?: unknown }, now: () => number = Date.now): boolean {
     if (claimedStart(row.pending_start)) return true;
-    const admission = parseAdmission(row.start_admission);
-    return Boolean(admission && now() - Date.parse(admission.admittedAt) < PLAN_START_ADMISSION_LEASE_MS);
+    return parseAdmissions(row.start_admission).some(admission => live(admission, now));
 }

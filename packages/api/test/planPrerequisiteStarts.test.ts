@@ -416,6 +416,56 @@ test('a prerequisite added while an admitted start is under way is refused, not 
   assert.deepEqual((await core.listPlanPrerequisites(planB)).map(prerequisite => prerequisite.planId), [planA]);
 });
 
+test('a second start refused before dispatch keeps the admission of a first start still under way', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await land(planA);
+  let second: unknown = null;
+  let edit: unknown = null;
+  onDispatch = async () => {
+    onDispatch = null;
+    // While the first start is dispatching, a second start of the same issue passes the waiting branch and is refused.
+    second = await implement({ idempotencyKey: 'start-b-2', issues: [10] }).then(() => 'started', (error: { code?: string }) => error.code);
+    edit = await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-2', expectedRevision: await revisionOf(planB), dependsOnPlans: [planA, planC] })
+      .then(() => 'changed', (error: { code?: string }) => error.code);
+  };
+  await implement({ issues: [10] });
+  assert.equal(second, 'IMPLEMENTATION_ALREADY_REQUESTED');
+  assert.equal(edit, 'PLAN_START_IN_PROGRESS', 'the refused second start did not lift the first start\'s admission');
+  assert.deepEqual(dispatches, [10]);
+  assert.deepEqual((await core.listPlanPrerequisites(planB)).map(prerequisite => prerequisite.planId), [planA]);
+});
+
+test('a direct MCP start interrupted after its first dispatch starts the issue it left once recovered, under its own receipt', async () => {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement({ useEpic: false, autoMerge: false, runUltrafix: false });
+  core.uninstallPlanPrerequisiteStarts();
+  await land(planA);
+  const request = (await core.getPendingPlanStart(planB))!;
+  const row = await database('task_drafts').where({ draft_id: planB }).first('pending_start');
+  const claimed = (claimedAt: number) => JSON.stringify({ ...JSON.parse(row.pending_start),
+    claim: { id: 'claim-partial', claimedAt: new Date(claimedAt).toISOString(), pendingIssues: [10, 20], executionId: null } });
+  await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(Date.now()) });
+  // The automatic start dispatches issue 10, then its process stops before issue 20 is dispatched.
+  let stopped = false;
+  onDispatch = async () => {
+    if (dispatches.length === 1) { stopped = true; await new Promise(() => {}); }
+  };
+  void runStoredMcpStart(planB, request, { claimId: 'claim-partial', recovered: false });
+  for (let attempt = 0; attempt < 100 && !stopped; attempt++) await settle();
+  assert.equal(stopped, true);
+  onDispatch = null;
+  assert.deepEqual(dispatches, [10]);
+  assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first(), 'the interrupted call holds issue 20\'s receipt');
+  // Its claim's lease lapses.
+  await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(Date.now() - core.PLAN_START_CLAIM_LEASE_MS - 1000) });
+  assert.equal(await core.startWaitingPlan(planB), 'started');
+  assert.deepEqual(dispatches, [10, 20], 'issue 20 is started; issue 10 is not started again');
+  assert.equal(await core.getPlanStartClaim(planB), null);
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  await core.reconcileEpicExecutionQueues();
+  assert.deepEqual(dispatches, [10, 20]);
+});
+
 test('a start refused after the waiting branch admitted it lets the plan\'s prerequisites change again', async () => {
   await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
   await land(planA);
