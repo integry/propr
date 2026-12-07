@@ -28,7 +28,7 @@ import { ensureBootSecrets, flyLaunchEnablesMcp } from './flyLaunch/bootSecrets.
 import { applyLaunchEnv, launchPublicUrl, readLaunchConfig, setupRequired, writeLaunchConfig } from './flyLaunch/launchConfig.js';
 import { createLaunchStore, launchStoreDir } from './flyLaunch/launchStore.js';
 import { createSetupAccess } from './flyLaunch/setupAccess.js';
-import { announceSetupCode } from './flyLaunch/setupCodeAnnouncer.js';
+import { announceSetupCode, reportClaims } from './flyLaunch/setupCodeAnnouncer.js';
 import { runSetupWizard } from './flyLaunch/setupWizard.js';
 
 const log = (message: string): void => console.log(message);
@@ -49,7 +49,8 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
         const announcer = announceSetupCode({ access, publicUrl, log });
         try {
             config = await runSetupWizard({
-                store, access, publicUrl, dashboardSession,
+                // A claim stops the reprints at once and is reported a single time.
+                store, access: reportClaims(access, announcer), publicUrl, dashboardSession,
                 controlPlaneApp: env.FLY_APP_NAME?.trim(),
                 // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
                 ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),

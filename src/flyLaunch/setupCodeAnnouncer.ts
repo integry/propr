@@ -8,14 +8,17 @@
  * interval so it stays near the end of the logs.
  *
  * The plain code is kept only in memory (setupAccess.ts stores its hash) and
- * dropped as soon as the instance is claimed or the announcer stops. The
- * timer is unref'd, so it never keeps the process alive.
+ * dropped as soon as the instance is claimed or the announcer stops. A
+ * successful claim through `reportClaims` stops the announcer at once, not at
+ * the next interval. The timer is unref'd, so it never keeps the process alive.
  */
 import { formatSetupCode, type SetupAccess } from './setupAccess.js';
 
 export const SETUP_CODE_REPRINT_INTERVAL_MS = 60_000;
 
 export interface SetupCodeAnnouncer {
+    /** The code was claimed: stop reprinting, forget the code and say so once. */
+    claimed(): void;
     /** Stop reprinting and forget the code (wizard finished or shutting down). */
     stop(): void;
 }
@@ -46,16 +49,12 @@ export function announceSetupCode(options: AnnounceSetupCodeOptions): SetupCodeA
     let code = access.issueCode();
     if (!code) {
         log(claimedSetupMessage(publicUrl));
-        return { stop() {} };
+        return { claimed() {}, stop() {} };
     }
     printBanner(log, code, publicUrl);
     let timer: NodeJS.Timeout | undefined = setInterval(() => {
         if (!code) return;
-        if (access.claimed()) {
-            stop();
-            log(claimedSetupMessage(publicUrl));
-            return;
-        }
+        if (access.claimed()) return claimed();
         printBanner(log, code, publicUrl);
     }, options.intervalMs ?? SETUP_CODE_REPRINT_INTERVAL_MS);
     timer.unref();
@@ -64,5 +63,27 @@ export function announceSetupCode(options: AnnounceSetupCodeOptions): SetupCodeA
         timer = undefined;
         code = null;
     }
-    return { stop };
+    function claimed(): void {
+        // Only while still announcing: once stopped (or already reported) there is nothing to say.
+        if (!code) return;
+        stop();
+        log(claimedSetupMessage(publicUrl));
+    }
+    return { claimed, stop };
+}
+
+/**
+ * The same access, whose successful claims stop the announcer immediately:
+ * the code is dropped, the timer cleared and the claim reported once, even
+ * when the wizard finishes before the next interval.
+ */
+export function reportClaims<T extends Pick<SetupAccess, 'claim'>>(access: T, announcer: Pick<SetupCodeAnnouncer, 'claimed'>): T {
+    return {
+        ...access,
+        claim(code: string) {
+            const result = access.claim(code);
+            if (result.ok) announcer.claimed();
+            return result;
+        },
+    };
 }

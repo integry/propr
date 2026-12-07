@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import { createLaunchStore } from '../src/flyLaunch/launchStore.ts';
 import { createSetupAccess, formatSetupCode, SETUP_ACCESS_FILE } from '../src/flyLaunch/setupAccess.ts';
-import { announceSetupCode, SETUP_CODE_REPRINT_INTERVAL_MS } from '../src/flyLaunch/setupCodeAnnouncer.ts';
+import { announceSetupCode, reportClaims, SETUP_CODE_REPRINT_INTERVAL_MS } from '../src/flyLaunch/setupCodeAnnouncer.ts';
 
 const URL = 'https://propr-test.fly.dev';
 const CLAIMED = `fly-launch: setup at ${URL}/setup was already claimed by a browser; continue there`;
@@ -44,7 +44,7 @@ function start(store = freshStore()) {
     const base = createSetupAccess(store);
     const access = { ...base, issueCode: () => (issued = base.issueCode()) };
     const announcer = announceSetupCode({ access, publicUrl: URL, log: line => lines.push(line) });
-    return { store, access: base, announcer, lines, code: issued as string | null };
+    return { store, access: base, wizardAccess: reportClaims(base, announcer), announcer, lines, code: issued as string | null };
 }
 
 test('the banner is printed at boot and again after each interval with the same code', () => {
@@ -69,6 +69,36 @@ test('reprinting stops after a successful claim, which is reported once', () => 
     assert.deepEqual(lines, [...banner(code), ...banner(code), CLAIMED]);
     mock.timers.tick(SETUP_CODE_REPRINT_INTERVAL_MS * 5);
     assert.deepEqual(lines, [...banner(code), ...banner(code), CLAIMED]);
+});
+
+test('a claim between intervals stops reprinting at once and is reported before the wizard finishes', () => {
+    const { lines, code, wizardAccess, announcer } = start();
+    assert.ok(code);
+    const cleared = mock.method(globalThis, 'clearInterval');
+    mock.timers.tick(SETUP_CODE_REPRINT_INTERVAL_MS / 2);
+    assert.equal(wizardAccess.claim('WRONG-CODE-0000').ok, false);
+    assert.deepEqual(lines, banner(code), 'a wrong code changes nothing');
+    assert.equal(wizardAccess.claim(code).ok, true);
+    assert.deepEqual(lines, [...banner(code), CLAIMED], 'reported right away, not at the next interval');
+    assert.equal(cleared.mock.callCount(), 1, 'the reprint timer is cleared');
+    // The wizard finishes before the next interval would have fired.
+    wizardAccess.close();
+    announcer.stop();
+    announcer.claimed();
+    mock.timers.tick(SETUP_CODE_REPRINT_INTERVAL_MS * 5);
+    assert.deepEqual(lines, [...banner(code), CLAIMED]);
+    assert.equal(cleared.mock.callCount(), 1);
+    cleared.mock.restore();
+});
+
+test('a claim through the wizard is reported once even when the interval also sees it', () => {
+    const { lines, code, wizardAccess } = start();
+    assert.ok(code);
+    mock.timers.tick(SETUP_CODE_REPRINT_INTERVAL_MS - 1);
+    assert.equal(wizardAccess.claim(code).ok, true);
+    assert.equal(wizardAccess.claim(code).ok, false, 'already claimed');
+    mock.timers.tick(SETUP_CODE_REPRINT_INTERVAL_MS * 3);
+    assert.deepEqual(lines, [...banner(code), CLAIMED]);
 });
 
 test('reprinting stops once the wizard closes', () => {
