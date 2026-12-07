@@ -19,11 +19,14 @@ const runnerMock = await mock.module('../../core/src/services/agentTankBundledRu
   namedExports: {
     buildBundledAgentTankConfig: () => '',
     canRunBundledAgentTank: async () => true,
+    bundledAgentTankAvailability: async () => ({ usable: true, agents: 1, transports: ['docker'] }),
+    getBundledAgentTankProbeIssue: () => undefined,
     parseBundledAgentTankOutput: () => ({}),
     getCachedBundledStatuses: () => bundledSnapshot,
     getBundledStatusesForDelta: () => bundledSnapshot,
     getBundledStatusForAlias: () => undefined,
     clearBundledAgentTankCache: () => {},
+    isBundledRefreshDeferred: () => false,
     scheduleBundledRefresh: () => {},
     refreshBundledStatuses: async () => {
       bundledReads += 1;

@@ -33,6 +33,8 @@ import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import { upsertEnvVars } from "../utils/envFile.js";
 import { checkIdleShutdown } from "./idleShutdownCheck.js";
+import { checkAgentTankBundled } from "./agentTankBundledCheck.js";
+import { getAgentTank, getAgentTankBundledSupport } from "../api/agentTank.js";
 import { printOutput } from "../utils/index.js";
 import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, checkStackAgentHealth, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
 import type { PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
@@ -621,6 +623,14 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
     if (process.env[key] !== undefined) idleEnv[key] = process.env[key];
   }
   for (const r of await checkIdleShutdown(idleEnv, readStatus)) emit(r);
+
+  // 7e. Bundled Agent Tank: whether the running stack can run its usage probe
+  // (a Docker daemon, or the agents' Sprites / Fly Machines runtime).
+  for (const r of await checkAgentTankBundled(async () => {
+    const client = await createApiClient({ defaultTimeout: 1000 });
+    const { mode } = await getAgentTank(client);
+    return { mode, support: mode === "bundled" ? await getAgentTankBundledSupport(client) : undefined };
+  })) emit(r);
 
   // 8. User whitelist — warn when no whitelist is configured for non-demo stacks
   const proprDemoMode = process.env.PROPR_DEMO_MODE ?? fileEnv.PROPR_DEMO_MODE;

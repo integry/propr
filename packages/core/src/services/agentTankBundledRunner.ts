@@ -26,6 +26,14 @@ import {
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { bundledDockerAvailable } from './agentTankBundledTransport.js';
+import {
+    evaluateBundledAvailability,
+    PROBEABLE_CLAUDE_STATUSES,
+    resetRemoteBundledProbes,
+    runRemoteBundledProbes,
+    type BundledAgentTankAvailability,
+} from './agentTankBundledRemote.js';
 
 /**
  * A bundled refresh starts a container and drives interactive `/usage` calls
@@ -118,6 +126,8 @@ export interface BundledAgentTankEntry {
 
 /** A generated config entry together with the bind source that feeds it. */
 interface BundledCredentialSource {
+    /** The configured agent the credentials belong to (decides the runtime a remote probe uses). */
+    agent: AgentConfig;
     /**
      * Credential directory as the *Docker daemon* sees it - the deployment's
      * host mapping, which is not necessarily a path in this process's
@@ -127,10 +137,20 @@ interface BundledCredentialSource {
     entry: BundledAgentTankEntry;
 }
 
+/** A run that started nothing (remote probe throttled, capacity busy, idle drain): the cache stays as it is. */
+const SKIPPED = 'skipped' as const;
+type BundledRunOutcome = BundledRunResult | undefined | typeof SKIPPED;
+
 let cached: CachedSnapshot | undefined;
 // Coalesces concurrent refresh requests onto a single container run. Without
 // this, the sidebar poll and a task's post-call probe could each spawn one.
-let inFlight: Promise<BundledRunResult | undefined> | undefined;
+let inFlight: Promise<BundledRunOutcome> | undefined;
+/** Whether the run in flight includes a remote probe (slow: callers read the cache instead of waiting it out). */
+let inFlightRemote = false;
+/** Why the last run produced no snapshot, for Settings and `propr doctor`. */
+let lastProbeIssue: string | undefined;
+/** The last refresh started no probe (remote interval, capacity, idle drain) or was not waited for. */
+let lastRefreshDeferred = false;
 
 function timeoutMs(): number {
     const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS || '', 10);
@@ -338,6 +358,7 @@ async function collectBundledAgents(): Promise<BundledCredentialSource[]> {
         if (!credentialSourceIsUsable(agent, hostPath)) continue;
         seen.add(provider);
         sources.push({
+            agent,
             hostPath,
             entry: { provider, alias: agent.alias, configPath: containerConfigPath },
         });
@@ -346,26 +367,42 @@ async function collectBundledAgents(): Promise<BundledCredentialSource[]> {
     return sources;
 }
 
+export type { BundledAgentTankAvailability };
+
 /**
- * True when at least one enabled agent is an Agent Tank provider with readable
- * credentials, i.e. when bundled mode would actually report something. Used by
- * the detection banner so a fresh install with no usable agent is not nagged to
- * enable a feature that would show an empty sidebar.
+ * Whether bundled mode would actually report something: at least one enabled
+ * agent is an Agent Tank provider with credentials, and a probe can run for
+ * it - a Docker daemon, or the Sprites / Fly Machines runtime the agent uses.
+ * Starts nothing.
  */
-export async function canRunBundledAgentTank(): Promise<boolean> {
+export async function bundledAgentTankAvailability(): Promise<BundledAgentTankAvailability> {
     try {
-        return (await collectBundledAgents()).length > 0;
+        return await evaluateBundledAvailability(await collectBundledAgents(), bundledDockerAvailable());
     } catch (error) {
-        logger.debug({ error: (error as Error).message },
-            'Could not determine bundled Agent Tank eligibility');
-        return false;
+        logger.debug({ error: (error as Error).message }, 'Could not determine bundled Agent Tank eligibility');
+        return { usable: false, agents: 0, transports: [], reason: 'Could not read the agent configuration.' };
     }
 }
 
-/** Nothing to refresh, or already refreshed: the probe cannot rotate a token. */
-const PROBEABLE_CLAUDE_STATUSES = new Set<ClaudeOAuthRefreshStatus>([
-    'fresh', 'refreshed', 'unrefreshable', 'unavailable',
-]);
+/**
+ * True when bundled mode would actually report something. Used by the
+ * detection banner so a fresh install with no usable agent, or a deployment
+ * that has no way to run the probe, is not nagged to enable it.
+ */
+export async function canRunBundledAgentTank(): Promise<boolean> {
+    return (await bundledAgentTankAvailability()).usable;
+}
+
+/** Whether the last refresh deferred its measurement instead of failing (a per-call reader then stays quiet). */
+export function isBundledRefreshDeferred(): boolean {
+    return lastRefreshDeferred;
+}
+
+/** Why the last bundled run produced no snapshot, or undefined after a successful one. */
+export function getBundledAgentTankProbeIssue(): string | undefined {
+    return lastProbeIssue;
+}
+
 
 /**
  * Refresh expired Claude credentials where the rotated token can be persisted:
@@ -417,14 +454,9 @@ async function refreshClaudeCredentials(
     }
 }
 
-async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
+async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<BundledRunResult | undefined> {
+    let sources = dockerSources;
     try {
-        let sources = await collectBundledAgents();
-        if (sources.length === 0) {
-            logger.debug('Bundled Agent Tank skipped: no enabled agent has a usable credential directory');
-            return { agents: {}, aliases: {} };
-        }
-
         const image = await resolveAgentImage();
 
         // Pre-refresh expired Claude OAuth tokens in the host store before mounting
@@ -488,6 +520,7 @@ async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
             if (remaining.length === sources.length) {
                 logger.warn({ exitCode: result.exitCode, stderr: stderr.slice(0, 500) },
                     'Bundled Agent Tank run failed');
+                lastProbeIssue = `The Agent Tank container exited with code ${result.exitCode}.`;
                 return undefined;
             }
             logger.warn({ missingCredentialSources: [...missing] },
@@ -498,8 +531,37 @@ async function runBundledAgentTank(): Promise<BundledRunResult | undefined> {
         return undefined;
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Bundled Agent Tank run threw');
+        lastProbeIssue = `The Agent Tank container could not run: ${(error as Error).message}`;
         return undefined;
     }
+}
+
+
+/** Run the Docker probe when there is a daemon; otherwise one remote probe per runtime the agents use. */
+async function runBundledAgentTank(options: { operator?: boolean } = {}): Promise<BundledRunOutcome> {
+    let sources: BundledCredentialSource[];
+    try {
+        sources = await collectBundledAgents();
+    } catch (error) {
+        logger.warn({ error: (error as Error).message }, 'Bundled Agent Tank could not read the agent configuration');
+        lastProbeIssue = 'Could not read the agent configuration.';
+        return undefined;
+    }
+    if (sources.length === 0) {
+        logger.debug('Bundled Agent Tank skipped: no enabled agent has a usable credential directory');
+        return { agents: {}, aliases: {} };
+    }
+    if (bundledDockerAvailable()) return runDockerProbe(sources);
+
+    const run = await runRemoteBundledProbes(sources, options);
+    if (run.issue) lastProbeIssue = run.issue;
+    if (run.results.length > 0) {
+        return run.results.reduce<BundledRunResult>((merged, result) => ({
+            agents: { ...merged.agents, ...parseBundledAgentTankOutput(result.stdout) },
+            aliases: { ...merged.aliases, ...result.aliases },
+        }), { agents: {}, aliases: {} });
+    }
+    return run.skipped ? SKIPPED : undefined;
 }
 
 /** Cache-only read. Safe on the hot path: never spawns a container. */
@@ -546,9 +608,12 @@ export function getBundledStatusForAlias(
 /**
  * Return a fresh snapshot, reusing the cache when it is young enough and
  * coalescing concurrent callers onto one container run.
+ *
+ * `operator` marks an explicit refresh by a person (the Settings refresh
+ * button): it is not held back by the remote probe interval.
  */
 export async function refreshBundledStatuses(
-    options: { force?: boolean; phase?: 'pre-call' | 'post-call' } = {}
+    options: { force?: boolean; operator?: boolean; phase?: 'pre-call' | 'post-call' } = {}
 ): Promise<Record<string, AgentStatusResponse> | undefined> {
     if (options.phase) {
         // A run already in flight may have read provider usage before the call
@@ -581,16 +646,36 @@ export async function refreshBundledStatuses(
         if (fresh) return fresh;
     }
     if (!inFlight) {
-        inFlight = runBundledAgentTank()
+        // Decided before the run starts, so the first caller already gets the bounded wait.
+        inFlightRemote = !bundledDockerAvailable();
+        inFlight = runBundledAgentTank({ operator: options.operator })
             .then(result => {
                 // Only replace the cache on success: a transient container failure
                 // should not blank out a perfectly good recent snapshot.
-                if (result) cached = { ...result, capturedAt: Date.now() };
+                if (result && result !== SKIPPED) {
+                    cached = { ...result, capturedAt: Date.now() };
+                    lastProbeIssue = undefined;
+                }
                 return result;
             })
-            .finally(() => { inFlight = undefined; });
+            .finally(() => { inFlight = undefined; inFlightRemote = false; });
     }
-    return (await inFlight)?.agents;
+    // A remote probe may still be provisioning its Sprite: answer from the
+    // cache after the usual bound instead of holding the request for minutes.
+    const pending = Symbol('pending');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([inFlight, ...(inFlightRemote
+        ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), timeoutMs()); })] : [])])
+        .finally(() => clearTimeout(timer));
+    lastRefreshDeferred = outcome === pending || outcome === SKIPPED;
+    if (outcome === pending) {
+        if (!cached) lastProbeIssue ??= 'The first usage probe is still starting its Sprite or Machine; usage appears once it finishes.';
+        return options.force ? undefined : cached?.agents;
+    }
+    // Nothing ran: a forced caller asked for a new measurement and did not get
+    // one; anyone else gets the snapshot already held.
+    if (outcome === SKIPPED) return options.force ? undefined : cached?.agents;
+    return outcome?.agents;
 }
 
 /** Fire-and-forget refresh used by hot paths that must not await a container. */
@@ -602,4 +687,8 @@ export function scheduleBundledRefresh(): void {
 export function clearBundledAgentTankCache(): void {
     cached = undefined;
     inFlight = undefined;
+    inFlightRemote = false;
+    lastProbeIssue = undefined;
+    lastRefreshDeferred = false;
+    resetRemoteBundledProbes();
 }

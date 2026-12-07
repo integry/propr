@@ -5,6 +5,7 @@ import { observeAgentTankUsage } from './agentTankUsageEvents.js';
 import {
     getBundledStatusForAlias,
     getBundledStatusesForDelta,
+    isBundledRefreshDeferred,
     refreshBundledStatuses,
     scheduleBundledRefresh,
 } from './agentTankBundledRunner.js';
@@ -71,7 +72,12 @@ export async function refreshAgent(
     if (settings.mode === 'bundled') {
         if (phase) {
             const statuses = await refreshBundledStatuses({ phase });
-            if (!statuses) throw new Error('Bundled Agent Tank refresh failed or timed out');
+            if (!statuses) {
+                // A remote probe deferred to bound its cost is expected, like a timeout: no per-call warning.
+                throw new Error(isBundledRefreshDeferred()
+                    ? 'Agent Tank refresh timed out: the bundled usage probe is deferred'
+                    : 'Bundled Agent Tank refresh failed or timed out');
+            }
         } else {
             scheduleBundledRefresh();
         }
@@ -242,7 +248,8 @@ async function readAllStatuses(
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return undefined;
     if (settings.mode === 'bundled') {
-        const agents = await refreshBundledStatuses({ force: options.refresh === true });
+        // An explicit refresh is a person asking: it is not held back by the remote probe interval.
+        const agents = await refreshBundledStatuses({ force: options.refresh === true, operator: options.refresh === true });
         return agents ? normalizeAgentTankAgents(agents) : undefined;
     }
 

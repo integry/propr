@@ -57,4 +57,18 @@ describe('AgentTankSection', () => {
 
     expect(screen.queryByRole('status')).toBeNull();
   });
+
+  test('bundled mode shows why it cannot run, only while it is unavailable', () => {
+    const reason = 'Bundled Agent Tank runs its usage probe in a Docker container for the docker agent runtime, and no Docker daemon is reachable here.';
+    const { rerender } = render(
+      <AgentTankSection settings={settings('bundled')} onChange={vi.fn()} isAvailable={false} unavailableReason={reason} />
+    );
+    expect(screen.getByTestId('agent-tank-bundled-reason')).toHaveTextContent(reason);
+
+    rerender(<AgentTankSection settings={settings('bundled')} onChange={vi.fn()} isAvailable={false} unavailableReason={reason} isCheckingStatus />);
+    expect(screen.queryByTestId('agent-tank-bundled-reason')).toBeNull();
+
+    rerender(<AgentTankSection settings={settings('bundled')} onChange={vi.fn()} isAvailable unavailableReason={reason} />);
+    expect(screen.queryByTestId('agent-tank-bundled-reason')).toBeNull();
+  });
 });

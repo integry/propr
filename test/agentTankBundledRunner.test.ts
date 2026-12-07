@@ -174,11 +174,14 @@ beforeEach(() => {
     // The test process may itself be a container, so pin the namespace question
     // instead of letting `/.dockerenv` decide it.
     process.env.PROPR_CONTAINERIZED = '0';
+    // The Docker path: a daemon is reachable (the executor itself is mocked).
+    process.env.DOCKER_HOST = 'unix:///var/run/docker.sock';
 });
 
 afterEach(() => {
     clearBundledAgentTankCache();
     delete process.env.PROPR_CONTAINERIZED;
+    delete process.env.DOCKER_HOST;
     delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
 });
 

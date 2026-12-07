@@ -2,7 +2,7 @@ import type { Sprite } from '@fly/sprites';
 import logger from '../../../utils/logger.js';
 import {
     assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
-    REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, sizeOpenCodeLoginPty,
+    REMOTE_FILE_WRITE_SCRIPT, REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, remoteLoginFiles, sizeOpenCodeLoginPty,
     RemoteLoginCapacityError, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesProvisioning.js';
@@ -18,8 +18,10 @@ type LoginPool = Pick<SpritePool, 'acquire' | 'discard'>;
  * It gets the same provisioned CLIs and is always deleted afterwards.
  */
 export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequest,
-    { slotWaitMs = REMOTE_LOGIN_SLOT_WAIT_MS }: { slotWaitMs?: number } = {}): Promise<RemoteLoginProcess> {
+    options: { slotWaitMs?: number } = {}): Promise<RemoteLoginProcess> {
+    const slotWaitMs = request.slotWaitMs ?? options.slotWaitMs ?? REMOTE_LOGIN_SLOT_WAIT_MS;
     const directories = request.directories.map(assertRemoteLoginPath);
+    const files = remoteLoginFiles(request);
     let slot: Slot;
     try {
         slot = await pool.acquire(request.signal, {
@@ -42,6 +44,11 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
     try {
         if (directories.length > 0) {
             await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', 'mkdir', '-p', '-m', '700', ...directories], { cwd: REMOTE_LOGIN_HOME, timeout: 30_000 });
+        }
+        // Written by the agent user, so the command owns its copies; the Sprite is deleted with them.
+        for (const file of files) {
+            await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', '/bin/sh', '-c', REMOTE_FILE_WRITE_SCRIPT, 'sh',
+                file.path, file.content.toString('base64'), file.mode], { cwd: REMOTE_LOGIN_HOME, timeout: 30_000 });
         }
         const environment = remoteLoginEnvironment(request, SPRITE_LOGIN_PATH);
         // The exec size parameters alone can leave the child PTY at zero columns.

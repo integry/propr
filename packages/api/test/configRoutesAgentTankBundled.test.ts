@@ -21,17 +21,21 @@ process.env.NODE_ENV = 'test';
 const { hasAgentTankStatuses, hasUsableAgentTankStatuses, parseAgentTankStatusMap } = await import('../../core/src/services/agentTankTypes.js');
 
 let snapshot: Record<string, unknown> | undefined;
-const refreshCalls: Array<{ force?: boolean }> = [];
+const refreshCalls: Array<{ force?: boolean; operator?: boolean }> = [];
+let support: { usable: boolean; agents: number; transports: string[]; reason?: string } = { usable: true, agents: 1, transports: ['docker'] };
+let probeIssue: string | undefined;
+let mode = 'bundled';
 
 await mock.module('@propr/core', {
   namedExports: {
-    loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: 'http://0.0.0.0:3456' }),
+    loadAgentTankSettings: async () => ({ mode, enabled: mode !== 'disabled', url: 'http://0.0.0.0:3456' }),
     refreshBundledStatuses: async (options: { force?: boolean } = {}) => {
       refreshCalls.push(options);
       return snapshot;
     },
     getAgentTankStatuses: async () => snapshot,
-    canRunBundledAgentTank: async () => false,
+    bundledAgentTankAvailability: async () => support,
+    getBundledAgentTankProbeIssue: () => probeIssue,
     hasAgentTankStatuses,
     hasUsableAgentTankStatuses,
     parseAgentTankStatusMap,
@@ -96,7 +100,7 @@ test('a bundled snapshot describing a provider stays available', async () => {
   await routes.postAgentTankRefresh({} as never, refresh as never);
   assert.deepEqual(refresh.body, { success: true });
   // The status probe reuses the cache; only the operator's refresh forces a run.
-  assert.deepEqual(refreshCalls, [{}, { force: true }]);
+  assert.deepEqual(refreshCalls, [{}, { force: true, operator: true }]);
 });
 
 test('a bundled snapshot whose every provider failed is not reported as ready', async () => {
@@ -142,4 +146,59 @@ test('a provider status with no usage fields is not usable evidence', () => {
     hasUsableAgentTankStatuses({ claude: { name: 'claude', usage: { session: { percent: 0 } } } }),
     true
   );
+});
+
+test('a failed bundled run carries the reason the runner recorded', async () => {
+  const routes = createAgentTankRoutes();
+  snapshot = undefined;
+  probeIssue = 'The usage probe on sprites failed: Agent Tank exited with code 1 on Sprite propr-aux-1';
+  try {
+    const status = responseSpy();
+    await routes.getAgentTankStatus({} as never, status as never);
+    assert.deepEqual(status.body, { available: false, mode: 'bundled', reason: 'bundled_run_failed', detail: probeIssue });
+
+    const usage = responseSpy();
+    await routes.getAgentTankUsage({} as never, usage as never);
+    assert.deepEqual(usage.body, { enabled: true, mode: 'bundled', error: 'bundled_run_failed', detail: probeIssue });
+  } finally {
+    probeIssue = undefined;
+  }
+});
+
+test('without a runtime that can run the probe, status says why and starts no run', async () => {
+  const routes = createAgentTankRoutes();
+  const reason = 'Bundled Agent Tank runs its usage probe in a Docker container for the docker agent runtime, and no Docker daemon is reachable here.';
+  support = { usable: false, agents: 2, transports: [], reason };
+  refreshCalls.length = 0;
+  try {
+    const status = responseSpy();
+    await routes.getAgentTankStatus({} as never, status as never);
+    assert.deepEqual(status.body, { available: false, mode: 'bundled', reason: 'bundled_unsupported', detail: reason });
+    assert.deepEqual(refreshCalls, []);
+  } finally {
+    support = { usable: true, agents: 1, transports: ['docker'] };
+  }
+});
+
+test('detection does not offer bundled mode where no runtime can run it, and reports why', async (t) => {
+  const routes = createAgentTankRoutes();
+  const reason = 'No Docker daemon is reachable here.';
+  mode = 'disabled';
+  support = { usable: false, agents: 1, transports: [], reason };
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('unreachable'); });
+  try {
+    const detect = responseSpy();
+    await routes.getAgentTankDetect({} as never, detect as never);
+    assert.deepEqual(detect.body, {
+      detected: false, reason: 'bundled_unsupported', bundled: { supported: false, transports: [], reason },
+    });
+
+    support = { usable: true, agents: 1, transports: ['sprites'] };
+    const offered = responseSpy();
+    await routes.getAgentTankDetect({} as never, offered as never);
+    assert.deepEqual(offered.body, { detected: true, mode: 'bundled', bundled: { supported: true, transports: ['sprites'] } });
+  } finally {
+    mode = 'bundled';
+    support = { usable: true, agents: 1, transports: ['docker'] };
+  }
 });

@@ -69,6 +69,19 @@ propr tank bundled
 
 Bundled mode reports the providers it can see. A provider Agent Tank does not support is left out, and so is an agent whose credential directory does not exist **on the Docker host** — the host daemon is what resolves the mount, so a directory that is simply not visible inside the ProPR backend container still counts.
 
+#### Bundled Mode Without Docker (Sprites, Fly Machines)
+
+An instance launched on Fly has no Docker daemon (the app image carries the `docker` CLI only). There, bundled mode runs the same `agent-tank --once --json` on the agent runtime your agents use instead of in a local container:
+
+- **Sprites:** on the temporary login Sprite, which the task pool never counts — with the Free Plan's 3 Sprites, tasks keep their 2 and the probe takes the one reserved for logins. Sprite provisioning installs the pinned Agent Tank next to the agent CLIs.
+- **Fly Machines:** in a short-lived Machine from `PROPR_FLY_IMAGE`, only while another Machine stays free under `PROPR_FLY_MACHINES_MAX`, so a probe never takes the slot a queued run needs.
+
+Only the files Agent Tank reads (Claude's `.credentials.json` and the account fields of `.claude.json`, Codex's `auth.json`, Antigravity's token) are copied from the managed credential store on the volume, as private files of the agent user; the Sprite or Machine is destroyed as soon as the output is read. An expired Claude token is refreshed in-process against that store first, so the rotated token is saved on the volume rather than lost with the sandbox.
+
+To keep costs bounded, the cache and refresh triggers stay the same, and in addition each runtime starts at most one probe per `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` (15 minutes by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
+
+When neither a Docker daemon nor a Sprites / Fly Machines runtime is available, detection does not offer bundled mode, and Settings and `propr doctor` show why instead of a silent `bundled_run_failed`.
+
 If two enabled agents share a provider — two Claude accounts, for example — one run can only inspect one of them, and the first enabled one wins. The snapshot then describes that account only: capacity-aware routing for the other alias reports "no usage data" rather than borrowing the inspected account's numbers. Use external mode if you need every account measured.
 
 ### External Mode
@@ -140,6 +153,8 @@ Because this is a backend setting rather than a stack container, `propr tank` ta
 - `AGENT_TANK_URL` — initial service URL imported with the mode. Applies to `external` mode only.
 - `AGENT_TANK_BUNDLED_TIMEOUT_MS` — how long a bundled refresh container may run before it is abandoned (default `120000`).
 - `AGENT_TANK_BUNDLED_CACHE_TTL_MS` — how long a bundled snapshot stays fresh before the next refresh starts a container (default `60000`).
+- `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` — without Docker, the least time between two usage probes on a Sprite or Fly Machine per runtime (default `900000`).
+- `AGENT_TANK_REMOTE_TIMEOUT_MS` — how long a probe on a Sprite or Fly Machine may take, provisioning included, before it is abandoned (default `600000`).
 - `ANALYSIS_AGENT_TANK_TIMEOUT_MS` — per-request timeout for the pre/post-call usage probes (kept short so tracking never slows a task).
 
 ## What You See Once Enabled

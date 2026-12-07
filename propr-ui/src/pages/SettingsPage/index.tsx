@@ -42,7 +42,7 @@ const AdminSettingsPage: React.FC = () => {
     summarizationSettings,
     isReindexing,
     agentTankSettings,
-    agentTankAvailable, agentTankCheckingStatus,
+    agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
     setSettings,
     setPrLabel,
     setNewWhitelistItem,
@@ -312,6 +312,7 @@ const AdminSettingsPage: React.FC = () => {
           onChange={handleAgentTankChange}
           onBlur={triggerSettingsSave}
           isAvailable={agentTankAvailable}
+          unavailableReason={agentTankUnavailableReason}
           isCheckingStatus={agentTankCheckingStatus}
         />
       )
