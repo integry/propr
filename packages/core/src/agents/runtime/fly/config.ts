@@ -1,4 +1,4 @@
-import { flyMachinesMax } from './capacity.js';
+import { flyMachinesMax, type FlyMachineUsage } from './capacity.js';
 
 /**
  * The ProPR MCP endpoint agent Machines reach over the org's private network (6PN, IPv6).
@@ -40,4 +40,5 @@ export function flyConfig(env: NodeJS.ProcessEnv) {
     return { token, app, image, bootTimeout: bootSeconds * 1000, credentialRetention, maxMachines: flyMachinesMax(env), region: env.PROPR_FLY_REGION || undefined,
         guest: { cpu_kind: size[1] === 'performance' ? 'performance' : 'shared', cpus: Number(size[2]), memory_mb: memory } };
 }
-export type FlyConfig = ReturnType<typeof flyConfig>;
+/** `usage`: the runner's shared usage set, set by the runtime while agent-run admission is on (see `FlyMachineUsage`). */
+export type FlyConfig = ReturnType<typeof flyConfig> & { usage?: FlyMachineUsage };

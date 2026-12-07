@@ -7,7 +7,7 @@ import { AgentRuntimePackageUnavailableError } from '../agentRuntimePackageIndex
 import { agentRuntimePackagesLogFields } from '../agentRuntimePackageProfile.js';
 import { startupStep } from '../startupStep.js';
 import { createRejected, type MachineLaunch, type MachinesApi } from './api.js';
-import { acquireFlyMachineSlot } from './capacity.js';
+import { takeFlyMachineSlot } from './capacity.js';
 import type { FlyConfig } from './config.js';
 import { createWithinMachineLimit, FlyMachineLimitError, machineLimitRefusal } from './machineLimit.js';
 import {
@@ -260,7 +260,7 @@ export class FlyPackageImages {
                 const maxAge = builderLifetimeMs(config, this.timings);
                 for (const machine of found) {
                     if (machine.state === 'destroyed' || unresolvedBuilders.has(machine.name) || activeBuilders.has(machine.name)) continue;
-                    const release = await acquireFlyMachineSlot(config.app, config.maxMachines, AbortSignal.any([]), machine.name);
+                    const release = await takeFlyMachineSlot(config, machine.name, AbortSignal.any([]), { force: true, run: machine.name });
                     const stale = machine.createdAt === undefined || Date.now() - machine.createdAt >= maxAge;
                     logger.warn({ app: config.app, machine: machine.id, name: machine.name, stale },
                         stale ? 'Deleting a Fly image build Machine left by an earlier worker process' : 'A Fly image build Machine of another worker process is running; counting it against capacity');

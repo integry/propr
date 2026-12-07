@@ -91,6 +91,11 @@ export interface SelectOptions {
     run: string;
     /** The package source's archive check, run only before a new installation (a build or a start-time install). */
     checkAvailability?: AgentRuntimePackageAvailabilityCheck;
+    /**
+     * The run holds an admission holder in the shared ledger. A build Machine it starts then never waits for
+     * capacity: the run's holder already reserved the slot its agent Machine takes after the build.
+     */
+    admitted?: boolean;
 }
 
 /** How long a build may take from create: boot, install, snapshot and the layer download, which the deadline bounds as well. */
@@ -116,7 +121,8 @@ export async function buildLayer({ options, timings, baseImage, target, publishe
     const name = FLY_BUILDER_PREFIX + randomUUID();
     // The build Machine counts against PROPR_FLY_MACHINES_MAX for as long as it may exist. The build is
     // shared, so no single run's cancellation ends the wait; the slot is freed once Fly confirms it gone.
-    const slot = new FlyMachineSlot(options.api, config, name, name);
+    // Counted from before its create until Fly confirms it gone; forced (no wait) under the run's admission holder.
+    const slot = new FlyMachineSlot(options.api, config, name, { run: name, force: options.admitted });
     await slot.acquire(AbortSignal.any([]));
     activeBuilders.add(name);
     let held = true;

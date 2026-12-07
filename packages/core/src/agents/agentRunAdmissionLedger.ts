@@ -21,6 +21,16 @@ export function agentAdmissionRunnersKey(instance: string): string {
     return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:runners`;
 }
 
+/** Sorted set beside the admission keys (same hash tag) of a runner's
+ * provider resources that occupy its capacity without an admission holder:
+ * Fly build Machines and Machines kept past their run. Members are resource
+ * names scored by their lease deadline (Redis time, ms); the owning process
+ * renews them, and an expired entry no longer counts. The admission acquire
+ * counts live entries against the runner limit, so every worker sees them. */
+export function agentAdmissionRunnerUsageKey(instance: string, runner: string): string {
+    return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:${runner}`;
+}
+
 /** Hash of `token -> JSON detail` beside the admission keys (same hash tag): the
  * alias, runner, task and wait reason of each waiting or admitted token, which
  * the bare waiting-set members and the holder records do not carry. Read by

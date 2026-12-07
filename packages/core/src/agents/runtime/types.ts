@@ -425,11 +425,31 @@ export interface AgentExecutionAdmission {
     readonly signal: AbortSignal;
 }
 
+/**
+ * How many runs a runner can hold, as the runner itself infers it. The
+ * effective limit admission enforces is the lower of this and the operator's
+ * limit on the runner definition (see `effectiveAgentRunnerLimit`).
+ */
+export interface AgentRuntimeCapacity {
+    /** Runs the runner can hold; null when nothing bounds it (e.g. Fly Machines without `PROPR_FLY_MACHINES_MAX`). */
+    limit: number | null;
+    /** Where the inference came from, for operators: e.g. `docker info: 8 CPUs / 2 per run, 15.6 GiB / 4 GiB per run`. */
+    source: string;
+    /**
+     * Provider-side usage counted against the limit beside admitted runs, when
+     * known: Sprites checked out of the task pool, Fly build Machines and
+     * Machines kept past their run.
+     */
+    used?: number;
+}
+
 export interface AgentRuntime<Options = unknown, Result extends AgentRunResult = AgentRunResult> {
     readonly kind: string;
     readonly capabilities: AgentRuntimeCapabilities;
     /** How this runtime's executions take part in admission. Absent: refused while admission is enabled. */
     readonly admission?: AgentRuntimeAdmission;
+    /** The runner's inferred limit and its source. Absent: the runner infers no limit (only the operator's applies). */
+    capacity?(): Promise<AgentRuntimeCapacity>;
     close?(): Promise<void>;
     /** Check for an execution by task ID, including runs started by another worker. */
     inspectTaskLiveness?(taskId: string): Promise<AgentRunLiveness>;

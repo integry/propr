@@ -17,7 +17,8 @@ import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
+import { spriteCapacityConfig } from '@propr/shared';
 import { spriteExecutionHandle, spritesRuntimeAdmission } from './sprites/spritesAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import logger from '../../utils/logger.js';
@@ -58,6 +59,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     readonly capabilities = SpritesRuntime.capabilities;
     readonly unsupportedMount = unsupportedMount;
     private readonly pools = new Map<string, Promise<SpritePool>>();
+    /** The shared task pool inventory of each pool (none for an embedded client without one). */
+    private readonly inventories = new Map<string, SpriteInventory | undefined>();
     private closing?: Promise<void>;
     private startupRetry?: NodeJS.Timeout;
 
@@ -83,6 +86,26 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         // Sprite) before a Sprite is provisioned with it, not when a warm Sprite's checkpoint has it.
         // Each new Sprite also reports its distribution and apt sources (`detectBase`).
         private readonly loadPackages: SpritePackageSource = Object.assign(remoteRuntimePackageSource('sprites'), { detectBase: detectSpritePackageBase })) {}
+
+    /**
+     * Inferred from the task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the
+     * default, within the token maximum. `used` is the task Sprites the shared pool counts. Without a
+     * token, or before the pool can be reached, the environment's pool size.
+     */
+    async capacity(): Promise<AgentRuntimeCapacity> {
+        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        if (token && !this.closing) {
+            try {
+                await this.getPool(token);
+                const pooled = await this.inventories.get(token)?.capacity();
+                if (pooled) return pooled;
+            } catch (error) {
+                logger.debug({ error: String(error) }, 'Sprite pool unavailable; inferring the Sprites limit from the environment');
+            }
+        }
+        const { poolSize } = spriteCapacityConfig(this.environment);
+        return { limit: poolSize, source: `task pool size ${poolSize} (PROPR_SPRITES_MAX or the default, within PROPR_SPRITES_TOKEN_MAX)` };
+    }
 
     close(): Promise<void> {
         clearTimeout(this.startupRetry);
@@ -139,6 +162,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                     ? await SpriteInventory.open({ listAllSprites: sdk.listAllSprites.bind(sdk), getSprite: sdk.getSprite.bind(sdk),
                         deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis)
                     : undefined;
+                this.inventories.set(token, inventory);
                 return new SpritePool(sdk, inventory, this.loadPackages);
             };
             pool = load();

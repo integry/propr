@@ -13,7 +13,7 @@ Several independent limits decide when an agent container may start. This page e
 | --- | --- | --- | --- |
 | **Global agent-run limit** | `PROPR_AGENT_RUN_LIMIT` with `PROPR_INSTANCE_ID` (self-hosted opt-in); Hosted: the `WORKER_CONCURRENCY` entitlement | Agent executions running at once across every API and worker process of the instance, on every runner (Docker, Sprites, Fly Machines, operator runners) together. | At the admission boundary, just before the container, Sprite run or Machine is created. |
 | **Per-agent ceiling** | `PROPR_AGENT_RUN_ALIAS_LIMITS` | Agent executions one direct agent alias may run at once, on any runner, inside the global limit. | Queue jobs are **deferred** (delayed in the queue, worker released); other launches wait at the boundary. |
-| **Per-runner limit** | The runner definition's `limit` (operator-defined runners) | Executions on that runner at once, inside the global limit. Provider quotas (Sprite leases, `PROPR_FLY_MACHINES_MAX`) still apply underneath. | At the admission boundary, with wait reason `runner_limit`. |
+| **Per-runner limit** | The lower of the limit the runner infers and the runner definition's `limit` (see below) | Executions on that runner at once, inside the global limit. On Fly Machines, build Machines and Machines kept past their run count against it too. | At the admission boundary, with wait reason `runner_limit`. |
 | **Nested executions per parent** | `PROPR_AGENT_RUN_NESTED_LIMIT` (default 4) | Executions charged under one running parent (tasks of an orchestrating goal, analyses for an automation run). | Refused, never queued. |
 | **Queue worker concurrency** | `WORKER_CONCURRENCY` per worker (or the persisted `worker_concurrency` setting with `CONFIG_REPO`) | Jobs each worker process runs at once, agent or not. | In the queue's waiting state. |
 | **Repository workflow slots** | `limits.max_parallel_tasks` in `.propr/workflow.yml` | Runs of one repository at once. | Deferred in the queue. |
@@ -70,6 +70,22 @@ Set `PROPR_AGENT_RUN_ALIAS_LIMITS` to comma-separated `alias=N` entries of **dir
 - **Lowering** never stops running work. Running executions finish normally; the agent admits nothing new until `inUse` falls below the new ceiling, and its queue jobs are deferred meanwhile. The report can briefly show `inUse` above `ceiling`.
 - **Removing** an entry (or unsetting the variable) leaves that agent limited by the global limit only. Jobs already deferred for it re-enter after their backoff and then proceed without a ceiling check. Until then the report still lists that agent, with `ceiling: null`, and counts those jobs in `deferred`.
 - **Rollback** is the same operation with the previous value: restore it on every process and restart. Nothing in Redis needs editing.
+
+## Per-runner limits
+
+Each runner infers how many runs it can hold, and the operator can set a lower `limit` on its definition. Admission enforces the lower of the two, read again before every acquire attempt:
+
+| Runner | Inferred limit |
+| --- | --- |
+| Docker | The CPUs and memory `docker info` reports, divided by the per-run limits (`AGENT_CONTAINER_CPU_LIMIT`, `AGENT_CONTAINER_MEMORY_LIMIT`); the lower of the two, and at least one. On Docker Desktop these are the CPUs and memory assigned to its Linux VM, not the Mac's totals. Read once and refreshed every five minutes; a failed read keeps the last one, and with no reading the runner infers no limit. |
+| Sprites | The task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the default, within `PROPR_SPRITES_TOKEN_MAX` less the login Sprite. |
+| Fly Machines | `PROPR_FLY_MACHINES_MAX`; unlimited without it. |
+
+`PROPR_FLY_MACHINES_MAX` also seeds the operator limit of the built-in `fly-machines` runner. Each runtime reports its inference through `AgentRuntime.capacity()`, with its source and, where known, the provider-side usage counted beside admitted runs.
+
+- **No drain.** Like per-agent ceilings, runner limits are outside the fenced admission identity: an operator change (or a new `docker info` reading) applies to the next acquire, including those of runs already waiting.
+- **Lowering** a limit below the number of running runs stops none of them. The runner admits nothing new until its count is under the limit.
+- **Fly Machines share one limit through the ledger.** An admitted run's agent Machine is charged to its admission holder. Build Machines, Machines kept past their run (for credential or workspace recovery, or a create whose outcome is unknown), login Machines and build Machines an earlier worker left are entries of the runner's usage set beside the ledger (`…:usage:fly-machines`), which every worker's acquire counts. Each entry is renewed by the worker that owns it and expires a minute after that worker stops. A build Machine started by an admitted run never waits: the run's holder already reserved its slot. With admission off there is no shared ledger, and `PROPR_FLY_MACHINES_MAX` stays a limit per worker process, as before.
 
 ## Changing the global limit
 

@@ -96,6 +96,12 @@ local function countLogins()
     return logins
 end`;
 
+// The task pool size now (the Settings override, else PROPR_SPRITES_MAX or the default, within the token maximum) and the task Sprites counted.
+const capacityScript = `local meta, runners, setting = unpack(KEYS)
+${poolCapacity}
+local logins = countLogins()
+return {cap or -1, tokenCap or -1, redis.call('HLEN', runners) - logins, redis.call('GET', setting) or ''}`;
+
 const reserve = `local meta, runners, lease, waiting, deployment, setting = unpack(KEYS)
 local expectedMarker = ARGV[4]
 ${restoreMarker}
@@ -229,6 +235,19 @@ export class SpriteInventory {
     ) {}
 
     get prefix() { return this.config.prefix; }
+
+    /**
+     * The task pool size every worker enforces (the Settings override, else `PROPR_SPRITES_MAX`, within
+     * `PROPR_SPRITES_TOKEN_MAX` less the login Sprite) and the task Sprites the pool counts now.
+     */
+    async capacity(): Promise<{ limit: number; source: string; used: number }> {
+        const [cap, tokenCap, used, override] = await this.redis.eval(capacityScript, 3, this.config.key, this.runners, spriteTaskPoolSizeKey(this.config.key)) as [number, number, number, string];
+        const limit = cap > 0 ? cap : this.config.cap;
+        const token = tokenCap > 0 ? tokenCap : this.config.tokenCap;
+        const configured = override ? `task pool size ${override} (Settings)` : `task pool size ${this.config.cap} (PROPR_SPRITES_MAX or the default)`;
+        const capped = override && Number(override) > limit ? `, capped at ${limit} by PROPR_SPRITES_TOKEN_MAX ${token} less the login Sprite` : '';
+        return { limit, source: configured + capped, used: Math.max(0, Number(used)) };
+    }
 
     get queueMinutes() { return this.config.queueMinutes; }
 

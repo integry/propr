@@ -1,6 +1,10 @@
 /**
  * The atomic admission script. KEYS: holders hash, config, parent scopes hash
- * (`scope -> holder token`), runner identities hash (`runner id -> identity`).
+ * (`scope -> holder token`), runner identities hash (`runner id -> identity`),
+ * and optionally the acquiring runner's usage set (`agentAdmissionRunnerUsageKey`:
+ * provider resources without a holder, such as Fly build Machines and Machines
+ * kept past their run, each scored by its lease deadline). Live usage entries
+ * count against the runner limit beside its holders.
  * ARGV: op, token, lease ms, extra (configuration identity, execution handle,
  * or the runner id to fence), global limit, alias, alias ceiling, parent
  * scope, scope to register, maximum nesting depth, nested executions per
@@ -95,6 +99,7 @@ if op == 'acquire' then
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
     if r.runner == runner and not r.runnerShared then onRunner = onRunner + 1 end
   end
+  if KEYS[5] then onRunner = onRunner + redis.call('ZCOUNT', KEYS[5], '(' .. now, '+inf') end
   local record = {deadline=now+tonumber(ARGV[3]), state='reserved', runner=runner}
   if alias ~= '' then record.alias = alias end
   local result = 1
