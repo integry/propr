@@ -10,7 +10,8 @@
  * - the target image must exist on Docker Hub;
  * - the replaced image is recorded in the Machine metadata, and
  *   `--update --rollback` switches back to it;
- * - after the restart, /health must report the new version.
+ * - after the restart, /health must report the new version;
+ * - --dry-run prints the plan and changes nothing.
  */
 
 import {
@@ -39,6 +40,8 @@ export interface FlyUpdateCliOptions {
   /** Restart even when work is running, or when it cannot be read. */
   yes?: boolean;
   machine?: string;
+  /** Print what the update (or rollback) would do and change nothing: no secret, no Machine update. */
+  dryRun?: boolean;
 }
 
 export interface FlyUpdateCliDeps {
@@ -123,7 +126,7 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   let update: FlyMachineImageUpdate;
   if (options.rollback) {
     update = buildFlyMachineRollback(machine);
-    deps.log(`Rolling Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
+    deps.log(`${options.dryRun ? "Would roll" : "Rolling"} Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
   } else {
     let target = options.version?.trim();
     if (!target) {
@@ -143,7 +146,18 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     const version = normalizeStableVersion(target) as string;
     if (!(await deps.imageExists(version))) throw new Error(`${proprAppImage(version)} does not exist on Docker Hub yet`);
     update = buildFlyMachineImageUpdate(machine, proprAppImage(version));
-    deps.log(`Updating Machine ${machine.id} from ${fromImage} to ${update.toImage}.`);
+    deps.log(`${options.dryRun ? "Would update" : "Updating"} Machine ${machine.id} from ${fromImage} to ${update.toImage}.`);
+  }
+
+  if (options.dryRun) {
+    const work = await deps.runningWork(url).catch(() => null);
+    deps.log(work === null
+      ? `Running work on ${url} could not be read; the restart would need --yes.`
+      : work.length > 0
+        ? `The restart would interrupt running work (${work.map((blocker) => blocker.detail).join("; ")}); it would need --yes.`
+        : "No running work would be interrupted.");
+    deps.log(`Dry run: Machine ${machine.id} was not changed${deps.ensureUpdateTokenSecret ? ` and no ${FLY_UPDATE_TOKEN_ENV} secret was created` : ""}.`);
+    return { machineId: machine.id, fromImage: update.fromImage, toImage: update.toImage, confirmed: false };
   }
 
   if (!options.yes) {

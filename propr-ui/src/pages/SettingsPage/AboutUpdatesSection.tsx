@@ -3,7 +3,7 @@ import {
   checkProprUpdateNow,
   getProprUpdateStatus,
   ProprUpdateError,
-  readHealthVersion,
+  readRunningVersion,
   rollbackFlyUpdate,
   saveFlyUpdateToken,
   startFlyUpdate,
@@ -15,19 +15,19 @@ import { SETTINGS_CONTROL } from './settingsStyles';
 import SecretInput from './SecretInput';
 import { formatDateTime } from '../../utils/dateFormat';
 
-/** How long to wait for `/health` to report the new version after Fly restarts the Machine. */
+/** How long to wait for the instance to report the new version after Fly restarts the Machine. */
 export const UPDATE_HEALTH_TIMEOUT_MS = 5 * 60_000;
 const UPDATE_POLL_INTERVAL_MS = 3_000;
 
 const PRIMARY_BUTTON = 'touch-hit rounded bg-primary-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50';
 const SECONDARY_BUTTON = 'touch-hit rounded border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50';
-const ROLLBACK_PHASES = new Set<FlyUpdateRecord['phase']>(['completed', 'failed', 'restarting', 'replaced']);
-
 type UpdateAction = 'update' | 'rollback';
+/** The operation a token or running-work prompt resumes, so a rollback never turns into an update. */
+interface PendingAction { action: UpdateAction; confirmRunningWork: boolean }
 type Progress =
   | { kind: 'idle' }
-  | { kind: 'token'; reason: string }
-  | { kind: 'confirm'; message: string; blockers: Array<{ signal: string; detail: string }> | null }
+  | { kind: 'token'; reason: string; pending: PendingAction }
+  | { kind: 'confirm'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
   | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction };
 
 function headerState(status: ProprUpdateStatus | null, error: string | null): { tone: SettingsStatusTone; label: string } {
@@ -43,7 +43,7 @@ function versionFromImage(image: string | null | undefined): string | null {
   return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
 }
 
-/** The update, its refusals (token, running work) and the wait for `/health` to report the new version. */
+/** The update or rollback, its refusals (token, running work) and the wait for the instance to report the new version. */
 function useUpdateFlow() {
   const [status, setStatus] = useState<ProprUpdateStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +64,7 @@ function useUpdateFlow() {
     const deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS;
     while (!cancelled.current) {
       await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
-      const version = await readHealthVersion();
+      const version = await readRunningVersion();
       const finished = version === target ? 'done' : Date.now() >= deadline ? 'timeout' : null;
       if (finished) {
         setProgress({ kind: finished, target, action });
@@ -74,24 +74,24 @@ function useUpdateFlow() {
     }
   }, [reload]);
 
-  const refuse = (reason: unknown) => {
-    if (reason instanceof ProprUpdateError && (reason.code === 'TOKEN_REQUIRED' || reason.code === 'TOKEN_INSUFFICIENT')) {
-      setProgress({ kind: 'token', reason: reason.message });
-    } else if (reason instanceof ProprUpdateError && reason.code === 'RUNNING_WORK') {
-      setProgress({ kind: 'confirm', message: reason.message, blockers: reason.blockers });
+  const refuse = (reason: unknown, pending: PendingAction | null) => {
+    if (pending && reason instanceof ProprUpdateError && (reason.code === 'TOKEN_REQUIRED' || reason.code === 'TOKEN_INSUFFICIENT')) {
+      setProgress({ kind: 'token', reason: reason.message, pending });
+    } else if (pending && reason instanceof ProprUpdateError && reason.code === 'RUNNING_WORK') {
+      setProgress({ kind: 'confirm', message: reason.message, blockers: reason.blockers, pending });
     } else {
       setError((reason as Error).message);
     }
   };
 
-  /** Runs `action` with the busy flag and error reset; refusals become prompts. */
-  const run = async (action: () => Promise<void>) => {
+  /** Runs `action` with the busy flag and error reset; refusals of `pending` become prompts that resume it. */
+  const run = async (action: () => Promise<void>, pending: PendingAction | null = null) => {
     setBusy(true);
     setError(null);
     try {
       await action();
     } catch (reason) {
-      refuse(reason);
+      refuse(reason, pending);
     } finally {
       setBusy(false);
     }
@@ -102,26 +102,29 @@ function useUpdateFlow() {
     if (!version) return;
     const accepted = await startFlyUpdate({ version, confirmRunningWork });
     void waitForVersion(accepted.update.toVersion ?? version, 'update');
-  });
+  }, { action: 'update', confirmRunningWork });
 
-  const saveTokenAndUpdate = async (token: string) => {
+  const rollback = (confirmRunningWork = false) => run(async () => {
+    const accepted = await rollbackFlyUpdate({ confirmRunningWork });
+    void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? '', 'rollback');
+  }, { action: 'rollback', confirmRunningWork });
+
+  /** Resumes the operation a prompt interrupted. */
+  const resume = (pending: PendingAction) => (pending.action === 'rollback' ? rollback : update)(pending.confirmRunningWork);
+
+  const saveTokenAndContinue = async (token: string, pending: PendingAction) => {
     let saved = false;
     await run(async () => {
       setStatus(await saveFlyUpdateToken(token));
       setProgress({ kind: 'idle' });
       saved = true;
     });
-    if (saved) await update();
+    if (saved) await resume(pending);
   };
-
-  const rollback = () => run(async () => {
-    const accepted = await rollbackFlyUpdate();
-    void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? '', 'rollback');
-  });
 
   const checkNow = () => run(async () => { setStatus(await checkProprUpdateNow()); });
 
-  return { status, error, busy, progress, setProgress, update, saveTokenAndUpdate, rollback, checkNow };
+  return { status, error, busy, progress, setProgress, update, saveTokenAndContinue, rollback, resume, checkNow };
 }
 
 function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
@@ -150,7 +153,7 @@ function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
   );
 }
 
-function TokenPrompt({ reason, app, busy, onSave, onCancel }: { reason: string; app: string; busy: boolean; onSave(token: string): void; onCancel(): void }) {
+function TokenPrompt({ reason, app, action, busy, onSave, onCancel }: { reason: string; app: string; action: UpdateAction; busy: boolean; onSave(token: string): void; onCancel(): void }) {
   const [token, setToken] = useState('');
   return (
     <div className="rounded border border-slate-200 bg-slate-50 p-3">
@@ -164,7 +167,7 @@ function TokenPrompt({ reason, app, busy, onSave, onCancel }: { reason: string; 
       </SettingsField>
       <div className="flex gap-2">
         <button type="button" className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={() => onSave(token)}>
-          {busy ? 'Checking…' : 'Save token and update'}
+          {busy ? 'Checking…' : action === 'rollback' ? 'Save token and roll back' : 'Save token and update'}
         </button>
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={onCancel}>Cancel</button>
       </div>
@@ -180,7 +183,9 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
         <ul className="mb-2 list-disc pl-5 text-amber-900">{progress.blockers.map(blocker => <li key={blocker.detail}>{blocker.detail}</li>)}</ul>
       )}
       <div className="flex gap-2">
-        <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={onConfirm}>Update anyway</button>
+        <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={onConfirm}>
+          {progress.pending.action === 'rollback' ? 'Roll back anyway' : 'Update anyway'}
+        </button>
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={onCancel}>Wait</button>
       </div>
     </div>
@@ -190,11 +195,11 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
 function ProgressMessage({ progress, app }: { progress: Progress; app: string }) {
   if (progress.kind === 'restarting') {
     const doing = progress.action === 'update' ? `Updating to ${progress.target}` : `Rolling back to ${progress.target}`;
-    return <p className="text-slate-700" role="status">{doing}: Fly is restarting the Machine. Waiting for /health to report {progress.target}…</p>;
+    return <p className="text-slate-700" role="status">{doing}: Fly is restarting the Machine. Waiting for the instance to report {progress.target}…</p>;
   }
   if (progress.kind === 'done') {
     const done = progress.action === 'update' ? 'Updated' : 'Rolled back';
-    return <p className="text-emerald-700" role="status">{done}: /health reports {progress.target}. Reload the page to load the new dashboard.</p>;
+    return <p className="text-emerald-700" role="status">{done}: the instance reports {progress.target}. Reload the page to load the new dashboard.</p>;
   }
   if (progress.kind === 'timeout') {
     return (
@@ -230,12 +235,11 @@ function PinNote({ note }: { note: string }) {
 
 /** Which actions the Fly panel offers in this state. */
 function panelActions(status: ProprUpdateStatus, progress: Progress, canUpdate: boolean) {
-  const last = status.fly.lastUpdate;
   const prompting = progress.kind === 'token' || progress.kind === 'confirm';
   const active = progress.kind === 'restarting' || progress.kind === 'done';
   return {
     offerUpdate: Boolean(status.updateAvailable && status.latest && canUpdate && !prompting && !active),
-    offerRollback: Boolean(canUpdate && last && ROLLBACK_PHASES.has(last.phase) && progress.kind !== 'restarting'),
+    offerRollback: Boolean(canUpdate && status.fly.rollbackImage && !prompting && progress.kind !== 'restarting'),
   };
 }
 
@@ -267,16 +271,16 @@ function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdate
       )}
       {status.updateAvailable && !canUpdate && <p className="text-slate-600">An administrator who manages the runtime can update this instance.</p>}
       {progress.kind === 'token' && (
-        <TokenPrompt reason={progress.reason} app={app} busy={busy} onSave={token => void flow.saveTokenAndUpdate(token)} onCancel={idle} />
+        <TokenPrompt reason={progress.reason} app={app} action={progress.pending.action} busy={busy} onSave={token => void flow.saveTokenAndContinue(token, progress.pending)} onCancel={idle} />
       )}
       {progress.kind === 'confirm' && (
-        <RunningWorkPrompt progress={progress} busy={busy} onConfirm={() => void flow.update(true)} onCancel={idle} />
+        <RunningWorkPrompt progress={progress} busy={busy} onConfirm={() => void flow.resume({ ...progress.pending, confirmRunningWork: true })} onCancel={idle} />
       )}
       <ProgressMessage progress={progress} app={app} />
       {last && <LastUpdate record={last} />}
-      {offerRollback && last && (
+      {offerRollback && fly.rollbackImage && (
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => void flow.rollback()}>
-          Roll back to {versionFromImage(last.fromImage) ?? last.fromImage}
+          Roll back to {versionFromImage(fly.rollbackImage) ?? fly.rollbackImage}
         </button>
       )}
       <PinNote note={fly.pinNote} />
@@ -287,7 +291,7 @@ function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdate
 /**
  * Settings → About & updates (#4118): the running and latest ProPR version,
  * and on Fly a one-click update of this instance's own Machine with progress,
- * a `/health` check of the new version and a one-click rollback.
+ * a check that the restarted instance reports the new version and a one-click rollback.
  */
 export default function AboutUpdatesSection({ canUpdate }: { canUpdate: boolean }) {
   const flow = useUpdateFlow();

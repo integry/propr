@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const pinNote = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
@@ -9,16 +9,18 @@ const status = {
   updateAvailable: true, checkedAt: '2026-12-07T12:00:00.000Z', error: null,
   fly: {
     supported: true, reason: null, app: 'my-propr', machineId: '148e21dc7d1e48', imageRef: 'docker.io/propr/app:0.9.4', dashboardLaunch: true,
-    token: { configured: false, sources: [] }, lastUpdate: null, pinNote,
+    token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null as string | null, pinNote,
   },
 };
 
-async function mockApi(page: Page) {
+async function mockApi(page: Page, initial: typeof status = status) {
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
   let tokenSaved = false;
-  let healthVersion = '0.9.4';
+  let runningVersion = initial.currentVersion;
+  let healthRequests = 0;
   await page.routeWebSocket('**/socket.io/**', socket => socket.close());
-  await page.route('**/health', route => route.fulfill({ json: { status: 'ok', version: healthVersion } }));
+  // A Connect tunnel routes only /api/* and /socket.io/*: /health is unreachable through it.
+  await page.route('**/health', route => { healthRequests += 1; return route.fulfill({ status: 404, body: '' }); });
   await page.route('**/api/**', async route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -31,9 +33,19 @@ async function mockApi(page: Page) {
       }
       if (pathname === '/api/admin/updates/fly') {
         if (!tokenSaved) return route.fulfill({ status: 428, json: { error: 'A Fly deploy token for app my-propr is needed. Create one with `fly tokens create deploy -a my-propr` and paste it here.', code: 'TOKEN_REQUIRED' } });
-        setTimeout(() => { healthVersion = '0.10.0'; }, 4_000);
+        setTimeout(() => { runningVersion = '0.10.0'; }, 4_000);
         return route.fulfill({ status: 202, json: { update: { phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z' }, pinNote } });
       }
+      if (pathname === '/api/admin/updates/fly/rollback') {
+        const body = request.postDataJSON() as { confirmRunningWork?: boolean } | null;
+        if (!body?.confirmRunningWork) return route.fulfill({ status: 409, json: { error: 'The restart would interrupt running work (1 agent run in progress). Wait for it to finish, or confirm to roll back anyway.', code: 'RUNNING_WORK', blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }], action: 'rollback' } });
+        if (!tokenSaved) return route.fulfill({ status: 403, json: { error: 'The Fly token does not cover app my-propr (HTTP 403); create one with `fly tokens create deploy -a my-propr`', code: 'TOKEN_INSUFFICIENT' } });
+        setTimeout(() => { runningVersion = '0.9.4'; }, 4_000);
+        return route.fulfill({ status: 202, json: { update: { phase: 'rolling_back', action: 'rollback', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:15:00.000Z' }, pinNote } });
+      }
+    }
+    if (pathname === '/api/admin/updates') {
+      return route.fulfill({ json: { ...initial, currentVersion: runningVersion, fly: { ...initial.fly, token: { configured: tokenSaved, sources: tokenSaved ? ['volume'] : [] } } } });
     }
     const responses: Record<string, unknown> = {
       '/api/auth/demo-mode': { demoMode: false },
@@ -51,15 +63,14 @@ async function mockApi(page: Page) {
       '/api/instance/catalog': { agents: [], repositories: [] },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
       '/api/notifications/unread-count': { unreadCount: 0 },
-      '/api/admin/updates': status,
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 503, json: { error: 'Unavailable in isolated UI fixture' } });
   });
-  return requests;
+  return { requests, healthRequests: () => healthRequests };
 }
 
 test('About & updates shows the available release and updates the Fly Machine with a token', async ({ page }) => {
-  const requests = await mockApi(page);
+  const { requests, healthRequests } = await mockApi(page);
   await page.setViewportSize({ width: 1280, height: 1100 });
   await page.goto('/settings?tab=about');
   const section = page.getByRole('region', { name: 'About & updates', exact: true });
@@ -79,17 +90,63 @@ test('About & updates shows the available release and updates the Fly Machine wi
   await section.getByRole('button', { name: 'Save token and update' }).click();
   await expect(section.getByText(/Fly is restarting the Machine/)).toBeVisible();
   if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-restarting.png') });
-  await expect(section.getByText(/Updated: \/health reports 0\.10\.0/)).toBeVisible({ timeout: 20_000 });
+  await expect(section.getByText(/Updated: the instance reports 0\.10\.0/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => `${request.method} ${request.path}`)).toEqual([
     'POST /api/admin/updates/fly', 'PUT /api/admin/updates/fly/token', 'POST /api/admin/updates/fly',
   ]);
+  expect(healthRequests()).toBe(0);
   if (capture) {
     await section.screenshot({ path: path.join(directory, 'about-updates-done.png') });
     await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ previews: [
       { path: '.propr/previews/about-updates-desktop.png', title: 'Settings → About & updates', description: 'The new About & updates category with the current and latest version, release notes link, Fly update button, fly.toml pin note and the Update badge on Settings in the sidebar (sample data).' },
       { path: '.propr/previews/about-updates-token.png', title: 'Fly deploy token prompt', description: 'The first update asks for an app-scoped Fly deploy token (sample value, masked).' },
-      { path: '.propr/previews/about-updates-restarting.png', title: 'Update in progress', description: 'Progress while Fly restarts the Machine and the page waits for /health to report the new version.' },
-      { path: '.propr/previews/about-updates-done.png', title: 'Update confirmed', description: 'The update is confirmed once /health reports 0.10.0.' },
+      { path: '.propr/previews/about-updates-restarting.png', title: 'Update in progress', description: 'Progress while Fly restarts the Machine and the page waits for the instance (through /api, which a Connect tunnel routes) to report the new version.' },
+      { path: '.propr/previews/about-updates-done.png', title: 'Update confirmed', description: 'The update is confirmed once the instance reports 0.10.0 through /api/admin/updates.' },
     ], toolSuggestions: [] }, null, 2));
+  }
+});
+
+test('A rollback confirms running work and a token, then resumes the rollback', async ({ page }) => {
+  const updated = {
+    ...status, currentVersion: '0.10.0', updateAvailable: false,
+    fly: {
+      ...status.fly, imageRef: 'docker.io/propr/app:0.10.0', rollbackImage: 'docker.io/propr/app:0.9.4',
+      lastUpdate: { phase: 'completed', action: 'update', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z', finishedAt: '2026-12-07T12:06:00.000Z', message: 'Updated to 0.10.0.' },
+    },
+  } as unknown as typeof status;
+  const { requests, healthRequests } = await mockApi(page, updated);
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto('/settings?tab=about');
+  const section = page.getByRole('region', { name: 'About & updates', exact: true });
+  await section.getByRole('button', { name: 'Roll back to 0.9.4' }).click();
+  await expect(section.getByText('1 agent run in progress', { exact: true })).toBeVisible();
+  const capture = Boolean(process.env.PROPR_CAPTURE_PREVIEWS);
+  const directory = path.resolve('../.propr/previews');
+  if (capture) {
+    await mkdir(directory, { recursive: true });
+    await section.screenshot({ path: path.join(directory, 'about-updates-rollback-confirm.png') });
+  }
+  await section.getByRole('button', { name: 'Roll back anyway' }).click();
+  await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
+  if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-rollback-token.png') });
+  await section.getByRole('button', { name: 'Save token and roll back' }).click();
+  await expect(section.getByText(/Rolled back: the instance reports 0\.9\.4/)).toBeVisible({ timeout: 20_000 });
+  expect(requests.map(request => `${request.method} ${request.path} ${JSON.stringify(request.body)}`)).toEqual([
+    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":false}',
+    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":true}',
+    'PUT /api/admin/updates/fly/token {"token":"FlyV1 sample-token"}',
+    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":true}',
+  ]);
+  expect(healthRequests()).toBe(0);
+  if (capture) {
+    await section.screenshot({ path: path.join(directory, 'about-updates-rollback-done.png') });
+    const manifestPath = path.join(directory, 'manifest.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8').catch(() => '{"previews":[],"toolSuggestions":[]}')) as { previews: unknown[]; toolSuggestions: unknown[] };
+    manifest.previews.push(
+      { path: '.propr/previews/about-updates-rollback-confirm.png', title: 'Rollback: running work', description: 'A rollback restarts the Machine, so it now asks to confirm running work, with a Roll back anyway button (sample data).' },
+      { path: '.propr/previews/about-updates-rollback-token.png', title: 'Rollback: token prompt', description: 'A token refusal during a rollback keeps the rollback: the prompt offers Save token and roll back (sample value, masked).' },
+      { path: '.propr/previews/about-updates-rollback-done.png', title: 'Rollback confirmed', description: 'The rollback is confirmed once the instance reports 0.9.4 through /api/admin/updates.' },
+    );
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
   }
 });

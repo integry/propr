@@ -11,6 +11,7 @@ export type FlyUpdatePhase = 'restarting' | 'completed' | 'failed' | 'rolling_ba
 
 export interface FlyUpdateRecord {
   phase: FlyUpdatePhase;
+  action?: 'update' | 'rollback';
   fromImage: string;
   toImage: string;
   fromVersion: string | null;
@@ -37,6 +38,8 @@ export interface ProprUpdateStatus {
     dashboardLaunch: boolean;
     token: { configured: boolean; sources: Array<'fly_secret' | 'volume' | 'idle_stop_token'> };
     lastUpdate: FlyUpdateRecord | null;
+    /** The image a rollback would switch back to; null when none is outstanding. */
+    rollbackImage: string | null;
     pinNote: string;
   };
 }
@@ -93,17 +96,26 @@ export async function startFlyUpdate(input: { version?: string; confirmRunningWo
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input)));
 }
 
-export async function rollbackFlyUpdate(): Promise<FlyUpdateAccepted> {
-  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST')));
+export async function rollbackFlyUpdate(input: { confirmRunningWork?: boolean } = {}): Promise<FlyUpdateAccepted> {
+  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input)));
 }
 
-/** The version `/health` reports, or null while the instance does not answer (restarting). */
-export async function readHealthVersion(): Promise<string | null> {
+/**
+ * The version the instance runs, or null while it does not answer
+ * (restarting). Read from `GET /api/admin/updates` rather than `/health`: a
+ * Connect tunnel only routes `/api/*` and `/socket.io/*`, so `/health` is not
+ * reachable through the hosted UI. A refusal is not acted on (no sign-in
+ * redirect) while the Machine restarts; the next poll tries again.
+ */
+export async function readRunningVersion(): Promise<string | null> {
   try {
-    const response = await fetch(`${API_BASE_URL}/health`, { cache: 'no-store', signal: AbortSignal.timeout(5_000) });
-    if (!response.ok) return null;
-    const body = await response.json() as { version?: unknown };
-    return typeof body.version === 'string' ? body.version : null;
+    const response = await apiFetch(`${API_BASE_URL}/api/admin/updates`, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const body = await response.json() as { currentVersion?: unknown };
+    return typeof body.currentVersion === 'string' ? body.currentVersion : null;
   } catch {
     return null;
   }

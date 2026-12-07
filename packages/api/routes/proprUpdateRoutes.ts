@@ -83,9 +83,15 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  async function rollbackFlyUpdate(_req: Request, res: Response): Promise<void> {
+  async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (Object.keys(body).some(key => key !== 'confirmRunningWork')
+      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')) {
+      res.status(400).json({ error: 'Body must be { confirmRunningWork?: boolean }', code: 'INVALID_INPUT' });
+      return;
+    }
     try {
-      const record = await deps.fly.rollback();
+      const record = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true });
       res.status(202).json({ update: record, pinNote: deps.fly.status().pinNote });
     } catch (error) {
       sendError(res, error, 'The rollback could not be started');

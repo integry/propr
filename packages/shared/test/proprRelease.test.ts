@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  classifyUpdateRunningWork,
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
@@ -146,4 +147,16 @@ test('the registry check asks Docker Hub for the manifest', async () => {
   assert.ok(urls.includes('HEAD https://registry-1.docker.io/v2/propr/app/manifests/0.10.0'));
   const failing = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
   await assert.rejects(proprAppImageExists('0.10.0', { fetchImpl: failing }), /HTTP 503/);
+});
+
+test('an unread work source is unknown activity; unread request counters and the setting are not', () => {
+  const work = classifyUpdateRunningWork([
+    { signal: 'unavailable', detail: 'could not read database' },
+    { signal: 'unavailable', detail: 'could not read API activity from api:1 (no current record)' },
+    { signal: 'unavailable', detail: 'could not read the idle shutdown setting' },
+    { signal: 'agent_runs', detail: '1 agent run in progress' },
+    { signal: 'ui_sessions', detail: '1 browser session' },
+  ]);
+  assert.deepEqual(work.running, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]);
+  assert.deepEqual(work.unreadable, [{ signal: 'unavailable', detail: 'could not read database' }]);
 });

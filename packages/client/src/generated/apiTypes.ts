@@ -863,7 +863,13 @@ export interface ExtensionSelection {
   revision: number;
 }
 
-/** Fly accepted the new Machine config and restarts the Machine. Poll `/health` until it reports the new version. */
+/** Roll back a Fly self-update. */
+export interface FlyRollbackRequest {
+  /** Restart even though work is running (it is interrupted as on any restart). */
+  confirmRunningWork?: boolean;
+}
+
+/** Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version. */
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;
   pinNote: string;
@@ -873,6 +879,8 @@ export interface FlyUpdateAccepted {
 export interface FlyUpdateRecord {
   /** `replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image. */
   phase: "restarting" | "completed" | "failed" | "rolling_back" | "rolled_back" | "replaced";
+  /** Whether the record is an update or a rollback. */
+  action?: "update" | "rollback";
   fromImage: string;
   toImage: string;
   fromVersion: string | null;
@@ -2152,6 +2160,8 @@ export interface ProprUpdateStatus {
       sources: Array<"fly_secret" | "volume" | "idle_stop_token">;
     };
     lastUpdate: FlyUpdateRecord | null;
+    /** The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it). */
+    rollbackImage: string | null;
     pinNote: string;
   };
 }

@@ -297,6 +297,87 @@ describe('Fly self-update', () => {
     assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
   });
 
+  test('a fresh status with an unread work source needs confirming, for update and rollback', async () => {
+    const idleStatus = {
+      enabled: false, afterMs: 900000, source: 'default', idle: false, idleSince: null, shutdownAt: null,
+      blockers: [{ signal: 'unavailable', detail: 'could not read database' }],
+      nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null,
+    };
+    const h = harness({
+      idleStatus,
+      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.9.4', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.3' } } },
+    });
+    const update = createFlySelfUpdate(h.deps);
+    const refused = await rejectsWith(update.start({}), 'RUNNING_WORK');
+    assert.match(refused.message, /could not read database/);
+    assert.deepEqual(refused.details.blockers, [{ signal: 'unavailable', detail: 'could not read database' }]);
+    await rejectsWith(update.rollback(), 'RUNNING_WORK');
+    assert.equal(h.updates.length, 0);
+
+    // Unread request counters cannot hide running work.
+    const counters = harness({ idleStatus: { ...idleStatus, blockers: [{ signal: 'unavailable', detail: 'could not read API activity from api:1 (no current record)' }] } });
+    await createFlySelfUpdate(counters.deps).start({});
+    assert.equal(counters.updates.length, 1);
+  });
+
+  test('rollback refuses while tasks are running unless the admin confirms the rollback', async () => {
+    const h = harness({
+      idleStatus: {
+        enabled: false, afterMs: 900000, source: 'default', idle: false, idleSince: null, shutdownAt: null,
+        blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }],
+        nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null,
+      },
+      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } },
+    });
+    const update = createFlySelfUpdate(h.deps);
+    const error = await rejectsWith(update.rollback(), 'RUNNING_WORK');
+    assert.equal(error.details.action, 'rollback');
+    assert.match(error.message, /confirm to roll back anyway/);
+    assert.equal(h.updates.length, 0);
+    await update.rollback({ confirmRunningWork: true });
+    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
+
+    const unknown = harness({ idleStatus: null, machine: h.machine });
+    await rejectsWith(createFlySelfUpdate(unknown.deps).rollback(), 'RUNNING_WORK');
+  });
+
+  test('a completed rollback consumes its target, so a second rollback does not reverse it', async () => {
+    const h = harness({ machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } } });
+    const update = createFlySelfUpdate(h.deps);
+    await update.rollback();
+    assert.equal(h.store.readRecord()?.action, 'rollback');
+    // The new process (0.9.4) confirms the rollback; the Machine now runs 0.9.4 with no metadata.
+    reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.9.4' });
+    assert.equal(h.store.readRecord()?.phase, 'rolled_back');
+    assert.equal(update.status().rollbackImage, null);
+    h.machine.config = h.updates[0].config;
+    await rejectsWith(update.rollback(), 'NO_ROLLBACK_IMAGE');
+    assert.equal(h.updates.length, 1);
+  });
+
+  test('retrying a failed rollback keeps the rollback target', async () => {
+    const h = harness({ machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0' } } });
+    h.store.writeRecord({
+      phase: 'failed', action: 'rollback', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4',
+      fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: new Date().toISOString(),
+    });
+    const update = createFlySelfUpdate(h.deps);
+    assert.equal(update.status().rollbackImage, 'docker.io/propr/app:0.9.4');
+    const record = await update.rollback();
+    assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
+    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
+  });
+
+  test('a failed update leaves nothing to roll back', async () => {
+    const h = harness({ machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.9.4' } } });
+    h.store.writeRecord({
+      phase: 'failed', action: 'update', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0',
+      fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: new Date().toISOString(),
+    });
+    await rejectsWith(createFlySelfUpdate(h.deps).rollback(), 'NO_ROLLBACK_IMAGE');
+    assert.equal(h.updates.length, 0);
+  });
+
   test('a failed switch is recorded as failed', async () => {
     const h = harness();
     h.deps.createClient = () => ({
@@ -354,6 +435,25 @@ describe('routes', () => {
     await routes.startFlyUpdate({ body: {} } as Request, ok);
     assert.equal(ok.statusCode, 202);
     assert.match(String(ok.body.pinNote), /integry\/propr `main`/);
+  });
+
+  test('rollback validates its body and passes the confirmation through', async () => {
+    const h = harness({
+      idleStatus: null,
+      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } },
+    });
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps) });
+    const bad = response();
+    await routes.rollbackFlyUpdate({ body: { confirmRunningWork: 'yes' } } as unknown as Request, bad);
+    assert.equal(bad.statusCode, 400);
+    const refused = response();
+    await routes.rollbackFlyUpdate({ body: {} } as Request, refused);
+    assert.equal(refused.statusCode, 409);
+    assert.equal(refused.body.code, 'RUNNING_WORK');
+    assert.equal(refused.body.action, 'rollback');
+    const ok = response();
+    await routes.rollbackFlyUpdate({ body: { confirmRunningWork: true } } as Request, ok);
+    assert.equal(ok.statusCode, 202);
   });
 
   test('status never includes a token', async () => {

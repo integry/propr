@@ -14,13 +14,13 @@ vi.mock('../../api/proprUpdateApi', async () => {
     saveFlyUpdateToken: vi.fn(),
     startFlyUpdate: vi.fn(),
     rollbackFlyUpdate: vi.fn(),
-    readHealthVersion: vi.fn(),
+    readRunningVersion: vi.fn(),
   };
 });
 
 const fly: api.ProprUpdateStatus['fly'] = {
   supported: true, reason: null, app: 'my-propr', machineId: 'm-123', imageRef: 'docker.io/propr/app:0.9.4', dashboardLaunch: true,
-  token: { configured: false, sources: [] }, lastUpdate: null,
+  token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null,
   pinNote: 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.',
 };
 const base: api.ProprUpdateStatus = {
@@ -60,13 +60,13 @@ describe('About & updates', () => {
     expect(screen.queryByRole('button', { name: /Update to/ })).toBeNull();
   });
 
-  it('asks for a token, then confirms running work, then waits for /health to report the new version', async () => {
+  it('asks for a token, then confirms running work, then waits for the instance to report the new version', async () => {
     vi.mocked(api.startFlyUpdate)
       .mockRejectedValueOnce(new api.ProprUpdateError('A Fly deploy token for app my-propr is needed.', 'TOKEN_REQUIRED', 428))
       .mockRejectedValueOnce(new api.ProprUpdateError('The restart would interrupt running work.', 'RUNNING_WORK', 409, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]))
       .mockResolvedValueOnce({ update: { phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' }, pinNote: fly.pinNote });
     vi.mocked(api.saveFlyUpdateToken).mockResolvedValue({ ...base, fly: { ...fly, token: { configured: true, sources: ['volume'] } } });
-    vi.mocked(api.readHealthVersion).mockResolvedValue('0.10.0');
+    vi.mocked(api.readRunningVersion).mockResolvedValue('0.10.0');
 
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
@@ -78,19 +78,56 @@ describe('About & updates', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Update anyway' }));
     await waitFor(() => expect(api.startFlyUpdate).toHaveBeenLastCalledWith({ version: '0.10.0', confirmRunningWork: true }));
     expect(await screen.findByText(/Fly is restarting the Machine/)).toBeInTheDocument();
-    expect(await screen.findByText(/Updated: \/health reports 0\.10\.0/, undefined, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByText(/Updated: the instance reports 0\.10\.0/, undefined, { timeout: 5000 })).toBeInTheDocument();
   });
 
   it('offers a rollback to the recorded image', async () => {
     vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
       ...base, currentVersion: '0.10.0', updateAvailable: false,
-      fly: { ...fly, lastUpdate: { phase: 'completed', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' } },
+      fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', lastUpdate: { phase: 'completed', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' } },
     });
     vi.mocked(api.rollbackFlyUpdate).mockResolvedValue({ update: { phase: 'rolling_back', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:10:00.000Z' }, pinNote: fly.pinNote });
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
     await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalled());
     expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
+  });
+
+  it('a rollback asks to confirm running work and a token, and resumes the rollback, never an update', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
+      ...base, currentVersion: '0.10.0', updateAvailable: false,
+      fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', lastUpdate: { phase: 'completed', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' } },
+    });
+    vi.mocked(api.rollbackFlyUpdate)
+      .mockRejectedValueOnce(new api.ProprUpdateError('The restart would interrupt running work. Confirm to roll back anyway.', 'RUNNING_WORK', 409, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]))
+      .mockRejectedValueOnce(new api.ProprUpdateError('The Fly token does not cover app my-propr.', 'TOKEN_INSUFFICIENT', 403))
+      .mockResolvedValueOnce({ update: { phase: 'rolling_back', action: 'rollback', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:10:00.000Z' }, pinNote: fly.pinNote });
+    vi.mocked(api.saveFlyUpdateToken).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', token: { configured: true, sources: ['volume'] } } });
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(await screen.findByText('1 agent run in progress')).toBeInTheDocument();
+    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Roll back anyway' }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: true }));
+
+    fireEvent.change(await screen.findByLabelText('Fly deploy token'), { target: { value: 'FlyV1 abc' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save token and roll back' }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledTimes(3));
+    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: true });
+    expect(api.startFlyUpdate).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
+  });
+
+  it('does not offer a rollback the last record no longer owes', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
+      ...base, updateAvailable: false,
+      fly: { ...fly, rollbackImage: null, lastUpdate: { phase: 'rolled_back', action: 'rollback', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:00:00.000Z' } },
+    });
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByTestId('last-update')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
   });
 
   it('explains when the update check is off', async () => {

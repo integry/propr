@@ -24,6 +24,8 @@ export type FlyUpdatePhase = 'restarting' | 'completed' | 'failed' | 'rolling_ba
 
 export interface FlyUpdateRecord {
   phase: FlyUpdatePhase;
+  /** Whether the record is an update or a rollback (a `failed` phase alone does not say). */
+  action?: 'update' | 'rollback';
   fromImage: string;
   toImage: string;
   fromVersion: string | null;

@@ -6,7 +6,7 @@
 
 import {
   FLY_UPDATE_TOKEN_ENV,
-  UPDATE_RUNNING_WORK_SIGNALS,
+  classifyUpdateRunningWork,
   createFlyMachineUpdateClient,
   fetchLatestProprRelease,
   parseIdleShutdownStatus,
@@ -26,18 +26,28 @@ export interface FlyUpdateCommandOptions extends FlyUpdateCliOptions {
   backend?: string;
 }
 
-/** Work a restart would interrupt, from the instance's idle status (administrators only). */
-async function readRunningWork(url: string, githubToken: string | undefined): Promise<IdleBlocker[] | null> {
+/**
+ * Work a restart would interrupt, from the instance's idle status
+ * (administrators only). Null when it is unknown: no status, a stale one, or a
+ * fresh one in which the detector could not read a work source.
+ */
+export async function readRunningWork(
+  url: string,
+  githubToken: string | undefined,
+  options: { fetchImpl?: typeof fetch; now?: number } = {},
+): Promise<IdleBlocker[] | null> {
   if (!githubToken) return null;
-  const response = await fetch(`${url}/api/admin/idle-shutdown`, {
+  const response = await (options.fetchImpl ?? fetch)(`${url}/api/admin/idle-shutdown`, {
     headers: { Authorization: `Bearer ${githubToken}`, Accept: "application/json" },
     signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) return null;
   const body = await response.json() as { status?: unknown };
   const status = parseIdleShutdownStatus(body.status);
-  if (!status || Date.now() - Date.parse(status.checkedAt) > 2 * 60_000) return null;
-  return status.blockers.filter((blocker) => UPDATE_RUNNING_WORK_SIGNALS.includes(blocker.signal));
+  if (!status || (options.now ?? Date.now()) - Date.parse(status.checkedAt) > 2 * 60_000) return null;
+  const work = classifyUpdateRunningWork(status.blockers);
+  if (work.unreadable.length > 0) return null;
+  return work.running;
 }
 
 async function readHealthVersion(url: string): Promise<string | null> {

@@ -1047,12 +1047,21 @@ paths:
     post:
       operationId: rollbackFlyUpdate
       summary: Roll this Fly Machine back to the image it ran before the last update
-      description: Requires the `instance.manage_runtime` instance permission.
+      description: |-
+        Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from.
+
+        Requires the `instance.manage_runtime` instance permission.
       tags:
         - Administration
       security:
         - sessionCookie: []
         - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlyRollbackRequest"
       responses:
         "202":
           description: Fly accepted the rollback and restarts the Machine.
@@ -1060,6 +1069,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FlyUpdateAccepted"
+        "400":
+          description: An invalid body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
@@ -1069,7 +1084,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: No previous image is recorded (`NO_ROLLBACK_IMAGE`) or not on Fly.
+          description: Running work needs confirming (`RUNNING_WORK`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
           content:
             application/json:
               schema:
@@ -14508,6 +14523,14 @@ components:
         - revision
       additionalProperties: false
       description: Legacy profile selection; no longer accepted for new submissions.
+    FlyRollbackRequest:
+      type: object
+      properties:
+        confirmRunningWork:
+          description: Restart even though work is running (it is interrupted as on any restart).
+          type: boolean
+      additionalProperties: false
+      description: Roll back a Fly self-update.
     FlyUpdateAccepted:
       type: object
       properties:
@@ -14519,7 +14542,7 @@ components:
         - update
         - pinNote
       additionalProperties: false
-      description: Fly accepted the new Machine config and restarts the Machine. Poll `/health` until it reports the new version.
+      description: Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version.
     FlyUpdateRecord:
       type: object
       properties:
@@ -14533,6 +14556,12 @@ components:
             - rolled_back
             - replaced
           description: "`replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image."
+        action:
+          description: Whether the record is an update or a rollback.
+          type: string
+          enum:
+            - update
+            - rollback
         fromImage:
           type: string
         toImage:
@@ -18380,6 +18409,11 @@ components:
               anyOf:
                 - $ref: "#/components/schemas/FlyUpdateRecord"
                 - type: "null"
+            rollbackImage:
+              description: The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it).
+              type:
+                - string
+                - "null"
             pinNote:
               type: string
           required:
@@ -18391,6 +18425,7 @@ components:
             - dashboardLaunch
             - token
             - lastUpdate
+            - rollbackImage
             - pinNote
           additionalProperties: false
       required:

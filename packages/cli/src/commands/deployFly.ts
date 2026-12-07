@@ -531,7 +531,7 @@ export function createDeployCommand(): Command {
     .option("--machine-stop-token <token>", "App-scoped Fly token for idle shutdown (created by flyctl by default, required for --backend api)")
     .option("--legacy-docker", "Run a Docker daemon in the Machine for Docker agents (default 2 GB, at least 1 GB; images on a persistent root filesystem)")
     .option("--rootfs-size <gb>", `With --legacy-docker: persistent root filesystem for Docker images, in GB (default: ${LEGACY_DOCKER_DEFAULT_ROOTFS_GB}, minimum ${LEGACY_DOCKER_MIN_ROOTFS_GB})`)
-    .option("--dry-run", "Write fly.toml and the machine config, print the plan, change nothing")
+    .option("--dry-run", "Write fly.toml and the machine config, print the plan, change nothing (with --update: print the update plan, change nothing)")
     .option("--update", "Only move the running control-plane Machine to a newer ProPR release (no env file, no full redeploy)")
     .option("--version <x.y.z>", "With --update: the stable release to install (default: the latest)")
     .option("--rollback", "With --update: switch back to the image recorded before the last update")

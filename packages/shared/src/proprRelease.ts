@@ -12,6 +12,8 @@
  * logs or returns a token.
  */
 
+import type { IdleBlocker } from './idleShutdown.js';
+
 /** The published control-plane image (the one fly.toml pins). */
 export const PROPR_APP_IMAGE_REPOSITORY = 'docker.io/propr/app';
 export const PROPR_GITHUB_REPOSITORY = 'integry/propr';
@@ -36,6 +38,34 @@ export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard dep
 export const UPDATE_RUNNING_WORK_SIGNALS: readonly string[] = [
   'queue_jobs', 'agent_runs', 'followup_handoffs', 'connect_deliveries', 'goals', 'ultrafix_loops', 'separate_processes',
 ];
+
+/**
+ * `unavailable` blockers that cannot hide running work: the per-API request
+ * counters (browser sessions and HTTP/MCP requests are not work an update
+ * drains) and the idle shutdown setting itself. Every other source the idle
+ * detector could not read may be one that would have reported running work.
+ */
+const UPDATE_IRRELEVANT_UNAVAILABLE = [/^could not read API activity from /, /^could not read the idle shutdown setting$/];
+
+export interface UpdateRunningWork {
+  /** Work the restart would interrupt. */
+  running: IdleBlocker[];
+  /** Sources the idle detector failed to read, so running work there is unknown. */
+  unreadable: IdleBlocker[];
+}
+
+/**
+ * Splits a fresh idle status's blockers into running work and unread sources.
+ * A fresh status records when the detector looked, not that it saw
+ * everything: an update must treat any unread work source as unknown activity.
+ */
+export function classifyUpdateRunningWork(blockers: readonly IdleBlocker[]): UpdateRunningWork {
+  return {
+    running: blockers.filter(blocker => UPDATE_RUNNING_WORK_SIGNALS.includes(blocker.signal)),
+    unreadable: blockers.filter(blocker => blocker.signal === 'unavailable'
+      && !UPDATE_IRRELEVANT_UNAVAILABLE.some(pattern => pattern.test(blocker.detail))),
+  };
+}
 
 export type ProprVersionTuple = [number, number, number];
 

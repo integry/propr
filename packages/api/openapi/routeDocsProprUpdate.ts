@@ -13,6 +13,7 @@ const ProprRelease = z.object({
 export const FlyUpdateRecord = component('FlyUpdateRecord', z.object({
   phase: z.enum(['restarting', 'completed', 'failed', 'rolling_back', 'rolled_back', 'replaced'])
     .describe('`replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image.'),
+  action: z.enum(['update', 'rollback']).optional().describe('Whether the record is an update or a rollback.'),
   fromImage: z.string(),
   toImage: z.string(),
   fromVersion: z.string().nullable(),
@@ -42,6 +43,7 @@ export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
       sources: z.array(z.enum(['fly_secret', 'volume', 'idle_stop_token'])),
     }),
     lastUpdate: FlyUpdateRecord.nullable(),
+    rollbackImage: z.string().nullable().describe('The image a rollback would switch back to according to the last record; null when that record owes none (a completed rollback consumed it).'),
     pinNote: z.string(),
   }),
 }), 'Running and latest ProPR version, and the Fly self-update state.');
@@ -55,10 +57,14 @@ export const FlyUpdateRequest = component('FlyUpdateRequest', z.object({
   confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
 }).strict(), 'Start a Fly self-update.');
 
+export const FlyRollbackRequest = component('FlyRollbackRequest', z.object({
+  confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
+}).strict(), 'Roll back a Fly self-update.');
+
 export const FlyUpdateAccepted = component('FlyUpdateAccepted', z.object({
   update: FlyUpdateRecord,
   pinNote: z.string(),
-}), 'Fly accepted the new Machine config and restarts the Machine. Poll `/health` until it reports the new version.');
+}), 'Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version.');
 
 const TOKEN_ERRORS = {
   403: { description: 'The token does not cover this app; code `TOKEN_INSUFFICIENT`.' },
@@ -118,11 +124,14 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly/rollback': {
     operationId: 'rollbackFlyUpdate',
     summary: 'Roll this Fly Machine back to the image it ran before the last update',
+    description: 'Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from.',
     tags: ['Administration'],
+    requestBody: { schema: FlyRollbackRequest },
     responses: {
       202: { description: 'Fly accepted the rollback and restarts the Machine.', schema: FlyUpdateAccepted },
+      400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'No previous image is recorded (`NO_ROLLBACK_IMAGE`) or not on Fly.' },
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },

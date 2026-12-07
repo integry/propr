@@ -98,3 +98,28 @@ test("the control plane is found by role, or as the only ProPR Machine", () => {
   assert.throws(() => selectControlPlaneMachine([untagged, { ...untagged, id: "m2" }]), /--machine/);
   assert.throws(() => selectControlPlaneMachine([]), /No Machine/);
 });
+
+test("--dry-run prints the update and rollback plans without creating a secret or updating the Machine", async () => {
+  let secretCalls = 0;
+  const d = deps({ ensureUpdateTokenSecret: async () => { secretCalls += 1; return "created"; } });
+  const result = await runFlyUpdate({ app: "my-propr", dryRun: true }, d.value);
+  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.confirmed, false);
+  assert.equal(d.updates.length, 0);
+  assert.equal(secretCalls, 0);
+  assert.ok(d.log.some((line) => line.startsWith("Would update Machine m-cp")));
+  assert.ok(d.log.some((line) => /Dry run: Machine m-cp was not changed/.test(line)));
+
+  const rollback = deps({ ensureUpdateTokenSecret: async () => { secretCalls += 1; return "created"; } }, controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" }));
+  const rolled = await runFlyUpdate({ app: "my-propr", rollback: true, dryRun: true }, rollback.value);
+  assert.equal(rolled.toImage, "docker.io/propr/app:0.9.4");
+  assert.equal(rollback.updates.length, 0);
+  assert.equal(secretCalls, 0);
+});
+
+test("--dry-run reports running work instead of refusing", async () => {
+  const busy = deps({ runningWork: async () => [{ signal: "agent_runs", detail: "1 agent run in progress" }] });
+  await runFlyUpdate({ app: "my-propr", dryRun: true }, busy.value);
+  assert.equal(busy.updates.length, 0);
+  assert.ok(busy.log.some((line) => line.includes("1 agent run in progress") && line.includes("--yes")));
+});

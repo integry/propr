@@ -193,12 +193,12 @@ ProPR checks GitHub for the latest stable release in the background (cached for 
 
 There are three ways to update a Fly deployment.
 
-**From the UI (one click).** On Fly, **Settings → About & updates** offers **Update to vX.Y.Z** to administrators who manage the runtime. ProPR switches its own Machine to `docker.io/propr/app:<version>` through the Machines API, Fly restarts the Machine, and migrations run on boot as on every deploy. The page shows the progress and waits until `/health` reports the new version.
+**From the UI (one click).** On Fly, **Settings → About & updates** offers **Update to vX.Y.Z** to administrators who manage the runtime. ProPR switches its own Machine to `docker.io/propr/app:<version>` through the Machines API, Fly restarts the Machine, and migrations run on boot as on every deploy. The page shows the progress and waits until the instance reports the new version (it asks through `/api/admin/updates`, so this works through a [Connect](../operations/hosted-ui-tunnel.md) tunnel too).
 
 - The first time, it asks for a Fly deploy token scoped to this app: run `fly tokens create deploy -a <app>` and paste it. The token is checked against this Machine and stored encrypted on the volume (`propr-update/`). A deployment made with `propr deploy fly` already has one in the `PROPR_FLY_UPDATE_TOKEN` Fly secret. ProPR never uses the agent-runtime token for this.
 - Only newer stable releases are installed, never a downgrade. The target image must exist on Docker Hub before the Machine is switched.
-- If work is running (agent runs, queued jobs, goals, follow-ups), the update asks you to wait or to confirm. A confirmed update interrupts that work as any restart does.
-- The image the Machine ran before is recorded in its metadata and on the volume. **Roll back** switches back to it. If the Machine does not come up with the new version, and the page cannot reach it, run `propr deploy fly --update --rollback --app <app>`.
+- If work is running (agent runs, queued jobs, goals, follow-ups), or the idle detector could not read where such work is tracked, the update or rollback asks you to wait or to confirm. A confirmed restart interrupts that work as any restart does.
+- The image the Machine ran before is recorded in its metadata and on the volume. **Roll back** switches back to it; once the rollback is confirmed, it is not offered again for that image. If the Machine does not come up with the new version, and the page cannot reach it, run `propr deploy fly --update --rollback --app <app>`.
 
 **From the CLI.** `propr deploy fly --update --app <app>` does the same without an environment file or a full redeploy; see [Deploy to Fly](../operations/deploy-fly.md#update-a-running-deployment).
 

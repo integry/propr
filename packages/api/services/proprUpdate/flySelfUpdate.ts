@@ -19,7 +19,7 @@ import {
   proprAppImageExists,
   proprImageVersion,
   updateTargetProblem,
-  UPDATE_RUNNING_WORK_SIGNALS,
+  classifyUpdateRunningWork,
   type FlyMachineUpdateClient,
   type IdleBlocker,
 } from '@propr/shared';
@@ -42,8 +42,6 @@ const FLY_MACHINE_STOP_TOKEN_ENV = 'PROPR_FLY_MACHINE_STOP_TOKEN';
 /** The Machines API as seen from inside a Fly Machine (private network). */
 export const FLY_INTERNAL_MACHINES_API_URL = 'http://_api.internal:4280';
 
-/** Idle-detector signals that mean work a restart would interrupt (the admin's own session is not one). */
-const RUNNING_WORK_SIGNALS = new Set<string>(UPDATE_RUNNING_WORK_SIGNALS);
 /** The idle detector publishes every 30 s; older than this, the status no longer says what is running. */
 const IDLE_STATUS_MAX_AGE_MS = 2 * 60 * 1000;
 
@@ -121,6 +119,8 @@ export class FlyUpdateError extends Error {
 export interface RunningWorkCheck {
   /** Null when the idle detector's status is missing or stale, so what is running is unknown. */
   blockers: IdleBlocker[] | null;
+  /** Work sources the detector failed to read in a fresh status: running work there is unknown too. */
+  unreadable: IdleBlocker[];
 }
 
 interface StatusReader {
@@ -132,11 +132,32 @@ export async function readRunningWork(redis: StatusReader, now: number = Date.no
   try {
     const raw = await redis.get(IDLE_STATUS_REDIS_KEY);
     const status = raw ? parseIdleShutdownStatus(JSON.parse(raw)) : null;
-    if (!status || now - Date.parse(status.checkedAt) > IDLE_STATUS_MAX_AGE_MS) return { blockers: null };
-    return { blockers: status.blockers.filter(blocker => RUNNING_WORK_SIGNALS.has(blocker.signal)) };
+    if (!status || now - Date.parse(status.checkedAt) > IDLE_STATUS_MAX_AGE_MS) return { blockers: null, unreadable: [] };
+    const work = classifyUpdateRunningWork(status.blockers);
+    return { blockers: work.running, unreadable: work.unreadable };
   } catch {
-    return { blockers: null };
+    return { blockers: null, unreadable: [] };
   }
+}
+
+/**
+ * Refuses a restart (update or rollback) while work is running or cannot be
+ * read, unless the administrator confirmed it. `action` names what is
+ * confirmed, so the prompt and its retry stay on the same operation.
+ */
+export function requireRunningWorkConfirmed(work: RunningWorkCheck, confirmed: boolean, action: 'update' | 'rollback'): void {
+  if (confirmed) return;
+  const verb = action === 'rollback' ? 'roll back' : 'update';
+  if (work.blockers === null) {
+    throw new FlyUpdateError('RUNNING_WORK', 409, `What is running could not be read, so the restart could interrupt work. Confirm to ${verb} anyway.`, { blockers: null, action });
+  }
+  if (work.blockers.length === 0 && work.unreadable.length === 0) return;
+  const parts: string[] = [];
+  if (work.blockers.length > 0) parts.push(`the restart would interrupt running work (${work.blockers.map(blocker => blocker.detail).join('; ')})`);
+  if (work.unreadable.length > 0) parts.push(`some activity could not be read (${work.unreadable.map(blocker => blocker.detail).join('; ')}), so the restart could interrupt work`);
+  const sentence = parts.join(', and ');
+  const message = `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}. Wait for it to finish, or confirm to ${verb} anyway.`;
+  throw new FlyUpdateError('RUNNING_WORK', 409, message, { blockers: [...work.blockers, ...work.unreadable], action });
 }
 
 export interface FlySelfUpdateDeps {
@@ -161,6 +182,8 @@ export interface FlyUpdateStatus {
   dashboardLaunch: boolean;
   token: { configured: boolean; sources: FlyTokenSource[] };
   lastUpdate: FlyUpdateRecord | null;
+  /** The image the last record still owes a rollback to (see {@link outstandingRollbackImage}); null when none. */
+  rollbackImage: string | null;
   pinNote: string;
 }
 
@@ -169,12 +192,33 @@ export interface StartFlyUpdateInput {
   confirmRunningWork?: boolean;
 }
 
+export interface RollbackFlyUpdateInput {
+  confirmRunningWork?: boolean;
+}
+
 export interface FlySelfUpdate {
   status(): FlyUpdateStatus;
   saveToken(token: string): Promise<{ source: FlyTokenSource }>;
   removeToken(): void;
   start(input: StartFlyUpdateInput): Promise<FlyUpdateRecord>;
-  rollback(): Promise<FlyUpdateRecord>;
+  rollback(input?: RollbackFlyUpdateInput): Promise<FlyUpdateRecord>;
+}
+
+/**
+ * The image a volume record still owes a rollback to, or null when it owes
+ * none. An update (in progress or completed) owes its `fromImage`; a rollback
+ * that has not been confirmed at boot (still `rolling_back`, or `failed`)
+ * owes its `toImage`, so a retry keeps going to the same image. A completed
+ * rollback (`rolled_back`) consumed the target, a failed update never left
+ * its image, and `replaced` means a later deploy already moved the Machine.
+ */
+export function outstandingRollbackImage(record: FlyUpdateRecord | null): string | null {
+  if (!record) return null;
+  const action = record.action ?? (record.phase === 'rolling_back' || record.phase === 'rolled_back' ? 'rollback' : 'update');
+  if (action === 'rollback') {
+    return record.phase === 'rolling_back' || record.phase === 'failed' ? record.toImage : null;
+  }
+  return record.phase === 'restarting' || record.phase === 'completed' ? record.fromImage : null;
 }
 
 function apiFailure(error: unknown, action: string): FlyUpdateError {
@@ -232,6 +276,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     const context = resolveFlyUpdateContext(env());
     const sources = flyTokenCandidates(env(), { readToken: () => (deps.store.hasToken() ? 'stored' : null) }).map(candidate => candidate.source);
     const airGapped = /^(1|true|yes|on)$/i.test(env()[PROPR_AIR_GAPPED_ENV]?.trim() ?? '');
+    const record = deps.store.readRecord();
     return {
       supported: Boolean(context) && !airGapped,
       reason: !context ? 'Not running on a Fly Machine.' : airGapped ? `${PROPR_AIR_GAPPED_ENV} is set.` : null,
@@ -240,7 +285,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       imageRef: context?.imageRef ?? null,
       dashboardLaunch: context?.dashboardLaunch ?? false,
       token: { configured: sources.length > 0, sources },
-      lastUpdate: deps.store.readRecord(),
+      lastUpdate: record,
+      rollbackImage: outstandingRollbackImage(record),
       pinNote: FLY_UPDATE_PIN_NOTE,
     };
   };
@@ -270,13 +316,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     if (problem) throw new FlyUpdateError('INVALID_TARGET', 400, problem.message, { reason: problem.code });
     const version = normalizeStableVersion(target) as string;
 
-    const work = await readRunningWork(deps.redis, now());
-    if (!input.confirmRunningWork && (work.blockers === null || work.blockers.length > 0)) {
-      const message = work.blockers === null
-        ? 'What is running could not be read, so the restart could interrupt work. Confirm to update anyway.'
-        : `The restart would interrupt running work (${work.blockers.map(blocker => blocker.detail).join('; ')}). Wait for it to finish, or confirm to update anyway.`;
-      throw new FlyUpdateError('RUNNING_WORK', 409, message, { blockers: work.blockers });
-    }
+    requireRunningWorkConfirmed(await readRunningWork(deps.redis, now()), input.confirmRunningWork === true, 'update');
 
     const { client, machine } = await authorize(context);
     if (!flyMachineAppImage(machine.config)) {
@@ -293,6 +333,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     const update = buildFlyMachineImageUpdate(machine, proprAppImage(version));
     const record: FlyUpdateRecord = {
       phase: 'restarting',
+      action: 'update',
       fromImage: update.fromImage,
       toImage: update.toImage,
       fromVersion: proprImageVersion(update.fromImage) ?? currentVersion,
@@ -311,20 +352,25 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     return record;
   };
 
-  const rollback = async (): Promise<FlyUpdateRecord> => {
+  const rollback = async (input: RollbackFlyUpdateInput = {}): Promise<FlyUpdateRecord> => {
     const context = requireContext();
+    // A rollback restarts the Machine just like an update does.
+    requireRunningWorkConfirmed(await readRunningWork(deps.redis, now()), input.confirmRunningWork === true, 'rollback');
     const { client, machine } = await authorize(context);
-    const recorded = deps.store.readRecord();
+    const noTarget = () => new FlyUpdateError('NO_ROLLBACK_IMAGE', 409, 'No image from before an update is recorded for this Machine.');
     let update;
     if (flyMachinePreviousImage(machine.config)) {
       update = buildFlyMachineRollback(machine);
-    } else if (recorded?.fromImage) {
-      update = buildFlyMachineImageUpdate(machine, recorded.fromImage, { recordPrevious: false });
     } else {
-      throw new FlyUpdateError('NO_ROLLBACK_IMAGE', 409, 'No image from before an update is recorded for this Machine.');
+      const target = outstandingRollbackImage(deps.store.readRecord());
+      if (!target) throw noTarget();
+      update = buildFlyMachineImageUpdate(machine, target, { recordPrevious: false });
+      // Already on the recorded image: nothing is left to roll back.
+      if (update.fromImage === update.toImage) throw noTarget();
     }
     const record: FlyUpdateRecord = {
       phase: 'rolling_back',
+      action: 'rollback',
       fromImage: update.fromImage,
       toImage: update.toImage,
       fromVersion: proprImageVersion(update.fromImage),
