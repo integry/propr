@@ -96,7 +96,7 @@ export function errorStatus(error: unknown): number | undefined {
 }
 
 /** Allowance for the difference between this host's clock and GitHub's. */
-const CLOCK_SLACK_MS = 10 * 60 * 1000;
+export const CLOCK_SLACK_MS = 10 * 60 * 1000;
 const LIST_PAGE_SIZE = 100;
 const LIST_MAX_PAGES = 10;
 

@@ -21,7 +21,7 @@ import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { loadEpicTrackingIssueEnabled } from '../../config/configManagerEpicTrackingIssue.js';
 import {
-    CLAIM_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, defaultRequest, epicTrackingIssueMarker, errorStatus,
+    CLAIM_KEY, CLOCK_SLACK_MS, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, defaultRequest, epicTrackingIssueMarker, errorStatus,
     findCreatedTrackingIssue, parseContext, pendingCreationSince, positiveInteger, readDraft, readPlanIssues, storeTrackingIssue,
     storedEpicTrackingIssue, updateContext, withoutKeys,
     type TrackingDraftRow, type TrackingIssueLog as Log, type TrackingIssueRequest,
@@ -362,17 +362,71 @@ export async function syncEpicTrackingIssue(
     }
 }
 
-/** Whether this issue is the tracking issue of a plan (which ProPR never treats as work). Fails open. */
-export async function isEpicTrackingIssue(repository: string, issueNumber: number, { database = db, log = logger }: { database?: Knex; log?: Log } = {}): Promise<boolean> {
+/**
+ * Whether this issue is the tracking issue of a plan (which ProPR never treats as work).
+ *
+ * A plan of this repository whose creation is still pending (GitHub may have created the issue
+ * while storing its number failed) is checked too: the issue is read from GitHub and, when it
+ * carries that plan's marker and was created since the attempt, it is adopted as the plan's
+ * tracking issue. While such a creation is pending and the issue cannot be read, the issue is
+ * treated as a tracking issue (fails closed), since starting work on the whole epic is worse than
+ * a skipped trigger. Otherwise fails open.
+ */
+export async function isEpicTrackingIssue(
+    repository: string, issueNumber: number,
+    { database = db, log = logger, request }: { database?: Knex; log?: Log; request?: TrackingIssueRequest } = {},
+): Promise<boolean> {
     if (!repository || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) return false;
+    let pending: Array<{ draftId: string; since: number }>;
     try {
-        const row = await database('task_drafts')
-            .whereRaw('lower(repository) = ?', [repository.toLowerCase()])
+        const inRepository = () => database('task_drafts').whereRaw('lower(repository) = ?', [repository.toLowerCase()]);
+        const row = await inRepository()
             .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') = ?`, [issueNumber])
             .first('draft_id');
-        return Boolean(row);
+        if (row) return true;
+        const rows = await inRepository()
+            .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CREATION_PENDING_KEY}') IS NOT NULL`)
+            .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NULL`)
+            .select('draft_id', 'context_config') as Array<{ draft_id: string; context_config: unknown }>;
+        pending = rows.flatMap(draft => {
+            const since = pendingCreationSince(parseContext(draft.context_config));
+            return since === null ? [] : [{ draftId: draft.draft_id, since }];
+        });
     } catch (error) {
         log.debug({ repository, issueNumber, error: (error as Error)?.message }, 'Could not check whether the issue is an epic tracking issue');
         return false;
     }
+    if (!pending.length) return false;
+    return await matchPendingCreation(repository, issueNumber, pending, { database, log, request });
+}
+
+/** Reads the issue and adopts it when it is a pending creation's tracking issue; true also when it cannot be read. */
+async function matchPendingCreation(
+    repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number }>,
+    { database, log, request }: { database: Knex; log: Log; request?: TrackingIssueRequest },
+): Promise<boolean> {
+    const [owner, repo] = repository.split('/');
+    let issue: { body?: unknown; created_at?: unknown; pull_request?: unknown };
+    try {
+        const response = await (request ?? await defaultRequest())('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber });
+        issue = (response.data ?? {}) as typeof issue;
+    } catch (error) {
+        log.warn({ repository, issueNumber, error: (error as Error)?.message },
+            'An epic tracking issue creation is unrecorded and the issue could not be read; treating it as the tracking issue');
+        return true;
+    }
+    if (issue.pull_request || typeof issue.body !== 'string') return false;
+    const createdAt = typeof issue.created_at === 'string' ? Date.parse(issue.created_at) : NaN;
+    const owning = pending.find(({ draftId, since }) =>
+        (issue.body as string).includes(epicTrackingIssueMarker(draftId)) && !(createdAt < since - CLOCK_SLACK_MS));
+    if (!owning) return false;
+    try {
+        // Adopted only while the plan still has no tracking issue; storing it settles the pending creation.
+        await updateContext(database, owning.draftId, context => storedEpicTrackingIssue(context) !== null ? null
+            : { ...withoutKeys(context, CLAIM_KEY, CREATION_PENDING_KEY), [EPIC_TRACKING_ISSUE_KEY]: issueNumber });
+        log.info({ draftId: owning.draftId, repository, trackingIssue: issueNumber }, 'Recovered the epic tracking issue of an unrecorded creation at intake');
+    } catch (error) {
+        log.warn({ draftId: owning.draftId, repository, issueNumber, error: (error as Error)?.message }, 'Could not record the recovered epic tracking issue');
+    }
+    return true;
 }

@@ -362,6 +362,66 @@ test('a comment on the tracking issue starts no task at intake', async () => {
     assert.equal(enqueue.mock.callCount(), 0);
 });
 
+test('a created tracking issue whose number was not stored starts no task at intake, by label or comment', async () => {
+    let created: { number: number; body: string; created_at: string } | null = null;
+    let failContextWrite = true;
+    const realTransaction = database.transaction.bind(database);
+    const transaction = mock.method(database, 'transaction', ((run: (trx: unknown) => unknown) => {
+        if (created && failContextWrite) { failContextWrite = false; return Promise.reject(new Error('database is locked')); }
+        return realTransaction(run as never);
+    }) as never);
+    respond = (route, parameters) => {
+        if (route === 'POST /repos/{owner}/{repo}/issues') {
+            created = { number: TRACKING, body: String(parameters.body), created_at: new Date().toISOString() };
+            return Promise.resolve({ data: { number: TRACKING } });
+        }
+        if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
+            if (Number(parameters.issue_number) === TRACKING) return Promise.resolve({ data: created });
+            return Promise.resolve({ data: { number: parameters.issue_number, body: 'ordinary work', created_at: new Date().toISOString() } });
+        }
+        return defaultResponder(route, parameters);
+    };
+    try {
+        assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+    } finally {
+        transaction.mock.restore();
+    }
+    const pendingContext = JSON.stringify(await storedContext());
+    assert.ok(JSON.parse(pendingContext).epicTrackingIssueCreation, 'the unrecorded creation is pending');
+    assert.equal(JSON.parse(pendingContext).epicTrackingIssue, undefined);
+
+    const redis = {
+        set: async () => { throw new Error('intake must stop before its dedupe window or claim'); }, get: async () => null, eval: async () => 0,
+    };
+    const detected = {
+        id: 1, number: TRACKING, title: 'x', url: 'u', repoOwner: 'acme', repoName: 'repo', labels: ['AI'],
+        createdAt: '', updatedAt: '', triggeredBy: 'someone', source: 'webhook' as const,
+    };
+    assert.deepEqual(await processDetectedIssue(detected, 'c', redis as never), { status: 'ignored', reason: 'epic_tracking_issue' });
+    assert.equal((await storedContext()).epicTrackingIssue, TRACKING, 'intake adopts the found tracking issue');
+    assert.equal((await storedContext()).epicTrackingIssueCreation, undefined);
+
+    // The comment path, again before any recovery.
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: pendingContext });
+    const enqueue = mock.fn(async () => null);
+    const payload = {
+        action: 'created',
+        repository: { name: 'repo', owner: { login: 'acme' }, full_name: REPOSITORY },
+        issue: { number: TRACKING },
+        comment: { id: 1, body: '/implement please', user: { login: 'someone', type: 'User' } },
+    } as unknown as IssueCommentEvent;
+    assert.deepEqual(await processIssueCommentCommand(payload, 'c', { redis: redis as never, enqueue }), { status: 'ignored', reason: 'epic_tracking_issue' });
+    assert.equal(enqueue.mock.callCount(), 0);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1, 'nothing is created at intake');
+
+    // Other issues of the repository are still work; an unreadable issue is not, while the creation is pending.
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: pendingContext });
+    assert.equal(await isEpicTrackingIssue(REPOSITORY, 101, { database, request, log }), false);
+    const failing = async () => { throw httpError(502); };
+    assert.equal(await isEpicTrackingIssue(REPOSITORY, TRACKING, { database, request: failing, log }), true);
+    assert.equal((await storedContext()).epicTrackingIssue, undefined, 'nothing is adopted without reading the issue');
+});
+
 test('the epic PR body links the tracking issue', () => {
     assert.match(buildEpicPRBody('Plan', [{ number: 1, title: 'A' }], { trackingIssue: TRACKING }), /\*\*Tracking issue:\*\* #900/);
     assert.doesNotMatch(buildEpicPRBody('Plan', [{ number: 1, title: 'A' }]), /Tracking issue/);
