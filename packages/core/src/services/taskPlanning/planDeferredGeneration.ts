@@ -35,7 +35,7 @@ import { getSafePlannerFailureMessage } from '../planning/plannerFailureMessage.
 import { subscribePlanLanded, type PlanLanding } from './planLanding.js';
 import { listPlanPrerequisites } from './planPrerequisites.js';
 import {
-    deliverFailureNotification, deliverPendingEvent, findStartRefusal, notify, readDraft, reconcileRequestedStart, refusedMarker, replaceMarker, sameMarker, updateMarker,
+    deliverFailureNotification, deliverPendingEvent, findStartRefusal, notify, readDraft, reconcileRequestedStart, recordGenerationOutcome, refusedMarker, replaceMarker, sameMarker, updateMarker,
     type DraftRow, type Log,
 } from './planDeferredGenerationMarker.js';
 import { planLabel } from './epicQueueBlockedNotify.js';
@@ -274,13 +274,17 @@ async function recordGenerated(draft: DraftRow, marker: DeferredMarker, setting:
     // Another run (a manual regeneration) owns a plan whose trace is not this run's.
     if (draft.status !== 'review' || parseConfig(draft.generation_trace).runId !== marker.runId) return false;
     // The `generated` event is owed with the step: a stop (or a failed append) before it is in the journal leaves it for the sweep.
-    const generated: DeferredMarker = { ...marker, step: 'generated', pendingEvent: {
-        type: 'generated', dedupeKey: `plan-generated:${draftId}:${marker.runId}`,
-        payload: { runId: marker.runId, onPrerequisitesLanded: setting, itemCount: countItems(draft.plan_json) },
-    } };
-    const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'review' }, marker: generated });
+    // Recorded under the plan row's lock over the context as it is now: a setting saved since the plan was read is kept.
+    let generated: DeferredMarker = marker;
+    const stored = await recordGenerationOutcome(database, { draftId, runId: marker.runId, status: 'review', build: row => {
+        generated = { ...marker, step: 'generated', pendingEvent: {
+            type: 'generated', dedupeKey: `plan-generated:${draftId}:${marker.runId}`,
+            payload: { runId: marker.runId, onPrerequisitesLanded: setting, itemCount: countItems(row.plan_json) },
+        } };
+        return { marker: generated };
+    } });
     if (!stored) return false;
-    await deliverPendingEvent({ ...draft, context_config: stored }, generated, { database, log });
+    await deliverPendingEvent(stored, generated, { database, log });
     return true;
 }
 
@@ -297,22 +301,22 @@ function countItems(raw: unknown): number {
 async function recordGenerationFailure({ draftId, runId, setting, error }: { draftId: string; runId: string; setting: OnPrerequisitesLanded; error: unknown },
     { database, log }: { database: Knex; log: Log }): Promise<void> {
     const reason = getSafePlannerFailureMessage(error);
-    const draft = await readDraft(database, draftId);
-    if (!draft) return;
-    const trace = parseConfig(draft.generation_trace);
-    // An aborted or replaced run is no longer this chain's: the abort (or the new run) owns the plan's state.
-    if (draft.status !== 'generating' || trace.runId !== runId) return;
-    const steps = Array.isArray(trace.steps) ? trace.steps as Array<{ status?: string }> : [];
-    const failedTrace = { ...trace, steps: steps.map(step => step.status === 'pending' || step.status === 'in_progress' ? { ...step, status: 'failed' } : step),
-        runId, error: reason, failedAt: new Date().toISOString() };
-    // The `generation_failed` event is owed with the step, as the notification is: the sweep delivers either if a stop leaves it out.
+    // The marker owes the `generation_failed` event and the notification with the step: the sweep delivers either if a stop leaves it out.
     const marker: DeferredMarker = { runId, step: 'stopped', failedStep: 'generation', reason, notificationPending: true, pendingEvent: {
         type: 'generation_failed', dedupeKey: `plan-generation-failed:${draftId}:${runId}`, payload: { runId, onPrerequisitesLanded: setting, reason },
     } };
-    const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'generating' },
-        marker, extra: { status: 'failed', generation_trace: JSON.stringify(failedTrace) } });
+    // Checked and written under the plan row's lock, over the context as it is now: a setting saved during
+    // the generation is kept, and the failure is not dropped because the context changed since it was read.
+    // An aborted or replaced run is no longer this chain's: the abort (or the new run) owns the plan's state.
+    const stored = await recordGenerationOutcome(database, { draftId, runId, status: 'generating', build: row => {
+        const trace = parseConfig(row.generation_trace);
+        const steps = Array.isArray(trace.steps) ? trace.steps as Array<{ status?: string }> : [];
+        const failedTrace = { ...trace, steps: steps.map(step => step.status === 'pending' || step.status === 'in_progress' ? { ...step, status: 'failed' } : step),
+            runId, error: reason, failedAt: new Date().toISOString() };
+        return { marker, extra: { status: 'failed', generation_trace: JSON.stringify(failedTrace) } };
+    } });
     if (!stored) return;
-    const delivered = await deliverPendingEvent({ ...draft, context_config: stored }, marker, { database, log });
+    const delivered = await deliverPendingEvent(stored, marker, { database, log });
     // Still owed: the sweep appends the event first, then delivers the notification from the marker as it is then.
     if (!delivered) return;
     const current = await readDraft(database, draftId);

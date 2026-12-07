@@ -40,6 +40,31 @@ export async function updateMarker(database: Knex, { draftId, from, marker, extr
 }
 
 /**
+ * Records the outcome of this run's generation under the plan row's lock: the plan must still be at
+ * `status` with this run's generation trace and its marker at `generating` for the run, checked on the
+ * row as it is now (not as it was read before). The marker and `extra` columns are written over the
+ * context as it is now, so a setting saved meanwhile (`onPrerequisitesLanded: 'none'` is allowed at any
+ * status) is kept and does not make the outcome be dropped. Returns the plan as stored, or null when the
+ * plan is no longer this run's (aborted, reset or replaced).
+ */
+export async function recordGenerationOutcome(database: Knex, { draftId, runId, status, build }: {
+    draftId: string; runId: string; status: string;
+    build: (row: DraftRow) => { marker: DeferredMarker; extra?: Record<string, unknown> };
+}): Promise<DraftRow | null> {
+    return database.transaction(async trx => {
+        const row = await lockPlanRow<DraftRow>(trx, draftId, DRAFT_COLUMNS);
+        if (!row || row.status !== status || parseConfig(row.generation_trace).runId !== runId) return null;
+        const config = parseConfig(row.context_config);
+        const current = markerOf(config);
+        if (current?.runId !== runId || current.step !== 'generating') return null;
+        const { marker, extra = {} } = build(row);
+        const context = JSON.stringify({ ...config, [MARKER_KEY]: marker });
+        await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: context, ...extra, updated_at: trx.fn.now() });
+        return { ...row, ...extra, context_config: context } as DraftRow;
+    });
+}
+
+/**
  * Replaces the chain's marker when it is still `expected` (compare-and-swap on the marker alone, under
  * the plan row's lock), keeping the rest of the context as it is now: used where other writers (the
  * start, a settings change) may have changed the plan's context since it was read. The owed generation

@@ -761,3 +761,72 @@ test('an owed failure notification is delivered after the setting is turned off,
         await journalDown(false);
     }
 });
+
+/**
+ * Saves `onPrerequisitesLanded: 'none'` as another process would, right after the first read of the plan
+ * row once `armed()` holds: the save is queued on the (single) connection when that read returns, so it
+ * commits before whatever the reader does next. Returns the save, to be awaited.
+ */
+function disableAfterNextPlanRead(armed: () => boolean): { saved: () => Promise<unknown> } {
+    let pending: Promise<unknown> | null = null;
+    const listener = (_response: unknown, query: { sql?: string }) => {
+        if (pending || !armed() || !/^select .* from [`"]task_drafts[`"]/i.test(String(query.sql ?? ''))) return;
+        database.removeListener('query-response', listener);
+        pending = save({ onPrerequisitesLanded: 'none', requestedBy: MCP_REQUESTER });
+    };
+    database.on('query-response', listener);
+    return { saved: async () => {
+        database.removeListener('query-response', listener);
+        return pending;
+    } };
+}
+
+test('a setting saved between the failure read and its write keeps the failure: failed, one event, one notification (F13)', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    let threw = false;
+    deferred.setDeferredGenerationDependencies({ generate: async ({ runId }) => {
+        generations.push(runId);
+        threw = true;
+        throw new Error('The LLM request timed out');
+    } });
+    const disable = disableAfterNextPlanRead(() => threw);
+    await land();
+    assert.ok(await disable.saved(), 'the setting was saved during the failure recording');
+    const row = await plan();
+    const config = JSON.parse(row.context_config);
+    assert.equal(row.status, 'failed', 'the failure is recorded');
+    assert.equal(config.onPrerequisitesLanded, 'none', 'the setting saved meanwhile is kept');
+    assert.equal(config.deferredGeneration.failedStep, 'generation');
+    assert.equal(config.deferredGeneration.pendingEvent, undefined);
+    assert.equal(config.deferredGeneration.notificationPending, undefined);
+    assert.equal(JSON.parse(row.generation_trace).error, 'Plan generation timed out.');
+    assert.equal((await events('generation_failed')).length, 1);
+    const sent = await notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body, /generation step failed/);
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(generations.length, 1);
+    assert.equal((await events('generation_failed')).length, 1);
+    assert.equal((await notifications()).length, 1);
+});
+
+test('a setting saved between the generated read and its write keeps the generated step and its event (F13)', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    let generated = false;
+    deferred.setDeferredGenerationDependencies({ generate: async input => {
+        await generator(input);
+        generated = true;
+    } });
+    const disable = disableAfterNextPlanRead(() => generated);
+    await land();
+    assert.ok(await disable.saved(), 'the setting was saved during the generated recording');
+    const row = await plan();
+    const config = JSON.parse(row.context_config);
+    assert.equal(row.status, 'review');
+    assert.equal(config.onPrerequisitesLanded, 'none', 'the setting saved meanwhile is kept');
+    assert.equal(config.deferredGeneration.step, 'generated', 'the generation is recorded');
+    assert.equal(config.deferredGeneration.pendingEvent, undefined);
+    assert.equal((await events('generated')).length, 1);
+    assert.equal(createdIssues.length, 0, 'not published');
+    assert.equal(started.length, 0, 'not started');
+});
