@@ -50,6 +50,18 @@ const BlockedNotice: React.FC<{ state: PlanExecutionQueueIssue; actions: React.R
   );
 };
 
+/** A pending graph issue that waits on open issues outside the plan (GitHub "blocked by" links). */
+const holdsExternal = (state: PlanExecutionQueueIssue): boolean => state.state === 'pending' && (state.waitingOnExternal ?? []).length > 0;
+
+const ExternalBlockerNotice: React.FC<{ state: PlanExecutionQueueIssue; actionable: boolean; skip: () => React.ReactNode }> = ({ state, actionable, skip }) => (
+  <div role="status" data-testid="plan-queue-waiting-external" className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+    <span className="min-w-0 break-words">
+      {state.blockedReason ?? `Waiting on ${(state.waitingOnExternal ?? []).map(blocker => `${blocker.repository}#${blocker.number}`).join(', ')} outside this plan.`}
+    </span>
+    {actionable && skip()}
+  </div>
+);
+
 /**
  * How an issue stands in the plan's execution queue when a person may need to act:
  * which blocker holds it and why (with Retry and Skip), a skipped issue (which the queue
@@ -71,6 +83,10 @@ export const PlanIssueQueueNotice: React.FC<PlanIssueQueueNoticeProps> = ({ stat
         {dependents.length > 0 && button('skip_release', `Skip and start ${issueList(dependents)}`, <SkipForward size={12} />)}
       </div>
     ) : null} />;
+  }
+  // A graph issue held by open issues outside the plan: explained also on a read-only plan.
+  if (holdsExternal(state)) {
+    return <ExternalBlockerNotice state={state} actionable={Boolean(onAction)} skip={() => button('skip', skipLabel(dependents), <SkipForward size={12} />)} />;
   }
   // The other notices are offers to act; a read-only plan has none.
   if (!onAction) return null;

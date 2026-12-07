@@ -15,6 +15,7 @@ function renderSettings(overrides: Partial<{
   pr_review_model: string;
   pr_review_max_context_tokens: number;
   pr_review_context_budget_percent: number;
+  pr_review_repository_access: string;
 }> = {}, catalogAgents = [] as Array<{ alias: string; kind: 'direct' | 'synthetic'; enabled: boolean; supportedModels: string[] }>) {
   const handlers = {
     onSettingChange: vi.fn(),
@@ -32,6 +33,7 @@ function renderSettings(overrides: Partial<{
         pr_review_context_model: '',
         pr_review_max_context_tokens: 0,
         pr_review_context_budget_percent: 100,
+        pr_review_repository_access: 'off',
         ...overrides,
       }}
       agents={[claudeAgent, codexAgent]}
@@ -100,6 +102,19 @@ describe('ReviewContextSettings', () => {
     expect(handlers.onBudgetPercentCommit).toHaveBeenLastCalledWith(10);
   });
 
+  it('offers off, partial and always reviewer repository access next to the budget', () => {
+    const { handlers } = renderSettings({ pr_review_repository_access: 'partial' });
+
+    const select = screen.getByRole('combobox', { name: 'Reviewer repository access' });
+    expect(select).toHaveValue('partial');
+    expect(within(select).getAllByRole('option').map(option => (option as HTMLOptionElement).value)).toEqual(['off', 'partial', 'always']);
+    expect(screen.getByText(/Reviews with access take longer and cost more\./)).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: 'always' } });
+    expect(handlers.onSettingChange).toHaveBeenCalledTimes(1);
+    expect((handlers.onSettingChange.mock.calls[0][0] as { target: HTMLSelectElement }).target.name).toBe('pr_review_repository_access');
+  });
+
   it('keeps a legacy absolute cap effective and removable only explicitly', () => {
     const { handlers } = renderSettings({ pr_review_max_context_tokens: 120000 });
 
@@ -122,6 +137,12 @@ describe('review context budget settings reload', () => {
   it('treats a missing or legacy zero percentage as automatic 100%', () => {
     expect(load({}).pr_review_context_budget_percent).toBe(100);
     expect(load({ pr_review_context_budget_percent: 0 }).pr_review_context_budget_percent).toBe(100);
+  });
+
+  it('reads a missing or unknown repository access setting as off', () => {
+    expect(load({}).pr_review_repository_access).toBe('off');
+    expect(load({ pr_review_repository_access: 'sometimes' }).pr_review_repository_access).toBe('off');
+    expect(load({ pr_review_repository_access: 'always' }).pr_review_repository_access).toBe('always');
   });
 
   it('reloads a saved percentage and a retained legacy cap', () => {

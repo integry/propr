@@ -5,7 +5,7 @@ import {
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
     submissionTriggerEvents, settleDispatchedIssueCommand, claimIssueExecution, markIssueExecutionEnqueued, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, UnknownAgentAliasError,
-    getDefaultModel, resolveLlmLabel, resolveCustomLabel, getAllCustomLabels,
+    getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolveCustomLabel, getAllCustomLabels,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
     type RunReceiptFence, type TriggerLabelEvent, type DispatchQueue, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
@@ -94,7 +94,7 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
         resolveLlmLabel,
         resolveCustomLabel,
         getAllCustomLabels,
-        resolveDefaultAgentForDispatcher,
+        resolveDefaultAgentForDispatcher, planBaseBranch: findPlanBaseBranchForIssue,
         saveDispatchData: (dispatchJob, data) => dispatchJob.updateData(data),
         // Loaded on use, like registerRequest: the worker's Redis connection holds the intake's records.
         settleIssueCommand: async issue => {
@@ -383,7 +383,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
 
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
-            { currentIssueData, repoValidation, issueNumber: issueRef.number }, deps, correlatedLogger,
+            { currentIssueData, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);

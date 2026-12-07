@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, type TokenOutlierSettings } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, isUltrafixValidationMode, ULTRAFIX_VALIDATION_MODES, type TokenOutlierSettings, type UltrafixValidationMode } from '@propr/shared';
 /**
  * System Settings API
  *
@@ -13,9 +13,12 @@ import {
   REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS,
   REVIEW_LEGACY_MAX_CONTEXT_TOKENS_MAX,
   REVIEW_LEGACY_MAX_CONTEXT_TOKENS_MIN,
+  REVIEW_REPOSITORY_ACCESS_MODES,
   isValidLegacyReviewMaxContextTokens,
   isValidReviewContextBudgetPercent,
+  isValidReviewRepositoryAccess,
   normalizeModelReasoningLevel,
+  type ReviewRepositoryAccessMode,
 } from "@propr/shared";
 
 /**
@@ -93,6 +96,12 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
   followup_requires_assignment: boolean;
+  /** Publish each review result as a `ProPR review` check run or commit status (default true). */
+  review_status_check_enabled?: boolean;
+  /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
+  plan_dependency_links_readback?: boolean;
+  /** Starting an epic plan creates a GitHub tracking issue with the plan's issues as sub-issues (default false). */
+  epic_tracking_issue_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -127,6 +136,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   /** Review context budget: percentage (10-100, steps of 10) of each reviewer's safe input capacity. */
   pr_review_context_budget_percent: number;
 
+  /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  pr_review_repository_access: ReviewRepositoryAccessMode;
+
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
    */
@@ -145,6 +157,16 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
    * Pause duration in seconds between ultrafix cycles.
    */
   ultrafix_pause_seconds: number;
+
+  /**
+   * Consecutive ultrafix reviews without a better score before the loop ends as stalled (0 = off).
+   */
+  ultrafix_stall_limit: number;
+
+  /**
+   * When ultrafix loops validate findings before a fix: off, static or on_stall.
+   */
+  ultrafix_validation?: UltrafixValidationMode;
 
   /**
    * Instance default per-run spend cap in USD (0 = no cap).
@@ -278,6 +300,11 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
   followup_requires_assignment?: boolean;
+  review_status_check_enabled?: boolean;
+  /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
+  plan_dependency_links_readback?: boolean;
+  /** Starting an epic plan creates a GitHub tracking issue with the plan's issues as sub-issues (default false). */
+  epic_tracking_issue_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -309,6 +336,9 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   /** Review context budget percentage (10-100, steps of 10). */
   pr_review_context_budget_percent?: number;
 
+  /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  pr_review_repository_access?: ReviewRepositoryAccessMode;
+
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
    */
@@ -327,6 +357,16 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    * Pause duration in seconds between ultrafix cycles.
    */
   ultrafix_pause_seconds?: number;
+
+  /**
+   * Consecutive ultrafix reviews without a better score before the loop ends as stalled (0 = off).
+   */
+  ultrafix_stall_limit?: number;
+
+  /**
+   * When ultrafix loops validate findings before a fix: off, static or on_stall.
+   */
+  ultrafix_validation?: UltrafixValidationMode;
 
   /**
    * Instance default per-run spend cap in USD (0 = no cap).
@@ -406,6 +446,9 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
   "followup_requires_assignment",
+  "review_status_check_enabled",
+  "plan_dependency_links_readback",
+  "epic_tracking_issue_enabled",
   "model_reasoning_level",
   "pr_review_model",
   "pr_review_prompt",
@@ -413,6 +456,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_context_model",
   "pr_review_max_context_tokens",
   "pr_review_context_budget_percent",
+  "pr_review_repository_access",
   "ultrafix_escalation_enabled",
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
@@ -420,6 +464,8 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_rating_goal",
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
+  "ultrafix_stall_limit",
+  "ultrafix_validation",
   "default_max_cost_usd",
   "default_max_plan_cost_usd",
   "plan_unattended_max_issues",
@@ -567,6 +613,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
+    case "ultrafix_stall_limit":
     case "ultrafix_pause_seconds": {
       if (!/^\d+$/.test(value)) {
         throw new Error(`Invalid value for ${key}: must be a non-negative integer`);
@@ -600,6 +647,13 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
+    case "pr_review_repository_access": {
+      const normalized = value.trim().toLowerCase();
+      if (!isValidReviewRepositoryAccess(normalized)) {
+        throw new Error(`Invalid value for ${key}: must be one of ${REVIEW_REPOSITORY_ACCESS_MODES.join(", ")}`);
+      }
+      return normalized;
+    }
     case "ultrafix_escalation_models": {
       const parsed: unknown = JSON.parse(value);
       if (!Array.isArray(parsed) || parsed.some(m => typeof m !== 'string' || !m.trim())) {
@@ -611,6 +665,9 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
     case "followup_requires_assignment":
+    case "review_status_check_enabled":
+    case "plan_dependency_links_readback":
+    case "epic_tracking_issue_enabled":
     case "auto_resolve_merge_conflicts":
     case "pr_review_context_enabled": {
       const lower = value.toLowerCase();
@@ -618,6 +675,13 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
         throw new Error(`Invalid value for ${key}: must be "true" or "false"`);
       }
       return lower === "true";
+    }
+    case "ultrafix_validation": {
+      const mode = value.trim().toLowerCase();
+      if (!isUltrafixValidationMode(mode)) {
+        throw new Error(`Invalid value for ${key}: must be one of: ${ULTRAFIX_VALIDATION_MODES.join(", ")}`);
+      }
+      return mode;
     }
     case "model_reasoning_level": {
       const normalized = normalizeModelReasoningLevel(value);

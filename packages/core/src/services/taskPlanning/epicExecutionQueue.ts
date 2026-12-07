@@ -5,7 +5,8 @@ import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { PlanIssueStatus, type PlanIssue } from '../../config/planIssueManager.js';
 import { isTerminalStatus, isInProgressStatus } from '../../webhook/statusMachine.js';
-import { labelPlanIssueForProcessing, finalizeEpicPlanIfComplete, reconcileTerminalInProgressIssues } from '../../webhook/planIssueTrigger.js';
+import { labelPlanIssueForProcessing, finalizeEpicPlanIfComplete, reconcileTerminalInProgressIssues,
+  type EpicFinalizationFailure } from '../../webhook/planIssueTrigger.js';
 import { releaseEpicIssueLabels } from './epicIssueLabelHandoff.js';
 import {
   EPIC_QUEUE_ISSUES, SETTLED_STATES, UNSTARTED_EPIC_REASON, blockQueueIssue, clearQueueIssueBlock, clearedBlock, completeSettledExecution, epicQueueHead,
@@ -18,8 +19,15 @@ import { repairQueueSetup } from './epicQueueSetupRepair.js';
 import { deliverPendingEpicQueueBlockedEvents, withBlockedEvents } from './epicQueueBlockedEvents.js';
 import { dispatchRetriedParallelChildren } from './epicQueueParallelRetry.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
-import { epicQueueAdvancedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
+import type { EpicExternalBlocker } from './epicQueueSchedule.js';
+import type { GitHubRequest } from '../planDependencyLinks.js';
+import { recheckExternalBlockers } from './planDependencyReadback.js';
+import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStartedEvent } from './epicQueueJournal.js';
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
+import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLandingSweep.js';
+import { reconcileEpicTrackingIssueClosures } from './epicTrackingIssueClosure.js';
+import { startReadyWaitingPlans } from './planWaitingStart.js';
+import { sweepDeferredPlansInBackground } from './planDeferredGeneration.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';
@@ -29,9 +37,14 @@ type StartIssue = (input: Parameters<typeof labelPlanIssueForProcessing>[0]) => 
 export interface EpicQueueDependencies {
   database?: Knex;
   startIssue?: StartIssue;
-  finalize?: (draftId: string, canFinalize: () => Promise<boolean>) => Promise<boolean>;
+  finalize?: (draftId: string, canFinalize: () => Promise<boolean>,
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>) => Promise<boolean>;
   now?: () => number;
   repairSetup?: (queue: EpicExecutionQueue) => Promise<boolean>;
+  /** Reads an epic PR's merge state for the landing sweep; defaults to GitHub. */
+  lookupPullRequest?: LookupLandingPullRequest;
+  /** GitHub REST access for the sweep's external blocker lookups; defaults to the installation credential. */
+  githubRequest?: GitHubRequest;
 }
 const RETRY_PENDING_AFTER_MS = 15 * 60 * 1000;
 
@@ -47,6 +60,8 @@ export async function createEpicExecutionQueue(input: {
   autoMerge?: boolean; useEpic?: boolean; parallel?: boolean; ready?: boolean; headStartedAt?: number;
   /** graph: schedule by `dependsOn` (issue -> prerequisite issues) with an optional `maxParallel`. */
   mode?: EpicExecutionMode; maxParallel?: number | null; dependsOn?: ReadonlyMap<number, readonly number[]>;
+  /** graph: open issues outside the plan blocking each issue (read back from GitHub "blocked by" links). */
+  externalBlockers?: ReadonlyMap<number, readonly EpicExternalBlocker[]>;
 }, { database = db, now = Date.now }: EpicQueueDependencies = {}): Promise<EpicExecutionQueue> {
   if (!input.issues.length || new Set(input.issues).size !== input.issues.length) {
     throw new Error('An epic queue requires distinct selected issues.');
@@ -81,7 +96,8 @@ export async function createEpicExecutionQueue(input: {
       await trx(EPIC_QUEUE_ISSUES).where({ draft_id: input.draftId }).whereNot({ execution_id: executionId }).delete();
     }
     await trx(EPIC_QUEUE_ISSUES).insert(initialIssueRows({ draftId: input.draftId, executionId, issues: input.issues, parallel,
-      ready, headStartedAt: input.headStartedAt ?? null, timestamp, dependsOn: graph ? input.dependsOn ?? new Map() : undefined }));
+      ready, headStartedAt: input.headStartedAt ?? null, timestamp, dependsOn: graph ? input.dependsOn ?? new Map() : undefined,
+      externalBlockers: graph ? input.externalBlockers : undefined }));
     // Journaled with the execution itself, in the caller's transaction (the MCP claim) when there is one.
     await appendRepositoryEvent(trx, epicQueueStartedEvent({ draftId: input.draftId, executionId, repository: input.repository,
       issues: input.issues, advanceOn: row.advance_on, parallel }, timestamp));
@@ -140,6 +156,18 @@ export async function cancelUnstartedEpicExecutionQueue(queue: EpicExecutionQueu
     .whereNotExists(database(EPIC_QUEUE_ISSUES).select('issue_number')
       .where({ draft_id: queue.draftId, execution_id: queue.executionId }).whereIn('state', SETTLED_STATES))
     .whereExists(database('plan_issues').select('id').where({ draft_id: queue.draftId, issue_number: issueNumber, status: 'pending' }))
+    .update({ status: 'cancelled', blocked_reason: UNSTARTED_EPIC_REASON, updated_at: now() }));
+}
+
+/**
+ * Withdraws an execution whose setup failed before it was ready and before any issue was dispatched (a graph start
+ * whose issues all wait for outside blockers dispatches nothing itself): it is cancelled as unstarted, so a new
+ * start may claim its issues again. Fenced on the execution still being unready and holding no claimed issue.
+ */
+export async function withdrawUnstartedEpicExecutionQueue(draftId: string, executionId: string,
+  { database = db, now = Date.now }: EpicQueueDependencies = {}): Promise<boolean> {
+  return Boolean(await database('epic_execution_queues').where({ draft_id: draftId, execution_id: executionId, status: 'active', ready: false })
+    .whereNotExists(database(EPIC_QUEUE_ISSUES).select('issue_number').where({ draft_id: draftId, execution_id: executionId }).whereNotNull('dispatched_at'))
     .update({ status: 'cancelled', blocked_reason: UNSTARTED_EPIC_REASON, updated_at: now() }));
 }
 
@@ -234,11 +262,15 @@ export async function finalizeCompletedEpicQueue(draftId: string, deps: EpicQueu
     .first('draft_id'));
   // Recheck authority and eligibility together after awaited GitHub reads, before labeling.
   // A crash between GitHub accepting the label and persisting success can still require a retry.
-  const finalize = deps.finalize ?? ((id, guard) => finalizeEpicPlanIfComplete(id, guard,
-    () => recoverOwedEpicLabel(queue, database)));
+  const finalize = deps.finalize ?? ((id, guard, onFailure) => finalizeEpicPlanIfComplete(id, guard,
+    () => recoverOwedEpicLabel(queue, database), onFailure));
+  // A failed policy step (marking the epic PR ready) is journaled; finalization still completes.
+  const recordFailure = async (failure: EpicFinalizationFailure) => {
+    await appendRepositoryEvent(database, epicQueueFinalizationFailedEvent(queue, failure, (deps.now ?? Date.now)()));
+  };
   try {
     // Branch selection is independent of an explicitly inherited finalization obligation.
-    const finalized = queue.owesEpicFinalization ? await finalize(draftId, canFinalize) : true;
+    const finalized = queue.owesEpicFinalization ? await finalize(draftId, canFinalize, recordFailure) : true;
     await owned().update({ finalized_at: finalized ? (deps.now ?? Date.now)() : null,
       finalization_started_at: null, updated_at: (deps.now ?? Date.now)() });
   } catch (error) {
@@ -370,6 +402,18 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
   // Spend-ceiling pause notifications whose delivery failed or a crash interrupted.
   await deliverPendingPlanSpendCeilingNotifications({ database, now: deps.now ?? Date.now })
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to deliver pending plan spend-ceiling notifications'));
+  // Landings of finalized epic plans whose epic PR `closed` webhook was missed, and of merged
+  // plans without an epic whose landing failed to record.
+  await reconcilePlanLandings({ database, ...(deps.now ? { now: deps.now } : {}), ...(deps.lookupPullRequest ? { lookupPullRequest: deps.lookupPullRequest } : {}) })
+    .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
+  // Tracking issues of landed plans whose closure failed: a landing notifies its subscribers only once.
+  await reconcileEpicTrackingIssueClosures({ database });
+  // Deferred plans (onPrerequisitesLanded) whose landing hook never ran or whose chain a stopped process
+  // left mid-way; in the background, since a generation takes minutes.
+  sweepDeferredPlansInBackground();
+  // Waiting plans whose prerequisites have all landed but whose landing hook never started them.
+  await startReadyWaitingPlans({ database })
+    .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to start waiting plans'));
   let reconciled = 0;
   for (const queue of queues) {
     try {
@@ -381,6 +425,11 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
           continue;
         }
         await reconcileQueueHead(queue.draft_id, deps);
+        // Graph issues held only by open issues outside the plan: drop the blockers that closed, so this pass starts them.
+        if (current?.mode === 'graph') {
+          await recheckExternalBlockers(current, { database, request: deps.githubRequest })
+            .catch(error => logger.warn({ draftId: queue.draft_id, error: (error as Error).message }, 'Failed to recheck external blockers of epic issues'));
+        }
         await startEpicQueueHead(queue.draft_id, deps);
       }
       reconciled++;

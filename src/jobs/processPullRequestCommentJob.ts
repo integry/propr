@@ -58,6 +58,7 @@ import { findPRContinuation, type Contribution } from './prContinuation.js';
 import { suspendObsoleteValidationForImplementation } from './followupCiSuspension.js';
 import { stoppedReviewRecap } from './notificationRecap.js';
 import { scopeDecisionsSectionForFix } from './reviewFollowupRequests.js';
+import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
@@ -195,7 +196,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
     const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({
-        job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient,
+        job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient, proprLogin: getBotUsername(),
     });
 
     if (isFixMode && !hasAuthorizedFixFeedback(selectedReviewComments)) {
@@ -312,8 +313,12 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
         // Bound `/scope` decisions constrain every fix; ProPR's own identity authored their acknowledgements.
         const scopeDecisionsSection = scopeDecisionsSectionForFix(allComments, state.startingWorkComment, getBotUsername());
+        // The linked issues' exclusions and their plan's constraints, read on every run (never retained).
+        const scopeExclusionsSection = await scopeExclusionsSectionForFix({
+            repoOwner, repoName, pullRequestNumber, head: prData!.data.head, linkedIssues: linkedIssueResult.issueBodies, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
+        });
         const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
-        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', reviewCommentsSection, scopeDecisionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
+        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
@@ -535,6 +540,14 @@ async function processLockedPRCommentJob(
             if (job.data.commandMode === 'review') {
                 return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
             }
+            // Validation is read-only as well: it has no commit or push step.
+            // Loaded on demand so its import graph stays out of every other comment run.
+            if (job.data.commandMode === 'validate') {
+                const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
+                return await runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({
+                    job, context, llm, taskId, stateManager, state, lockKey, lockToken, redisClient, validatePRAndComments,
+                }), hashTaskAttemptToken(lockToken));
+            }
             return await runWithExecutionAbortSignal(executionSignal, () => executeProcessing({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }), hashTaskAttemptToken(lockToken));
         } catch (error) {
             executionFailed = true;
@@ -583,7 +596,7 @@ async function processLockedPRCommentJob(
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
-            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
+            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
             // Only now is branch release provable; the handoff retires against that
             // evidence, or stays at cleanup_pending for recovery to release it.
             await retireExecutionHandoffAfterCleanup(state, correlatedLogger);

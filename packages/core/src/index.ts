@@ -47,6 +47,9 @@ export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
 export * from './config/configManager.js';
+export * from './config/configManagerReviewStatus.js';
+export * from './config/configManagerPlanDependencyLinks.js';
+export * from './config/configManagerEpicTrackingIssue.js';
 export { enableConfigReadCache, invalidateConfigReadCache } from './config/configStore.js';
 // Note: loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel
 // are re-exported via configManager.ts (which re-exports from configManagerUltrafix.ts).
@@ -203,10 +206,11 @@ export type { RoutingWebSocketIntakeServiceOptions, RoutingWebSocketStatus, Conn
 // directly from ./intake/routingWebSocketProtocol.js.
 export { handleCommentDeleted, handleCommentEdited, processCommentEvent, dispatchPostedFollowup, setUltrafixDeps } from './webhook/commentEventHandler.js';
 export type { CommentPayload, CommentEventConfig, CommentEventType, UltrafixDeps } from './webhook/commentEventHandler.js';
+export { setEpicPRUltrafixTrigger, getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings, epicPRUltrafixStillOwed, type EpicPRUltrafixRequest, type EpicPRUltrafixOutcome, type EpicPRUltrafixTrigger } from './services/epicPRUltrafix.js';
 export * from './webhook/followupAssignmentGate.js';
 export { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels } from './webhook/commentEventHelpers.js';
 export { parseSlashCommand, buildCommandMeta } from './webhook/slashCommandParser.js';
-export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
+export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, ValidateCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
 export { buildScopeAcknowledgement, scopeBodyDigest } from './webhook/scopeCommand.js';
 export { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } from './webhook/mergeConflictDetector.js';
 export type { ConflictDetectionOutcome, ConflictDetectionResult, ConflictSkipReason, HandleMergeCommandOptions } from './webhook/mergeConflictDetector.js';
@@ -746,6 +750,7 @@ export * from './services/issueRetryRequest.js';
 export * from './services/issueRetryRun.js';
 export { LIVE_OUTPUT_MAX_BYTES, LIVE_OUTPUT_TTL_SECONDS, liveOutputKey, liveOutputMetaKey, writeLiveOutput, LiveOutputLog, type LiveOutputWriteMode } from './agents/impl/utils/liveOutputLog.js';
 export { checkNameMatches, isNonBlockingCheck } from './webhook/nonBlockingChecks.js';
+export { PROPR_REVIEW_CHECK_NAME, PROPR_REVIEW_EXTERNAL_ID_PREFIX, isProprApp, isProprReviewCheckName, isProprReviewCheckRun, isProprReviewStatusContext, rememberProprReviewApp, withoutProprReviewCheckRuns, withoutProprReviewStatuses } from './webhook/proprReviewCheck.js';
 
 export * from './services/usageTips/index.js';
 
@@ -770,7 +775,12 @@ export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
 export * from './services/taskPlanning/planPreflight.js';
 export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planDependencyReadback.js';
+export * from './services/taskPlanning/epicTrackingIssue.js';
+export * from './services/taskPlanning/epicTrackingIssueClosure.js';
 export * from './services/taskPlanning/planSpendCeiling.js';
+export * from './services/planBaseBranch.js';
+export * from './services/planBaseBranchLookup.js';
 export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';
@@ -791,8 +801,27 @@ export * from './services/taskPlanning/epicQueueHumanMerge.js';
 export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
+export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis, type EpicMergeHandoffSettlement, type EpicMergeLanding } from './services/taskPlanning/epicMergeHandoff.js';
+export {
+    subscribePlanLanded, clearPlanLandedSubscribers, recordPlanLanding, recordEpicPullRequestLanding, recordNonEpicPlanLanding,
+    planUsesEpic, type PlanLanding, type PlanLandedSubscriber,
+} from './services/taskPlanning/planLanding.js';
+export { reconcilePlanLandings, type LookupLandingPullRequest, type LandingPullRequest } from './services/taskPlanning/planLandingSweep.js';
+export * from './services/taskPlanning/planPrerequisites.js';
+export * from './services/taskPlanning/planWaitingStart.js';
+export * from './services/taskPlanning/planStartAdmission.js';
+export * from './services/taskPlanning/planStartRefusal.js';
+export * from './services/taskPlanning/planDeferredGeneration.js';
+export { getSafePlannerFailureMessage } from './services/planning/plannerFailureMessage.js';
+export {
+    recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
+    epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,
+    type EpicFinalizationRetry, type EpicFinalizationRetryRedis, type EpicFinalizationRecoveryRecord,
+} from './services/taskPlanning/epicFinalizationRetry.js';
+export { epicPlanOnComplete, epicFinalizationResult, epicFinalizationNotification, epicFinalizationNotificationKey, recordEpicPRFinalization, type EpicPRFinalizationInput, type EpicPRFinalizationRecord, type EpicFinalizationWrite } from './services/taskPlanning/epicPRFinalization.js';
 export * from './services/reviewScoreStore.js';
 export * from './services/epicReviewContext.js';
+export * from './services/planScopeBriefs.js';
 // The one pull request status computation, its PR body block and its sync.
 export * from './services/pullRequestStatus/index.js';
 // Durable repository change-event journal (pull requests, epic queues, plan issues).

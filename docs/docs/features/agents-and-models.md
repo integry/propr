@@ -223,7 +223,6 @@ Antigravity is a multi-model CLI: one container and credential mount expose seve
 | Model | Label |
 |-------|-------|
 | Gemini 3.8 Flash | `llm-antigravity-flash38` |
-| Gemini 4 Argon | `llm-antigravity-argon` |
 | Gemini 4 Hydrogen | `llm-antigravity-hydrogen` |
 | Gemini 4 Neon | `llm-antigravity-neon` |
 | Gemini 4 Carbon | `llm-antigravity-carbon` |
@@ -231,9 +230,9 @@ Antigravity is a multi-model CLI: one container and credential mount expose seve
 | Claude Opus 5.5 | `llm-antigravity-opus55` |
 | GPT-OSS 120B | `llm-antigravity-gpt-oss-120b` |
 
-Each model has one catalog entry and base label. Select reasoning effort separately using a per-model override in AI Agents, an issue label such as `level-low`, `level-medium`, or `level-high`, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; otherwise the closest supported effort to the system preference is used. Claude 5.5, Gemini 4 Argon, Gemini 4 Carbon, and Gemini Flash support low, medium, and high; Gemini 4 Hydrogen and Gemini 4 Neon also support xhigh (`level-xhigh`); GPT-OSS always uses medium. A higher level than a model supports runs at the closest supported level below it.
+Each model has one catalog entry and base label. Select reasoning effort separately using a per-model override in AI Agents, an issue label such as `level-low`, `level-medium`, or `level-high`, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; otherwise the closest supported effort to the system preference is used. Claude 5.5, Gemini 4 Carbon, and Gemini Flash support low, medium, and high; Gemini 4 Hydrogen and Gemini 4 Neon also support xhigh (`level-xhigh`); GPT-OSS always uses medium. A higher level than a model supports runs at the closest supported level below it.
 
-Antigravity CLI 1.4.0 no longer offers Gemini 3.1 Pro and runs Gemini 4 Argon in its place. ProPR does the same: agents that list Gemini 3.1 Pro switch to Gemini 4 Argon on startup, and the old Pro label and `pro` alias select Gemini 4 Argon. Gemini 4 Argon is available to `agy login` accounts on a Google AI Pro subscription.
+Antigravity no longer offers Gemini 4 Argon or Gemini 3.1 Pro. On startup, ProPR migrates saved selections for these models to Gemini 4 Hydrogen. Existing `llm-antigravity-argon` and Pro labels still work as compatibility aliases, and saved effort selections are preserved.
 
 {/* Gemini 4 Hydrogen IDs from the agy 1.5.8 binary; pricing from OpenRouter google/gemini-4-hydrogen, checked 2026-11-13. agy login availability on Google AI Pro from the #3733 /model screenshot (Neon, Argon, Hydrogen). */}
 Gemini 4 Hydrogen, the fast member of the Gemini 4 family, needs Antigravity CLI 1.5.8 or later. It is a new model and replaces none of the others; ProPR prices it at $1.50 per million input tokens and $7.50 per million output tokens. The 1.5.8 release notes list it for Gemini API key (`GEMINI_API_KEY`), Application Default Credentials and enterprise gateway sign-ins; `agy login` accounts on a Google AI Pro subscription also have it in the `/model` list, alongside Gemini 4 Neon and Argon, so it works with the sign-in set up above. If `agy models` on your account does not list `gemini-4-hydrogen-*`, remove Gemini 4 Hydrogen from the agent's models.

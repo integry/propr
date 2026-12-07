@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ExecutionOptionsToolbar } from './PlanIssuesManagerToolbar';
 import type { PlanTask } from '../../api/plannerApi';
@@ -59,5 +59,52 @@ describe('ExecutionOptionsToolbar mobile layout', () => {
 
     fireEvent.click(screen.getByRole('radio', { name: 'Execute as Epic PR' }));
     expect(onUseEpicChange).toHaveBeenCalledWith(true);
+  });
+});
+
+describe('ExecutionOptionsToolbar epic completion policy', () => {
+  it('hides the control when the plan does not run as an epic', () => {
+    renderToolbar({ useEpic: false });
+    fireEvent.click(screen.getByTestId('execution-config-button'));
+    expect(screen.queryByTestId('epic-on-complete-control')).not.toBeInTheDocument();
+  });
+
+  it('shows the stored policy for an epic plan and reports a change', () => {
+    const onEpicOnCompleteChange = vi.fn();
+    renderToolbar({ useEpic: true, epicOnComplete: 'review', onEpicOnCompleteChange });
+    fireEvent.click(screen.getByTestId('execution-config-button'));
+    const select = screen.getByRole('combobox', { name: 'When the epic completes' });
+    expect(select).toHaveValue('review');
+    expect(within(select).getAllByRole('option').map(option => option.getAttribute('value'))).toEqual(['none', 'review', 'merge']);
+
+    fireEvent.change(select, { target: { value: 'merge' } });
+    expect(onEpicOnCompleteChange).toHaveBeenCalledWith('merge');
+  });
+
+  it('defaults to leaving the epic PR a draft', () => {
+    renderToolbar({ useEpic: true });
+    fireEvent.click(screen.getByTestId('execution-config-button'));
+    expect(screen.getByRole('combobox', { name: 'When the epic completes' })).toHaveValue('none');
+  });
+});
+
+describe('ExecutionOptionsToolbar Ultrafix validation', () => {
+  it('sets the plan validation mode under the ultrafix option; the empty choice keeps the instance setting', () => {
+    const onUltrafixValidationChange = vi.fn();
+    renderToolbar({ ultrafixValidation: 'on_stall', onUltrafixValidationChange });
+    fireEvent.click(screen.getByTestId('execution-config-button'));
+
+    const select = screen.getByRole('combobox', { name: 'Ultrafix validation before fixes' });
+    expect(select).toHaveValue('on_stall');
+    fireEvent.change(select, { target: { value: 'static' } });
+    expect(onUltrafixValidationChange).toHaveBeenLastCalledWith('static');
+    fireEvent.change(select, { target: { value: '' } });
+    expect(onUltrafixValidationChange).toHaveBeenLastCalledWith(null);
+  });
+
+  it('shows no validation choice while ultrafix is off', () => {
+    renderToolbar({ runUltrafix: false });
+    fireEvent.click(screen.getByTestId('execution-config-button'));
+    expect(screen.queryByTestId('ultrafix-validation-setting')).toBeNull();
   });
 });

@@ -15,6 +15,15 @@ export async function notifyEpicQueue(draftId: string, issueNumber: number, stat
     } catch (error) {
         logger.warn?.({ draftId, issueNumber, status, error: (error as Error).message }, 'Failed to notify epic queue');
     }
+    // A merged or dropped issue changes the tracking issue's task list (its only progress where sub-issues are unavailable).
+    if (status === 'merged' || status === 'closed') {
+        try {
+            const { syncEpicTrackingIssue } = await import('../services/taskPlanning/epicTrackingIssue.js');
+            await syncEpicTrackingIssue(draftId);
+        } catch (error) {
+            logger.warn?.({ draftId, issueNumber, status, error: (error as Error).message }, 'Failed to sync the epic tracking issue');
+        }
+    }
 }
 
 export interface PlanIssueJournalRow {

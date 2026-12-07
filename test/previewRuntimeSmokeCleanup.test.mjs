@@ -55,6 +55,14 @@ function makeWorkspace() {
     mkdirSync(dirname(join(appContext, file)), { recursive: true });
     copyFileSync(file, join(appContext, file));
   }
+  // The MCP server's copy of the bundled skill, as the root build places it.
+  for (const file of readdirSync('packages/cli/skill/propr', { recursive: true })) {
+    const source = join('packages/cli/skill/propr', file);
+    if (!statSync(source).isFile()) continue;
+    const target = join(appContext, 'dist/packages/api/mcp/skill/propr', file);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(source, target);
+  }
   writeFileSync(join(bin, 'docker'), `#!/bin/sh\nexec "${process.execPath}" "${fakeDocker}" "$@"\n`, { mode: 0o755 });
   return { root, bin, state, tmp, appContext };
 }
@@ -212,6 +220,21 @@ describe('preview runtime smoke cleanup lifecycle', { skip: unsupported }, () =>
     assert.equal(calls.some((call) => call[0] === 'network' && call[1] === 'create'), false);
     assert.deepEqual(previewRoots(workspace.tmp), ['propr-preview-runtime-smoke.Other1']);
   });
+
+  for (const [problem, change] of [
+    ['lacks', (file) => rmSync(file)],
+    ['ships a different copy of', (file) => appendFileSync(file, '\nchanged\n')],
+  ]) {
+    test(`fails before starting any service when the app image ${problem} the bundled MCP skill`, async (t) => {
+      const workspace = makeWorkspace();
+      t.after(() => forceRemove(workspace.root));
+      apiCompatibility = compatibility;
+      change(join(workspace.appContext, 'dist/packages/api/mcp/skill/propr/agents/openai.yaml'));
+      const result = await runSmoke(workspace);
+      assert.match(result.stderr, /does not ship packages\/cli\/skill\/propr/);
+      assertStoppedBeforeServices(workspace, result);
+    });
+  }
 
   test('fails before starting any service when the app image lacks an agent build-context file', async (t) => {
     const workspace = makeWorkspace();

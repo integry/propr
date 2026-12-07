@@ -79,6 +79,8 @@ export interface AIReviewComment {
     declinedFindings?: ActionableFinding[];
     /** Previously declined findings selected again explicitly; this run may not decline them. */
     mustImplementFindingIds?: string[];
+    /** Reproductions a `/validate` run confirmed, by upper-case finding id. */
+    confirmedReproductions?: Record<string, string>;
 }
 
 export interface PendingReviewState {

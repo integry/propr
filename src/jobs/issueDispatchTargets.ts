@@ -1,6 +1,6 @@
 import type { Logger } from 'pino';
 import {
-    AgentRegistry, getAllCustomLabels, getDefaultModel, loadSettings, NoDefaultModelConfiguredError, resolveCustomLabel, resolveLlmLabel,
+    AgentRegistry, getAllCustomLabels, getDefaultModel, loadSettings, NoDefaultModelConfiguredError, resolveCustomLabel, resolveLlmLabel, resolvePlanBaseBranch,
     type RepoValidationResult,
 } from '@propr/core';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
@@ -29,6 +29,8 @@ export interface DispatchTargetDeps {
     resolveCustomLabel: typeof resolveCustomLabel;
     getAllCustomLabels: typeof getAllCustomLabels;
     resolveDefaultAgentForDispatcher: typeof resolveDefaultAgentForDispatcher;
+    /** The base branch set on the issue's plan (via `plan_issues`), or null; an issue without a `base-` label targets it. */
+    planBaseBranch?: (repository: string, issueNumber: number) => Promise<string | null>;
 }
 
 export async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promise<{ agentAlias: string; modelToUse: string | undefined }> {
@@ -60,12 +62,11 @@ export async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger)
 }
 
 export async function resolveDispatchTargets(
-    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number },
+    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number; repository: string },
     deps: DispatchTargetDeps,
     correlatedLogger: Logger,
 ) {
     const { currentIssueData, repoValidation, issueNumber } = context;
-    const defaultBranch = repoValidation.repoData?.defaultBranch || 'main';
     const labels = currentIssueData.data.labels.map(l => l.name);
 
     const baseLabels = labels.filter(l => l.startsWith('base-'));
@@ -82,7 +83,8 @@ export async function resolveDispatchTargets(
 
     const basesToProcess: BaseToProcess[] = baseLabels.length > 0
         ? baseLabels.map(l => ({ branch: l.substring('base-'.length), label: l }))
-        : [{ branch: defaultBranch, label: null }];
+        // Without a `base-` label (an epic's child), an issue of a plan targets the plan's base branch.
+        : [{ branch: await resolvePlanBaseBranch({ planBaseBranch: await deps.planBaseBranch?.(context.repository, issueNumber), defaultBranch: repoValidation.repoData?.defaultBranch || 'main' }), label: null }];
 
     // Resolve LLM labels and custom labels to agent + model pairs
     const agentModelsToProcess: AgentModelToProcess[] = [];

@@ -8,11 +8,15 @@ import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
 import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epicReviewContext.js';
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
+import { db } from '../db/connection.js';
+import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
 import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
+import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
  * `resolved`: the PR merged, is no longer open, is a draft, is no longer an
- * auto-merge candidate (label removed, Ultrafix failed), or the policy left it
+ * auto-merge candidate (label removed, Ultrafix failed, the review of its head
+ * did not reach the goal), or the policy left it
  * to a human. `inconclusive`: anything else held the merge back, so the PR
  * stays in the sweep's retry set. That includes every CI and mergeability
  * refusal, not only transient ones (a read that failed, CI not yet registered or
@@ -23,7 +27,10 @@ import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunH
  */
 export type AutoMergeEvaluationOutcome = 'resolved' | 'inconclusive';
 
-/** `transient`: the labels or Ultrafix state could not be read, or Ultrafix is still working on the PR. */
+/**
+ * `transient`: the labels, Ultrafix state or review of the head could not be read,
+ * or Ultrafix is still working on the PR.
+ */
 export type AutoMergeEligibility = 'eligible' | 'ineligible' | 'transient';
 
 export interface AutoMergeEligibilityContext {
@@ -40,6 +47,22 @@ export interface AutoMergeEligibilityContext {
      * history. Defaults to {@link readEpicPlanCompletion} on the database.
      */
     readEpicCompletion?: (repository: string, prNumber: number, headBranch: string) => Promise<EpicPlanCompletion>;
+    /**
+     * The verdict of the newest ProPR review of the PR's current head
+     * (`prInfo.headSha`), from the stored review scores, never from GitHub
+     * statuses. Defaults to {@link readHeadReviewFromScores} on the database.
+     */
+    readHeadReview?: (repository: string, prNumber: number, headSha: string) => Promise<HeadReview | null>;
+}
+
+/** The newest stored review of the head, judged against its own goal or the instance `ultrafix_rating_goal`. */
+export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string): Promise<HeadReview | null> {
+    const scores = (await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[])
+        .filter(row => row.head_sha === headSha);
+    if (scores.length === 0) return null;
+    // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
+    const { loadUltrafixRatingGoal } = await import('../config/configManagerUltrafix.js');
+    return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal());
 }
 
 async function readEpicCompletionFromPlan(repository: string, prNumber: number, headBranch: string): Promise<EpicPlanCompletion> {
@@ -49,13 +72,18 @@ async function readEpicCompletionFromPlan(repository: string, prNumber: number, 
 /**
  * Why {@link evaluateAutoMergeEligibilityWithReason} decided as it did.
  * Eligible: `pr_label` (the PR, epic or not, carries `auto-merge`) or
- * `linked_issue_label`. Ineligible: `ultrafix_failed`, `ultrafix_not_succeeded`
- * (the `ultrafix` label remains without a successful completion),
+ * `linked_issue_label`. Ineligible: `ultrafix_failed` (a finished loop failed,
+ * and no review of the current head has reached the goal since),
+ * `ultrafix_not_succeeded` (the `ultrafix` label remains without a successful
+ * completion), `review_failed` (the newest ProPR review of the current head
+ * did not reach its goal: a score below it, a blocker or a partial review),
  * `epic_without_label` (checked before the plan is read), `epic_incomplete` (a
  * labelled epic PR whose plan still has issues neither merged nor skipped) or
  * `no_auto_merge_label`. Transient: `ultrafix_active`, `ultrafix_state_unavailable`,
- * `epic_progress_unavailable` (a labelled epic PR's plan progress could not be read,
- * or several plans match its branch) or `linked_issue_unavailable`.
+ * `review_unavailable` (the stored review of a labelled PR's current head could not
+ * be read, so whether it failed is unknown), `epic_progress_unavailable` (a labelled
+ * epic PR's plan progress could not be read, or several plans match its branch) or
+ * `linked_issue_unavailable`.
  */
 export type AutoMergeEligibilityReason =
     | 'pr_label'
@@ -64,6 +92,8 @@ export type AutoMergeEligibilityReason =
     | 'ultrafix_failed'
     | 'ultrafix_state_unavailable'
     | 'ultrafix_not_succeeded'
+    | 'review_failed'
+    | 'review_unavailable'
     | 'epic_incomplete'
     | 'epic_progress_unavailable'
     | 'epic_without_label'
@@ -82,17 +112,53 @@ export async function evaluateAutoMergeEligibility(ctx: AutoMergeEligibilityCont
     return (await evaluateAutoMergeEligibilityWithReason(ctx)).eligibility;
 }
 
+/**
+ * A manual `/review` of the current head, recorded after the loop ended, that reached the goal.
+ * Without both times the order is unknown, so the failure keeps blocking.
+ */
+function reachedByManualReviewAfter(review: HeadReview | null | 'unavailable', completedAt: string | null | undefined): boolean {
+    if (review === null || review === 'unavailable' || !review.goalReached || review.ultrafix) return false;
+    const reviewed = review.reviewedAt ? Date.parse(review.reviewedAt) : NaN;
+    const completed = completedAt ? Date.parse(completedAt) : NaN;
+    return Number.isFinite(reviewed) && Number.isFinite(completed) && reviewed > completed;
+}
+
 /** {@link evaluateAutoMergeEligibility} together with the reason code of its decision. */
 export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligibilityContext): Promise<AutoMergeEligibilityResult> {
     const { owner, repoName, prNumber, prInfo, log } = ctx;
     const result = (eligibility: AutoMergeEligibility, reason: AutoMergeEligibilityReason): AutoMergeEligibilityResult => ({ eligibility, reason });
+    // Read at most once. A history that cannot be read keeps a failed loop blocked, and holds a
+    // labelled PR back for now: an unknown verdict may be a failing one.
+    let headReview: Promise<HeadReview | null | 'unavailable'> | undefined;
+    const readHeadReview = () => headReview ??= (async () => {
+        if (!prInfo.headSha) return 'unavailable' as const;
+        try {
+            return await (ctx.readHeadReview ?? readHeadReviewFromScores)(`${owner}/${repoName}`, prNumber, prInfo.headSha);
+        } catch (error) {
+            log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
+            return 'unavailable' as const;
+        }
+    })();
+    // A labelled PR is eligible only when the review of its current head was read and did not fail.
+    const unlessReviewFailed = async (eligible: AutoMergeEligibilityResult): Promise<AutoMergeEligibilityResult> => {
+        const review = await readHeadReview();
+        if (review === 'unavailable') {
+            log.warn({ owner, repoName, prNumber, headSha: prInfo.headSha }, 'The review of the PR head could not be read, skipping auto-merge for now');
+            return result('transient', 'review_unavailable');
+        }
+        if (review === null || review.goalReached) return eligible;
+        log.info({ owner, repoName, prNumber, headSha: prInfo.headSha }, 'The review of the PR head did not reach its goal, keeping auto-merge blocked');
+        return result('ineligible', 'review_failed');
+    };
 
     if (prInfo.hasActiveUltrafixLoop) {
         log.info({ owner, repoName, prNumber }, 'PR has an active ultrafix loop, skipping auto-merge');
         return result('transient', 'ultrafix_active');
     }
 
-    if (prInfo.ultrafixCompletionStatus === 'failed') {
+    // A failed loop needs a human: only a later successful loop (which replaces the result) or a
+    // complete manual review of the current head that reaches the goal lifts the block.
+    if (prInfo.ultrafixCompletionStatus === 'failed' && !reachedByManualReviewAfter(await readHeadReview(), prInfo.ultrafixCompletedAt)) {
         log.info({ owner, repoName, prNumber }, 'PR has a failed ultrafix loop, keeping auto-merge blocked');
         return result('ineligible', 'ultrafix_failed');
     }
@@ -132,12 +198,12 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
             log.info({ owner, repoName, prNumber, headBranch: prInfo.headBranch }, 'Epic PR plan has issues that are not merged, skipping auto-merge');
             return result('ineligible', 'epic_incomplete');
         }
-        return result('eligible', 'pr_label');
+        return unlessReviewFailed(result('eligible', 'pr_label'));
     }
 
-    if (prInfo.hasLabel) return result('eligible', 'pr_label');
+    if (prInfo.hasLabel) return unlessReviewFailed(result('eligible', 'pr_label'));
     const issueHasLabel = await (ctx.readLinkedIssueLabel ?? readLinkedIssueAutoMergeLabel)(owner, repoName, prNumber);
-    if (issueHasLabel === true) return result('eligible', 'linked_issue_label');
+    if (issueHasLabel === true) return unlessReviewFailed(result('eligible', 'linked_issue_label'));
     if (issueHasLabel === null) {
         log.debug({ owner, repoName, prNumber }, 'Linked issue labels are unavailable, skipping auto-merge for now');
         return result('transient', 'linked_issue_unavailable');

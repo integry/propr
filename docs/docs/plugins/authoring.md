@@ -197,9 +197,17 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | `epic_queue.advanced` | `fromIssue: number`, `toIssue: number`, `cursor: number` |
 | `epic_queue.blocked` | `headIssue: number \| null`, `blockedReason: string` |
 | `epic_queue.completed` | `fromIssue?: number`, `cursor: number` |
+| `epic_queue.finalization_failed` | `step: string`, `prNumber: number`, `error: string \| null` |
+| `epic_queue.finalized` | `prNumber: number`, `result: string`, `outcome: string`, `score: number \| null` |
 | `plan_issue.status_changed` | `from: string \| null`, `to: string` |
 | `plan.preflight_acknowledged` | `codes: string[]`, `errorIssues: number[]`, `warningCodes: string[]`, `issueCount: number`, `acknowledgedBy: string`, `source: string` |
 | `plan.paused` | `reason: string`, `spentUsd: number`, `ceilingUsd: number`, `source: string` |
+| `plan.landed` | `baseBranch: string \| null`, `epicPrNumber: number \| null`, `mergeSha: string \| null` |
+| `plan.waiting` | `waitingFor: string[]`, `waitingForElsewhere: number`, `source: string`, `replaced: boolean` |
+| `plan.start_refused` | `code: string`, `reason: string`, `source: string` |
+| `plan.generation_started` | `runId: string`, `onPrerequisitesLanded: string` |
+| `plan.generated` | `runId: string`, `onPrerequisitesLanded: string`, `itemCount: number` |
+| `plan.generation_failed` | `runId: string`, `onPrerequisitesLanded: string`, `reason: string` |
 | `task.queued` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number` |
 | `task.started` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number` |
 | `task.completed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |

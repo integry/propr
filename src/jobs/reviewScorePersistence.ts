@@ -2,7 +2,8 @@ import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
 import { db, recordReviewScores, type ReviewScoreEpicProgress, type ReviewScoreInput } from '@propr/core';
-import { effectiveReviewScore, type EffectiveReviewScore } from './reviewCommentFormatter.js';
+import { effectiveReviewScore } from './reviewCommentFormatter.js';
+import { jobReachedGoal, positiveInteger } from './reviewGoalRule.js';
 
 interface ScoredReviewResult {
     assignment: { agentAlias: string; model: string; physicalAgentAlias?: string; physicalModel?: string };
@@ -25,30 +26,6 @@ export interface ReviewScoreContext {
     epic?: ReviewScoreEpicProgress;
 }
 
-const positiveInteger = (value: unknown): number | null => {
-    const number = typeof value === 'string' && value.trim() ? Number(value) : value;
-    return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : null;
-};
-
-/**
- * Whether the review job reached the Ultrafix goal, by the rules the loop
- * applies to the job's combined result (`getPendingReviewState`,
- * `hasReviewReachedGoal`): every reviewer must post a complete, valid, scored
- * review, a blocker from any reviewer takes precedence, and the job's score is
- * its lowest reviewer's, as the PR status shows it (`latestReviewRound`). One
- * reviewer's clean or higher score cannot pass a cycle another reviewer
- * blocked or scored below the goal, whichever posted last.
- */
-function jobReachedGoal(
-    results: readonly ScoredReviewResult[], reviews: ReadonlyArray<EffectiveReviewScore | null>, goal: number,
-): boolean {
-    if (results.length === 0) return false;
-    const complete = results.every((result, index) =>
-        result.analysisResult.success && result.commentId !== undefined && !result.isPartial && reviews[index] !== null);
-    if (!complete || reviews.some(review => review!.blockerCount > 0)) return false;
-    return reviews.every(review => review!.score >= goal);
-}
-
 /**
  * One row per reviewer whose response parsed into a valid scored review.
  * Failed or unpublishable reviews have no score, so they write nothing. The
@@ -66,8 +43,12 @@ export function buildReviewScoreInputs(
         })
         : null);
     const goal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
-    // A partial epic review judged only the progress so far, so it never reaches the goal.
-    const goalReached = goal === null ? (context.epic?.partial ? false : null)
+    // A partial review (part of the diff, or an incomplete epic) and a job where not every reviewer
+    // posted a complete scored review never reach the goal, as the `ProPR review` status judges it;
+    // auto-merge reads this verdict from the stored rows.
+    const incomplete = results.some((result, index) => !result.analysisResult.success || result.commentId === undefined
+        || result.isPartial || reviews[index] === null);
+    const goalReached = goal === null ? (context.epic?.partial || incomplete ? false : null)
         : !context.epic?.partial && jobReachedGoal(results, reviews, goal);
     // The rows share one timestamp and history orders ties by insertion, so
     // insert in publication order: the newest posted review is also the

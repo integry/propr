@@ -48,3 +48,17 @@ describe('formatCurrentHeadCheckSummary', () => {
         );
     });
 });
+
+describe('ProPR review status in the review check summary', () => {
+    test('a failing ProPR review status is neither listed nor a current-head failure that caps the next score', () => {
+        const runs = [
+            { name: 'ProPR review', status: 'completed', conclusion: 'failure' },
+            { name: 'build', status: 'completed', conclusion: 'success' },
+        ];
+        assert.equal(currentHeadChecksHaveFailures(runs), false);
+        const summary = formatCurrentHeadCheckSummary(runs);
+        assert.match(summary, /^Summary: 0 failed, 0 pending, 1 passed/);
+        assert.doesNotMatch(summary, /ProPR review/);
+        assert.equal(formatCurrentHeadCheckSummary([runs[0]]), 'No check runs were reported for the current head commit.');
+    });
+});

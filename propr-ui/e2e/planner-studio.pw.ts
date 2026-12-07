@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
 import { SCROLL_ROUNDING_TOLERANCE, scrollGap, scrollMarginMiss } from './planner-outline-scroll';
 import { capture, executionSettingsRequests, fixture, implementRequests, queueRequests } from './planner-studio.fixture';
 
@@ -374,6 +375,23 @@ test('an edited Max Loops value is saved when the config popover is dismissed', 
   await expect(config).toHaveCount(0);
   await expect.poll(() => executionSettingsRequests).toEqual([{ ultrafixMaxCycles: 7 }, { ultrafixMaxCycles: 3 }]);
   await expect(configButton).toBeFocused();
+});
+
+test('the plan Ultrafix validation mode is saved from the execution config', async ({ page }) => {
+  await page.goto('/studio/plan-mcp-exec');
+  await page.getByTestId('execution-config-button').click();
+  const config = page.getByRole('dialog', { name: 'Execution config' });
+  const validation = config.getByRole('combobox', { name: 'Ultrafix validation before fixes' });
+  await expect(validation).toHaveValue('');
+  await validation.selectOption('static');
+  await expect.poll(() => executionSettingsRequests).toEqual([{ ultrafixValidation: 'static' }]);
+  await expect(validation).toHaveValue('static');
+  if (process.env.PROPR_CAPTURE_PREVIEWS) {
+    await mkdir('../.propr/previews', { recursive: true });
+    await config.screenshot({ animations: 'disabled', path: '../.propr/previews/plan-ultrafix-validation.png' });
+  }
+  await validation.selectOption('');
+  await expect.poll(() => executionSettingsRequests).toEqual([{ ultrafixValidation: 'static' }, { ultrafixValidation: null }]);
 });
 
 for (const width of [768, 1024]) {

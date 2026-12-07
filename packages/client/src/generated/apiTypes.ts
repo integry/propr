@@ -256,6 +256,13 @@ export interface AutomationExtensions {
   skills: string[];
 }
 
+/** The waiting start was removed; the plan is as it was before the start was requested. */
+export interface CancelPlanWaitingStartResponse {
+  /** False when no start was waiting. */
+  cancelled: boolean;
+  waitingStart: PlanWaitingStart | null;
+}
+
 /** Version and capability metadata used for client compatibility negotiation. */
 export interface Compatibility {
   /** ProPR release version of the API server. */
@@ -540,6 +547,8 @@ export interface ExecutionSettings {
   success: boolean;
   useEpic: boolean;
   autoMerge: boolean;
+  /** What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic. */
+  epicOnComplete: "none" | "review" | "merge";
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;
@@ -1033,8 +1042,12 @@ export interface ImplementPlanIssueRequest {
   model_name?: string;
   useEpic?: boolean;
   autoMerge?: boolean;
+  /** The plan's epic finalization policy, stored on the plan: `none` (default), `review` or `merge` (both mark the epic pull request ready for review when the epic completes). A value other than `none` without an epic is refused (400). */
+  epicOnComplete?: "none" | "review" | "merge";
   epicExecution?: "sequential" | "graph";
   maxParallel?: number;
+  /** When a sequential epic starts its next issue: `terminal` (default) once the previous one ends in any way, `merged` only once it merges. Epics only; a graph advances only on merge. */
+  epicAdvanceOn?: "merged" | "terminal";
   max_cost_usd?: number;
   /** Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`). */
   maxPlanCostUsd?: number | null;
@@ -1238,8 +1251,45 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
-/** A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state. */
-export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal;
+/** A start refused because the plan's base branch does not exist and could not be created from the default branch; nothing was dispatched. */
+export interface PlanBaseBranchRefusal {
+  /** Names the base branch, the repository and why it could not be created. */
+  error: string;
+  code: "PLAN_BASE_BRANCH_UNAVAILABLE";
+  /** The plan's base branch. */
+  baseBranch: string;
+}
+
+/** The settings a `generate_and_start` plan starts with once generated and published: the settings of a start, without an issue list (every generated issue is started). Stored in the plan's execution settings. */
+export interface PlanDeferredExecutionSettings {
+  models: {
+    agent_alias: string;
+    model_name: string;
+  }[];
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  epicExecution?: "sequential" | "parallel" | "graph";
+  maxParallel?: number;
+  epicAdvanceOn?: "merged" | "terminal";
+  epicOnComplete?: "none" | "review" | "merge";
+  runUltrafix?: boolean;
+  ultrafixGoal?: number;
+  ultrafixMaxCycles?: number;
+  ultrafixValidation?: "off" | "static" | "on_stall";
+  maxPlanCostUsd?: number;
+}
+
+/** How far the deferred generation of the plan got. */
+export interface PlanDeferredGenerationProgress {
+  runId: string;
+  /** The last step the chain completed: `start_requested` while the start is stored and has not run, `done` once a `generate` plan was notified or a `generate_and_start` start ran, `stopped` when a step failed (a refused start included). */
+  step: "generating" | "generated" | "publishing" | "published" | "start_requested" | "done" | "stopped";
+  failedStep?: "generation" | "publish" | "start";
+  reason?: string;
+}
+
+/** A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state. */
+export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal | PlanBaseBranchRefusal;
 
 /** What one plan issue has cost so far. */
 export interface PlanIssueSpend {
@@ -1266,7 +1316,7 @@ export interface PlanPauseState {
 
 /** One finding of the plan start preflight. */
 export interface PlanPreflightFinding {
-  code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
+  code: "ISSUE_COUNT_EXCEEDED" | "MISSING_ACCEPTANCE_CRITERIA" | "UNMET_DEPENDENCY" | "DEPENDENCY_CYCLE" | "SHORT_ISSUE_BODY" | "GRAPH_WITHOUT_DEPENDENCIES" | "NO_SPEND_CEILING";
   /** Errors refuse an unattended start unless acknowledged; warnings never do. */
   level: "error" | "warning";
   /** The selected issue the finding is about; null for plan-wide findings. */
@@ -1303,6 +1353,26 @@ export interface PlanPreflightReport {
     issues: number[];
     /** The plan's execution settings; an epic when it sets none. */
     executionMode: "sequential" | "parallel" | "graph" | "auto-merge";
+  };
+}
+
+/** A plan that must land before this plan starts. */
+export interface PlanPrerequisite {
+  planId: string;
+  name: string | null;
+  /** `owner/repo` of the prerequisite plan; it may differ from the plan's. */
+  repository: string;
+  /** When the prerequisite landed in its base branch; null while it has not. */
+  landedAt: string | null;
+}
+
+/** A refused prerequisite change or plan deletion. */
+export interface PlanPrerequisiteRefusal {
+  error: string;
+  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_START_IN_PROGRESS" | "PLAN_HAS_DEPENDENTS" | "PLAN_DEFERRED_GENERATION_INVALID" | "PLAN_DEFERRED_GENERATION_NO_PREREQUISITES" | "PLAN_DEFERRED_GENERATION_NOT_DRAFT" | "PLAN_EXECUTION_SETTINGS_REQUIRED";
+  /** `cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion. */
+  details?: {
+    [key: string]: unknown;
   };
 }
 
@@ -1377,6 +1447,30 @@ export interface PlanSpendPauseDetails {
 /** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
 export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
 
+/** A start stored while a prerequisite plan had not landed. It runs, through the path it was requested on, when the last prerequisite lands. */
+export interface PlanWaitingStart {
+  waiting: true;
+  /** Where the start was requested: MCP `implement_plan` or the execution-queue route. */
+  source: "mcp" | "rest";
+  requestedAt: string | null;
+  /** GitHub login of the user who requested the start. */
+  requestedBy: string | null;
+  /** The prerequisites that have not landed yet. */
+  waitingFor: PlanPrerequisite[];
+  /** The issues the stored start selects; null when it names none (an execution-queue start queues every pending issue). */
+  issues: number[] | null;
+}
+
+/** Nothing was started: a prerequisite plan has not landed. The request is stored and runs when the last prerequisite lands. */
+export interface PlanWaitingStartResponse {
+  status: "waiting";
+  waiting: true;
+  waitingFor: PlanPrerequisite[];
+  /** True when this request replaced a start that was already waiting. */
+  replaced: boolean;
+  requestedAt: string;
+}
+
 /** A plan draft with its parsed plan, configuration, spend and, once published, its start preflight. */
 export interface PlannerDraft {
   draft_id: string;
@@ -1394,6 +1488,20 @@ export interface PlannerDraft {
   pause_details: PlanSpendPauseDetails | null;
   /** For a published plan that has not finished and still has pending issues; null otherwise. */
   preflight: PlanPreflightReport | null;
+  /** When the plan's work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not. */
+  landedAt: string | null;
+  /** The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one. */
+  epicTrackingIssue: number | null;
+  /** The plans that must land before this plan starts, with whether each has landed. */
+  dependsOnPlans: PlanPrerequisite[];
+  /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
+  waitingStart: PlanWaitingStart | null;
+  /** What happens when the last prerequisite lands: `none`, `generate` (generated and left at review) or `generate_and_start` (generated, published and started). */
+  onPrerequisitesLanded: "none" | "generate" | "generate_and_start";
+  /** The stored settings a `generate_and_start` plan starts with; null when no models are stored. */
+  executionSettings: PlanDeferredExecutionSettings | null;
+  /** How far the deferred generation got; null before it ran. */
+  deferredGeneration: PlanDeferredGenerationProgress | null;
   [key: string]: unknown;
 }
 
@@ -1994,7 +2102,7 @@ export interface PullRequestReadiness {
   gates: Array<{
     gate: "open" | "not_draft" | "checks" | "mergeable" | "human_review" | "ai_review" | "ultrafix" | "active_work" | "policy";
     status: "pass" | "waiting" | "fail" | "unknown" | "not_applicable";
-    /** Stable reason code. open: `pull_request_open`, `pull_request_merged`, `pull_request_closed`; not_draft: `not_draft`, `draft`; checks: `checks_passing`, `checks_not_passing`, `no_ci`, `waiting_for_ci`, `unavailable`; mergeable: `mergeable`, `merge_conflict`, `branch_behind_base`, `branch_protection_blocked`, `merge_state_unknown`; human_review: `approved`, `no_changes_requested`, `changes_requested`, `review_required`, `review_state_unavailable`; ai_review: `goal_reached`, `no_review`, `review_stale_head`, `score_below_goal`, `review_scores_unavailable`; ultrafix: `ultrafix_succeeded`, `ultrafix_active`, `ultrafix_pending`, `ultrafix_failed`, `ultrafix_state_unavailable`, `ultrafix_not_requested`; active_work: `no_active_work`, `propr_work_active`, `active_work_unavailable`; policy: an auto-merge policy reason (`armed`, `skipped_*`), `auto_merge_not_requested`, `auto_merge_request_unavailable` or `pull_request_changed`. */
+    /** Stable reason code. open: `pull_request_open`, `pull_request_merged`, `pull_request_closed`; not_draft: `not_draft`, `draft`; checks: `checks_passing`, `checks_not_passing`, `no_ci`, `waiting_for_ci`, `unavailable`; mergeable: `mergeable`, `merge_conflict`, `branch_behind_base`, `branch_protection_blocked`, `merge_state_unknown`; human_review: `approved`, `no_changes_requested`, `changes_requested`, `review_required`, `review_state_unavailable`; ai_review: `goal_reached`, `no_review`, `review_stale_head`, `score_below_goal`, `review_scores_unavailable`; ultrafix: `ultrafix_succeeded`, `ultrafix_failed_review_reached`, `ultrafix_active`, `ultrafix_pending`, `ultrafix_failed`, `ultrafix_state_unavailable`, `ultrafix_not_requested`; active_work: `no_active_work`, `propr_work_active`, `active_work_unavailable`; policy: an auto-merge policy reason (`armed`, `skipped_*`), `ultrafix_failed` or `review_failed` (a requested auto-merge refused for that reason), `auto_merge_not_requested`, `auto_merge_request_unavailable` or `pull_request_changed`. */
     reason: string;
     detail?: string;
   }>;
@@ -2024,7 +2132,7 @@ export interface PullRequestReadiness {
   };
   autoMerge: {
     eligible: "eligible" | "ineligible" | "transient";
-    /** Eligibility reason code, for example `pr_label`, `linked_issue_label`, `no_auto_merge_label`, `ultrafix_active`. */
+    /** Eligibility reason code, for example `pr_label`, `linked_issue_label`, `no_auto_merge_label`, `ultrafix_active`, `ultrafix_failed`, `review_failed`. */
     reason: string;
     /** Auto-merge policy reason; null when auto-merge is not requested. */
     policy: string | null;
@@ -2398,11 +2506,34 @@ export interface TaskSummary {
 export interface UpdateExecutionSettingsRequest {
   useEpic?: boolean;
   autoMerge?: boolean;
+  /** What happens to the epic pull request when the epic completes: `none` (default; it stays a draft), `review` (marked ready for review) or `merge` (marked ready for review; merging comes later). A value other than `none` is refused (400) on a plan that does not use an epic. */
+  epicOnComplete?: "none" | "review" | "merge";
   runUltrafix?: boolean | null;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
   /** Plan spend ceiling in USD; null or 0 clears it (the instance `default_max_plan_cost_usd` then applies); omitted keeps it. */
   maxPlanCostUsd?: number | null;
+}
+
+/** Fields of a plan to change; omitted fields keep their value. */
+export interface UpdatePlannerDraftRequest {
+  name?: string;
+  initial_prompt?: string;
+  plan_json?: {
+    [key: string]: unknown;
+  }[] | null;
+  context_config?: {
+    [key: string]: unknown;
+  };
+  chat_history?: unknown[];
+  status?: string;
+  /** Replaces the plan's prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started. */
+  dependsOnPlans?: string[];
+  /** What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue. */
+  onPrerequisitesLanded?: "none" | "generate" | "generate_and_start";
+  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
+  executionSettings?: PlanDeferredExecutionSettings;
+  [key: string]: unknown;
 }
 
 /** Query parameters of `deleteTask`, `deleteTaskLegacyPath`. */
@@ -2489,7 +2620,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2532,7 +2663,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

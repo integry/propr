@@ -60,6 +60,8 @@ interface VibeDockerArgsParams {
 export class VibeAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = false;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly maxTurns: number;
     private readonly timeoutMs: number;
 

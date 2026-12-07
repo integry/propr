@@ -444,3 +444,40 @@ test('an unreadable pull request throws instead of guessing a verdict', async ()
         (error: unknown) => error instanceof PullRequestReadinessUnavailableError && error.status === 404,
     );
 });
+
+test('issue #4105: a failed loop and a failing review of the head refuse a requested auto-merge in the gates', async () => {
+    const viaIssue = { pr: { body: 'Fixes #4071' }, issueLabels: { 4071: ['auto-merge'] } };
+    const failedLoop = { active: false, completionStatus: 'failed' as const, completedAt: '2026-12-07T06:46:59.000Z' };
+    const failingReview = [score({ score: 6, blocker_count: 1, source: 'review', created_at: '2026-12-07T07:51:28.000Z' })];
+
+    // #4103: the loop failed, and the manual review of the current head scored 6/10 with a blocker.
+    const refused = (await evaluate(fixture(viaIssue), { loadUltrafixState: async () => failedLoop, loadReviewScores: async () => failingReview })).result;
+    assert.deepEqual(refused.autoMerge, { eligible: 'ineligible', reason: 'ultrafix_failed', policy: 'armed' });
+    assert.equal(gateOf(refused, 'ultrafix').reason, 'ultrafix_failed');
+    assert.deepEqual(pick(gateOf(refused, 'policy')), { gate: 'policy', status: 'fail', reason: 'ultrafix_failed' });
+    assert.equal(refused.verdict, 'blocked');
+    assert.ok(refused.blockingReasons.includes('ultrafix_failed'));
+
+    // A PR that never ran Ultrafix: the failing review of its head refuses the merge.
+    const reviewFailed = (await evaluate(fixture(viaIssue), { loadReviewScores: async () => failingReview })).result;
+    assert.deepEqual(reviewFailed.autoMerge, { eligible: 'ineligible', reason: 'review_failed', policy: 'armed' });
+    assert.equal(gateOf(reviewFailed, 'ai_review').reason, 'score_below_goal');
+    assert.deepEqual(pick(gateOf(reviewFailed, 'policy')), { gate: 'policy', status: 'fail', reason: 'review_failed' });
+    assert.ok(reviewFailed.blockingReasons.includes('review_failed'));
+
+    // Without an auto-merge request the policy gate stays not applicable.
+    const unrequested = (await evaluate(fixture(), { loadReviewScores: async () => failingReview })).result;
+    assert.equal(gateOf(unrequested, 'policy').status, 'not_applicable');
+
+    // A manual review after the failure that reaches the goal lifts the loop's failure.
+    const lifted = (await evaluate(fixture(viaIssue), {
+        loadUltrafixState: async () => failedLoop,
+        loadReviewScores: async () => [...failingReview, score({ task_id: 'review-2', score: 9, source: 'review', created_at: '2026-12-07T08:30:00.000Z' })],
+    })).result;
+    assert.deepEqual(lifted.autoMerge, { eligible: 'eligible', reason: 'linked_issue_label', policy: 'armed' });
+    assert.deepEqual(pick(gateOf(lifted, 'ultrafix')), { gate: 'ultrafix', status: 'pass', reason: 'ultrafix_failed_review_reached' });
+    assert.deepEqual(pick(gateOf(lifted, 'policy')), { gate: 'policy', status: 'pass', reason: 'armed' });
+    assert.equal(lifted.verdict, 'ready');
+});
+
+const pick = ({ gate, status, reason }: { gate: string; status: string; reason: string }) => ({ gate, status, reason });

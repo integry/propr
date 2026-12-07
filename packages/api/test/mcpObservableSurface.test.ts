@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -283,7 +285,47 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
   assert.equal(preview.content?.[0]?.type, 'image');
   assert.equal((preview.data as Json).mimeType, 'image/webp');
 
+  // The bundled propr skill over the MCP Skills extension: declared, listed and
+  // pointed to from the instructions on the same admin grant, and documented
+  // with the clients it needs and the local install for every other client.
+  const { createMcpHandler } = await import('@modelcontextprotocol/server');
+  const { toNodeHandler } = await import('@modelcontextprotocol/node');
+  const { Client, StreamableHTTPClientTransport } = await import('@modelcontextprotocol/client');
+  const { SKILLS_EXTENSION_ID, SkillsClient } = await import('@modelcontextprotocol/client/ext/skills');
+  const { buildMcpServer } = await import('../mcp/server.js');
+  const { PROPR_SKILL_URI } = await import('../mcp/skills.js');
+  const http = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+    const handler = createMcpHandler(() => buildMcpServer(principal, deps, catalog), { legacy: 'stateless' });
+    try { await toNodeHandler(handler)(req, res, body); } finally { await handler.close(); }
+  });
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+  const client = new Client({ name: 'observable-skills', version: '1' });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`)) as never);
+    assert.deepEqual((client.getServerCapabilities() as Json).extensions?.[SKILLS_EXTENSION_ID], {});
+    assert.ok(client.getInstructions()?.includes(PROPR_SKILL_URI));
+    const listing = await new SkillsClient(client).list();
+    assert.deepEqual(listing.skills.map(skill => [skill.uri, skill.frontmatter.name]), [[PROPR_SKILL_URI, 'propr']]);
+    assert.ok((await client.listResources()).resources.every(resource => !resource.uri.startsWith('skill://')));
+  } finally {
+    await client.close();
+    http.closeAllConnections();
+    await new Promise<void>(resolve => http.close(() => resolve()));
+  }
+
   const guide = await readFile(new URL('../../../docs/mcp.md', import.meta.url), 'utf8');
+  const skillsSection = guide.slice(guide.indexOf('## The propr skill over MCP (Skills extension)'));
+  assert.ok(skillsSection.length < guide.length, 'docs/mcp.md has a Skills extension section');
+  for (const required of ['io.modelcontextprotocol/skills', PROPR_SKILL_URI, 'skills/list', 'skills/get', 'resources/read', '`propr skill install`', 'Which clients load it']) {
+    assert.ok(skillsSection.includes(required), `docs/mcp.md Skills section mentions ${required}`);
+  }
+  const coverage = await readFile(new URL('../../../docs/mcp-coverage.md', import.meta.url), 'utf8');
+  for (const required of ['io.modelcontextprotocol/skills', 'propr skill install', 'mcpSkills.test.ts', 'mcpSkillsConformance.test.ts']) {
+    assert.ok(coverage.includes(required), `docs/mcp-coverage.md mentions ${required}`);
+  }
   const documentedTokens = new Set([...guide.matchAll(/`([a-z_]+)`/g)].map(match => match[1]));
   const nonToolTokens = new Set([
     'accepted', 'active', 'activity', 'all', 'approved', 'artifacts', 'auth', 'authorization', 'blockers',
@@ -295,6 +337,8 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'name', 'node', 'none', 'notifications', 'null', 'number', 'offset', 'orchestrate', 'outcome', 'page', 'path', 'plan', 'plan_issues',
     'posted', 'pr_created', 'precondition', 'private_key_jwt', 'progress', 'prompt', 'propr', 'publish',
     'queue', 'queued', 'read', 'refining', 'repositories', 'repository', 'resource', 'retryable', 'review',
+    // The resources capability the Skills extension requires alongside it.
+    'resources',
     'role', 'running', 'section', 'since', 'stage', 'started', 'state', 'status', 'stopped', 'submitted', 'success', 'true',
     'timing', 'token_endpoint_auth_methods_supported', 'tool', 'transport', 'truncated', 'tunnel_id',
     'ultrafix', 'unknown', 'until', 'validation', 'workflow',
@@ -314,7 +358,9 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     // Reasons fix_review_findings gives for an identifier it cannot locate.
     'not_in_review', 'consumed', 'expired',
     // Instance settings the omitted ultrafix bounds resolve from.
-    'ultrafix_rating_goal', 'ultrafix_max_cycles', 'goal', 'maxCycles',
+    'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_stall_limit', 'goal', 'maxCycles',
+    // Ultrafix validation modes, the inputs that choose one and the instance setting they fall back to.
+    'off', 'static', 'on_stall', 'ultrafixValidation', 'ultrafix_validation',
     // Input fields and categories accepted by generate_repository_improvements.
     'branch', 'categories', 'architecture', 'documentation', 'performance', 'scalability', 'security', 'testing',
     // Agent run receipt fields, run states, autonomy modes and capabilities of the agent run tools.
@@ -353,13 +399,13 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'ultrafix_active', 'ultrafix_pending', 'ultrafix_failed', 'ultrafix_succeeded', 'ultrafix_state_unavailable', 'ultrafix_not_requested',
     'no_active_work', 'propr_work_active', 'active_work_unavailable',
     'armed', 'skipped_protected_path', 'skipped_disabled', 'skipped_empty_diff', 'skipped_policy_invalid', 'skipped_diff_unavailable', 'auto_merge_not_requested', 'auto_merge_request_unavailable', 'pull_request_changed',
-    'eligible', 'ineligible', 'transient', 'pr_label', 'linked_issue_label', 'no_auto_merge_label', 'epic_without_label', 'epic_incomplete', 'findings_disputed', 'epic_progress_unavailable',
-    'ultrafix_not_succeeded', 'linked_issue_unavailable',
+    'eligible', 'ineligible', 'transient', 'pr_label', 'linked_issue_label', 'no_auto_merge_label', 'epic_without_label', 'epic_incomplete', 'findings_disputed', 'stalled', 'epic_progress_unavailable',
+    'ultrafix_not_succeeded', 'linked_issue_unavailable', 'review_failed', 'review_unavailable', 'ultrafix_failed_review_reached',
     // Outcomes, filters, domains and event types of list_repository_events and wait_repository_events.
     'events', 'timeout', 'domains', 'types', 'domain', 'type', 'payload',
     'pull_request', 'epic_queue', 'plan_issue',
     'opened', 'head_changed', 'review_scored', 'ultrafix_started', 'ultrafix_ended', 'auto_merge_decision',
-    'advanced', 'status_changed',
+    'advanced', 'status_changed', 'finalization_failed', 'finalized', 'ready_to_merge', 'needs_attention', 'mark_ready', 'prNumber',
     // Replacement lineage of get_task: the lineage object, causes, decision states and skip reasons.
     'lineage', 'infra_lost', 'provider_transient', 'dispatched', 'exhausted',
     'cap_reached', 'budget_exhausted', 'user_cancelled', 'issue_closed', 'watchdog_stop', 'cost_cap_stop',
@@ -369,6 +415,11 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     // List-summary fields, paging and the submission/artifact states the list guidance names.
     'pull_request_count', 'pull_requests', 'pull_requests_truncated', 'agent_alias', 'offset', 'limit',
     'state', 'queued', 'merged',
+    // Plan prerequisites: the waiting start's origin and the refusal event type.
+    'source', 'start_refused',
+    // Deferred generation: onPrerequisitesLanded values, the chain's steps and its plan event types.
+    'generate', 'generate_and_start', 'generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped',
+    'generation_started', 'generation_failed', 'failed', 'review', 'none', 'step',
   ]);
   const adminToolNames = new Set(catalog
     .filter(tool => principal.scopes.includes(tool.scope)

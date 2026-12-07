@@ -63,15 +63,15 @@ describe('Claude model recommendations', () => {
 });
 
 describe('Antigravity model recommendations', () => {
-  it('recommends Gemini 4 Argon for planning and review, and Flash for lightweight work', () => {
+  it('recommends Gemini 4 Hydrogen for planning and review, and Flash for lightweight work', () => {
     const agents = [{
       alias: 'antigravity',
       enabled: true,
-      supportedModels: ['antigravity-gemini-3.8-flash', 'antigravity-gemini-4-argon', 'antigravity-gpt-oss-120b'],
+      supportedModels: ['antigravity-gemini-3.8-flash', 'antigravity-gemini-4-hydrogen', 'antigravity-gpt-oss-120b'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options[0]).toMatchObject({ value: 'antigravity:antigravity-gemini-4-argon', label: 'antigravity - Antigravity Gemini 4 Argon', isRecommended: true });
+      expect(options[0]).toMatchObject({ value: 'antigravity:antigravity-gemini-4-hydrogen', label: 'antigravity - Antigravity Gemini 4 Hydrogen', isRecommended: true });
       expect(options.find(option => option.value === 'antigravity:antigravity-gemini-3.8-flash')?.isRecommended).toBe(false);
     }
     expect(buildSummarizationOptions(agents)[0]?.value).toBe('antigravity:antigravity-gemini-3.8-flash');

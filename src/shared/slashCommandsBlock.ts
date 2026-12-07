@@ -22,6 +22,7 @@ export function buildSlashCommandsBlock(pluginCommands: readonly PluginCommandHe
         '| `/merge` | Merge target branch into this PR and resolve conflicts | `/merge` |',
         '| `/review` | Request an AI code review | `/review` or `/review claude-sonnet` |',
         '| `/fix` | Address review blockers, or blockers and suggestions with `/fix all` | `/fix`, `/fix all`, or `/fix F3 S5` |',
+        '| `/validate` | Try to demonstrate review blockers without changing the branch; not-reproduced ones are declined | `/validate` or `/validate F3 F5` |',
         '| `/switch` | Change the AI model for this PR | `/switch claude-opus` |',
         '| `/use` | Override the model for a single follow-up run | `/use claude-sonnet` |',
         '| `/ultrafix` | Loop review→fix cycles until score goal is met | `/ultrafix` or `/ultrafix goal=8 max=10` |',

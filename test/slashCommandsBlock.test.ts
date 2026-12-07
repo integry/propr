@@ -35,7 +35,7 @@ describe('buildSlashCommandsBlock', () => {
         const result = buildSlashCommandsBlock();
         const lines = result.split('\n');
         const dataRows = lines.filter(line => line.startsWith('| `/'));
-        assert.strictEqual(dataRows.length, 7, 'Should have 7 command rows');
+        assert.strictEqual(dataRows.length, 8, 'Should have 8 command rows');
         for (const row of dataRows) {
             // Each row should have 4 pipes (3 columns)
             const pipes = (row.match(/\|/g) || []).length;
@@ -90,5 +90,13 @@ describe('buildSlashCommandsBlock with plugin commands', () => {
         const escaped = buildSlashCommandsBlock([{ name: 'deploy', description: 'ends in \\| pipe', pluginName: 'Back\\' }]);
         const escapedRow = escaped.split('\n').find(line => line.startsWith('| `/deploy`'))!;
         assert.strictEqual(escapedRow, '| `/deploy` | ends in \\\\\\| pipe (from the Back\\\\ plugin) | `/deploy` |', 'a backslash cannot unescape a pipe');
+    });
+});
+
+describe('the /validate row', () => {
+    test('documents /validate with its finding selectors', () => {
+        const row = buildSlashCommandsBlock().split('\n').find(line => line.startsWith('| `/validate`'));
+        assert.ok(row, 'the help lists /validate');
+        assert.match(row!, /`\/validate F3 F5`/);
     });
 });

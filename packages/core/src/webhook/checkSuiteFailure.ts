@@ -4,6 +4,7 @@ import { getNonBlockingChecksForRepository, isAutoCiFollowupEnabledForRepository
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { buildCheckRunEvidence, isFailingCheckRunConclusion, type CiFailureEvidence } from './ciFailureFollowup.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
+import { isProprReviewCheckRun } from './proprReviewCheck.js';
 
 const PASSING_CHECK_RUN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 
@@ -29,7 +30,9 @@ export async function readCheckSuiteFailures(owner: string, repo: string, suite:
         retryConfigs.githubApi,
         'list_check_suite_runs',
     );
-    const unsuccessful = runs.filter(run => run.status === 'completed' && !PASSING_CHECK_RUN_CONCLUSIONS.has(run.conclusion ?? ''));
+    // ProPR's own review status is not CI (proprReviewCheck.ts).
+    const unsuccessful = runs.filter(run => run.status === 'completed' && !PASSING_CHECK_RUN_CONCLUSIONS.has(run.conclusion ?? '')
+        && !isProprReviewCheckRun(run));
     const blocking = unsuccessful.filter(run => !isNonBlockingCheck(run.name, nonBlocking));
     return {
         failures: followups

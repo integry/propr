@@ -23,6 +23,7 @@ To **take over an existing PR** for ongoing work (so that natural follow-up comm
 |---|---|---|---|
 | `/review` | You want AI review comments on the PR | No | [`/review`](#review) |
 | `/fix` | You want to apply a `/review`'s findings, or named suggestions | Yes | [`/fix`](#fix) |
+| `/validate` | You want review findings demonstrated before they are fixed | No — nothing is committed or pushed | [`/validate`](#validate) |
 | `/merge` | You want the base branch merged into the PR branch | Maybe, if conflicts need resolution | [`/merge`](#merge) |
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
@@ -101,6 +102,27 @@ When a linked issue has an **Acceptance criteria** list, the review prompt lists
 
 The reviewer verifies every listed criterion against the diff, and each unmet criterion is a merge blocker with category `requirement` whose title names its id, prefix included.
 
+#### Out of scope sections and plan constraints
+
+An issue can state what it leaves out. When a linked issue's body has a section headed **Out of scope** or **Non-goals** (any heading level, case-insensitive; a trailing colon, emphasis or a hyphen instead of a space does not matter), the review prompt repeats that section's text in a **Binding scope exclusions** section, right after the original objective and before the authorized follow-up requests. The full issue text stays in the objective as before. For example:
+
+```markdown
+## Out of scope
+
+- Races between concurrent processes and crashes at one exact point. Do not add locks, leases or recovery paths for them.
+```
+
+When the linked issue belongs to a [plan](./planning.md#scope-exclusions-and-plan-constraints), the sections of the plan brief headed **Constraints**, **Out of scope** or **Non-goals** are added too, as plan-wide exclusions; the rest of the brief is not. An [epic pull request](#epic-pull-requests) gets the plan brief's sections and the exclusions of every plan issue in the epic, read from each issue's current body on GitHub (the plan item's text is used only when that read fails). ProPR reads the sections by heading from the issue body and the plan brief each time it builds a prompt; nothing is stored and no model summarises them. A section is cut after 4,000 characters.
+
+Fixed rules for the reviewer go with the section, and a `pr_review_prompt` override does not replace them:
+
+- A finding that falls under an exclusion is not a merge blocker. The reviewer reports it as an `S#` suggestion that names the exclusion it falls under, and it does not lower the score.
+- An exclusion never covers a failure of an acceptance criterion, a security or authorization defect, data loss or corruption on the normal, single-process path, or a regression in behaviour that existed before the pull request. Such findings stay blockers.
+- Everything the exclusions do not cover is judged as before: the objective is a scope anchor, not an exhaustive list of correctness invariants.
+- A [`/scope`](#scope) decision or authorized follow-up request is newer than the issue and the plan, and overrides a conflicting exclusion. The prompt lists it after the exclusions.
+
+This applies to every review of the pull request: `/review`, each [`/ultrafix`](#ultrafix) review cycle, and epic reviews. The same text reaches `/fix`, follow-up and Ultrafix fix runs as **Scope exclusions and plan constraints** to respect, so a fix does not build what the issue or plan excludes, and [`/validate`](#validate) may demote a finding as `out_of_scope`. A pull request whose linked issues and plan have no such section gets exactly the prompt it got before.
+
 **Settings → AI models & reasoning → Review prompt** (`pr_review_prompt`) replaces the built-in review guidance. The field is prefilled with the built-in default; clear it to restore that default. Whatever the guidance says, the required output sections (Overall Evaluation, Findings, Score) are always appended.
 
 #### Epic pull requests
@@ -142,7 +164,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 
 Prompt size is estimated from token counts, not bytes. Text is tokenized with `o200k_base`; Codex routes use that count plus a 10% margin, Claude applies a calibrated 1.84× ratio, and other runtimes 1.85×. Non-ASCII characters always count at least two tokens each. The fully assembled request, including the runtime's analysis suffix, is measured before it is sent. If it still exceeds the ceiling the review is trimmed again, and if the mandatory instructions alone do not fit the review fails with an explicit error. An oversized prompt is never sent.
 
-When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding). The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
+When a review does not fit, sections are trimmed in this order: related unchanged context, comment history, full changed-file contents, then whole diff files (lockfiles, generated and binary changes first), then an epic PR's seam and unreviewed-commit lists, then [declined findings](#declining-a-finding), then findings addressed since the previous review. The original objective, an epic PR's plan and progress, completed follow-up requests (newest kept longest), review request and instructions are only trimmed once everything else is gone, and a trimmed section is marked in the prompt.
 
 **Precedence with older settings:**
 
@@ -153,6 +175,24 @@ When a review does not fit, sections are trimmed in this order: related unchange
 A review whose diff is incomplete is marked partial (`partial="true"`), and the comment separates the reasons. **No patch content from GitHub** means GitHub did not return a patch for the file, and a larger budget cannot recover it. The other reasons are **did not fit the review context budget** and **exceeded the diff size safety guard**. Worker logs record the routed model and runtime, capacity source, window, reserves, percentage, effective ceiling, estimated tokens, per-section token sizes and trim reasons. Prompt text is never logged.
 
 The same setting is available as `propr setting update pr_review_context_budget_percent 60` and through the MCP `update_execution_settings` tool.
+
+### Reviewer Repository Access
+
+By default a review is a single prompt: the reviewer gets the supplied diff and context and no repository, which is fast, cheap and records exactly what the reviewer saw. **Settings → AI models & reasoning → Reviewer repository access** (`pr_review_repository_access`) can give the reviewer a read-only checkout of the pull request head instead:
+
+| Value | Behaviour |
+|---|---|
+| `off` (default) | One prompt, no repository. Prompts and agent invocation are unchanged. |
+| `partial` | A read-only checkout only when the review would otherwise be partial, that is when at least one changed file was omitted from this reviewer's supplied diff (by its context budget, the diff size guard, or a missing GitHub patch). Reviews of complete diffs run as with `off`. |
+| `always` | A read-only checkout for every review. |
+
+With access, the reviewer runs in a worktree at the reviewed head commit under the same restrictions as the context scout: the checkout is mounted read-only and only the runtime's repository file read, glob and text search tools are available; there is no shell, no network, no write access and no credentials. The prompt states that the full repository is available, that files omitted from the supplied diff can be read from disk, and that nothing may be modified; `executed:` provenance is allowed only for read-only inspections the reviewer actually ran. The worktree is removed after the review, including when the review fails or times out (when the context scout already prepared a checkout of the same head in the job, the reviewer reads that one, and the job removes it as before).
+
+- **Partial status is unchanged.** A review with files omitted from the supplied diff is still marked partial (`partial="true"`), because ProPR cannot know which omitted files the reviewer read. The Review Details footer adds a **Repository access** line saying the reviewer had a read-only checkout.
+- **Fallback.** A reviewer whose runtime cannot run with a read-only workspace, or whose checkout cannot be prepared, reviews from the supplied diff as with `off`, and the footer says repository access was not available for that reviewer.
+- **Cost.** Reviews with access take longer and cost more: the reviewer makes tool calls, and each one adds input tokens. Pull request code is untrusted input; the checkout never grants more than the scout's sandbox.
+
+The same setting is available as `propr setting update pr_review_repository_access partial` and through the MCP `update_execution_settings` tool.
 
 ### Review Output Format
 
@@ -350,10 +390,96 @@ override does not replace them:
 
 A pull request without declines gets exactly the prompt it got before.
 
+The next review also checks the findings a fix claimed to address. From ProPR's
+own fix summary comments posted after the previous review, it collects the
+finding ids each completed run lists on its `> Addressed findings …` line,
+leaving out any finding the declined findings section lists (whichever run
+declined it, before or after), and adds a
+**Findings addressed since the previous review** section to the prompt of every
+review, `/ultrafix` review cycles included. Each finding is listed with its
+title and required behavior from the review that raised it and the commit of
+the fix run. Partial, unfinished and blocked runs do not count. The section
+lists at most 30 findings, newest first, and is trimmed by the
+[review context budget](#review-context-budget) right after the declined
+findings. Its fixed rules, which a `pr_review_prompt` override does not
+replace, ask the reviewer to give one line per listed finding in the Overall
+Evaluation: `fixed`, `not fixed`, or `could not check` with the reason, the
+last only when the relevant code is not in the review's material. A finding
+judged `not fixed` is raised again as a new `F#` blocker with
+`reraises: <addressed id>`. In `/ultrafix` such a chain of unsuccessful fixes
+is followed like a declined finding's chain, but it never counts toward the
+must-implement or `findings_disputed` rules, which need a decline: the loop
+keeps cycling within its cycle limit. The verdict lines are requested, not enforced: a
+review that leaves some out is still posted and scored. Without a completed
+fix run since the previous review, the prompt is unchanged.
+
 Two separate time windows govern which comments `/fix` touches:
 
 - **7-day comment-age filter**: `/fix` gathers only review comments newer than 7 days. Older review comments are left alone.
 - **30-day processed-state retention**: once a review comment is applied, its processed state is kept for 30 days, so each suggestion is applied at most once and a later `/fix` skips it.
+
+### `/validate`
+
+```text
+/validate
+/validate F3 F5
+```
+
+A review finding is written from reading the code; nothing was run. `/validate`
+starts a run whose only job is to check findings before any code changes: for
+each selected merge blocker it tries to demonstrate the failure the finding
+describes in a checkout of the pull request head, by running an existing test,
+writing a throwaway test or script, or executing the described steps.
+
+- `/validate` alone selects every open merge blocker of the current reviews
+  (the findings a bare `/fix` would select). `/validate F3 F5` selects the named
+  ones; lines below the command are passed to the run as instructions.
+- Suggestions are not validated, and a finding that was already declined is
+  not open. When nothing open is selected, ProPR replies that there is nothing
+  to validate and starts no run. A named identifier no current review offers as
+  an open merge blocker selects nothing, as with `/fix`.
+- The run never commits or pushes. Whatever the agent writes stays in its
+  workspace, which is discarded when the run ends; the pull request branch is
+  unchanged.
+
+The agent reports one verdict per finding on its own line of its final
+message: `PROPR_VALIDATED: <id> | <verdict> | <what was run and what happened>`.
+
+| Verdict | Meaning | Effect |
+| --- | --- | --- |
+| `confirmed` | The failure was demonstrated | The finding stays open. A later `/fix` that selects it receives the reproduction in its prompt. |
+| `not_reproduced` | A genuine attempt did not show the failure | The finding is declined with reason `not_reproduced` and the evidence as its explanation (see [Declining a finding](#declining-a-finding)): a bare `/fix` leaves it out, and the next review sees it in its declined findings. |
+| `not_testable` | The finding is about requirements, scope or code structure | The finding stays open, unchanged. |
+| `out_of_scope` | The finding falls under a scope exclusion and none of the exceptions applies | The finding is declined with reason `out_of_scope`, the evidence naming the exclusion: a bare `/fix` leaves it out, and the next review is told it was demoted and may raise it again only as a suggestion. |
+
+The run receives the same scope exclusions as the review (each linked issue's
+**Out of scope** / **Non-goals** sections and the plan brief's constraints, see
+[Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints))
+and the `/scope` decisions recorded on the pull request, which are newer and
+override a conflicting exclusion. When the issue or plan has exclusions, the
+run also receives every authorized follow-up request completed on the pull
+request, newest first, since each is newer than the issue and the plan: work a
+follow-up puts back in scope is never `out_of_scope`, with or without a
+`/scope` decision. Without such exclusions, the decisions come with every
+authorized follow-up request completed after the oldest of them, since a newer
+request supersedes a conflicting older decision. A finding can be both reproducible and out of
+scope: `out_of_scope` wins. The exceptions are the same as in reviews: an
+acceptance-criterion failure, a security or authorization defect, data loss or
+corruption on the normal, single-process path, or a regression is never
+`out_of_scope`. When the pull request has no exclusion and no `/scope`
+decision, an `out_of_scope` line is ignored and the finding stays open.
+
+ProPR posts a **Finding validation** comment listing each finding with its
+verdict and evidence. A `not_reproduced` finding also appears under
+**Declined Findings** with its hidden decline marker, so every rule for declined
+findings applies: a reviewer may raise it again only with new evidence (a
+concrete reproduction), and `/fix F3` selects it again explicitly. An
+`out_of_scope` finding is shown the same way; the next review's declined
+findings section marks it as demoted, and its rules say it may be raised again
+only as an `S#` suggestion that names the exclusion, unless a newer `/scope`
+decision or follow-up request puts the work back in scope. A finding
+without a valid verdict line, or every finding of a run that fails, stays open
+and unchanged.
 
 ### `/scope`
 
@@ -374,6 +500,7 @@ The decision is the text after `/scope` on the command line plus any lines below
 `/scope` starts no agent run and queues nothing. ProPR replies with a short acknowledgement that quotes the decision. The reply binds the decision to the comment as it reads at that moment, the same binding a completed follow-up request gets (see [`/review`](#review)). From then on:
 
 - Every review, manual or an [`/ultrafix`](#ultrafix) cycle, lists the decision under the authorized follow-up requests, marked as a scope decision, with the same precedence rules: newest first, and a decision that explicitly changes an original requirement supersedes it.
+- A decision overrides a conflicting **Out of scope** or **Non-goals** section of the issue, or a constraint of its plan (see [Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints)): it is newer, and reviews list it after the exclusions.
 - Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do. A newer conflicting request supersedes it there just as in reviews, whether that request is a later `/scope`, a later follow-up ProPR completed, or the run's own request, so the run also receives the completed follow-ups posted after the decision. They are context only: a `/fix` run still implements only the records it selected.
 
 Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: reviews stop seeing it, and ProPR replies once to say so. The edited comment is not recorded again; post a new `/scope` comment to record the changed decision. A `/scope` comment that was never recorded, such as one refused for having no text, is recorded when you edit it to add the decision.
@@ -465,7 +592,7 @@ Post:
 Or configure the loop:
 
 ```text
-/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5
+/ultrafix goal=8 max=10 pause=120 model=llm-claude-opus5 validate=static
 ```
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
@@ -488,8 +615,36 @@ On an [epic PR](#epic-pull-requests) whose plan still has issues that are neithe
 | `max` | Maximum fix cycles before giving up | Positive integer | 5 |
 | `pause` | Seconds to wait between cycles | Non-negative integer | 60 |
 | `model` | Model for the review cycles | Configured model ID (`llm-` prefix optional) | PR review model from Settings |
+| `validate` | When findings are [validated before a fix](#validation-before-fixes) | `off`, `static` or `on_stall` | The plan's setting, else `ultrafix_validation` from Settings (`on_stall`) |
 
-A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning. Lines below the command become extra instructions for the cycles.
+A bare number is treated as the goal: `/ultrafix 8` is the same as `/ultrafix goal=8`. Defaults can be changed in Settings. Unknown keys and invalid values are ignored with a warning, except an unknown `validate` value: the command is rejected with the list of valid values and no loop starts. Lines below the command become extra instructions for the cycles.
+
+#### Validation Before Fixes
+
+A loop can run a [`/validate`](#validate) run between a review and the fix it calls for, so findings that cannot be reproduced are declined instead of fixed. A validation costs about as much as a fix, so it is optional:
+
+| Mode | When a validation runs before a fix |
+| --- | --- |
+| `off` | Never; the loop behaves as without validation. |
+| `static` | Every cycle, for the selected findings whose evidence carries no `executed:` provenance label (the reviewer only traced or proposed them). When every selected finding was executed, no validation runs. |
+| `on_stall` | Only once the loop's [stall count](#stall-stop) is 2 or more, for all selected findings. |
+
+- Findings judged `not_reproduced` or `out_of_scope` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
+- If the validation declines every selected finding, the loop skips the fix and goes straight to the next review. Otherwise the fix runs on the remaining findings.
+- A loop that starts on reviews already pending when `/ultrafix` is posted applies the same rule to its first fix: under `static`, the first step is a validation when a pending finding has no `executed:` evidence, and the fix otherwise. A new loop has no stall count, so `on_stall` starts with the fix.
+- If the validation run fails, the loop continues with the fix on all selected findings.
+- A validation run is not a cycle: it does not change the cycle count and does not count toward `max`.
+- Where it is set: the command key `validate=`, then the plan's execution setting (passed on as `validate=` in the automatic `/ultrafix` of the plan's pull requests), then the instance setting `ultrafix_validation` (Settings → Ultrafix & escalation → Ultrafix, default `on_stall`).
+- The **Ultrafix loop started** comment names the mode unless it is `off`.
+- A manual `/fix` never validates; post `/validate` when you want it.
+
+#### Stall Stop
+
+The loop keeps a history of its reviews: the cycle, the score and the number of merge blockers each review raised. It also counts the reviews in a row since the best score last improved. A review that beats the best score resets the count to zero; a partial review, or one that reported no score, leaves it unchanged. [Automatic escalation](#automatic-escalation) does not reset it.
+
+When the count reaches the instance setting `ultrafix_stall_limit` (Settings → Ultrafix & escalation → Ultrafix, default `4`), the loop ends with the outcome `stalled` before starting another fix. For example, with the default limit a loop whose reviews score 4, 5, 6, 5, 6, 6, 6 stops after the seventh review. The stop comment shows a table of cycle, score and blocker count, states how many reviews the score has not improved for, and asks a person to look at whether the findings are converging or the approach needs to change: record a decision with [`/scope`](#scope), then run `/ultrafix` to resume. Its completion status is not `succeeded`, so the PR does not become eligible for auto-merge through Ultrafix.
+
+Set `ultrafix_stall_limit` to `0` to turn the stall stop off; the loop then runs until its goal or its maximum cycles as before.
 
 #### Automatic Escalation
 
@@ -560,7 +715,7 @@ The loop is controlled by the visible `ultrafix` PR label, which acts as a circu
 #### Completion
 
 - **Goal reached**: the `ultrafix` label is removed. If the PR belongs to a planned issue labeled `auto-merge`, ProPR re-enables GitHub auto-merge on the PR.
-- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
+- **Stopped before the goal** (max cycles exhausted, a review that cannot advance the loop, a review whose only remaining blockers are category `style`, a finding raised a third time after a decline (`findings_disputed`), a review score that stopped improving (`stalled`, see [Stall stop](#stall-stop)), repeated step failures, or CI that did not settle within the CI wait timeout): ProPR posts a warning comment with the requested goal, the last score and the reason, removes the `ultrafix` label, and manual review takes over. The stopped result is kept, so auto-merge (including a planned issue's `auto-merge` label) stays blocked even though the label is gone; merge the PR yourself, or start `/ultrafix` again to run a new loop.
 - **Style-only findings**: when every merge blocker in the latest review has category `style`, Ultrafix schedules no further fix and stops with the "stopped before reaching its goal" comment, which says only stylistic findings remain. The goal is not counted as reached, because the review still has blockers. Review the remaining findings yourself, or run [`/fix`](#fix) for the ones worth applying. A review that mixes `style` blockers with any other category continues the loop as usual.
 
 Reserve `/ultrafix` for stronger cleanup passes. For small edits and direct changes, a normal PR comment is usually better.
@@ -608,7 +763,7 @@ Several plugins can offer the same command name when each marks it **shared**, f
 - When several do, `/deploy` runs the plugin an administrator chose on the Plugins page (**Commands** → **Plugin that /deploy runs when several plugins offer it**).
 - When several do and none was chosen, ProPR replies naming the specific commands, for example "/deploy is offered by more than one plugin here: use /vercel-deploy (Vercel) or /netlify-deploy (Netlify) instead", and starts nothing.
 
-Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
+Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
 
 ## Completion Comments
 

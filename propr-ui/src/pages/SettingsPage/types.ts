@@ -8,6 +8,9 @@ export interface Settings {
   usage_tips_enabled?: boolean;
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
+  review_status_check_enabled: boolean;
+  plan_dependency_links_readback: boolean;
+  epic_tracking_issue_enabled: boolean;
   dashboard_summary_enabled?: boolean;
   model_reasoning_level: string;
   pr_review_model: string;
@@ -17,6 +20,8 @@ export interface Settings {
   /** Retained legacy absolute cap; 0 when none. */
   pr_review_max_context_tokens: number;
   pr_review_context_budget_percent: number;
+  /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  pr_review_repository_access: string;
   ultrafix_escalation_enabled: boolean;
   ultrafix_escalation_models: string[];
   ultrafix_escalation_patience: number;
@@ -24,6 +29,10 @@ export interface Settings {
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
+  /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
+  ultrafix_stall_limit: number;
+  /** When Ultrafix validates findings before a fix: off, static or on_stall. */
+  ultrafix_validation: string;
   /** Instance default per-run spend cap in USD as typed; empty or 0 = no cap. */
   default_max_cost_usd: string;
   default_max_plan_cost_usd: string;

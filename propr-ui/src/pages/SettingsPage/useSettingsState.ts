@@ -10,7 +10,7 @@ import {
   triggerReindexAll,
   AgentConfig, SummarizationSettings
 } from '../../api/proprApi';
-import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, type InstanceCatalogAgent } from '@propr/shared';
+import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, type InstanceCatalogAgent } from '@propr/shared';
 import { getAgentTankSettings } from '../../api/revertApi';
 import { Settings, type AgentNetworkSettingName, type AgentNetworkValues, type AgentWatchdogSettingName } from './types';
 import { parseLoadedData, runLimitSettingsToSave } from './parseLoadedData';
@@ -44,7 +44,7 @@ export function useSettingsState() {
     planner_context_model: '',
     planner_generation_model: '',
     default_agent_alias: '',
-    auto_resolve_merge_conflicts: false, followup_requires_assignment: false,
+    auto_resolve_merge_conflicts: false, followup_requires_assignment: false, review_status_check_enabled: true, plan_dependency_links_readback: true, epic_tracking_issue_enabled: false,
     dashboard_summary_enabled: false,
     usage_tips_enabled: true,
     model_reasoning_level: '',
@@ -54,6 +54,7 @@ export function useSettingsState() {
     pr_review_context_model: '',
     pr_review_max_context_tokens: 0,
     pr_review_context_budget_percent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
+    pr_review_repository_access: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     ultrafix_escalation_enabled: false,
     ultrafix_escalation_models: [],
     ultrafix_escalation_patience: 3,
@@ -61,6 +62,8 @@ export function useSettingsState() {
     ultrafix_rating_goal: 7,
     ultrafix_max_cycles: 5,
     ultrafix_pause_seconds: 60,
+    ultrafix_stall_limit: 4,
+    ultrafix_validation: 'on_stall',
     default_max_cost_usd: '',
     default_max_plan_cost_usd: '',
     plan_unattended_max_issues: '',
@@ -151,6 +154,7 @@ export function useSettingsState() {
         default_agent_alias: settingsToSave.default_agent_alias,
         auto_resolve_merge_conflicts: settingsToSave.auto_resolve_merge_conflicts,
         followup_requires_assignment: settingsToSave.followup_requires_assignment,
+        review_status_check_enabled: settingsToSave.review_status_check_enabled, plan_dependency_links_readback: settingsToSave.plan_dependency_links_readback, epic_tracking_issue_enabled: settingsToSave.epic_tracking_issue_enabled,
         usage_tips_enabled: settingsToSave.usage_tips_enabled ?? true,
         model_reasoning_level: settingsToSave.model_reasoning_level,
         pr_review_model: settingsToSave.pr_review_model,
@@ -159,6 +163,7 @@ export function useSettingsState() {
         pr_review_context_model: settingsToSave.pr_review_context_model,
         pr_review_max_context_tokens: settingsToSave.pr_review_max_context_tokens,
         pr_review_context_budget_percent: settingsToSave.pr_review_context_budget_percent,
+        pr_review_repository_access: settingsToSave.pr_review_repository_access,
         ultrafix_escalation_enabled: settingsToSave.ultrafix_escalation_enabled,
         ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
         ultrafix_escalation_patience: settingsToSave.ultrafix_escalation_patience,
@@ -166,6 +171,8 @@ export function useSettingsState() {
         ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal,
         ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles,
         ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
+        ultrafix_stall_limit: settingsToSave.ultrafix_stall_limit,
+        ultrafix_validation: settingsToSave.ultrafix_validation,
         ...runLimitSettingsToSave(settingsToSave)
       });
       completeSave(result.warnings);

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Check, CheckCircle, Info, Layers, ListChecks, Loader2, ArrowDownToLine } from 'lucide-react';
 import { AgentModelPair } from '../../api/planIssuesApi';
-import { PlanTask } from '../../api/plannerApi';
+import { PlanTask, type UltrafixValidationSetting } from '../../api/plannerApi';
 import type { InstanceCatalogAgent } from '@propr/shared';
 import AgentModelSelector from './AgentModelSelector';
 import { UltrafixSettingsControls } from './PlanIssueRowComponents';
@@ -9,6 +9,8 @@ import { useUltrafixDefaults } from './useUltrafixDefaults';
 import { ExecutionConfigPopover } from './ExecutionConfigPopover';
 import { getExecutionConfigSummary } from './planIssueRowUtils';
 import { getOutlineTitle } from './planDisplayName';
+import { EpicOnCompleteControl } from './EpicOnCompleteControl';
+import type { EpicOnComplete } from '../../api/plannerTypes';
 
 type CreatedIssueRef = { number: number; url?: string; title?: string };
 type ReceivedIssueRef = CreatedIssueRef & { taskIndex: number };
@@ -92,9 +94,12 @@ interface ExecutionOptionsToolbarProps {
   handleApplyToAll: () => void;
   autoMerge?: boolean; onAutoMergeChange?: (value: boolean) => void;
   useEpic?: boolean; onUseEpicChange?: (value: boolean) => void;
+  /** The epic finalization policy; its control shows only for an epic plan. */
+  epicOnComplete?: EpicOnComplete; onEpicOnCompleteChange?: (value: EpicOnComplete) => void;
   runUltrafix?: boolean; onRunUltrafixChange?: (value: boolean) => void;
   ultrafixGoal?: number | null; onUltrafixGoalChange?: (value: number | null) => void;
   ultrafixMaxCycles?: number | null; onUltrafixMaxCyclesChange?: (value: number | null) => void;
+  ultrafixValidation?: UltrafixValidationSetting | null; onUltrafixValidationChange?: (value: UltrafixValidationSetting | null) => void;
   tasks: PlanTask[];
   disableImplementation?: boolean;
 }
@@ -186,12 +191,38 @@ const ExecutionModeToggle: React.FC<ExecutionModeToggleProps> = ({ useEpic, disa
   );
 };
 
+/** The plan's Ultrafix validation mode; the empty choice leaves the instance setting in effect. */
+const UltrafixValidationSelect: React.FC<{
+  value: UltrafixValidationSetting | null;
+  disabled: boolean;
+  onChange: (value: UltrafixValidationSetting | null) => void;
+}> = ({ value, disabled, onChange }) => (
+  <label className="flex items-center gap-1.5 pl-6 text-xs text-slate-700" data-testid="ultrafix-validation-setting"
+    title="Run a finding validation before a fix; findings it cannot reproduce, or that fall outside the issue's or plan's scope, are declined, not fixed">
+    <span aria-hidden="true" className="text-slate-400">↳</span>
+    <span>Validate before fixes</span>
+    <select
+      value={value ?? ''}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value === '' ? null : e.target.value as UltrafixValidationSetting)}
+      className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+      aria-label="Ultrafix validation before fixes"
+    >
+      <option value="">Instance setting</option>
+      <option value="on_stall">On stall</option>
+      <option value="static">Static (unexecuted findings)</option>
+      <option value="off">Off</option>
+    </select>
+  </label>
+);
+
 export const ExecutionOptionsToolbar: React.FC<ExecutionOptionsToolbarProps> = ({
   agents, globalAgent, globalModel, globalIsMulti, globalSelectedModels,
   applyingGlobal, handleGlobalAgentChange, handleGlobalModelChange,
   handleGlobalMultiToggle, handleGlobalMultiModelChange, handleApplyToAll,
-  autoMerge, onAutoMergeChange, useEpic, onUseEpicChange,
+  autoMerge, onAutoMergeChange, useEpic, onUseEpicChange, epicOnComplete = 'none', onEpicOnCompleteChange,
   runUltrafix, onRunUltrafixChange, ultrafixGoal, onUltrafixGoalChange, ultrafixMaxCycles, onUltrafixMaxCyclesChange,
+  ultrafixValidation, onUltrafixValidationChange,
   tasks, disableImplementation = false,
 }) => {
   const ultrafixEnabled = runUltrafix || false;
@@ -235,6 +266,9 @@ export const ExecutionOptionsToolbar: React.FC<ExecutionOptionsToolbarProps> = (
               <span>Auto-merge if checks pass</span>
               <Info size={14} className="text-slate-400 hover:text-slate-600 transition-colors" />
             </label>
+            {isBatchPlan && useEpic && (
+              <EpicOnCompleteControl value={epicOnComplete} onChange={onEpicOnCompleteChange} disabled={disableImplementation} />
+            )}
             <div className="flex flex-col gap-1.5">
               <label className="flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer select-none" title="Automatically run ultrafix after the PR is opened">
                 <input type="checkbox" checked={runUltrafix || false} onChange={(e) => onRunUltrafixChange?.(e.target.checked)} disabled={disableImplementation} className="w-4 h-4 text-primary-600 border-slate-300 rounded focus:ring-primary-500 cursor-pointer disabled:cursor-not-allowed" />
@@ -260,6 +294,13 @@ export const ExecutionOptionsToolbar: React.FC<ExecutionOptionsToolbarProps> = (
                     errorClassName="text-[11px] text-amber-700"
                   />
                 </div>
+              )}
+              {ultrafixEnabled && (
+                <UltrafixValidationSelect
+                  value={ultrafixValidation ?? null}
+                  disabled={disableImplementation}
+                  onChange={(value) => onUltrafixValidationChange?.(value)}
+                />
               )}
             </div>
           </div>

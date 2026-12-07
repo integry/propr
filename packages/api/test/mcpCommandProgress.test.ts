@@ -37,7 +37,7 @@ async function fixture(t: TestContext): Promise<Knex> {
   return db;
 }
 
-function job(commentId: number, workEpoch: number, commandMode: 'review' | 'fix') {
+function job(commentId: number, workEpoch: number, commandMode: 'review' | 'fix' | 'validate') {
   return JSON.stringify({ commandCommentId: commentId, commandCommentType: 'issue', commandMode,
     ultrafixMeta: { mode: 'ultrafix', workEpoch, goal: 9, maxCycles: 3 } });
 }
@@ -80,6 +80,27 @@ test('ultrafixProgress reports cycle two in review without borrowing another epo
     { cycle: 1, reviewTaskId: 'review-1', fixTaskId: 'fix-1', score: 5 },
     { cycle: 2, reviewTaskId: 'review-2', score: 7 },
   ]);
+});
+
+test('ultrafixProgress reports a running validation, and a failed one does not pause the loop', async t => {
+  const db = await fixture(t);
+  await db('tasks').insert([
+    { task_id: 'review-1', repository: 'acme/repo', issue_number: 42, task_type: 'pr-comment', initial_job_data: job(101, 7, 'review'), created_at: '2026-09-29T01:00:00Z' },
+    { task_id: 'validate-1', repository: 'acme/repo', issue_number: 42, task_type: 'pr-comment', initial_job_data: job(0, 7, 'validate'), created_at: '2026-09-29T01:01:00Z' },
+  ]);
+  await db('task_history').insert([
+    { task_id: 'review-1', state: 'completed', metadata: JSON.stringify({ ultrafixCycle: 1, ultrafixScore: 5 }) },
+    { task_id: 'validate-1', state: 'processing', metadata: '{}' },
+  ]);
+  const input = { repository: 'acme/repo', pullRequest: 42, sinceMs: 0, goal: 9, maxCycles: 3, workEpoch: 7 };
+  const running = await ultrafixProgress(db, input);
+  assert.equal(running.phase, 'validate');
+  // A validation is not a cycle.
+  assert.deepEqual(running.cycles, [{ cycle: 1, reviewTaskId: 'review-1', score: 5 }]);
+  assert.match(summarizeLifecycle('run_ultrafix', { state: 'running', progress: running }), /cycle 1 of 3 is validating findings before the fix/);
+
+  await db('task_history').where({ task_id: 'validate-1' }).update({ state: 'failed' });
+  assert.equal((await ultrafixProgress(db, input)).phase, 'fix');
 });
 
 test('ultrafixProgress keeps a fix-first running review in the same cycle', async t => {
@@ -208,7 +229,7 @@ test('ultrafixProgress rejects null, boolean, and empty numeric metadata', async
 
 for (const [outcome, expectedState] of [
   ['goal_reached', 'completed'], ['cycles_exhausted', 'completed'], ['style_findings_only', 'completed'],
-  ['epic_incomplete', 'completed'], ['findings_disputed', 'completed'], ['stopped', 'cancelled'], ['failed', 'failed'],
+  ['epic_incomplete', 'completed'], ['findings_disputed', 'completed'], ['stalled', 'completed'], ['stopped', 'cancelled'], ['failed', 'failed'],
 ] as const) {
   test(`durable ultrafix ${outcome} metadata maps to ${expectedState}`, async t => {
     const db = await fixture(t);
@@ -241,6 +262,10 @@ for (const [outcome, expectedState] of [
     if (outcome === 'findings_disputed') {
       assert.equal(String((final.lifecycle as { summary: string }).summary),
         'Ultrafix stopped after 3 cycles because a finding stayed disputed after a decline; a person must decide (fix it, or record the decision with /scope); last score 7/10.');
+    }
+    if (outcome === 'stalled') {
+      assert.equal(String((final.lifecycle as { summary: string }).summary),
+        'Ultrafix stopped after 3 cycles because the review score stopped improving; a person should check whether the findings are converging (record a decision with /scope, resume with /ultrafix); last score 7/10.');
     }
     if (outcome === 'failed') {
       assert.deepEqual((final.lifecycle as { failure: unknown }).failure, {

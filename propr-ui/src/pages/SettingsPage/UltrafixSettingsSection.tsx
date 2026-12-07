@@ -12,6 +12,8 @@ interface UltrafixSettings {
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
+  ultrafix_stall_limit: number;
+  ultrafix_validation: string;
 }
 
 interface UltrafixSettingsSectionProps {
@@ -106,6 +108,43 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
           placeholder="60"
           className={SETTINGS_CONTROL}
         />
+      </SettingsField>
+
+      <SettingsField
+        label="Stall limit"
+        htmlFor="ultrafix_stall_limit"
+        helperText="Reviews in a row without a new best score before Ultrafix stops as stalled. E.g. 4: best 6/10, then 5, 6, 6, 6 → stop. 0 turns it off."
+      >
+        <input
+          type="number"
+          id="ultrafix_stall_limit"
+          name="ultrafix_stall_limit"
+          value={settings.ultrafix_stall_limit}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          min={0}
+          placeholder="4"
+          className={SETTINGS_CONTROL}
+        />
+      </SettingsField>
+
+      <SettingsField
+        label="Validation before fixes"
+        htmlFor="ultrafix_validation"
+        helperText="Run a finding validation before a fix; findings it cannot reproduce, or that fall outside the issue's or plan's scope, are declined, not fixed. A plan setting or /ultrafix validate= overrides this."
+      >
+        <select
+          id="ultrafix_validation"
+          name="ultrafix_validation"
+          value={settings.ultrafix_validation}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          className={SETTINGS_CONTROL}
+        >
+          <option value="on_stall">On stall: once the score stops improving (default)</option>
+          <option value="static">Static: every cycle, findings without executed evidence</option>
+          <option value="off">Off</option>
+        </select>
       </SettingsField>
 
       <SettingsCheckboxField

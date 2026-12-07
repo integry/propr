@@ -9,6 +9,9 @@ interface WorkflowSettings {
   max_provider_replacements: number;
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
+  review_status_check_enabled: boolean;
+  plan_dependency_links_readback: boolean;
+  epic_tracking_issue_enabled: boolean;
   default_max_cost_usd: string;
   default_max_plan_cost_usd: string;
   plan_unattended_max_issues: string;
@@ -104,6 +107,26 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
         />
       </SettingsField>
 
+      <SettingsCheckboxField
+        id="plan_dependency_links_readback"
+        name="plan_dependency_links_readback"
+        label="Read dependency links back from GitHub"
+        helperText="Graph epics follow the “blocked by” links of their unstarted issues as they are on GitHub when the plan starts, resumes or retries an issue. A link to an open issue outside the plan holds the issue until that issue closes."
+        checked={settings.plan_dependency_links_readback}
+        onChange={onSettingChange}
+        onBlur={onBlur}
+      />
+
+      <SettingsCheckboxField
+        id="epic_tracking_issue_enabled"
+        name="epic_tracking_issue_enabled"
+        label="Create an epic tracking issue"
+        helperText="When an epic plan starts, ProPR opens one GitHub issue “[Epic] <plan name>” with the plan’s issues as sub-issues (a task list when sub-issues are unavailable) and closes it when the plan lands. ProPR never processes it as work."
+        checked={settings.epic_tracking_issue_enabled}
+        onChange={onSettingChange}
+        onBlur={onBlur}
+      />
+
       <SettingsField
         label="Provider failure replacements"
         htmlFor="max_provider_replacements"
@@ -143,6 +166,16 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
         label="Follow-ups only from assigned users"
         helperText="Only the people assigned to a task can start follow-ups by commenting. Unassigned tasks are not affected."
         checked={settings.followup_requires_assignment}
+        onChange={onSettingChange}
+        onBlur={onBlur}
+      />
+
+      <SettingsCheckboxField
+        id="review_status_check_enabled"
+        name="review_status_check_enabled"
+        label="Publish the ProPR review status"
+        helperText="Show each review result as a “ProPR review” check on the reviewed commit, so branch protection and rulesets can use it. ProPR never waits on it or merges by it."
+        checked={settings.review_status_check_enabled}
         onChange={onSettingChange}
         onBlur={onBlur}
       />

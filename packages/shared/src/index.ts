@@ -7,6 +7,7 @@ export {
   CLAUDE_MODELS,
   CODEX_MODELS,
   ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_RETAINED_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
   PI_MODELS,
@@ -290,7 +291,15 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, OUT_OF_SCOPE_DECLINES_REVIEW_GUIDANCE, SCOPE_EXCLUSIONS_REVIEW_GUIDANCE } from './reviewPrompt.js';
+
+export {
+  REVIEW_REPOSITORY_ACCESS_MODES,
+  DEFAULT_REVIEW_REPOSITORY_ACCESS,
+  isValidReviewRepositoryAccess,
+  normalizeReviewRepositoryAccess,
+  type ReviewRepositoryAccessMode,
+} from './reviewRepositoryAccess.js';
 
 export {
   REVIEW_CONTEXT_BUDGET_PERCENT_MIN,
@@ -321,6 +330,8 @@ export {
 export * from './reviewFeedbackIds.js';
 export * from './agentMarkerLines.js';
 export * from './declinedFindings.js';
+export * from './validatedFindings.js';
+export * from './scopeExclusions.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
@@ -683,7 +694,10 @@ export * from './prTitleStatusSlot.js';
 
 // The durable repository change-event journal: domains, event types and payloads.
 export * from './repositoryEvents.js';
+export * from './epicOnComplete.js';
 export * from './ultrafixCycle.js';
+export * from './proprReviewCheck.js';
+export * from './ultrafixValidation.js';
 // Reading and waiting on the repository change-event journal: cursor codec, limits and errors.
 export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.

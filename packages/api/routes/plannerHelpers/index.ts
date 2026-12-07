@@ -46,4 +46,4 @@ export {
   createImplementIssueHandler,
   createUpdateIssueHandler
 } from '../planIssueHandlers.js';
-export { createGetExecutionQueueHandler, createQueueRemainingHandler } from '../planExecutionQueueHandlers.js';
+export { createGetExecutionQueueHandler, createQueueRemainingHandler, createCancelPendingStartHandler } from '../planExecutionQueueHandlers.js';

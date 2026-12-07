@@ -3,7 +3,7 @@ import { diffBlockPaths, diffPatchPath } from './prTaskTitleDiffHelpers.js';
 
 export { filterDiffToFiles, getConflictDiffForTitle } from './prTaskTitleDiffHelpers.js';
 
-export type PrTaskWorkflow = 'followup' | 'fix' | 'review' | 'ultrafix' | 'merge';
+export type PrTaskWorkflow = 'followup' | 'fix' | 'validate' | 'review' | 'ultrafix' | 'merge';
 
 export interface TitleComment {
     id?: number;
@@ -49,6 +49,7 @@ export function buildPrTaskTitleContextHistoryMetadata(result: TitleContextResul
 const WORKFLOW_LABELS: Record<PrTaskWorkflow, string> = {
     followup: 'Follow-up',
     fix: 'Fix',
+    validate: 'Validate',
     review: 'Review',
     ultrafix: 'Ultrafix',
     merge: 'Merge',
@@ -161,6 +162,8 @@ export function buildDeterministicPrTaskSubtitle(workflow: PrTaskWorkflow, branc
     switch (workflow) {
         case 'fix':
             return 'Fix requested without additional context.';
+        case 'validate':
+            return 'Validation of review findings requested.';
         case 'review':
             return 'Review requested without additional context.';
         case 'ultrafix':
@@ -177,6 +180,7 @@ export function buildDeterministicPrTaskSubtitle(workflow: PrTaskWorkflow, branc
 export function resolvePrTaskWorkflow(commandMode: string | undefined, hasUltrafixMeta = false): PrTaskWorkflow {
     if (hasUltrafixMeta || commandMode === 'ultrafix') return 'ultrafix';
     if (commandMode === 'fix') return 'fix';
+    if (commandMode === 'validate') return 'validate';
     if (commandMode === 'review') return 'review';
     return 'followup';
 }

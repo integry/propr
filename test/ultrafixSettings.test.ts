@@ -215,3 +215,22 @@ describe('Ultrafix escalation CLI settings', () => {
     for (const key of ['ultrafix_escalation_enabled', 'ultrafix_escalation_models', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels']) assert.equal(isValidSettingKey(key), true);
   });
 });
+
+describe('Ultrafix stall limit setting', () => {
+  test('the CLI accepts ultrafix_stall_limit as a non-negative integer, 0 turning the stop off', () => {
+    assert.ok(VALID_SETTING_KEYS.includes('ultrafix_stall_limit'));
+    assert.equal(isValidSettingKey('ultrafix_stall_limit'), true);
+    assert.equal(parseSettingValue('ultrafix_stall_limit', '4'), 4);
+    assert.equal(parseSettingValue('ultrafix_stall_limit', '0'), 0);
+    assert.throws(() => parseSettingValue('ultrafix_stall_limit', '-1'), /must be a non-negative integer/);
+    assert.throws(() => parseSettingValue('ultrafix_stall_limit', '2.5'), /must be a non-negative integer/);
+  });
+
+  test('the stall limit is listed with the other Ultrafix settings in the settings catalog', async () => {
+    const { SETTINGS_CATALOG } = await import('../packages/api/mcp/settingsCatalog.js');
+    const entry = SETTINGS_CATALOG.find(setting => setting.id === 'ultrafix.stall_limit');
+    assert.ok(entry);
+    assert.equal(entry.ui, 'Settings → Ultrafix & escalation → Ultrafix');
+    assert.ok(entry.aliases.includes('ultrafix_stall_limit'));
+  });
+});
