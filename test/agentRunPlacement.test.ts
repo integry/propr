@@ -179,10 +179,14 @@ test('classes a run carries no item of do not keep it off a runner that applies 
                 extensionSupportKey: async (definition, given) => extensionRuntimeSupportKey(supports[definition.id], given.classes) },
         ));
     };
-    // A skill-only run can spill to docker-2; sprites would still upload instead of mount, so it stays refused.
+    // A skill-only run can spill to docker-2 and to sprites: its skills are prepared both staged and uploaded.
     const skills = await plan(['skills']);
-    assert.deepEqual(skills.candidates.map(candidate => candidate.runner.id), ['docker', 'docker-2']);
-    assert.deepEqual(skills.refusals.map(refusal => refusal.runner), ['sprites']);
+    assert.deepEqual(skills.candidates.map(candidate => candidate.runner.id), ['docker', 'docker-2', 'sprites']);
+    assert.deepEqual(skills.refusals, []);
+    // Package servers are mounted on Docker but replayed in the Sprites sandbox: those keep the run off sprites.
+    const packages = await plan(['skills', 'packageMcp']);
+    assert.deepEqual(packages.candidates.map(candidate => candidate.runner.id), ['docker', 'docker-2']);
+    assert.deepEqual(packages.refusals.map(refusal => refusal.runner), ['sprites']);
     // A run that carried (and dropped) a remote MCP server is filtered differently on docker-2.
     const remote = await plan(['skills', 'remoteMcp']);
     assert.deepEqual(remote.candidates.map(candidate => candidate.runner.id), ['docker']);

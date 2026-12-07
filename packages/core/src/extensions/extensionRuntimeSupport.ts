@@ -45,7 +45,7 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
   const names = selectedAgentRuntimeNames(config, environment);
   if (names.length === 1 && names[0] === DEFAULT_AGENT_RUNTIME && builtInDockerRuntimeSelected()) return DOCKER_SUPPORT;
   const { getAgentRuntime, resolveAgentRunner } = await import('../agents/runtime/registry.js');
-  // With a list, the preferred runner: placement then refuses any listed runner whose support differs.
+  // With a list, the preferred runner (see `extensionRuntimeSupports` for every listed one).
   const runner = resolveAgentRunner(config, environment).id;
   const runtime = getAgentRuntime({ runtime: runner }, environment);
   const capabilities = { ...runtimeExtensionCapabilities(runtime) };
@@ -64,19 +64,43 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
 }
 
 /**
+ * Every enabled runner the agent lists, in order of preference, with what it
+ * applies: extension preparation evaluates each before placement, so a runner
+ * that cannot apply the run's items is skipped instead of refusing the list.
+ * A runner whose support cannot be resolved is left out (placement refuses it
+ * too); a lone runner, or a list none of whose runners resolve, throws as
+ * {@link extensionRuntimeSupport} does.
+ */
+export async function extensionRuntimeSupports(config: Pick<AgentConfig, 'runtime'>, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env): Promise<ExtensionRuntimeSupport[]> {
+  if (selectedAgentRuntimeNames(config, environment).length === 1) return [await extensionRuntimeSupport(config, networkMode, environment)];
+  const { resolveAgentRunnerList } = await import('../agents/runtime/registry.js');
+  const usable = resolveAgentRunnerList(config, environment).filter(entry => !entry.refusal);
+  const supports: ExtensionRuntimeSupport[] = [];
+  for (const { runner } of usable) {
+    try { supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment)); }
+    catch { /* placement refuses this runner on its own */ }
+  }
+  return supports.length ? supports : [await extensionRuntimeSupport(config, networkMode, environment)];
+}
+
+/**
  * What decides how a run's library items are filtered and prepared for a
  * runner: whether it applies each class the run's items use (`classes`; every
- * class when not given), bind mounts (staged and mounted, or uploaded and
- * installed in the sandbox) and, without them, its kind and, for URL servers,
- * the MCP endpoint the gateway is derived from. Runners with equal keys get
- * the same prepared items; the runner id itself is not part of it, nor are
- * classes the run carries no item of.
+ * class when not given) and, per class, what the prepared launch bakes in for
+ * it. Package servers are mounted (bind mounts) or replayed inside the sandbox
+ * by the runtime kind; URL servers point at the gateway derived from the MCP
+ * endpoint. Skill bundles are prepared both ways a compatible runner needs
+ * (staged for a bind mount, uploaded otherwise) and operator catalog stdio
+ * servers carry the same bridge everywhere, so neither binds the transport.
+ * Runners with equal keys get the same prepared items; the runner id itself
+ * is not part of it, nor are classes the run carries no item of.
  */
 export function extensionRuntimeSupportKey(support: ExtensionRuntimeSupport, classes: readonly AgentRuntimeExtensionClass[] = EXTENSION_CLASSES): string {
   const used = EXTENSION_CLASSES.filter(extensionClass => classes.includes(extensionClass));
   const capabilities = used.map(extensionClass => `${extensionClass}=${support.capabilities[extensionClass]}`).join(',');
-  if (support.bindMounts) return `bind;${capabilities}`;
-  return `remote;${support.kind};${capabilities};${used.includes('remoteMcp') ? support.mcpEndpoint ?? '' : ''}`;
+  const packages = used.includes('packageMcp') ? (support.bindMounts ? 'bind' : `remote:${support.kind}`) : '';
+  const gateway = used.includes('remoteMcp') ? support.mcpEndpoint ?? '' : '';
+  return `${capabilities};packages=${packages};gateway=${gateway}`;
 }
 
 /** The classes of a run's items, before any is dropped for its runner: each decides how the items are filtered. */

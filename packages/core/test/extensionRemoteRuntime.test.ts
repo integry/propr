@@ -44,20 +44,20 @@ async function fixture(t: TestContext) {
   const bundle = await store.importSkill('1', skillFiles(), { kind: 'archive', filename: 'skill.tar' });
   const save = async (library: Omit<ExtensionLibraryInput, 'version'>) => store.saveLibrary('1', { version: 1, ...library }, {}, (await store.readLibrary('1')).revision);
   /** Without `runtimeSupport` the run resolves its runtime as the worker does; `fence` is the launch check `runAgent` applies. */
-  const run = async (extensions: AgentExtensionRequest, runtimeSupport?: ExtensionRuntimeSupport, fence?: (launch: ReturnType<typeof currentExtensionLaunch>) => void) => {
+  const run = async (extensions: AgentExtensionRequest, runtimeSupport?: ExtensionRuntimeSupport | ExtensionRuntimeSupport[], fence?: (launch: ReturnType<typeof currentExtensionLaunch>) => void | Promise<void>) => {
     const taskId = randomUUID();
     await database('tasks').insert({ task_id: taskId });
     let launched: { prepared: AgentTaskOptions; launch: ReturnType<typeof currentExtensionLaunch>; filter: ReturnType<typeof extensionRuntimeFilterForRun> } | undefined;
     const options: AgentTaskOptions = { extensions, taskId, issueRef: { repoOwner: 'team', repoName: 'repo', number: 1 }, worktreePath: root, prompt: 'Run', githubToken: '' };
     const returned: AgentExecutionResult = await executeWithExtensions(claude, options, async prepared => {
       const launch = currentExtensionLaunch();
-      fence?.(launch);
+      await fence?.(launch);
       if (launch) await launch.beforeLaunch();
       // The filter placement sees for the agent's own launch, flagged as every agent caller flags it.
       const filter = extensionRuntimeFilterForRun({ taskId: prepared.taskId, extensionAgentLaunch: isExtensionAgentLaunch(prepared) });
       launched = { prepared, launch, filter };
       return result;
-    }, store, runtimeSupport ? { runtimeSupport } : {});
+    }, store, Array.isArray(runtimeSupport) ? { runtimeSupports: runtimeSupport } : runtimeSupport ? { runtimeSupport } : {});
     const history = await database('task_history').where({ task_id: taskId });
     const entry = history.find(h => JSON.parse(h.metadata).event === 'extensions.resolved');
     return { launched: launched!, returned, event: entry && JSON.parse(entry.metadata), reason: entry?.reason as string | undefined };
@@ -115,6 +115,50 @@ test('explicitly added items a remote runtime cannot apply refuse the run with t
     (error: Error & { capability?: string }) => error.capability === 'skills' && /"release-notes"/.test(error.message));
 });
 
+/** The built-in Docker runner: bind mounts and every class. */
+const docker = (runner = 'docker'): ExtensionRuntimeSupport => ({ kind: 'docker', runner, capabilities: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }, bindMounts: true });
+
+test('a runner list skips a runner that cannot apply explicitly added items and prepares them for the next listed runner that can', async t => {
+  const { save, run, bundle, root } = await fixture(t);
+  await save({ servers: [server({ name: 'manual', autoApply: false })], skills: [{ bundleId: bundle.id, enabled: true, repositories: [], agents: [], autoApply: false }] });
+  // Sprites is preferred but cannot reach URL servers; Docker, listed next, can.
+  const sprites = { ...remote({ remoteMcp: false }), runner: 'sprites' };
+  const { launched, returned, event } = await run({ ...issueTask(), servers: ['manual'] }, [sprites, docker()]);
+  assert.equal(launched.filter?.runner, 'docker', 'the items were prepared for the runner that can apply them');
+  assert.deepEqual(launched.launch!.requires.remoteMcp, ['manual']);
+  assert.deepEqual(launched.prepared.toolPolicy!.mcpServers!.map(s => s.name), ['manual']);
+  assert.equal(returned.extensionNotice, undefined);
+  assert.equal(event.runtimeUnsupported, undefined);
+  assert.deepEqual(await fs.readdir(root), [], 'nothing to stage without skills');
+
+  // Every listed runner refuses: the run fails naming each runner's refusal.
+  await assert.rejects(run({ ...issueTask(), servers: ['manual'] }, [sprites, { ...remote({ remoteMcp: false }), runner: 'fly-machines', kind: 'fly-machines' }]),
+    (error: Error & { capability?: string }) => error.name === 'AgentRuntimeCapabilityError' && error.capability === 'remote_mcp'
+      && /^No listed agent runner can apply/.test(error.message) && /sprites: .*"manual"/.test(error.message) && /fly-machines: .*"manual"/.test(error.message));
+  // A lone runner keeps its own refusal, unchanged.
+  await assert.rejects(run({ ...issueTask(), servers: ['manual'] }, [sprites]),
+    (error: Error) => error.name === 'AgentRuntimeCapabilityError' && !/No listed agent runner/.test(error.message) && /"manual"/.test(error.message));
+});
+
+test('a skill-only run listing Docker and Sprites is prepared for both, so placement can spill across them', async t => {
+  const { save, run, bundle, root } = await fixture(t);
+  await save({ servers: [], skills: [{ bundleId: bundle.id, enabled: true, repositories: [], agents: [], autoApply: true }] });
+  const { extensionRuntimeSupportKey } = await import('../src/extensions/extensionRuntimeSupport.js');
+  const sprites = { ...remote(), runner: 'sprites' };
+  let staged: string[] = [];
+  const { launched } = await run(issueTask(), [sprites, docker()], async () => { staged = await fs.readdir(root); });
+  const launch = launched.launch!;
+  assert.equal(launched.filter?.runner, 'sprites');
+  assert.deepEqual(launch.skillFiles!.map(file => file.path), [`${bundle.id}/SKILL.md`], 'uploaded for Sprites');
+  assert.ok(launch.mounts.some(arg => arg.includes('target=/opt/propr/extensions')), 'mounted for Docker');
+  assert.deepEqual(staged, ['extensions']);
+  // Placement compares the same key: Docker applies these items as Sprites does.
+  assert.equal(extensionRuntimeSupportKey(docker(), launched.filter!.classes), launched.filter!.key);
+  // Package and URL servers still bind the transport they were prepared for.
+  assert.notEqual(extensionRuntimeSupportKey(docker(), ['packageMcp']), extensionRuntimeSupportKey(sprites, ['packageMcp']));
+  assert.notEqual(extensionRuntimeSupportKey(docker(), ['remoteMcp']), extensionRuntimeSupportKey(sprites, ['remoteMcp']));
+});
+
 test('package servers run on a remote runtime that installs them; catalog stdio servers are a separate class it can lack', async () => {
   const pkg = { kind: 'package', name: 'local-files' } as ExtensionLibraryServer;
   const stdio = { kind: 'catalog', name: 'operator-tool', catalogId: 'tool' } as ExtensionLibraryServer;
@@ -151,6 +195,11 @@ test('the run\'s runtime decides support: Docker applies all, Sprites and Fly up
   assert.equal(fly.capabilities.remoteMcp, true);
   // Fly Machines have no reverse forward: without a URL the run can reach, URL servers have no gateway and are unsupported.
   assert.equal((await extensionRuntimeSupport({ runtime: 'fly-machines' }, 'open', {})).capabilities.remoteMcp, false);
+  // A runner list: every listed runner's support, in order, for preparation to evaluate before placement.
+  const { extensionRuntimeSupports } = await import('../src/extensions/extensionRuntimeSupport.js');
+  const listed = await extensionRuntimeSupports({ runtime: ['sprites', 'docker'] }, 'open', { PROPR_SPRITES_MCP_URL: 'https://propr.example/api/mcp' });
+  assert.deepEqual(listed.map(support => [support.runner, support.bindMounts]), [['sprites', false], ['docker', true]]);
+  assert.deepEqual((await extensionRuntimeSupports({ runtime: 'sprites' }, 'open', {})).map(support => support.runner), ['sprites']);
 });
 
 test('Sprites without a public MCP URL reach the gateway through the SSH reverse forward; with the forward off URL servers are dropped', async t => {
