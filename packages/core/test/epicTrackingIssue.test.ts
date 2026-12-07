@@ -48,9 +48,10 @@ await mock.module('../src/plugins/pluginCommands.js', { namedExports: {
 } });
 
 const {
-    ensureEpicTrackingIssue, syncEpicTrackingIssue, registerEpicTrackingIssueLandingSubscriber, isEpicTrackingIssue,
-    buildEpicTrackingIssueBody, summarizeEpicBrief,
+    ensureEpicTrackingIssue, syncEpicTrackingIssue, isEpicTrackingIssue, buildEpicTrackingIssueBody, summarizeEpicBrief,
 } = await import('../src/services/taskPlanning/epicTrackingIssue.js');
+const { registerEpicTrackingIssueLandingSubscriber, reconcileEpicTrackingIssueClosures } = await import('../src/services/taskPlanning/epicTrackingIssueClosure.js');
+const { updatePlanIssueByPR } = await import('../src/config/planIssueManager.js');
 const { recordEpicPullRequestLanding, clearPlanLandedSubscribers } = await import('../src/services/taskPlanning/planLanding.js');
 const { processDetectedIssue } = await import('../src/daemon/issueDetection.js');
 const { processIssueCommentCommand } = await import('../src/webhook/issueCommentCommands.js');
@@ -186,8 +187,135 @@ test('the plan landing closes the tracking issue as completed', async () => {
     }, { database, log });
 
     assert.deepEqual(landed, [PLAN]);
-    assert.deepEqual(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').map(call => call.parameters),
-        [{ owner: 'acme', repo: 'repo', issue_number: TRACKING, state: 'closed', state_reason: 'completed' }]);
+    const closing = routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}');
+    assert.equal(closing.length, 1);
+    const { body, ...fields } = closing[0].parameters;
+    assert.deepEqual(fields, { owner: 'acme', repo: 'repo', issue_number: TRACKING, state: 'closed', state_reason: 'completed' });
+    assert.match(String(body), /- \[ \] #101/, 'the closing write carries the current task list');
+    assert.equal((await storedContext()).epicTrackingIssueClosed, true);
+});
+
+test('a closure GitHub fails on stays owed: the sweep closes it although the landing is already recorded', async () => {
+    await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+    calls = [];
+    registerEpicTrackingIssueLandingSubscriber();
+    respond = (route, parameters) => route === 'PATCH /repos/{owner}/{repo}/issues/{issue_number}' ? Promise.reject(httpError(502)) : defaultResponder(route, parameters);
+    const merge = {
+        repository: REPOSITORY, prNumber: 500, headBranch: '101-epic-checkout-abc', baseBranch: 'main',
+        merged: true, mergeSha: 'sha', mergedAt: '2026-12-07T00:00:00Z',
+    };
+
+    assert.deepEqual(await recordEpicPullRequestLanding(merge, { database, log }), [PLAN]);
+    assert.equal(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').length, 1, 'the closure was attempted');
+    assert.equal((await storedContext()).epicTrackingIssueClosed, undefined, 'the obligation is kept');
+    // A redelivered merge finds the plan landed and notifies nobody.
+    assert.deepEqual(await recordEpicPullRequestLanding(merge, { database, log }), []);
+    assert.equal(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').length, 1);
+
+    respond = defaultResponder;
+    calls = [];
+    assert.deepEqual(await reconcileEpicTrackingIssueClosures({ database, request, log, now: () => Date.now() + 60 * 60 * 1000 }), { checked: 1, closed: 1 });
+    assert.deepEqual(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').map(call => call.parameters.state), ['closed']);
+    assert.equal((await storedContext()).epicTrackingIssueClosed, true);
+    // Settled: a later sweep owes nothing.
+    calls = [];
+    assert.deepEqual(await reconcileEpicTrackingIssueClosures({ database, request, log, now: () => Date.now() + 2 * 60 * 60 * 1000 }), { checked: 0, closed: 0 });
+    assert.deepEqual(calls, []);
+});
+
+test('a created tracking issue whose number was not stored is found again, not created twice', async () => {
+    let created: { number: number; body: string; created_at: string } | null = null;
+    let failContextWrite = true;
+    const realTransaction = database.transaction.bind(database);
+    const transaction = mock.method(database, 'transaction', ((run: (trx: unknown) => unknown) => {
+        // The write that stores the number, right after GitHub created the issue, fails.
+        if (created && failContextWrite) { failContextWrite = false; return Promise.reject(new Error('database is locked')); }
+        return realTransaction(run as never);
+    }) as never);
+    respond = (route, parameters) => {
+        if (route === 'POST /repos/{owner}/{repo}/issues') {
+            created = { number: TRACKING, body: String(parameters.body), created_at: new Date().toISOString() };
+            return Promise.resolve({ data: { number: TRACKING } });
+        }
+        if (route === 'GET /repos/{owner}/{repo}/issues') return Promise.resolve({ data: [
+            { number: 77, body: 'someone else', created_at: new Date().toISOString() },
+            ...(created ? [created] : []),
+        ] });
+        return defaultResponder(route, parameters);
+    };
+
+    try {
+        assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+        const pending = await storedContext();
+        assert.equal(pending.epicTrackingIssue, undefined);
+        assert.ok(pending.epicTrackingIssueCreation, 'the unrecorded creation stays pending');
+
+        // A later start, even after the claim lapsed, finds the issue instead of creating another.
+        assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true, now: () => Date.now() + 60 * 60 * 1000 }), TRACKING);
+    } finally {
+        transaction.mock.restore();
+    }
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+    const context = await storedContext();
+    assert.equal(context.epicTrackingIssue, TRACKING);
+    assert.equal(context.epicTrackingIssueCreation, undefined);
+    assert.equal(context.epicTrackingIssueClaim, undefined);
+    assert.deepEqual(routes('POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues').map(call => call.parameters.sub_issue_id),
+        ISSUES.map(issue => 5000 + issue), 'the recovered issue gets its sub-issues');
+    assert.equal(await isEpicTrackingIssue(REPOSITORY, TRACKING, { database }), true);
+});
+
+test('a creation whose outcome is unknown is looked up before a replacement; one GitHub never made is created', async () => {
+    respond = (route, parameters) => route === 'POST /repos/{owner}/{repo}/issues' ? Promise.reject(new Error('socket hang up')) : defaultResponder(route, parameters);
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+    assert.ok((await storedContext()).epicTrackingIssueCreation);
+
+    // The lookup itself failing creates nothing.
+    respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.reject(httpError(502)) : defaultResponder(route, parameters);
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+
+    respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.resolve({ data: [] }) : defaultResponder(route, parameters);
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), TRACKING);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 2);
+    assert.equal((await storedContext()).epicTrackingIssueCreation, undefined);
+});
+
+test('each child merge refreshes the task list, also into an existing epic PR, without another publication', async () => {
+    respond = (route, parameters) => route.endsWith('/sub_issues') ? Promise.reject(httpError(403)) : defaultResponder(route, parameters);
+    await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+    await database('plan_issues').where({ draft_id: PLAN, issue_number: 101 }).update({ pr_number: 201 });
+    await database('plan_issues').where({ draft_id: PLAN, issue_number: 102 }).update({ pr_number: 202 });
+    const bodies = () => routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}')
+        .filter(call => call.parameters.issue_number === TRACKING).map(call => String(call.parameters.body));
+
+    calls = [];
+    await updatePlanIssueByPR(REPOSITORY, 201, { status: 'merged' as never });
+    assert.match(bodies().at(-1)!, /- \[x\] #101\n- \[ \] #102\n- \[ \] #103/);
+
+    calls = [];
+    await updatePlanIssueByPR(REPOSITORY, 202, { status: 'merged' as never });
+    assert.match(bodies().at(-1)!, /- \[x\] #101\n- \[x\] #102\n- \[ \] #103/);
+});
+
+test('a sync that raced another status change writes again with both', async () => {
+    await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+    calls = [];
+    let raced = false;
+    respond = async (route, parameters) => {
+        if (route === 'PATCH /repos/{owner}/{repo}/issues/{issue_number}' && !raced) {
+            raced = true;
+            await database('plan_issues').where({ draft_id: PLAN, issue_number: 102 }).update({ status: 'merged' });
+        }
+        return defaultResponder(route, parameters);
+    };
+    await database('plan_issues').where({ draft_id: PLAN, issue_number: 101 }).update({ status: 'merged' });
+
+    await syncEpicTrackingIssue(PLAN, { database, request, log });
+
+    const patched = routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}');
+    assert.equal(patched.length, 2);
+    assert.match(String(patched[1].parameters.body), /- \[x\] #101\n- \[x\] #102/);
 });
 
 test('issues published after the start are attached, and the body follows the plan', async () => {

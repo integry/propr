@@ -11,7 +11,7 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
 import { handleEpicPullRequestEvent } from './epicPullRequestEvent.js';
-import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssue.js';
+import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssueClosure.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';

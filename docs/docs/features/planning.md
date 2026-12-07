@@ -153,12 +153,12 @@ Notifications are plan notifications (kind `plan`) for the plan's owner and the 
 
 With the instance setting `epic_tracking_issue_enabled` on (off by default; **Settings → Workflow & PR rules → Processing → Create an epic tracking issue**, MCP `update_execution_settings`, or `propr setting update epic_tracking_issue_enabled true`), starting a plan as an epic also creates one GitHub tracking issue in the plan's repository, so the epic's progress shows on GitHub as a parent issue with sub-issues and a progress bar:
 
-- Its title is `[Epic] <plan name>`. Its body holds the plan's brief shortened to one paragraph, a task list of the plan's issues (`- [ ] #123`, checked once an issue is merged) and a link to the epic pull request once that exists.
+- Its title is `[Epic] <plan name>`. Its body holds the plan's brief shortened to one paragraph, a task list of the plan's issues (`- [ ] #123`, checked as each issue merges) and a link to the epic pull request once that exists.
 - Each plan issue is attached as a GitHub sub-issue of the tracking issue. If the sub-issues API is unavailable (it answers 404 or 403) or fails, the failure is logged, the task list in the body is the fallback, and the plan continues. Issues published to the plan after the start are attached when they are published.
-- It is created once per plan: its number is stored on the plan (`epicTrackingIssue`, next to the epic pull request number), and starting the plan again or retrying an issue reuses it. If creating it fails, the plan starts without one.
+- It is created once per plan: its number is stored on the plan (`epicTrackingIssue`, next to the epic pull request number), and starting the plan again or retrying an issue reuses it. If creating it fails, the plan starts without one. If GitHub may have created it but ProPR could not record it, the next start finds that issue (by a hidden marker in its body) instead of creating another.
 - MCP `get_plan` and the REST plan response (`GET /api/planner/drafts/{id}`) return its number as `epicTrackingIssue` (null without one), and the epic pull request body links it.
 - It is never work: it gets no processing label, it is not a plan issue, and a processing label or a comment command on it starts nothing.
-- When the plan lands (its epic pull request merges into its base branch), ProPR closes the tracking issue as completed. It does not rely on closing keywords, because the epic pull request may target a branch other than the default branch.
+- When the plan lands (its epic pull request merges into its base branch), ProPR closes the tracking issue as completed, with its task list brought up to date. If GitHub fails at that moment, the worker's recovery sweep retries the closure until it succeeds. It does not rely on closing keywords, because the epic pull request may target a branch other than the default branch.
 
 Plans that do not use an epic get no tracking issue.
 
