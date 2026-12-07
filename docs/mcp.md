@@ -552,7 +552,10 @@ failure notification that could not be recorded stays owed and the recovery
 sweep delivers it, without retrying the step. The recovery sweep resumes a
 chain a stop interrupted from its last completed step: it generates a plan
 whose generation never started, and publishes and starts a generated plan that
-was not published, without generating it twice. A generation or publication
+was not published, without generating it twice. A publication interrupted
+after it created some issues is not resumed: the plan is `failed`, with one
+`generation_failed` event and one notification naming the publication step
+and the issues created, for a person to finish. A generation or publication
 that completed just before the stop is recorded from the plan's state and not
 run again; a start that ran or was refused later is recorded once known.
 

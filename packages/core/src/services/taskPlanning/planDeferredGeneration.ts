@@ -20,8 +20,9 @@
  * (the recovery sweep) and never repeats one: a plan whose generation never started is generated; a
  * generated `generate_and_start` plan that was not published is published and started; a published
  * one whose start was not requested is started; a publication whose process stopped (the plan still `executing`
- * once its claim's lease lapsed) is reconciled with the issues it had created and finished without creating
- * one twice (`recoverInterruptedPublication`). A failed step stops the chain where it failed, leaves
+ * once its claim's lease lapsed) is published and started only when it created no issue, and is otherwise
+ * stopped with the plan `failed`, one `generation_failed` event and one notification, for a person to finish
+ * (`recoverInterruptedPublication`). A failed step stops the chain where it failed, leaves
  * the plan as that step leaves it, and sends one Inbox notification naming the step and the reason
  * (owed in the marker until it is recorded, so the sweep delivers one that could not be recorded then).
  * A step whose work committed before the marker recorded it is recorded from the plan's state by the
@@ -42,7 +43,7 @@ import {
 import { planLabel } from './epicQueueBlockedNotify.js';
 import { lockPlanRow } from './planStartAdmission.js';
 import { startWaitingPlan, type PlanStartRequest, type PlanStartRunner, type WaitingStartOutcome } from './planWaitingStart.js';
-import { matchPublishedIssues, readPublicationEvidence, type DeferredPublicationEvidence } from './planDeferredPublicationEvidence.js';
+import { publishedIssuesOfPlan, readPublicationEvidence, type DeferredPublicationEvidence } from './planDeferredPublicationEvidence.js';
 import { finishPublication, parsePlanItems } from './planDeferredPublicationOutcome.js';
 import {
     deferredStartArgs, hasPlanItems, markerOf, MARKER_KEY, parseConfig, REQUESTER_KEY, settingOf, storedDeferredExecutionSettings,
@@ -55,19 +56,13 @@ export * from './planDeferredGenerationSweep.js';
 /** Generates the plan of the given run: on success the plan is at `review` with its items (as `generatePlan` leaves it). */
 export type DeferredPlanGenerator = (input: { draftId: string; runId: string; repository: string; baseBranch: string | null; importing: boolean }) => Promise<void>;
 
-/** An issue an interrupted publication already created for the plan item at `index`: taken as created, not created again. */
-export interface DeferredAdoptedIssue { index: number; number: number; url: string; title: string }
-
-/**
- * Publishes the plan's items as GitHub issues (the REST publication, `executeDraft`). `resume.adopt` names the
- * items an interrupted publication already published: their issues are taken as created, never created again.
- */
-export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string, resume?: { adopt: DeferredAdoptedIssue[] }) =>
-    Promise<{ success: boolean; results?: unknown[] }>;
+/** Publishes the plan's items as GitHub issues (the REST publication, `executeDraft`). */
+export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string) => Promise<{ success: boolean; results?: unknown[] }>;
 
 /**
  * How long a publication claim belongs to the process that took it. A plan still `executing` under the chain's
- * `publishing` step after this long was left by a process that stopped: the recovery sweep reconciles it.
+ * `publishing` step after this long was left by a process that stopped: the recovery sweep resumes it when it
+ * created no issue, and otherwise stops it for a person to finish.
  */
 export const DEFERRED_PUBLICATION_LEASE_MS = 30 * 60_000;
 
@@ -122,9 +117,9 @@ const defaultGenerator: DeferredPlanGenerator = async ({ draftId, runId, reposit
     await runWithPlannerAbortContext(draftId, runId, () => generatePlan({ draftId, worktreePath, githubToken: authToken, correlationId: runId, runId }));
 };
 
-const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId, resume) => {
+const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId) => {
     const { executeDraft } = await import('../taskExecutionService.js');
-    return executeDraft(draftId, userId, correlationId, resume ? { adopt: resume.adopt } : {});
+    return executeDraft(draftId, userId, correlationId);
 };
 
 /**
@@ -202,7 +197,7 @@ async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker
         return published === 'published' || published === 'moved' ? {} : { done: published };
     }
     // The publication's process stopped while the plan was `executing` (before or during `executeDraft`).
-    if (marker?.step === 'publishing' && draft.status === 'executing') return await recoverInterruptedPublication(draft, marker, context);
+    if (marker?.step === 'publishing' && draft.status === 'executing') return await recoverInterruptedPublication(draft, marker, setting, context);
     if (marker?.step === 'published' && executed && setting === 'generate_and_start') return { done: await requestDeferredStart(draft, marker, context) };
     if (marker?.step === 'start_requested') return { done: await reconcileRequestedStart(draft, marker, context.database) };
     return null;
@@ -356,18 +351,18 @@ async function publishDeferredPlan(draft: DraftRow, marker: DeferredMarker, opti
     // process stops before it is recorded is reconciled by the sweep once the lease lapses (`recoverInterruptedPublication`).
     const publishing: DeferredMarker = { ...marker, step: 'publishing', publishingAt: new Date((options.now ?? Date.now)()).toISOString() };
     if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'review' }, marker: publishing, extra: { status: 'executing' } }))) return 'in_progress';
-    return runPublication(draft, publishing, [], options);
+    return runPublication(draft, publishing, options);
 }
 
-/** Runs the publisher under a `publishing` claim (adopting the issues an interrupted run created), then records its outcome. */
-async function runPublication(draft: DraftRow, publishing: DeferredMarker, adopt: DeferredAdoptedIssue[],
+/** Runs the publisher under a `publishing` claim, then records its outcome. */
+async function runPublication(draft: DraftRow, publishing: DeferredMarker,
     options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
     const { database, log } = options;
     const draftId = draft.draft_id;
     const publish = options.publish ?? publisherOverride ?? defaultPublisher;
     let failure: string | null = null;
     try {
-        const result = await publish(draftId, String(draft.user_id), publishing.runId, ...(adopt.length ? [{ adopt }] : []));
+        const result = await publish(draftId, String(draft.user_id), publishing.runId);
         if (!result.success) failure = 'No issue could be created on GitHub.';
     } catch (error) {
         failure = (error as Error)?.message || String(error);
@@ -380,45 +375,61 @@ async function runPublication(draft: DraftRow, publishing: DeferredMarker, adopt
 /**
  * A publication whose process stopped while the plan was `executing` under this chain's `publishing` step:
  * before `executeDraft` began, or after it created some issues. Once the claim's lease has lapsed (no process
- * runs it any more), the issues it created are read back (`readPublicationEvidence`) and matched to the plan
- * items, the claim is taken again (compare-and-swap) and the publication finishes: the matched items' issues
- * are adopted, only the others are created. Evidence that cannot be read leaves the claim for a later sweep;
- * an issue of this plan that matches no item stops the chain at publish (nothing more is created), with one
- * notification naming the issues, and returns the plan to Review.
+ * runs it any more), the issues it created are read back (`readPublicationEvidence`). Only a publication that
+ * created none is resumed: the claim is taken again (compare-and-swap) and the plan is published and started.
+ * One that created some is not resumed or reconciled: the chain stops at publish, the plan is `failed`, and
+ * one `generation_failed` event and one notification name the publication step and the issues it created,
+ * so a person finishes the plan. Evidence that cannot be read leaves the claim for a later sweep.
  *
  * Unavoidable: an issue GitHub created whose response never reached the process, and that GitHub does not
  * list yet when the evidence is read, cannot be seen; the label listing narrows that window to its indexing delay.
  */
-async function recoverInterruptedPublication(draft: DraftRow, marker: DeferredMarker, context: StepContext): Promise<StepResult> {
+async function recoverInterruptedPublication(draft: DraftRow, marker: DeferredMarker, setting: OnPrerequisitesLanded, context: StepContext): Promise<StepResult> {
     const { database, log } = context;
     const draftId = draft.draft_id;
     const now = (context.now ?? Date.now)();
     const claimedAt = Date.parse(marker.publishingAt ?? '');
     if (Number.isFinite(claimedAt) && now - claimedAt < DEFERRED_PUBLICATION_LEASE_MS) return null;
+    // The `generated` event still owed is appended first (the marker holds one owed event): a later sweep stops the chain.
+    if (marker.pendingEvent) return { done: 'in_progress' };
     const readEvidence = context.publicationEvidence ?? evidenceOverride ?? readPublicationEvidence;
-    let match: ReturnType<typeof matchPublishedIssues>;
+    let published: number[];
     try {
         const evidence = await readEvidence({ database, draftId, repository: String(draft.repository), since: Number.isFinite(claimedAt) ? marker.publishingAt! : null });
-        match = matchPublishedIssues(parsePlanItems(draft.plan_json), evidence);
+        published = publishedIssuesOfPlan(parsePlanItems(draft.plan_json), evidence);
     } catch (error) {
         log.warn({ draftId, error: (error as Error)?.message ?? String(error) }, 'Could not read what an interrupted deferred publication created; it is reconciled by a later sweep');
         return { done: 'in_progress' };
     }
-    if (!match.ok) {
-        const reason = `The publication was interrupted after creating ${match.unmatched.map(number => `#${number}`).join(', ')}, which no longer match the plan's items; nothing more was published.`;
-        const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', reason, notificationPending: true };
-        const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: stopped, extra: { status: 'review' } });
-        if (!stored) return { done: 'in_progress' };
-        log.warn({ draftId, unmatched: match.unmatched }, 'An interrupted deferred publication cannot be reconciled with the plan items');
-        await deliverFailureNotification({ ...draft, status: 'review', context_config: stored }, stopped, { database, log });
-        return { done: 'publish_failed' };
-    }
+    if (published.length) return { done: await stopPartialPublication(draft, marker, { setting, published }, context) };
     const publishing: DeferredMarker = { ...marker, publishingAt: new Date(now).toISOString() };
     if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: publishing }))) return { done: 'in_progress' };
-    log.info({ draftId, adopted: match.adopt.map(issue => issue.number) }, 'Resuming a deferred publication its process left: publishing the items it had not');
-    const published = await runPublication({ ...draft, context_config: JSON.stringify({ ...parseConfig(draft.context_config), [MARKER_KEY]: publishing }) },
-        publishing, match.adopt, context);
-    return published === 'published' || published === 'moved' ? {} : { done: published };
+    log.info({ draftId }, 'Resuming a deferred publication its process left before it created any issue');
+    const outcome = await runPublication({ ...draft, context_config: JSON.stringify({ ...parseConfig(draft.context_config), [MARKER_KEY]: publishing }) }, publishing, context);
+    return outcome === 'published' || outcome === 'moved' ? {} : { done: outcome };
+}
+
+/**
+ * An interrupted publication that created some issues: the chain stops at publish and the plan is `failed`, with
+ * one `generation_failed` event and one notification owed in the marker (the sweep delivers either if a stop leaves it out).
+ */
+async function stopPartialPublication(draft: DraftRow, marker: DeferredMarker,
+    { setting, published }: { setting: OnPrerequisitesLanded; published: number[] }, { database, log }: StepContext): Promise<DeferredGenerationOutcome> {
+    const draftId = draft.draft_id;
+    const reason = `The publication step was interrupted after creating ${published.map(number => `#${number}`).join(', ')}; it was not resumed, and nothing was started.`;
+    const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', reason, publishedIssues: published, notificationPending: true, pendingEvent: {
+        type: 'generation_failed', dedupeKey: `plan-publication-interrupted:${draftId}:${marker.runId}`, payload: { runId: marker.runId, onPrerequisitesLanded: setting, reason },
+    } };
+    const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: stopped, extra: { status: 'failed' } });
+    if (!stored) return 'in_progress';
+    log.warn({ draftId, published }, 'A deferred publication was interrupted after creating issues; the plan is failed for a person to finish');
+    const failed: DraftRow = { ...draft, status: 'failed', context_config: stored };
+    const delivered = await deliverPendingEvent(failed, stopped, { database, log });
+    // Still owed: the sweep appends the event first, then delivers the notification from the marker as it is then.
+    if (!delivered) return 'publish_failed';
+    const current = await readDraft(database, draftId);
+    if (current) await deliverFailureNotification(current, delivered, { database, log });
+    return 'publish_failed';
 }
 
 /**

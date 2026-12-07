@@ -144,6 +144,14 @@ export function failureNotification(draft: DraftRow, marker: DeferredMarker): Pa
                 + 'Nothing was published. Generate the plan again from the Planner once the cause is fixed.',
         };
     }
+    if (marker.failedStep === 'publish' && marker.publishedIssues?.length) {
+        return {
+            key: `plan-publication-interrupted:${draftId}:${marker.runId}`, severity: 'warning', event: 'plan.publish_failed',
+            title: 'Plan publication was interrupted',
+            body: `${plan} was generated after its prerequisite plans landed, but the publish step failed: ${reason} `
+                + 'The plan is marked failed for you to finish: check the issues it created on GitHub before publishing or starting anything from the Planner.',
+        };
+    }
     if (marker.failedStep === 'publish') {
         return {
             key: `plan-publish-failed:${draftId}:${marker.runId}`, severity: 'warning', event: 'plan.publish_failed',

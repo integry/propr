@@ -70,6 +70,8 @@ export interface DeferredMarker {
     /** For `stopped`: which step failed and why. */
     failedStep?: 'generation' | 'publish' | 'start';
     reason?: string;
+    /** For `stopped` at publish: the issues an interrupted publication had created (it was not resumed; a person finishes it). */
+    publishedIssues?: number[];
     /**
      * For `stopped`: the failure notification is owed. Stored with the failure and removed once the
      * notification is recorded, so the recovery sweep delivers one that could not be recorded then

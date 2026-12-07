@@ -1,8 +1,7 @@
 /**
  * Evidence of a deferred publication that was interrupted (its process stopped while the plan was
- * `executing` under the chain's `publishing` step): the GitHub issues it had already created, matched to
- * the plan items they were created for, so a recovery publishes only the items still owed and never
- * creates an item's issue twice.
+ * `executing` under the chain's `publishing` step): the GitHub issues it had already created. A recovery
+ * publishes only when there are none; a publication that created some is stopped for a person to finish.
  *
  * The evidence is the plan's own `plan_issues` rows (recorded right after each issue is created) and the
  * `propr-planned` issues created on GitHub since the publication was claimed (an issue created just before
@@ -71,29 +70,12 @@ export const readPublicationEvidence: DeferredPublicationEvidence = async ({ dat
     return [...found.values()].sort((left, right) => left.number - right.number);
 };
 
-/** The items an interrupted publication already published, or the issues of this plan it cannot place. */
-export type PublicationMatch =
-    | { ok: true; adopt: Array<{ index: number; number: number; url: string; title: string }> }
-    | { ok: false; unmatched: number[] };
-
 /**
- * Matches the evidence to the plan items by title, in creation order: the publication creates the items'
- * issues in item order, so the lowest-numbered issue with an item's title is that item's (items sharing a
- * title are matched in order). An unrecorded issue matching no item still owed is not this plan's and is
- * ignored; a recorded one (certainly this plan's) that matches none cannot be placed, and nothing is decided.
+ * The issues of the evidence the interrupted publication created for this plan: every recorded one (certainly
+ * this plan's) and every unrecorded one titled as a plan item. An unrecorded issue titled as no item is not
+ * this plan's and is ignored. Empty when the publication created none.
  */
-export function matchPublishedIssues(items: Array<{ title?: unknown; issue_number?: unknown }>, evidence: PublishedIssueEvidence[]): PublicationMatch {
-    const taken = new Set<number>();
-    const adopt: Array<{ index: number; number: number; url: string; title: string }> = [];
-    const unmatched: number[] = [];
-    for (const issue of [...evidence].sort((left, right) => left.number - right.number)) {
-        const index = items.findIndex((item, position) => !taken.has(position) && String(item.title ?? '') === issue.title);
-        if (index < 0) {
-            if (issue.recorded) unmatched.push(issue.number);
-            continue;
-        }
-        taken.add(index);
-        adopt.push({ index, number: issue.number, url: issue.url, title: issue.title });
-    }
-    return unmatched.length ? { ok: false, unmatched } : { ok: true, adopt: adopt.sort((left, right) => left.index - right.index) };
+export function publishedIssuesOfPlan(items: Array<{ title?: unknown }>, evidence: PublishedIssueEvidence[]): number[] {
+    const titles = new Set(items.map(item => String(item.title ?? '')));
+    return evidence.filter(issue => issue.recorded || titles.has(issue.title)).map(issue => issue.number).sort((left, right) => left - right);
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -414,7 +415,7 @@ test('a stop after executeDraft committed and before the published step was reco
     assert.equal((await progress())?.step, 'done');
 });
 
-/** F4: the publication claim as the chain takes it (`executing`, marker `publishing` dated `claimedAt`); its process then stopped. */
+/** F4: the publication claim as the chain takes it (`executing`, marker `publishing` dated `claimedAt`); its process then stopped. A run of its own (notifications are deduplicated across tests). */
 async function interruptedPublication(claimedAt: number): Promise<void> {
     await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
     deferred.uninstallDeferredPlanGeneration();
@@ -422,7 +423,7 @@ async function interruptedPublication(claimedAt: number): Promise<void> {
     const config = JSON.parse((await plan()).context_config);
     await database('task_drafts').where({ draft_id: B }).update({
         status: 'executing', plan_json: JSON.stringify(ITEMS),
-        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'publishing', publishingAt: new Date(claimedAt).toISOString() } }),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: `run-stopped-${randomUUID()}`, step: 'publishing', publishingAt: new Date(claimedAt).toISOString() } }),
     });
 }
 const lapsed = () => Date.now() + deferred.DEFERRED_PUBLICATION_LEASE_MS + 1000;
@@ -444,33 +445,64 @@ test('F4: a stop after the publication claim and before executeDraft began is pu
     assert.equal(createdIssues.length, 2, 'published once');
 });
 
-test('F4: a publication stopped after creating some issues is finished without creating them again', async () => {
+/** F5: an interrupted publication that created some issues stops: failed, one `generation_failed` event and one notification, nothing more. */
+async function assertPartialPublicationStopped(created: number, published: RegExp): Promise<void> {
+    const row = await plan();
+    assert.equal(row.status, 'failed');
+    assert.equal(createdIssues.length, created, 'nothing more is created');
+    assert.equal(started.length, 0, 'nothing starts');
+    const step = await progress();
+    assert.equal(step?.step, 'stopped');
+    assert.equal(step?.failedStep, 'publish');
+    const failed = await events('generation_failed');
+    assert.equal(failed.length, 1);
+    assert.match(JSON.parse(failed[0].payload).reason, /publication step/);
+    assert.match(JSON.parse(failed[0].payload).reason, published);
+    const sent = await notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].title, /publication was interrupted/);
+    assert.match(sent[0].body, /publish step/);
+    assert.match(sent[0].body, published);
+    // Not resumed by a later sweep: no second issue, event or notification.
+    await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
+    assert.equal(createdIssues.length, created);
+    assert.equal(started.length, 0);
+    assert.equal((await events('generation_failed')).length, 1);
+    assert.equal((await notifications()).length, 1);
+    assert.equal((await plan()).status, 'failed');
+}
+
+test('F5: a publication stopped after creating some issues is not resumed: the plan fails with one event and one notification', async () => {
     const claimedAt = Date.now() - 1000;
     await interruptedPublication(claimedAt);
     // The first issue was created and recorded before the process stopped.
     createdIssues.push({ title: 'First task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
     await database('plan_issues').insert({ draft_id: B, repository: 'acme/app', issue_number: 101, status: 'pending' });
     const outcomes = await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
-    assert.equal(outcomes[B], 'started');
-    assert.deepEqual(createdIssues.map(issue => issue.title), ['First task', 'Second task'], 'only the item still owed is created');
-    const issues = (await database('plan_issues').where({ draft_id: B }).orderBy('issue_number').select('issue_number')).map(row => row.issue_number);
-    assert.deepEqual(issues, [101, 102]);
-    assert.deepEqual(JSON.parse((await plan()).plan_json).map((item: { issue_number: number }) => item.issue_number), [101, 102]);
-    assert.deepEqual(started[0].request.args.issues, [101, 102]);
+    assert.equal(outcomes[B], 'publish_failed');
+    await assertPartialPublicationStopped(1, /#101/);
 });
 
-test('F4: an issue created on GitHub whose row was never recorded is adopted, not created again', async () => {
+test('F5: an issue created on GitHub whose row was never recorded stops the publication; an earlier planned issue is not evidence', async () => {
     const claimedAt = Date.now() - 1000;
     await interruptedPublication(claimedAt);
     // An earlier planned issue (before the claim) with the same title is not this publication's.
     createdIssues.push({ title: 'Second task', labels: ['propr-planned'], createdAt: new Date(claimedAt - 60_000).toISOString() });
     // The process stopped right after GitHub created the first issue, before its row was recorded.
     createdIssues.push({ title: 'First task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
+    assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'publish_failed');
+    await assertPartialPublicationStopped(2, /#102/);
+    assert.doesNotMatch(JSON.parse((await events('generation_failed'))[0].payload).reason, /#101/);
+});
+
+test('F5: an unrelated planned issue created since the claim is not evidence: the publication is resumed and started', async () => {
+    const claimedAt = Date.now() - 1000;
+    await interruptedPublication(claimedAt);
+    createdIssues.push({ title: 'Another plan task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
     assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'started');
-    assert.deepEqual(createdIssues.map(issue => issue.title), ['Second task', 'First task', 'Second task']);
-    const issues = (await database('plan_issues').where({ draft_id: B }).orderBy('issue_number').select('issue_number')).map(row => row.issue_number);
-    assert.deepEqual(issues, [102, 103], 'the adopted issue is recorded; the earlier one is not taken');
+    assert.deepEqual(createdIssues.map(issue => issue.title), ['Another plan task', 'First task', 'Second task']);
     assert.deepEqual(started[0].request.args.issues, [102, 103]);
+    assert.equal((await events('generation_failed')).length, 0);
 });
 
 test('F4: evidence that cannot be read leaves the interrupted publication for a later sweep; a plan issue matching no item stops it', async () => {
@@ -484,16 +516,25 @@ test('F4: evidence that cannot be read leaves the interrupted publication for a 
     assert.equal((await progress())?.step, 'publishing');
     failIssueListing = false;
     assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'publish_failed');
-    const row = await plan();
-    assert.equal(row.status, 'review');
-    assert.equal(createdIssues.length, 1, 'nothing more is created');
-    assert.equal(started.length, 0);
-    const sent = await notifications();
-    assert.equal(sent.length, 1);
-    assert.match(sent[0].body, /#101/);
+    await assertPartialPublicationStopped(1, /#101/);
+});
+
+test('F5: a partial publication whose failure event cannot be appended stays owed and the sweep delivers the event and the notification once', async () => {
+    const claimedAt = Date.now() - 1000;
+    await interruptedPublication(claimedAt);
+    createdIssues.push({ title: 'First task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
+    await database('plan_issues').insert({ draft_id: B, repository: 'acme/app', issue_number: 101, status: 'pending' });
+    await database.raw(`CREATE TRIGGER partial_events_down BEFORE INSERT ON repository_events WHEN NEW.type = 'generation_failed' BEGIN SELECT RAISE(ABORT, 'journal down'); END`);
+    try {
+        assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'publish_failed');
+        assert.equal((await plan()).status, 'failed');
+        assert.equal((await events('generation_failed')).length, 0);
+        assert.equal((await notifications()).length, 0);
+    } finally {
+        await database.raw('DROP TRIGGER partial_events_down');
+    }
     await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
-    assert.equal(createdIssues.length, 1);
-    assert.equal((await notifications()).length, 1);
+    await assertPartialPublicationStopped(1, /#101/);
 });
 
 test('a prerequisite added between the readiness check and the generation claim holds the generation', async () => {
