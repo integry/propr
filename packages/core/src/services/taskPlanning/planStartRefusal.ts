@@ -14,6 +14,7 @@ import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { appendRepositoryEvent } from '../repositoryEventJournal.js';
 import { planLabel, repositoryNotificationsEnabled } from './epicQueueBlockedNotify.js';
+import { selectSweepWindow } from './planSweepCursor.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn'>;
 
@@ -109,15 +110,19 @@ export async function deliverStartRefusals(draftId: string, { database = db, log
     return recorded.size;
 }
 
-/** Recovery: records the refusals still owed on any plan. Returns how many were recorded. */
+/**
+ * Recovery: records the refusals still owed, up to `limit` plans per call, continuing after the plans
+ * the previous call selected. Returns how many were recorded.
+ */
 export async function deliverPendingStartRefusals({ database = db, log = logger, limit = 50 }: { database?: Knex; log?: Log; limit?: number } = {}): Promise<number> {
-    const rows = await database('task_drafts').whereNotNull('start_refusals').orderBy('draft_id').limit(limit).select('draft_id') as Array<{ draft_id: string }>;
+    // A rotating window: refusals whose record keeps failing do not keep the ones after them from being recorded.
+    const draftIds = await selectSweepWindow(database, 'owed-start-refusals', limit, () => database('task_drafts').whereNotNull('start_refusals'));
     let recorded = 0;
-    for (const row of rows) {
+    for (const draftId of draftIds) {
         try {
-            recorded += await deliverStartRefusals(row.draft_id, { database, log });
+            recorded += await deliverStartRefusals(draftId, { database, log });
         } catch (error) {
-            log.warn({ draftId: row.draft_id, error: (error as Error)?.message ?? String(error) }, 'Failed to record a refused plan start');
+            log.warn({ draftId, error: (error as Error)?.message ?? String(error) }, 'Failed to record a refused plan start');
         }
     }
     return recorded;

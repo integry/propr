@@ -29,6 +29,7 @@ import { subscribePlanLanded, type PlanLanding } from './planLanding.js';
 import { unlandedPlanPrerequisites, type PlanPrerequisite } from './planPrerequisites.js';
 import { admitPlanStart, lockPlanRow, releasePlanStartAdmission } from './planStartAdmission.js';
 import { deliverPendingStartRefusals, deliverStartRefusals, storeStartRefusal } from './planStartRefusal.js';
+import { selectSweepWindow } from './planSweepCursor.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn'>;
 
@@ -481,7 +482,7 @@ export async function startWaitingDependents(landing: Pick<PlanLanding, 'draftId
     return outcomes;
 }
 
-/** At most this many waiting plans are tried per sweep. */
+/** At most this many waiting plans are tried per sweep; each sweep continues where the last one stopped. */
 const SWEEP_LIMIT = 25;
 
 /**
@@ -495,18 +496,20 @@ export async function startReadyWaitingPlans(options: StartWaitingPlanOptions = 
     await deliverPendingStartRefusals({ database, log: options.log ?? logger })
         .catch(error => (options.log ?? logger).warn({ error: (error as Error)?.message ?? String(error) }, 'Failed to record refused plan starts'));
     if (!(options.run ?? runner)) return { started: 0, refused: 0 };
-    const rows = await database('task_drafts').whereNotNull('pending_start').where(query => query.where('paused', false).orWhereNull('paused'))
+    // A rotating window: plans tried here and left waiting (a deferred start, a claim another process
+    // holds) do not keep the plans after them from being tried.
+    const draftIds = await selectSweepWindow(database, 'ready-waiting-plans', SWEEP_LIMIT, () => database('task_drafts')
+        .whereNotNull('pending_start').where(query => query.where('paused', false).orWhereNull('paused'))
         .whereNotExists(database('task_draft_dependencies as d').join('task_drafts as p', 'p.draft_id', 'd.depends_on_draft_id')
-            .whereRaw('?? = ??', ['d.draft_id', 'task_drafts.draft_id']).whereNull('p.landed_at').select(database.raw('1')))
-        .orderBy('updated_at').limit(SWEEP_LIMIT).select('draft_id') as Array<{ draft_id: string }>;
+            .whereRaw('?? = ??', ['d.draft_id', 'task_drafts.draft_id']).whereNull('p.landed_at').select(database.raw('1'))));
     let started = 0, refused = 0;
-    for (const row of rows) {
+    for (const draftId of draftIds) {
         try {
-            const outcome = await startWaitingPlan(row.draft_id, options);
+            const outcome = await startWaitingPlan(draftId, options);
             if (outcome === 'started') started++;
             if (outcome === 'refused') refused++;
         } catch (error) {
-            (options.log ?? logger).warn({ draftId: row.draft_id, error: (error as Error)?.message ?? String(error) }, 'Failed to start a waiting plan');
+            (options.log ?? logger).warn({ draftId, error: (error as Error)?.message ?? String(error) }, 'Failed to start a waiting plan');
         }
     }
     return { started, refused };

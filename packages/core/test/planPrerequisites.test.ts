@@ -619,3 +619,57 @@ test('a refusal whose notification alone failed is completed by the sweep, once'
     assert.equal(await notificationCount() - before, 1);
     assert.equal((await database('task_drafts').where({ draft_id: B }).first('start_refusals')).start_refusals, null);
 });
+
+/** Draft ids that sort before every other plan in these tests, so a fixed window would always select them first. */
+const earlyIds = (count: number) => Array.from({ length: count }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
+const LATE = 'ffffffff-9999-4999-8999-999999999999';
+
+test('F14: claims the runner keeps deferring do not keep the recovery sweep from starting a newer ready plan', async () => {
+    const deferredIds = earlyIds(25);
+    const old = new Date(Date.now() - 86_400_000).toISOString();
+    await database('task_drafts').insert(deferredIds.map(draftId => ({
+        draft_id: draftId, user_id: OWNER, repository: 'acme/app', name: 'Interrupted MCP start', status: 'executed', context_config: '{}', updated_at: old,
+        pending_start: JSON.stringify({ ...mcpStart([1]), args: { ...mcpStart([1]).args, planId: draftId }, requestedAt: old,
+            claim: { id: `claim-${draftId}`, claimedAt: longAgo(), pendingIssues: [1], executionId: null } }),
+    })));
+    await database('plan_issues').insert(deferredIds.map(draftId => ({ draft_id: draftId, repository: 'acme/app', issue_number: 1, status: 'pending' })));
+    // A newer REST start whose prerequisite landed in a process with no landing subscriber.
+    const restStart = { source: 'rest' as const, args: { useEpic: true }, requestedBy: { userId: OWNER, login: 'octo' }, requestedAt: new Date().toISOString() };
+    await database('task_drafts').insert({ draft_id: LATE, user_id: OWNER, repository: 'acme/app', name: 'Ready REST start', status: 'executed',
+        context_config: '{}', pending_start: JSON.stringify(restStart) });
+    const deferredBefore = await database('task_drafts').whereIn('draft_id', deferredIds).orderBy('draft_id').select('draft_id', 'pending_start', 'updated_at');
+    const tried = new Map<string, number>();
+    const restStarts: string[] = [];
+    // The MCP subsystem is off in this process: an interrupted MCP start's receipts cannot be released here.
+    const run = async (draftId: string, request: import('../src/services/taskPlanning/planWaitingStart.js').PlanStartRequest) => {
+        tried.set(draftId, (tried.get(draftId) ?? 0) + 1);
+        if (request.source === 'mcp') throw waiting.planStartDeferral('MCP is not initialized in this process.');
+        restStarts.push(draftId);
+    };
+    // 26 eligible plans, 25 per sweep: every one is tried within two sweeps, whatever the previous sweeps reached.
+    for (let sweep = 0; sweep < 2 && !restStarts.length; sweep++) await waiting.startReadyWaitingPlans({ database, log, run });
+    assert.deepEqual(restStarts, [LATE], 'the ready REST start is reached');
+    assert.equal(await waiting.readPlanWaitingState(LATE), null);
+    // The deferred claims are kept as they were and tried again by later sweeps.
+    for (let sweep = 0; sweep < 2; sweep++) await waiting.startReadyWaitingPlans({ database, log, run });
+    assert.deepEqual(await database('task_drafts').whereIn('draft_id', deferredIds).orderBy('draft_id').select('draft_id', 'pending_start', 'updated_at'), deferredBefore);
+    for (const draftId of deferredIds) assert.ok((tried.get(draftId) ?? 0) >= 2, `deferred claim ${draftId} is retried`);
+    assert.deepEqual(restStarts, [LATE], 'the REST start ran once');
+});
+
+test('F14: refusals whose record keeps failing do not keep the sweep from recording the others', async () => {
+    const { deliverPendingStartRefusals } = await import('../src/services/taskPlanning/planStartRefusal.js');
+    const stuckIds = earlyIds(3);
+    const owed = (draftId: string) => JSON.stringify([{ key: `plan-start-refused:${draftId}:x`, code: 'PREFLIGHT_FAILED', reason: 'Preflight found errors.',
+        source: 'mcp', userId: OWNER, refusedAt: new Date().toISOString() }]);
+    // A repository name the journal rejects: their event never records, so these refusals stay owed.
+    await database('task_drafts').insert(stuckIds.map(draftId => ({ draft_id: draftId, user_id: OWNER, repository: 'not-a-repository', name: 'Stuck',
+        status: 'executed', context_config: '{}', start_refusals: owed(draftId) })));
+    await database('task_drafts').insert({ draft_id: LATE, user_id: OWNER, repository: 'acme/app', name: 'Refused', status: 'executed',
+        context_config: '{}', start_refusals: owed(LATE) });
+    // Four owed, three per sweep: the recordable one is reached within two sweeps.
+    for (let sweep = 0; sweep < 2; sweep++) await deliverPendingStartRefusals({ database, log, limit: 3 });
+    assert.equal((await database('task_drafts').where({ draft_id: LATE }).first('start_refusals')).start_refusals, null);
+    assert.equal((await database('repository_events').where({ domain: 'plan', type: 'start_refused', plan_id: LATE })).length, 1);
+    assert.equal((await database('task_drafts').whereIn('draft_id', stuckIds).whereNotNull('start_refusals')).length, 3, 'the stuck refusals stay owed');
+});
