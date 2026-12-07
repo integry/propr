@@ -287,8 +287,12 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
     return initPromise;
   }
 
-  // A plan start stored while the plan waited for its prerequisites runs through the same tool later.
-  setMcpStartContext(async () => (await mcpActive()) ? { deps, catalog } : null);
+  // A plan start stored while the plan waited for its prerequisites runs through the same tool later. While MCP
+  // is turned off the start is refused, but an initialized store still releases the receipts it left undispatched.
+  setMcpStartContext(async () => {
+    const active = await mcpActive();
+    return initialized ? { deps, catalog, active } : null;
+  });
 
   // The resolver is the authority on the current on/off state, so a Settings
   // change takes effect without a restart. It is TTL-cached, so per-request

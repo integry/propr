@@ -480,7 +480,9 @@ refuses a plan another plan depends on with `PLAN_HAS_DEPENDENTS`
 still counts (the plan still waits for it, the delete is still refused), but
 `dependsOnPlans`, `waitingFor` and `details.dependents` list it as
 `{ "hidden": true }` with its `planId`, `name`, `repository` and `landedAt` null,
-and messages only count it.
+and messages only count it. The `plan` / `waiting` event lists in `waitingFor`
+only the prerequisites in the plan's own repository and counts the others in
+`waitingForElsewhere`.
 
 `implement_plan` on a plan with a prerequisite that has not landed dispatches
 nothing and claims no issue. It stores the request (issues, models and

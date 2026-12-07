@@ -213,7 +213,7 @@ export async function gateWaitingPlanStart(draftId: string, request: PlanStartRe
         const wasStored = Boolean(previous && !previous.claim);
         await appendRepositoryEvent(trx, {
             repository: draft.repository, domain: 'plan', type: 'waiting', entityId: draftId, planId: draftId,
-            payload: { waitingFor: waitingFor.map(prerequisite => prerequisite.planId), source: request.source, replaced: wasStored },
+            payload: { ...journalWaitingFor(draft.repository, waitingFor), source: request.source, replaced: wasStored },
             occurredAt: requestedAt,
         });
         return { waiting: true as const, replaced: wasStored, waitingFor, requestedAt };
@@ -221,6 +221,17 @@ export async function gateWaitingPlanStart(draftId: string, request: PlanStartRe
     if (outcome.waiting) return outcome;
     const { admission } = outcome;
     return { waiting: false, admission, release: () => releasePlanStartAdmission(draftId, admission, { database }) };
+}
+
+/**
+ * The prerequisites a `plan` / `waiting` event names. The event is read by whoever can read the
+ * plan's repository journal, which may not cover a prerequisite's repository (an MCP grant limited
+ * to this repository): only the ids of prerequisites in the plan's own repository are listed, and
+ * the others are counted.
+ */
+function journalWaitingFor(repository: string, waitingFor: PlanPrerequisite[]): { waitingFor: string[]; waitingForElsewhere: number } {
+    const here = waitingFor.filter(prerequisite => prerequisite.repository?.toLowerCase() === repository.toLowerCase());
+    return { waitingFor: here.map(prerequisite => prerequisite.planId), waitingForElsewhere: waitingFor.length - here.length };
 }
 
 /**

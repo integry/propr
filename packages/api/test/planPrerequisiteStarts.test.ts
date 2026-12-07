@@ -59,6 +59,7 @@ const { verifyDraftOwnership } = await import('../routes/plannerHelpers/auth.js'
 const { addPlanningTools } = await import('../mcp/toolsPlanning.js');
 const { McpError } = await import('../mcp/config.js');
 const { setMcpStartContext, runStoredMcpStart } = await import('../mcp/planStartRunner.js');
+const { listRepositoryEventsAfterCursor } = await import('../services/repositoryEventWait.js');
 const database = core.db;
 await database.migrate.latest({ directory: fileURLToPath(new URL('../../core/src/db/migrations/', import.meta.url)) });
 after(async () => { await core.closeConnection(); await rm(root, { recursive: true, force: true }); });
@@ -435,7 +436,11 @@ test('a second start refused before dispatch keeps the admission of a first star
   assert.deepEqual((await core.listPlanPrerequisites(planB)).map(prerequisite => prerequisite.planId), [planA]);
 });
 
-test('a direct MCP start interrupted after its first dispatch starts the issue it left once recovered, under its own receipt', async () => {
+/**
+ * A stored direct MCP start of issues 10 and 20 whose automatic start dispatched 10 and stopped
+ * before 20; returns a function that lets the stopped claim's lease lapse.
+ */
+async function interruptAfterFirstDispatch(): Promise<() => Promise<void>> {
   await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
   await implement({ useEpic: false, autoMerge: false, runUltrafix: false });
   core.uninstallPlanPrerequisiteStarts();
@@ -456,14 +461,58 @@ test('a direct MCP start interrupted after its first dispatch starts the issue i
   onDispatch = null;
   assert.deepEqual(dispatches, [10]);
   assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first(), 'the interrupted call holds issue 20\'s receipt');
-  // Its claim's lease lapses.
-  await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(Date.now() - core.PLAN_START_CLAIM_LEASE_MS - 1000) });
+  return async () => {
+    await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(Date.now() - core.PLAN_START_CLAIM_LEASE_MS - 1000) });
+  };
+}
+
+test('a direct MCP start interrupted after its first dispatch starts the issue it left once recovered, under its own receipt', async () => {
+  const lapse = await interruptAfterFirstDispatch();
+  await lapse();
   assert.equal(await core.startWaitingPlan(planB), 'started');
   assert.deepEqual(dispatches, [10, 20], 'issue 20 is started; issue 10 is not started again');
   assert.equal(await core.getPlanStartClaim(planB), null);
   assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
   await core.reconcileEpicExecutionQueues();
   assert.deepEqual(dispatches, [10, 20]);
+});
+
+/** Recovers the interrupted start while its replay is refused, then starts issue 20 again with valid authorization. */
+async function recoverRefusedThenRestart(expectedCode: string): Promise<void> {
+  assert.equal(await core.startWaitingPlan(planB), 'refused');
+  assert.deepEqual(dispatches, [10], 'the refused replay dispatches nothing');
+  assert.equal(await core.getPlanStartClaim(planB), null);
+  assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first(), undefined,
+    'the receipt of the issue the interrupted start never dispatched is released');
+  assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:10` }).first(), 'the dispatched issue keeps its receipt');
+  const refusals = await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload');
+  assert.equal(refusals.length, 1);
+  const payload = JSON.parse(refusals[0].payload) as { code: string; reason: string };
+  assert.equal(payload.code, expectedCode);
+  assert.match(payload.reason, /#20 did not start and can be started again/);
+  // With valid authorization, the owner starts issue 20 again.
+  setMcpStartContext(async () => ({ deps, catalog: tools }));
+  await call('implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-again', issues: [20], models, useEpic: false, autoMerge: false, runUltrafix: false });
+  assert.deepEqual(dispatches, [10, 20]);
+}
+
+test('an interrupted direct MCP start whose grant was revoked meanwhile releases the issues it left, so they can be started again', async () => {
+  const lapse = await interruptAfterFirstDispatch();
+  await lapse();
+  const restore = policy.principalForStoredRequest;
+  policy.principalForStoredRequest = async () => { throw new McpError('ACCESS_REVOKED', 'The MCP grant that requested this start has expired or was revoked; request the start again.', 403); };
+  try {
+    await recoverRefusedThenRestart('ACCESS_REVOKED');
+  } finally {
+    policy.principalForStoredRequest = restore;
+  }
+});
+
+test('an interrupted direct MCP start recovered while MCP is turned off releases the issues it left, so they can be started again', async () => {
+  const lapse = await interruptAfterFirstDispatch();
+  await lapse();
+  setMcpStartContext(async () => ({ deps, catalog: tools, active: false }));
+  await recoverRefusedThenRestart('MCP_UNAVAILABLE');
 });
 
 test('a start refused after the waiting branch admitted it lets the plan\'s prerequisites change again', async () => {
@@ -500,6 +549,11 @@ test('plan prerequisites and dependents outside the caller\'s grant are counted 
   assert.doesNotMatch(waiting.message, /Library plan|acme\/lib|20000000-0000-4000-8000-00000000000a/);
   const state = (await callAs(appOnly, 'get_plan', { repository, planId: planB })).data as { waitingStart: { waitingFor: unknown[] } };
   assert.deepEqual(state.waitingStart.waitingFor, [hidden]);
+  // The waiting event is in the app repository's journal, which the narrow grant reads: it counts the library plan without naming it.
+  const events = await listRepositoryEventsAfterCursor({ db: database, repository, fromStart: true, domains: ['plan'], types: ['waiting'] });
+  assert.equal(events.events.length, 1);
+  assert.deepEqual(events.events[0].payload, { waitingFor: [], waitingForElsewhere: 1, source: 'mcp', replaced: false });
+  assert.doesNotMatch(JSON.stringify(events.events), /20000000-0000-4000-8000-00000000000a|acme\/lib|Library plan/);
   // The grant covering both still sees the details.
   const full = (await call('get_plan', { repository, planId: planB })).data as { dependsOnPlans: Array<{ planId: string }> };
   assert.deepEqual(full.dependsOnPlans.map(prerequisite => prerequisite.planId), [planA]);

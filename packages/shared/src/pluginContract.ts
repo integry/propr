@@ -80,7 +80,7 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   },
   'plan.paused': { reason: 'string', spentUsd: 'number', ceilingUsd: 'number', source: 'string' },
   'plan.landed': { baseBranch: 'string | null', epicPrNumber: 'number | null', mergeSha: 'string | null' },
-  'plan.waiting': { waitingFor: 'string[]', source: 'string', replaced: 'boolean' },
+  'plan.waiting': { waitingFor: 'string[]', waitingForElsewhere: 'number', source: 'string', replaced: 'boolean' },
   'plan.start_refused': { code: 'string', reason: 'string', source: 'string' },
   'task.queued': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },
   'task.started': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },

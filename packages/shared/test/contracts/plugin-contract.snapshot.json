@@ -1055,6 +1055,7 @@
       },
       "plan.waiting": {
         "waitingFor": "string[]",
+        "waitingForElsewhere": "number",
         "source": "string",
         "replaced": "boolean"
       },

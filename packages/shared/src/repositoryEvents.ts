@@ -129,8 +129,10 @@ export interface PlanLandedEventPayload {
 
 /** Payload of `plan` / `waiting`. */
 export interface PlanWaitingEventPayload {
-  /** Ids of the prerequisite plans that had not landed when the start was stored. */
+  /** Ids of the prerequisite plans in this plan's repository that had not landed when the start was stored. */
   waitingFor: string[];
+  /** How many unlanded prerequisite plans are in other repositories; counted only, their ids are not exposed. */
+  waitingForElsewhere: number;
   /** Where the start was requested: `mcp` (implement_plan) or `rest` (execution-queue start). */
   source: string;
   /** Whether this start replaced one already stored. */

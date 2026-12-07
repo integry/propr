@@ -124,7 +124,16 @@ test('a start while a prerequisite has not landed is stored, reports waiting, an
     assert.equal(started.length, 0, 'nothing is started while waiting');
     const events = await planEvents('waiting');
     assert.equal(events.length, 2);
-    assert.deepEqual(JSON.parse(events[0].payload), { waitingFor: [A], source: 'mcp', replaced: false });
+    assert.deepEqual(JSON.parse(events[0].payload), { waitingFor: [], waitingForElsewhere: 1, source: 'mcp', replaced: false });
+});
+
+test('the waiting event names only prerequisites in the plan\'s repository and counts the others', async () => {
+    await prerequisites.setPlanPrerequisites(B, [A, C], { canRead });
+    await waiting.gateWaitingPlanStart(B, mcpStart([11]));
+    const events = await planEvents('waiting');
+    assert.equal(events.length, 1);
+    assert.deepEqual(JSON.parse(events[0].payload), { waitingFor: [C], waitingForElsewhere: 1, source: 'mcp', replaced: false });
+    assert.doesNotMatch(events[0].payload, new RegExp(A));
 });
 
 test('when the prerequisite lands, the waiting plan starts once with the stored request', async () => {
