@@ -129,6 +129,12 @@ interface ActiveRun extends PersistedRun {
   observing?: boolean;
   /** The engine could not be inspected or reattached since the attachment ended: reported once, until it recovers. */
   attachmentLost?: boolean;
+  /**
+   * The current attachment came from attaching again (after a lost attachment, or on adoption).
+   * If it ends while the container still runs, the next attempt waits for the lease check, so a
+   * Docker client that keeps failing is retried once per lease-check interval, not in a loop.
+   */
+  reattached?: BackendAttachment;
   exited: Promise<void>;
   markExited: () => void;
 }
@@ -987,7 +993,8 @@ export class ProprRunner {
       run.endedUnobserved = true;
       return;
     }
-    await this.observeEnd(run);
+    // A reattached client that ended while the container runs failed: retrying it at once could spawn clients in a loop.
+    await this.observeEnd(run, { deferReattach: run.reattached === attachment });
   }
 
   /**
@@ -996,7 +1003,7 @@ export class ProprRunner {
    * engine cannot be inspected or reattached the run stays running and
    * unobserved, and the lease check looks again (a lapsed lease reaps it).
    */
-  private async observeEnd(run: ActiveRun): Promise<void> {
+  private async observeEnd(run: ActiveRun, { deferReattach = false }: { deferReattach?: boolean } = {}): Promise<void> {
     if (run.observing) return;
     run.observing = true;
     run.endedUnobserved = false;
@@ -1024,7 +1031,12 @@ export class ProprRunner {
       }
       if (superseded()) return;
       if (container?.running) {
-        // The attachment ended but the run did not (the Docker client died): attach again.
+        // The attachment ended but the run did not (the Docker client died): attach again, unless
+        // attaching again is what just failed; then the lease check attaches on its next round.
+        if (deferReattach) {
+          unobserved("reattaching", new Error("the Docker client ended while the container still runs"));
+          return;
+        }
         let attachment: BackendAttachment;
         try {
           attachment = await this.backend.attach(run.container, this.outputHandlers(run));
@@ -1034,6 +1046,7 @@ export class ProprRunner {
         }
         if (superseded()) { attachment.detach(); return; }
         run.attachment = attachment;
+        run.reattached = attachment;
         if (run.attachmentLost) {
           run.attachmentLost = false;
           this.emit(run, { kind: "startup", step: "reattach", status: "completed", detail: "output produced while detached is not in this stream" });
@@ -1481,6 +1494,7 @@ export class ProprRunner {
       }
       if (!this.active(run)) { attachment.detach(); return; }
       run.attachment = attachment;
+      run.reattached = attachment;
       this.watch(run);
     } else if (run.state !== "exited") {
       this.recordExit(run, exitCode);

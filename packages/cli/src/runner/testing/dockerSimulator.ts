@@ -77,6 +77,10 @@ export class DockerSimulator implements RunnerExecutionBackend {
   inspectError?: string;
   /** When set, `attach` fails with this error. */
   attachError?: string;
+  /** When set, `attach` answers but the client ends at once while the container keeps running (a Docker client that keeps dying). */
+  attachEndsAtOnce = false;
+  /** How many `attach` calls answered with an attachment. */
+  attachCount = 0;
   /** Awaited before a `remove` reaches the engine (a Docker client that has not submitted its request yet). */
   beforeRemove?: (container: string) => Promise<void>;
   /** Awaited once a `remove` took effect, before it answers (a runner that never hears back models a crash after the removal). */
@@ -155,6 +159,12 @@ export class DockerSimulator implements RunnerExecutionBackend {
     if (this.attachError) throw new Error(`docker attach failed: ${this.attachError}`);
     const target = this.require(container);
     if (target.state !== "running") throw new Error(`docker attach failed: ${container} is not running`);
+    this.attachCount++;
+    if (this.attachEndsAtOnce) {
+      const attachment = this.attachTo(container, handlers);
+      queueMicrotask(() => attachment.detach());
+      return attachment;
+    }
     return this.attachTo(container, handlers);
   }
 

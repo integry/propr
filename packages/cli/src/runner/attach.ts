@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { platform, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isRunnerToInstanceMessage, type RunnerSideChannel } from "@propr/shared";
 import { createStreamRunnerChannel } from "./stdioChannel.js";
@@ -38,11 +38,13 @@ export interface AttachEndpoint {
 }
 
 function socketPath(stateDir: string): { path: string; privateDir?: string } {
+  // Absolute, so the recorded endpoint means the same socket to a replacement started from any working directory.
+  const directory = resolve(stateDir);
   if (platform() === "win32") {
-    const digest = createHash("sha256").update(resolve(stateDir)).digest("hex").slice(0, 16);
+    const digest = createHash("sha256").update(directory).digest("hex").slice(0, 16);
     return { path: `\\\\?\\pipe\\propr-runner-${digest}-${randomUUID()}` };
   }
-  const preferred = join(stateDir, SOCKET_NAME);
+  const preferred = join(directory, SOCKET_NAME);
   if (Buffer.byteLength(preferred) <= MAX_SOCKET_PATH_BYTES) return { path: preferred };
   // Created owner-only (mode 0700) by mkdtemp: no other user can reach the socket.
   const privateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
@@ -109,7 +111,8 @@ export function attachToSupervisor(stateDir: string, channel: RunnerSideChannel)
   let record: Partial<EndpointRecord> | null = null;
   try { record = JSON.parse(readFileSync(join(stateDir, ENDPOINT_FILE), "utf8")) as Partial<EndpointRecord>; } catch { /* none */ }
   const path = record?.path;
-  if (typeof path !== "string" || channel.closed) return Promise.resolve("unavailable");
+  // Only an absolute path names the supervisor's socket regardless of this process's working directory.
+  if (typeof path !== "string" || !isAbsolute(path) || channel.closed) return Promise.resolve("unavailable");
   return new Promise((resolveOutcome) => {
     let answered = false;
     let active = true;

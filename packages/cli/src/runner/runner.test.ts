@@ -804,6 +804,48 @@ test("an engine that cannot be inspected after the attachment ends is not taken 
   assert.deepEqual(h.instance.violations, []);
 });
 
+test("a reattached Docker client that ends while the container runs is retried once per lease check, not in a loop", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 50 });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "dying-client", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  const container = containerOf("dying-client");
+  // Attaching answers, but every client ends at once while inspection still reports the container running.
+  h.simulator.attachEndsAtOnce = true;
+  h.simulator.dropAttachments(container);
+  await eventually(() => h.instance.runEvents("dying-client").some(event => event.kind === "startup" && event.step === "reattach" && event.status === "progress"));
+  const before = h.simulator.attachCount;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const attempts = h.simulator.attachCount - before;
+  assert.ok(attempts <= 8, `at most about one reattachment per lease check in 300 ms, got ${attempts}`);
+  assert.ok(attempts >= 2, `the lease check keeps retrying, got ${attempts}`);
+  const exited = () => h.instance.runEvents("dying-client").some(event => event.kind === "lifecycle" && event.state === "exited");
+  assert.equal(exited(), false, "a dying client is not an exit");
+
+  h.simulator.attachEndsAtOnce = false;
+  const recovered = h.simulator.attachCount;
+  await eventually(() => h.simulator.attachCount > recovered, 2_000, "a lasting reattachment");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(h.simulator.attachCount, recovered + 1, "a lasting attachment is not replaced");
+  h.simulator.emit(container, "stdout", "after the outage\n");
+  await h.instance.waitFor(() => h.instance.output("dying-client").includes("after the outage"));
+  h.simulator.exit(container, 0);
+  await h.instance.waitFor(() => h.instance.runEvents("dying-client").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 0));
+  assert.deepEqual(h.instance.violations, []);
+});
+
+test("a reattached client ending because the container exited records the exit at once", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "reattached-exit", spec: cloneSpec(), files: [], leaseMs: 120_000 });
+  const container = containerOf("reattached-exit");
+  h.simulator.dropAttachments(container);
+  await eventually(() => h.simulator.attachCount === 1);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  h.simulator.exit(container, 4);
+  // The lease check is a minute away: the exit is recorded from the inspection that follows the client's end.
+  await h.instance.waitFor(() => h.instance.runEvents("reattached-exit").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 4), 2_000);
+});
+
 test("a run whose container is gone when its attachment ends is recorded as exited", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
