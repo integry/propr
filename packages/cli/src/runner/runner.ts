@@ -14,10 +14,10 @@
  *   admission, so a restarted runner finds its own and reaps those whose
  *   lease lapsed while it was down.
  */
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { arch, platform } from "node:os";
-import { join, posix } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { arch, hostname, platform } from "node:os";
+import { join, posix, resolve } from "node:path";
 import {
   DEFAULT_RUNNER_GRACE_MS,
   DEFAULT_RUNNER_LEASE_MS,
@@ -58,6 +58,7 @@ const RUN_FILE = "run.json";
 const REAPED_FILE = "reaped.json";
 const ORPHANS_FILE = "orphans.json";
 const IDENTITY_FILE = "identity.json";
+const OWNER_FILE = "owner.lock";
 
 export interface ProprRunnerOptions {
   runnerId: string;
@@ -167,7 +168,7 @@ export function runnerContainerName(identity: RunnerIdentity, runId: string): st
  * identity (another runner id, or the same id serving another instance)
  * claimed is refused, since a runner deletes run state it has no container for.
  */
-function claimStateDir(stateDir: string, identity: RunnerIdentity): void {
+function claimStateDir(stateDir: string, identity: RunnerIdentity, write: boolean): void {
   const path = join(stateDir, IDENTITY_FILE);
   const wanted = { runnerId: identity.runnerId, instanceHash: identity.instanceHash ?? null };
   if (existsSync(path)) {
@@ -178,7 +179,103 @@ function claimStateDir(stateDir: string, identity: RunnerIdentity): void {
     }
     return;
   }
-  writeJsonAtomic(path, wanted);
+  if (write) writeJsonAtomic(path, wanted);
+}
+
+/** What the ownership lock of a state directory records about its owner. */
+interface StateDirOwner {
+  pid: number;
+  host: string;
+  token: string;
+  since: number;
+}
+
+/** State directories (resolved) this process owns, with the token of each ownership. */
+const ownedStateDirs = new Map<string, string>();
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Whether the owner a lock names is gone, so the lock can be broken; undefined when this host cannot tell. */
+function ownerGone(stateDir: string, owner: Partial<StateDirOwner> | null): boolean | undefined {
+  if (!owner || typeof owner.pid !== "number" || typeof owner.token !== "string") return true;
+  if (owner.host !== hostname()) return undefined;
+  if (owner.pid === process.pid) return ownedStateDirs.get(resolve(stateDir)) !== owner.token;
+  return !processAlive(owner.pid);
+}
+
+/**
+ * Moves a lock judged stale out of the way. When the lock changed hands since it was judged
+ * (another process broke it and took the directory first), the new owner's lock is put back.
+ */
+function breakStaleLock(path: string, staleToken: unknown): boolean {
+  const aside = `${path}.${randomUUID()}.stale`;
+  try {
+    renameSync(path, aside);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+  try {
+    if (readJson<Partial<StateDirOwner>>(aside)?.token === staleToken) return true;
+    try { linkSync(aside, path); } catch { /* a third process holds it now */ }
+    return false;
+  } finally {
+    rmSync(aside, { force: true });
+  }
+}
+
+/**
+ * Takes exclusive ownership of a state directory: a second live process (of any identity) is
+ * refused, since two writers would share leases and spools. The lock names the owning process;
+ * one left by a process that died is broken, so a restarted runner recovers on its own.
+ */
+function acquireStateDir(stateDir: string): string {
+  const path = join(stateDir, OWNER_FILE);
+  const token = randomUUID();
+  const record: StateDirOwner = { pid: process.pid, host: hostname(), token, since: Date.now() };
+  // Written whole under a private name, then linked into place: no reader ever sees a partial lock.
+  const temporary = `${path}.${token}.tmp`;
+  writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        linkSync(temporary, path);
+        ownedStateDirs.set(resolve(stateDir), token);
+        return token;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      const owner = readJson<Partial<StateDirOwner>>(path);
+      const gone = ownerGone(stateDir, owner);
+      if (gone === false) {
+        throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)}; only one runner process may use it at a time`);
+      }
+      if (gone === undefined) {
+        throw new Error(`State directory ${stateDir} is in use by runner process ${String(owner?.pid)} on host ${String(owner?.host)};`
+          + ` if that process is gone, remove ${path}`);
+      }
+      if (!breakStaleLock(path, owner?.token)) break;
+    }
+    throw new Error(`State directory ${stateDir} is in use by another runner process`);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+/** Gives up ownership of a state directory, unless it has passed to someone else. */
+function releaseStateDir(stateDir: string, token: string): void {
+  const key = resolve(stateDir);
+  if (ownedStateDirs.get(key) === token) ownedStateDirs.delete(key);
+  const path = join(stateDir, OWNER_FILE);
+  if (readJson<Partial<StateDirOwner>>(path)?.token === token) rmSync(path, { force: true });
 }
 
 /** A variable whose value an env file cannot carry (Docker env files hold one variable per line). */
@@ -287,6 +384,21 @@ export class ProprRunner {
    * replacement run's container, which carries the same name.
    */
   private readonly settling = new Set<string>();
+  /**
+   * Name-based Docker operations that can destroy a container (stop, removal) still outstanding,
+   * chained per container name: one runs only after the previous settled, and the name stays
+   * reserved (no run may start under it) until every one of them settled.
+   */
+  private readonly nameOperations = new Map<string, Promise<void>>();
+  /**
+   * Containers found at startup that the runner could not take over and must reap: those whose
+   * lease lapsed while it was down (whose removal failed, so far) and those it could not adopt
+   * (reaped once their lease lapses). The lease check retries them; their run ids stay reserved,
+   * and a reap is reported only once its removal succeeded.
+   */
+  private readonly pendingReapEntries = new Map<string, { runId: string; dir: string; leaseExpiresAt: number; whileDown: boolean }>();
+  /** This process's ownership of the state directory. */
+  private ownership?: string;
 
   constructor(private readonly options: ProprRunnerOptions) {
     if (!RUN_ID_PATTERN.test(options.runnerId)) throw new Error(`Invalid runner id: ${options.runnerId}`);
@@ -294,10 +406,24 @@ export class ProprRunner {
     this.now = options.now ?? Date.now;
     this.runsDir = join(options.stateDir, "runs");
     mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
-    claimStateDir(options.stateDir, { runnerId: options.runnerId, ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}) });
-    mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
-    this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
-    for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
+    const identity = { runnerId: options.runnerId, ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}) };
+    // Another identity's directory is refused as such; then the directory is owned before anything in it is read or written.
+    claimStateDir(options.stateDir, identity, false);
+    this.ownership = acquireStateDir(options.stateDir);
+    try {
+      claimStateDir(options.stateDir, identity, true);
+      mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
+      this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
+      for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
+    } catch (error) {
+      this.releaseOwnership();
+      throw error;
+    }
+  }
+
+  private releaseOwnership(): void {
+    if (this.ownership) releaseStateDir(this.options.stateDir, this.ownership);
+    this.ownership = undefined;
   }
 
   get runnerId(): string { return this.options.runnerId; }
@@ -305,8 +431,12 @@ export class ProprRunner {
   get activeRunIds(): string[] { return [...this.runs.keys()]; }
   /** Containers dropped by the runner whose removal it still owes (retried by the lease check). */
   get pendingCleanups(): string[] { return [...this.orphans]; }
-  /** Whether the runner still has runs, starts settling or removals owed: its process must not exit yet. */
-  get hasOutstandingWork(): boolean { return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0; }
+  /** Containers found at startup whose reap is still owed (retried by the lease check). */
+  get pendingReaps(): string[] { return [...this.pendingReapEntries.keys()]; }
+  /** Whether the runner still has runs, starts settling, removals or reaps owed, or container operations outstanding: its process must not exit yet. */
+  get hasOutstandingWork(): boolean {
+    return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0 || this.pendingReapEntries.size > 0 || this.nameOperations.size > 0;
+  }
   /** Reports of runs removed on their own that the instance has not been told about yet. */
   get pendingReapedRuns(): readonly RunnerReapedRun[] { return this.pendingReaped; }
 
@@ -348,6 +478,7 @@ export class ProprRunner {
    * a container is removed. Starts the lease clock.
    */
   async start(): Promise<void> {
+    // Without the engine's list there is nothing to supervise yet: the failure is the caller's.
     const containers = await this.backend.list(this.labels);
     const seen = new Set<string>();
     for (const container of containers) {
@@ -364,12 +495,24 @@ export class ProprRunner {
       const persisted = readJson<PersistedRun>(join(dir, RUN_FILE));
       if (!persisted || persisted.leaseExpiresAt <= this.now()) {
         this.log(`Reaping run ${runId}: its lease lapsed while the runner was down`);
-        await this.reapContainer(container.name);
-        rmSync(dir, { recursive: true, force: true });
-        this.recordReaped({ runId, reason: "lease-expired", leaseExpiredAt: persisted?.leaseExpiresAt ?? 0, reapedAt: this.now(), whileDown: true });
+        // A failed reap stays owed: the lease check retries it, and recovery goes on with the other containers.
+        this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: persisted?.leaseExpiresAt ?? 0, whileDown: true });
+        await this.reapPending(container.name);
         continue;
       }
-      await this.adopt(persisted, dir, container.running, container.exitCode);
+      try {
+        await this.adopt(persisted, dir, container.running, container.exitCode);
+      } catch (error) {
+        // A run the runner cannot take over still has its lease enforced: it is reaped once the lease lapses.
+        this.log(`Adopting run ${runId} failed: ${errorMessage(error)}; it is reaped when its lease lapses`);
+        const partial = this.runs.get(runId);
+        if (partial) {
+          partial.attachment?.detach();
+          partial.spool.close();
+          this.runs.delete(runId);
+        }
+        this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: persisted.leaseExpiresAt, whileDown: false });
+      }
     }
     for (const entry of existsSync(this.runsDir) ? readdirSync(this.runsDir) : []) {
       if (!seen.has(entry)) rmSync(join(this.runsDir, entry), { recursive: true, force: true });
@@ -443,6 +586,7 @@ export class ProprRunner {
       run.spool.close();
     }
     this.runs.clear();
+    this.releaseOwnership();
   }
 
   private connected(): boolean {
@@ -581,7 +725,8 @@ export class ProprRunner {
     const { runId, spec } = request;
     if (!RUN_ID_PATTERN.test(runId)) throw new Error(`Invalid run id: ${runId}`);
     if (this.runs.has(runId)) throw new Error(`Run ${runId} already exists on this runner`);
-    if (this.settling.has(runId) || this.orphans.has(this.containerName(runId))) {
+    const name = this.containerName(runId);
+    if (this.settling.has(runId) || this.orphans.has(name) || this.pendingReapEntries.has(name) || this.nameOperations.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
     const unsupported = unsupportedRunnerSpec(spec);
@@ -863,7 +1008,7 @@ export class ProprRunner {
     const run = this.requireRun(runId);
     if (run.state === "created") throw new Error(`Run ${runId} has not started`);
     if (run.state === "running") {
-      await this.backend.stop(run.container, signal, timeoutMs / 1000);
+      await this.onContainer(run.container, () => this.backend.stop(run.container, signal, timeoutMs / 1000));
       await run.exited;
     }
     return { exitCode: run.exitCode };
@@ -910,13 +1055,13 @@ export class ProprRunner {
     if (!run) {
       // A container the runner no longer tracks is removed only when its labels show it is this runner's.
       const name = this.containerName(runId);
-      if (this.owns(await this.backend.inspect(name), runId) && !this.runs.has(runId)) await this.backend.remove(name);
+      if (this.owns(await this.backend.inspect(name), runId) && !this.runs.has(runId)) await this.onContainer(name, () => this.backend.remove(name));
       return { removed: false };
     }
     if (run.ending) throw new Error(`Run ${runId} is already being stopped and removed`);
     run.ending = true;
     try {
-      await this.backend.remove(run.container);
+      await this.onContainer(run.container, () => this.backend.remove(run.container));
     } catch (error) {
       // The run stays tracked, so the instance can retry and its lease still applies.
       this.resumeAfterFailedTeardown(run);
@@ -1002,17 +1147,56 @@ export class ProprRunner {
       }
       this.discard(run);
     }
+    for (const [container, pending] of [...this.pendingReapEntries]) {
+      // A reap already outstanding is not issued again by an overlapping check.
+      if (pending.leaseExpiresAt > this.now() || this.nameOperations.has(container)) continue;
+      await this.reapPending(container);
+    }
     for (const container of [...this.orphans]) {
       if ([...this.runs.values()].some(run => run.container === container)) continue;
+      // A removal already outstanding (an overlapping check, or a failed start's own cleanup) is not issued again.
+      if (this.nameOperations.has(container)) continue;
       await this.removeOrRetry(container);
     }
+  }
+
+  /** Reaps a container owed a reap from startup; its report and the end of its state wait for the removal. Never rejects. */
+  private async reapPending(container: string): Promise<void> {
+    const pending = this.pendingReapEntries.get(container);
+    if (!pending) return;
+    try {
+      await this.reapContainer(container);
+    } catch (error) {
+      this.log(`Reaping run ${pending.runId} failed: ${errorMessage(error)}; retrying from the lease check`);
+      return;
+    }
+    if (this.pendingReapEntries.get(container) !== pending) return;
+    this.pendingReapEntries.delete(container);
+    rmSync(pending.dir, { recursive: true, force: true });
+    this.recordReaped({
+      runId: pending.runId, reason: "lease-expired", leaseExpiredAt: pending.leaseExpiresAt, reapedAt: this.now(), whileDown: pending.whileDown,
+    });
+  }
+
+  /**
+   * Runs a name-based Docker operation that can destroy a container once every earlier one on the
+   * same name settled. The name counts as reserved until the last of them settled, so an operation
+   * still outstanding can never reach a replacement container created under the same name.
+   */
+  private onContainer<T>(container: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.nameOperations.get(container) ?? Promise.resolve();
+    const result = previous.then(operation);
+    const settled = result.then(() => undefined, () => undefined);
+    this.nameOperations.set(container, settled);
+    void settled.then(() => { if (this.nameOperations.get(container) === settled) this.nameOperations.delete(container); });
+    return result;
   }
 
   /** Removes a container this runner created and no longer tracks; a failed removal is retried by the lease check. */
   private async removeOrRetry(container: string): Promise<void> {
     this.addOrphan(container);
     try {
-      await this.backend.remove(container);
+      await this.onContainer(container, () => this.backend.remove(container));
     } catch (error) {
       this.log(`Removing ${container} failed: ${errorMessage(error)}; retrying from the lease check`);
       return;
@@ -1032,13 +1216,15 @@ export class ProprRunner {
     writeJsonAtomic(join(this.options.stateDir, ORPHANS_FILE), [...this.orphans]);
   }
 
-  private async reapContainer(container: string): Promise<void> {
-    try {
-      await this.backend.stop(container, "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
-    } catch (error) {
-      this.log(`Stopping ${container} failed: ${errorMessage(error)}`);
-    }
-    await this.backend.remove(container);
+  private reapContainer(container: string): Promise<void> {
+    return this.onContainer(container, async () => {
+      try {
+        await this.backend.stop(container, "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
+      } catch (error) {
+        this.log(`Stopping ${container} failed: ${errorMessage(error)}`);
+      }
+      await this.backend.remove(container);
+    });
   }
 
   /**
@@ -1085,13 +1271,34 @@ export class ProprRunner {
   }
 
   private async adopt(persisted: PersistedRun, dir: string, running: boolean, exitCode: number | null): Promise<void> {
-    const run = this.newRun(persisted, dir, RunSpool.open(join(dir, "spool"), this.spoolOptions()));
+    const spool = RunSpool.open(join(dir, "spool"), this.spoolOptions());
+    // Output recorded after the last checkpoint of the counters (or since acknowledged or dropped)
+    // already took its offsets: the next output continues after the latest of them.
+    const recovered = spool.streamEnds;
+    const streamOffsets: Record<RunnerStream, number> = {
+      stdout: Math.max(persisted.streamOffsets?.stdout ?? 0, recovered.stdout),
+      stderr: Math.max(persisted.streamOffsets?.stderr ?? 0, recovered.stderr),
+    };
+    const run = this.newRun({ ...persisted, streamOffsets }, dir, spool);
     this.runs.set(run.runId, run);
+    this.persist(run);
     this.log(`Adopting run ${run.runId} (lease until ${new Date(run.leaseExpiresAt).toISOString()})`);
     if (running) {
       this.emit(run, { kind: "startup", step: "reattach", status: "completed", detail: "runner restarted; output produced while it was down is not in this stream" });
       run.state = "running";
-      run.attachment = await this.backend.attach(run.container, this.outputHandlers(run));
+      let attachment: BackendAttachment;
+      try {
+        attachment = await this.backend.attach(run.container, this.outputHandlers(run));
+      } catch (error) {
+        // The run stays adopted and under its lease; the lease check inspects and reattaches it again.
+        this.log(`Run ${run.runId}: reattaching failed: ${errorMessage(error)}; retrying`);
+        run.attachmentLost = true;
+        run.endedUnobserved = true;
+        this.emit(run, { kind: "startup", step: "reattach", status: "progress", detail: `lost the engine attachment (${errorMessage(error)}); retrying` });
+        return;
+      }
+      if (!this.active(run)) { attachment.detach(); return; }
+      run.attachment = attachment;
       this.watch(run);
     } else if (run.state !== "exited") {
       this.recordExit(run, exitCode);

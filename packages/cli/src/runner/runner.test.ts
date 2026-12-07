@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { arch, platform, tmpdir } from "node:os";
+import { arch, hostname, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
@@ -693,7 +694,8 @@ test("a state directory claimed by another runner identity is refused", async (t
   assert.throws(() => new ProprRunner({ runnerId: "laptop", stateDir, backend: simulator }), /belongs to runner laptop/);
   assert.throws(() => new ProprRunner({ runnerId: "desktop", instanceHash: "instance-a", stateDir, backend: simulator }), /belongs to runner laptop/);
   assert.ok(existsSync(join(stateDir, "runs", "run-a", "run.json")), "runner A's lease and spool survive");
-  // The same identity may use its own directory again.
+  // The same identity may use its own directory again, once runner A no longer does.
+  await a.shutdown();
   const again = new ProprRunner({ runnerId: "laptop", instanceHash: "instance-a", stateDir, backend: simulator });
   await again.shutdown();
 });
@@ -740,4 +742,188 @@ test("a run whose container is gone when its attachment ends is recorded as exit
   h.simulator.containers.delete(containerOf("vanished"));
   h.simulator.dropAttachments(containerOf("vanished"));
   await h.instance.waitFor(() => h.instance.runEvents("vanished").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === null));
+});
+
+test("overlapping lease checks never issue a second removal of an owed container, and its run id stays reserved until the removal settles", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 5 });
+  h.simulator.startError = "engine refused";
+  h.simulator.failRemovals = 1;
+  // The first retried removal is held before it reaches the engine, while further lease checks run.
+  let releaseRemoval!: () => void;
+  const held = new Promise<void>(resolve => { releaseRemoval = resolve; });
+  let removalsSeen = 0;
+  h.simulator.beforeRemove = async (container) => {
+    if (container !== containerOf("owed")) return;
+    removalsSeen++;
+    // The failed start's own cleanup (removal 1) fails; the lease check's retry (removal 2) is held.
+    if (removalsSeen === 2) await held;
+  };
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] }), /engine refused/);
+  h.simulator.startError = undefined;
+  await eventually(() => removalsSeen === 2, 2000, "retried removal outstanding");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(removalsSeen, 2, "overlapping lease checks issue no further removal while one is outstanding");
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+  assert.ok(h.runner.hasOutstandingWork);
+
+  releaseRemoval();
+  await eventually(() => h.runner.pendingCleanups.length === 0 && !h.simulator.containers.has(containerOf("owed")), 2000, "owed removal settled");
+  h.simulator.program = () => undefined;
+  await eventually(async () => {
+    try {
+      await h.instance.request<"start">({ op: "start", runId: "owed", spec: cloneSpec(), files: [] });
+      return true;
+    } catch { return false; }
+  }, 2000, "replacement started");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.simulator.containers.get(containerOf("owed"))?.state, "running", "no late removal reaches the replacement");
+  assert.equal(removalsSeen, 2);
+});
+
+test("a stop still outstanding when its run is removed keeps the run id reserved, so it never reaches a replacement", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "stopped", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  // The stop reaches the engine only once released.
+  let releaseStop!: () => void;
+  const stopHeld = new Promise<void>(resolve => { releaseStop = resolve; });
+  const originalStop = h.simulator.stop.bind(h.simulator);
+  h.simulator.stop = async (container, signal) => { await stopHeld; return originalStop(container, signal); };
+  const stopping = h.instance.request<"stop">({ op: "stop", runId: "stopped" }).catch(() => undefined);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  // The removal waits behind the outstanding stop; neither can reach a container started under the id meanwhile.
+  const removing = h.instance.request<"remove">({ op: "remove", runId: "stopped" });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "stopped", spec: cloneSpec(), files: [] }), /already exists|still being cleaned up/);
+  releaseStop();
+  assert.deepEqual(await removing, { removed: true });
+  await stopping;
+  h.simulator.stop = originalStop;
+  await h.instance.request<"start">({ op: "start", runId: "stopped", spec: cloneSpec(), files: [] });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(h.simulator.containers.get(containerOf("stopped"))?.state, "running");
+});
+
+test("a restarted runner whose reap of an expired run fails keeps recovering: it adopts the rest, enforces their leases and retries the reap", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [], leaseMs: 50 });
+  await first.instance.request<"start">({ op: "start", runId: "short", spec: cloneSpec(), files: [], leaseMs: 400 });
+  await first.instance.request<"start">({ op: "start", runId: "survives", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  await first.runner.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 80));
+
+  // The engine refuses removals for now.
+  simulator.failRemovals = 1_000;
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.activeRunIds.sort(), ["short", "survives"], "the other containers are adopted despite the failed reap");
+  assert.deepEqual(restarted.pendingReaps, [containerOf("expires")]);
+  assert.deepEqual(restarted.pendingReapedRuns, [], "a reap is reported only once its removal succeeded");
+  assert.ok(restarted.hasOutstandingWork);
+  assert.ok(existsSync(join(stateDir, "runs", "expires")), "the owed reap keeps the run's lapsed lease");
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  await assert.rejects(instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+
+  // The lease check retries the reap once the engine answers, and enforces the adopted runs' leases meanwhile.
+  simulator.failRemovals = 0;
+  await eventually(() => !simulator.containers.has(containerOf("expires")), 2000, "expired run reaped on retry");
+  assert.deepEqual(restarted.pendingReaps, []);
+  assert.equal(existsSync(join(stateDir, "runs", "expires")), false);
+  await eventually(() => !simulator.containers.has(containerOf("short")), 3000, "adopted run reaped at its lease");
+  await instance.waitFor(() => instance.reaped.length === 2);
+  assert.deepEqual(instance.reaped.map(report => [report.runId, report.whileDown]).sort(), [["expires", true], ["short", false]]);
+  assert.equal(simulator.containers.get(containerOf("survives"))?.state, "running");
+});
+
+test("a restarted runner that cannot reattach an adopted run keeps it under its lease and reattaches once the engine answers", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "kept", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  await first.runner.shutdown();
+
+  simulator.attachError = "connection reset";
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.activeRunIds, ["kept"]);
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  simulator.attachError = undefined;
+  await instance.waitFor(() => instance.runEvents("kept").some(event => event.kind === "startup" && event.step === "reattach" && event.status === "completed"
+    && event.detail?.includes("detached")));
+  simulator.emit(containerOf("kept"), "stdout", "after the restart\n");
+  await instance.waitFor(() => instance.output("kept").includes("after the restart"));
+});
+
+test("only one process may use a state directory; a lock left by a dead process is broken", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  const options = { runnerId: "laptop", instanceHash: "instance-a", stateDir, backend: simulator, sampleIntervalMs: 0, leaseCheckMs: 10 };
+  const owner = new ProprRunner(options);
+  t.after(() => owner.shutdown());
+  // A second runner with the same identity (a replacement started while the first still supervises) is refused.
+  assert.throws(() => new ProprRunner(options), /is in use by runner process/);
+  await owner.shutdown();
+  assert.equal(existsSync(join(stateDir, "owner.lock")), false, "shutdown releases the directory");
+
+  // A lock left on this host by a process that died is broken.
+  const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+  writeFileSync(join(stateDir, "owner.lock"), JSON.stringify({ pid: Number(dead.stdout), host: hostname(), token: "dead", since: 0 }));
+  const recovered = new ProprRunner(options);
+  assert.notEqual(JSON.parse(readFileSync(join(stateDir, "owner.lock"), "utf8")).token, "dead");
+  await recovered.shutdown();
+
+  // A lock naming a live process on another host cannot be checked here: refused, naming the file to remove.
+  writeFileSync(join(stateDir, "owner.lock"), JSON.stringify({ pid: 4242, host: "another-host", token: "elsewhere", since: 0 }));
+  assert.throws(() => new ProprRunner(options), /on host another-host; if that process is gone, remove/);
+});
+
+test("a restarted runner continues each stream after output recorded since its last checkpoint, even output already acknowledged", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  // Small segments: acknowledged output leaves the disk.
+  const first = await harness(t, { stateDir, backend: simulator, spoolSegmentBytes: 64 });
+  await first.instance.request<"start">({ op: "start", runId: "streams", spec: cloneSpec(), files: [], leaseMs: 600_000 });
+  const container = containerOf("streams");
+  simulator.emit(container, "stdout", "0123456789");
+  simulator.emit(container, "stderr", "abc");
+  await first.instance.waitFor(() => first.instance.output("streams") === "0123456789" && first.instance.output("streams", "stderr") === "abc");
+  // Acknowledged: those records left the spool. The stdout record that follows is still only in the spool.
+  await eventually(async () => {
+    const state = await first.instance.request<"inspect">({ op: "inspect", runId: "streams" });
+    return state.ackedOffset === state.endOffset;
+  }, 2000, "acknowledged");
+  first.drop();
+  simulator.emit(container, "stdout", "XYZ");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  // The counters were never checkpointed since the run started.
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "runs", "streams", "run.json"), "utf8")).streamOffsets, { stdout: 0, stderr: 0 });
+  await first.runner.shutdown();
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  simulator.emit(container, "stdout", "next");
+  simulator.emit(container, "stderr", "def");
+  await instance.waitFor(() => instance.output("streams").endsWith("next") && instance.output("streams", "stderr").endsWith("def"));
+  const outputs = instance.runEvents("streams").filter(event => event.kind === "output");
+  const offsetOf = (stream: string, text: string) => outputs.find(event => event.kind === "output" && event.stream === stream
+    && Buffer.from(event.dataBase64, "base64").toString() === text);
+  assert.equal(offsetOf("stdout", "next")?.kind === "output" && offsetOf("stdout", "next")?.streamOffset, 13);
+  assert.equal(offsetOf("stderr", "def")?.kind === "output" && offsetOf("stderr", "def")?.streamOffset, 3);
 });

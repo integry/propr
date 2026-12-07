@@ -92,3 +92,24 @@ test("destroy removes everything the spool wrote", (t) => {
   spool.destroy();
   assert.equal(existsSync(join(dir, "spool")), false);
 });
+
+test("a reopened spool knows where each stream continues, even past acknowledged and dropped output", (t) => {
+  const dir = tempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const spool = RunSpool.create(join(dir, "spool"), { segmentBytes: 64, capBytes: 200 });
+  const stderr = (value: string, streamOffset: number): RunnerRunEvent => ({ kind: "output", stream: "stderr", streamOffset, dataBase64: Buffer.from(value).toString("base64") });
+  spool.append(stderr("err", 0));
+  const acked = spool.append(output("12345", 0));
+  spool.ack(acked.end);
+  // Past the cap the earliest unacknowledged records (including stdout 5..) are dropped.
+  for (let index = 0; index < 10; index++) spool.append(output("x".repeat(20), 5 + index * 20));
+  assert.ok(spool.startOffset > acked.end, "records were dropped at the cap");
+  spool.close();
+
+  const reopened = RunSpool.open(join(dir, "spool"), { segmentBytes: 64, capBytes: 200 });
+  assert.deepEqual(reopened.streamEnds, { stdout: 205, stderr: 3 });
+  // Everything retained acknowledged and gone, the stream ends survive.
+  reopened.ack(reopened.endOffset);
+  reopened.close();
+  assert.deepEqual(RunSpool.open(join(dir, "spool")).streamEnds, { stdout: 205, stderr: 3 });
+});

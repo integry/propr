@@ -58,7 +58,13 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
     options.channel.onClose(() => resolve());
     if (options.channel.closed) resolve();
   });
-  await runner.start();
+  try {
+    await runner.start();
+  } catch (error) {
+    // Nothing was discovered or adopted: the state directory is released for the next attempt.
+    await runner.shutdown();
+    throw error;
+  }
   options.onRunner?.(runner);
   let connectError: unknown;
   try {
@@ -72,7 +78,7 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
   }
   if (runner.hasOutstandingWork) {
     options.log(`${connectError ? "Connection failed" : "Channel closed"}; enforcing leases until ${runner.activeRunIds.length} run(s) end`
-      + ` and ${runner.pendingCleanups.length} owed removal(s) succeed`);
+      + ` and ${runner.pendingCleanups.length + runner.pendingReaps.length} owed removal(s) succeed`);
   }
   // Runs, starts still settling and owed container removals all keep the runner supervising.
   while (runner.hasOutstandingWork) await new Promise(resolve => setTimeout(resolve, IDLE_CHECK_MS));
