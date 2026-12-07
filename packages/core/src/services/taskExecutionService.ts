@@ -206,6 +206,38 @@ export interface ExecuteDraftOptions {
   adopt?: readonly AdoptedPublishedIssue[];
 }
 
+/** Creates the GitHub issue of each plan item in order, taking the adopted ones as created (never creating them twice). */
+async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>[0], 'task' | 'taskIndex'> & { planJson: PlanTask[] },
+  adopt: readonly AdoptedPublishedIssue[]): Promise<void> {
+  const { draftId, repository, contextConfig, planJson, results, correlatedLogger } = context;
+  const adopted = new Map(adopt.map(issue => [issue.index, issue]));
+  for (let i = 0; i < planJson.length; i++) {
+    const task = planJson[i];
+
+    const existing = adopted.get(i);
+    if (existing) {
+      // Created by the interrupted publication: never created twice.
+      await adoptPublishedIssue(draftId, repository, existing, contextConfig);
+      results.push({ number: existing.number, url: existing.url, title: existing.title });
+      planJson[i].issue_number = existing.number;
+      planJson[i].issue_url = existing.url;
+      correlatedLogger.info({ draftId, taskIndex: i + 1, issueNumber: existing.number }, 'Adopted the issue an interrupted publication created');
+      continue;
+    }
+
+    const issue = await publishPlanTask({ ...context, task, taskIndex: i });
+    if (issue) {
+      // Update the task with issue information
+      planJson[i].issue_number = issue.number;
+      planJson[i].issue_url = issue.url;
+    }
+
+    if (i < planJson.length - 1 && !adopted.has(i + 1)) {
+      await sleep(1000);
+    }
+  }
+}
+
 export async function executeDraft(draftId: string, userId: string, correlationId?: string, options: ExecuteDraftOptions = {}): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
@@ -268,35 +300,10 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
 
-  const adopted = new Map((options.adopt ?? []).map(issue => [issue.index, issue]));
-  for (let i = 0; i < planJson.length; i++) {
-    const task = planJson[i];
-
-    const existing = adopted.get(i);
-    if (existing) {
-      // Created by the interrupted publication: never created twice.
-      await adoptPublishedIssue(draftId, draft.repository, existing, contextConfig);
-      results.push({ number: existing.number, url: existing.url, title: existing.title });
-      planJson[i].issue_number = existing.number;
-      planJson[i].issue_url = existing.url;
-      correlatedLogger.info({ draftId, taskIndex: i + 1, issueNumber: existing.number }, 'Adopted the issue an interrupted publication created');
-      continue;
-    }
-
-    const issue = await publishPlanTask({
-      octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, task, taskIndex: i,
-      totalCount, results, failures, eventPublisher, correlatedLogger, correlationId,
-    });
-    if (issue) {
-      // Update the task with issue information
-      planJson[i].issue_number = issue.number;
-      planJson[i].issue_url = issue.url;
-    }
-
-    if (i < planJson.length - 1 && !adopted.has(i + 1)) {
-      await sleep(1000);
-    }
-  }
+  await publishPlanTasks({
+    octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
+    results, failures, eventPublisher, correlatedLogger, correlationId,
+  }, options.adopt ?? []);
 
   const updatedConfig = buildExecutionContextConfig(contextConfig, results, failures);
   // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
