@@ -134,25 +134,23 @@ verify_node_sudo() {
     esac
 }
 
-# Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base,
-# plus ffmpeg for H.264 MP4/GIF previews and shrinking recordings under the
-# publication caps. Keep the libraries, fonts and ffmpeg in the clean
-# checkpoint. Repositories select their own Playwright version and download its
-# matching browser as node. Dockerfile.agent installs the same set for Fly
-# Machines and local Docker.
+# Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base.
+# Keep the libraries and fonts in the clean checkpoint. Repositories select
+# their own Playwright version and download its matching browser as node.
+# Dockerfile.agent installs the same set for Fly Machines and local Docker.
+# ffmpeg comes from install_static_ffmpeg, not apt.
 install_chromium_dependencies() {
     command -v apt-get >/dev/null 2>&1 || { log "Warning: apt-get is unavailable; visual previews on this Sprite will be unavailable"; return 0; }
-    log "installing system libraries, fonts and ffmpeg for Playwright Chromium previews"
+    log "installing system libraries and fonts for Playwright Chromium previews"
     if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2 \
         || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            ffmpeg \
             fontconfig fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
             libasound2t64 libatk-bridge2.0-0t64 \
             libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
             libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
             libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
             libxfixes3 libxkbcommon0 libxrandr2 >&2; then
-        log "Warning: Chromium libraries and ffmpeg could not be installed; visual previews on this Sprite will be unavailable"
+        log "Warning: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable"
         return 0
     fi
 
@@ -162,6 +160,38 @@ install_chromium_dependencies() {
         case "$sans_serif" in :?*|0:?*) return 0 ;; esac
     fi
     log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
+}
+
+# The static ffmpeg build Dockerfile.agent's ffmpeg-static stage installs
+# (H.264 MP4/GIF previews and shrinking recordings under the publication caps),
+# from the same FFMPEG_STATIC_* pins, checked against the pinned SHA-256 before
+# anything is installed. Debian/Ubuntu's ffmpeg package is several hundred MiB
+# larger. Python's tarfile extracts the .tar.xz, so xz need not be installed.
+# Installs to <target> (default /usr/local/bin/ffmpeg). A failure leaves video
+# previews unavailable; it never fails setup.
+install_static_ffmpeg() {
+    local version="$1" release="$2" archive="$3" sha256="$4" target="${5:-/usr/local/bin/ffmpeg}" work url installed=""
+    [ -x "$target" ] && installed="$("$target" -hide_banner -version 2>/dev/null)" || true
+    case "${installed%%$'\n'*}" in "ffmpeg version $version"*) return 0 ;; esac
+    case "$(uname -m)" in
+        x86_64|amd64) ;;
+        *) log "Warning: the pinned static ffmpeg is x86_64 only; video previews on this $(uname -m) Sprite will be unavailable"; return 0 ;;
+    esac
+    log "installing static ffmpeg $version"
+    work="$(mktemp -d)"
+    url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$release/$archive.tar.xz"
+    if ! curl --fail --show-error --silent --location --connect-timeout 20 --max-time 600 --retry 5 --retry-all-errors \
+            -o "$work/ffmpeg.tar.xz" "$url" >&2; then
+        log "Warning: static ffmpeg $version could not be downloaded; video previews on this Sprite will be unavailable"
+    elif ! echo "$sha256  $work/ffmpeg.tar.xz" | sha256sum -c - >&2; then
+        log "Warning: static ffmpeg $version archive checksum mismatch; video previews on this Sprite will be unavailable"
+    elif ! /usr/bin/python3 -I -c 'import shutil, sys, tarfile; tar = tarfile.open(sys.argv[1], "r:xz"); shutil.copyfileobj(tar.extractfile(sys.argv[2] + "/bin/ffmpeg"), open(sys.argv[3], "wb"))' \
+            "$work/ffmpeg.tar.xz" "$archive" "$work/ffmpeg" >&2; then
+        log "Warning: static ffmpeg $version could not be extracted; video previews on this Sprite will be unavailable"
+    else
+        install -m 0755 "$work/ffmpeg" "$target"
+    fi
+    rm -rf "$work"
 }
 
 # Every shared library headless Chromium links against (its own NEEDED entries
@@ -252,6 +282,10 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 : "${VIBE_CLI_VERSION:?VIBE_CLI_VERSION is required}"
 : "${VIBE_PYTHON_VERSION:?VIBE_PYTHON_VERSION is required}"
 : "${UV_VERSION:?UV_VERSION is required}"
+: "${FFMPEG_STATIC_VERSION:?FFMPEG_STATIC_VERSION is required}"
+: "${FFMPEG_STATIC_RELEASE:?FFMPEG_STATIC_RELEASE is required}"
+: "${FFMPEG_STATIC_ARCHIVE:?FFMPEG_STATIC_ARCHIVE is required}"
+: "${FFMPEG_STATIC_SHA256:?FFMPEG_STATIC_SHA256 is required}"
 
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo -n)"
@@ -342,6 +376,7 @@ install -m 0644 "$source_dir/extension-stdio-bridge.mjs" /opt/propr/extension-st
 
 # Refresh apt once for both Chromium and the ProPR MCP reverse forward.
 install_chromium_dependencies
+install_static_ffmpeg "$FFMPEG_STATIC_VERSION" "$FFMPEG_STATIC_RELEASE" "$FFMPEG_STATIC_ARCHIVE" "$FFMPEG_STATIC_SHA256"
 report_visual_preview_tools
 install_forward_sshd
 disable_system_sshd

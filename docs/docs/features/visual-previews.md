@@ -86,9 +86,11 @@ Screenshots and recordings need headless Chromium's system libraries (NSS, GBM, 
 
 | Runtime | What it includes |
 | --- | --- |
-| Docker and Fly Machines with the published `propr/agent` image | From 0.9.5: Chromium's system libraries, fonts and `ffmpeg`. Older images have neither, so headless Chromium cannot start. |
-| Sprites | Sprite setup installs the same libraries and `ffmpeg`. If that apt step fails, setup continues and the worker logs a warning. |
-| A custom agent image (an agent's own Docker image, or `PROPR_FLY_IMAGE`) | Whatever you install. Add the `VISUAL_PREVIEW_APT_VERSION_PREFIXES` package list from `Dockerfile.agent` (Debian bookworm names) and `ffmpeg`. |
+| Docker and Fly Machines with the published `propr/agent` image | From 0.9.5: Chromium's system libraries and fonts from Debian, and a static `ffmpeg` with libx264 in `/usr/local/bin`. Older images have neither, so headless Chromium cannot start. |
+| Sprites | Sprite setup installs the same libraries with apt and the same static `ffmpeg` (x86_64 Sprites only). If either install fails, setup continues and the worker logs a warning. |
+| A custom agent image (an agent's own Docker image, or `PROPR_FLY_IMAGE`) | Whatever you install. Add the `VISUAL_PREVIEW_APT_VERSION_PREFIXES` package list from `Dockerfile.agent` (Debian bookworm names) and an `ffmpeg` with libx264, such as the static build `Dockerfile.agent`'s `ffmpeg-static` stage installs. |
+
+The image and Sprites use a static `ffmpeg` instead of the distribution's package, which adds about 420 MiB of shared libraries to every Fly Machine and Sprite cold start. The build is pinned in `Dockerfile.agent` (`FFMPEG_STATIC_VERSION`, `FFMPEG_STATIC_RELEASE`, `FFMPEG_STATIC_ARCHIVE`, `FFMPEG_STATIC_SHA256` and `FFMPEG_STATIC_URL`): a tagged month-end [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) release whose archive must match the committed SHA-256 before anything is installed. Sprites receive the same pins from the worker. Only `ffmpeg` is installed; previews do not use `ffprobe`.
 
 To check before a run fails silently:
 

@@ -264,7 +264,7 @@ test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown
 
 test('Sprite setup continues and warns when Chromium apt update or install fails', () => {
     // The Warning: prefix makes the worker log it (spritesProvisioning.ts) instead of it only reaching setup stderr.
-    const warning = 'ProPR Sprite setup: Warning: Chromium libraries and ffmpeg could not be installed; visual previews on this Sprite will be unavailable';
+    const warning = 'ProPR Sprite setup: Warning: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
     for (const failure of ['update', 'install']) {
         const result = spawnSync('bash', ['-c', `
             source scripts/sprites-agent-setup.sh
@@ -298,11 +298,80 @@ test('Sprite setup installs proportional fonts and warns when sans-serif does no
             install_chromium_dependencies
         `], { env: { ...process.env, FONT_MATCH: fontMatch }, encoding: 'utf8' });
         assert.equal(result.status, 0, result.stderr);
-        for (const pkg of ['ffmpeg', 'fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji', 'libnss3', 'libgbm1']) {
+        for (const pkg of ['fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji', 'libnss3', 'libgbm1']) {
             assert.ok(result.stderr.split('\n').includes(`installed ${pkg}`), `expected to install ${pkg}`);
         }
+        // ffmpeg is the pinned static build (install_static_ffmpeg), not the distribution's package.
+        assert.ok(!result.stderr.split('\n').includes('installed ffmpeg'), result.stderr);
         assert.equal(result.stderr.includes('Warning: could not verify a proportional sans-serif font'), warns, result.stderr);
     }
+});
+
+test('Sprite setup installs the pinned static ffmpeg only when its SHA-256 matches, and never fails setup', () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-static-ffmpeg-'));
+    try {
+        const version = 'n9.9-1-gabc';
+        const archive = `ffmpeg-${version}-linux64-gpl-9.9`;
+        const tarball = path.join(work, 'fixture.tar.xz');
+        execFileSync('python3', ['-I', '-c', `
+import io, sys, tarfile
+archive, version, out = sys.argv[1:]
+data = ('#!/bin/sh\\necho "ffmpeg version ' + version + '-20261130 Copyright"\\n').encode()
+with tarfile.open(out, 'w:xz') as tar:
+    info = tarfile.TarInfo(archive + '/bin/ffmpeg'); info.size = len(data); info.mode = 0o755
+    tar.addfile(info, io.BytesIO(data))
+`, archive, version, tarball]);
+        const sha256 = execFileSync('sha256sum', [tarball], { encoding: 'utf8' }).split(' ')[0];
+        const run = (checksum: string, machine = 'x86_64') => {
+            const target = path.join(work, `ffmpeg-${checksum.slice(0, 8)}-${machine}`);
+            const result = spawnSync('bash', ['-c', `
+                source scripts/sprites-agent-setup.sh
+                uname() { echo "$MACHINE"; }
+                curl() { echo "curl $*" >&2; while [ "$1" != -o ]; do shift; done; cp "$FIXTURE" "$2"; }
+                install_static_ffmpeg "$VERSION" autobuild-2026-11-30-12-45 "$ARCHIVE" "$SHA" "$TARGET"
+                install_static_ffmpeg "$VERSION" autobuild-2026-11-30-12-45 "$ARCHIVE" "$SHA" "$TARGET"
+                echo 'setup continued'
+            `], { env: { ...process.env, MACHINE: machine, FIXTURE: tarball, VERSION: version, ARCHIVE: archive, SHA: checksum, TARGET: target }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(result.stdout.trim(), 'setup continued');
+            return { stderr: result.stderr, installed: fs.existsSync(target) };
+        };
+
+        const ok = run(sha256);
+        assert.ok(ok.installed, ok.stderr);
+        // The second call finds the pinned version installed and downloads nothing.
+        const downloads = ok.stderr.split('\n').filter(line => line.startsWith('curl '));
+        assert.equal(downloads.length, 1, ok.stderr);
+        assert.ok(downloads[0].includes(`https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/${archive}.tar.xz`), downloads[0]);
+
+        const mismatch = run('0'.repeat(64));
+        assert.equal(mismatch.installed, false);
+        assert.match(mismatch.stderr, /Warning: static ffmpeg n9\.9-1-gabc archive checksum mismatch; video previews on this Sprite will be unavailable/);
+
+        const arm = run(sha256, 'aarch64');
+        assert.equal(arm.installed, false);
+        assert.match(arm.stderr, /Warning: the pinned static ffmpeg is x86_64 only; video previews on this aarch64 Sprite will be unavailable/);
+        assert.doesNotMatch(arm.stderr, /^curl /m);
+    } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+    }
+});
+
+test('Sprite setup downloads the static ffmpeg Dockerfile.agent pins, from the same URL', async () => {
+    const { readSpritesCliPins } = await import('../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts');
+    const pins = readSpritesCliPins();
+    const dockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
+    const setup = fs.readFileSync('scripts/sprites-agent-setup.sh', 'utf8');
+    assert.match(pins.FFMPEG_STATIC_SHA256, /^[a-f0-9]{64}$/);
+    assert.match(pins.FFMPEG_STATIC_RELEASE, /^autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$/, 'a tagged release, never latest');
+    assert.ok(pins.FFMPEG_STATIC_ARCHIVE.startsWith(`ffmpeg-${pins.FFMPEG_STATIC_VERSION}-linux64-gpl-`), pins.FFMPEG_STATIC_ARCHIVE);
+    const dockerUrl = dockerfile.match(/^ARG FFMPEG_STATIC_URL=(.+)$/m)![1];
+    assert.equal(dockerUrl, 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_STATIC_RELEASE}/${FFMPEG_STATIC_ARCHIVE}.tar.xz');
+    assert.ok(setup.includes('url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$release/$archive.tar.xz"'));
+    assert.match(setup, /\ninstall_static_ffmpeg "\$FFMPEG_STATIC_VERSION" "\$FFMPEG_STATIC_RELEASE" "\$FFMPEG_STATIC_ARCHIVE" "\$FFMPEG_STATIC_SHA256"\nreport_visual_preview_tools\n/);
+    // Debian's ffmpeg package is not installed in either place.
+    assert.doesNotMatch(dockerfile, /^ffmpeg=/m);
+    assert.doesNotMatch(setup, /apt-get install[^;]*\bffmpeg\b/);
 });
 
 test('Sprite setup skips Chromium installation when apt-get is missing', () => {

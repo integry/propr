@@ -129,7 +129,7 @@ function spriteVisualPreviewTools(environment: NodeJS.ProcessEnv): VisualPreview
     return {
         images, video, source: 'sprite-setup',
         reason: missing.length
-            ? `The Sprite set up at ${probe.checkedAt} is missing ${missing.join(' and ')}. The worker log has the setup warning; a failed apt step is retried when the next Sprite is provisioned.`
+            ? `The Sprite set up at ${probe.checkedAt} is missing ${missing.join(' and ')}. The worker log has the setup warning; a failed install is retried when the next Sprite is provisioned.`
             : `The Sprite set up at ${probe.checkedAt} has Chromium's system libraries and ffmpeg.`,
     };
 }

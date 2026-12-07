@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verify that a built Dockerfile.agent image can produce visual previews (#4115):
-#   1. ffmpeg runs and encodes H.264 MP4, offline;
+#   1. ffmpeg is the pinned static build (FFMPEG_STATIC_VERSION in
+#      Dockerfile.agent, not Debian's package) and encodes H.264 MP4, offline;
 #   2. headless Chromium starts on the image's system libraries: the pinned
 #      Playwright downloads its browser (as a repository does at run time),
 #      takes a one-page screenshot and records a short video, which the
@@ -15,6 +16,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT_TAG="${AGENT_TAG:-propr/agent:latest}"
+FFMPEG_STATIC_VERSION="$(sed -n 's/^ARG FFMPEG_STATIC_VERSION=//p' "$REPO_ROOT/Dockerfile.agent")"
 PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION:-$(node -p "require('$REPO_ROOT/package-lock.json').packages['node_modules/playwright'].version")}"
 
 if [[ ! "$PLAYWRIGHT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -29,11 +31,23 @@ if [[ "$label" != "chromium-libraries,ffmpeg" ]]; then
   exit 1
 fi
 
-echo "▸ ffmpeg encodes H.264 MP4 in $AGENT_TAG"
-docker run --rm --pull never --network none --entrypoint /bin/bash "$AGENT_TAG" -euo pipefail -c '
+if [[ -z "$FFMPEG_STATIC_VERSION" ]]; then
+  echo "Dockerfile.agent has no ARG FFMPEG_STATIC_VERSION" >&2
+  exit 1
+fi
+
+echo "▸ static ffmpeg $FFMPEG_STATIC_VERSION encodes H.264 MP4 in $AGENT_TAG"
+docker run --rm --pull never --network none --env "FFMPEG_STATIC_VERSION=$FFMPEG_STATIC_VERSION" \
+  --entrypoint /bin/bash "$AGENT_TAG" -euo pipefail -c '
   out="$(mktemp -d)"
+  test "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg
+  if dpkg-query -W -f "\${Status}" ffmpeg 2>/dev/null | grep -q "install ok installed"; then
+    echo "Debian ffmpeg package is installed; the image should ship only the static build" >&2
+    exit 1
+  fi
   ffmpeg -hide_banner -version > "$out/version"
   head -n 1 "$out/version"
+  grep -qF "ffmpeg version $FFMPEG_STATIC_VERSION" "$out/version"
   ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=320x240:rate=10 \
     -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$out/check.mp4"
   test -s "$out/check.mp4"
