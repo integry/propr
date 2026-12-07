@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { after, afterEach, beforeEach, describe, test } from 'node:test';
+import type { Request, Response } from 'express';
+import type { Knex } from 'knex';
+import { closeConnection, type RemoteRunnerService } from '@propr/core';
+import { requireManageMembers } from '../permissionGuards.js';
+import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
+import { createRunnerRoutes } from '../routes/runnerRoutes.js';
+import { ROUTE_DOCS } from '../openapi/routeDocs.js';
+import { listRegisteredRoutes } from '../openapi/registeredRoutes.js';
+import { INSTANCE_PERMISSIONS, requirePermission } from '../authorization.js';
+import { admin, auditActions as auditActionsIn, openRunnerFixture, refusedWith, runnerKeys, START_TIME } from './runnerTestHelpers.js';
+
+after(async () => closeConnection());
+
+const clock = START_TIME;
+let database: Knex;
+let service: RemoteRunnerService;
+
+const auditActions = () => auditActionsIn(database);
+
+beforeEach(async () => {
+    ({ database, service } = await openRunnerFixture(() => clock));
+});
+
+afterEach(async () => {
+    await database.destroy();
+});
+
+describe('enrolment token minting races', () => {
+    type RowReader = { row: (trx: Knex, id: string) => Promise<unknown> };
+
+    /** Apply `effect` right after the first read of the runner, handing back the stale snapshot (read committed). */
+    function raceAfterFirstRead(target: RemoteRunnerService, effect: (trx: Knex, id: string) => Promise<unknown>): () => boolean {
+        const reader = target as unknown as RowReader;
+        const original = reader.row.bind(target);
+        let raced = false;
+        reader.row = async (trx, id) => {
+            const snapshot = await original(trx, id);
+            if (!raced) {
+                raced = true;
+                await effect(trx, id);
+            }
+            return snapshot;
+        };
+        return () => raced;
+    }
+
+    test('a rotation that loses the race to an enrolment returns no token and writes none', async () => {
+        await service.createRunner(admin, { name: 'Rotating', id: 'rotating' });
+        const before = await database('runners').where({ id: 'rotating' }).first();
+        const keys = runnerKeys();
+        const raced = raceAfterFirstRead(service, (trx, id) => trx('runners').where({ id, state: 'pending' }).update({
+            public_key: keys.publicKey,
+            public_key_fingerprint: 'rotating-fingerprint',
+            state: 'active',
+            enrolment_token_hash: null,
+            enrolment_token_expires_at: null,
+            enrolled_at: new Date(clock).toISOString()
+        }));
+        await refusedWith(service.rotateEnrolmentToken(admin, 'rotating'), 'RUNNER_ALREADY_ENROLLED');
+        assert.equal(raced(), true);
+        // The refused rotation rolls back with the simulated enrolment that ran
+        // inside its transaction; what matters is that it wrote no new token.
+        const row = await database('runners').where({ id: 'rotating' }).first();
+        assert.equal(row.enrolment_token_hash, before.enrolment_token_hash);
+        assert.equal(row.enrolment_token_expires_at, before.enrolment_token_expires_at);
+        assert.deepEqual(await auditActions(), ['runner_created']);
+    });
+
+    test('a core mint that loses the race to a revocation returns no token and writes none', async () => {
+        const { runner } = await service.provisionRunner({ name: 'cloud-race', providerPlugin: 'acme-cloud' });
+        const before = await database('runners').where({ id: runner.id }).first();
+        const raced = raceAfterFirstRead(service, (trx, id) => trx('runners').where({ id }).update({
+            state: 'revoked',
+            enrolment_token_hash: null,
+            enrolment_token_expires_at: null,
+            revoked_at: new Date(clock).toISOString()
+        }));
+        await refusedWith(service.mintEnrolmentToken(runner.id), 'RUNNER_REVOKED');
+        assert.equal(raced(), true);
+        const row = await database('runners').where({ id: runner.id }).first();
+        assert.equal(row.enrolment_token_hash, before.enrolment_token_hash);
+        assert.equal(row.enrolment_token_expires_at, before.enrolment_token_expires_at);
+        assert.deepEqual(await auditActions(), ['runner_provisioned']);
+    });
+});
+
+function responseRecorder() {
+    const record: { status: number; body?: unknown; ended: boolean } = { status: 200, ended: false };
+    const response = {
+        status(code: number) { record.status = code; return response; },
+        json(body: unknown) { record.body = body; return response; },
+        end() { record.ended = true; return response; }
+    } as unknown as Response;
+    return { response, record };
+}
+
+describe('runner routes', () => {
+    test('every runner management route requires the administrator member-management permission and is documented', () => {
+        const entries = createRunnerRouteEntries(createRunnerRoutes({ database, service }));
+        assert.deepEqual(entries.map(([method, path]) => `${method.toUpperCase()} ${path}`), [
+            'GET /api/admin/runners',
+            'POST /api/admin/runners',
+            'POST /api/admin/runners/:runnerId/enrolment-token',
+            'POST /api/admin/runners/:runnerId/revoke',
+            'DELETE /api/admin/runners/:runnerId',
+        ]);
+        for (const [method, path, guard] of entries) {
+            assert.equal(guard, requireManageMembers, `${method} ${path}`);
+            assert.ok(ROUTE_DOCS[`${method.toUpperCase()} ${path}`], `${method} ${path} is documented`);
+        }
+        const registered = listRegisteredRoutes();
+        for (const [method, path] of entries) {
+            const route = registered.find(entry => entry.method === method && entry.path === path);
+            assert.equal(route?.permission, 'instance.manage_members');
+        }
+        const enrol = registered.find(entry => entry.path === '/api/runners/enrol');
+        assert.equal(enrol?.auth, 'public');
+        assert.ok(ROUTE_DOCS['POST /api/runners/enrol']);
+    });
+
+    test('a member without administrator permissions is refused', async () => {
+        const { response, record } = responseRecorder();
+        let reached = false;
+        const guard = requirePermission('instance.manage_members');
+        await guard({ user: { ...admin, id: '200' }, authorization: { role: 'member', permissions: [], source: 'local' } } as unknown as Request, response, () => { reached = true; });
+        assert.equal(reached, false);
+        assert.equal(record.status, 403);
+        const { record: adminRecord, response: adminResponse } = responseRecorder();
+        await guard({ user: admin, authorization: { role: 'admin', permissions: [...INSTANCE_PERMISSIONS], source: 'local' } } as unknown as Request, adminResponse, () => { reached = true; });
+        assert.equal(reached, true);
+        assert.equal(adminRecord.status, 200);
+    });
+
+    test('create, list, rotate, enrol, revoke and delete through the handlers', async () => {
+        const routes = createRunnerRoutes({ database, service });
+        const created = responseRecorder();
+        await routes.create({ user: admin, body: { name: 'Route runner', id: 'route-runner', expiresInSeconds: 600 } } as unknown as Request, created.response);
+        assert.equal(created.record.status, 201);
+        const { enrolment } = created.record.body as { enrolment: { token: string; expiresAt: string } };
+        assert.equal(enrolment.expiresAt, '2026-12-07T12:10:00.000Z');
+
+        const listed = responseRecorder();
+        await routes.list({ user: admin } as unknown as Request, listed.response);
+        assert.deepEqual((listed.record.body as { runners: Array<{ id: string }> }).runners.map(runner => runner.id), ['route-runner']);
+
+        const rotated = responseRecorder();
+        await routes.rotateEnrolmentToken({ user: admin, params: { runnerId: 'route-runner' }, body: {} } as unknown as Request<Record<string, string>>, rotated.response);
+        assert.equal(rotated.record.status, 200);
+        const token = (rotated.record.body as { enrolment: { token: string } }).enrolment.token;
+
+        const reused = responseRecorder();
+        await routes.enrol({ body: { token: enrolment.token, publicKey: runnerKeys().publicKey } } as unknown as Request, reused.response);
+        assert.equal(reused.record.status, 401);
+
+        const enrolled = responseRecorder();
+        await routes.enrol({ body: { token, publicKey: runnerKeys().publicKey } } as unknown as Request, enrolled.response);
+        assert.equal(enrolled.record.status, 200);
+        assert.equal((enrolled.record.body as { runnerId: string }).runnerId, 'route-runner');
+
+        const revoked = responseRecorder();
+        await routes.revoke({ user: admin, params: { runnerId: 'route-runner' } } as unknown as Request<Record<string, string>>, revoked.response);
+        assert.equal(revoked.record.status, 200);
+        assert.equal((revoked.record.body as { runner: { state: string } }).runner.state, 'revoked');
+
+        const removed = responseRecorder();
+        await routes.remove({ user: admin, params: { runnerId: 'route-runner' } } as unknown as Request<Record<string, string>>, removed.response);
+        assert.equal(removed.record.status, 204);
+
+        const invalidTtl = responseRecorder();
+        await routes.create({ user: admin, body: { name: 'TTL', expiresInSeconds: 'soon' } } as unknown as Request, invalidTtl.response);
+        assert.equal(invalidTtl.record.status, 400);
+    });
+});
