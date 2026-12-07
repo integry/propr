@@ -7,6 +7,7 @@ import { commentSeatConsumed } from './followupAssignmentGate.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type PluginCommandDelivery, type PluginCommandRun } from '../plugins/pluginCommands.js';
+import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 import { enqueueCommentPluginCommand, type PluginCommandContext } from '../plugins/pluginCommandDeliveries.js';
 import {
   issueCommandIntentKey, issueJobCarriesCommand, pendingIssueCommandIntent, readIssueCommandIntent, recordIssueCommandIntent,
@@ -50,6 +51,8 @@ import {
  * process stopped is recovered without any new event.
  */
 export interface IssueCommandDependencies {
+  /** Whether the issue is an epic tracking issue, which no command acts on (default: the plan lookup). */
+  isTrackingIssue?: (repository: string, issueNumber: number) => Promise<boolean>;
   redis: Pick<Redis, 'get' | 'set' | 'eval'>;
   github?: () => Promise<{ request(route: string, parameters: Record<string, unknown>): Promise<unknown> }>;
   /**
@@ -165,6 +168,8 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const author = comment.user.login;
   const matched = await resolveCommentPluginCommand({ body: comment.body, repository, target: 'issue', author, number: issue.number });
   if (matched.status === 'none') return IGNORED;
+  // An epic's tracking issue is never work: no command on it starts anything. An undecidable lookup throws (retried), it is not ignored.
+  if (await (deps.isTrackingIssue ?? isEpicTrackingIssue)(repository, issue.number)) return { status: 'ignored', reason: 'epic_tracking_issue' };
 
   // The trigger access rules of comment commands.
   if (filterCommentByAuthor(author, comment.user.type ?? null, correlationId).shouldFilter) return { status: 'ignored', reason: 'filtered_author' };

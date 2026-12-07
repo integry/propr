@@ -291,7 +291,7 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, OUT_OF_SCOPE_DECLINES_REVIEW_GUIDANCE, SCOPE_EXCLUSIONS_REVIEW_GUIDANCE } from './reviewPrompt.js';
 
 export {
   REVIEW_REPOSITORY_ACCESS_MODES,
@@ -331,6 +331,7 @@ export * from './reviewFeedbackIds.js';
 export * from './agentMarkerLines.js';
 export * from './declinedFindings.js';
 export * from './validatedFindings.js';
+export * from './scopeExclusions.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';

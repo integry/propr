@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 379
-    documented: 137
-    undocumented: 242
+    total: 380
+    documented: 140
+    undocumented: 240
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -7912,7 +7912,7 @@ paths:
     get:
       operationId: getPlannerDraft
       summary: Read a plan
-      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan's `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report."
+      description: "The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan's `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report. `dependsOnPlans` lists the plans that must land before this one starts (each with `name`, `repository` and `landedAt`); `waitingStart` is the start stored while one of them had not landed, or null. `onPrerequisitesLanded` says what happens when the last of them lands (`none`, `generate`, `generate_and_start`), `executionSettings` holds the stored settings a `generate_and_start` plan starts with, and `deferredGeneration` how far that chain got."
       tags:
         - Planner
       security:
@@ -7957,9 +7957,9 @@ paths:
       x-propr-auth: member
       x-legacy-error: true
     put:
-      operationId: putApiPlannerDraftsId
-      summary: PUT /api/planner/drafts/{id}
-      description: This route is registered but not documented yet.
+      operationId: updatePlannerDraft
+      summary: Update a plan
+      description: "Changes the given fields of the plan. `dependsOnPlans` replaces its prerequisites, the plans that must land before it starts; they may be in other repositories and must be your own plans. They can be changed until the plan starts. A plan cannot depend on itself (400 `PLAN_PREREQUISITE_SELF`), and a change that would create a cycle is refused (409 `PLAN_PREREQUISITE_CYCLE` with `details.cycle`); nothing is changed then. `onPrerequisitesLanded` marks a plan with a brief and no items for generation when its last prerequisite lands: `generate` generates it and leaves it at review with one Inbox notification; `generate_and_start` also publishes it and starts every issue with `executionSettings`, through the execution-queue start (preflight and the spend ceiling apply). Refused: either value without prerequisites, or removing the last prerequisite of such a plan (409 `PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either value on a plan that already has items (409 `PLAN_DEFERRED_GENERATION_NOT_DRAFT`); `generate_and_start` without stored execution settings, or with neither `useEpic` nor `autoMerge` (400 `PLAN_EXECUTION_SETTINGS_REQUIRED`); invalid execution settings (400 `PLAN_DEFERRED_GENERATION_INVALID`)."
       tags:
         - Planner
       security:
@@ -7969,22 +7969,52 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePlannerDraftRequest"
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: The plan after the update, with `dependsOnPlans`, `onPrerequisitesLanded`, `executionSettings` and `deferredGeneration`.
+        "400":
+          description: A field is invalid, the plan would depend on itself, or `generate_and_start` lacks execution settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPrerequisiteRefusal"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The plan belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: The plan, or a prerequisite plan, does not exist or is not yours.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPrerequisiteRefusal"
+        "409":
+          description: "Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), a start of it is under way (`PLAN_START_IN_PROGRESS`), or a deferred generation setting the plan does not allow (`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`, `PLAN_DEFERRED_GENERATION_NOT_DRAFT`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPrerequisiteRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
     delete:
-      operationId: deleteApiPlannerDraftsId
-      summary: DELETE /api/planner/drafts/{id}
-      description: This route is registered but not documented yet.
+      operationId: deletePlannerDraft
+      summary: Delete a plan
+      description: Deletes the plan. A plan another plan lists as a prerequisite is not deleted (409 `PLAN_HAS_DEPENDENTS`, with `details.dependents`); remove it from their prerequisites first.
       tags:
         - Planner
       security:
@@ -7994,17 +8024,35 @@ paths:
         - name: id
           in: path
           required: true
+          description: The plan (draft) id.
           schema:
             type: string
       responses:
-        "200":
-          description: Success. The response body is not documented yet.
+        "204":
+          description: The plan was deleted.
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The plan belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: The plan does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: Another plan depends on this plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanPrerequisiteRefusal"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
-      x-undocumented: true
       x-legacy-error: true
   /api/planner/drafts/{id}/attachments:
     post:
@@ -8122,7 +8170,7 @@ paths:
     post:
       operationId: queueRemainingPlanIssues
       summary: Queue the remaining plan issues behind the running ones
-      description: "Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors."
+      description: "Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors. While one of the plan's prerequisite plans (`dependsOnPlans`) has not landed nothing is queued: the request is stored (replacing one already stored) and the answer is 202 `waiting` with the prerequisites it waits for. Before storing it the route checks that the start would chain (epic or auto-merge) and that the plan has pending issues. When the last one lands, the requester's access is checked again (a revoked membership refuses it with `ACCESS_REVOKED`) and the stored request runs as if it were sent then; when nothing is running then, it starts the plan instead: the first pending issue is implemented with the stored settings and the remaining ones are queued behind it. A refusal leaves the plan not waiting, with one Inbox notification and one `plan` / `start_refused` event. `DELETE …/pending-start` cancels it until the automatic start begins."
       tags:
         - Planner
       security:
@@ -8144,6 +8192,12 @@ paths:
       responses:
         "200":
           description: The issues were queued; `preflight` reports what the check found.
+        "202":
+          description: A prerequisite plan has not landed; the start is stored and waits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanWaitingStartResponse"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
@@ -8385,7 +8439,7 @@ paths:
     get:
       operationId: getApiPlannerDraftsIdIssues
       summary: List the issues of a plan
-      description: "Every published issue of the plan. Without `page` and `limit` the response is a bare array (kept for the released CLI and existing UI clients); with either one it is `{ issues, total, page, limit, hasMore }`. In both forms each issue carries `execution`: its standing in the plan's epic execution exactly as `GET …/execution-queue` reports it (`state`, including `skipped`, while `status` keeps the plan status; `schedule`; the execution's `dependsOn` edges, the chain of a sequential execution; `waitingOn` naming the unfinished prerequisites, through skipped ones; `waitingOnSkipped`; `skipSatisfiesDependents`; `executionId`, `executionMode`, `queueStatus`), or null when the issue is not in the execution. `depends_on_issues` stays the plan's declared dependencies."
+      description: "Every published issue of the plan. Without `page` and `limit` the response is a bare array (kept for the released CLI and existing UI clients); with either one it is `{ issues, total, page, limit, hasMore }`. In both forms each issue carries `execution`: its standing in the plan's epic execution exactly as `GET …/execution-queue` reports it (`state`, including `skipped`, while `status` keeps the plan status; `schedule`; the execution's `dependsOn` edges, the chain of a sequential execution; `waitingOn` naming the unfinished prerequisites, through skipped ones; `waitingOnSkipped`; `waitingOnExternal` (open issues outside the plan, read back from GitHub \"blocked by\" links, that hold a graph issue; `blockedReason` then explains it); `skipSatisfiesDependents`; `executionId`, `executionMode`, `queueStatus`), or null when the issue is not in the execution. `depends_on_issues` stays the plan's declared dependencies."
       tags:
         - Planner
       security:
@@ -8469,7 +8523,7 @@ paths:
     post:
       operationId: implementPlanIssue
       summary: Start a plan issue
-      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue's run cap is lowered to the remaining plan budget."
+      description: "Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue's run cap is lowered to the remaining plan budget. The plan's work targets its base branch (`baseBranch` in the plan configuration, else the repository default branch); a base branch that does not exist yet is created from the head of the default branch before anything is dispatched, and one that cannot be created refuses the start (409 `PLAN_BASE_BRANCH_UNAVAILABLE`). The response names the base branch in use as `baseBranch`. While one of the plan's prerequisite plans (`dependsOnPlans`) has not landed nothing starts: the request is stored (replacing one already stored), the answer is 202 `waiting`, and the stored request runs through this route when the last prerequisite lands."
       tags:
         - Planner
       security:
@@ -8496,7 +8550,13 @@ paths:
               $ref: "#/components/schemas/ImplementPlanIssueRequest"
       responses:
         "200":
-          description: The issue was started; `preflight` is present when the start ran one.
+          description: The issue was started; `baseBranch` names the base branch in use, and `preflight` is present when the start ran one.
+        "202":
+          description: A prerequisite plan has not landed; the start is stored and waits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanWaitingStartResponse"
         "400":
           description: The body is invalid.
           content:
@@ -8506,7 +8566,7 @@ paths:
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), or by the plan or queue state (only `error`)."
+          description: "Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), by a plan base branch that could not be created (`PLAN_BASE_BRANCH_UNAVAILABLE` with `baseBranch`), or by the plan or queue state (only `error`)."
           content:
             application/json:
               schema:
@@ -8547,6 +8607,48 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/planner/drafts/{id}/pending-start:
+    delete:
+      operationId: cancelPlanWaitingStart
+      summary: Cancel a plan's waiting start
+      description: Removes the start stored while a prerequisite plan had not landed; nothing is dispatched and the plan is as it was before. `cancelled` is false when no start was waiting, or when its prerequisites have landed and the automatic start is already running.
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The plan (draft) id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The waiting start is gone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelPlanWaitingStartResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The plan belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: The plan does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -9625,7 +9727,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -9723,7 +9825,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`."
           schema:
             type: string
         - name: pullRequest
@@ -12558,6 +12660,21 @@ components:
         - skills
       additionalProperties: false
       description: Library server names and skill bundle ids added to an automation on top of what applies automatically. Setting or changing them requires instance.manage_settings.
+    CancelPlanWaitingStartResponse:
+      type: object
+      properties:
+        cancelled:
+          type: boolean
+          description: False when no start was waiting.
+        waitingStart:
+          anyOf:
+            - $ref: "#/components/schemas/PlanWaitingStart"
+            - type: "null"
+      required:
+        - cancelled
+        - waitingStart
+      additionalProperties: false
+      description: The waiting start was removed; the plan is as it was before the start was requested.
     Compatibility:
       type: object
       properties:
@@ -14965,6 +15082,12 @@ components:
           type: integer
           minimum: 1
           maximum: 20
+        epicAdvanceOn:
+          description: "When a sequential epic starts its next issue: `terminal` (default) once the previous one ends in any way, `merged` only once it merges. Epics only; a graph advances only on merge."
+          type: string
+          enum:
+            - merged
+            - terminal
         max_cost_usd:
           type: number
           minimum: 0
@@ -15693,11 +15816,125 @@ components:
       required:
         - unreadCount
       additionalProperties: false
+    PlanBaseBranchRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Names the base branch, the repository and why it could not be created.
+        code:
+          type: string
+          const: PLAN_BASE_BRANCH_UNAVAILABLE
+        baseBranch:
+          type: string
+          description: The plan's base branch.
+      required:
+        - error
+        - code
+        - baseBranch
+      additionalProperties: false
+      description: A start refused because the plan's base branch does not exist and could not be created from the default branch; nothing was dispatched.
+    PlanDeferredExecutionSettings:
+      type: object
+      properties:
+        models:
+          minItems: 1
+          maxItems: 4
+          type: array
+          items:
+            type: object
+            properties:
+              agent_alias:
+                type: string
+              model_name:
+                type: string
+            required:
+              - agent_alias
+              - model_name
+            additionalProperties: false
+        useEpic:
+          type: boolean
+        autoMerge:
+          type: boolean
+        epicExecution:
+          type: string
+          enum:
+            - sequential
+            - parallel
+            - graph
+        maxParallel:
+          type: integer
+          minimum: 1
+          maximum: 20
+        epicAdvanceOn:
+          type: string
+          enum:
+            - merged
+            - terminal
+        epicOnComplete:
+          type: string
+          enum:
+            - none
+            - review
+            - merge
+        runUltrafix:
+          type: boolean
+        ultrafixGoal:
+          type: integer
+          minimum: 1
+          maximum: 10
+        ultrafixMaxCycles:
+          type: integer
+          minimum: 1
+          maximum: 10
+        ultrafixValidation:
+          type: string
+          enum:
+            - off
+            - static
+            - on_stall
+        maxPlanCostUsd:
+          type: number
+          exclusiveMinimum: 0
+      required:
+        - models
+      additionalProperties: false
+      description: "The settings a `generate_and_start` plan starts with once generated and published: the settings of a start, without an issue list (every generated issue is started). Stored in the plan's execution settings."
+    PlanDeferredGenerationProgress:
+      type: object
+      properties:
+        runId:
+          type: string
+        step:
+          type: string
+          enum:
+            - generating
+            - generated
+            - publishing
+            - published
+            - start_requested
+            - done
+            - stopped
+          description: "The last step the chain completed: `start_requested` while the start is stored and has not run, `done` once a `generate` plan was notified or a `generate_and_start` start ran, `stopped` when a step failed (a refused start included)."
+        failedStep:
+          type: string
+          enum:
+            - generation
+            - publish
+            - start
+        reason:
+          type: string
+      required:
+        - runId
+        - step
+      additionalProperties: false
+      description: How far the deferred generation of the plan got.
     PlanImplementRefusal:
       anyOf:
         - $ref: "#/components/schemas/PlanStartRefusal"
         - $ref: "#/components/schemas/PlanSpendCeilingRefusal"
-      description: "A refused start of a plan issue: by the preflight, by the plan spend ceiling, or by the plan or queue state."
+        - $ref: "#/components/schemas/PlanBaseBranchRefusal"
+      description: "A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state."
     PlanIssueSpend:
       type: object
       properties:
@@ -15770,6 +16007,7 @@ components:
             - ISSUE_COUNT_EXCEEDED
             - MISSING_ACCEPTANCE_CRITERIA
             - UNMET_DEPENDENCY
+            - DEPENDENCY_CYCLE
             - SHORT_ISSUE_BODY
             - GRAPH_WITHOUT_DEPENDENCIES
             - NO_SPEND_CEILING
@@ -15885,6 +16123,60 @@ components:
         - assumes
       additionalProperties: false
       description: What an epic or auto-merge start of the plan's pending issues would report.
+    PlanPrerequisite:
+      type: object
+      properties:
+        planId:
+          type: string
+        name:
+          type:
+            - string
+            - "null"
+        repository:
+          type: string
+          description: "`owner/repo` of the prerequisite plan; it may differ from the plan's."
+        landedAt:
+          description: When the prerequisite landed in its base branch; null while it has not.
+          type:
+            - string
+            - "null"
+      required:
+        - planId
+        - name
+        - repository
+        - landedAt
+      additionalProperties: false
+      description: A plan that must land before this plan starts.
+    PlanPrerequisiteRefusal:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum:
+            - PLAN_PREREQUISITE_SELF
+            - PLAN_PREREQUISITE_CYCLE
+            - PLAN_PREREQUISITE_NOT_FOUND
+            - PLAN_PREREQUISITE_LIMIT
+            - PLAN_ALREADY_STARTED
+            - PLAN_START_IN_PROGRESS
+            - PLAN_HAS_DEPENDENTS
+            - PLAN_DEFERRED_GENERATION_INVALID
+            - PLAN_DEFERRED_GENERATION_NO_PREREQUISITES
+            - PLAN_DEFERRED_GENERATION_NOT_DRAFT
+            - PLAN_EXECUTION_SETTINGS_REQUIRED
+        details:
+          description: "`cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion."
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties: {}
+      required:
+        - error
+        - code
+      additionalProperties: false
+      description: A refused prerequisite change or plan deletion.
     PlanResumeRefusal:
       type: object
       properties:
@@ -16060,6 +16352,74 @@ components:
         - $ref: "#/components/schemas/PlanPreflightRefusal"
         - $ref: "#/components/schemas/LegacyError"
       description: 'A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict.'
+    PlanWaitingStart:
+      type: object
+      properties:
+        waiting:
+          type: boolean
+          const: true
+        source:
+          type: string
+          enum:
+            - mcp
+            - rest
+          description: "Where the start was requested: MCP `implement_plan` or the execution-queue route."
+        requestedAt:
+          type:
+            - string
+            - "null"
+        requestedBy:
+          description: GitHub login of the user who requested the start.
+          type:
+            - string
+            - "null"
+        waitingFor:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPrerequisite"
+          description: The prerequisites that have not landed yet.
+        issues:
+          anyOf:
+            - type: array
+              items:
+                type: integer
+            - type: "null"
+          description: The issues the stored start selects; null when it names none (an execution-queue start queues every pending issue).
+      required:
+        - waiting
+        - source
+        - requestedAt
+        - requestedBy
+        - waitingFor
+        - issues
+      additionalProperties: false
+      description: A start stored while a prerequisite plan had not landed. It runs, through the path it was requested on, when the last prerequisite lands.
+    PlanWaitingStartResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          const: waiting
+        waiting:
+          type: boolean
+          const: true
+        waitingFor:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPrerequisite"
+        replaced:
+          type: boolean
+          description: True when this request replaced a start that was already waiting.
+        requestedAt:
+          type: string
+      required:
+        - status
+        - waiting
+        - waitingFor
+        - replaced
+        - requestedAt
+      additionalProperties: false
+      description: "Nothing was started: a prerequisite plan has not landed. The request is stored and runs when the last prerequisite lands."
     PlannerDraft:
       type: object
       properties:
@@ -16102,6 +16462,43 @@ components:
             - $ref: "#/components/schemas/PlanPreflightReport"
             - type: "null"
           description: For a published plan that has not finished and still has pending issues; null otherwise.
+        landedAt:
+          description: When the plan's work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not.
+          type:
+            - string
+            - "null"
+        epicTrackingIssue:
+          anyOf:
+            - type: integer
+            - type: "null"
+          description: The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one.
+        dependsOnPlans:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanPrerequisite"
+          description: The plans that must land before this plan starts, with whether each has landed.
+        waitingStart:
+          anyOf:
+            - $ref: "#/components/schemas/PlanWaitingStart"
+            - type: "null"
+          description: The start stored while a prerequisite had not landed; null when the plan is not waiting.
+        onPrerequisitesLanded:
+          type: string
+          enum:
+            - none
+            - generate
+            - generate_and_start
+          description: "What happens when the last prerequisite lands: `none`, `generate` (generated and left at review) or `generate_and_start` (generated, published and started)."
+        executionSettings:
+          anyOf:
+            - $ref: "#/components/schemas/PlanDeferredExecutionSettings"
+            - type: "null"
+          description: The stored settings a `generate_and_start` plan starts with; null when no models are stored.
+        deferredGeneration:
+          anyOf:
+            - $ref: "#/components/schemas/PlanDeferredGenerationProgress"
+            - type: "null"
+          description: How far the deferred generation got; null before it ran.
       required:
         - draft_id
         - repository
@@ -16112,6 +16509,13 @@ components:
         - pause_reason
         - pause_details
         - preflight
+        - landedAt
+        - epicTrackingIssue
+        - dependsOnPlans
+        - waitingStart
+        - onPrerequisitesLanded
+        - executionSettings
+        - deferredGeneration
       additionalProperties: {}
       description: A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.
     PluginAcknowledgementRequest:
@@ -19148,6 +19552,52 @@ components:
             - type: "null"
       additionalProperties: false
       description: Execution settings of a plan; omitted fields keep their value.
+    UpdatePlannerDraftRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        initial_prompt:
+          type: string
+        plan_json:
+          anyOf:
+            - type: array
+              items:
+                type: object
+                propertyNames:
+                  type: string
+                additionalProperties: {}
+            - type: "null"
+        context_config:
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties: {}
+        chat_history:
+          type: array
+          items: {}
+        status:
+          type: string
+        dependsOnPlans:
+          description: "Replaces the plan's prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started."
+          maxItems: 20
+          type: array
+          items:
+            type: string
+            format: uuid
+            pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+        onPrerequisitesLanded:
+          description: "What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue."
+          type: string
+          enum:
+            - none
+            - generate
+            - generate_and_start
+        executionSettings:
+          description: "The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`."
+          $ref: "#/components/schemas/PlanDeferredExecutionSettings"
+      additionalProperties: {}
+      description: Fields of a plan to change; omitted fields keep their value.
   responses:
     EnvelopeUnauthorized:
       description: Authentication is missing or invalid.

@@ -14,6 +14,7 @@ import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 import { trimReviewTextSection } from './reviewTextSectionTrim.js';
 import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
+import { buildScopeExclusionsSection, outOfScopeDeclinesGuidance } from './reviewScopeExclusionsSection.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
 const SCOPE_DECISION_HEADING = '**Scope decision**';
@@ -40,6 +41,11 @@ export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
      * ordinary comment history never does.
      */
     authorizedFollowups?: string;
+    /**
+     * Binding scope exclusions of the linked issues and plan (`reviewScopeExclusions.ts`). When defined, even
+     * trimmed to empty, the section and its rules follow the objective; absent, the prompt is unchanged.
+     */
+    scopeExclusions?: string;
     /**
      * Acceptance criteria parsed from the linked issue, with the ids the
      * implementation run reported against. Bounded by the parser, so never trimmed.
@@ -231,11 +237,11 @@ const REVIEW_OUTPUT_CONTRACT_TRANSITION = `Regardless of the guidance above, you
  * the output contract transition), then the fixed epic and declined-findings
  * guidance when they apply. Only the first part is overridable.
  */
-function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, hasDeclines: boolean, hasAddressed: boolean): string {
+function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, declinedFindings: string | undefined, hasAddressed: boolean): string {
     const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
     const parts = [overrideActive ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}` : DEFAULT_REVIEW_GUIDANCE];
     if (epicReview) parts.push(EPIC_INTEGRATION_REVIEW_GUIDANCE);
-    if (hasDeclines) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE);
+    if (declinedFindings !== undefined) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE, ...outOfScopeDeclinesGuidance(declinedFindings));
     if (hasAddressed) parts.push(ADDRESSED_FINDINGS_REVIEW_GUIDANCE);
     return parts.join('\n\n');
 }
@@ -266,7 +272,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     } = options;
     const epicReview = epicPlan !== undefined;
 
-    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined, options.addressedFindings !== undefined);
+    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings, options.addressedFindings !== undefined);
 
     const changesSinceReviewSection = buildChangesSinceReviewSection(options);
     const diffSection = prDiff
@@ -328,7 +334,7 @@ Your response MUST contain exactly four markdown sections, in this order:
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
+${commentHistory}${objectiveSection}${buildScopeExclusionsSection(options.scopeExclusions)}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}${repositoryAccessSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -443,7 +449,7 @@ Do NOT modify any files. This is a read-only review.`;
 }
 
 type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'addressedFindings' | 'originalTaskSpec' | 'epicPlan'
-    | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
+    | 'epicScopeIssues' | 'scopeExclusions' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
@@ -460,7 +466,9 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * The epic plan and progress is scope text too: it outlasts the plan-derived
  * objective, whose issue summaries are the larger part. The epic scope's issue
  * lists outlast the plan, which repeats their titles; they shrink to issue
- * numbers before anything is omitted from them. Authorized follow-ups
+ * numbers before anything is omitted from them. Scope exclusions limit what
+ * counts as a blocker, so they outlast the objective and the plan; their fixed
+ * rules stay even when the list is gone. Authorized follow-ups
  * outlast the original objective they amend, and are listed newest first so a
  * prefix trim keeps the latest requested behavior.
  */
@@ -477,6 +485,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
     ['epicScopeIssues', 'epic review scope issue lists'],
+    ['scopeExclusions', 'binding scope exclusions'],
     ['authorizedFollowups', 'authorized follow-up requests'],
     ['combinedCommentBody', 'review request'],
     ['instructions', 'additional review instructions'],
@@ -484,7 +493,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
 ];
 
 /** Sections whose mere presence, even empty, adds fixed guidance to the prompt. */
-const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings', 'addressedFindings']);
+const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings', 'addressedFindings', 'scopeExclusions']);
 
 const MAX_FIT_ATTEMPTS = 4;
 

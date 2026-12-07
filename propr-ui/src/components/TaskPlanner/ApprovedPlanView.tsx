@@ -5,6 +5,7 @@ import { DraftWithPlan, deleteDraft } from '../../api/proprApi';
 import DeletePlanDialog from './DeletePlanDialog';
 import RevisePlanDialog from './RevisePlanDialog';
 import PlanIssuesManager from './PlanIssuesManager';
+import { PlanPrerequisitesPanel } from './PlanPrerequisitesPanel';
 import { getDraftDisplayName } from './planDisplayName';
 import { ApprovedPlanHeader } from './ApprovedPlanHeader';
 import { PlanTask, reviseDraft, pauseDraft, resumeDraft, updateExecutionSettings, type EpicOnComplete, type UltrafixValidationSetting } from '../../api/plannerApi';
@@ -157,6 +158,9 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
     setPauseReason(pause.paused ? pause.reason : null);
   }, []);
   const handleIssuesChange = useCallback((newIssues: PlanIssue[]) => _setIssues(newIssues), []);
+  // Prerequisites can change until the plan starts (the server checks it too).
+  const planStarted = draft.status === 'pr_created' || draft.status === 'merged' || issues.some(issue => issue.status !== 'pending');
+  const prerequisites = useMemo(() => draft.dependsOnPlans ?? [], [draft.dependsOnPlans]);
 
   const handleCreationComplete = useCallback((createdCount: number, failedCount: number) => {
     addToast(failedCount > 0
@@ -254,6 +258,11 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="h-full bg-white overflow-hidden flex flex-col">
       <ApprovedPlanHeader planName={planName} draftStatus={draft.status} isPaused={isPaused} pauseReason={pauseReason} repository={repository} baseBranch={baseBranch} initialPrompt={draft.initial_prompt} isPauseLoading={isPauseLoading} isRevising={isRevising} isDeleting={isDeleting} repoUrl={repoUrl} onPauseResume={handlePauseResume} onRevise={() => { if (!isDemoMode && !isCreatingIssues) setShowReviseDialog(true); }} onDelete={() => { if (!isDemoMode) setShowDeleteDialog(true); }} isReadOnly={isDemoMode} isCreatingIssues={isCreatingIssues} />
       <div className="flex-1 overflow-auto p-4">
+        <PlanPrerequisitesPanel draftId={draft.draft_id} prerequisites={prerequisites} waitingStart={draft.waitingStart ?? null}
+          canEdit={!planStarted && !isCreatingIssues} isReadOnly={isDemoMode} onChanged={onRefetch}
+          // A generated plan shows how its deferred generation went; the choice itself applies only before generation.
+          deferredGeneration={{ value: draft.onPrerequisitesLanded ?? 'none', executionSettings: draft.executionSettings ?? null,
+            progress: draft.deferredGeneration ?? null, canChoose: false }} />
         <PlanIssuesManager draftId={draft.draft_id} repository={repository} tasks={tasks} onRefresh={onRefetch} onIssuesChange={handleIssuesChange} onCountsChange={setIssueCounts} refreshKey={refreshKey} useEpic={useEpic} autoMerge={autoMerge} onUseEpicChange={handleUseEpicChange} onAutoMergeChange={handleAutoMergeChange} epicOnComplete={epicOnComplete} onEpicOnCompleteChange={handleEpicOnCompleteChange} runUltrafix={runUltrafix} ultrafixGoal={ultrafixGoal} ultrafixMaxCycles={ultrafixMaxCycles} onRunUltrafixChange={handleRunUltrafixChange} onUltrafixGoalChange={handleUltrafixGoalChange} onUltrafixMaxCyclesChange={handleUltrafixMaxCyclesChange} ultrafixValidation={ultrafixValidation} onUltrafixValidationChange={handleUltrafixValidationChange} draftStatus={draft.status} onCreationComplete={handleCreationComplete} onCreationProgressChange={setCreationProgress} isSavingExecutionSettings={isSavingExecutionSettings} isReadOnly={isDemoMode} notificationIntent={notificationIntent} onNotificationIntentConsumed={onNotificationIntentConsumed} onPauseStateChange={handlePauseStateChange} />
       </div>
       <PlanFooterStats stats={footerStats} creation={creationStats} onRefresh={handleRefresh} />

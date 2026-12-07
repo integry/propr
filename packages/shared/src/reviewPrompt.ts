@@ -1,3 +1,5 @@
+import { SCOPE_EXCLUSION_EXCEPTIONS } from './scopeExclusions.js';
+
 /**
  * Default high-level review guidance for the `/review` command.
  *
@@ -52,3 +54,24 @@ Restating the original finding is not new evidence. A finding raised again is a 
  * omits some of them is still accepted.
  */
 export const ADDRESSED_FINDINGS_REVIEW_GUIDANCE = `The findings addressed since the previous review section above lists findings of earlier reviews that a completed fix run reported as addressed, each with its title, its required behavior and the commit of the fix run. Check each one against the current code. In the Overall Evaluation, give one line per listed finding with its id and exactly one verdict: \`fixed\`, \`not fixed\`, or \`could not check\` followed by the reason. Use \`could not check\` only when the code the finding concerns is not in the material supplied to this review. A finding judged \`not fixed\` is raised again as a new F# record that meets every requirement below and adds the field \`- **reraises:** <addressed id>\` (for example \`- **reraises:** F3\`) as its last field; a finding judged \`fixed\` is not reported again.`;
+
+/**
+ * Fixed guidance for declined findings a finding validation demoted as
+ * `out_of_scope`. Appended after `DECLINED_FINDINGS_REVIEW_GUIDANCE` only when
+ * the declined findings section lists such a finding, so a review prompt
+ * without one is unchanged; never overridable.
+ */
+export const OUT_OF_SCOPE_DECLINES_REVIEW_GUIDANCE = `A declined finding marked \`out_of_scope\` was demoted by a finding validation because it falls under a scope exclusion (the issue's "Out of scope" or "Non-goals" section, the plan's constraints, or a \`/scope\` decision). Unlike the other reasons, it is never raised again as an F# blocker: you may mention it again only as an S# suggestion that names the exclusion, and it does not lower the score. The only exception is a newer \`/scope\` decision or authorized follow-up request that puts the excluded work back in scope.`;
+
+/**
+ * Fixed rules for the scope exclusions section of a review prompt (an issue's
+ * "Out of scope" or "Non-goals" sections and a plan brief's constraints).
+ * Rendered only when that section is present, so a review of an issue without
+ * one is unchanged; never overridable.
+ */
+export const SCOPE_EXCLUSIONS_REVIEW_GUIDANCE = 'The issue author or the plan explicitly excluded the areas below, and these exclusions bind this review. '
+    + 'A finding that falls under an exclusion is not a merge blocker: report it as an S# suggestion whose title or description names the exclusion it falls under (its heading and origin), and do not lower the score for it. '
+    + `${SCOPE_EXCLUSION_EXCEPTIONS} `
+    + 'Such findings stay F# blockers whatever the exclusions say. '
+    + 'For everything the exclusions do not cover, the original objective stays a scope anchor, not an exhaustive list of correctness invariants. '
+    + 'A `/scope` decision or authorized follow-up request in the section that follows is newer than the issue and the plan: where it conflicts with an exclusion, it overrides the exclusion.';

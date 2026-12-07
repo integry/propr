@@ -164,6 +164,8 @@ export interface LinkedIssueResult {
     acceptanceCriteria?: AcceptanceCriterion[];
     /** Linked issues some or all of whose criteria the total cap left out. */
     acceptanceCriteriaOmittedIssues?: number[];
+    /** Every fetched linked issue's full, untruncated body, in link order; read for its scope exclusions. */
+    issueBodies?: Array<{ number: number; body: string }>;
 }
 
 function getLabelName(label: ReasoningLevelLabel): string | null {
@@ -278,10 +280,11 @@ export async function fetchLinkedIssueContext(
 
     const bodyHtml = bodyHtmlParts.length > 0 ? bodyHtmlParts.join('\n') : undefined;
     // Every fetched linked issue contributes its criteria, in link order.
-    const { criteria, omittedIssueNumbers } = extractLinkedIssuesAcceptanceCriteria([...issueBodies].map(([number, body]) => ({ number, body })));
+    const bodies = [...issueBodies].map(([number, body]) => ({ number, body }));
+    const { criteria, omittedIssueNumbers } = extractLinkedIssuesAcceptanceCriteria(bodies);
     return {
         context: originalTaskSpec, linkedIssueNumber, linkedIssue, bodyHtml, linkedIssueLabels,
-        acceptanceCriteria: criteria, acceptanceCriteriaOmittedIssues: omittedIssueNumbers,
+        acceptanceCriteria: criteria, acceptanceCriteriaOmittedIssues: omittedIssueNumbers, issueBodies: bodies,
     };
 }
 

@@ -1,7 +1,7 @@
 import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
-import { epicScheduleState, executionEdges, executionLimit, scheduleEpicIssues, skippedPrerequisites, type EpicExecutionMode, type EpicSchedule,
-  type EpicScheduleIssue } from './epicQueueSchedule.js';
+import { epicScheduleState, executionEdges, executionLimit, externalBlockerReason, scheduleEpicIssues, skippedPrerequisites, type EpicExecutionMode,
+  type EpicExternalBlocker, type EpicSchedule, type EpicScheduleIssue } from './epicQueueSchedule.js';
 import { withBlockedEvents, type EpicQueueBlockedResolution } from './epicQueueBlockedEvents.js';
 import { appendRepositoryEvent, type RepositoryEventInput } from '../repositoryEventJournal.js';
 import { epicQueueCompletedEvent } from './epicQueueJournal.js';
@@ -36,6 +36,8 @@ export interface EpicQueueIssue {
   dependsOn: number[];
   /** A skipped graph issue lets its dependents start only when the skip said so. */
   skipSatisfiesDependents: boolean;
+  /** Open issues outside the plan blocking this graph issue (read back from GitHub); empty in the other modes. */
+  externalBlockers: EpicExternalBlocker[];
 }
 
 export interface EpicExecutionQueue {
@@ -99,7 +101,7 @@ type QueueRow = {
 type IssueRow = {
   issue_number: number; position: number; state: EpicQueueIssueState; dispatched_at: number | string | null;
   blocked_kind: EpicQueueBlockedKind | null; blocked_reason: string | null; blocked_at: number | string | null; updated_at: number | string;
-  depends_on?: string | null; skip_satisfies_dependents?: boolean | number | null;
+  depends_on?: string | null; skip_satisfies_dependents?: boolean | number | null; external_blockers?: string | null;
 };
 
 const toNumber = (value: number | string | null): number | null => value === null || value === undefined ? null : Number(value);
@@ -118,6 +120,19 @@ function parseDependsOn(value: string | null | undefined): number[] {
   }
 }
 
+/** The stored external blockers of an issue row; malformed entries are dropped. */
+export function parseExternalBlockers(value: string | null | undefined): EpicExternalBlocker[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap(entry => entry && typeof entry.repository === 'string' && Number.isSafeInteger(entry.number) && Number.isSafeInteger(entry.id)
+      ? [{ repository: entry.repository, number: entry.number, id: entry.id }] : []);
+  } catch {
+    return [];
+  }
+}
+
 export function executionModeOf(row: { mode?: EpicExecutionMode | null; parallel: boolean | number }): EpicExecutionMode {
   return row.mode === 'graph' || row.mode === 'sequential' || row.mode === 'parallel' ? row.mode : row.parallel ? 'parallel' : 'sequential';
 }
@@ -130,6 +145,7 @@ function fromRows(row: QueueRow, rows: IssueRow[], { mergedOutside, runningWitho
     blockedKind: item.blocked_kind, blockedReason: item.blocked_reason, blockedAt: toNumber(item.blocked_at), updatedAt: Number(item.updated_at),
     dependsOn: mode === 'graph' ? parseDependsOn(item.depends_on) : [],
     skipSatisfiesDependents: Boolean(item.skip_satisfies_dependents),
+    externalBlockers: mode === 'graph' ? parseExternalBlockers(item.external_blockers) : [],
   }));
   const parallel = mode === 'parallel';
   // Only a chain has a head; a parallel or graph execution has a set of in-flight issues.
@@ -160,13 +176,26 @@ function latestBlocked(items: EpicQueueIssue[]): EpicQueueIssue | undefined {
     .sort((left, right) => (right.blockedAt ?? 0) - (left.blockedAt ?? 0) || right.position - left.position)[0];
 }
 
+/** Clients known to have the `external_blockers` column; a missing column is checked again (a migration may add it). */
+const externalBlockersColumn = new WeakSet<object>();
+
+/** Whether the issue rows record external blockers; a database migrated before them reads none. */
+export async function hasExternalBlockersColumn(database: Knex): Promise<boolean> {
+  const client = database.client as object;
+  if (externalBlockersColumn.has(client)) return true;
+  const present = await database.schema.hasColumn(EPIC_QUEUE_ISSUES, 'external_blockers');
+  if (present) externalBlockersColumn.add(client);
+  return present;
+}
+
 export async function getEpicExecutionQueue(draftId: string, { database = db }: { database?: Knex } = {}): Promise<EpicExecutionQueue | null> {
   const row = await database('epic_execution_queues').where({ draft_id: draftId }).first<QueueRow | undefined>();
   if (!row) return null;
   const graph = executionModeOf(row) === 'graph';
+  const external = graph && await hasExternalBlockersColumn(database);
   const items = await database(EPIC_QUEUE_ISSUES).where({ draft_id: draftId, execution_id: row.execution_id })
     .orderBy('position').select<IssueRow[]>('issue_number', 'position', 'state', 'dispatched_at', 'blocked_kind', 'blocked_reason', 'blocked_at',
-      'updated_at', 'skip_satisfies_dependents', ...(graph ? ['depends_on'] : []));
+      'updated_at', 'skip_satisfies_dependents', ...(graph ? ['depends_on'] : []), ...(external ? ['external_blockers'] : []));
   return fromRows(row, items, graph
     ? { mergedOutside: await mergedOutsidePrerequisites(database, draftId, items), runningWithoutClaim: await runningUnclaimedIssues(database, draftId, items) }
     : { mergedOutside: [], runningWithoutClaim: [] });
@@ -219,7 +248,8 @@ export function epicScheduleIssues(queue: EpicExecutionQueue): EpicScheduleIssue
   return queue.items.map((item, index) => ({ issueNumber: item.issueNumber, position: item.position, state: item.state,
     dependsOn: edges[index], inFlight: !isSettled(item) && (item.dispatchedAt !== null || item.state === 'dispatched' || inProgress.has(item.issueNumber)),
     // A chain always moves on past a skipped issue; a graph only when the skip said so.
-    satisfiesDependents: queue.mode !== 'graph' || item.skipSatisfiesDependents }));
+    satisfiesDependents: queue.mode !== 'graph' || item.skipSatisfiesDependents,
+    externalBlockers: queue.mode === 'graph' ? item.externalBlockers : [] }));
 }
 
 /** The execution's current schedule, including the issues that run without a queue claim. */
@@ -240,16 +270,20 @@ export function summarizeEpicQueue(queue: EpicExecutionQueue | null) {
     executionMode: queue.mode, maxParallel: executionLimit(queue.mode, queue.maxParallel),
     issueStates: queue.items.map((item, index) => {
       const waitingOn = schedule.waiting.get(item.issueNumber) ?? [];
+      const external = schedule.waitingExternal.get(item.issueNumber) ?? [];
       const blocked = item.state === 'blocked';
       const skipped = skippedPrerequisites(waitingOn, scheduled);
       return { issue: item.issueNumber, state: item.state,
-        blockedKind: blocked ? item.blockedKind : null, blockedReason: blocked ? item.blockedReason : null,
+        // An issue held only by open issues outside the plan explains that as its blocked reason.
+        blockedKind: blocked ? item.blockedKind : null, blockedReason: blocked ? item.blockedReason : externalBlockerReason(external),
         // waiting (on waitingOn), ready, in_flight, done, skipped or blocked.
         schedule: epicScheduleState(scheduled[index], schedule),
         dependsOn: scheduled[index].dependsOn,
         waitingOn,
         // Prerequisites skipped without satisfying their dependents: this issue starts only once they are skipped as satisfied.
         ...(skipped.length ? { waitingOnSkipped: skipped } : {}),
+        // Open issues outside the plan (GitHub "blocked by" links) this issue waits for.
+        ...(external.length ? { waitingOnExternal: external.map(({ repository, number }) => ({ repository, number })) } : {}),
         ...(item.state === 'skipped' && queue.mode === 'graph' ? { skipSatisfiesDependents: item.skipSatisfiesDependents } : {}) };
     }) };
 }
@@ -259,12 +293,16 @@ export function summarizeEpicQueue(queue: EpicExecutionQueue | null) {
  * or graph execution dispatched only its first issue (the one that establishes the epic branch).
  */
 export function initialIssueRows(input: { draftId: string; executionId: string; issues: number[]; parallel: boolean;
-  ready: boolean; headStartedAt: number | null; timestamp: number; dependsOn?: ReadonlyMap<number, readonly number[]> }) {
+  ready: boolean; headStartedAt: number | null; timestamp: number; dependsOn?: ReadonlyMap<number, readonly number[]>;
+  externalBlockers?: ReadonlyMap<number, readonly EpicExternalBlocker[]> }) {
+  // The column is written only when some issue has an external blocker, so executions without one need no schema change.
+  const external = input.externalBlockers && [...input.externalBlockers.values()].some(blockers => blockers.length) ? input.externalBlockers : null;
   return input.issues.map((issueNumber, position) => {
     const dispatchedAt = input.parallel ? input.timestamp : position === 0 ? input.headStartedAt : null;
     const setup = !input.ready && !input.parallel && position === 0;
     return {
       ...(input.dependsOn ? { depends_on: JSON.stringify([...(input.dependsOn.get(issueNumber) ?? [])]) } : {}),
+      ...(external ? { external_blockers: JSON.stringify([...(external.get(issueNumber) ?? [])]) } : {}),
       draft_id: input.draftId, execution_id: input.executionId, issue_number: issueNumber, position,
       state: setup ? 'blocked' : dispatchedAt === null ? 'pending' : 'dispatched', dispatched_at: dispatchedAt,
       blocked_kind: setup ? 'setup_not_ready' : null, blocked_reason: setup ? SETUP_PENDING_REASON : null,

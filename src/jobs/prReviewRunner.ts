@@ -64,6 +64,8 @@ export interface RunReviewsContext {
     originalTaskSpec: string;
     /** Formatted follow-up requests ProPR accepted and completed on this PR. */
     authorizedFollowups?: string;
+    /** Binding scope exclusions of the linked issues and plan (see `reviewScopeExclusions.ts`); absent without any. */
+    scopeExclusions?: string;
     /** Epic plan and progress; set only for an epic PR whose plan resolved. */
     epicPlan?: string;
     /** Epic seam files and unreviewed commits; set only for an epic review whose GitHub reads succeeded. */
@@ -166,6 +168,7 @@ function reviewPromptOptions(ctx: RunReviewsContext, sinceReviewOptions: Partial
     return {
         pullRequestNumber: ctx.pullRequestNumber, combinedCommentBody: ctx.combinedCommentBody, commentHistory: ctx.commentHistory,
         originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria,
+        ...(ctx.scopeExclusions && { scopeExclusions: ctx.scopeExclusions }),
         acceptanceCriteriaOmittedIssues: ctx.acceptanceCriteriaOmittedIssues, repoOwner: ctx.repoOwner, repoName: ctx.repoName,
         instructions: ctx.commandInstructions, fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
         checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
