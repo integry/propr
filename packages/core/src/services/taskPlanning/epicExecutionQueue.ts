@@ -26,6 +26,7 @@ import { epicQueueAdvancedEvent, epicQueueFinalizationFailedEvent, epicQueueStar
 import { deliverPendingPlanSpendCeilingNotifications, gatePlanDispatch } from './planSpendCeiling.js';
 import { reconcilePlanLandings, type LookupLandingPullRequest } from './planLandingSweep.js';
 import { reconcileEpicTrackingIssueClosures } from './epicTrackingIssueClosure.js';
+import { startReadyWaitingPlans } from './planWaitingStart.js';
 
 export * from './epicQueueState.js';
 export * from './epicQueueSchedule.js';
@@ -406,6 +407,9 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
   // Tracking issues of landed plans whose closure failed: a landing notifies its subscribers only once.
   await reconcileEpicTrackingIssueClosures({ database });
+  // Waiting plans whose prerequisites have all landed but whose landing hook never started them.
+  await startReadyWaitingPlans({ database })
+    .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to start waiting plans'));
   let reconciled = 0;
   for (const queue of queues) {
     try {

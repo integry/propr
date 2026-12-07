@@ -57,6 +57,22 @@ export const PlanSpendPauseDetails = component('PlanSpendPauseDetails', z.object
 
 const pauseReason = z.string().nullable().describe('`spend_ceiling` when the plan spend ceiling paused the plan; null for a manual pause or a plan that is not paused.');
 
+export const PlanPrerequisite = component('PlanPrerequisite', z.object({
+  planId: z.string(),
+  name: z.string().nullable(),
+  repository: z.string().describe('`owner/repo` of the prerequisite plan; it may differ from the plan\'s.'),
+  landedAt: z.string().nullable().describe('When the prerequisite landed in its base branch; null while it has not.'),
+}), 'A plan that must land before this plan starts.');
+
+export const PlanWaitingStart = component('PlanWaitingStart', z.object({
+  waiting: z.literal(true),
+  source: z.enum(['mcp', 'rest']).describe('Where the start was requested: MCP `implement_plan` or the execution-queue route.'),
+  requestedAt: z.string().nullable(),
+  requestedBy: z.string().nullable().describe('GitHub login of the user who requested the start.'),
+  waitingFor: z.array(PlanPrerequisite).describe('The prerequisites that have not landed yet.'),
+  issues: z.array(z.number().int()).nullable().describe('The issues the stored start selects; null when it names none (an execution-queue start queues every pending issue).'),
+}), 'A start stored while a prerequisite plan had not landed. It runs, through the path it was requested on, when the last prerequisite lands.');
+
 export const PlannerDraft = component('PlannerDraft', z.object({
   draft_id: z.string(), repository: z.string(), name: z.string().nullable(),
   status: z.string(),
@@ -68,6 +84,8 @@ export const PlannerDraft = component('PlannerDraft', z.object({
   preflight: PlanPreflightReport.nullable().describe('For a published plan that has not finished and still has pending issues; null otherwise.'),
   landedAt: z.string().nullable().describe('When the plan\'s work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not.'),
   epicTrackingIssue: z.number().int().nullable().describe('The plan\'s GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one.'),
+  dependsOnPlans: z.array(PlanPrerequisite).describe('The plans that must land before this plan starts, with whether each has landed.'),
+  waitingStart: PlanWaitingStart.nullable().describe('The start stored while a prerequisite had not landed; null when the plan is not waiting.'),
 }).loose(), 'A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.');
 
 export const PlanPauseState = component('PlanPauseState', z.object({
@@ -116,3 +134,33 @@ export const PlanBaseBranchRefusal = component('PlanBaseBranchRefusal', z.object
 
 export const PlanImplementRefusal = component('PlanImplementRefusal', z.union([PlanStartRefusal, PlanSpendCeilingRefusal, PlanBaseBranchRefusal]),
   'A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state.');
+
+export const UpdatePlannerDraftRequest = component('UpdatePlannerDraftRequest', z.object({
+  name: z.string().optional(),
+  initial_prompt: z.string().optional(),
+  plan_json: z.array(z.record(z.string(), z.unknown())).nullable().optional(),
+  context_config: z.record(z.string(), z.unknown()).optional(),
+  chat_history: z.array(z.unknown()).optional(),
+  status: z.string().optional(),
+  dependsOnPlans: z.array(z.uuid()).max(20).optional()
+    .describe('Replaces the plan\'s prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started.'),
+}).loose(), 'Fields of a plan to change; omitted fields keep their value.');
+
+export const PlanPrerequisiteRefusal = component('PlanPrerequisiteRefusal', z.object({
+  error: z.string(),
+  code: z.enum(['PLAN_PREREQUISITE_SELF', 'PLAN_PREREQUISITE_CYCLE', 'PLAN_PREREQUISITE_NOT_FOUND', 'PLAN_PREREQUISITE_LIMIT', 'PLAN_ALREADY_STARTED', 'PLAN_START_IN_PROGRESS', 'PLAN_HAS_DEPENDENTS']),
+  details: z.record(z.string(), z.unknown()).optional().describe('`cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion.'),
+}), 'A refused prerequisite change or plan deletion.');
+
+export const PlanWaitingStartResponse = component('PlanWaitingStartResponse', z.object({
+  status: z.literal('waiting'),
+  waiting: z.literal(true),
+  waitingFor: z.array(PlanPrerequisite),
+  replaced: z.boolean().describe('True when this request replaced a start that was already waiting.'),
+  requestedAt: z.string(),
+}), 'Nothing was started: a prerequisite plan has not landed. The request is stored and runs when the last prerequisite lands.');
+
+export const CancelPlanWaitingStartResponse = component('CancelPlanWaitingStartResponse', z.object({
+  cancelled: z.boolean().describe('False when no start was waiting.'),
+  waitingStart: PlanWaitingStart.nullable(),
+}), 'The waiting start was removed; the plan is as it was before the start was requested.');

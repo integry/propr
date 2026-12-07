@@ -256,6 +256,13 @@ export interface AutomationExtensions {
   skills: string[];
 }
 
+/** The waiting start was removed; the plan is as it was before the start was requested. */
+export interface CancelPlanWaitingStartResponse {
+  /** False when no start was waiting. */
+  cancelled: boolean;
+  waitingStart: PlanWaitingStart | null;
+}
+
 /** Version and capability metadata used for client compatibility negotiation. */
 export interface Compatibility {
   /** ProPR release version of the API server. */
@@ -1319,6 +1326,26 @@ export interface PlanPreflightReport {
   };
 }
 
+/** A plan that must land before this plan starts. */
+export interface PlanPrerequisite {
+  planId: string;
+  name: string | null;
+  /** `owner/repo` of the prerequisite plan; it may differ from the plan's. */
+  repository: string;
+  /** When the prerequisite landed in its base branch; null while it has not. */
+  landedAt: string | null;
+}
+
+/** A refused prerequisite change or plan deletion. */
+export interface PlanPrerequisiteRefusal {
+  error: string;
+  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_START_IN_PROGRESS" | "PLAN_HAS_DEPENDENTS";
+  /** `cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion. */
+  details?: {
+    [key: string]: unknown;
+  };
+}
+
 /** A resume refused because the plan, paused by its spend ceiling, still spent at least the ceiling. */
 export interface PlanResumeRefusal {
   /** Names the spend and the ceiling. */
@@ -1390,6 +1417,30 @@ export interface PlanSpendPauseDetails {
 /** A refused start: `PlanPreflightRefusal` when the preflight refused it, otherwise the plain `{ "error": "…" }` of a plan or queue conflict. */
 export type PlanStartRefusal = PlanPreflightRefusal | LegacyError;
 
+/** A start stored while a prerequisite plan had not landed. It runs, through the path it was requested on, when the last prerequisite lands. */
+export interface PlanWaitingStart {
+  waiting: true;
+  /** Where the start was requested: MCP `implement_plan` or the execution-queue route. */
+  source: "mcp" | "rest";
+  requestedAt: string | null;
+  /** GitHub login of the user who requested the start. */
+  requestedBy: string | null;
+  /** The prerequisites that have not landed yet. */
+  waitingFor: PlanPrerequisite[];
+  /** The issues the stored start selects; null when it names none (an execution-queue start queues every pending issue). */
+  issues: number[] | null;
+}
+
+/** Nothing was started: a prerequisite plan has not landed. The request is stored and runs when the last prerequisite lands. */
+export interface PlanWaitingStartResponse {
+  status: "waiting";
+  waiting: true;
+  waitingFor: PlanPrerequisite[];
+  /** True when this request replaced a start that was already waiting. */
+  replaced: boolean;
+  requestedAt: string;
+}
+
 /** A plan draft with its parsed plan, configuration, spend and, once published, its start preflight. */
 export interface PlannerDraft {
   draft_id: string;
@@ -1411,6 +1462,10 @@ export interface PlannerDraft {
   landedAt: string | null;
   /** The plan's GitHub tracking issue (created when an epic plan starts with `epic_tracking_issue_enabled` on); null without one. */
   epicTrackingIssue: number | null;
+  /** The plans that must land before this plan starts, with whether each has landed. */
+  dependsOnPlans: PlanPrerequisite[];
+  /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
+  waitingStart: PlanWaitingStart | null;
   [key: string]: unknown;
 }
 
@@ -2424,6 +2479,23 @@ export interface UpdateExecutionSettingsRequest {
   maxPlanCostUsd?: number | null;
 }
 
+/** Fields of a plan to change; omitted fields keep their value. */
+export interface UpdatePlannerDraftRequest {
+  name?: string;
+  initial_prompt?: string;
+  plan_json?: {
+    [key: string]: unknown;
+  }[] | null;
+  context_config?: {
+    [key: string]: unknown;
+  };
+  chat_history?: unknown[];
+  status?: string;
+  /** Replaces the plan's prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started. */
+  dependsOnPlans?: string[];
+  [key: string]: unknown;
+}
+
 /** Query parameters of `deleteTask`, `deleteTaskLegacyPath`. */
 export interface DeleteTaskQuery {
   /** Delete even when the task is still active. */
@@ -2508,7 +2580,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2551,7 +2623,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

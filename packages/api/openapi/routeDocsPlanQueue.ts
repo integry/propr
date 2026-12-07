@@ -1,7 +1,7 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
   EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlanStartRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
-import { ExecutionSettings, PlannerDraft, PlanPauseState, PlanImplementRefusal, PlanResumeRefusal, UpdateExecutionSettingsRequest } from './schemasPlanSpend.js';
+import { CancelPlanWaitingStartResponse, ExecutionSettings, PlannerDraft, PlanPauseState, PlanImplementRefusal, PlanPrerequisiteRefusal, PlanResumeRefusal, PlanWaitingStartResponse, UpdateExecutionSettingsRequest, UpdatePlannerDraftRequest } from './schemasPlanSpend.js';
 import type { RouteDoc } from './types.js';
 
 const PLAN_ID = 'The plan (draft) id.';
@@ -27,7 +27,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'GET /api/planner/drafts/:id': {
     operationId: 'getPlannerDraft',
     summary: 'Read a plan',
-    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan\'s `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report.',
+    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan\'s `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report. `dependsOnPlans` lists the plans that must land before this one starts (each with `name`, `repository` and `landedAt`); `waitingStart` is the start stored while one of them had not landed, or null.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     responses: {
@@ -37,15 +37,56 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
       404: { description: 'The plan does not exist.' },
     },
   },
+  'PUT /api/planner/drafts/:id': {
+    operationId: 'updatePlannerDraft',
+    summary: 'Update a plan',
+    description: 'Changes the given fields of the plan. `dependsOnPlans` replaces its prerequisites, the plans that must land before it starts; they may be in other repositories and must be your own plans. They can be changed until the plan starts. A plan cannot depend on itself (400 `PLAN_PREREQUISITE_SELF`), and a change that would create a cycle is refused (409 `PLAN_PREREQUISITE_CYCLE` with `details.cycle`); nothing is changed then.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    requestBody: { schema: UpdatePlannerDraftRequest },
+    responses: {
+      200: { description: 'The plan after the update, with `dependsOnPlans`.' },
+      400: { description: 'A field is invalid, or the plan would depend on itself.', schema: PlanPrerequisiteRefusal },
+      403: { description: 'The plan belongs to another user.' },
+      404: { description: 'The plan, or a prerequisite plan, does not exist or is not yours.', schema: PlanPrerequisiteRefusal },
+      409: { description: 'Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), or a start of it is under way (`PLAN_START_IN_PROGRESS`).', schema: PlanPrerequisiteRefusal },
+    },
+  },
+  'DELETE /api/planner/drafts/:id': {
+    operationId: 'deletePlannerDraft',
+    summary: 'Delete a plan',
+    description: 'Deletes the plan. A plan another plan lists as a prerequisite is not deleted (409 `PLAN_HAS_DEPENDENTS`, with `details.dependents`); remove it from their prerequisites first.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    responses: {
+      204: { description: 'The plan was deleted.' },
+      403: { description: 'The plan belongs to another user.' },
+      404: { description: 'The plan does not exist.' },
+      409: { description: 'Another plan depends on this plan.', schema: PlanPrerequisiteRefusal },
+    },
+  },
+  'DELETE /api/planner/drafts/:id/pending-start': {
+    operationId: 'cancelPlanWaitingStart',
+    summary: 'Cancel a plan\'s waiting start',
+    description: 'Removes the start stored while a prerequisite plan had not landed; nothing is dispatched and the plan is as it was before. `cancelled` is false when no start was waiting, or when its prerequisites have landed and the automatic start is already running.',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    responses: {
+      200: { description: 'The waiting start is gone.', schema: CancelPlanWaitingStartResponse },
+      403: { description: 'The plan belongs to another user.' },
+      404: { description: 'The plan does not exist.' },
+    },
+  },
   'POST /api/planner/drafts/:id/issues/:issueNumber/implement': {
     operationId: 'implementPlanIssue',
     summary: 'Start a plan issue',
-    description: 'Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue\'s run cap is lowered to the remaining plan budget. The plan\'s work targets its base branch (`baseBranch` in the plan configuration, else the repository default branch); a base branch that does not exist yet is created from the head of the default branch before anything is dispatched, and one that cannot be created refuses the start (409 `PLAN_BASE_BRANCH_UNAVAILABLE`). The response names the base branch in use as `baseBranch`.',
+    description: 'Starts the issue. With `useEpic` or `autoMerge` (from the body or the plan settings) the remaining pending issues are queued behind it and a deterministic preflight runs first: more issues than `plan_unattended_max_issues`, an issue without acceptance criteria the review can parse, or a dependency neither selected nor merged refuse the start (409 `PREFLIGHT_FAILED`) unless `acknowledgePreflight` is true. Warnings (short body, graph without dependencies, no spend ceiling) never refuse; a start that ran the preflight returns it as `preflight`. A single issue started without either option runs no preflight. `maxPlanCostUsd` stores the plan spend ceiling first; every start of a plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`), and under a ceiling the started issue\'s run cap is lowered to the remaining plan budget. The plan\'s work targets its base branch (`baseBranch` in the plan configuration, else the repository default branch); a base branch that does not exist yet is created from the head of the default branch before anything is dispatched, and one that cannot be created refuses the start (409 `PLAN_BASE_BRANCH_UNAVAILABLE`). The response names the base branch in use as `baseBranch`. While one of the plan\'s prerequisite plans (`dependsOnPlans`) has not landed nothing starts: the request is stored (replacing one already stored), the answer is 202 `waiting`, and the stored request runs through this route when the last prerequisite lands.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID, issueNumber: 'GitHub issue number of a plan issue.' },
     requestBody: { schema: ImplementPlanIssueRequest },
     responses: {
       200: { description: 'The issue was started; `baseBranch` names the base branch in use, and `preflight` is present when the start ran one.' },
+      202: { description: 'A prerequisite plan has not landed; the start is stored and waits.', schema: PlanWaitingStartResponse },
       400: { description: 'The body is invalid.' },
       409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`, listing every error and warning), by the plan spend ceiling (`PLAN_SPEND_CEILING_REACHED` with `spendCeiling`), by a plan base branch that could not be created (`PLAN_BASE_BRANCH_UNAVAILABLE` with `baseBranch`), or by the plan or queue state (only `error`).', schema: PlanImplementRefusal },
     },
@@ -89,12 +130,13 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/planner/drafts/:id/execution-queue': {
     operationId: 'queueRemainingPlanIssues',
     summary: 'Queue the remaining plan issues behind the running ones',
-    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors.',
+    description: 'Queues every pending issue behind the issues in flight (epic or auto-merge only), after the same preflight as an unattended start; `acknowledgePreflight: true` overrides its errors. While one of the plan\'s prerequisite plans (`dependsOnPlans`) has not landed nothing is queued: the request is stored (replacing one already stored) and the answer is 202 `waiting` with the prerequisites it waits for. Before storing it the route checks that the start would chain (epic or auto-merge) and that the plan has pending issues. When the last one lands, the requester\'s access is checked again (a revoked membership refuses it with `ACCESS_REVOKED`) and the stored request runs as if it were sent then; when nothing is running then, it starts the plan instead: the first pending issue is implemented with the stored settings and the remaining ones are queued behind it. A refusal leaves the plan not waiting, with one Inbox notification and one `plan` / `start_refused` event. `DELETE …/pending-start` cancels it until the automatic start begins.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     requestBody: { schema: QueueRemainingRequest },
     responses: {
       200: { description: 'The issues were queued; `preflight` reports what the check found.' },
+      202: { description: 'A prerequisite plan has not landed; the start is stored and waits.', schema: PlanWaitingStartResponse },
       409: { description: 'Refused: by the preflight (`PREFLIGHT_FAILED` with `preflight`), or by the plan or queue state, for example no pending issues (only `error`).', schema: PlanStartRefusal },
     },
   },

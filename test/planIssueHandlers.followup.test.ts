@@ -49,6 +49,8 @@ await mock.module('@propr/core', {
     getAuthenticatedOctokit: mockGetAuthenticatedOctokit,
     getEpicExecutionQueue: async () => null,
     summarizeEpicQueue: () => null,
+    // No prerequisite plans: every start goes ahead.
+    gateWaitingPlanStart: async () => ({ waiting: false }),
     storeIssueCostCapOverride: async () => undefined,
     // Unattended starts run the plan preflight; these fixtures pass it.
     evaluatePlanPreflight: async () => ({ ok: true, errors: [], warnings: [], assumes: { issues: [], executionMode: 'sequential' } }),
