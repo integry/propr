@@ -148,8 +148,13 @@ export async function settleEpicMergeHandoffOnClose(
     const headBranch = payload.pull_request.head?.ref;
     if (!headBranch || !isEpicBranch(headBranch)) return;
     const target = { repository: payload.repository.full_name, prNumber: payload.pull_request.number };
+    const pull = payload.pull_request as PullRequestEvent['pull_request'] & { merge_commit_sha?: string | null; merged_at?: string | null };
     const settlement = payload.pull_request.merged
-        ? { merged: true as const }
+        ? { merged: true as const, landing: {
+            baseBranch: pull.base.ref,
+            mergeSha: typeof pull.merge_commit_sha === 'string' ? pull.merge_commit_sha : null,
+            mergedAt: typeof pull.merged_at === 'string' ? pull.merged_at : null,
+        } }
         : { merged: false as const, detail: 'The epic pull request was closed without merging.' };
     const settled = await settleEpicMergeHandoff(target, settlement, { redis: getUltrafixStateRedis(), log: correlatedLogger });
     if (settled?.recorded) correlatedLogger.info({ ...target, result: settled.result }, 'Epic merge handoff settled');

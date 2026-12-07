@@ -1048,6 +1048,11 @@
         "ceilingUsd": "number",
         "source": "string"
       },
+      "plan.landed": {
+        "baseBranch": "string | null",
+        "epicPrNumber": "number | null",
+        "mergeSha": "string | null"
+      },
       "task.queued": {
         "taskId": "string",
         "kind": "\"automation\" | \"follow-up\" | \"implementation\" | \"merge-conflict\" | \"review\"",

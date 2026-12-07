@@ -789,7 +789,12 @@ export * from './services/taskPlanning/epicQueueHumanMerge.js';
 export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
-export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis, type EpicMergeHandoffSettlement } from './services/taskPlanning/epicMergeHandoff.js';
+export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis, type EpicMergeHandoffSettlement, type EpicMergeLanding } from './services/taskPlanning/epicMergeHandoff.js';
+export {
+    subscribePlanLanded, clearPlanLandedSubscribers, recordPlanLanding, recordEpicPullRequestLanding, recordNonEpicPlanLanding,
+    planUsesEpic, type PlanLanding, type PlanLandedSubscriber,
+} from './services/taskPlanning/planLanding.js';
+export { reconcilePlanLandings, type LookupLandingPullRequest, type LandingPullRequest } from './services/taskPlanning/planLandingSweep.js';
 export {
     recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
     epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,

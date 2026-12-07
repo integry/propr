@@ -239,6 +239,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       parsedDraft.spend = await readPlanSpendForResponse(draft.draft_id, db!);
       Object.assign(parsedDraft, await readPlanPauseAndCeiling(draft, db!, (parsedDraft.spend as { totalUsd?: number } | null)?.totalUsd));
       parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
+      parsedDraft.landedAt = draft.landed_at ?? null;
 
       res.json(parsedDraft);
     } catch (error) {

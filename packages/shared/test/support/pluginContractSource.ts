@@ -38,6 +38,7 @@ export const PLUGIN_EVENT_PAYLOAD_INTERFACES: Record<string, string> = {
   'epic_queue.finalization_failed': 'EpicQueueFinalizationFailedEventPayload',
   'epic_queue.finalized': 'EpicQueueFinalizedEventPayload',
   'plan_issue.status_changed': 'PlanIssueStatusChangedEventPayload',
+  'plan.landed': 'PlanLandedEventPayload',
   'task.queued': 'TaskEventPayload',
   'task.started': 'TaskEventPayload',
   'task.completed': 'TaskTerminalEventPayload',
