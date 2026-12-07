@@ -21,7 +21,7 @@ import { db } from '../db/connection.js';
 import { recordPlanEpicPullRequest } from '../services/taskPlanning/planSpendSources.js';
 import { settleEpicMergeHandoff } from '../services/taskPlanning/epicMergeHandoff.js';
 import type { PlanIssue } from '../config/planIssueManager.js';
-import { buildEpicPRBody, fetchIssueDetails, loadEpicBodyIssueNumbers, storedEpicTrackingIssue, syncEpicTrackingIssue } from './epicPRBody.js';
+import { buildEpicPRBody, fetchIssueDetails, linkEpicPRFromTrackingIssue, loadEpicBodyIssueNumbers, storedEpicTrackingIssue } from './epicPRBody.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
 
 interface PlanDetails {
@@ -504,8 +504,8 @@ async function createEpicPR(
         planName: planDetails?.planName
     }, 'Epic PR created after child PR merge');
     requestPullRequestStatusSync(repository, prResponse.data.number);
-    // The tracking issue links the epic PR once it exists.
-    if (planDetails?.trackingIssue) await syncEpicTrackingIssue(planDetails.draftId, { log: correlatedLogger, epicPrNumber: prResponse.data.number });
+    // The tracking issue links the epic PR once it exists; the plan records the PR before that sync.
+    if (planDetails) await linkEpicPRFromTrackingIssue(planDetails.draftId, prResponse.data.number, { log: correlatedLogger, record: () => recordEpicPullRequestQuietly(repository, baseBranch, prResponse.data.number, correlatedLogger) });
 
     return { epicPrNumber: prResponse.data.number, carried: false };
 }

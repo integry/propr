@@ -5,10 +5,23 @@ import type logger from '../utils/logger.js';
 import type { EpicProgressOctokit } from './epicMergeEvidence.js';
 import { listChildPullRequests, withTriggeringChildEvidence } from './epicMergeProgress.js';
 import { epicIssuesWithMergedWork } from './epicProgressCount.js';
-import { epicTrackingIssueLine } from '../services/taskPlanning/epicTrackingIssue.js';
+import { epicTrackingIssueLine, syncEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 
 // The epic PR body links the plan's tracking issue, and a new epic PR is linked back from it.
 export { storedEpicTrackingIssue, syncEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
+
+/**
+ * Links a just-opened epic PR from its plan's tracking issue (when the plan has one). The plan
+ * records the PR first (`record`), so a sync that started before the PR opened reads it back after
+ * its own write and restores the link; the sync reads the tracking issue afresh, so one stored
+ * since the caller read the plan is linked too.
+ */
+export async function linkEpicPRFromTrackingIssue(
+    draftId: string, epicPrNumber: number, { record, log }: { record: () => Promise<void>; log: ReturnType<typeof logger.withCorrelation> },
+): Promise<void> {
+    await record();
+    await syncEpicTrackingIssue(draftId, { log, epicPrNumber });
+}
 
 export interface IssueDetails {
     number: number;

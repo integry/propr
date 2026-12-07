@@ -208,9 +208,7 @@ export async function ensureEpicTrackingIssue(
         claimToken = null;
         log.info({ draftId, owner, repo, trackingIssue }, 'Created the epic tracking issue');
 
-        const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: issues.map(issue => issue.number) }, log);
-        if (attached.length) await storeAttached(database, draftId, attached, log);
-        if (epicPrNumber) await linkTrackingIssueInEpicPR(request, { owner, repo, epicPrNumber, trackingIssue }, log);
+        await completeCreatedTrackingIssue({ draftId, owner, repo, trackingIssue, issues, epicPrNumber }, { ...deps, database, request, log });
         return trackingIssue;
     } catch (error) {
         // The creation stays pending (when it was attempted): a later start reconciles it before creating another.
@@ -218,6 +216,25 @@ export async function ensureEpicTrackingIssue(
         if (claimToken) await releaseClaim(database, draftId, claimToken, { settled: false, log });
         return null;
     }
+}
+
+/**
+ * Attaches the plan's issues to a just-created tracking issue and links the epic PR. The body was
+ * written with the epic PR read before the creation: one opened since then found no tracking issue
+ * to link (it was not stored yet), so the recorded epic PR is read again and the body brought up to it.
+ */
+async function completeCreatedTrackingIssue(
+    { draftId, owner, repo, trackingIssue, issues, epicPrNumber }:
+        { draftId: string; owner: string; repo: string; trackingIssue: number; issues: ReadonlyArray<{ number: number }>; epicPrNumber: number | null },
+    deps: EpicTrackingIssueDeps & { database: Knex; request: TrackingIssueRequest; log: Log },
+): Promise<void> {
+    const { database, request, log } = deps;
+    const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: issues.map(issue => issue.number) }, log);
+    if (attached.length) await storeAttached(database, draftId, attached, log);
+    const recordedEpicPR = positiveInteger(parseContext((await readDraft(database, draftId))?.context_config).epicPrNumber);
+    if (recordedEpicPR !== epicPrNumber) await syncEpicTrackingIssue(draftId, deps);
+    const linkedEpicPR = recordedEpicPR ?? epicPrNumber;
+    if (linkedEpicPR) await linkTrackingIssueInEpicPR(request, { owner, repo, epicPrNumber: linkedEpicPR, trackingIssue }, log);
 }
 
 /**
@@ -319,8 +336,8 @@ const sameIssues = (a: ReadonlyArray<{ number: number; done: boolean }>, b: Read
  *
  * Runs after every plan issue merge or closure, so the task list follows merged work also where
  * it is the only progress (sub-issues unavailable). Each rewrite re-reads the plan issues once it
- * is written and writes again when they changed meanwhile, so of two concurrent syncs the last
- * write carries both changes.
+ * is written, with the epic PR the plan records, and writes again when either changed meanwhile,
+ * so of two concurrent syncs the last write carries both changes.
  */
 export async function syncEpicTrackingIssue(
     draftId: string, deps: Omit<EpicTrackingIssueDeps, 'enabled'> & { /** An epic PR just opened, before the plan records it. */ epicPrNumber?: number } = {},
@@ -342,7 +359,9 @@ export async function syncEpicTrackingIssue(
             const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: missing }, log);
             if (attached.length) await storeAttached(database, draftId, attached, log);
         }
-        const epicPrNumber = positiveInteger(deps.epicPrNumber) ?? positiveInteger(context.epicPrNumber);
+        // An epic PR this caller just opened wins over the plan's record, which may still name an earlier one.
+        const linkedEpicPR = (stored: unknown) => positiveInteger(deps.epicPrNumber) ?? positiveInteger(parseContext(stored).epicPrNumber);
+        let epicPrNumber = linkedEpicPR(draft.context_config);
         for (let pass = 1; pass <= SYNC_MAX_PASSES; pass++) {
             try {
                 await request('PATCH /repos/{owner}/{repo}/issues/{issue_number}', {
@@ -353,9 +372,13 @@ export async function syncEpicTrackingIssue(
                 log.warn({ draftId, trackingIssue, error: (error as Error)?.message }, 'Could not update the epic tracking issue body');
                 return;
             }
-            const current = await readPlanIssues(database, draftId);
-            if (sameIssues(current, issues)) return;
+            // Read back what the body must show: a sync started before the epic PR opened would
+            // otherwise leave its stale "not opened yet" over the link a concurrent sync wrote.
+            const [current, stored] = await Promise.all([readPlanIssues(database, draftId), readDraft(database, draftId)]);
+            const currentEpicPR = linkedEpicPR(stored?.context_config);
+            if (sameIssues(current, issues) && currentEpicPR === epicPrNumber) return;
             issues = current;
+            epicPrNumber = currentEpicPR;
         }
     } catch (error) {
         log.warn({ draftId, error: (error as Error)?.message }, 'Could not sync the epic tracking issue');

@@ -29,7 +29,13 @@ const SAFE_CONTEXT_CONFIG = "CASE WHEN json_valid(context_config) THEN context_c
 /** A plan whose closure failed is retried at most this often by the sweep. */
 const SWEEP_RECHECK_MS = 5 * 60 * 1000;
 const SWEEP_BATCH = 20;
+/** Owed closures read per sweep, continuing after the last one examined (see {@link reconcileEpicTrackingIssueClosures}). */
+const SWEEP_WINDOW = 500;
 const lastAttempt = new Map<string, number>();
+/** The last owed closure a sweep examined: the next sweep continues after it, wrapping around to the oldest. */
+let sweepCursor: { landedAt: string; draftId: string } | null = null;
+
+type OwedClosure = { draft_id: string; repository: string; landed_at: string };
 
 async function markClosed(database: Knex, draftId: string): Promise<void> {
     await updateContext(database, draftId, context => context[CLOSED_KEY] ? null : { ...context, [CLOSED_KEY]: true });
@@ -98,25 +104,43 @@ export async function closeEpicTrackingIssueOnLanding(
     }
 }
 
+/** Owed closures in landing order, `after` (exclusive) or up to `through` (inclusive) a position in it. */
+async function readOwedClosures(
+    database: Knex, { after, through, limit }: { after?: typeof sweepCursor; through?: typeof sweepCursor; limit: number },
+): Promise<OwedClosure[]> {
+    const query = database('task_drafts')
+        .whereNotNull('landed_at')
+        .where(owed => owed
+            .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NOT NULL`)
+            .orWhereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CREATION_PENDING_KEY}') IS NOT NULL`))
+        .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CLOSED_KEY}') IS NULL`);
+    if (after) query.where(later => later.where('landed_at', '>', after.landedAt)
+        .orWhere(same => same.where('landed_at', after.landedAt).where('draft_id', '>', after.draftId)));
+    if (through) query.where(earlier => earlier.where('landed_at', '<', through.landedAt)
+        .orWhere(same => same.where('landed_at', through.landedAt).where('draft_id', '<=', through.draftId)));
+    return await query.orderBy('landed_at').orderBy('draft_id').limit(limit)
+        .select('draft_id', 'repository', 'landed_at') as OwedClosure[];
+}
+
 /**
  * Closes the tracking issues still owed by landed plans (a closure that failed, or a landing
  * recorded while this process had no subscriber). Bounded per run; each plan retried at most
  * once per few minutes. Never throws.
+ *
+ * Each sweep continues after the last owed closure the previous one examined and wraps around to
+ * the oldest, so closures that keep failing (a repository the installation lost access to) cannot
+ * hold the window and starve newer ones: every owed closure is attempted in turn.
  */
 export async function reconcileEpicTrackingIssueClosures(deps: EpicTrackingIssueClosureDeps = {}): Promise<{ checked: number; closed: number }> {
     const database = deps.database ?? db;
     const log = deps.log ?? logger;
     const timestamp = (deps.now ?? Date.now)();
-    let rows: Array<{ draft_id: string; repository: string }>;
+    let rows: OwedClosure[];
     try {
-        rows = await database('task_drafts')
-            .whereNotNull('landed_at')
-            .where(owed => owed
-                .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NOT NULL`)
-                .orWhereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CREATION_PENDING_KEY}') IS NOT NULL`))
-            .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CLOSED_KEY}') IS NULL`)
-            .orderBy('landed_at').orderBy('draft_id').limit(500)
-            .select('draft_id', 'repository') as Array<{ draft_id: string; repository: string }>;
+        const cursor = sweepCursor;
+        rows = await readOwedClosures(database, { after: cursor, limit: SWEEP_WINDOW });
+        // Past the newest owed closure: wrap around to the oldest, up to where this sweep started.
+        if (cursor && rows.length < SWEEP_WINDOW) rows = rows.concat(await readOwedClosures(database, { through: cursor, limit: SWEEP_WINDOW - rows.length }));
     } catch (error) {
         log.warn({ error: (error as Error)?.message }, 'Could not read landed plans owing an epic tracking issue closure');
         return { checked: 0, closed: 0 };
@@ -125,6 +149,7 @@ export async function reconcileEpicTrackingIssueClosures(deps: EpicTrackingIssue
     let closed = 0;
     for (const row of rows) {
         if (checked >= SWEEP_BATCH) break;
+        sweepCursor = { landedAt: row.landed_at, draftId: row.draft_id };
         const previous = lastAttempt.get(row.draft_id);
         if (previous !== undefined && timestamp - previous < SWEEP_RECHECK_MS) continue;
         lastAttempt.set(row.draft_id, timestamp);
