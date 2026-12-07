@@ -207,6 +207,36 @@ The command checks the cap before it creates anything: with a `--volume-size` ov
 | `--token <token>`, `--backend auto\|flyctl\|api` | `auto` | How to reach Fly |
 | `--out <dir>` | `./propr-fly` | Where generated files go |
 | `--dry-run` | — | Write the files and print the plan only |
+| `--update` | — | Only move the running control-plane Machine to a newer ProPR release, see [Update a running deployment](#update-a-running-deployment) |
+| `--version <x.y.z>` | latest | With `--update`: the stable release to install |
+| `--rollback` | — | With `--update`: switch back to the image recorded before the last update |
+| `--yes` | — | With `--update`: restart even when work is running |
+| `--machine <id>` | the control plane | With `--update`: the Machine to update when the app has several |
+
+## Update a running deployment
+
+Three ways move a deployment to a newer ProPR release. All of them run migrations on boot, and the volume keeps every secret and setting.
+
+- **Settings → About & updates** (one click, administrators who manage the runtime). The instance switches its own Machine to `docker.io/propr/app:<version>` with `POST /v1/apps/<app>/machines/<id>` (`skip_launch: false`), waits for `/health` to report the new version and offers a rollback. It uses the app-scoped deploy token in the `PROPR_FLY_UPDATE_TOKEN` secret, which `propr deploy fly` creates with flyctl, or asks for one (`fly tokens create deploy -a <app>`) and stores it encrypted on the volume. The idle-stop token (`PROPR_FLY_MACHINE_STOP_TOKEN`) is also an app-scoped deploy token and is accepted. The agent-runtime token is never used.
+- **The CLI.** No environment file and no full redeploy:
+
+  ```bash
+  propr deploy fly --update --app my-propr              # the latest stable release
+  propr deploy fly --update --app my-propr --version 0.10.0
+  propr deploy fly --update --app my-propr --rollback   # back to the image before the last update
+  ```
+
+  It finds the control-plane Machine and changes only its ProPR image; Redis, the tunnel, secrets, mounts and services stay as they are. It uses `--token`/`FLY_API_TOKEN`, or the `fly auth login` session when flyctl is installed, and with flyctl it also creates the `PROPR_FLY_UPDATE_TOKEN` secret so later updates work from the UI.
+- **Rerun `propr deploy fly`** with the same flags and environment file. A newer CLI deploys the image from its launcher manifest.
+
+`--update` and the UI apply the same checks:
+
+- Only a newer stable `X.Y.Z` release; a downgrade or a pre-release is refused.
+- Work in progress (agent runs, queued jobs, goals, follow-ups, Connect deliveries) refuses the restart. Confirm in the UI, or pass `--yes`, to interrupt it as any restart does. The CLI reads it from `/api/admin/idle-shutdown` with your `propr login` token and asks for `--yes` when it cannot.
+- The target image must exist on Docker Hub (a registry manifest check) before the Machine is switched.
+- The replaced image is recorded in the Machine metadata (`propr-previous-image`) for a rollback. If `/health` does not report the new version within five minutes, roll back with `--update --rollback`.
+
+The deployment's `fly.toml` (or the repository's, for a dashboard launch) still pins the older image. A later `fly deploy` or dashboard **Deploy** with that pin goes back to it. The newer version already migrated the database, so the older image stops at boot with a message that names this cause and leaves the database unchanged. To keep the new version, redeploy from an up-to-date integry/propr `main`, or rerun `propr deploy fly` with a current CLI.
 
 ## Troubleshooting
 

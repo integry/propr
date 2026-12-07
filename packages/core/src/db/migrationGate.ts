@@ -130,3 +130,18 @@ export async function assertDatabaseNotNewerThanCode(
     const newer = await findNewerMigrations(database, directory, tableName);
     if (newer.length > 0) throw new DatabaseNewerThanCodeError(newer);
 }
+
+/**
+ * The line printed when {@link DatabaseNewerThanCodeError} stops a boot. On
+ * Fly it names the usual cause (#4118): ProPR updated itself from Settings or
+ * `propr deploy fly --update`, then a Deploy from the Fly dashboard (or
+ * `fly deploy`) used a fly.toml that still pins the older image. The database
+ * is left untouched either way.
+ */
+export function describeDatabaseNewerThanCode(error: DatabaseNewerThanCodeError, env: NodeJS.ProcessEnv = process.env): string {
+    if (!env.FLY_APP_NAME?.trim()) return error.message;
+    const image = env.FLY_IMAGE_REF?.trim();
+    return `${error.message} On Fly this happens when a Deploy from the Fly dashboard (or fly deploy) uses a fly.toml that pins an older image${image ? ` (this Machine runs ${image})` : ''} than the one ProPR updated itself to. `
+        + `The database was not changed. Update again from the CLI with \`propr deploy fly --update --app ${env.FLY_APP_NAME.trim()}\`, `
+        + 'or redeploy from an up-to-date integry/propr `main` so fly.toml pins the newer release.';
+}

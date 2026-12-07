@@ -165,7 +165,24 @@ Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change re
 
 ### Updates
 
-Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`. If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
+ProPR checks GitHub for the latest stable release in the background (cached for a few hours, never on the startup path). **Settings → About & updates** shows the running version, the latest version and a link to its release notes, and administrators see an **Update** badge on **Settings** when a newer release is out. Set `PROPR_UPDATE_CHECK=off` to turn the check off; `PROPR_AIR_GAPPED=1` turns it off on a deployment without internet access, together with the one-click update.
+
+There are three ways to update a Fly deployment.
+
+**From the UI (one click).** On Fly, **Settings → About & updates** offers **Update to vX.Y.Z** to administrators who manage the runtime. ProPR switches its own Machine to `docker.io/propr/app:<version>` through the Machines API, Fly restarts the Machine, and migrations run on boot as on every deploy. The page shows the progress and waits until `/health` reports the new version.
+
+- The first time, it asks for a Fly deploy token scoped to this app: run `fly tokens create deploy -a <app>` and paste it. The token is checked against this Machine and stored encrypted on the volume (`propr-update/`). A deployment made with `propr deploy fly` already has one in the `PROPR_FLY_UPDATE_TOKEN` Fly secret. ProPR never uses the agent-runtime token for this.
+- Only newer stable releases are installed, never a downgrade. The target image must exist on Docker Hub before the Machine is switched.
+- If work is running (agent runs, queued jobs, goals, follow-ups), the update asks you to wait or to confirm. A confirmed update interrupts that work as any restart does.
+- The image the Machine ran before is recorded in its metadata and on the volume. **Roll back** switches back to it. If the Machine does not come up with the new version, and the page cannot reach it, run `propr deploy fly --update --rollback --app <app>`.
+
+**From the CLI.** `propr deploy fly --update --app <app>` does the same without an environment file or a full redeploy; see [Deploy to Fly](../operations/deploy-fly.md#update-a-running-deployment).
+
+**With the Fly dashboard's Deploy.** Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`. If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
+
+:::caution The `fly.toml` pin
+After an update from the UI or the CLI, the Machine runs a newer image than the one your repository's `fly.toml` pins. A later **Deploy** from the Fly dashboard with the older pin puts the Machine back on the older image. Because the newer version already migrated the database, the older image refuses to start with a message naming the newer migrations and this cause, and it does not change the database. To keep the new version on future dashboard deploys, redeploy from an up-to-date integry/propr `main` (sync the fork first).
+:::
 
 ### Removing ProPR
 
@@ -189,7 +206,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | Agent runtime | Sprites or Fly Machines, chosen and checked in the wizard | `--agent-runtime` and the env file; also legacy Docker |
 | Idle shutdown | On by default at 15 minutes. The ProPR App path registers the Connect wake URL during setup. | On by default at 15 minutes with an app-scoped stop token. Use `--no-idle-shutdown` to keep the Machine running. |
 | Machine memory | 512 MB plus 512 MB swap; `fly scale memory 1024` for more | 1 GB |
-| Updates | Sync the fork; Fly redeploys | Rerun `propr deploy fly` |
+| Updates | **Settings → About & updates**, or sync the fork and Deploy | **Settings → About & updates**, `propr deploy fly --update`, or rerun `propr deploy fly` |
 
 Both use the same env, health check, volume, CPU and stop settings. The dashboard launch defaults to 512 MB plus swap, and the CLI defaults to 1 GB. The released-image config and the build-from-source config are generated from the CLI's builders with `npx tsx packages/cli/scripts/render-fly-launch-toml.ts`.
 

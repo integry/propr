@@ -22,7 +22,7 @@ import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
-import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
+import { PROPR_VERSION, ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
@@ -147,6 +147,11 @@ import {
 } from './routeRegistry.js';
 import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js';
 import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
+import { createProprUpdateRouteEntries } from './proprUpdateRouteRegistry.js';
+import { createProprUpdateRoutes } from './routes/proprUpdateRoutes.js';
+import { createReleaseChecker } from './services/proprUpdate/releaseChecker.js';
+import { createUpdateStore } from './services/proprUpdate/updateStore.js';
+import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
@@ -525,6 +530,21 @@ export function setupRoutes(): void {
   app.get('/api/instance/mcp/setup', createMcpSetupHandler(db));
   const adminMcpRoutes = createAdminMcpRoutes({ database: db, redisClient });
   const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
+  // Release check (#4118): cached, in the background, never on the startup path.
+  const releaseChecker = createReleaseChecker();
+  const updateStore = createUpdateStore();
+  if (!demoMode) {
+    try {
+      reconcileFlyUpdateAtBoot(updateStore);
+    } catch (error) {
+      console.warn('[update] Could not read the last Fly update record:', (error as Error).message);
+    }
+    releaseChecker.status();
+  }
+  const proprUpdateRoutes = createProprUpdateRoutes({
+    releases: releaseChecker,
+    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, redis: redisClient }),
+  });
   const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
@@ -595,6 +615,7 @@ export function setupRoutes(): void {
     ...createPluginRouteEntries(createPluginRoutes(), createPluginActivityRoutes(), createPluginWebhookAdminRoutes()),
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
+    ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
@@ -706,7 +727,7 @@ function setupWebhookRoute(): void {
   console.log('[webhook] Webhook endpoint enabled at POST /webhook');
 }
 
-app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', connect_mcp: getConnectMcpState() }); });
+app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', version: PROPR_VERSION, connect_mcp: getConnectMcpState() }); });
 
 // Create HTTP server to wrap Express app (required for Socket.IO)
 const httpServer: HttpServer = createServer(app);

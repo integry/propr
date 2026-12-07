@@ -856,6 +856,39 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** Fly accepted the new Machine config and restarts the Machine. Poll `/health` until it reports the new version. */
+export interface FlyUpdateAccepted {
+  update: FlyUpdateRecord;
+  pinNote: string;
+}
+
+/** The last Fly self-update or rollback, kept on the data volume. */
+export interface FlyUpdateRecord {
+  /** `replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image. */
+  phase: "restarting" | "completed" | "failed" | "rolling_back" | "rolled_back" | "replaced";
+  fromImage: string;
+  toImage: string;
+  fromVersion: string | null;
+  toVersion: string | null;
+  startedAt: string;
+  finishedAt?: string;
+  message?: string;
+}
+
+/** Start a Fly self-update. */
+export interface FlyUpdateRequest {
+  /** Stable release to install; the latest when omitted. Never older than the running version. */
+  version?: string;
+  /** Restart even though work is running (it is interrupted as on any restart). */
+  confirmRunningWork?: boolean;
+}
+
+/** Store the token the Machine updates itself with. */
+export interface FlyUpdateTokenRequest {
+  /** App-scoped deploy token from `fly tokens create deploy -a <app>`. Verified against this Machine, then stored encrypted on the volume. */
+  token: string;
+}
+
 export interface FollowupHandoffDetail {
   status: FollowupHandoffStatus;
 }
@@ -951,6 +984,9 @@ export interface FollowupHandoffStatus {
 /** Liveness probe result. */
 export interface Health {
   status: "ok";
+  /** The running ProPR version; the Fly self-update compares it after the restart. */
+  version?: string;
+  [key: string]: unknown;
 }
 
 /** Idle shutdown setting and live status. */
@@ -1981,6 +2017,39 @@ export interface PluginWebhooksResponse {
   keyCreatedAt: number | null;
   /** The administrator who last regenerated the key, or `system`. */
   keyCreatedBy: string | null;
+}
+
+/** Running and latest ProPR version, and the Fly self-update state. */
+export interface ProprUpdateStatus {
+  /** Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`. */
+  enabled: boolean;
+  disabledReason: string | null;
+  currentVersion: string;
+  /** Latest stable release on GitHub, cached for six hours. */
+  latest: {
+    /** Stable `X.Y.Z` release version. */
+    version: string;
+    releaseNotesUrl: string;
+    publishedAt: string | null;
+  } | null;
+  updateAvailable: boolean;
+  checkedAt: string | null;
+  error: string | null;
+  fly: {
+    /** One-click update is offered: the instance runs on a Fly Machine. */
+    supported: boolean;
+    reason: string | null;
+    app: string | null;
+    machineId: string | null;
+    imageRef: string | null;
+    dashboardLaunch: boolean;
+    token: {
+      configured: boolean;
+      sources: Array<"fly_secret" | "volume" | "idle_stop_token">;
+    };
+    lastUpdate: FlyUpdateRecord | null;
+    pinNote: string;
+  };
 }
 
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */

@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 373
-    documented: 131
+    total: 379
+    documented: 137
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -914,6 +914,260 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates:
+    get:
+      operationId: getProprUpdateStatus
+      summary: Read the running and latest ProPR version
+      description: |-
+        Answers from the cached release check and starts a background refresh when it is stale; never waits on GitHub.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Version and update state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProprUpdateStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/admin/updates/check:
+    post:
+      operationId: checkProprUpdate
+      summary: Check GitHub for the latest ProPR release now
+      description: Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Version and update state after the check.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProprUpdateStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/admin/updates/fly:
+    post:
+      operationId: startFlyUpdate
+      summary: Update this Fly Machine to a newer ProPR release
+      description: |-
+        Checks that the target is a newer stable release, that no work is running (unless confirmed), that the token covers the app and that the image exists, records the current image for rollback, then switches the Machine image through the Machines API.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlyUpdateRequest"
+      responses:
+        "202":
+          description: Fly accepted the update and restarts the Machine.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlyUpdateAccepted"
+        "400":
+          description: Not a newer stable release (`INVALID_TARGET`) or an invalid body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The token does not cover this app; code `TOKEN_INSUFFICIENT`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: Running work needs confirming (`RUNNING_WORK`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "428":
+          description: No Fly token is configured; code `TOKEN_REQUIRED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: The Machines API or the registry failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The latest release could not be read; code `NO_RELEASE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates/fly/rollback:
+    post:
+      operationId: rollbackFlyUpdate
+      summary: Roll this Fly Machine back to the image it ran before the last update
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "202":
+          description: Fly accepted the rollback and restarts the Machine.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlyUpdateAccepted"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The token does not cover this app; code `TOKEN_INSUFFICIENT`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: No previous image is recorded (`NO_ROLLBACK_IMAGE`) or not on Fly.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "428":
+          description: No Fly token is configured; code `TOKEN_REQUIRED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: The Fly Machines API failed; code `FLY_API_FAILED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates/fly/token:
+    put:
+      operationId: putFlyUpdateToken
+      summary: Store the Fly deploy token used for one-click updates
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlyUpdateTokenRequest"
+      responses:
+        "200":
+          description: The token was verified and stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProprUpdateStatus"
+        "400":
+          description: The body is not `{ token }` or the token is empty.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The token does not cover this app; code `TOKEN_INSUFFICIENT`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: Not on Fly (`NOT_FLY`) or air-gapped (`AIR_GAPPED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: The Fly Machines API failed; code `FLY_API_FAILED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    delete:
+      operationId: deleteFlyUpdateToken
+      summary: Forget the stored Fly deploy token
+      description: |-
+        A token set as the `PROPR_FLY_UPDATE_TOKEN` Fly secret is not affected.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The stored token was removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProprUpdateStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -14137,6 +14391,81 @@ components:
         - revision
       additionalProperties: false
       description: Legacy profile selection; no longer accepted for new submissions.
+    FlyUpdateAccepted:
+      type: object
+      properties:
+        update:
+          $ref: "#/components/schemas/FlyUpdateRecord"
+        pinNote:
+          type: string
+      required:
+        - update
+        - pinNote
+      additionalProperties: false
+      description: Fly accepted the new Machine config and restarts the Machine. Poll `/health` until it reports the new version.
+    FlyUpdateRecord:
+      type: object
+      properties:
+        phase:
+          type: string
+          enum:
+            - restarting
+            - completed
+            - failed
+            - rolling_back
+            - rolled_back
+            - replaced
+          description: "`replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image."
+        fromImage:
+          type: string
+        toImage:
+          type: string
+        fromVersion:
+          type:
+            - string
+            - "null"
+        toVersion:
+          type:
+            - string
+            - "null"
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        message:
+          type: string
+      required:
+        - phase
+        - fromImage
+        - toImage
+        - fromVersion
+        - toVersion
+        - startedAt
+      additionalProperties: false
+      description: The last Fly self-update or rollback, kept on the data volume.
+    FlyUpdateRequest:
+      type: object
+      properties:
+        version:
+          description: Stable release to install; the latest when omitted. Never older than the running version.
+          type: string
+        confirmRunningWork:
+          description: Restart even though work is running (it is interrupted as on any restart).
+          type: boolean
+      additionalProperties: false
+      description: Start a Fly self-update.
+    FlyUpdateTokenRequest:
+      type: object
+      properties:
+        token:
+          type: string
+          description: App-scoped deploy token from `fly tokens create deploy -a <app>`. Verified against this Machine, then stored encrypted on the volume.
+      required:
+        - token
+      additionalProperties: false
+      description: Store the token the Machine updates itself with.
     FollowupHandoffDetail:
       type: object
       properties:
@@ -14364,9 +14693,12 @@ components:
         status:
           type: string
           const: ok
+        version:
+          description: The running ProPR version; the Fly self-update compares it after the restart.
+          type: string
       required:
         - status
-      additionalProperties: false
+      additionalProperties: {}
       description: Liveness probe result.
     IdleShutdownSettings:
       type: object
@@ -17555,6 +17887,119 @@ components:
         - keyCreatedBy
       additionalProperties: false
       description: The inbound webhook URLs of an installed plugin.
+    ProprUpdateStatus:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`.
+        disabledReason:
+          type:
+            - string
+            - "null"
+        currentVersion:
+          type: string
+        latest:
+          anyOf:
+            - type: object
+              properties:
+                version:
+                  type: string
+                  description: Stable `X.Y.Z` release version.
+                releaseNotesUrl:
+                  type: string
+                publishedAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+              required:
+                - version
+                - releaseNotesUrl
+                - publishedAt
+              additionalProperties: false
+            - type: "null"
+          description: Latest stable release on GitHub, cached for six hours.
+        updateAvailable:
+          type: boolean
+        checkedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        error:
+          type:
+            - string
+            - "null"
+        fly:
+          type: object
+          properties:
+            supported:
+              type: boolean
+              description: "One-click update is offered: the instance runs on a Fly Machine."
+            reason:
+              type:
+                - string
+                - "null"
+            app:
+              type:
+                - string
+                - "null"
+            machineId:
+              type:
+                - string
+                - "null"
+            imageRef:
+              type:
+                - string
+                - "null"
+            dashboardLaunch:
+              type: boolean
+            token:
+              type: object
+              properties:
+                configured:
+                  type: boolean
+                sources:
+                  type: array
+                  items:
+                    type: string
+                    enum:
+                      - fly_secret
+                      - volume
+                      - idle_stop_token
+              required:
+                - configured
+                - sources
+              additionalProperties: false
+            lastUpdate:
+              anyOf:
+                - $ref: "#/components/schemas/FlyUpdateRecord"
+                - type: "null"
+            pinNote:
+              type: string
+          required:
+            - supported
+            - reason
+            - app
+            - machineId
+            - imageRef
+            - dashboardLaunch
+            - token
+            - lastUpdate
+            - pinNote
+          additionalProperties: false
+      required:
+        - enabled
+        - disabledReason
+        - currentVersion
+        - latest
+        - updateAvailable
+        - checkedAt
+        - error
+        - fly
+      additionalProperties: false
+      description: Running and latest ProPR version, and the Fly self-update state.
     PullRequestReadiness:
       type: object
       properties:

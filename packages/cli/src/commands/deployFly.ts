@@ -26,6 +26,7 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
+import { runFlyUpdateCommand } from "./deploy/flyUpdateCommand.js";
 import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
 import { flyDeployEnablesMcp, generateFlySecrets } from "./deploy/flyGeneratedSecrets.js";
@@ -98,6 +99,16 @@ export interface DeployFlyOptions {
   machineStopToken?: string;
   legacyDocker?: boolean;
   dryRun?: boolean;
+  /** Only switch the control-plane Machine to a newer ProPR release (#4118). */
+  update?: boolean;
+  /** With --update: the release to install (default: the latest stable release). */
+  version?: string;
+  /** With --update: switch back to the image recorded before the last update. */
+  rollback?: boolean;
+  /** With --update: restart even when work is running. */
+  yes?: boolean;
+  /** With --update: the Machine to update when the app has several. */
+  machine?: string;
 }
 
 function positiveInt(value: string | undefined, name: string, fallback: number): number {
@@ -521,6 +532,11 @@ export function createDeployCommand(): Command {
     .option("--legacy-docker", "Run a Docker daemon in the Machine for Docker agents (default 2 GB, at least 1 GB; images on a persistent root filesystem)")
     .option("--rootfs-size <gb>", `With --legacy-docker: persistent root filesystem for Docker images, in GB (default: ${LEGACY_DOCKER_DEFAULT_ROOTFS_GB}, minimum ${LEGACY_DOCKER_MIN_ROOTFS_GB})`)
     .option("--dry-run", "Write fly.toml and the machine config, print the plan, change nothing")
+    .option("--update", "Only move the running control-plane Machine to a newer ProPR release (no env file, no full redeploy)")
+    .option("--version <x.y.z>", "With --update: the stable release to install (default: the latest)")
+    .option("--rollback", "With --update: switch back to the image recorded before the last update")
+    .option("--yes", "With --update: restart even when work is running")
+    .option("--machine <id>", "With --update: the Machine to update when the app has several")
     .addHelpText("after", `
 The control plane and Redis run in one Machine; SQLite and Redis persist on a
 volume. Default size: shared-cpu-1x, 1 GB (about $6.70/month always on in
@@ -545,9 +561,21 @@ Examples:
       --tunnel-token <token> --tunnel-url https://t-<id>.propr.dev
   $ propr deploy fly --app my-propr   # GitHub OAuth client in the .env
   $ propr deploy fly --app my-propr --tunnel-token <token> --tunnel-url https://t-<id>.propr.dev --dry-run
+
+Update a running deployment to the latest ProPR release (or --version), with
+a rollback to the image it ran before:
+  $ propr deploy fly --app my-propr --update
+  $ propr deploy fly --app my-propr --update --rollback
 `)
     .action(async (options: DeployFlyOptions) => {
       try {
+        if (options.update) {
+          await runFlyUpdateCommand(options);
+          return;
+        }
+        if (options.rollback || options.version || options.yes || options.machine) {
+          throw new Error("--version, --rollback, --yes and --machine only apply with --update");
+        }
         await runDeployFly(options);
       } catch (error) {
         console.error(`Error deploying to Fly: ${(error as Error).message}`);

@@ -25,6 +25,7 @@ import { HeaderScopeSlotContext } from './headerScopeSlot';
 import { SidebarNavigation, type NavigationState } from './SidebarNavigation';
 import { canManagePlugins } from '../pages/SettingsPage/settingsPermissions';
 import { useSidebarUsageFit } from './useSidebarUsageFit';
+import { useProprUpdateAvailable } from '../hooks/useProprUpdateAvailable';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -84,6 +85,8 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     canReadMcpLog: userHasPermission(user, 'instance.manage_settings'),
     canManagePlugins: canManagePlugins(user),
   };
+  // Administrators see a badge on Settings when a newer ProPR release is out.
+  const updateAvailable = useProprUpdateAvailable(user, isDemoMode);
   const navigationState: NavigationState = {
     currentPath: location.pathname,
     desktop: Boolean(desktop),
@@ -94,6 +97,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     goalCount: activeGoalCount,
     generatingPlansCount,
     unreadCount,
+    updateAvailable,
   };
 
   // Close sidebar on route change (mobile)
