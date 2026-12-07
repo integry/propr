@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+import { Command } from "commander";
+import { RUNNER_PROTOCOL_VERSION, createInProcessRunnerChannelPair, type RunnerRunSpec } from "@propr/shared";
+import type { ProprRunner } from "../runner/runner.js";
+import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
+import { DockerSimulator } from "../runner/testing/dockerSimulator.js";
+import { TestInstance } from "../runner/testing/testInstance.js";
+import { createRunnerCommand } from "./runnerCommands.js";
+
+const IMAGE = `ghcr.io/integry/propr-agent@sha256:${"e".repeat(64)}`;
+
+const spec: RunnerRunSpec = {
+  profile: { image: IMAGE },
+  name: "run",
+  args: ["--print", "task"],
+  entrypoint: "claude",
+  stdin: false,
+  workdir: "/home/node/workspace",
+  user: "0:0",
+  workspace: { mode: "clone", clone: { resultDir: "/run/propr-result", script: "transport" } },
+  env: [{ name: "PROPR_WORKSPACE_CLONE_TOKEN", value: "token", order: 0 }],
+  mounts: [],
+  envFiles: [],
+  network: { mode: "bridge", name: "bridge" },
+  security: { noNewPrivileges: true, securityOpts: [], capAdd: [], capDrop: [], readOnlyRootFilesystem: false },
+  labels: {},
+};
+
+test("`propr runner run` executes a run from an AgentRunSpec in Docker over an in-process channel", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  simulator.program = (container, docker) => {
+    docker.emit(container.name, "stdout", `agent ran: ${container.command.join(" ")}\n`);
+    docker.writeFile(container.name, "/run/propr-result/status", "pushed\n");
+    docker.exit(container.name, 0);
+  };
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  let runner: ProprRunner | undefined;
+  const logs: string[] = [];
+
+  const program = new Command().exitOverride();
+  program.addCommand(createRunnerCommand({
+    createBackend: () => simulator,
+    createChannel: (transport) => { assert.equal(transport, "stdio"); return pair.runner; },
+    onRunner: (started) => { runner = started; },
+    log: (line) => logs.push(line),
+    leaseCheckMs: 10,
+    sampleIntervalMs: 0,
+  }));
+  const running = program.parseAsync(["node", "propr", "runner", "run", "--runner-id", "laptop", "--instance", "abc123", "--state-dir", stateDir]);
+
+  const hello = await instance.hello;
+  assert.equal(hello.protocolVersion, RUNNER_PROTOCOL_VERSION);
+  assert.equal(hello.runnerId, "laptop");
+  assert.equal(hello.instanceHash, "abc123");
+  await instance.request<"start">({ op: "start", runId: "task-42", spec, files: [
+    { path: "/run/propr/prompt.md", contentBase64: Buffer.from("prompt").toString("base64"), purpose: "prompt" },
+  ] });
+  await instance.waitFor(() => instance.runEvents("task-42").some(event => event.kind === "lifecycle" && event.state === "exited"));
+  assert.match(instance.output("task-42"), /^agent ran: -lc transport propr-workspace-transport:run-as-agent claude --print task\n$/);
+  const collected = await instance.request<"collect">({ op: "collect", runId: "task-42" });
+  assert.deepEqual(collected.files, [{ path: "/run/propr-result/status", contentBase64: Buffer.from("pushed\n").toString("base64") }]);
+  await instance.request<"remove">({ op: "remove", runId: "task-42" });
+  assert.equal(simulator.containers.size, 0);
+  assert.deepEqual(readdirSync(join(stateDir, "runs")), []);
+
+  // Closing the channel with no run left ends the process.
+  assert.ok(runner);
+  pair.instance.close("instance done");
+  await running;
+  assert.ok(logs.some(line => line.includes("connected")));
+  assert.ok(existsSync(stateDir));
+});
+
+test("`propr runner run` fails with both versions when the instance refuses its protocol", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const pair = createInProcessRunnerChannelPair();
+  new TestInstance(pair.instance, { supportedVersions: [99] });
+  const program = new Command().exitOverride();
+  program.addCommand(createRunnerCommand({
+    createBackend: () => new DockerSimulator(),
+    createChannel: () => pair.runner,
+    log: () => undefined,
+  }));
+  await assert.rejects(
+    program.parseAsync(["node", "propr", "runner", "run", "--runner-id", "laptop", "--state-dir", stateDir]),
+    /The instance refused this runner: Runner protocol version 1 is not supported: this instance supports runner protocol version 99\./,
+  );
+});
+
+test("the stdio transport carries one JSON message per line in both directions", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const channel = createStreamRunnerChannel(input, output);
+  const received: unknown[] = [];
+  channel.onMessage(message => received.push(message));
+  let closedWith = "";
+  channel.onClose(reason => { closedWith = reason; });
+
+  channel.send({ type: "run-reaped", report: { runId: "r", reason: "lease-expired", leaseExpiredAt: 1, reapedAt: 2, whileDown: false } });
+  const written = output.read()?.toString("utf8");
+  assert.equal(written, `${JSON.stringify({ type: "run-reaped", report: { runId: "r", reason: "lease-expired", leaseExpiredAt: 1, reapedAt: 2, whileDown: false } })}\n`);
+
+  // Split across chunks, with noise that is not a protocol message.
+  input.write('{"type":"ack","runId":"r",');
+  input.write('"offset":10}\nnot json\n{"type":"bogus"}\n{"type":"welcome","protocolVersion":1}\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(received, [{ type: "ack", runId: "r", offset: 10 }, { type: "welcome", protocolVersion: 1 }]);
+  input.end();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closedWith, "input ended");
+  assert.equal(channel.closed, true);
+});

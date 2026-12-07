@@ -1,0 +1,470 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { connect } from "node:net";
+import { arch, platform, tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+  RUNNER_CONTAINER_LABELS,
+  RUNNER_PROTOCOL_VERSION,
+  createInProcessRunnerChannelPair,
+  type RunnerRunSpec,
+} from "@propr/shared";
+import { normalizeArchitecture } from "./backend.js";
+import { ProprRunner, RunnerRefusedError, admissionTokenDigest, runnerContainerName, type ProprRunnerOptions } from "./runner.js";
+import { DockerSimulator } from "./testing/dockerSimulator.js";
+import { TestInstance, eventually } from "./testing/testInstance.js";
+
+const IMAGE = `ghcr.io/integry/propr-agent@sha256:${"a".repeat(64)}`;
+const TOKEN = "ghs_repository_token_value";
+
+function cloneSpec(overrides: Partial<RunnerRunSpec> = {}): RunnerRunSpec {
+  return {
+    profile: { image: IMAGE },
+    name: "instance-chosen-name",
+    args: ["--print", "do the task"],
+    entrypoint: "claude",
+    stdin: false,
+    workdir: "/home/node/workspace",
+    user: "0:0",
+    workspace: { mode: "clone", clone: { resultDir: "/run/propr-result", script: "echo transport" } },
+    env: [
+      { name: "PROPR_WORKSPACE_CLONE_TOKEN", value: TOKEN, order: 1 },
+      { name: "HOME", value: "/home/node", order: 0 },
+    ],
+    mounts: [{ type: "tmpfs", target: "/tmp", options: "rw,size=64m", order: 2 }],
+    envFiles: [],
+    network: { mode: "bridge", name: "bridge" },
+    security: { noNewPrivileges: true, securityOpts: [], capAdd: [], capDrop: ["ALL"], readOnlyRootFilesystem: false },
+    labels: { "propr.task.id": "task-1" },
+    ...overrides,
+  };
+}
+
+interface Harness {
+  simulator: DockerSimulator;
+  stateDir: string;
+  runner: ProprRunner;
+  instance: TestInstance;
+  options: ProprRunnerOptions;
+  reconnect(instanceOptions?: ConstructorParameters<typeof TestInstance>[1]): Promise<TestInstance>;
+  drop(): void;
+}
+
+async function harness(t: TestContext, options: Partial<ProprRunnerOptions> = {}, instanceOptions: ConstructorParameters<typeof TestInstance>[1] = {}): Promise<Harness> {
+  const stateDir = options.stateDir ?? mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = (options.backend as DockerSimulator | undefined) ?? new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  const runnerOptions: ProprRunnerOptions = {
+    runnerId: "runner-1", instanceHash: "instance-abc", stateDir, backend: simulator, sampleIntervalMs: 0, leaseCheckMs: 10, ...options,
+  };
+  const runner = new ProprRunner(runnerOptions);
+  t.after(async () => {
+    await runner.shutdown();
+    simulator.dispose();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  await runner.start();
+  let channel = createInProcessRunnerChannelPair();
+  const h: Harness = {
+    simulator, stateDir, runner, options: runnerOptions,
+    instance: new TestInstance(channel.instance, instanceOptions),
+    async reconnect(next = {}) {
+      channel = createInProcessRunnerChannelPair();
+      h.instance = new TestInstance(channel.instance, next);
+      await runner.connect(channel.runner);
+      return h.instance;
+    },
+    drop() { channel.instance.close("dropped"); },
+  };
+  await runner.connect(channel.runner);
+  return h;
+}
+
+test("an instance refuses a runner with an unsupported protocol version, naming both versions", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const runner = new ProprRunner({ runnerId: "runner-1", stateDir, backend: new DockerSimulator(), leaseCheckMs: 10 });
+  t.after(async () => { await runner.shutdown(); rmSync(stateDir, { recursive: true, force: true }); });
+  await runner.start();
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance, { supportedVersions: [RUNNER_PROTOCOL_VERSION + 1] });
+  await assert.rejects(runner.connect(pair.runner), (error: unknown) => {
+    assert.ok(error instanceof RunnerRefusedError);
+    assert.match(error.message, new RegExp(`Runner protocol version ${RUNNER_PROTOCOL_VERSION} is not supported`));
+    assert.match(error.message, new RegExp(`supports runner protocol version ${RUNNER_PROTOCOL_VERSION + 1}`));
+    return true;
+  });
+  assert.equal(instance.refusal !== undefined, true);
+  assert.equal(pair.runner.closed, true);
+});
+
+test("the runner reports its host, Docker engine, capacity and whether the agent image runs natively", async (t) => {
+  const h = await harness(t);
+  const capabilities = await h.instance.request<"capabilities">({ op: "capabilities", image: IMAGE });
+  assert.equal(capabilities.runnerId, "runner-1");
+  assert.equal(capabilities.os, platform());
+  assert.equal(capabilities.hostArchitecture, normalizeArchitecture(arch()));
+  assert.deepEqual(capabilities.docker, {
+    version: "27.3.1", engineOs: "linux", engineArchitecture: "amd64", operatingSystem: "Docker Simulator", cpus: 8, memoryBytes: 16 * 1024 ** 3,
+  });
+  assert.equal(capabilities.runningCount, 0);
+  assert.deepEqual(capabilities.agentImage, { image: IMAGE, architecture: "amd64", execution: "native" });
+  assert.deepEqual(capabilities.workspaceTransports, ["clone", "none"]);
+
+  // Docker Desktop on Apple Silicon: an arm64 engine runs the amd64 agent image under emulation.
+  h.simulator.engine = { ...h.simulator.engine, engineArchitecture: "arm64", operatingSystem: "Docker Desktop" };
+  const emulated = await h.instance.request<"capabilities">({ op: "capabilities", image: IMAGE });
+  assert.equal(emulated.agentImage?.execution, "emulated");
+  const missing = await h.instance.request<"capabilities">({ op: "capabilities", image: `other@sha256:${"b".repeat(64)}` });
+  assert.equal(missing.agentImage?.execution, "unknown");
+
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  assert.equal((await h.instance.request<"capabilities">({ op: "capabilities" })).runningCount, 1);
+});
+
+test("images are prepared by digest", async (t) => {
+  const h = await harness(t);
+  const digest = `ghcr.io/integry/propr-agent@sha256:${"c".repeat(64)}`;
+  assert.deepEqual(await h.instance.request<"prepare-image">({ op: "prepare-image", image: digest }), { image: digest, architecture: "amd64" });
+  assert.deepEqual(h.simulator.pulls, [digest]);
+  await assert.rejects(h.instance.request<"prepare-image">({ op: "prepare-image", image: "ghcr.io/integry/propr-agent:latest" }), /by digest/);
+});
+
+test("a run streams lifecycle, startup and output events with byte offsets, and returns its result files", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = (container, simulator) => {
+    simulator.emit(container.name, "stdout", "hello ");
+    simulator.emit(container.name, "stderr", "warning\n");
+    simulator.emit(container.name, "stdout", "world\n");
+    simulator.writeFile(container.name, "/run/propr-result/status", "pushed\n");
+    simulator.writeFile(container.name, "/run/propr-result/result.bundle", Buffer.from([0, 1, 2, 3]));
+    simulator.exit(container.name, 0);
+  };
+  const started = await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [], admissionToken: "admission-secret" });
+  assert.equal(started.container, runnerContainerName("run-1"));
+  await h.instance.waitFor(() => h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "exited"));
+
+  const events = h.instance.runEvents("run-1");
+  const lifecycle = events.flatMap(event => event.kind === "lifecycle" ? [`${event.state}${event.exitCode !== undefined ? `:${event.exitCode}` : ""}`] : []);
+  assert.deepEqual(lifecycle, ["created", "started", "exited:0"]);
+  assert.ok(events.some(event => event.kind === "startup" && event.step === "create"));
+  assert.equal(h.instance.output("run-1", "stdout"), "hello world\n");
+  assert.equal(h.instance.output("run-1", "stderr"), "warning\n");
+  const stdoutOffsets = events.flatMap(event => event.kind === "output" && event.stream === "stdout" ? [event.streamOffset] : []);
+  assert.deepEqual(stdoutOffsets, [0, 6]);
+  assert.deepEqual(h.instance.violations, []);
+
+  // Labels identify the runner, the instance and the admission (by digest, never the token).
+  const container = h.simulator.containers.get(started.container)!;
+  assert.equal(container.labels[RUNNER_CONTAINER_LABELS.runner], "runner-1");
+  assert.equal(container.labels[RUNNER_CONTAINER_LABELS.instance], "instance-abc");
+  assert.equal(container.labels[RUNNER_CONTAINER_LABELS.run], "run-1");
+  assert.equal(container.labels[RUNNER_CONTAINER_LABELS.admission], admissionTokenDigest("admission-secret"));
+  assert.equal(container.labels["propr.task.id"], "task-1");
+  assert.ok(!container.createArgs.includes("--rm"));
+
+  const collected = await h.instance.request<"collect">({ op: "collect", runId: "run-1" });
+  assert.deepEqual(collected.files.map(file => [file.path, file.contentBase64]).sort(), [
+    ["/run/propr-result/result.bundle", Buffer.from([0, 1, 2, 3]).toString("base64")],
+    ["/run/propr-result/status", Buffer.from("pushed\n").toString("base64")],
+  ]);
+  const single = await h.instance.request<"collect">({ op: "collect", runId: "run-1", files: ["/run/propr-result/status", "/missing"] });
+  assert.deepEqual(single.files, [
+    { path: "/run/propr-result/status", contentBase64: Buffer.from("pushed\n").toString("base64") },
+    { path: "/missing", contentBase64: null },
+  ]);
+});
+
+test("uploaded files are root-owned and read-only, reach the container without bind mounts, and nothing remains after removal", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  const files = [
+    { path: "/home/node/.claude/.credentials.json", contentBase64: Buffer.from('{"token":"x"}').toString("base64"), purpose: "credential" as const },
+    { path: "/run/propr/prompt.md", contentBase64: Buffer.from("Fix the bug").toString("base64"), purpose: "prompt" as const },
+    { path: "/home/node/.claude/skills/propr/SKILL.md", contentBase64: Buffer.from("skill").toString("base64"), purpose: "skill" as const },
+    { path: "/run/propr/packages/package-lock.json", contentBase64: Buffer.from("{}").toString("base64"), purpose: "package-lock" as const },
+    { path: "/run/propr/bin/helper", contentBase64: Buffer.from("#!/bin/sh").toString("base64"), purpose: "other" as const, executable: true },
+  ];
+  const { container: name } = await h.instance.request<"start">({ op: "start", runId: "run-files", spec: cloneSpec(), files });
+  const container = h.simulator.containers.get(name)!;
+  for (const file of files) {
+    const stored = container.files.get(file.path);
+    assert.ok(stored, `${file.path} uploaded`);
+    assert.equal(stored.uid, 0);
+    assert.equal(stored.gid, 0);
+    assert.equal(stored.mode, file.executable ? 0o555 : 0o444);
+    assert.equal(stored.data.toString("base64"), file.contentBase64);
+  }
+  // No host bind mount, no env file left behind, no credential in the create argv.
+  assert.deepEqual(container.binds, []);
+  assert.ok(h.simulator.operations.includes(`cp - ${name}:/`));
+  assert.ok(!container.createArgs.some(arg => arg.includes(TOKEN)), "the token is not in argv");
+  assert.equal(container.env.PROPR_WORKSPACE_CLONE_TOKEN, TOKEN);
+  assert.ok(existsSync(join(h.stateDir, "runs", "run-files", "spool")));
+  assert.ok(!existsSync(join(h.stateDir, "runs", "run-files", "env")));
+
+  await h.instance.request<"stop">({ op: "stop", runId: "run-files" });
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "run-files" }), { removed: true });
+  assert.equal(h.simulator.containers.has(name), false);
+  assert.equal(existsSync(join(h.stateDir, "runs", "run-files")), false, "the run's state and spool are gone");
+  assert.deepEqual(readdirSync(join(h.stateDir, "runs")), []);
+  assert.ok(h.instance.runEvents("run-files").some(event => event.kind === "lifecycle" && event.state === "removed"));
+});
+
+test("specs a runner cannot honour are refused before anything is created", async (t) => {
+  const h = await harness(t);
+  const cases: Array<[Partial<RunnerRunSpec>, RegExp]> = [
+    [{ mounts: [{ type: "bind", source: "/host/creds", target: "/home/node/.claude", readOnly: true, order: 0 }] }, /no host bind mounts/],
+    [{ envFiles: [{ path: "/host/.env", order: 0 }] }, /no host env files/],
+    [{ env: [{ name: "GITHUB_TOKEN", order: 0 }] }, /GITHUB_TOKEN has no value/],
+    [{ network: { mode: "bridge", name: "bridge", restriction: { mode: "restricted" } } }, /restricted-network runs are refused/],
+    [{ network: { mode: "named", name: "propr_internal" } }, /not a named network/],
+    [{ workspace: { mode: "bind" } }, /clone workspace transport/],
+  ];
+  for (const [overrides, pattern] of cases) {
+    await assert.rejects(h.instance.request<"start">({ op: "start", runId: "refused", spec: cloneSpec(overrides), files: [] }), pattern);
+  }
+  await assert.rejects(h.instance.request<"start">({
+    op: "start", runId: "refused", spec: cloneSpec(), files: [{ path: "/etc/../root/x", contentBase64: "", purpose: "other" }],
+  }), /normalized file path/);
+  assert.equal(h.simulator.containers.size, 0);
+  assert.deepEqual(readdirSync(join(h.stateDir, "runs")), []);
+});
+
+test("after a dropped channel the runner resumes where the instance stands, with no loss and no duplication", async (t) => {
+  const h = await harness(t, {}, { autoAck: false });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  const container = runnerContainerName("run-1");
+  const produced: string[] = [];
+  const write = (line: string) => { produced.push(line); h.simulator.emit(container, "stdout", line); };
+  for (let index = 0; index < 5; index++) write(`before ${index}\n`);
+  await h.instance.waitFor(() => h.instance.output("run-1").split("\n").length > 5);
+  // The instance acknowledges part of what it received, then the connection drops.
+  const events = h.instance.events.get("run-1")!;
+  h.instance.ack("run-1", events[2].end);
+  await eventually(() => h.runner["runs"].get("run-1")!.spool.ackedOffset === events[2].end, 2000, "ack");
+  const held = h.instance.received.get("run-1")!;
+  const before = h.instance.output("run-1");
+  h.drop();
+  for (let index = 0; index < 5; index++) write(`during ${index}\n`);
+
+  // The instance still holds everything it received: the runner resumes at that offset.
+  const resumed = await h.reconnect({ resume: { "run-1": held } });
+  for (let index = 0; index < 3; index++) write(`after ${index}\n`);
+  await resumed.waitFor(() => resumed.output("run-1").includes("after 2\n"));
+  assert.deepEqual(resumed.violations, []);
+  assert.equal(before + resumed.output("run-1"), produced.join(""));
+});
+
+test("after a dropped channel an instance that kept only acknowledged events gets a replay from the acknowledged offset", async (t) => {
+  const h = await harness(t, {}, { autoAck: false });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  const container = runnerContainerName("run-1");
+  const produced: string[] = [];
+  const write = (line: string) => { produced.push(line); h.simulator.emit(container, "stdout", line); };
+  for (let index = 0; index < 6; index++) write(`line ${index}\n`);
+  await h.instance.waitFor(() => h.instance.output("run-1").includes("line 5\n"));
+  const events = h.instance.events.get("run-1")!;
+  const acked = events[3].end;
+  h.instance.ack("run-1", acked);
+  await eventually(() => h.runner["runs"].get("run-1")!.spool.ackedOffset === acked, 2000, "ack");
+  h.drop();
+  // The instance crashes and keeps only what it acknowledged.
+  h.instance.rewind("run-1", acked);
+  const kept = h.instance.output("run-1");
+  write("line 6\n");
+
+  const replay = await h.reconnect({ resume: { "run-1": acked }, replayFromAck: true });
+  await replay.waitFor(() => replay.output("run-1").includes("line 6\n"));
+  assert.equal(replay.events.get("run-1")![0].offset, acked, "replay starts at the acknowledged offset");
+  assert.deepEqual(replay.violations, []);
+  assert.equal(kept + replay.output("run-1"), produced.join(""));
+});
+
+test("a slow instance gets events within the send window; the spool holds the rest", async (t) => {
+  const h = await harness(t, { sendWindowBytes: 2048 }, { autoAck: false });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  const container = runnerContainerName("run-1");
+  const produced: string[] = [];
+  for (let index = 0; index < 100; index++) {
+    const line = `${index}:${"y".repeat(100)}\n`;
+    produced.push(line);
+    h.simulator.emit(container, "stdout", line);
+  }
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const sent = h.instance.received.get("run-1")!;
+  assert.ok(sent <= 2048 + 400, `in flight ${sent} bytes`);
+  // Acknowledging drains the spool in window-sized steps.
+  while (!h.instance.output("run-1").includes("99:")) {
+    h.instance.ack("run-1", h.instance.received.get("run-1")!);
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.equal(h.instance.output("run-1"), produced.join(""));
+  assert.deepEqual(h.instance.violations, []);
+});
+
+test("past the spool cap the stream carries an explicit truncation marker", async (t) => {
+  const h = await harness(t, { spoolCapBytes: 4096 }, { autoAck: false });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  await h.instance.waitFor(() => h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "started"));
+  const startedAt = h.instance.received.get("run-1")!;
+  h.instance.ack("run-1", startedAt);
+  await eventually(() => h.runner["runs"].get("run-1")!.spool.ackedOffset === startedAt, 2000, "ack");
+  h.drop();
+  const container = runnerContainerName("run-1");
+  for (let index = 0; index < 200; index++) h.simulator.emit(container, "stdout", `${index}:${"z".repeat(200)}\n`);
+
+  const resumed = await h.reconnect({ resume: { "run-1": startedAt } });
+  await resumed.waitFor(() => resumed.output("run-1").includes("199:"));
+  const events = resumed.events.get("run-1")!;
+  assert.equal(events[0].event.kind, "truncated");
+  assert.equal(events[0].offset, startedAt);
+  assert.ok(events[0].event.kind === "truncated" && events[0].event.droppedBytes > 0);
+  assert.equal(events.filter(message => message.event.kind === "truncated").length, 1);
+  assert.deepEqual(resumed.violations, []);
+  // What survived is the newest output, and its stream offset shows where the gap ends.
+  const firstOutput = events.find(message => message.event.kind === "output")!.event;
+  assert.ok(firstOutput.kind === "output" && firstOutput.streamOffset > 0);
+  assert.ok(!resumed.output("run-1").includes("\n0:"));
+});
+
+test("when a lease lapses the runner stops and removes the run on its own and reports it", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "renewed", spec: cloneSpec(), files: [], leaseMs: 150 });
+  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec(), files: [], leaseMs: 150 });
+  const renew = setInterval(() => { void h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 150 }); }, 40);
+  t.after(() => clearInterval(renew));
+
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "abandoned"), 3000, "reap report");
+  assert.equal(h.simulator.containers.has(runnerContainerName("abandoned")), false);
+  assert.equal(existsSync(join(h.stateDir, "runs", "abandoned")), false);
+  const report = h.instance.reaped.find(entry => entry.runId === "abandoned")!;
+  assert.equal(report.reason, "lease-expired");
+  assert.equal(report.whileDown, false);
+  assert.ok(h.simulator.operations.includes(`stop SIGTERM ${runnerContainerName("abandoned")}`));
+  // A renewed lease keeps its run.
+  assert.equal(h.simulator.containers.get(runnerContainerName("renewed"))?.state, "running");
+});
+
+test("a run survives a dropped channel for the grace window; past it the run is reaped and reported on reconnect", async (t) => {
+  const h = await harness(t, { graceMs: 200 });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "reattached", spec: cloneSpec(), files: [], leaseMs: 50 });
+  await h.instance.request<"start">({ op: "start", runId: "lapsed", spec: cloneSpec(), files: [], leaseMs: 50 });
+  h.drop();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  // Within the grace window both runs are alive although their 50 ms leases passed.
+  assert.equal(h.simulator.containers.get(runnerContainerName("lapsed"))?.state, "running");
+  const early = await h.reconnect();
+  await early.hello;
+  await early.request<"renew-lease">({ op: "renew-lease", runId: "reattached", leaseMs: 10_000 });
+  h.drop();
+
+  await eventually(() => !h.simulator.containers.has(runnerContainerName("lapsed")), 3000, "lapsed run removed");
+  assert.equal(h.simulator.containers.get(runnerContainerName("reattached"))?.state, "running");
+  const later = await h.reconnect();
+  const hello = await later.hello;
+  assert.deepEqual(hello.reaped.map(report => [report.runId, report.reason, report.whileDown]), [["lapsed", "lease-expired", false]]);
+  assert.deepEqual(hello.runs.map(run => run.runId), ["reattached"]);
+  // Reported once: the next connection does not repeat it.
+  const again = await h.reconnect();
+  assert.deepEqual((await again.hello).reaped, []);
+});
+
+test("a restarted runner finds its containers by label and reaps those whose lease lapsed while it was down", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [], leaseMs: 100 });
+  await first.instance.request<"start">({ op: "start", runId: "survives", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  // Another runner's container on the same engine is left alone.
+  await simulator.create(["--name", "someone-else", "--label", `${RUNNER_CONTAINER_LABELS.runner}=runner-2`, IMAGE]);
+  await first.runner.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(simulator.containers.get(runnerContainerName("expires"))?.state, "running", "nothing reaps while the runner is down");
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.has(runnerContainerName("expires")), false);
+  assert.equal(existsSync(join(stateDir, "runs", "expires")), false);
+  assert.equal(simulator.containers.get(runnerContainerName("survives"))?.state, "running");
+  assert.ok(simulator.containers.has("someone-else"));
+  assert.deepEqual(restarted.activeRunIds, ["survives"]);
+
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  const hello = await instance.hello;
+  assert.deepEqual(hello.reaped.map(report => [report.runId, report.whileDown]), [["expires", true]]);
+  assert.deepEqual(hello.runs.map(run => run.runId), ["survives"]);
+  // The adopted run keeps streaming.
+  simulator.emit(runnerContainerName("survives"), "stdout", "still here\n");
+  await instance.waitFor(() => instance.output("survives").includes("still here\n"));
+});
+
+test("a loopback listener inside the run relays bytes to the instance over the channel", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-mcp", spec: cloneSpec(), files: [] });
+  // The instance side of the forward: an upper-casing echo server standing in for ProPR MCP.
+  h.instance.channel.onMessage((message) => {
+    if (message.type !== "forward" || message.action !== "data") return;
+    const reply = Buffer.from(message.dataBase64!, "base64").toString("utf8").toUpperCase();
+    h.instance.channel.send({ type: "forward", forwardId: message.forwardId, connectionId: message.connectionId, action: "data", dataBase64: Buffer.from(reply).toString("base64") });
+  });
+  const { port } = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-mcp", forwardId: "mcp", port: 0 });
+  assert.ok(port > 0);
+
+  const socket = connect(port, "127.0.0.1");
+  t.after(() => socket.destroy());
+  const reply = await new Promise<string>((resolve, reject) => {
+    socket.on("error", reject);
+    socket.on("data", data => resolve(data.toString("utf8")));
+    socket.write("ping from the agent");
+  });
+  assert.equal(reply, "PING FROM THE AGENT");
+  socket.end();
+  await h.instance.waitFor(() => h.instance.forwards.some(message => message.action === "end"), 3000, "connection end");
+  assert.deepEqual(h.instance.forwards.map(message => message.action).filter(action => action !== "data"), ["open", "end"]);
+  assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-mcp", forwardId: "mcp" }), { closed: true });
+});
+
+test("resource samples report CPU seconds and memory from Docker", async (t) => {
+  const h = await harness(t, { sampleIntervalMs: 15 });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  await h.instance.waitFor(() => h.instance.runEvents("run-1").filter(event => event.kind === "sample").length >= 2);
+  const samples = h.instance.runEvents("run-1").flatMap(event => event.kind === "sample" ? [event] : []);
+  assert.equal(samples[0].memoryBytes, 128 * 1024 * 1024);
+  assert.ok(samples[1].cpuSeconds! > samples[0].cpuSeconds!);
+});
+
+test("stop signals the run and reports its exit code; inspect reflects it", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec({ stdin: true }), files: [], stdinBase64: Buffer.from("prompt on stdin").toString("base64") });
+  assert.equal(h.simulator.containers.get(runnerContainerName("run-1"))!.stdin?.toString("utf8"), "prompt on stdin");
+  assert.equal((await h.instance.request<"inspect">({ op: "inspect", runId: "run-1" })).running, true);
+  assert.deepEqual(await h.instance.request<"stop">({ op: "stop", runId: "run-1", signal: "SIGTERM", timeoutMs: 1000 }), { exitCode: 143 });
+  const inspection = await h.instance.request<"inspect">({ op: "inspect", runId: "run-1" });
+  assert.equal(inspection.running, false);
+  assert.equal(inspection.exitCode, 143);
+  assert.ok(h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 143));
+});
+
+test("a missing image is pulled at start with its progress as startup steps", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  const image = `ghcr.io/integry/propr-agent@sha256:${"d".repeat(64)}`;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec({ profile: { image } }), files: [] });
+  const pull = h.instance.runEvents("run-1").flatMap(event => event.kind === "startup" && event.step === "pull" ? [event.status] : []);
+  assert.deepEqual(pull, ["started", "progress", "progress", "completed"]);
+});

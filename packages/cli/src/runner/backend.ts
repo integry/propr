@@ -1,0 +1,86 @@
+/**
+ * The execution backend of `propr runner`: everything the runner does to a
+ * run's sandbox goes through this interface. Docker is the only backend so
+ * far ({@link DockerRunnerBackend}); tests use a lifecycle simulator.
+ *
+ * A backend uses no host facilities beyond its engine's own client: no
+ * cgroup files, no systemd, nothing Linux-only, so a runner works on Linux
+ * with Docker Engine and on macOS with Docker Desktop alike.
+ */
+import type { Readable, Writable } from "node:stream";
+import type { ComputeUsageSample } from "@propr/shared";
+
+export interface BackendEngineInfo {
+  version: string;
+  engineOs: string;
+  /** Normalised to Docker's names (`amd64`, `arm64`). */
+  engineArchitecture: string;
+  operatingSystem?: string;
+  cpus: number;
+  memoryBytes: number;
+}
+
+export interface BackendOutputHandlers {
+  onStdout(chunk: Buffer): void;
+  onStderr(chunk: Buffer): void;
+}
+
+/** A live attachment to a container's output. */
+export interface BackendAttachment {
+  /** Settles when the attachment ends (the container exited, or it was detached). */
+  readonly ended: Promise<void>;
+  detach(): void;
+}
+
+/** A process started inside a container (`docker exec -i`). */
+export interface BackendProcess {
+  readonly stdin: Writable;
+  readonly stdout: Readable;
+  readonly stderr: Readable;
+  readonly exited: Promise<number | null>;
+  kill(): void;
+}
+
+export interface BackendContainer {
+  name: string;
+  labels: Record<string, string>;
+  running: boolean;
+  /** Null while the container has not exited. */
+  exitCode: number | null;
+}
+
+export interface RunnerExecutionBackend {
+  info(): Promise<BackendEngineInfo>;
+  /** Architecture of a local image (`amd64`), or null when it is not present. */
+  imageArchitecture(image: string): Promise<string | null>;
+  pullImage(image: string, onProgress: (line: string) => void): Promise<void>;
+  /** Creates a container from `docker create` arguments (everything after `create`). */
+  create(args: string[]): Promise<void>;
+  /** Extracts a tar archive at the container's root before it starts (no host bind mount involved). */
+  copyIn(container: string, archive: Uint8Array): Promise<void>;
+  /** Starts a created container attached to its output from the first byte, writing `stdin` to it and closing it. */
+  start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment>;
+  /** Attaches to the output of a running container from now on. */
+  attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment>;
+  /** Sends `signal`, then stops the container for good after `timeoutSeconds`. */
+  stop(container: string, signal: string, timeoutSeconds: number): Promise<void>;
+  inspect(container: string): Promise<BackendContainer | null>;
+  /** One resource sample of a running container, or null when none could be taken. */
+  stats(container: string): Promise<ComputeUsageSample | null>;
+  /** A tar archive of `path` in the container (a file or a directory), or null when it does not exist. */
+  copyOut(container: string, path: string): Promise<Uint8Array | null>;
+  /** Runs a process inside the container's namespaces. */
+  exec(container: string, argv: string[]): BackendProcess;
+  /** Containers carrying every given label. */
+  list(labels: Record<string, string>): Promise<BackendContainer[]>;
+  /** Removes a container and its anonymous volumes; a missing container is not an error. */
+  remove(container: string): Promise<void>;
+}
+
+/** Docker's architecture name for a Node.js or engine (`uname -m`) architecture. */
+export function normalizeArchitecture(architecture: string): string {
+  const value = architecture.trim().toLowerCase();
+  if (value === "x64" || value === "x86_64" || value === "amd64") return "amd64";
+  if (value === "arm64" || value === "aarch64" || value === "arm64v8") return "arm64";
+  return value;
+}

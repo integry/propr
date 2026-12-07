@@ -715,3 +715,9 @@ export {
   parseAutoResolveMergeConflictsMaxAttempts,
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
+
+// The agent run Docker renderer and the `propr runner` protocol, shared by core and the CLI.
+export * from './agentRunDocker.js';
+export * from './tarArchive.js';
+export * from './computeUsageParsers.js';
+export * from './runnerProtocol.js';
