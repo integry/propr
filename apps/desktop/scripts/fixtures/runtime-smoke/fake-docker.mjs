@@ -142,6 +142,12 @@ if (command === 'image' && subcommand === 'rm') {
   // unloadable nested sharp tree in the app image.
   if (process.env.FAKE_DOCKER_SHARP === 'fail') fail("Error: Cannot find module 'sharp'");
   process.stdout.write('fake sharp check passed\n');
+} else if (command === 'run' && entrypoint === 'node'
+  && args.some((arg) => arg.startsWith('EXPECTED_MCP_SKILL_DIR='))) {
+  // The shared MCP skill check: the built server module loads its skill copy.
+  const directory = args.find((arg) => arg.startsWith('EXPECTED_MCP_SKILL_DIR=')).slice('EXPECTED_MCP_SKILL_DIR='.length);
+  if (!isFile(join(appContextPath(directory), 'SKILL.md'))) fail('Error: the built MCP server did not load the bundled skill');
+  process.stdout.write('fake MCP skill check passed\n');
 } else if (command === 'run' && entrypoint === 'cat') {
   // The agent build-context check reads the image's own Dockerfile.agent.
   const path = appContextPath(args.at(-1));

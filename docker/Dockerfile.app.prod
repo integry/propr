@@ -80,6 +80,10 @@ COPY packages/api ./packages/api
 # The official plugin registry (@propr/plugins). Core imports it by name at run
 # time; without it the Plugins catalog is empty.
 COPY packages/plugins ./packages/plugins
+# The bundled operator skill: the root build copies it next to the MCP server
+# (dist/packages/api/mcp/skill/propr), which serves it through the MCP Skills
+# extension. The CLI itself is not installed or shipped here.
+COPY packages/cli/skill ./packages/cli/skill
 # Compile-time input only: scripts/check-client-contract.ts imports the client's
 # operation table. The client is not installed or shipped as a workspace here.
 COPY packages/client/src ./packages/client/src

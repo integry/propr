@@ -73,6 +73,9 @@ docker image inspect "$APP_IMAGE" "$UI_IMAGE" >/dev/null
 # Core must offer every official plugin from the registry package: an image
 # without it shows an empty Plugins catalog and fails no other check.
 "$REPO_ROOT/scripts/smoke-check-app-plugins.sh" "$APP_IMAGE"
+# The MCP server must serve the bundled propr skill (MCP Skills extension),
+# byte-identical to packages/cli/skill/propr.
+"$REPO_ROOT/scripts/smoke-check-app-mcp-skill.sh" "$APP_IMAGE"
 # The worker must be able to build the configured unified agent bundle from
 # this exact image's /usr/src/app, so every agent-bundle build input ships there.
 # Only that check's build container sees the Docker socket; the worker below

@@ -556,6 +556,7 @@ jobs:
               scripts/ci-runner-evidence.sh \
               scripts/ci-rootless-preflight.sh \
               scripts/smoke-check-app-agent-build-context.sh \
+              scripts/smoke-check-app-mcp-skill.sh \
               scripts/smoke-check-app-plugins.sh \
               scripts/smoke-check-app-sharp.sh \
               scripts/smoke-test-images.sh \

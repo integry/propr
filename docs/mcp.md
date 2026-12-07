@@ -1876,6 +1876,56 @@ Hosts differ in voice/MCP availability. This server does not claim that every
 host or voice mode supports MCP. Durable IDs and concise summaries make
 continuation possible without process/session conversation memory.
 
+## The propr skill over MCP (Skills extension)
+
+The server also serves the bundled `propr` operator skill, the same files
+`propr skill install` copies into a local agent, through the MCP Skills
+extension ([SEP-2640](https://modelcontextprotocol.io/extensions/skills/overview),
+extension identifier `io.modelcontextprotocol/skills`). A connector-only user
+gets the skill from the connection itself, without installing the CLI.
+
+* **Declaration.** The initialize result declares
+  `capabilities.extensions["io.modelcontextprotocol/skills"]` (an empty object)
+  together with the `resources` capability. `directoryRead` is not declared:
+  `resources/directory/read` is not implemented.
+* **Discovery.** `skills/list` returns one entry, `skill://propr/SKILL.md`, with
+  the SKILL.md frontmatter verbatim and a complete manifest of the skill's files
+  (SKILL.md and supporting files such as `agents/openai.yaml`), each with its
+  URI, `sha256:` digest and size in bytes. `skills/get` returns the same entry
+  for that URI and error -32602 for any other.
+* **Reading.** `resources/read` serves every manifest file at its
+  `skill://propr/...` URI, byte-identical to the file the entry describes, so a
+  client's digest check passes. An unknown `skill://` URI returns -32602.
+  Each read is recorded in the MCP access log as a resource read named skill.
+* **Pointer.** The server instructions name `skill://propr/SKILL.md`, so a
+  model can ask its host to confirm it with `skills/get` even when the host
+  does not list skills on its own.
+* **Access.** Every authenticated grant sees the skill. Listing and reading it
+  needs no scope: it contains instructions only, no instance data, and does not
+  vary by grant or instance.
+* **Unchanged surface.** `resources/list`, `tools/list` and `prompts/list` are
+  unchanged: the skill is not listed as an ordinary resource. The only visible
+  addition for a client that does not know the extension is the `skill://`
+  entry in `resources/templates/list`, which the SDK registers so that
+  `resources/read` can serve the files.
+
+The served files come from `packages/cli/skill/propr`, the single source of
+truth. The API build copies that directory to
+`dist/packages/api/mcp/skill/propr`, the app image ships that copy, and the
+image smoke check compares it with the checkout by SHA-256.
+
+**Which clients load it.** Only a host that implements the Skills extension
+lists and loads the skill: it has to send `skills/list` or `skills/get`, read
+the files with `resources/read`, verify their digests and frontmatter, and ask
+the user before activating the skill. Host support is still uneven and partly
+self-reported. ProPR's implementation is exercised in CI against the official
+TypeScript SDK's host helper (`SkillsClient` from
+`@modelcontextprotocol/client/ext/skills`) and the official SEP-2640 server
+conformance scenarios, not against a chat host. A client
+that does not support the extension ignores the declaration and sees the
+server exactly as before; for those clients, `propr skill install` remains the
+way to give an agent the skill.
+
 ## Verification, rollout and rollback
 
 Run `npm run test:mcp` for local OAuth, both SDK eras, signed delegation,
