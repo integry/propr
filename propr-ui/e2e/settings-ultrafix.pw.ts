@@ -38,7 +38,7 @@ test('ultrafix validation defaults to on_stall and saves another mode', async ({
   const section = page.getByRole('region', { name: 'Ultrafix', exact: true });
   const validation = section.getByLabel('Validation before fixes');
   await expect(validation).toHaveValue('on_stall');
-  await expect(section.getByText(/findings it cannot reproduce are declined, not fixed/)).toBeVisible();
+  await expect(section.getByText(/findings it cannot reproduce, or that fall outside the issue's or plan's scope, are declined, not fixed/)).toBeVisible();
   const saved = page.waitForResponse(response => {
     const request = response.request();
     return new URL(response.url()).pathname === '/api/config/settings'
