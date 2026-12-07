@@ -89,8 +89,7 @@ export function useSettingsState() {
   }, []);
   const {
     settings: agentTankSettings,
-    available: agentTankAvailable,
-    unavailableReason: agentTankUnavailableReason,
+    available: agentTankAvailable, unavailableReason: agentTankUnavailableReason,
     checkingStatus: agentTankCheckingStatus,
     adopt: adoptAgentTankSettings,
     change: handleAgentTankChange,
