@@ -188,7 +188,7 @@ export class FlyMachinesApi {
     return data;
   }
 
-  async updateMachine(app: string, machineId: string, input: { region: string; config: unknown }): Promise<FlyMachine> {
+  async updateMachine(app: string, machineId: string, input: { region: string; config: unknown; skip_launch?: boolean }): Promise<FlyMachine> {
     const { data } = await this.request<FlyMachine>("POST", this.appPath(app, `/machines/${encodeURIComponent(machineId)}`), input);
     if (!data?.id) throw new Error("Fly did not return the updated Machine");
     return data;

@@ -167,6 +167,31 @@ Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change re
 
 Keep the fork current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`. If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
 
+#### Development channel
+
+**Settings → Updates** has two channels. **Stable** (the default) follows published releases. **Development** follows the latest nightly build of `main`, so you can run a change before it is released. Dev builds are unreleased.
+
+- **"Current dev" means the latest nightly build.** At most once a day, when `main` has moved and its CI is green, a workflow publishes `docker.io/propr/app:dev-<full sha>` and `docker.io/propr/agent:dev-<full sha>` (linux/amd64) and moves the `dev` tags to them. The last 7 `dev-<sha>` tags are kept. A merge to `main` is not published until the next nightly build.
+- **What the page shows.** The running build appears as `dev @ <short sha> (<date>)` (also in `/health` under `build`). On Development the page shows the latest nightly build, when it was built, how many commits it is ahead of the running build, and a link to compare them on GitHub.
+- **Pinned by digest.** An update sets the Machine image to `propr/app:dev-<sha>@sha256:<digest>`, never the moving `:dev` tag, so a restart runs the same build and a rollback has an exact target. The previous image is shown after the update.
+- **Agents follow the app.** On Development, Fly Machines agent runs use the matching `propr/agent:dev-<sha>` (pinned by digest) instead of a released `propr/agent` image. A custom agent image, such as a `registry.fly.io` image from the **Build Fly agent image** workflow, is left alone. Sprites install the CLIs pinned in the app image's own `Dockerfile.agent`, so they always match the running build.
+- **Moves follow git ancestry, not version numbers.** A newer dev build is offered only when it descends from the running build. Moving from a release to Development needs a dev build that contains that release.
+- **You can't move back to an older stable release until a newer one ships.** A dev build may have run database migrations that the current release does not have, so ProPR refuses to switch to a release that does not contain the running dev build. Stay on Development, and switch to Stable once the next release ships.
+
+Updating needs an app-scoped Fly deploy token (`fly tokens create deploy -a <app>`). Set it as the `PROPR_FLY_UPDATE_TOKEN` secret, or paste it on the page when you update; a pasted token is not stored. ProPR never uses the agent runtime's `PROPR_FLY_API_TOKEN` for this. Every Development update asks an administrator to confirm. Fly restarts the Machine, which interrupts running tasks, and migrations run on boot.
+
+From the CLI:
+
+```bash
+propr deploy fly --app <app> --update --channel dev            # latest nightly build
+propr deploy fly --app <app> --update --version dev-<full sha> # a specific dev build
+propr deploy fly --app <app> --update --channel stable         # back to Stable, when a release contains the running build
+```
+
+`--update` changes only the Machine image, with the same ancestry and digest rules, and needs a Fly token (`--token` or `FLY_API_TOKEN`). It asks you to confirm a dev build; pass `--yes` when running non-interactively, or `--dry-run` to see the plan.
+
+A later **Deploy** from the Fly dashboard applies the `fly.toml` pin again, which names a release image. After you move to Development, use **Settings → Updates** or `propr deploy fly --update` instead.
+
 ### Removing ProPR
 
 Deleting the Fly app does not delete its Sprites. **The Sprites belong to your Sprites organization, not to the Fly app**, so a deleted instance's Sprites stay there (cold), keep using the organization's Sprite slots (3 on the Free Plan) and make later creates fail with `The Free plan is limited to 3 sprites`. Before you delete the app:

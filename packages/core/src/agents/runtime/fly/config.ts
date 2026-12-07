@@ -1,3 +1,4 @@
+import { effectiveFlyAgentImage } from '@propr/shared';
 import { flyMachinesMax } from './capacity.js';
 
 /**
@@ -27,7 +28,8 @@ function positiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: number,
 export function flyConfig(env: NodeJS.ProcessEnv) {
     const token = env.PROPR_FLY_API_TOKEN?.trim() || env.FLY_API_TOKEN?.trim();
     const app = env.PROPR_FLY_APP?.trim();
-    const image = env.PROPR_FLY_IMAGE?.trim();
+    // On a dev build a stock propr/agent image follows the app's commit (propr/agent:dev-<sha>, #4119).
+    const image = effectiveFlyAgentImage(env);
     if (!token || !app || !image) {
         throw new Error('Set PROPR_FLY_API_TOKEN or FLY_API_TOKEN, along with PROPR_FLY_APP and PROPR_FLY_IMAGE, in the worker environment. On Fly, the variables must reach the ProPR app container. Rerun propr deploy fly after adding them as app secrets.');
     }

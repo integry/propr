@@ -5,6 +5,7 @@ import { VisualPreviewUploadSettings } from './VisualPreviewAuthSection';
 import MaintenanceSection from './MaintenanceSection';
 import IdleShutdownSection from './IdleShutdownSection';
 import InstanceSpritesSection from './InstanceSpritesSection';
+import UpdateChannelSection from './UpdateChannelSection';
 import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { CurrentUser } from '../../api/proprTypes';
 import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
@@ -79,5 +80,16 @@ export function agentRuntimeSections(user: CurrentUser | null): SettingsNavigati
     category: 'maintenance',
     searchText: 'agent runtime sprites task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
     content: <InstanceSpritesSection />
+  }];
+}
+
+/** Settings → Updates: Stable or Development channel (#4119); runtime administrators. */
+export function updateChannelSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageAgentRuntime(user)) return [];
+  return [{
+    id: 'updates',
+    category: 'maintenance',
+    searchText: 'updates update upgrade version release channel stable development dev nightly build main fly machine image digest about',
+    content: <UpdateChannelSection />
   }];
 }

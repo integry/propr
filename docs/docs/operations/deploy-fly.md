@@ -207,6 +207,10 @@ The command checks the cap before it creates anything: with a `--volume-size` ov
 | `--token <token>`, `--backend auto\|flyctl\|api` | `auto` | How to reach Fly |
 | `--out <dir>` | `./propr-fly` | Where generated files go |
 | `--dry-run` | — | Write the files and print the plan only |
+| `--update` | — | Change only the running Machine's image to the latest build on `--channel`; no env file or redeploy |
+| `--channel stable\|dev` | `stable` | With `--update`: releases, or the latest nightly `main` build ([Development channel](../tutorials/setup-fly.md#development-channel)) |
+| `--version <X.Y.Z\|dev-<sha>>` | latest | With `--update`: a specific release or dev build |
+| `--yes` | — | With `--update`: confirm a development build without prompting |
 
 ## Troubleshooting
 

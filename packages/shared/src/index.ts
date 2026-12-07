@@ -702,6 +702,7 @@ export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.
 export * from './idleShutdown.js';
 export * from './flyLaunch.js';
+export * from './flyUpdateChannel.js';
 // GitHub OAuth device flow (public client ID only): code request and token poll steps.
 export * from './githubDeviceFlow.js';
 export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';

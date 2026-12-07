@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 373
-    documented: 131
+    total: 375
+    documented: 133
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -910,6 +910,97 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates/channel:
+    get:
+      operationId: getUpdateChannel
+      summary: Check the latest build on an update channel
+      description: |-
+        Query `channel=stable|dev` (default: the running build's channel). Moves that involve a dev build follow git ancestry from the GitHub compare API, not semver.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The running build and the plan for the channel.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateChannelStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    post:
+      operationId: applyUpdateChannel
+      summary: Update this Fly Machine to the latest build on a channel
+      description: |-
+        Pins the image by digest, never the moving `:dev` tag. On Development the matching agent image is recorded for Fly Machines runs.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateChannelApplyRequest"
+      responses:
+        "202":
+          description: Fly is restarting the Machine with the new image.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateChannelApplied"
+        "400":
+          description: Invalid channel or version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The Fly token cannot update this app; code `FLY_TOKEN_REFUSED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: "`NOT_ON_FLY`, `FLY_TOKEN_REQUIRED` or `MOVE_REFUSED` (with the `decision`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "428":
+          description: "A Development update needs `confirm: true`; code `CONFIRMATION_REQUIRED`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: The Fly Machines API failed.
           content:
             application/json:
               schema:
@@ -18665,6 +18756,152 @@ components:
         - assignees
       additionalProperties: {}
       description: One task run as listed by `GET /api/tasks`.
+    UpdateChannelApplied:
+      type: object
+      properties:
+        image:
+          type: string
+        agentImage:
+          type:
+            - string
+            - "null"
+        previousImage:
+          description: Rollback target.
+          type:
+            - string
+            - "null"
+        target:
+          type: string
+        message:
+          type: string
+      required:
+        - image
+        - agentImage
+        - previousImage
+        - message
+      additionalProperties: false
+      description: The Machine update was accepted; Fly restarts it.
+    UpdateChannelApplyRequest:
+      type: object
+      properties:
+        channel:
+          type: string
+          enum:
+            - stable
+            - dev
+        version:
+          description: "`dev-<full sha>` or `X.Y.Z`; defaults to the latest build on the channel."
+          type: string
+        confirm:
+          type: boolean
+        token:
+          description: App-scoped Fly deploy token; not stored. Defaults to `PROPR_FLY_UPDATE_TOKEN`.
+          type: string
+      required:
+        - channel
+      additionalProperties: false
+      description: Move this Fly Machine to the latest build on a channel.
+    UpdateChannelStatus:
+      type: object
+      properties:
+        running:
+          type: object
+          properties:
+            channel:
+              type: string
+              enum:
+                - stable
+                - dev
+            version:
+              type: string
+            sha:
+              type: string
+            date:
+              type: string
+            label:
+              type: string
+              description: "`dev @ <short sha> (<date>)` or `v<version>`."
+          required:
+            - channel
+            - version
+            - label
+          additionalProperties: false
+        fly:
+          anyOf:
+            - type: object
+              properties:
+                app:
+                  type: string
+                machineId:
+                  type: string
+                tokenConfigured:
+                  type: boolean
+              required:
+                - app
+                - machineId
+                - tokenConfigured
+              additionalProperties: false
+            - type: "null"
+        plan:
+          anyOf:
+            - type: object
+              properties:
+                runningLabel:
+                  type: string
+                channel:
+                  type: string
+                  enum:
+                    - stable
+                    - dev
+                targetLabel:
+                  type: string
+                decision:
+                  type: object
+                  properties:
+                    allowed:
+                      type: boolean
+                    code:
+                      type: string
+                      description: "`ok`, `already-running`, `downgrade`, `not-descendant`, `release-lacks-dev-commit`, `unknown-ancestry` or `unknown-running-commit`."
+                    message:
+                      type: string
+                    requiresConfirmation:
+                      type: boolean
+                      description: "Development builds are unreleased and need `confirm: true`."
+                    suggestWaitForRelease:
+                      type: boolean
+                  required:
+                    - allowed
+                    - code
+                    - message
+                    - requiresConfirmation
+                  additionalProperties: false
+                appImage:
+                  description: Digest-pinned app image, for example `docker.io/propr/app:dev-<sha>@sha256:…`.
+                  type: string
+                agentImage:
+                  description: Digest-pinned `propr/agent:dev-<sha>` for Fly Machines runs (Development only).
+                  type: string
+                builtAt:
+                  type: string
+                aheadBy:
+                  type: integer
+                compareUrl:
+                  type: string
+              required:
+                - runningLabel
+                - channel
+                - decision
+              additionalProperties: {}
+            - type: "null"
+        error:
+          type: string
+      required:
+        - running
+        - fly
+        - plan
+      additionalProperties: false
+      description: The running build and the latest build on the selected channel.
     UpdateExecutionSettingsRequest:
       type: object
       properties:

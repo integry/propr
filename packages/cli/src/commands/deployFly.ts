@@ -13,10 +13,11 @@
  */
 
 import { setTimeout as delay } from "node:timers/promises";
+import { createInterface } from "node:readline/promises";
 import { createApiClientWithConfig } from "../api/client.js";
 import { addRepo } from "../api/repos.js";
 import { Command } from "commander";
-import { AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS, isBetaAgentRuntime } from "@propr/shared";
+import { defaultChannelLookups, AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS, isBetaAgentRuntime } from "@propr/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,6 +27,7 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
+import { runFlyUpdate, type FlyUpdateMachine } from "./deploy/flyUpdate.js";
 import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
 import { flyDeployEnablesMcp, generateFlySecrets } from "./deploy/flyGeneratedSecrets.js";
@@ -98,6 +100,41 @@ export interface DeployFlyOptions {
   machineStopToken?: string;
   legacyDocker?: boolean;
   dryRun?: boolean;
+  /** Update the control-plane Machine's image only (#4118, #4119). */
+  update?: boolean;
+  channel?: string;
+  version?: string;
+  yes?: boolean;
+}
+
+/**
+ * `--update`: move the running Machine to the latest build on a channel (or
+ * `--version`), through the Machines API. Needs no env file or redeploy.
+ */
+export async function runDeployFlyUpdate(options: DeployFlyOptions): Promise<void> {
+  const invalidApp = validateFlyAppName(options.app);
+  if (invalidApp) throw new Error(invalidApp);
+  const token = options.token ?? process.env.FLY_API_TOKEN ?? process.env.FLY_ACCESS_TOKEN;
+  if (!token) throw new Error("--update needs a Fly token: pass --token (or set FLY_API_TOKEN) with `fly tokens create deploy -a <app>`");
+  const api = new FlyMachinesApi({ token });
+  let readline: ReturnType<typeof createInterface> | undefined;
+  try {
+    await runFlyUpdate(options, {
+      api: {
+        listMachines: app => api.listMachines(app) as Promise<FlyUpdateMachine[]>,
+        updateMachine: (app, machineId, input) => api.updateMachine(app, machineId, input),
+      },
+      lookups: defaultChannelLookups({ githubToken: process.env.GH_TOKEN || undefined }),
+      log: line => console.log(line),
+      confirm: async question => {
+        if (!process.stdin.isTTY) throw new Error("Pass --yes to confirm a development build when not running interactively");
+        readline ??= createInterface({ input: process.stdin, output: process.stderr });
+        return /^y(es)?$/i.test((await readline.question(`${question} [y/N] `)).trim());
+      },
+    });
+  } finally {
+    readline?.close();
+  }
 }
 
 function positiveInt(value: string | undefined, name: string, fallback: number): number {
@@ -521,6 +558,10 @@ export function createDeployCommand(): Command {
     .option("--legacy-docker", "Run a Docker daemon in the Machine for Docker agents (default 2 GB, at least 1 GB; images on a persistent root filesystem)")
     .option("--rootfs-size <gb>", `With --legacy-docker: persistent root filesystem for Docker images, in GB (default: ${LEGACY_DOCKER_DEFAULT_ROOTFS_GB}, minimum ${LEGACY_DOCKER_MIN_ROOTFS_GB})`)
     .option("--dry-run", "Write fly.toml and the machine config, print the plan, change nothing")
+    .option("--update", "Only update the running Machine's image to the latest build on --channel (no env file or redeploy)")
+    .option("--channel <channel>", "With --update: stable (default, releases) or dev (the latest nightly main build)")
+    .option("--version <version>", "With --update: a release such as 0.9.5, or a dev build such as dev-<full commit sha>")
+    .option("--yes", "With --update: confirm a development build without prompting")
     .addHelpText("after", `
 The control plane and Redis run in one Machine; SQLite and Redis persist on a
 volume. Default size: shared-cpu-1x, 1 GB (about $6.70/month always on in
@@ -545,12 +586,20 @@ Examples:
       --tunnel-token <token> --tunnel-url https://t-<id>.propr.dev
   $ propr deploy fly --app my-propr   # GitHub OAuth client in the .env
   $ propr deploy fly --app my-propr --tunnel-token <token> --tunnel-url https://t-<id>.propr.dev --dry-run
+  $ propr deploy fly --app my-propr --update --channel dev   # latest nightly main build
+  $ propr deploy fly --app my-propr --update --version dev-<full sha>
+
+--update moves the running Machine only. Dev builds are pinned by digest
+(propr/app:dev-<sha>@sha256:...) and allowed only when they contain the running
+commit; returning to Stable needs a release that contains the running dev build.
 `)
     .action(async (options: DeployFlyOptions) => {
       try {
-        await runDeployFly(options);
+        if (options.update) await runDeployFlyUpdate(options);
+        else if (options.channel || options.version || options.yes) throw new Error("--channel, --version and --yes need --update");
+        else await runDeployFly(options);
       } catch (error) {
-        console.error(`Error deploying to Fly: ${(error as Error).message}`);
+        console.error(`Error ${options.update ? "updating" : "deploying to"} Fly: ${(error as Error).message}`);
         process.exit(1);
       }
     });

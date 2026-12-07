@@ -223,6 +223,16 @@ COPY THIRD_PARTY_LICENSES.md /usr/share/licenses/propr/THIRD_PARTY_LICENSES.md
 
 ENV NODE_ENV=production
 
+# Build metadata for /health and Settings → Updates (#4119): the commit, its
+# date and the update channel (`dev` for the nightly main build, empty for a
+# release). Declared last so the layers above stay cacheable across commits.
+ARG GIT_SHA
+ARG BUILD_DATE
+ARG BUILD_CHANNEL
+ENV PROPR_BUILD_SHA=$GIT_SHA \
+    PROPR_BUILD_DATE=$BUILD_DATE \
+    PROPR_BUILD_CHANNEL=$BUILD_CHANNEL
+
 # Use tini as PID 1 so SIGTERM propagates cleanly to node.
 ENTRYPOINT ["/sbin/tini", "--"]
 

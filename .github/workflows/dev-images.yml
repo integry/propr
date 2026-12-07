@@ -1,0 +1,197 @@
+name: Dev Images
+
+# Nightly development images (#4119): a Fly instance on the Development update
+# channel moves to a recent main build without waiting for a release.
+#
+# At most once a day, and only when main has moved since the last dev build and
+# CI on that commit is green, this publishes for that commit (linux/amd64 only):
+#   docker.io/propr/app:dev-<full sha>    and the moving docker.io/propr/app:dev
+#   docker.io/propr/agent:dev-<full sha>  and the moving docker.io/propr/agent:dev
+# The images come from the same build-images.sh build and preview smoke tests
+# as the Preview Runtime Images workflow. The app records the dev channel, the
+# commit and its date (PROPR_BUILD_*), so /health and Settings → Updates show
+# `dev @ <short sha> (<date>)`. The last 7 dev-<sha> tags are kept.
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-images
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Check that main moved and CI is green
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+      source_revision: ${{ steps.gate.outputs.source_revision }}
+      build_date: ${{ steps.date.outputs.build_date }}
+    steps:
+      - name: Checkout main with no persisted credential
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+
+      - name: Skip unless main moved since the last dev build and its CI is green
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node scripts/dev-images.mjs gate \
+            --head-sha "$(git rev-parse HEAD)" \
+            --repository "$GITHUB_REPOSITORY" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Record the commit date as the build date
+        id: date
+        run: echo "build_date=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and publish dev images
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      SOURCE_REVISION: ${{ needs.gate.outputs.source_revision }}
+    steps:
+      - name: Checkout the gated commit with no persisted credential
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.source_revision }}
+          persist-credentials: false
+
+      - name: Set up native Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Install the pinned root dependency tree for bundled notices
+        run: node apps/desktop/scripts/retry-transient-download.mjs -- npm ci --ignore-scripts --no-audit --no-fund
+
+      # The Preview Runtime Images build: exact local full-SHA tags, linux/amd64.
+      # The UI image is built only for the app smoke test and is not published.
+      - name: Build app, UI and agent with exact local full-SHA tags
+        env:
+          BUILD_CHANNEL: dev
+          BUILD_DATE: ${{ needs.gate.outputs.build_date }}
+          DOCKERHUB_NS: propr
+          GIT_SHA: ${{ needs.gate.outputs.source_revision }}
+        run: ./scripts/build-images.sh --sha-only --only app,ui,agent --platform linux/amd64
+
+      - name: Verify the images record the dev channel, commit and build date
+        run: node scripts/dev-images.mjs verify-local --sha "$SOURCE_REVISION"
+
+      - name: Run the app/UI smoke contract
+        env:
+          APP_IMAGE: propr/app:${{ needs.gate.outputs.source_revision }}
+          UI_IMAGE: propr/ui:${{ needs.gate.outputs.source_revision }}
+        run: ./scripts/smoke-test-preview-runtime-images.sh
+
+      - name: Run the credential-free agent smoke contract
+        env:
+          AGENT_IMAGE: propr/agent:${{ needs.gate.outputs.source_revision }}
+          SMOKE_EVIDENCE: ${{ runner.temp }}/propr-dev-agent-smoke.json
+        run: ./scripts/smoke-test-preview-agent-image.sh
+
+      - name: Prepare isolated Docker Hub credentials
+        run: |
+          docker_config="$RUNNER_TEMP/propr-dev-images-docker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "DOCKER_CONFIG=$docker_config" >> "$GITHUB_ENV"
+          install -d -m 700 "$docker_config"
+
+      - name: Authenticate only after the build and smoke tests
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || {
+            echo 'DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets are required.' >&2
+            exit 1
+          }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      # dev-<sha> tags first, then the moving dev tags (agent before app), so an
+      # updater never finds a `dev` app whose matching agent is missing.
+      - name: Push dev-<sha> tags, then move dev
+        run: |
+          set -euo pipefail
+          {
+            echo '### Dev images'
+            echo
+            echo "Commit \`$SOURCE_REVISION\` (linux/amd64)."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          node scripts/dev-images.mjs tags --sha "$SOURCE_REVISION" | while read -r source target; do
+            docker tag "$source" "$target"
+            docker push "$target" >/dev/null
+            digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$target" | grep -m1 -E '@sha256:[0-9a-f]{64}$' | sed 's/.*@//')
+            echo "- \`$target\` → \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Remove isolated Docker Hub credentials
+        if: always()
+        run: |
+          if [ -z "${DOCKER_CONFIG:-}" ]; then
+            exit 0
+          fi
+          if [ -z "${RUNNER_TEMP:-}" ] || [[ "$DOCKER_CONFIG" != "$RUNNER_TEMP"/propr-dev-images-docker-* ]]; then
+            echo "Refusing to clean unexpected DOCKER_CONFIG path: $DOCKER_CONFIG" >&2
+            exit 1
+          fi
+          docker logout docker.io >/dev/null 2>&1 || true
+          rm -rf -- "$DOCKER_CONFIG"
+
+  prune:
+    name: Keep the last 7 dev-<sha> tags
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        repository: [app, agent]
+    steps:
+      - name: Checkout only the reviewed helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+
+      - name: Delete dev-<sha> tags older than the newest 7
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: node scripts/dev-images.mjs prune --repository "${{ matrix.repository }}" --keep 7

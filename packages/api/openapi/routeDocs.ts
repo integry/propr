@@ -9,6 +9,7 @@ import { TASK_ROUTE_DOCS } from './routeDocsTasks.js';
 import { IDLE_SHUTDOWN_ROUTE_DOCS } from './routeDocsIdleShutdown.js';
 import { INSTANCE_SPRITES_ROUTE_DOCS } from './routeDocsInstanceSprites.js';
 import { MCP_SETUP_ROUTE_DOCS } from './routeDocsMcpSetup.js';
+import { UPDATE_CHANNEL_ROUTE_DOCS } from './routeDocsUpdateChannel.js';
 import type { RouteDoc } from './types.js';
 
 /**
@@ -28,4 +29,5 @@ export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...IDLE_SHUTDOWN_ROUTE_DOCS,
   ...INSTANCE_SPRITES_ROUTE_DOCS,
   ...MCP_SETUP_ROUTE_DOCS,
+  ...UPDATE_CHANNEL_ROUTE_DOCS,
 };

@@ -2398,6 +2398,66 @@ export interface TaskSummary {
   [key: string]: unknown;
 }
 
+/** The Machine update was accepted; Fly restarts it. */
+export interface UpdateChannelApplied {
+  image: string;
+  agentImage: string | null;
+  /** Rollback target. */
+  previousImage: string | null;
+  target?: string;
+  message: string;
+}
+
+/** Move this Fly Machine to the latest build on a channel. */
+export interface UpdateChannelApplyRequest {
+  channel: "stable" | "dev";
+  /** `dev-<full sha>` or `X.Y.Z`; defaults to the latest build on the channel. */
+  version?: string;
+  confirm?: boolean;
+  /** App-scoped Fly deploy token; not stored. Defaults to `PROPR_FLY_UPDATE_TOKEN`. */
+  token?: string;
+}
+
+/** The running build and the latest build on the selected channel. */
+export interface UpdateChannelStatus {
+  running: {
+    channel: "stable" | "dev";
+    version: string;
+    sha?: string;
+    date?: string;
+    /** `dev @ <short sha> (<date>)` or `v<version>`. */
+    label: string;
+  };
+  fly: {
+    app: string;
+    machineId: string;
+    tokenConfigured: boolean;
+  } | null;
+  plan: {
+    runningLabel: string;
+    channel: "stable" | "dev";
+    targetLabel?: string;
+    decision: {
+      allowed: boolean;
+      /** `ok`, `already-running`, `downgrade`, `not-descendant`, `release-lacks-dev-commit`, `unknown-ancestry` or `unknown-running-commit`. */
+      code: string;
+      message: string;
+      /** Development builds are unreleased and need `confirm: true`. */
+      requiresConfirmation: boolean;
+      suggestWaitForRelease?: boolean;
+    };
+    /** Digest-pinned app image, for example `docker.io/propr/app:dev-<sha>@sha256:…`. */
+    appImage?: string;
+    /** Digest-pinned `propr/agent:dev-<sha>` for Fly Machines runs (Development only). */
+    agentImage?: string;
+    builtAt?: string;
+    aheadBy?: number;
+    compareUrl?: string;
+    [key: string]: unknown;
+  } | null;
+  error?: string;
+}
+
 /** Execution settings of a plan; omitted fields keep their value. */
 export interface UpdateExecutionSettingsRequest {
   useEpic?: boolean;

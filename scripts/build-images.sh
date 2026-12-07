@@ -46,6 +46,13 @@ PI_CLI_VERSION="${PI_CLI_VERSION:-1.6.1}"
 # environment override, rather than trusting the convention.
 AGENT_TANK_CLI_VERSION="${AGENT_TANK_CLI_VERSION:-0.10.0}"
 PUSH_LATEST="${PUSH_LATEST:-true}"
+# Update channel recorded in the app image (PROPR_BUILD_CHANNEL): `dev` for the
+# nightly main build (.github/workflows/dev-images.yml), empty for releases.
+BUILD_CHANNEL="${BUILD_CHANNEL:-}"
+if [[ -n "$BUILD_CHANNEL" && "$BUILD_CHANNEL" != "dev" ]]; then
+  echo "BUILD_CHANNEL must be empty (a release) or dev; got '$BUILD_CHANNEL'" >&2
+  exit 1
+fi
 
 VERSION="$(node -p "require('./package.json').version")"
 GIT_SHA="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 'nogit')}"
@@ -614,7 +621,7 @@ build_image() {
 
   case "$name" in
     app)
-      build_args+=("--build-arg" "GIT_SHA=$GIT_SHA")
+      build_args+=("--build-arg" "GIT_SHA=$GIT_SHA" "--build-arg" "BUILD_DATE=$BUILD_DATE" "--build-arg" "BUILD_CHANNEL=$BUILD_CHANNEL")
       ;;
     agent)
       build_args+=(

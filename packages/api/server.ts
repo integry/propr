@@ -22,7 +22,7 @@ import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
-import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
+import { PROPR_VERSION, ROUTING_STATUS_REDIS_KEY, formatBuildLabel, runningBuildFromEnv } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
@@ -149,6 +149,8 @@ import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js
 import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
+import { createUpdateChannelRouteEntries } from './updateChannelRouteRegistry.js';
+import { createUpdateChannelRoutes } from './routes/updateChannelRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
@@ -596,6 +598,7 @@ export function setupRoutes(): void {
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
+    ...createUpdateChannelRouteEntries(createUpdateChannelRoutes()),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,
@@ -706,7 +709,12 @@ function setupWebhookRoute(): void {
   console.log('[webhook] Webhook endpoint enabled at POST /webhook');
 }
 
-app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', connect_mcp: getConnectMcpState() }); });
+// `build` (#4119): the version, update channel and, when the image records it, the commit and its date.
+const healthBuild = (() => {
+  const build = runningBuildFromEnv(process.env, PROPR_VERSION);
+  return { ...build, label: formatBuildLabel(build) };
+})();
+app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', version: PROPR_VERSION, build: healthBuild, connect_mcp: getConnectMcpState() }); });
 
 // Create HTTP server to wrap Express app (required for Socket.IO)
 const httpServer: HttpServer = createServer(app);
