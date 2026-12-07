@@ -120,7 +120,7 @@ export function agentAdmissionDetailsKey(instance: string): string {
     return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:details`;
 }
 
-interface HolderRecord { state: 'reserved' | 'running' | 'draining' | 'recovering'; alias?: string; id?: string; parent?: string; depth?: number; shared?: boolean; scope?: string }
+interface HolderRecord { state: 'reserved' | 'running' | 'draining' | 'recovering'; alias?: string; id?: string; parent?: string; depth?: number; shared?: boolean; scope?: string; runner?: string }
 async function holderRecords(client: AdmissionRedis, instance: string): Promise<Array<[string, HolderRecord]>> {
     return Object.entries(await client.hgetall(agentAdmissionKeys(instance)[0])).map(([token, value]) => [token, JSON.parse(value) as HolderRecord]);
 }
@@ -227,6 +227,8 @@ export interface AdmissionOptions {
     pollMs?: number;
     /** Parent link for a nested execution. Defaults to the async context (`runWithAgentAdmissionParent`). */
     nesting?: AgentAdmissionNesting;
+    /** Id of the runner executing this launch, recorded on the holder so revoking that runner fences it. */
+    runnerId?: string;
 }
 export interface AdmittedAgent {
     args: string[];
@@ -246,7 +248,7 @@ function checkAdmissionAbort(signal: AbortSignal): void {
     if (error) throw error;
 }
 
-function createAdmissionClient(): Redis {
+export function createAdmissionClient(): Redis {
     const client = new Redis({
         host: process.env.REDIS_HOST || 'redis', port: Number(process.env.REDIS_PORT || 6379),
         connectTimeout: 5000, commandTimeout: 5000, maxRetriesPerRequest: 1,
@@ -301,7 +303,7 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
     let closed = false;
     const call = (op: string, owner = token, extra = '', limit = '') =>
         client.eval(SCRIPT, 3, holders, configKey, parents, op, owner, String(leaseMs), extra, limit, alias, ceiling,
-            ...nestingArgs);
+            ...nestingArgs, options.runnerId ?? '');
     // Report-only detail of a token (see agentAdmissionDetailsKey); a failed write never affects admission.
     const writeDetail = admissionDetailWriter(client, agentAdmissionDetailsKey(config.instance));
     const wake = (target: string) => {

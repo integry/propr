@@ -2,7 +2,8 @@
  * The atomic admission script. KEYS: holders hash, config, parent scopes hash
  * (`scope -> holder token`). ARGV: op, token, lease ms, extra (configuration
  * identity or container ID), global limit, alias, alias ceiling, parent scope,
- * scope to register, maximum nesting depth, nested executions per parent.
+ * scope to register, maximum nesting depth, nested executions per parent,
+ * runner id ('' when the launch names none).
  *
  * Records NEVER expire. Expiry permits fencing and Docker removal, not reuse.
  * All clock comparisons use Redis TIME. Each reservation has a unique token.
@@ -11,6 +12,7 @@
  * `deadline`, `id` (immutable container ID), `alias`, and for nesting:
  * `parent` (the parent's token), `depth`, `shared` (charged under the parent's
  * slot of the same alias) and `scope` (the scope this holder registered).
+ * `runner` is the id of the runner executing the holder, when the launch names one.
  *
  * Acquire replies: -1 configuration missing, 0 a holder is recovering,
  * 1 admitted, 2 global limit, 3 alias ceiling, 4 admitted as nested,
@@ -19,6 +21,11 @@
  * Fence replies: 0 unknown holder, 2 finished normally while nested executions
  * run (now draining), otherwise {1, nested token, nested container ID, ...}
  * listing every nested execution fenced with it.
+ *
+ * Fence-runner (ARGV[4] = runner id) fences every live holder on that runner,
+ * and every nested execution charged under one of them, as a revoked runner's
+ * work must stop: its owners' next renew fails and recovery removes and
+ * releases them. Replies with the number of holders it fenced.
  */
 export const ADMISSION_SCRIPT = `
 local t = redis.call('TIME')
@@ -71,6 +78,7 @@ if op == 'acquire' then
   end
   local record = {deadline=now+tonumber(ARGV[3]), state='reserved'}
   if alias ~= '' then record.alias = alias end
+  if (ARGV[12] or '') ~= '' then record.runner = ARGV[12] end
   local result = 1
   if parent then
     local depth = (parent.depth or 0) + 1
@@ -148,6 +156,31 @@ if op == 'expired' then
   end
   for _,v in ipairs(last) do table.insert(first, v) end
   return first
+end
+if op == 'fence-runner' then
+  local runner = ARGV[4] or ''
+  if runner == '' then return redis.error_reply('A runner id is required') end
+  local list = records()
+  local fenced, count = {}, 0
+  for _,e in ipairs(list) do if e[2].runner == runner then fenced[e[1]] = true end end
+  -- A nested execution never outlives the fencing of its parent, on any runner.
+  local changed = true
+  while changed do
+    changed = false
+    for _,e in ipairs(list) do
+      if e[2].parent and fenced[e[2].parent] and not fenced[e[1]] then fenced[e[1]] = true; changed = true end
+    end
+  end
+  for _,e in ipairs(list) do
+    local r = e[2]
+    if fenced[e[1]] and r.state ~= 'recovering' then
+      r.state = 'recovering'
+      forgetScope(r, e[1])
+      redis.call('HSET', KEYS[1], e[1], cjson.encode(r))
+      count = count + 1
+    end
+  end
+  return count
 end
 local value = redis.call('HGET', KEYS[1], token)
 if not value then return 0 end
