@@ -26,6 +26,7 @@ import {
     type RemoteLoginRequest,
 } from '../agents/runtime/remoteLogin.js';
 import type { AgentType } from '../agents/types.js';
+import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import logger from '../utils/logger.js';
 
 /** Where the probe's config, credential copies and output live on the Sprite or Machine. */
@@ -90,8 +91,7 @@ interface PreparedProbe {
 export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSource[]): PreparedProbe {
     const files: RemoteLoginFile[] = [];
     const aliases: Record<string, string> = {};
-    const entries: Array<{ provider: string; id: string; configPath: string }> = [];
-    let claudeApi = false;
+    const entries: BundledAgentTankEntry[] = [];
     sources.forEach(source => {
         const allowed = PROVIDER_FILES[source.provider];
         if (!allowed || aliases[source.provider]) return;
@@ -119,17 +119,17 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
             logger.debug({ agentAlias: source.alias }, 'Skipping agent for remote Agent Tank: no credential file in the store');
             return;
         }
-        if (source.provider === 'claude') claudeApi = true;
         files.push(...copied);
         aliases[source.provider] = source.alias;
-        // The id is pinned to the provider key, like the Docker probe's config (see buildBundledAgentTankConfig).
-        entries.push({ provider: source.provider, id: source.provider, configPath: home });
+        entries.push({ provider: source.provider, alias: source.alias, configPath: home });
     });
     if (entries.length === 0) return { files: [], aliases };
-    files.push({
-        path: CONFIG_FILE,
-        content: Buffer.from(JSON.stringify({ agents: entries, dockerAccess: false, ...(claudeApi ? { claudeApi: true } : {}) })),
-    });
+    // The Docker probe's config builder: Claude, like every provider, is read
+    // through its CLI's `/usage` in a pseudo-terminal, never Agent Tank's
+    // `claudeApi` mode. The CLIs are on the Sprite (provisioning installs them)
+    // and in the Fly Machine image; `.claude.json`'s account fields sit in the
+    // config home the CLI reads them from.
+    files.push({ path: CONFIG_FILE, content: Buffer.from(buildBundledAgentTankConfig(entries)) });
     return { files, aliases };
 }
 

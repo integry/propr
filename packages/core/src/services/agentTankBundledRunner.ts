@@ -31,6 +31,9 @@ import {
     type BundledRunResult, type CachedSnapshot, type MeasuredRun,
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
+import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
+
+export { buildBundledAgentTankConfig, type BundledAgentTankEntry };
 import {
     evaluateBundledAvailability,
     PROBEABLE_CLAUDE_STATUSES,
@@ -97,16 +100,6 @@ const CONFIG_BOOTSTRAP = [
  * make the whole run exit non-zero on an "Unsupported agent provider" error.
  */
 const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
-
-/** One entry of the generated Agent Tank `agents` array. */
-export interface BundledAgentTankEntry {
-    /** Agent Tank provider key (`claude`, `codex`, `agy`). */
-    provider: string;
-    /** ProPR alias of the agent whose credentials are mounted for that provider. */
-    alias: string;
-    /** Container path holding that provider's credentials. */
-    configPath: string;
-}
 
 /** A generated config entry together with the bind source that feeds it. */
 interface BundledCredentialSource {
@@ -246,34 +239,6 @@ export function missingBindSources(stderr: string): string[] {
     return [...stderr.matchAll(/bind source path does not exist:[ \t]*(.*?)\.?[ \t]*$/gm)]
         .map(match => match[1])
         .filter(Boolean);
-}
-
-/**
- * ONE OF TWO PLACES that know the Agent Tank config file schema (the other is
- * `parseBundledAgentTankOutput`). Verified against integry/agent-tank
- * `src/agent-config.js`: each entry takes `provider` (claude | codex | agy), an
- * optional `id`, and a `configPath` that is handed to the CLI as its config
- * home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`). If upstream
- * renames keys, change only this function.
- *
- * There is no place in this schema for the ProPR alias, which is why the alias
- * of the account each entry was built from is tracked separately (see
- * `BundledRunResult.aliases`) instead of being recovered from the output.
- */
-export function buildBundledAgentTankConfig(entries: BundledAgentTankEntry[]): string {
-    return JSON.stringify({
-        agents: entries.map(entry => ({
-            provider: entry.provider,
-            // Pin the id to the provider key so the output map is keyed exactly
-            // like the HTTP `/status` response every downstream consumer parses.
-            id: entry.provider,
-            configPath: entry.configPath,
-        })),
-        // `--once` already skips the HTTP server; disabling Docker bridge
-        // detection stops Agent Tank from shelling out to a `docker` binary that
-        // deliberately does not exist inside the agent image.
-        dockerAccess: false,
-    }, null, 2);
 }
 
 /**

@@ -53,7 +53,8 @@ const {
     getBundledStatusForAlias, getBundledStatusesForDelta, refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
-const { REMOTE_AGENT_TANK_DIR } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
+const { REMOTE_AGENT_TANK_DIR, prepareRemoteAgentTankFiles } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
+const { buildBundledAgentTankConfig } = await import('../packages/core/src/services/agentTankBundledConfig.js');
 const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
 const { setIdleShutdownPendingForTests } = await import('../packages/core/src/idle/idleShutdownListener.js');
 const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.js');
@@ -256,7 +257,6 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
             { provider: 'codex', id: 'codex', configPath: `${REMOTE_AGENT_TANK_DIR}/1` },
         ],
         dockerAccess: false,
-        claudeApi: true,
     });
     // Agent Tank itself, as the agent user, its JSON written to a file instead of the terminal.
     const spawned = stub.calls.spawned[0];
@@ -264,6 +264,25 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
     assert.ok(spawned.join(' ').includes('agent-tank --once --json --config'));
     // Provenance survives the remote path: an alias read answers for the inspected account.
     assert.deepEqual(getBundledStatusForAlias('codex'), { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null });
+});
+
+test('the remote config never enables Agent Tank\'s Claude API mode and matches the Docker probe\'s config', () => {
+    // Claude is read through its CLI's /usage like on the Docker path, never the OAuth usage API.
+    const sources = [
+        { provider: 'claude', agentType: 'claude' as const, alias: 'claude', hostPath: claudeHome },
+        { provider: 'codex', agentType: 'codex' as const, alias: 'codex', hostPath: codexHome },
+    ];
+    for (const selection of [sources, sources.slice(0, 1)]) {
+        const { files } = prepareRemoteAgentTankFiles(selection);
+        const config = files.find(file => file.path === CONFIG_FILE);
+        assert.ok(config, 'a config is written');
+        const parsed = JSON.parse(config.content.toString('utf8')) as Record<string, unknown>;
+        assert.equal('claudeApi' in parsed, false);
+        assert.doesNotMatch(config.content.toString('utf8'), /claudeApi/);
+        assert.equal(config.content.toString('utf8'), buildBundledAgentTankConfig(selection.map((source, index) => ({
+            provider: source.provider, alias: source.alias, configPath: `${REMOTE_AGENT_TANK_DIR}/${index}`,
+        }))));
+    }
 });
 
 test('on Fly Machines the probe runs in a Machine with the credentials as Machine files and returns parsed statuses', async () => {

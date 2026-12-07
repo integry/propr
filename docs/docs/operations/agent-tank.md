@@ -7,7 +7,7 @@ description: "Enable Agent Tank to show live provider capacity and record per-ca
 
 [Agent Tank](https://agenttank.io) monitors the usage limits of your AI coding agent CLIs. ProPR integrates with it to show live provider capacity in the Web UI and to record per-call usage deltas alongside every LLM log entry.
 
-Agent Tank is open source ([github.com/integry/agent-tank](https://github.com/integry/agent-tank)) and runs entirely on your own machine — nothing is sent anywhere. The integration is **off by default**; if you never turn it on, ProPR works exactly the same, you just don't get the capacity bars.
+Agent Tank is open source ([github.com/integry/agent-tank](https://github.com/integry/agent-tank)) and never sends usage data to any remote service. With a Docker daemon it runs entirely on your own machine; on an instance without one (Sprites, Fly Machines), each refresh sends private copies of the agents' credential files to a short-lived Sprite or Fly Machine in your own Sprites or Fly account (see [Bundled Mode Without Docker](#bundled-mode-without-docker-sprites-fly-machines)). The integration is **off by default**; if you never turn it on, ProPR works exactly the same, you just don't get the capacity bars.
 
 This page covers what Agent Tank tracks, the three integration modes, and what you see once it is enabled.
 
@@ -27,7 +27,7 @@ OpenCode and Vibe are not tracked: neither CLI exposes a subscription usage endp
 
 ### How It Gets The Data
 
-Agent Tank reads usage directly from the CLI tools you already have installed. It launches each CLI in a pseudo-terminal, runs the tool's built-in usage command, and parses the output. Nothing leaves your machine. Specifically, it does **not**:
+Agent Tank reads usage directly from the CLI tools you already have installed. It launches each CLI in a pseudo-terminal, runs the tool's built-in usage command, and parses the output. Nothing leaves your machine, except in bundled mode on an instance without a Docker daemon: there the probe runs on a Sprite or Fly Machine of your own account and copies of the credential files go to it (see [Bundled Mode Without Docker](#bundled-mode-without-docker-sprites-fly-machines)). Specifically, it does **not**:
 
 - scrape provider websites
 - read browser cookies or depend on a logged-in browser session
@@ -58,7 +58,7 @@ That means:
 - **Nothing to install.** No `npm install -g agent-tank`, no daemon to keep alive, no second copy of the agent CLIs.
 - **No networking.** There is no HTTP endpoint and therefore no `localhost` vs `host.docker.internal` mistake to make.
 - **Same credentials as your runs.** Bundled Agent Tank inspects exactly the directories the agents themselves use, so the numbers describe the accounts doing the work. The mounts are read-only, so a usage probe can never modify or corrupt them.
-- **Private provider state.** Claude and Codex receive only a copy of their authentication file in a private, writable container directory. Codex can initialize its SQLite state there; Claude uses Agent Tank’s direct usage API. Host sessions, databases, plugins, and MCP configuration are not copied. Runtime state and credential copies disappear when the refresh container is removed. AGY continues reading its existing read-only mount.
+- **Private provider state.** Claude and Codex receive only a copy of their authentication file in a private, writable container directory. Codex can initialize its SQLite state there; in this container the image’s runtime script switches Claude to Agent Tank’s direct usage API (`claudeApi`). The probe without Docker (below) does not: it drives the Claude CLI’s `/usage`. Host sessions, databases, plugins, and MCP configuration are not copied. Runtime state and credential copies disappear when the refresh container is removed. AGY continues reading its existing read-only mount.
 - **A cached snapshot, not a live daemon.** Starting a container and driving `/usage` through a pseudo-terminal takes time, so ProPR caches the result and refreshes out of band. Per-call tracking reuses a fresh baseline or starts a refresh alongside the model call on a cold worker. After the call it awaits a new refresh, bounded by `AGENT_TANK_BUNDLED_TIMEOUT_MS`; the sidebar's refresh button also forces a fresh run.
 
 Enable it with:
@@ -76,7 +76,7 @@ An instance launched on Fly has no Docker daemon (the app image carries the `doc
 - **Sprites:** on the temporary login Sprite, which the task pool never counts — with the Free Plan's 3 Sprites, tasks keep their 2 and the probe takes the one reserved for logins. Sprite provisioning installs the pinned Agent Tank next to the agent CLIs.
 - **Fly Machines:** in a short-lived Machine from `PROPR_FLY_IMAGE`, only while another Machine stays free under `PROPR_FLY_MACHINES_MAX`, so a probe never takes the slot a queued run needs.
 
-Only the files Agent Tank reads (Claude's `.credentials.json` and the account fields of `.claude.json`, Codex's `auth.json`, Antigravity's token) are copied from the managed credential store on the volume, as private files of the agent user; the Sprite or Machine is destroyed as soon as the output is read. An expired Claude token is refreshed in-process against that store first, so the rotated token is saved on the volume rather than lost with the sandbox.
+Only the files Agent Tank reads (Claude's `.credentials.json` and the account fields of `.claude.json`, Codex's `auth.json`, Antigravity's token) are copied from the managed credential store on the volume, as private files of the agent user; the Sprite or Machine is destroyed as soon as the output is read. An expired Claude token is refreshed in-process against that store first, so the rotated token is saved on the volume rather than lost with the sandbox. Every provider, Claude included, is read through its CLI's usage command in a pseudo-terminal, never Agent Tank's Claude API mode: Sprite provisioning installs the `claude`, `codex` and `agy` CLIs, the Fly Machine image already carries them, and Claude's account fields from `.claude.json` sit in the config directory the CLI reads.
 
 To keep costs bounded, the cache and refresh triggers stay the same, and in addition each runtime starts at most one probe per `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` (15 minutes by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
 
