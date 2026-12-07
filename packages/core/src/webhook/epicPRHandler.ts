@@ -21,7 +21,7 @@ import { db } from '../db/connection.js';
 import { recordPlanEpicPullRequest } from '../services/taskPlanning/planSpendSources.js';
 import { settleEpicMergeHandoff } from '../services/taskPlanning/epicMergeHandoff.js';
 import type { PlanIssue } from '../config/planIssueManager.js';
-import { buildEpicPRBody, fetchIssueDetails, linkEpicPRFromTrackingIssue, loadEpicBodyIssueNumbers, storedEpicTrackingIssue } from './epicPRBody.js';
+import { buildEpicPRBody, fetchIssueDetails, linkEpicPRFromTrackingIssue, linkStoredTrackingIssueInEpicPR, loadEpicBodyIssueNumbers, storedEpicTrackingIssue } from './epicPRBody.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
 
 interface PlanDetails {
@@ -304,11 +304,10 @@ async function updateEpicPRBody(
     await updatePullRequestBody(octokit as unknown as Parameters<typeof updatePullRequestBody>[0], {
         owner, repo, pullNumber: epicPrNumber, body: newBody,
     });
+    // A tracking issue stored since the plan was read may have linked itself into the body just replaced.
+    await linkStoredTrackingIssueInEpicPR(planDetails.draftId, epicPrNumber, { linked: planDetails.trackingIssue, log: correlatedLogger });
 
-    correlatedLogger.info({
-        prNumber: epicPrNumber,
-        issueCount: issueDetails.length
-    }, 'Updated Epic PR body with latest issues');
+    correlatedLogger.info({ prNumber: epicPrNumber, issueCount: issueDetails.length }, 'Updated Epic PR body with latest issues');
 }
 
 /**
@@ -505,7 +504,8 @@ async function createEpicPR(
     }, 'Epic PR created after child PR merge');
     requestPullRequestStatusSync(repository, prResponse.data.number);
     // The tracking issue links the epic PR once it exists; the plan records the PR before that sync.
-    if (planDetails) await linkEpicPRFromTrackingIssue(planDetails.draftId, prResponse.data.number, { log: correlatedLogger, record: () => recordEpicPullRequestQuietly(repository, baseBranch, prResponse.data.number, correlatedLogger) });
+    // The PR body links the tracking issue read with the plan above; one stored since is added to it.
+    if (planDetails) await linkEpicPRFromTrackingIssue(planDetails.draftId, prResponse.data.number, { log: correlatedLogger, linkedTrackingIssue: planDetails.trackingIssue, record: () => recordEpicPullRequestQuietly(repository, baseBranch, prResponse.data.number, correlatedLogger) });
 
     return { epicPrNumber: prResponse.data.number, carried: false };
 }

@@ -55,7 +55,7 @@ const { updatePlanIssueByPR } = await import('../src/config/planIssueManager.js'
 const { recordEpicPullRequestLanding, clearPlanLandedSubscribers } = await import('../src/services/taskPlanning/planLanding.js');
 const { processDetectedIssue } = await import('../src/daemon/issueDetection.js');
 const { processIssueCommentCommand } = await import('../src/webhook/issueCommentCommands.js');
-const { buildEpicPRBody } = await import('../src/webhook/epicPRBody.js');
+const { buildEpicPRBody, linkEpicPRFromTrackingIssue, linkStoredTrackingIssueInEpicPR, storedEpicTrackingIssue } = await import('../src/webhook/epicPRBody.js');
 const { loadEpicTrackingIssueEnabled } = await import('../src/config/configManagerEpicTrackingIssue.js');
 const { recordPlanEpicPullRequest } = await import('../src/services/taskPlanning/planSpendSources.js');
 
@@ -127,6 +127,7 @@ test('setting on: starting an epic plan creates one tracking issue and attaches 
     assert.match(String(linked[0].parameters.body), /\*\*Tracking issue:\*\* #900/);
     // The tracking issue is not a plan issue.
     assert.equal(await database('plan_issues').where({ draft_id: PLAN, issue_number: TRACKING }).first(), undefined);
+    assert.deepEqual(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}'), [], 'nothing changed since the creation: its body is not rewritten');
 });
 
 test('starting the same plan again, a retry, or two concurrent starts create one tracking issue', async () => {
@@ -408,6 +409,72 @@ test('an epic PR opened while the tracking issue is being created is linked once
     assert.deepEqual(epicPRLines(), ['#777'], 'the created body is brought up to the recorded epic PR');
     const linked = routes('PATCH /repos/{owner}/{repo}/pulls/{pull_number}');
     assert.deepEqual(linked.map(call => [call.parameters.pull_number, String(call.parameters.body).trim()]), [[777, '**Tracking issue:** #900']]);
+});
+
+test('an issue published and a merge recorded while the tracking issue is being created are reconciled once it is stored', async () => {
+    respond = async (route, parameters) => {
+        // Both changes sync while the creation is in flight: there is no stored tracking issue to update yet.
+        if (route === 'POST /repos/{owner}/{repo}/issues') {
+            await database('plan_issues').insert({ draft_id: PLAN, repository: REPOSITORY, issue_number: 104, status: 'pending' });
+            await syncEpicTrackingIssue(PLAN, { database, request, log });
+            await database('plan_issues').where({ draft_id: PLAN, issue_number: 101 }).update({ status: 'merged' });
+            await syncEpicTrackingIssue(PLAN, { database, request, log });
+        }
+        return defaultResponder(route, parameters);
+    };
+
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), TRACKING);
+
+    assert.match(String(routes('POST /repos/{owner}/{repo}/issues')[0].parameters.body), /- \[ \] #101\n- \[ \] #102\n- \[ \] #103\n\n/);
+    assert.deepEqual(routes('POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues').map(call => call.parameters.sub_issue_id), [5101, 5102, 5103, 5104]);
+    assert.deepEqual((await storedContext()).epicTrackingIssueSubIssues, [101, 102, 103, 104]);
+    const patched = routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}');
+    assert.equal(patched.length, 1);
+    assert.match(String(patched[0].parameters.body), /- \[x\] #101\n- \[ \] #102\n- \[ \] #103\n- \[ \] #104\n/);
+    assert.match(String(patched[0].parameters.body), /\*\*Epic PR:\*\* #500/);
+});
+
+test('a tracking issue stored while the epic PR is being created is linked from the new PR body', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: JSON.stringify({ epicLabel: 'base-101-epic-checkout-abc' }) });
+    // The epic PR body is built from the plan read before its creation: no tracking issue yet.
+    const snapshot = storedEpicTrackingIssue((await database('task_drafts').where({ draft_id: PLAN }).first('context_config')).context_config);
+    assert.equal(snapshot, null);
+    let prBody = buildEpicPRBody('Checkout revamp', ISSUES.map(number => ({ number, title: '' })), { trackingIssue: snapshot });
+    respond = async (route, parameters) => {
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { state: 'open', body: prBody } };
+        if (route === 'PATCH /repos/{owner}/{repo}/pulls/{pull_number}') prBody = String(parameters.body);
+        return defaultResponder(route, parameters);
+    };
+    // While the PR creation is in flight the tracking issue is created; the plan records no epic PR to link yet.
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), TRACKING);
+    assert.deepEqual(routes('PATCH /repos/{owner}/{repo}/pulls/{pull_number}'), []);
+
+    // The epic PR #777 returns: it is recorded and linked both ways.
+    await linkEpicPRFromTrackingIssue(PLAN, 777, {
+        log: log as never, linkedTrackingIssue: snapshot,
+        record: () => recordPlanEpicPullRequest(database, { repository: REPOSITORY, epicBranch: '101-epic-checkout-abc', prNumber: 777 }),
+    });
+
+    assert.equal(epicPRLines().at(-1), '#777', 'the tracking issue links the epic PR');
+    const linked = routes('PATCH /repos/{owner}/{repo}/pulls/{pull_number}');
+    assert.deepEqual(linked.map(call => call.parameters.pull_number), [777]);
+    assert.match(prBody, /\*\*Tracking issue:\*\* #900/, 'the epic PR links the tracking issue');
+    assert.match(prBody, /### Issues in this Epic/, 'the rest of the body is kept');
+});
+
+test('an epic PR body written from a plan read before the tracking issue was stored links it again; one already linked is left', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: JSON.stringify({ epicPrNumber: 500, epicTrackingIssue: TRACKING }) });
+    const staleBody = buildEpicPRBody('Checkout revamp', ISSUES.map(number => ({ number, title: '' })), { trackingIssue: null });
+    respond = async (route, parameters) => route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}'
+        ? { data: { state: 'open', body: staleBody } } : defaultResponder(route, parameters);
+
+    await linkStoredTrackingIssueInEpicPR(PLAN, 500, { linked: TRACKING, database, request, log });
+    assert.deepEqual(calls, [], 'the body was built with this tracking issue');
+
+    await linkStoredTrackingIssueInEpicPR(PLAN, 500, { linked: null, database, request, log });
+    const [patched] = routes('PATCH /repos/{owner}/{repo}/pulls/{pull_number}');
+    assert.equal(patched.parameters.pull_number, 500);
+    assert.match(String(patched.parameters.body), /\*\*Tracking issue:\*\* #900$/);
 });
 
 test('closures that keep failing do not starve a newer one: the sweep rotates through every owed closure', async () => {
