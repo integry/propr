@@ -802,6 +802,8 @@ export * from './services/taskPlanning/planPrerequisites.js';
 export * from './services/taskPlanning/planWaitingStart.js';
 export * from './services/taskPlanning/planStartAdmission.js';
 export * from './services/taskPlanning/planStartRefusal.js';
+export * from './services/taskPlanning/planDeferredGeneration.js';
+export { getSafePlannerFailureMessage } from './services/planning/plannerFailureMessage.js';
 export {
     recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
     epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,

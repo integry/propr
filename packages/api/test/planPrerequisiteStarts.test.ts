@@ -86,8 +86,8 @@ const policy = {
   },
 } as unknown as McpPolicy;
 const deps = { db: database, policy, taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never } satisfies ToolDeps;
-const realUpdateIssue = createUpdateIssueHandler({ verifyOwnership: async () => ({ authorized: true,
-  draft: await database('task_drafts').where({ draft_id: planB }).first() }) });
+const realUpdateIssue = createUpdateIssueHandler({ verifyOwnership: async (draftId: string) => ({ authorized: true,
+  draft: await database('task_drafts').where({ draft_id: draftId }).first() }) });
 /** Runs while an issue is dispatched (a concurrent request during an admitted start). */
 let onDispatch: (() => Promise<void>) | null = null;
 const planner = {
@@ -95,7 +95,7 @@ const planner = {
     const number = Number(req.params.issueNumber);
     await onDispatch?.();
     dispatches.push(number);
-    await database('plan_issues').where({ draft_id: planB, issue_number: number }).update({ status: 'processing', ...models[0] });
+    await database('plan_issues').where({ draft_id: req.params.id, issue_number: number }).update({ status: 'processing', ...models[0] });
     res.json({ issueNumber: number });
   },
   updateIssue: async (req: Request, res: Response) => realUpdateIssue(req as never, res),
@@ -608,4 +608,112 @@ test('plan prerequisites and dependents outside the caller\'s grant are counted 
   await assert.rejects(callAs(appOnly, 'update_plan', { repository, planId: planC, idempotencyKey: 'deps-c-1', expectedRevision: await revisionOf(planC), dependsOnPlans: [planB] }),
     error => error instanceof McpError && error.code === 'PLAN_PREREQUISITE_CYCLE' && !error.message.includes(planA)
       && JSON.stringify((error.details as { cycle?: unknown[] }).cycle) === JSON.stringify([planC, planB, null, planC]));
+});
+
+/** Deferred generation (`onPrerequisitesLanded`): a follow-up plan with a brief and no items, generated when plan A lands. */
+const planD = '20000000-0000-4000-8000-00000000000d';
+const FOLLOW_UP_ITEMS = [{ title: 'Follow-up one', body: PREFLIGHT_READY_BODY, implementation: 'x' }, { title: 'Follow-up two', body: PREFLIGHT_READY_BODY, implementation: 'y' }];
+let deferredGenerations = 0;
+/** The stubbed generator: the plan's items, left at review as generatePlan leaves it. */
+const stubGenerate: core.DeferredPlanGenerator = async ({ draftId }) => {
+  deferredGenerations++;
+  await database('task_drafts').where({ draft_id: draftId, status: 'generating' }).update({ plan_json: JSON.stringify(FOLLOW_UP_ITEMS), status: 'review' });
+};
+/** The stubbed publication (GitHub): issues 30 and 40, as executeDraft records them. */
+const stubPublish: core.DeferredPlanPublisher = async draftId => {
+  await database('plan_issues').insert([30, 40].map(issue_number => ({ draft_id: draftId, repository, issue_number, status: 'pending' })));
+  await database('task_drafts').where({ draft_id: draftId }).update({ status: 'executed',
+    plan_json: JSON.stringify(FOLLOW_UP_ITEMS.map((item, index) => ({ ...item, issue_number: [30, 40][index] }))) });
+  return { success: true, results: [{ number: 30 }, { number: 40 }] };
+};
+
+async function insertFollowUpPlan(): Promise<void> {
+  await database('task_drafts').insert({ draft_id: planD, user_id: 'user', repository, name: 'Follow-up plan', status: 'draft',
+    // The epic label the stubbed dispatch would record (as plan B's fixture has it).
+    initial_prompt: 'Build the follow-up once the library plan has landed.', context_config: JSON.stringify({ epicLabel: 'base-epic' }) });
+  deferredGenerations = 0;
+  core.setDeferredGenerationDependencies({ generate: stubGenerate, publish: stubPublish });
+  core.uninstallDeferredPlanGeneration();
+  core.installDeferredPlanGeneration();
+}
+
+test('generate_and_start through MCP: when the prerequisite lands the plan is generated, published and started through implement_plan with the stored settings', async () => {
+  await insertFollowUpPlan();
+  const saved = (await call('update_plan', { repository, planId: planD, idempotencyKey: 'defer-d-1', expectedRevision: 0, dependsOnPlans: [planA],
+    onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true, runUltrafix: true, ultrafixMaxCycles: 4 } })).data as Record<string, unknown>;
+  assert.equal(saved.onPrerequisitesLanded, 'generate_and_start');
+  assert.deepEqual(saved.executionSettings, { models, useEpic: true, runUltrafix: true, ultrafixMaxCycles: 4 });
+  await land(planA);
+  await core.deferredPlanGenerationIdle();
+  await settle();
+  assert.equal(deferredGenerations, 1);
+  assert.deepEqual(dispatches, [30], 'a sequential epic dispatches its head');
+  assert.deepEqual((await core.getEpicExecutionQueue(planD))?.issues, [30, 40]);
+  const issues = await database('plan_issues').where({ draft_id: planD }).orderBy('issue_number');
+  assert.deepEqual(issues.map(issue => [issue.issue_number, issue.agent_alias, issue.model_name, Boolean(issue.run_ultrafix), issue.ultrafix_max_cycles]),
+    [[30, 'test', 'model', true, 4], [40, 'test', 'model', true, 4]]);
+  const plan = (await call('get_plan', { repository, planId: planD })).data as Record<string, unknown>;
+  assert.equal(plan.onPrerequisitesLanded, 'generate_and_start');
+  assert.equal((plan.deferredGeneration as { step: string }).step, 'done', 'the start ran');
+  assert.equal(plan.waitingStart, null);
+  const events = await database('repository_events').where({ domain: 'plan', plan_id: planD }).orderBy('seq').select('type');
+  assert.deepEqual(events.map(event => event.type), ['generation_started', 'generated']);
+  // The recovery sweep generates, publishes and starts nothing more.
+  await core.reconcileEpicExecutionQueues();
+  await core.deferredPlanGenerationIdle();
+  assert.equal(deferredGenerations, 1);
+  assert.deepEqual(dispatches, [30]);
+});
+
+test('create_plan and update_plan refuse generate_and_start without execution settings, and either value without prerequisites', async () => {
+  await insertFollowUpPlan();
+  await assert.rejects(call('update_plan', { repository, planId: planD, idempotencyKey: 'defer-d-1', expectedRevision: 0, dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start' }),
+    error => error instanceof McpError && error.code === 'PLAN_EXECUTION_SETTINGS_REQUIRED');
+  assert.equal((await database('task_draft_dependencies').where({ draft_id: planD })).length, 0, 'the refused update changed nothing');
+  for (const onPrerequisitesLanded of ['generate', 'generate_and_start']) {
+    await assert.rejects(call('update_plan', { repository, planId: planD, idempotencyKey: `defer-d-${onPrerequisitesLanded}`, expectedRevision: 0, onPrerequisitesLanded,
+      executionSettings: { models } }), error => error instanceof McpError && error.code === 'PLAN_DEFERRED_GENERATION_NO_PREREQUISITES');
+    await assert.rejects(call('create_plan', { repository, idempotencyKey: `create-${onPrerequisitesLanded}`, name: 'No prerequisites', prompt: 'Something', onPrerequisitesLanded,
+      executionSettings: { models } }), error => error instanceof McpError && error.code === 'PLAN_DEFERRED_GENERATION_NO_PREREQUISITES');
+  }
+  // With a prerequisite, create_plan accepts it and get_plan returns it.
+  const created = (await call('create_plan', { repository, idempotencyKey: 'create-ok', name: 'Deferred', prompt: 'Something to build',
+    dependsOnPlans: [planA], onPrerequisitesLanded: 'generate' })).data as { planId: string; onPrerequisitesLanded: string };
+  assert.equal(created.onPrerequisitesLanded, 'generate');
+  assert.equal(((await call('get_plan', { repository, planId: created.planId })).data as { onPrerequisitesLanded: string }).onPrerequisitesLanded, 'generate');
+  // Removing the last prerequisite of a deferred plan is refused.
+  await assert.rejects(call('update_plan', { repository, planId: created.planId, idempotencyKey: 'drop-deps', expectedRevision: await revisionOf(created.planId), dependsOnPlans: [] }),
+    error => error instanceof McpError && error.code === 'PLAN_DEFERRED_GENERATION_NO_PREREQUISITES');
+});
+
+test('the REST plan route saves the setting and refuses generate_and_start without chaining execution settings or without prerequisites', async () => {
+  await insertFollowUpPlan();
+  const routes = (await import('../routes/plannerRoutes.js')).createPlannerRoutes({ db: database, repositoryScope: async (value: string) => value } as never);
+  const put = async (body: Record<string, unknown>) => {
+    const res = response();
+    await routes.updateDraft({ params: { id: planD }, user: { id: 'user', login: 'octo' }, body } as never, res as never);
+    return res;
+  };
+  const noPrerequisites = await put({ onPrerequisitesLanded: 'generate' });
+  assert.equal(noPrerequisites.statusCode, 409);
+  assert.equal((noPrerequisites.body as { code: string }).code, 'PLAN_DEFERRED_GENERATION_NO_PREREQUISITES');
+  const noSettings = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start' });
+  assert.equal(noSettings.statusCode, 400);
+  assert.equal((noSettings.body as { code: string }).code, 'PLAN_EXECUTION_SETTINGS_REQUIRED');
+  const noChaining = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models } });
+  assert.equal((noChaining.body as { code: string }).code, 'PLAN_EXECUTION_SETTINGS_REQUIRED');
+  // Policies the REST start cannot run are refused, not saved and dropped when the plan starts.
+  for (const unsupported of [{ epicExecution: 'parallel' }, { epicAdvanceOn: 'terminal' }]) {
+    const refused = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true, ...unsupported } });
+    assert.equal(refused.statusCode, 400);
+    assert.equal((refused.body as { code: string }).code, 'PLAN_DEFERRED_GENERATION_INVALID');
+    assert.match((refused.body as { error: string }).error, /not supported from the Planner or REST/);
+  }
+  const saved = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true } });
+  assert.equal(saved.statusCode, 200);
+  assert.equal((saved.body as { onPrerequisitesLanded: string }).onPrerequisitesLanded, 'generate_and_start');
+  const config = JSON.parse((await database('task_drafts').where({ draft_id: planD }).first()).context_config);
+  assert.equal(config.useEpic, true);
+  assert.deepEqual(config.executionModels, models);
+  assert.equal(config.deferredStartRequestedBy.source, 'rest');
 });

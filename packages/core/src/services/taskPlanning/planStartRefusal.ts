@@ -28,6 +28,8 @@ export interface PlanStartRefusal {
     /** Who the notification goes to: the plan owner, else the requester. */
     userId: string;
     refusedAt: string;
+    /** `generate_and_start`: the start a deferred generation requested after generating and publishing the plan. */
+    origin?: 'generate_and_start';
 }
 
 /** At most this many undelivered refusals are kept per plan (the oldest are dropped). */
@@ -72,9 +74,15 @@ async function recordRefusal(draftId: string, draft: Draft, refusal: PlanStartRe
                 kind: 'plan',
                 severity: 'warning',
                 target: { type: 'plan', repository: draft.repository, draftId },
-                title: 'Plan did not start after its prerequisites landed',
-                body: `${planLabel(draft, 'Your plan')} was waiting for its prerequisite plans. They have landed, but the start was refused: ${refusal.reason} `
-                    + 'The plan is no longer waiting; start it again once the cause is fixed.',
+                ...(refusal.origin === 'generate_and_start' ? {
+                    title: 'Generated plan did not start',
+                    body: `${planLabel(draft, 'Your plan')} was generated and published after its prerequisite plans landed, but the start step was refused: ${refusal.reason} `
+                        + 'Its issues are published and nothing was started; start it from the Planner once the cause is fixed.',
+                } : {
+                    title: 'Plan did not start after its prerequisites landed',
+                    body: `${planLabel(draft, 'Your plan')} was waiting for its prerequisite plans. They have landed, but the start was refused: ${refusal.reason} `
+                        + 'The plan is no longer waiting; start it again once the cause is fixed.',
+                }),
                 actions: ['dismiss'],
                 metadata: { event: 'plan.start_refused', code: refusal.code, source: refusal.source },
                 occurredAt: refusal.refusedAt,

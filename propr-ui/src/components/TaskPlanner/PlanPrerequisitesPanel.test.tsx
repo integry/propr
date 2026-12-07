@@ -10,6 +10,7 @@ vi.mock('../../api/planPrerequisitesApi', () => ({
   updatePlanPrerequisites: (...args: unknown[]) => updatePlanPrerequisites(...args),
   cancelPlanWaitingStart: (...args: unknown[]) => cancelPlanWaitingStart(...args),
   listPrerequisiteCandidates: (...args: unknown[]) => listPrerequisiteCandidates(...args),
+  updatePlanDeferredGeneration: vi.fn(),
 }));
 vi.mock('../../api/plannerApi', () => ({ updateExecutionSettings: vi.fn(), reviseDraft: vi.fn(), pauseDraft: vi.fn(), resumeDraft: vi.fn() }));
 vi.mock('../ui/useToast', () => ({ useToast: () => ({ addToast: vi.fn() }) }));

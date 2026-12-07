@@ -149,6 +149,44 @@ An MCP start runs again on behalf of the caller and the MCP grant that requested
 
 Not covered: dependencies between individual issues of different plans, and plans whose prerequisite's epic pull request was closed without merging. Such a plan keeps waiting until you change its prerequisites or cancel the start.
 
+### Generating A Plan When Its Prerequisites Land
+
+A plan that follows another plan is best written against the code as it is after the first plan lands. A plan that has a brief and no generated items yet can wait to be generated: set **When they land** (`onPrerequisitesLanded`) next to its prerequisites.
+
+| Choice | `onPrerequisitesLanded` | When the last prerequisite lands |
+|---|---|---|
+| **Wait only** | `none` (default) | Nothing beyond a waiting start (see above). |
+| **Generate the plan** | `generate` | The plan is generated and left at **Review**. You get one Inbox notification that it is ready for review. |
+| **Generate and start** | `generate_and_start` | The plan is generated, its issues are published, and it is started with the stored execution settings. |
+
+Generation uses the plan's stored generation settings (model, granularity, context) and the head of its base branch at that moment. **Generate and start** needs stored execution settings: the settings a start takes, without an issue list, since every generated issue is started. In Planner Studio these are a model and **Epic** or **Auto-merge** (the start chains every issue, so one of them is needed). Over MCP and REST they are `executionSettings`: `models` plus the `implement_plan` options (`useEpic`, `autoMerge`, `epicExecution`, `maxParallel`, `epicAdvanceOn`, `epicOnComplete`, `runUltrafix`, `ultrafixGoal`, `ultrafixMaxCycles`, `ultrafixValidation`, `maxPlanCostUsd`). They are stored in the plan's execution settings. Saving new execution settings replaces them all: an option the new settings leave out is cleared. Planner Studio offers the model by its name from the instance's agents.
+
+**Setting it.**
+
+- Planner Studio: the **Prerequisites** box under the brief of a draft plan, once it has a prerequisite. **Generate and start** asks for the model and **Epic** or **Auto-merge**, then **Save**. A generated plan shows how the chain went in its plan view.
+- REST: `PUT /api/planner/drafts/{id}` with `onPrerequisitesLanded` and, for `generate_and_start`, `executionSettings` (with `useEpic` or `autoMerge`). The REST start runs an epic in sequence or as a graph and advances it only on merge, so `epicExecution: "parallel"` and `epicAdvanceOn: "terminal"` are refused here (`PLAN_DEFERRED_GENERATION_INVALID`); save them through MCP instead. `GET /api/planner/drafts/{id}` returns `onPrerequisitesLanded`, `executionSettings` and `deferredGeneration` (how far the chain got).
+- MCP: `onPrerequisitesLanded` and `executionSettings` on `create_plan` and `update_plan`; `get_plan` returns them.
+
+Refused when saved: `generate` or `generate_and_start` on a plan without prerequisites, and removing the last prerequisite of such a plan (`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either one on a plan without a brief or that already has items (`PLAN_DEFERRED_GENERATION_NOT_DRAFT`); `generate_and_start` without stored execution settings (`PLAN_EXECUTION_SETTINGS_REQUIRED`); from Planner Studio or REST, `generate_and_start` with `epicExecution: "parallel"` or `epicAdvanceOn: "terminal"` (`PLAN_DEFERRED_GENERATION_INVALID`).
+
+**What happens.** Each step is recorded as a `plan` event in the [repository event journal](../architecture/repository-event-journal.md): `generation_started`, then `generated` or `generation_failed`. Publishing uses the same publication as Planner Studio's **Publish**, and the start goes through the same start as one you request: by MCP, `implement_plan` again under the grant that saved the setting; by REST, the execution-queue start as the user who saved it. The preflight and the spend ceiling apply.
+
+Any failure stops the chain at that step and leaves the plan as that step normally leaves it, with one Inbox notification naming the step and the reason:
+
+- **Generation failed**: the plan is **Failed**, as after a failed generation; nothing is published. One `generation_failed` event.
+- **Publish failed**: nothing is started. A publication that created no issue leaves the plan at **Review**; one where some issues failed keeps the ones created.
+- **Start refused** (for example the preflight found errors, or the spend ceiling is reached): the issues are published and nothing starts. One `start_refused` event.
+
+If the notification cannot be recorded when the step fails, it stays owed and the recovery sweep delivers it once, even if you set **When they land** back to **Wait only** (`none`) meanwhile; the failed step itself is not retried.
+
+The plan view shows how far the chain got: **Start requested** while the start is stored and has not run yet, **Generated, published and started** once it ran, and **Stopped** with the step and the reason when a step failed, including a start refused later.
+
+Nothing is retried automatically. Generate, publish or start the plan yourself once the cause is fixed; choosing **Generate the plan** or **Generate and start** again on a plan back at draft arms it again.
+
+**Recovery.** If ProPR stops mid-chain, the recovery sweep resumes from the last completed step, recorded by the plan's status and `deferredGeneration`: a plan whose prerequisites have landed and whose generation never started is generated; a generated `generate` plan whose notification was not sent is notified; a generated `generate_and_start` plan that was not published is published and started, without generating it again. A generation or a publication that completed just before ProPR stopped, before its step was recorded, is recorded from the plan's state and the chain goes on; neither is run again. A publication interrupted while it was creating issues is not repeated: the plan stays publishing, and you publish it again yourself. Generation runs in the process that handled the landing, or in the worker's recovery sweep.
+
+Not covered: reviewing or scoring a generated plan automatically before it starts, regenerating a plan that already has issues, and passing a summary of what the prerequisite plans changed into the brief.
+
 ### When The Epic Completes
 
 An epic pull request is created as a draft (or ready for review on a GitHub Free private repository, where drafts are unavailable). When the last issue of the epic is done, ProPR adds the processing label to the epic pull request and then applies the plan's finalization policy, `epicOnComplete`:

@@ -41,8 +41,10 @@ export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
  * epic, its last issue merged). Written once per plan.
  * `waiting`: a start was requested while a prerequisite plan has not landed; it was stored, not dispatched.
  * `start_refused`: the automatic start of a waiting plan was refused (preflight, spend ceiling, …).
+ * `generation_started`, `generated`, `generation_failed`: the deferred generation of a plan whose
+ * `onPrerequisitesLanded` setting asks for it, run when its last prerequisite landed.
  */
-export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed', 'waiting', 'start_refused'] as const;
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed', 'waiting', 'start_refused', 'generation_started', 'generated', 'generation_failed'] as const;
 export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 
 export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
@@ -146,6 +148,30 @@ export interface PlanStartRefusedEventPayload {
   /** Why the start was refused. */
   reason: string;
   source: string;
+}
+
+/** Payload of `plan` / `generation_started`. */
+export interface PlanGenerationStartedEventPayload {
+  /** The generation run id (also the plan's `generation_trace.runId`). */
+  runId: string;
+  /** The plan's `onPrerequisitesLanded` setting: `generate` or `generate_and_start`. */
+  onPrerequisitesLanded: string;
+}
+
+/** Payload of `plan` / `generated`. */
+export interface PlanGeneratedEventPayload {
+  runId: string;
+  onPrerequisitesLanded: string;
+  /** How many plan items the generation produced. */
+  itemCount: number;
+}
+
+/** Payload of `plan` / `generation_failed`. */
+export interface PlanGenerationFailedEventPayload {
+  runId: string;
+  onPrerequisitesLanded: string;
+  /** Why the generation failed (the same safe summary the plan's generation trace shows). */
+  reason: string;
 }
 
 /** Payload of `epic_queue` / `advanced`. */

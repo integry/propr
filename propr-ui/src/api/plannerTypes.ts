@@ -62,6 +62,39 @@ export interface PlannerDraft {
   dependsOnPlans?: PlanPrerequisite[];
   /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
   waitingStart?: PlanWaitingStart | null;
+  /** What happens when the last prerequisite lands: `none`, `generate` or `generate_and_start`. */
+  onPrerequisitesLanded?: OnPrerequisitesLanded;
+  /** The stored settings a `generate_and_start` plan starts with; null when none are stored. */
+  executionSettings?: PlanDeferredExecutionSettings | null;
+  /** How far the deferred generation got; null before it ran. */
+  deferredGeneration?: PlanDeferredGenerationProgress | null;
+}
+
+/** What happens to a plan with a brief and no items when its last prerequisite lands. */
+export type OnPrerequisitesLanded = 'none' | 'generate' | 'generate_and_start';
+
+/** The settings a `generate_and_start` plan starts with: those of a start, without an issue list. */
+export interface PlanDeferredExecutionSettings {
+  models: Array<{ agent_alias: string; model_name: string }>;
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  epicExecution?: 'sequential' | 'parallel' | 'graph';
+  maxParallel?: number;
+  epicAdvanceOn?: 'merged' | 'terminal';
+  epicOnComplete?: 'none' | 'review' | 'merge';
+  runUltrafix?: boolean;
+  ultrafixGoal?: number;
+  ultrafixMaxCycles?: number;
+  ultrafixValidation?: 'off' | 'static' | 'on_stall';
+  maxPlanCostUsd?: number;
+}
+
+/** How far a plan's deferred generation got. */
+export interface PlanDeferredGenerationProgress {
+  runId: string;
+  step: 'generating' | 'generated' | 'publishing' | 'published' | 'start_requested' | 'done' | 'stopped';
+  failedStep?: 'generation' | 'publish' | 'start';
+  reason?: string;
 }
 
 /** A plan that must land before another plan starts. */

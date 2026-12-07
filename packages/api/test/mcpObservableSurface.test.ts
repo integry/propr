@@ -373,6 +373,9 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'state', 'queued', 'merged',
     // Plan prerequisites: the waiting start's origin and the refusal event type.
     'source', 'start_refused',
+    // Deferred generation: onPrerequisitesLanded values, the chain's steps and its plan event types.
+    'generate', 'generate_and_start', 'generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped',
+    'generation_started', 'generation_failed', 'failed', 'review', 'none', 'step',
   ]);
   const adminToolNames = new Set(catalog
     .filter(tool => principal.scopes.includes(tool.scope)
