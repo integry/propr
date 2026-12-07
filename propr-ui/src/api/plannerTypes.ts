@@ -58,6 +58,31 @@ export interface PlannerDraft {
   pause_reason?: PlanPauseReason | null;
   /** The spend and the ceiling recorded by a spend-ceiling pause. */
   pause_details?: PlanSpendPauseDetails | null;
+  /** The plans that must land before this plan starts. */
+  dependsOnPlans?: PlanPrerequisite[];
+  /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
+  waitingStart?: PlanWaitingStart | null;
+}
+
+/** A plan that must land before another plan starts. */
+export interface PlanPrerequisite {
+  planId: string;
+  name: string | null;
+  /** `owner/repo`; may differ from the dependent plan's repository. */
+  repository: string;
+  /** When the prerequisite landed in its base branch; null while it has not. */
+  landedAt: string | null;
+}
+
+/** A start requested while a prerequisite had not landed; it runs when the last one lands. */
+export interface PlanWaitingStart {
+  waiting: true;
+  source: 'mcp' | 'rest';
+  requestedAt: string | null;
+  requestedBy: string | null;
+  /** The prerequisites that have not landed yet. */
+  waitingFor: PlanPrerequisite[];
+  issues: number[] | null;
 }
 
 export type PlanPauseReason = 'spend_ceiling' | (string & {});

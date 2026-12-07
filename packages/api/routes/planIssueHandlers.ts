@@ -10,9 +10,8 @@ import {
   logger,
   storeIssueCostCapOverride,
   storeIssuePlanBudget,
-  type PlanIssue
+  PlanIssueStatus, type PlanIssue
 } from '@propr/core';
-import { PlanIssueStatus } from '@propr/core';
 import { EPIC_ON_COMPLETE_REQUIRES_EPIC, epicOnCompleteRequiresEpic, parseProjectSlug } from '@propr/shared';
 import {
   handleMultiAgentImplementation,
@@ -43,6 +42,7 @@ import type { OwnershipResult } from './plannerHelpers/index.js';
 import { restStartPreflight, sendPlanPreflightError } from './planPreflightGate.js';
 import { applyRequestPlanSpendCeiling, sendPlanSpendCeilingError } from './planSpendCeilingGate.js';
 import { preparePlanStartBaseBranch, sendPlanBaseBranchError, withBaseBranch } from './planBaseBranchGate.js';
+import { NO_START_ADMISSION, sendWaitingImplementStart } from './planWaitingStartGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
 }
@@ -306,10 +306,7 @@ function parseIssueNumberParam(req: FlatRequest, res: Response): number | null {
   return issueNumber;
 }
 export function sendImplementIssueError(res: Response, error: unknown): void {
-  if (error instanceof ContextConfigParseError) {
-    res.status(409).json({ error: error.message });
-    return;
-  }
+  if (error instanceof ContextConfigParseError) { res.status(409).json({ error: error.message }); return; }
   if (sendPlanSpendCeilingError(res, error) || sendPlanPreflightError(res, error) || sendPlanBaseBranchError(res, error)) return;
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
     res.status(error.status).json({ error: error.message });
@@ -338,8 +335,14 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
     const draftId = req.params.id;
     const issueNumber = parseIssueNumberParam(req, res);
     if (issueNumber === null) return;
+    // The admission of a start the waiting branch let through; a refused start gives it up.
+    let admission = NO_START_ADMISSION;
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
+      // The waiting branch (the public route only; MCP checked its own start): while a prerequisite plan has not
+      // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
+      admission = enqueueEpics ? await sendWaitingImplementStart(req, res, draftId, issueNumber) : NO_START_ADMISSION;
+      if (admission.sent) return;
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
@@ -362,6 +365,7 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       await recordStartedImplementationSettings(draftId, target.implementationSettings);
       res.json(await preflight.finish(withBaseBranch(result, baseBranch), req.user!.login || req.user!.id));
     } catch (error) {
+      await admission.release();
       sendImplementIssueError(res, error);
     }
   };

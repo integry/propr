@@ -1053,6 +1053,17 @@
         "epicPrNumber": "number | null",
         "mergeSha": "string | null"
       },
+      "plan.waiting": {
+        "waitingFor": "string[]",
+        "waitingForElsewhere": "number",
+        "source": "string",
+        "replaced": "boolean"
+      },
+      "plan.start_refused": {
+        "code": "string",
+        "reason": "string",
+        "source": "string"
+      },
       "task.queued": {
         "taskId": "string",
         "kind": "\"automation\" | \"follow-up\" | \"implementation\" | \"merge-conflict\" | \"review\"",
